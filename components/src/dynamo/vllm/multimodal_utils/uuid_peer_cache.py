@@ -9,8 +9,13 @@ import torch
 
 from dynamo.llm.exceptions import InvalidArgument
 
+RESEND = "resend image data"
 
-def _grid(item: Any) -> list[int]:
+
+def _grid(item: Any) -> list[int] | None:
+    """The item's Qwen grid, or None for a handle-only item (SHM processor cache)."""
+    if item is None or "image_grid_thw" not in item:
+        return None
     grid = item["image_grid_thw"].data.flatten().tolist()
     if len(grid) != 3 or any(type(size) is not int or size <= 0 for size in grid):
         raise InvalidArgument("Invalid Qwen image grid")
@@ -22,7 +27,30 @@ async def render_peer_prompt(
     prompt: dict[str, Any],
     refs: list[dict[str, Any] | None],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Use the native renderer for pixels and for ordered Qwen placeholders."""
+    """Use the native renderer for pixels and for ordered Qwen placeholders.
+
+    A local slot whose image the processor cache evicted falls back to the peer source the
+    router attached to it.
+    """
+    try:
+        return await _render(engine, prompt, refs)
+    except InvalidArgument:
+        raise
+    except Exception:
+        fallback = [
+            ref["fallback"] if ref is not None and ref.get("fallback") else ref
+            for ref in refs
+        ]
+        if fallback == refs:
+            raise
+        return await _render(engine, prompt, fallback)
+
+
+async def _render(
+    engine: Any,
+    prompt: dict[str, Any],
+    refs: list[dict[str, Any] | None],
+) -> tuple[dict[str, Any], dict[str, Any]]:
     images = prompt["multi_modal_data"]["image"]
     if not isinstance(images, list):
         images = [images]
@@ -42,7 +70,7 @@ async def render_peer_prompt(
             raise InvalidArgument(
                 "UUID peer cache reference does not match the image slot"
             )
-        if ref["local"]:
+        if ref.get("local"):
             grid = ref.get("image_grid_thw")
             if grid is None and "transfer" in ref:
                 grid = ref["transfer"]["metadata"]["image_grid_thw"]
@@ -84,9 +112,9 @@ async def render_peer_prompt(
 
         raw = await render_selected(raw_indices)
         for position, index in enumerate(raw_indices):
-            item = raw["mm_kwargs"]["image"][position]
-            if item is not None:
-                grids[index] = _grid(item)
+            grid = _grid(raw["mm_kwargs"]["image"][position])
+            if grid is not None:
+                grids[index] = grid
         # The replicated sender cache can omit kwargs on a hit. For a
         # retransmitted image, derive just its grid again from the supplied
         # pixels while preserving the native engine-side cache reference.
@@ -101,7 +129,7 @@ async def render_peer_prompt(
                 grids[index] = _grid(item)
 
     if any(grid is None for grid in grids):
-        raise InvalidArgument("Missing Qwen image grid; resend image data")
+        raise InvalidArgument(f"Missing Qwen image grid; {RESEND}")
 
     (rendered,) = await renderer.render_cmpl_async(
         [
@@ -117,8 +145,13 @@ async def render_peer_prompt(
     items = list(rendered["mm_kwargs"]["image"])
     hashes = rendered["mm_hashes"]["image"]
     for index, ref in enumerate(refs):
-        if ref is not None and not ref["local"]:
-            hashes[index] = ref["mm_hash"]
+        if ref is not None and not ref.get("local"):
+            # The native hash covers this request's UUID and media options; a peer entry
+            # made under other options is a different embedding.
+            if hashes[index] != ref["mm_hash"]:
+                raise InvalidArgument(
+                    f"Peer embedding does not match the image; {RESEND}"
+                )
     if raw is not None:
         for position, index in enumerate(raw_indices):
             items[index] = raw["mm_kwargs"]["image"][position]
@@ -134,6 +167,6 @@ def fresh_processor_grids(
     if not isinstance(images, list):
         images = [images]
     return [
-        _grid(item) if image is not None and item is not None else None
+        _grid(item) if image is not None else None
         for image, item in zip(images, rendered["mm_kwargs"]["image"], strict=True)
     ]

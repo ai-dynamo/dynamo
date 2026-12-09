@@ -32,8 +32,10 @@ def _item(grid: list[int]) -> dict[str, Any]:
 class FakeRenderer:
     """Renders pixel images to a fixed grid and metadata items to their own grid."""
 
-    def __init__(self) -> None:
+    def __init__(self, evicted: frozenset[str] = frozenset()) -> None:
         self.calls: list[tuple[dict[str, Any], bool]] = []
+        # UUID-only images the processor cache no longer holds.
+        self.evicted = evicted
 
     async def render_cmpl_async(
         self, prompts: list[dict[str, Any]], skip_mm_cache: bool = False
@@ -41,13 +43,16 @@ class FakeRenderer:
         (prompt,) = prompts
         self.calls.append((prompt, skip_mm_cache))
         images = prompt["multi_modal_data"]["image"]
+        uuids = prompt["multi_modal_uuids"]["image"]
         if isinstance(images, dict):
-            grids = images["image_grid_thw"].tolist()
-            items = [_item(grid) for grid in grids]
-            hashes = [f"meta-{index}" for index in range(len(grids))]
+            # Like vLLM, a metadata-only item hashes as its UUID.
+            items = [_item(grid) for grid in images["image_grid_thw"].tolist()]
+            hashes = list(uuids)
         else:
+            for image, uuid in zip(images, uuids):
+                if image is None and uuid in self.evicted:
+                    raise ValueError(f"processor cache miss for {uuid}")
             items = [_item(PIXELS_GRID) for _ in images]
-            uuids = prompt["multi_modal_uuids"]["image"]
             hashes = [f"local-{uuid}" for uuid in uuids]
         return [{"mm_kwargs": {"image": items}, "mm_hashes": {"image": hashes}}]
 
@@ -91,13 +96,13 @@ async def test_mixed_fresh_local_and_peer_slots() -> None:
     refs = [
         None,
         {"uuid": "local", "local": True, "image_grid_thw": [1, 6, 6]},
-        _peer("old", "peer-hash"),
+        _peer("old", "old"),
     ]
 
     rendered, transfer = await render_peer_prompt(_engine(renderer), prompt, refs)
 
-    assert list(transfer) == ["peer-hash"]
-    assert rendered["mm_hashes"]["image"] == ["local-fresh", "local-local", "peer-hash"]
+    assert list(transfer) == ["old"]
+    assert rendered["mm_hashes"]["image"] == ["local-fresh", "local-local", "old"]
     # The peer slot keeps the metadata-only item; local slots keep the renderer's.
     grids = [
         item["image_grid_thw"].data.flatten().tolist()
@@ -124,7 +129,33 @@ async def test_rejects_mismatched_or_remote_references() -> None:
         await render_peer_prompt(engine, prompt, [])
 
 
+@pytest.mark.asyncio
+async def test_rejects_peer_entry_made_under_other_options() -> None:
+    engine = _engine(FakeRenderer())
+    with pytest.raises(InvalidArgument, match="resend image data"):
+        await render_peer_prompt(
+            engine, _prompt([None], ["old"]), [_peer("old", "stale")]
+        )
+
+
+@pytest.mark.asyncio
+async def test_evicted_local_slot_falls_back_to_its_peer_source() -> None:
+    engine = _engine(FakeRenderer(evicted=frozenset({"local"})))
+    local = {
+        "uuid": "local",
+        "local": True,
+        "image_grid_thw": [1, 2, 2],
+        "fallback": _peer("local", "local"),
+    }
+    rendered, transfer = await render_peer_prompt(
+        engine, _prompt([None], ["local"]), [local]
+    )
+    assert list(transfer) == ["local"]
+    assert rendered["mm_hashes"]["image"] == ["local"]
+
+
 def test_fresh_processor_grids_report_only_pixel_slots() -> None:
-    prompt = _prompt(["pixels", None], ["fresh", "old"])
-    rendered = {"mm_kwargs": {"image": [_item([1, 4, 4]), _item([1, 2, 2])]}}
-    assert fresh_processor_grids(prompt, rendered) == [[1, 4, 4], None]
+    prompt = _prompt(["pixels", None, "pixels"], ["fresh", "old", "handle"])
+    # A handle-only item (SHM processor cache) carries no grid.
+    rendered = {"mm_kwargs": {"image": [_item([1, 4, 4]), _item([1, 2, 2]), {}]}}
+    assert fresh_processor_grids(prompt, rendered) == [[1, 4, 4], None, None]

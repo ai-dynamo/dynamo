@@ -26,18 +26,49 @@ const NO_SWITCH_ENV: &str = "DYN_UUID_PEER_CACHE_NO_SWITCH";
 
 type Stream = ManyOut<Annotated<LLMEngineOutput>>;
 
+type SessionKey = (String, String);
+
 pub(super) struct UuidPeerCache {
-    sessions: Cache<(String, String), Arc<Mutex<Session>>>,
+    sessions: Cache<SessionKey, Arc<Mutex<Session>>>,
+    /// Sessions some request still holds, so capacity eviction cannot split one session
+    /// into two mutexes.
+    active: std::sync::Mutex<HashMap<SessionKey, std::sync::Weak<Mutex<Session>>>>,
     allow_switches: bool,
 }
 
 impl UuidPeerCache {
+    /// The session for `key`: the one a request still holds, else the idle cache's.
+    async fn session(&self, key: SessionKey) -> Arc<Mutex<Session>> {
+        let held = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, session| session.strong_count() > 0);
+            active.get(&key).and_then(std::sync::Weak::upgrade)
+        };
+        let session = match held {
+            Some(session) => session,
+            None => {
+                self.sessions
+                    .get_with(key.clone(), async {
+                        Arc::new(Mutex::new(Session::default()))
+                    })
+                    .await
+            }
+        };
+        self.sessions.insert(key.clone(), session.clone()).await;
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::downgrade(&session));
+        session
+    }
+
     pub(super) fn new() -> Self {
         Self {
             sessions: Cache::builder()
                 .max_capacity(4_096)
                 .time_to_idle(Duration::from_secs(3_600))
                 .build(),
+            active: Default::default(),
             allow_switches: std::env::var(NO_SWITCH_ENV).as_deref() != Ok("1"),
         }
     }
@@ -102,6 +133,9 @@ enum SlotReference {
         uuid: String,
         local: bool,
         image_grid_thw: [usize; 3],
+        /// A peer source for when the destination's processor cache evicted the image.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fallback: Option<Reference>,
     },
     Peer(Reference),
 }
@@ -190,19 +224,21 @@ impl Session {
                     return Some(None);
                 }
                 let image = self.images.get(&slot.uuid)?;
+                let peer = image
+                    .sources
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| *id != worker && is_live(*id))
+                    .map(|(_, source)| source.clone());
                 if image.processors.contains(&worker) {
                     return Some(image.grid.as_ref().map(|grid| SlotReference::Local {
                         uuid: slot.uuid.clone(),
                         local: true,
                         image_grid_thw: grid.image_grid_thw,
+                        fallback: peer,
                     }));
                 }
-                let (_, source) = image
-                    .sources
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| *id != worker && is_live(*id))?;
-                Some(Some(SlotReference::Peer(source.clone())))
+                Some(Some(SlotReference::Peer(peer?)))
             })
             .collect()
     }
@@ -394,10 +430,7 @@ impl RoutingHost {
         slots: Vec<ImageSlot>,
     ) -> Result<Stream, Error> {
         let key = (request.model.clone(), session_id.to_owned());
-        let session = cache
-            .sessions
-            .get_with(key, async { Arc::new(Mutex::new(Session::default())) })
-            .await;
+        let session = cache.session(key).await;
         // A request cancelled while an earlier turn of its session streams must not wait.
         let context = request.context();
         let mut session = tokio::select! {
@@ -410,6 +443,7 @@ impl RoutingHost {
         let explicit = explicit_target(request.content(), phase)?;
         let mut destination = owner.filter(|worker| is_live(worker.worker_id));
         if let Some(target) = explicit {
+            self.validate_explicit_worker(request.content(), phase)?;
             destination = Some(super::kv_selection::resolve_pinned_worker_rank(
                 target.worker_id,
                 target.dp_rank,
@@ -649,6 +683,30 @@ mod tests {
             })
         ));
         assert!(session.references(&slots, 2, |_| false).is_none());
+
+        // A local slot keeps a live peer source as its eviction fallback.
+        let old_source = session.images["old"].sources[0].clone();
+        session
+            .images
+            .get_mut("local")
+            .unwrap()
+            .sources
+            .push(old_source);
+        let references = session.references(&slots, 2, |_| true).unwrap();
+        assert!(matches!(
+            &references[1],
+            Some(SlotReference::Local { fallback: Some(peer), .. }) if peer.mm_hash == "engine-id"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_held_session_survives_eviction_from_the_idle_cache() {
+        let cache = UuidPeerCache::new();
+        let key = ("model".to_owned(), "session".to_owned());
+        let held = cache.session(key.clone()).await;
+        cache.sessions.invalidate(&key).await;
+        assert!(Arc::ptr_eq(&held, &cache.session(key.clone()).await));
+        drop(held);
     }
 
     #[test]
