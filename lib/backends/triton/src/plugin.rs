@@ -13,7 +13,7 @@ use dynamo_backend_common::transport::GrpcTransportParameters;
 use futures::FutureExt;
 use serde::Deserialize;
 
-use crate::{GrpcEndpoint, HttpEndpoint, TritonEngineOptions};
+use crate::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint, TritonEngineOptions};
 
 /// The engine type Triton registers as.
 pub const ENGINE_TYPE: &str = "triton";
@@ -84,7 +84,7 @@ impl TritonParameters {
                 Some(HttpEndpoint::parse(&http_endpoint, "--http-endpoint")?),
             ),
         };
-        let mut transport = dynamo_backend_common::transport::GrpcTransportConfig::default();
+        let mut transport = GrpcTransportConfig::default();
         self.transport.apply(&mut transport);
         Ok(TritonEngineOptions {
             grpc_endpoint,
@@ -131,8 +131,6 @@ pub fn engine_factory(parameters: TritonParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
-
-    use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;
 
