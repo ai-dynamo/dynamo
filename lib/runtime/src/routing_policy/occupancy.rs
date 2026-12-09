@@ -50,6 +50,7 @@ impl OccupancySelection {
 #[derive(Debug, Default)]
 pub struct RoutingOccupancyState {
     counts: DashMap<u64, Arc<AtomicU64>>,
+    advisory_loads: DashMap<u64, Arc<AtomicU64>>,
     discovered: parking_lot::RwLock<HashSet<u64>>,
     admission_lock: parking_lot::Mutex<()>,
 }
@@ -168,6 +169,23 @@ impl RoutingOccupancyState {
             .unwrap_or(0)
     }
 
+    /// Register a lock-free engine-reported advisory load handle for `worker_id`.
+    pub fn register_advisory_load(&self, worker_id: u64, handle: Arc<AtomicU64>) {
+        self.advisory_loads.insert(worker_id, handle);
+    }
+
+    /// Remove `worker_id`'s advisory load handle when the engine stops serving.
+    pub fn unregister_advisory_load(&self, worker_id: u64) {
+        self.advisory_loads.remove(&worker_id);
+    }
+
+    /// Read the latest engine-reported advisory load for `worker_id`, if registered.
+    pub fn advisory_load(&self, worker_id: u64) -> Option<u64> {
+        self.advisory_loads
+            .get(&worker_id)
+            .map(|handle| handle.load(Ordering::Relaxed))
+    }
+
     /// Reconcile discovery eligibility without discarding guard-owned accounting.
     pub(crate) fn retain(&self, worker_ids: &[u64]) {
         let _admission = self.admission_lock.lock();
@@ -235,7 +253,7 @@ impl Drop for OccupancyReservation {
 }
 
 /// Get or create the shared routing occupancy state for an endpoint.
-pub(crate) async fn get_or_create_routing_occupancy_state(
+pub async fn get_or_create_routing_occupancy_state(
     endpoint: &Endpoint,
 ) -> Arc<RoutingOccupancyState> {
     let drt = endpoint.drt();

@@ -9,6 +9,7 @@
 //! dispatch as external policies. Sequence tracking, eligibility, and admission remain in
 //! dynamo-kv-router.
 
+mod action_load;
 mod default;
 mod output_length;
 pub mod router_modes;
@@ -53,6 +54,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
     output_length::register(registry)?;
+    action_load::register(registry)?;
     Ok(())
 }
 

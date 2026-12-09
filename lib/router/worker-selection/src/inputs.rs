@@ -446,6 +446,8 @@ enum PickerRows<'a> {
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         // Keyed by worker ID; set only for a picker that declared ACTIVE_REQUESTS.
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+        // Keyed by worker ID; set only for a picker that declared ADVISORY_LOAD.
+        advisory_load: Option<&'a dyn Fn(WorkerId) -> Option<u64>>,
     },
 }
 
@@ -659,18 +661,33 @@ impl<'a> WorkerInputView<'a> {
         worker_ids: &'a [WorkerId],
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+        advisory_load: Option<&'a dyn Fn(WorkerId) -> Option<u64>>,
     ) -> Self {
         Self {
             rows: PickerRows::Hosted {
                 worker_ids,
                 rows,
                 active_requests,
+                advisory_load,
             },
             cache: None,
             load: None,
             resident_blocks: None,
             decode_progress: None,
         }
+    }
+
+    pub(crate) fn advisory_load_for_row(self, row: usize) -> Option<u64> {
+        let PickerRows::Hosted {
+            worker_ids,
+            advisory_load,
+            ..
+        } = self.rows
+        else {
+            return None;
+        };
+        let advisory_load = advisory_load?;
+        advisory_load(*worker_ids.get(row)?)
     }
 
     pub(crate) fn with_decode_progress(

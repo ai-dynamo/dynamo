@@ -16,7 +16,7 @@ pub mod error;
 pub mod network;
 pub use crate::routing_policy::{
     InstanceSelector, ModeSelectors, OccupancyReservation, OccupancySelection, RouteTarget,
-    RoutingOccupancyState,
+    RoutingOccupancyState, get_or_create_routing_occupancy_state,
 };
 pub use network::egress::addressed_router::{
     AddressedPushRouter, AddressedRequest, StreamingDispatch, attach_first_response_guard,

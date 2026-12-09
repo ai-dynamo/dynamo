@@ -20,6 +20,11 @@ pub trait InstanceSelector: Send + Sync {
     /// reserves the chosen instance.
     fn reads_active_requests(&self) -> bool;
 
+    /// Whether selection reads engine-reported advisory load handles from occupancy state.
+    fn reads_advisory_load(&self) -> bool {
+        false
+    }
+
     /// Pick one of `instance_ids`, which are ascending and non-empty. A preview must not
     /// advance any state, such as a rotation.
     fn select_instance(
@@ -28,6 +33,18 @@ pub trait InstanceSelector: Send + Sync {
         active_requests: &dyn Fn(u64) -> u64,
         preview: bool,
     ) -> Option<u64>;
+
+    /// Like [`Self::select_instance`], also supplying engine-reported advisory load readings.
+    fn select_instance_with_advisory(
+        &self,
+        instance_ids: &[u64],
+        active_requests: &dyn Fn(u64) -> u64,
+        advisory_load: &dyn Fn(u64) -> Option<u64>,
+        preview: bool,
+    ) -> Option<u64> {
+        let _ = advisory_load;
+        self.select_instance(instance_ids, active_requests, preview)
+    }
 }
 
 /// Builds a fresh selector for a routing mode, or `None` when it has none for that mode.

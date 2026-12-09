@@ -413,13 +413,13 @@ def resolve_router_mode(
         return "kv" if router_policy_config is not None else "round-robin"
     if (
         router_policy_config is not None
-        and router_mode != "kv"
+        and router_mode not in ("kv", "least-loaded")
         and router_mode in ROUTER_MODE_MAP
     ):
         raise ValueError(
             f"--router-mode {router_mode} and --router-policy-config are mutually "
             "exclusive: the policy file selects each role's policy. Remove "
-            "--router-mode, or name the type under worker_selection in the file"
+            "--router-mode, or use --router-mode kv or least-loaded with a policy file"
         )
     return router_mode
 
@@ -554,6 +554,12 @@ def build_router_config(
     # imply tuning that is never read. The frontend rejects a policy file with
     # any other mode, so nothing it was given is dropped here.
     kv_router_config = (
-        KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None
+        KvRouterConfig(**config.kv_router_kwargs())
+        if mode == RouterMode.KV
+        or (
+            mode == RouterMode.LeastLoaded
+            and getattr(config, "router_policy_config", None) is not None
+        )
+        else None
     )
     return RouterConfig(mode, kv_router_config, **router_kwargs)
