@@ -7,7 +7,6 @@
 
 use super::hint::{BookingHint, booking_hint};
 use super::*;
-use crate::AccountingAttribution;
 use crate::queue::BookingHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,8 +22,6 @@ struct ReservationBooking {
     prefill_load_hint: Option<PrefillLoadHint>,
     expected_output_tokens: Option<u32>,
     track_prefill_tokens: bool,
-    lora_name: Option<String>,
-    accounting_attribution: AccountingAttribution,
     /// Public block hashes to record into an approximate indexer once booked.
     routing_hashes: Option<Vec<LocalBlockHash>>,
     session_id: Option<String>,
@@ -250,8 +247,6 @@ impl SelectionCore {
                 prefill_load_hint: track_prefill_tokens.then_some(prefill_load_hint),
                 expected_output_tokens: pending.expected_output_tokens,
                 track_prefill_tokens,
-                lora_name: pending.lora_name.clone(),
-                accounting_attribution: pending.accounting_attribution,
                 routing_hashes: pending.routing_hashes.clone(),
                 session_id: pending.session_id.clone(),
                 replay: Some(Arc::clone(&pending)),
@@ -360,9 +355,6 @@ impl SelectionCore {
                 prefill_load_hint,
                 expected_output_tokens: req.expected_output_tokens,
                 track_prefill_tokens,
-                lora_name: req.prompt.lora_name,
-                // Explicit reservations carry only legacy routing identity, not runtime metadata.
-                accounting_attribution: AccountingAttribution::default(),
                 routing_hashes,
                 session_id: None,
                 replay: None,
@@ -388,8 +380,6 @@ impl SelectionCore {
             prefill_load_hint,
             expected_output_tokens,
             track_prefill_tokens,
-            lora_name,
-            accounting_attribution,
             routing_hashes,
             session_id,
             replay,
@@ -417,7 +407,6 @@ impl SelectionCore {
                 expected_output_tokens,
                 prefill_load_hint,
                 worker,
-                lora_name: accounting_attribution.accounting_name(lora_name),
             })?;
         // A replayed selection runs its partition's hint policies for the booked worker. A
         // failure returns while the booking handle is armed, so the booking is freed.

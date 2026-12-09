@@ -169,6 +169,17 @@ pub use aisim_core::replay::ForwardPassSnapshot;
 /// This abstracts the FPM publishing pipeline so mocker schedulers remain generic.
 pub trait FpmSink: Send + Sync {
     fn publish(&self, snapshot: ForwardPassSnapshot) -> anyhow::Result<()>;
+
+    /// Publish a snapshot with the id of the engine iteration it reports, for
+    /// an engine that numbers its iterations. A sink that has no use for the id
+    /// publishes the snapshot alone.
+    fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        _iteration_id: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.publish(snapshot)
+    }
 }
 
 /// Optional FPM sink used by schedulers.
@@ -186,6 +197,17 @@ impl FpmPublisher {
     pub fn publish(&self, snapshot: ForwardPassSnapshot) -> anyhow::Result<()> {
         if let Some(sink) = &self.sink {
             sink.publish(snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        iteration_id: Option<u64>,
+    ) -> anyhow::Result<()> {
+        if let Some(sink) = &self.sink {
+            sink.publish_with_iteration_id(snapshot, iteration_id)?;
         }
         Ok(())
     }

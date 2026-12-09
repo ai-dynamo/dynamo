@@ -5,20 +5,22 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dynamo_backend_common::{
-    CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, LLMEngineOutput,
-    MultimodalData, PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason,
-    TopLogprob, usage,
+    CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, KvHint, KvHintAction,
+    LLMEngineOutput, MultimodalData, PrefillResult, PreprocessedRequest, PromptTokensDetails,
+    StopReason, TopLogprob, usage,
 };
 use dynamo_frontend_protocols::worker::{preprocessed_mm_identifier, preprocessed_mm_routing_hash};
 use serde::Deserialize;
 
 use crate::client;
-use dynamo_sidecar_common::{json_to_struct_v14, struct_to_json_v14};
+use dynamo_backend_common::transport::v14::PromptField;
+use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 
 /// Payload names and peer, used only to name the source in codec errors.
 const PEER: &str = "vLLM";
 const KV_TRANSFER_PARAMS: &str = "kv_transfer_params";
 const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
+const KV_HINT_PAYLOAD: &str = "kv_hints action payload";
 use crate::proto as pb;
 
 const VLLM_LOGPROB_FLOOR: f64 = -9999.0;
@@ -27,7 +29,7 @@ const MM_HASHES_KEY: &str = "mm_hashes";
 const IMAGE_URL_KEY: &str = "image_url";
 const VIDEO_URL_KEY: &str = "video_url";
 const AUDIO_URL_KEY: &str = "audio_url";
-// Must match DYNAMO_CACHE_SALT_PREFIX in lib/kv-events/src/zmq_wire/extra_keys.rs.
+// Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
 
 const MAX_PREPROCESSED_MM_BYTES: usize = 16 * 1024 * 1024;
@@ -118,6 +120,14 @@ pub(crate) fn build_generate_request(
             )));
         }
     }
+
+    // As in the Python worker, the decode leg of a prefill handoff gets no hint.
+    let kv_hints = match mode {
+        DisaggregationMode::Aggregated | DisaggregationMode::Prefill => {
+            request.kv_hint.take().map(kv_hint_to_proto)
+        }
+        DisaggregationMode::Decode | DisaggregationMode::Encode => None,
+    };
 
     let has_raw_media = request_has_raw_media(&request);
     let has_preprocessed_media = request_has_preprocessed_media(&request);
@@ -293,8 +303,58 @@ pub(crate) fn build_generate_request(
         lora_name,
         watermarking: None,
         engine_reasoning_gate,
-        kv_hints: None,
+        kv_hints,
     })
+}
+
+/// Lowers the router's hint to vLLM's envelope. vLLM reads each action's
+/// payload by its type.
+///
+/// The payload travels as a `google.protobuf.Struct`, whose numbers are
+/// doubles, so an integer above 2^53, such as a 64-bit block hash, cannot pass
+/// exactly. A hint is advisory, so such an action is dropped and the request
+/// runs without it.
+// TODO(karenc): Once vllm-proto ships vllm-project/vllm#71018, send each
+// payload as `payload_json` so u64 values such as block hashes pass exactly,
+// and stop dropping actions.
+fn kv_hint_to_proto(hint: KvHint) -> pb::KvHintsEnvelope {
+    let KvHint {
+        protocol_version,
+        message_id,
+        actions,
+    } = hint;
+    let actions = actions
+        .into_iter()
+        .filter_map(|action| {
+            let KvHintAction {
+                action_id,
+                action_type,
+                action_version,
+                payload,
+            } = action;
+            let payload = serde_json::Value::Object(payload.into_iter().collect());
+            match json_to_struct_v14(payload, KV_HINT_PAYLOAD) {
+                Ok(payload) => Some(pb::KvHintAction {
+                    action_id,
+                    action_type,
+                    action_version,
+                    payload: Some(payload),
+                }),
+                Err(error) => {
+                    tracing::warn!(
+                        %message_id, %action_id, %action_type, %error,
+                        "Dropping a KV hint action that vLLM gRPC cannot carry exactly"
+                    );
+                    None
+                }
+            }
+        })
+        .collect();
+    pb::KvHintsEnvelope {
+        protocol_version,
+        message_id,
+        actions,
+    }
 }
 
 pub(crate) fn data_parallel_rank(
@@ -1733,6 +1793,26 @@ fn normalize_logprob(logprob: f32) -> f64 {
         f64::from(logprob).max(VLLM_LOGPROB_FLOOR)
     } else {
         VLLM_LOGPROB_FLOOR
+    }
+}
+
+/// Where `GenerateRequest` keeps the prompt's token ids: the `token_ids` arm of `prompt`
+/// (field 4), then `TokenIds.ids` (field 1).
+pub(crate) struct TokenIdsPrompt;
+
+impl PromptField for TokenIdsPrompt {
+    type Request = pb::GenerateRequest;
+    type Id = u32;
+    const PATH: &'static [u32] = &[4, 1];
+
+    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<u32>> {
+        match request.prompt.take() {
+            Some(pb::generate_request::Prompt::TokenIds(token_ids)) => Some(token_ids.ids),
+            other => {
+                request.prompt = other;
+                None
+            }
+        }
     }
 }
 

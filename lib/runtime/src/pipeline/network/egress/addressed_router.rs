@@ -55,7 +55,7 @@ use tracing::Instrument;
 /// Error reasons that must never be attached as the cause of a pre-stream
 /// failure, because migration classification walks the whole cause chain.
 ///
-/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/llm/src/migration.rs`.
+/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/router/host/src/migration.rs`.
 pub(crate) const MIGRATION_SENSITIVE_ERROR_REASONS: &[&str] = &[
     "request.cancelled",
     "request.deadline_exceeded",
@@ -130,7 +130,7 @@ fn is_worker_request_rejection(class: ErrorClass) -> bool {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    /// The semantic reason set is pinned by a cross-crate test in `lib/llm/src/migration.rs`.
+    /// The semantic reason set is pinned by a cross-crate test in `lib/router/host/src/migration.rs`.
     pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
         super::MIGRATION_SENSITIVE_ERROR_REASONS
     }
@@ -1282,7 +1282,7 @@ where
 
 // A router built without a dispatch does not call `generate` or
 // `generate_bidirectional` here: to save a boxed future per request, its
-// default dispatch (`TransportDispatch` in push_router.rs) calls what they
+// default dispatch (`TransportDispatch` in push_router/transport.rs) calls what they
 // forward to. Keep them forwarding only: logic added to them would not run
 // for those routers. The lifecycle hooks are the ones it calls.
 #[async_trait::async_trait]

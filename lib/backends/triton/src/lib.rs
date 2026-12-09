@@ -17,5 +17,5 @@ mod pooling;
 
 pub use discovery::connect;
 /// The transport types of [`TritonEngineOptions`].
-pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 pub use engine::TritonEngineOptions;

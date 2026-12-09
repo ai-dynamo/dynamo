@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::cache::LoRACache;
+use crate::config::env;
 use crate::huggingface::{self as hub, HfRepoSpec};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_types::service_config::ServiceConfigKey;
-use dynamo_runtime::config::environment_names::llm;
 use futures::StreamExt;
 use hf_hub::Cache;
 use object_store::{
@@ -353,7 +353,7 @@ impl S3LoRASource {
         let Ok(value) = std::env::var(name) else {
             return Ok(None);
         };
-        dynamo_runtime::config::parse_bool(&value)
+        dynamo_truthy::parse_bool(&value)
             .map(Some)
             .with_context(|| format!("{name} must be a boolean value"))
     }
@@ -370,12 +370,12 @@ impl S3LoRASource {
         let virtual_hosted_style =
             Self::config_bool_from_env("AWS_VIRTUAL_HOSTED_STYLE_REQUEST")?.unwrap_or_default();
         let tls_insecure =
-            Self::config_bool_from_env(llm::DYN_LORA_S3_TLS_INSECURE)?.unwrap_or_default();
+            Self::config_bool_from_env(env::DYN_LORA_S3_TLS_INSECURE)?.unwrap_or_default();
         if tls_insecure {
             tracing::warn!(
                 bucket,
                 "{} is set: S3 TLS certificate verification is disabled for LoRA downloads",
-                llm::DYN_LORA_S3_TLS_INSECURE
+                env::DYN_LORA_S3_TLS_INSECURE
             );
         }
         let mut builder = AmazonS3Builder::new()
@@ -788,7 +788,7 @@ mod tests {
                 secret_key: "test-secret-key".to_string(),
                 token: None,
             }));
-        temp_env::with_var(llm::DYN_LORA_S3_TLS_INSECURE, value, || {
+        temp_env::with_var(env::DYN_LORA_S3_TLS_INSECURE, value, || {
             S3LoRASource::build_s3_builder(
                 "bucket",
                 "us-east-1",
@@ -831,7 +831,7 @@ mod tests {
         let error = s3_builder_with_tls_insecure(Some("maybe")).unwrap_err();
 
         assert!(
-            error.to_string().contains(llm::DYN_LORA_S3_TLS_INSECURE),
+            error.to_string().contains(env::DYN_LORA_S3_TLS_INSECURE),
             "unexpected error: {error}"
         );
     }
