@@ -10201,6 +10201,21 @@ mod token_data_tests {
                 input
             );
         }
+
+        let mixed: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"user\0text"},
+                        {"role":"tool","tool_call_id":"c","content":"tool\0text"}]
+        }))
+        .unwrap();
+        let error = chat.preprocess_request(&mixed, None).await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::InvalidArgument)
+        );
+        assert!(format!("{error:#}").contains("NUL"));
     }
 
     #[test]

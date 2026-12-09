@@ -176,13 +176,23 @@ fn token_end(s: &str) -> Option<usize> {
 /// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
 pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> bool {
     fn escape(value: &mut serde_json::Value) -> bool {
-        if let serde_json::Value::String(text) = value
-            && text.contains('\0')
-        {
-            *text = text.replace('\\', r"\\").replace('\0', r"\u0000");
-            return true;
+        let serde_json::Value::String(text) = value else {
+            return false;
+        };
+        if !text.contains('\0') {
+            return false;
         }
-        false
+
+        let mut printable = String::with_capacity(text.len());
+        let mut start = 0;
+        for (at, matched) in text.match_indices(['\\', '\0']) {
+            printable.push_str(&text[start..at]);
+            printable.push_str(if matched == "\\" { r"\\" } else { r"\u0000" });
+            start = at + 1;
+        }
+        printable.push_str(&text[start..]);
+        *text = printable;
+        true
     }
 
     let Some(messages) = messages.as_array_mut() else {
