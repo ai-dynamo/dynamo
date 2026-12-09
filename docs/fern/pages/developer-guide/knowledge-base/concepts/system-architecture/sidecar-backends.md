@@ -5,9 +5,6 @@ title: Sidecar Backends
 subtitle: Run Dynamo beside a stock inference engine through its native gRPC API.
 ---
 
-> [!WARNING]
-> **Experimental.** Sidecar integration is under active development, so this page and the linked support notes may become stale. The sidecar path does not yet match every feature of the in-process backends.
-
 A Dynamo sidecar runs beside the inference engine process. It registers the
 engine with Dynamo discovery, forwards engine events into the Dynamo event
 plane, and serves requests from the Dynamo frontend by calling the engine's
@@ -53,16 +50,14 @@ native gRPC API.
 
 For engine-version requirements and launch examples, see [vLLM](../../modular-components/backends/vllm/sidecar.md), [SGLang](../../modular-components/backends/sglang/sidecar.md), and [TensorRT-LLM](../../modular-components/backends/tensorrt-llm/sidecar.md).
 
-## Design Goals
+### Protocol Versions
 
-- Keep the upstream engine's native serve path and argument surface.
-- Move toward public, versioned gRPC contracts with explicit backward
-  compatibility instead of importing private engine APIs.
-- Isolate Dynamo and engine dependencies in separate processes.
-- Attribute failures through engine-specific and Dynamo-specific logs and health
-  checks.
-- Reuse Dynamo's frontend, routing, planning, and disaggregated-serving
-  orchestration.
+Each sidecar talks to its engine through a public, versioned gRPC contract:
+[`vllm-proto`](https://crates.io/crates/vllm-proto) for vLLM,
+[`sglang-api-types`](https://crates.io/crates/sglang-api-types) for SGLang, and
+[`openengine`](https://crates.io/crates/openengine) for TensorRT-LLM. For the
+version each Dynamo and engine release speaks, see
+[Sidecar Protocol Versions](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ## Architecture
 
@@ -105,7 +100,7 @@ enforce `runAsNonRoot`.
 The sidecar image is published to NGC for each release, starting with 1.6.0:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>  # 1.6.0 or later
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>  # 1.6.0 or later
 ```
 
 To build it from source instead, run from the repository root with the
@@ -128,19 +123,24 @@ podTemplate:
   spec:
     initContainers:
     - name: runtime
-      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
+      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
       command: [dynamo-vllm-sidecar]
       args: [--grpc-endpoint, 127.0.0.1:30001]
       restartPolicy: Always
     containers:
     - name: main
-      image: vllm/vllm-openai:<version>
+      image: vllm/vllm-openai:<tag>
 ```
 
 For deployment examples, see the
 [SGLang guide](../../modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes),
 the [vLLM guide](../../modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
 and the [TensorRT-LLM guide](../../modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
+
+## Migrating from In-Process Backends
+
+To move an existing DynamoGraphDeployment from in-process workers to sidecars,
+see [Migrate to Sidecar Backends](../../../../kubernetes/model-deployment/migrate-to-sidecar-backends.md).
 
 ## Topologies
 

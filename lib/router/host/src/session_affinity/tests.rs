@@ -760,7 +760,7 @@ fn session_affinity_max_entries_comes_from_the_environment() {
 
     assert_eq!(
         super::max_entries_from(Err(VarError::NotPresent)).unwrap(),
-        65_536
+        131_072
     );
     assert_eq!(super::max_entries_from(Ok("2".into())).unwrap(), 2);
     for value in ["0", "-1", "abc"] {
