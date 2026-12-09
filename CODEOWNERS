@@ -765,7 +765,6 @@ requirements.txt                                                                
 /lib/frontend/preprocessor/src/media/rdma.rs                                                            @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-router-codeowners
 /lib/frontend/protocols/src/openai/images.rs                                                            @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /lib/frontend/protocols/src/openai/videos.rs                                                            @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-diffusion-codeowners
-/lib/router/host/src/prefill_router/query.rs                                                            @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-epp-codeowners
 /lib/sidecar/testkit/tests/support/sglang.rs                                                            @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /tests/fault_tolerance/cancellation/utils.py                                                            @ai-dynamo/dynamo-fault-tolerance-codeowners @ai-dynamo/dynamo-observability-codeowners
 /tests/serve/multimodal_profiles/vllm_xpu.py                                                            @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-xpu-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
@@ -838,6 +837,7 @@ requirements.txt                                                                
 /components/src/dynamo/vllm/instrumented_scheduler.py                                                   @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/vllm/kv_connector_protocols.py                                                   @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/frontend/llm/src/frontend_input/engine_config.rs                                                   @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-epp-codeowners
+/lib/router/host/src/prefill_router/schedule_tests.rs                                                   @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-epp-codeowners
 /components/src/dynamo/profiler/utils/dgdr_validate.py                                                  @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /docs/fern/pages/blog/2026/agentic-harness-support.mdx                                                  @ai-dynamo/dynamo-docs-codeowners @ai-dynamo/dynamo-agents-codeowners
 /lib/frontend/llm/src/frontend_input/busy_threshold.rs                                                  @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-kv-memory-codeowners @ai-dynamo/dynamo-epp-codeowners

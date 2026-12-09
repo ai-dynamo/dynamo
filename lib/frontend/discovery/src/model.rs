@@ -3195,16 +3195,17 @@ mod tests {
     /// router-host test provider's copy.
     #[tokio::test]
     async fn kv_prefill_target_activates_through_model_manager() {
+        use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
         use dynamo_kv_router::config::KvRouterConfig;
         use dynamo_model_card::router_config::RouterConfig;
         use dynamo_router_host::PrefillRouter;
         use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::stage_router::StageRouter;
         use dynamo_router_host::worker_set_target::{CommittedWorkerSetTarget, WorkerSetTarget};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_runtime::pipeline::RouterMode;
         use dynamo_runtime::pipeline::network::Ingress;
         use dynamo_runtime::{DistributedRuntime, Runtime};
-        use dynamo_scheduler::host::RoutingConstraints;
 
         let runtime = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
@@ -3291,39 +3292,38 @@ mod tests {
         .expect("committed KV prefill target must become active");
 
         // Only the KV path books the worker and reports a DP rank; a non-KV
-        // hop returns an untracked reservation with no rank. The KV router
-        // sees the worker once its runtime config arrives.
-        let reservation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // hop's plan has no rank. The KV router sees the worker once its
+        // runtime config arrives.
+        let request = dynamo_runtime::pipeline::SingleIn::new(
+            PreprocessedRequest::builder()
+                .model("test".to_string())
+                .token_ids(vec![1; 128])
+                .stop_conditions(Default::default())
+                .sampling_options(Default::default())
+                .output_options(Default::default())
+                .build()
+                .unwrap(),
+        );
+        let route = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                match prefill
-                    .reserve_prefill_worker(
-                        "kv-prefill",
-                        &[1; 128],
-                        None,
-                        None,
-                        None,
-                        0.0,
-                        0,
-                        None,
-                        None,
-                        RoutingConstraints::default(),
-                    )
-                    .await
+                if let Ok(plan) = prefill.schedule(&request).await
+                    && let Some(route) = plan.into_route()
                 {
-                    Ok(reservation) => break reservation,
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    break route;
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("the KV router must see the prefill worker");
-        assert_eq!(reservation.worker_id(), worker_id);
+        let target = route.target();
+        assert_eq!(target.worker_id, worker_id);
         assert_eq!(
-            reservation.dp_rank(),
+            target.dp_rank,
             Some(0),
             "the selected KV mode must build a KvRouter through the model manager"
         );
-        reservation.release().await.unwrap();
+        route.abort(None).await;
         prefill.set_target(None);
     }
 
