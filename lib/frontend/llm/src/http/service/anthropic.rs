@@ -867,7 +867,7 @@ async fn anthropic_messages(
         // before the first event maps to its HTTP status instead of arriving
         // as an SSE error frame behind an HTTP 200.
         let engine_stream = super::openai::until_client_disconnects(
-            super::openai::check_for_backend_error_info(
+            super::openai::check_chat_stream_for_backend_error_info(
                 engine_stream,
                 state.streaming_backend_error_check(),
             ),
@@ -1069,6 +1069,11 @@ async fn anthropic_messages(
         );
 
         inflight_guard.mark_ok();
+        // If the engine context was killed (client disconnect), the response was
+        // assembled but never delivered. Override to cancelled.
+        if ctx.is_killed() {
+            inflight_guard.mark_error(ErrorType::Cancelled);
+        }
 
         Ok(Json(response).into_response())
     }
@@ -1577,11 +1582,12 @@ fn anthropic_error_unrecorded(status: StatusCode, error_type: &str, message: &st
         .into_response()
 }
 
-/// Returns the Anthropic error for a request the readiness gate rejects.
+/// Returns the Anthropic error for a request rejected before its route runs,
+/// such as by the readiness gate or the zstd wire limit.
 ///
-/// The gate runs outside `anthropic_error_middleware`, so this adds the same
+/// Those layers run outside `anthropic_error_middleware`, so this adds the same
 /// `request-id` header and body field. The caller has already recorded the failure.
-pub(crate) fn readiness_rejection_response(
+pub(crate) fn pre_route_rejection_response(
     headers: &HeaderMap,
     status: StatusCode,
     message: &str,

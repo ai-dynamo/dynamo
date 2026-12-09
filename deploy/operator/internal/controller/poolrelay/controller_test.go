@@ -750,8 +750,14 @@ func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
 
 			t.Log("With the block, the operator owns the name and refuses a hand-set value, also one that the block leaves unset")
 			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
-			if _, _, err := render(relay, []string{"green-runtime"}); err == nil || !strings.Contains(err.Error(), "env "+name+" is reserved") {
-				t.Fatalf("hand-set %s next to the block was not refused as reserved: %v", name, err)
+			if _, _, err := render(relay, []string{"green-runtime"}); !errors.Is(err, errRegistrationEnvConflict) || !strings.Contains(err.Error(), "env "+name+" is reserved") {
+				t.Fatalf("hand-set %s next to the block was not refused as a registration conflict: %v", name, err)
+			}
+
+			t.Log("Next to another problem, the error is that problem, so the Relay is withdrawn as for any invalid spec")
+			relay.Spec.PodTemplate.Labels = map[string]string{"app.kubernetes.io/name": "other"}
+			if _, _, err := render(relay, []string{"green-runtime"}); err == nil || errors.Is(err, errRegistrationEnvConflict) {
+				t.Fatalf("a reserved label next to hand-set %s was reported as a registration conflict: %v", name, err)
 			}
 		})
 	}
@@ -807,6 +813,117 @@ func TestRegisteringChangesTheConnectionRevision(t *testing.T) {
 	}
 	if connectionRevision(t, registered) == connectionRevision(t, plain) {
 		t.Fatal("registering did not change the connection revision")
+	}
+}
+
+func TestARegistrationSettingLeftInThePodTemplateKeepsTheRelay(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		v1alpha1.AddToScheme, v1beta1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, rbacv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := types.NamespacedName{Namespace: "inference", Name: "green"}
+	relay := &v1alpha1.DynamoPoolRelay{
+		Name: key.Name, Namespace: key.Namespace, UID: "relay-uid", Generation: 1,
+		Spec: relaySpec("east"),
+	}
+	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: "http://hand-set:8080/"}}
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: key.Name, Namespace: key.Namespace,
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
+		}},
+		Status: v1beta1.DynamoGraphDeploymentStatus{Components: map[string]v1beta1.ComponentReplicaStatus{
+			"decode": {RuntimeNamespace: "green-runtime"},
+		}},
+	}
+	childKey := types.NamespacedName{Namespace: key.Namespace, Name: multicluster.PoolRelayServiceName(key.Name)}
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(relay, dgd, &appsv1.Deployment{}).
+		WithObjects(relay, dgd).Build()
+	r := &reconciler{Client: apiClient, scheme: scheme}
+
+	t.Log("Publish a Relay that registers through a setting in its podTemplate")
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var service corev1.Service
+	if err := apiClient.Get(ctx, childKey, &service); err != nil {
+		t.Fatal(err)
+	}
+	var deployment appsv1.Deployment
+	if err := apiClient.Get(ctx, childKey, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	published := relay.Status.DeepCopy()
+
+	t.Log("Add the block in an edit that leaves the setting in the podTemplate")
+	relay.Generation = 2
+	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
+	if err := apiClient.Update(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("The Relay keeps running as last published, and its status reports the conflict")
+	var keptService corev1.Service
+	if err := apiClient.Get(ctx, childKey, &keptService); err != nil {
+		t.Fatalf("the conflict withdrew the Relay Service: %v", err)
+	}
+	var keptDeployment appsv1.Deployment
+	if err := apiClient.Get(ctx, childKey, &keptDeployment); err != nil {
+		t.Fatalf("the conflict withdrew the Relay Deployment: %v", err)
+	}
+	if !reflect.DeepEqual(service, keptService) || !reflect.DeepEqual(deployment, keptDeployment) {
+		t.Fatal("the conflict changed the published Relay")
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	condition := meta.FindStatusCondition(relay.Status.Conditions, "Ready")
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "InvalidConfiguration" ||
+		condition.ObservedGeneration != 2 || !strings.Contains(condition.Message, "env DYN_RELAY_GLOBAL_DISCOVERY_URL is reserved") {
+		t.Fatalf("the conflict was not reported: %+v", relay.Status)
+	}
+	if relay.Status.ObservedGeneration != published.ObservedGeneration || relay.Status.Endpoint != published.Endpoint ||
+		relay.Status.AvailableReplicas != published.AvailableReplicas {
+		t.Fatalf("the conflict changed the published status: before=%+v after=%+v", *published, relay.Status)
+	}
+
+	t.Log("Removing the setting registers the pool with the block's settings")
+	relay.Generation = 3
+	relay.Spec.PodTemplate.Spec.Containers[0].Env = nil
+	if err := apiClient.Update(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiClient.Get(ctx, childKey, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
+		"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
+		"DYN_RELAY_ROUTING_POOL_REGION":  "us-east-1",
+	}
+	if got := registrationEnvOf(t, &deployment); !maps.Equal(got, want) {
+		t.Fatalf("the Relay registers with %v, want %v", got, want)
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	if relay.Status.ObservedGeneration != 3 {
+		t.Fatalf("the generation without the conflict was not observed: %+v", relay.Status)
 	}
 }
 

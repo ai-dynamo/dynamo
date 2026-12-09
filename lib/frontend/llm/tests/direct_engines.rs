@@ -14,26 +14,34 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
+use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
 use dynamo_backend_common::{
-    BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk,
+    BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
+    LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
+    WorkerConfig, chunk,
 };
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
-use dynamo_discovery::{ModelManager, ModelWatcher};
+use dynamo_discovery::{ModelManager, ModelManagerError, ModelWatcher};
+use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::Metrics;
+use dynamo_model_card::endpoint_type::EndpointType;
 use dynamo_model_card::router_config::RouterConfig;
+use dynamo_runtime::config::environment_names::runtime::DYN_RUNTIME_INHIBITED_DURATION_SECS;
 use dynamo_runtime::discovery::DiscoveryQuery;
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::namespace::NamespaceFilter;
-use dynamo_runtime::pipeline::Context;
+use dynamo_runtime::pipeline::{
+    AsyncEngineContextProvider, Context, ManyIn, ManyOut, RequestStream, ResponseStream,
+};
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
-use dynamo_runtime::{DistributedRuntime, Runtime};
+use dynamo_runtime::{CancellationToken, DistributedRuntime, Runtime};
 use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::Message;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -239,7 +247,7 @@ impl Frontend {
                 hold_next: factory_hold_next.clone(),
                 held: factory_held.clone(),
             });
-            futures::future::ready(Ok((engine, config.clone()))).boxed()
+            futures::future::ready(Ok((EngineKind::Llm(engine), config.clone()))).boxed()
         });
         let specs = [A, B]
             .map(|url| DirectEngineSpec {
@@ -590,4 +598,331 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     .expect("the router must score the blocks `A` published");
     assert_eq!(a.cached_tokens.load(Ordering::SeqCst), blocks * BLOCK_SIZE);
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
+}
+
+struct EchoPolicy;
+
+#[async_trait]
+impl ActionEngine for EchoPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        let context = frames.context();
+        let (frames, _) = frames.into_parts();
+        let frames = frames.take().expect("a session's frames are taken once");
+        Ok(ResponseStream::new(
+            Box::pin(frames.map(ActionResponse::from_data)),
+            context,
+        ))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+struct RefusingPolicy {
+    refusal: ErrorType,
+    sessions: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ActionEngine for RefusingPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        _frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        Err(error(self.refusal, "policy refused the session"))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+/// Host the policy `policy` builds for each of `urls`, and watch them as the frontend
+/// does: the watcher builds a policy's router from its card, and the router's final hop
+/// is the direct dispatch registered for action frames.
+async fn watch_hosted_policies(
+    namespace: &str,
+    urls: &[&str],
+    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+) -> (DistributedRuntime, Arc<ModelManager>) {
+    let manager = Arc::new(ModelManager::new());
+    let drt = watch_hosted_policies_in(manager.clone(), namespace, urls, policy).await;
+    (drt, manager)
+}
+
+/// [`watch_hosted_policies`] into a catalog the caller owns, such as an HTTP service's.
+async fn watch_hosted_policies_in(
+    manager: Arc<ModelManager>,
+    namespace: &str,
+    urls: &[&str],
+    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+) -> DistributedRuntime {
+    let runtime = Runtime::from_current().unwrap();
+    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let config = WorkerConfig {
+        namespace: namespace.to_string(),
+        ..WorkerConfig::default()
+    };
+    let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
+        let engine = EngineKind::Action(policy(&spec.url));
+        futures::future::ready(Ok((engine, config.clone()))).boxed()
+    });
+    let specs = urls
+        .iter()
+        .map(|url| DirectEngineSpec {
+            url: url.to_string(),
+        })
+        .collect();
+    serve_direct_engines_with_shutdown_drain(&drt, specs, factory, SHUTDOWN_DRAIN)
+        .await
+        .unwrap();
+
+    let watcher = Arc::new(ModelWatcher::new(
+        drt.clone(),
+        manager,
+        RouterConfig::default(),
+        0,
+        None,
+        None,
+        None,
+        Arc::new(Metrics::new()),
+    ));
+    let filter = NamespaceFilter::Exact(namespace.to_string());
+    let models = drt
+        .discovery()
+        .list_and_watch(filter.model_query(), Some(drt.primary_token()))
+        .await
+        .unwrap();
+    tokio::spawn(watcher.clone().watch(models, filter));
+    drt
+}
+
+/// Open a session with the one policy registered, the way the frontend does, and send
+/// it `frames`. `None` until discovery has the policy.
+async fn open_policy_session(
+    manager: &ModelManager,
+    frames: Vec<ActionFrame>,
+) -> Option<Result<ManyOut<ActionResponse>, dynamo_runtime::pipeline::Error>> {
+    let policy = match manager.select_action_engine(None) {
+        Ok(policy) => policy,
+        Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(frames))));
+    Some(policy.generate(input).await)
+}
+
+#[tokio::test]
+async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
+    let (drt, manager) =
+        watch_hosted_policies("direct-action-policy", &[A], |_| Arc::new(EchoPolicy)).await;
+
+    let frames = vec![
+        ActionFrame::binary(vec![0xc1, 0xff]),
+        ActionFrame::text("observation"),
+    ];
+    // The policy's card and its endpoint instance reach the catalog and the router
+    // separately, so wait for both.
+    let session = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match open_policy_session(&manager, frames.clone()).await {
+                Some(Ok(session)) => break session,
+                // The router's own error for "not yet" has no type to match.
+                Some(Err(error)) => assert!(
+                    error.to_string().contains("no instances available"),
+                    "{error}"
+                ),
+                None => {}
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hosted policy must be served");
+    let echoed: Vec<ActionFrame> = session
+        .map(|response| response.0.data.expect("an echoed frame"))
+        .collect()
+        .await;
+    assert_eq!(echoed, frames);
+    drt.shutdown();
+}
+
+/// An OpenPI client reaches a hosted policy end to end: the WebSocket route, the router
+/// the watcher builds from the policy's card, and the direct dispatch.
+#[tokio::test]
+async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = HttpService::builder().port(port).build().unwrap();
+    // The frontend enables the route when a policy's card is added.
+    service
+        .enable_model_endpoint(EndpointType::Actions, true)
+        .unwrap();
+    let manager = service.state().manager_clone();
+    let drt = watch_hosted_policies_in(manager, "direct-openpi-route", &[A], |_| {
+        Arc::new(EchoPolicy)
+    })
+    .await;
+    let shutdown = CancellationToken::new();
+    let server = service
+        .spawn_with_listener(shutdown.clone(), listener)
+        .await;
+
+    let url = format!("ws://127.0.0.1:{port}/v1/realtime/robot/openpi");
+    let observation = vec![0x81, 0xa1, b'k', 0x01];
+    // Until the service is ready and the router has the policy's card and its instance,
+    // the route refuses the upgrade or answers with an error and a Close.
+    let echoed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok((mut socket, _)) = tokio_tungstenite::connect_async(&url).await
+                && socket
+                    .send(Message::Binary(observation.clone().into()))
+                    .await
+                    .is_ok()
+                && let Some(Ok(Message::Binary(echoed))) = socket.next().await
+            {
+                break echoed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the route must reach the hosted policy");
+    assert_eq!(echoed.as_ref(), observation);
+
+    shutdown.cancel();
+    drt.shutdown();
+    let _ = server.await;
+}
+
+/// How many of `sessions` further sessions the router sends to a policy that fails to
+/// open every session with `refusal`, once it has sent it one. A second policy serves
+/// the same model and echoes, so round-robin alternates between the two unless the
+/// router passes the refusing one over.
+async fn sessions_sent_to_a_refusing_policy(
+    namespace: &str,
+    refusal: BackendError,
+    sessions: usize,
+) -> usize {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = sent.clone();
+    let (drt, manager) = watch_hosted_policies(namespace, &[A, B], move |url| {
+        if url == A {
+            Arc::new(RefusingPolicy {
+                refusal: ErrorType::Backend(refusal),
+                sessions: counter.clone(),
+            })
+        } else {
+            Arc::new(EchoPolicy)
+        }
+    })
+    .await;
+
+    // Until the router has sent a session to each policy.
+    let mut echoed = false;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sent.load(Ordering::SeqCst) == 0 || !echoed {
+            if let Some(Ok(_)) = open_policy_session(&manager, Vec::new()).await {
+                echoed = true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the router must reach both policies");
+
+    let before = sent.load(Ordering::SeqCst);
+    for _ in 0..sessions {
+        let _ = open_policy_session(&manager, Vec::new()).await;
+    }
+    drt.shutdown();
+    sent.load(Ordering::SeqCst) - before
+}
+
+/// How long the router keeps a worker it reports down out of routing comes from
+/// `DYN_RUNTIME_INHIBITED_DURATION_SECS`, which a process reads once and which `0` turns
+/// off. Run the test `name` again in a process that sets it, so that the test does not
+/// depend on what its runner exports. Returns whether this call was that parent.
+async fn in_a_process_that_inhibits(name: &str) -> bool {
+    const CHILD: &str = "DYNAMO_DIRECT_ENGINES_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            .env(DYN_RUNTIME_INHIBITED_DURATION_SECS, "60")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the test's subprocess must finish")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "the subprocess must run the selected test: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    true
+}
+
+/// The router's own reaction to what the direct dispatch reports for a session a policy
+/// fails to open. A connection timeout is the policy being down: the router sends it no
+/// further session while it is inhibited.
+#[tokio::test]
+async fn the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session() {
+    if in_a_process_that_inhibits(
+        "the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session",
+    )
+    .await
+    {
+        return;
+    }
+    let sent = sessions_sent_to_a_refusing_policy(
+        "direct-action-timeout",
+        BackendError::ConnectionTimeout,
+        8,
+    )
+    .await;
+    assert_eq!(sent, 0);
+}
+
+/// A cancelled session is not the policy being down: the router keeps it in rotation.
+#[tokio::test]
+async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_session() {
+    let sent =
+        sessions_sent_to_a_refusing_policy("direct-action-cancelled", BackendError::Cancelled, 8)
+            .await;
+    assert!(sent > 0, "the policy must stay in rotation");
 }

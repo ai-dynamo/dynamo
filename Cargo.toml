@@ -22,6 +22,7 @@ members = [
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
+    "lib/ft-controller",
     "lib/router/kv-hashing",
     "lib/mocker",
     "lib/mocker/engine",
@@ -49,6 +50,7 @@ members = [
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
+    "lib/backends/robot-policy",
     "lib/backends/vllm",
     "lib/backends/trtllm",
     "lib/backends/lpx",
@@ -98,7 +100,7 @@ dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.9.0
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.9.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.9.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
-aisim-core = { version = "=0.15.0-dev.202611230000000114" }
+aisim-core = { version = "=0.15.0-dev.202612010000000115" }
 
 # Local crates
 dynamo-runtime = { path = "lib/runtime", version = "1.9.0" }
@@ -112,7 +114,7 @@ dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
 dynamo-tokenizers = { version = "=4.3.2" }
-dynamo-renderer = { version = "=10.7.1" }
+dynamo-renderer = { version = "=11.0.1" }
 dynamo-tokens = { path = "lib/tokens", version = "1.9.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.9.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.9.0" }
@@ -146,14 +148,14 @@ dynamo-scheduler = { path = "lib/router/scheduler", version = "1.9.0" }
 dynamo-session-affinity = { path = "lib/router/session-affinity", version = "1.9.0" }
 dynamo-slot-tracker = { path = "lib/router/slot-tracker", version = "1.9.0" }
 dynamo-worker-selection = { path = "lib/router/worker-selection", version = "1.9.0" }
-dynamo-protocols = { version = "=10.0.2" }
+dynamo-protocols = { version = "=11.1.0" }
 dynamo-decisions = { version = "=0.1.2", features = ["utoipa"] }
-dynamo-parsers = { version = "=11.0.16" }
+dynamo-parsers = { version = "=12.0.2" }
 
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.10.13" }
+dynamo-parsers-v2 = { version = "=0.10.17" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.9.0" }
 dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.9.0" }
@@ -216,6 +218,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "stream",
     "rustls-tls",
 ] }
+rmp = "0.8"
 rmp-serde = { version = "1" }
 serde_bytes = { version = "0.11" }
 seqlock = { version = "0.2.0" }

@@ -313,6 +313,7 @@ areas:
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
   path_globs:
+  - lib/ft-controller/
   - tests/fault_tolerance/
   - tests/fault_tolerance/cancellation/
   - tests/fault_tolerance/deploy/
@@ -1316,6 +1317,10 @@ shared:
 - glob: lib/sidecar/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/robot-policy/
+  owners:
+  - frontend
   - sidecar
 - glob: lib/backends/sglang/
   owners:

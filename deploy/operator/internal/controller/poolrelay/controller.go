@@ -56,6 +56,11 @@ const (
 
 var errOwnershipConflict = errors.New("Relay resource ownership conflict")
 
+// errRegistrationEnvConflict marks a podTemplate whose only problem is a
+// registration setting that globalDiscovery owns. Reconcile keeps the running
+// Relay for it, so a setting left over from before the block stops no pool.
+var errRegistrationEnvConflict = errors.New("remove it from the podTemplate; until then, the operator leaves the Relay's resources as they are")
+
 type reconciler struct {
 	client.Client
 	scheme *runtime.Scheme
@@ -143,21 +148,15 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 
 	// Preserve the last published resources until every worker binding exists.
 	if !complete {
-		before := relay.DeepCopy()
-		meta.SetStatusCondition(&relay.Status.Conditions, metav1.Condition{
-			Type: "Ready", Status: metav1.ConditionUnknown, Reason: "RuntimeNamespacePending",
-			Message: "Waiting for published worker runtime namespaces", ObservedGeneration: relay.Generation,
-		})
-		var statusErr error
-		if !equality.Semantic.DeepEqual(before.Status, relay.Status) {
-			statusErr = r.Status().Update(ctx, &relay)
-		}
-
-		// Existing pool Services remain exportable while new worker bindings are pending.
-		return ctrl.Result{}, errors.Join(statusErr, r.reconcileExports(ctx, &relay, &dgd))
+		return ctrl.Result{}, r.keepPublished(ctx, &relay, &dgd, metav1.ConditionUnknown, "RuntimeNamespacePending", "Waiting for published worker runtime namespaces")
 	}
 
+	// An invalid spec withdraws the Relay, except for a registration setting left
+	// in the podTemplate when globalDiscovery is added: that keeps the Relay running.
 	resources, desiredDeployment, err := render(&relay, namespaces)
+	if errors.Is(err, errRegistrationEnvConflict) {
+		return ctrl.Result{}, r.keepPublished(ctx, &relay, &dgd, metav1.ConditionFalse, "InvalidConfiguration", err.Error())
+	}
 	if err != nil {
 		return r.withdraw(ctx, &relay, "InvalidConfiguration", err.Error())
 	}
@@ -211,6 +210,28 @@ func (r *reconciler) publish(
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+// keepPublished leaves the Relay's resources as the last publish made them, and
+// reports why in the Ready condition without advancing observedGeneration.
+func (r *reconciler) keepPublished(
+	ctx context.Context,
+	relay *v1alpha1.DynamoPoolRelay,
+	dgd *v1beta1.DynamoGraphDeployment,
+	status metav1.ConditionStatus,
+	reason, message string,
+) error {
+	before := relay.DeepCopy()
+	meta.SetStatusCondition(&relay.Status.Conditions, metav1.Condition{
+		Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: relay.Generation,
+	})
+	var statusErr error
+	if !equality.Semantic.DeepEqual(before.Status, relay.Status) {
+		statusErr = r.Status().Update(ctx, relay)
+	}
+
+	// The pool's existing Services remain exportable while the Relay keeps them.
+	return errors.Join(statusErr, r.reconcileExports(ctx, relay, dgd))
 }
 
 // withdraw removes the publication endpoint before reporting an unresolved source.
@@ -500,14 +521,6 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 	} {
 		reserved[name] = true
 	}
-
-	// Registration names are reserved only with a globalDiscovery block, so a
-	// relay that sets them by hand keeps working.
-	if relay.Spec.GlobalDiscovery != nil {
-		for _, name := range registrationEnvNames {
-			reserved[name] = true
-		}
-	}
 	mainIndex, userEnv, err := validateRelayPodTemplate(podTemplate, reserved)
 	if err != nil {
 		return nil, nil, err
@@ -587,6 +600,17 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 		Strategy: appsv1.DeploymentStrategy{Type: appsv1.RollingUpdateDeploymentStrategyType, RollingUpdate: &appsv1.RollingUpdateDeployment{MaxUnavailable: new(intstr.FromInt32(0)), MaxSurge: new(intstr.FromInt32(1))}},
 		Template: *podTemplate,
 	}}
+
+	// With globalDiscovery, the operator owns the registration names; without it,
+	// a relay may set them by hand. This check comes last, so that its error means
+	// the spec has no other problem.
+	if relay.Spec.GlobalDiscovery != nil {
+		for _, item := range userEnv {
+			if slices.Contains(registrationEnvNames, item.Name) {
+				return nil, nil, fmt.Errorf("env %s is reserved for the Relay controller while globalDiscovery is set: %w", item.Name, errRegistrationEnvConflict)
+			}
+		}
+	}
 	return []client.Object{serviceAccount, role, binding, configMap, service}, deployment, nil
 }
 

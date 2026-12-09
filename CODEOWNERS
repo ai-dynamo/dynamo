@@ -273,6 +273,9 @@
 /dev/docker-observability.yml                                                                           @ai-dynamo/dynamo-observability-codeowners
 /dev/docker-observability-xpu.yml                                                                       @ai-dynamo/dynamo-observability-codeowners
 
+# === fault-tolerance  (@ai-dynamo/dynamo-fault-tolerance-codeowners) ===
+/lib/ft-controller/                                                                                     @ai-dynamo/dynamo-fault-tolerance-codeowners
+
 # === ops  (@ai-dynamo/dynamo-ops-codeowners) ===
 /.cargo/                                                                                                @ai-dynamo/dynamo-ops-codeowners
 /.github/                                                                                               @ai-dynamo/dynamo-ops-codeowners
@@ -647,6 +650,7 @@ requirements.txt                                                                
 /tests/serve/test_vllm.py                                                                               @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
 /.ai/metrics-guidelines.md                                                                              @ai-dynamo/dynamo-process-codeowners @ai-dynamo/dynamo-observability-codeowners
 /deploy/operator/Dockerfile                                                                             @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-ops-codeowners
+/lib/backends/robot-policy/                                                                             @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/metrics/src/request.rs                                                                             @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-observability-codeowners
 /lib/mocker/servers/sglang/                                                                             @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/mocker/servers/triton/                                                                             @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-triton-codeowners @ai-dynamo/dynamo-sidecar-codeowners
