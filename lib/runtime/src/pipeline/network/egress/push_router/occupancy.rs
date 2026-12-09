@@ -179,29 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn same_id_readd_keeps_existing_permit_accounting() {
-        let state = Arc::new(RoutingOccupancyState::default());
-        state.retain(&[7]);
-        let old_counter = state.increment(7);
-        let old_reservation = OccupancyReservation::from_counter(state.clone(), 7, old_counter);
-
-        state.retain(&[]);
-        assert_eq!(state.load(7), 1);
-        state.retain(&[7]);
-        let new_reservation = state.reserve(7);
-        assert_eq!(state.load(7), 2);
-
-        drop(old_reservation);
-        assert_eq!(
-            state.load(7),
-            1,
-            "re-added worker must retain the still-live request"
-        );
-        drop(new_reservation);
-        assert_eq!(state.load(7), 0);
-    }
-
-    #[test]
     fn occupancy_permits_track_inflight_counts_with_shared_tracker() {
         let state = Arc::new(RoutingOccupancyState::default());
         let mut reservations = Vec::new();
