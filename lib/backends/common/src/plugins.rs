@@ -47,9 +47,11 @@ pub mod host;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use dynamo_runtime::DistributedRuntime;
 use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 // What a plugin's factory builds and returns.
 pub use crate::engine::{LLMEngine, RawEngine};
@@ -108,8 +110,31 @@ impl EngineTarget {
     }
 }
 
-/// What a factory returns: the engine and the worker configuration to host it with.
-pub type EngineBuild = Result<(EngineKind, WorkerConfig), DynamoError>;
+/// What a factory builds for one target.
+#[non_exhaustive]
+pub enum EngineBuild {
+    /// The engines the target serves, each with the worker configuration to host it with. Most
+    /// engine types build one ([`EngineBuild::one`]); one that serves several models behind one
+    /// address builds one per model. The direct host serves exactly one per target.
+    Engines(Vec<(EngineKind, WorkerConfig)>),
+    /// The target serves nothing itself, such as a follower node of a multi-node engine: the
+    /// host runs the task until shutdown instead. The direct host refuses it.
+    Node(NodeTask),
+}
+
+impl EngineBuild {
+    /// One engine and the worker configuration to host it with.
+    pub fn one(engine: EngineKind, config: WorkerConfig) -> Self {
+        Self::Engines(vec![(engine, config)])
+    }
+}
+
+/// The work a node that serves no engine runs until `shutdown` is cancelled, given the host's
+/// runtime.
+pub type NodeTask = Box<
+    dyn FnOnce(DistributedRuntime, CancellationToken) -> BoxFuture<'static, Result<(), DynamoError>>
+        + Send,
+>;
 
 /// Builds the engine that talks to one target, usually by asking the engine what it is.
 ///
@@ -119,7 +144,8 @@ pub type EngineBuild = Result<(EngineKind, WorkerConfig), DynamoError>;
 /// - The sidecar host calls it once, and an error ends the process. A shutdown signal during
 ///   startup drops the future at its current await. So it must be cancel-safe: dropping the
 ///   future must release what it started.
-pub type EngineFactory = Arc<dyn Fn(EngineTarget) -> BoxFuture<'static, EngineBuild> + Send + Sync>;
+pub type EngineFactory =
+    Arc<dyn Fn(EngineTarget) -> BoxFuture<'static, Result<EngineBuild, DynamoError>> + Send + Sync>;
 
 /// Parses one engine type's parameters and creates its factory. Called once per host, at startup.
 pub type EngineProvider =

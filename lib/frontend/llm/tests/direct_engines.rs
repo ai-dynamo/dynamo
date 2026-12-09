@@ -17,7 +17,7 @@ use dynamo_backend_common::direct::{
 use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
 use dynamo_backend_common::plugins::{
-    EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
+    EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
 };
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
@@ -260,7 +260,11 @@ impl Frontend {
                             hold_next: hold_next.clone(),
                             held: held.clone(),
                         });
-                        futures::future::ready(Ok((EngineKind::Llm(engine), target.worker))).boxed()
+                        futures::future::ready(Ok(EngineBuild::one(
+                            EngineKind::Llm(engine),
+                            target.worker,
+                        )))
+                        .boxed()
                     });
                     Ok(factory)
                 }),

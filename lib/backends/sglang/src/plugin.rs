@@ -43,7 +43,7 @@ fn engine_factory() -> EngineFactory {
             options.bootstrap_host_fallback = BootstrapHostFallback::EndpointHost;
             options.worker = target.worker;
             let (engine, config) = SglangEngine::connect(options).await?;
-            Ok((EngineKind::Llm(Arc::new(engine)), config))
+            Ok(EngineBuild::one(EngineKind::Llm(Arc::new(engine)), config))
         }
         .boxed()
     })
