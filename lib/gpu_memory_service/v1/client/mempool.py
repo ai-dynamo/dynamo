@@ -32,8 +32,8 @@ _KV_CACHE = "kv_cache"
 _allocator_owner_lock = threading.Lock()
 _allocator_owner: object | None = None
 _allocator_initializing: object | None = None
-_in_unmanaged_region: ContextVar[bool] = ContextVar(
-    "gms_v1_in_unmanaged_region",
+_in_peer_table_region: ContextVar[bool] = ContextVar(
+    "gms_v1_in_peer_table_region",
     default=False,
 )
 
@@ -92,6 +92,7 @@ class TorchMempoolMemoryClient:
             self._allocator_failure: Exception | None = None
             self._allocator_failure_lock = threading.Lock()
             self._unmanaged_pool = None
+            self._peer_table_pool = None
             self._weights.connect(RequestedLockType.RW)
             self._kv_cache.connect(RequestedLockType.RW)
             self._pluggable_allocator = torch.cuda.CUDAPluggableAllocator(
@@ -151,11 +152,7 @@ class TorchMempoolMemoryClient:
             torch.cuda.device(self._device),
             torch.cuda.use_mem_pool(self._unmanaged_pool, device=self._device),
         ):
-            token = _in_unmanaged_region.set(True)
-            try:
-                yield
-            finally:
-                _in_unmanaged_region.reset(token)
+            yield
 
     def publish_weights(self, models: Iterable[object]) -> None:
         """Commit all model Parameters captured by preceding weight regions."""
@@ -245,14 +242,14 @@ class TorchMempoolMemoryClient:
             with (
                 torch.cuda.device(self._device),
                 torch.cuda.use_mem_pool(pool, device=self._device),
-                self._rendezvous_unmanaged(),
+                self._rendezvous_outside_gms(),
             ):
                 yield
         finally:
             self._active_domain.reset(token)
 
     @contextmanager
-    def _rendezvous_unmanaged(self) -> Iterator[None]:
+    def _rendezvous_outside_gms(self) -> Iterator[None]:
         """Keep Torch symmetric-memory peer tables out of GMS memory.
 
         Each rendezvous allocates device arrays of this process's peer
@@ -268,18 +265,35 @@ class TorchMempoolMemoryClient:
         descriptor = vars(symmetric_memory)["rendezvous"]
         rendezvous = symmetric_memory.rendezvous
 
-        def rendezvous_unmanaged(*args, **kwargs):
+        def rendezvous_outside_gms(*args, **kwargs):
             # Only this thread allocates from the GMS pool.
-            if self._active_domain.get() is None or _in_unmanaged_region.get():
+            if self._active_domain.get() is None or _in_peer_table_region.get():
                 return rendezvous(*args, **kwargs)
-            with self.unmanaged_region():
+            with self._peer_table_region():
                 return rendezvous(*args, **kwargs)
 
-        symmetric_memory.rendezvous = staticmethod(rendezvous_unmanaged)
+        symmetric_memory.rendezvous = staticmethod(rendezvous_outside_gms)
         try:
             yield
         finally:
             symmetric_memory.rendezvous = descriptor
+
+    @contextmanager
+    def _peer_table_region(self) -> Iterator[None]:
+        """Route allocations through a Torch MemPool no other region enters."""
+        self._require_running()
+        if self._peer_table_pool is None:
+            with torch.cuda.device(self._device):
+                self._peer_table_pool = torch.cuda.MemPool()
+        token = _in_peer_table_region.set(True)
+        try:
+            with (
+                torch.cuda.device(self._device),
+                torch.cuda.use_mem_pool(self._peer_table_pool, device=self._device),
+            ):
+                yield
+        finally:
+            _in_peer_table_region.reset(token)
 
     def _destroy_weights_pool(self) -> None:
         gc.collect()

@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -20,7 +21,6 @@ if not HAS_TORCH:
 import gpu_memory_service.v1.client.mempool as mempool_module  # noqa: E402
 import torch
 from gpu_memory_service.v1.client.mempool import TorchMempoolMemoryClient  # noqa: E402
-from torch._C._distributed_c10d import _SymmetricMemory  # noqa: E402
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -83,16 +83,18 @@ def test_weight_and_kv_lifecycle(monkeypatch):
     assert client._weights_state == "PUBLISHED"
 
 
-def test_rendezvous_in_a_gms_region_allocates_from_the_unmanaged_pool(monkeypatch):
+def test_rendezvous_in_a_gms_region_allocates_outside_gms_pools(monkeypatch):
     client = object.__new__(TorchMempoolMemoryClient)
     client._device = 0
     client._state = "RUNNING"
     client._active_domain = ContextVar("gms_v1_active_domain", default=None)
-    client._unmanaged_pool = object()
+    client._unmanaged_pool, client._peer_table_pool = object(), object()
     active_pools = []
 
     @contextmanager
     def use_mem_pool(pool, device=None):
+        # Torch refuses a pool that is already active.
+        assert pool not in active_pools
         active_pools.append(pool)
         try:
             yield
@@ -103,23 +105,24 @@ def test_rendezvous_in_a_gms_region_allocates_from_the_unmanaged_pool(monkeypatc
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     # Torch takes a rendezvous's peer tables from the innermost active pool.
     allocated_from = []
-    monkeypatch.setattr(
-        _SymmetricMemory,
-        "rendezvous",
-        staticmethod(lambda tensor, group: allocated_from.append(active_pools[-1])),
-    )
-    stub = vars(_SymmetricMemory)["rendezvous"]
+    stub = staticmethod(lambda tensor, group: allocated_from.append(active_pools[-1]))
+    symmetric_memory = type("_SymmetricMemory", (), {"rendezvous": stub})
+    c10d = SimpleNamespace(_SymmetricMemory=symmetric_memory)
+    monkeypatch.setattr(torch._C, "_distributed_c10d", c10d, raising=False)
     weights_pool = object()
 
     with client._use_pool(mempool_module._WEIGHTS, weights_pool):
-        _SymmetricMemory.rendezvous("tensor", "group")
+        symmetric_memory.rendezvous("tensor", "group")
         with client.unmanaged_region():
-            _SymmetricMemory.rendezvous("tensor", "group")
+            symmetric_memory.rendezvous("tensor", "group")
         assert active_pools == [weights_pool]
+    with client.unmanaged_region():
+        with client._use_pool(mempool_module._KV_CACHE, weights_pool):
+            symmetric_memory.rendezvous("tensor", "group")
 
-    assert allocated_from == [client._unmanaged_pool, client._unmanaged_pool]
-    assert vars(_SymmetricMemory)["rendezvous"] is stub
+    assert allocated_from == [client._peer_table_pool] * 3
+    assert vars(symmetric_memory)["rendezvous"] is stub
 
-    monkeypatch.delattr(torch._C._distributed_c10d, "_SymmetricMemory")
+    monkeypatch.delattr(c10d, "_SymmetricMemory")
     with client._use_pool(mempool_module._WEIGHTS, weights_pool):
         assert active_pools == [weights_pool]
