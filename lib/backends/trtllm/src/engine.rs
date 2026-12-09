@@ -16,7 +16,7 @@ use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startu
 use dynamo_backend_common::{
     AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
     GenerateContext, KvEventSource, LLMEngine, LLMEngineOutput, MetricsBindings, MetricsCtx,
-    PreprocessedRequest, WorkerConfig,
+    PreprocessedRequest, WorkerConfig, shutdown::KvTransferFallback,
 };
 use dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT;
 use futures::stream::BoxStream;
@@ -607,6 +607,16 @@ impl LLMEngine for TrtllmEngine {
                 "TensorRT-LLM Control.Abort failed"
             );
         }
+    }
+
+    /// This adapter cannot observe the engine's KV-transfer state, so a
+    /// prefill worker waits the full stage budget before releasing GPU memory
+    /// rather than risk freeing blocks a decode peer is still pulling.
+    /// Declared explicitly so the wait is a recorded decision, not an
+    /// inherited default. Replace with a real `is_quiescent` when the engine
+    /// exposes transfer status.
+    fn kv_transfer_fallback(&self) -> KvTransferFallback {
+        KvTransferFallback::WaitFullBudget
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

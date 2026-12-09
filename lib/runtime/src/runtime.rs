@@ -62,6 +62,12 @@ pub(crate) enum RuntimeType {
     External(tokio::runtime::Handle),
 }
 
+#[derive(Debug, Default)]
+struct WorkerShutdownBudget {
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+}
+
 /// Local [Runtime] which provides access to shared resources local to the physical node/machine.
 #[derive(Debug, Clone)]
 pub struct Runtime {
@@ -71,6 +77,7 @@ pub struct Runtime {
     cancellation_token: CancellationToken,
     endpoint_shutdown_token: CancellationToken,
     shutdown_started: CancellationToken,
+    worker_shutdown_budget: Arc<std::sync::Mutex<WorkerShutdownBudget>>,
     endpoint_registration: Arc<tokio::sync::RwLock<()>>,
     graceful_shutdown_tracker: Arc<GracefulShutdownTracker>,
     /// Earliest drain deadline requested by any caller. Later callers may
@@ -129,6 +136,7 @@ impl Runtime {
             cancellation_token,
             endpoint_shutdown_token,
             shutdown_started,
+            worker_shutdown_budget: Arc::default(),
             endpoint_registration: Arc::new(tokio::sync::RwLock::new(())),
             graceful_shutdown_tracker: Arc::new(GracefulShutdownTracker::new()),
             drain_deadline: tokio::sync::watch::channel(None).0,
@@ -408,10 +416,37 @@ impl Runtime {
         self.compute_pool.as_ref()
     }
 
+    /// A sidecar hosting multiple workers must respect the first worker watchdog to expire.
+    pub fn register_worker_shutdown_timeout(&self, timeout: Duration) {
+        let mut budget = self
+            .worker_shutdown_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        budget.timeout = Some(
+            budget
+                .timeout
+                .map_or(timeout, |previous| previous.min(timeout)),
+        );
+    }
+
+    /// Arm the process shutdown budget once, including for startup and task failures.
+    pub fn worker_shutdown_deadline(&self) -> tokio::time::Instant {
+        let mut budget = self
+            .worker_shutdown_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let configured = budget.timeout;
+        *budget.deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now()
+                + configured.unwrap_or_else(crate::worker::graceful_shutdown_timeout)
+        })
+    }
+
     /// Withdraw readiness before application draining without stopping the
     /// endpoints or transports still needed to complete that drain.
     pub fn mark_shutting_down(&self) {
         if !self.shutdown_started.is_cancelled() {
+            self.worker_shutdown_deadline();
             tracing::info!("Runtime readiness withdrawn for shutdown");
             self.shutdown_started.cancel();
         }
@@ -423,10 +458,25 @@ impl Runtime {
 
     pub(crate) async fn endpoint_registration_guard(
         &self,
-    ) -> anyhow::Result<tokio::sync::RwLockReadGuard<'_, ()>> {
-        let guard = self.endpoint_registration.read().await;
+    ) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let guard = self.endpoint_registration.clone().read_owned().await;
         anyhow::ensure!(!self.is_shutting_down(), "runtime is shutting down");
         Ok(guard)
+    }
+
+    /// Own a discovery publication until its result is known, even if the
+    /// requesting HTTP client disconnects or a Python awaitable is cancelled.
+    pub(crate) async fn publish_endpoint_registration(
+        &self,
+        publish: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let guard = self.endpoint_registration_guard().await?;
+        self.primary()
+            .spawn(async move {
+                let _guard = guard;
+                publish.await
+            })
+            .await?
     }
 
     /// Fence startup and resume registrations before discovery withdrawal.
@@ -698,15 +748,41 @@ mod tests {
     #[tokio::test]
     async fn shutdown_fences_registration_before_withdrawal() {
         let runtime = Runtime::from_current().unwrap();
-        let registration = runtime.endpoint_registration_guard().await.unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (finish, ack) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .publish_endpoint_registration(async move {
+                        entered.send(()).unwrap();
+                        ack.await?;
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        started.await.unwrap();
+        // HTTP disconnect and cancellation of the Python awaitable both drop
+        // this waiter while the remote registration may still commit.
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // A short deadline can abandon the fence wait, but must never let
+        // another registration in or release the in-flight publication.
+        assert!(
+            tokio::time::timeout(Duration::ZERO, runtime.close_endpoint_registration())
+                .await
+                .is_err()
+        );
+        assert!(runtime.is_shutting_down());
+        assert!(runtime.endpoint_registration_guard().await.is_err());
         let close = runtime.close_endpoint_registration();
         tokio::pin!(close);
-        // An admitted registration must finish before withdrawal can start.
         assert!(futures::poll!(&mut close).is_pending());
-        assert!(runtime.is_shutting_down());
-        drop(registration);
+        finish
+            .send(())
+            .expect("the publication must survive its caller");
         close.await;
-        assert!(runtime.endpoint_registration_guard().await.is_err());
         // Fencing discovery must not interrupt admitted inference.
         assert!(!runtime.child_token().is_cancelled());
     }

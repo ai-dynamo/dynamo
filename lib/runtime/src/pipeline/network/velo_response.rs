@@ -218,6 +218,7 @@ struct Registration {
     controller: StreamController,
     done: CancellationToken,
     instance: Option<EndpointInstanceId>,
+    incarnation: Option<Uuid>,
 }
 
 impl Registration {
@@ -631,6 +632,7 @@ impl VeloResponseService {
                 controller: controller.clone(),
                 done: done.clone(),
                 instance: None,
+                incarnation: None,
             },
         );
         drop(registrations);
@@ -887,6 +889,46 @@ impl VeloResponseService {
 
 #[async_trait::async_trait]
 impl RegisteredResponsePlane for VeloResponseService {
+    fn withdraw_instance(&self, id: &EndpointInstanceId, incarnation: Option<Uuid>) -> Vec<Uuid> {
+        let mut state = self.registrations.lock();
+        state.tombstones.insert_process(id, incarnation);
+        state
+            .instance_requests
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|rid| {
+                state
+                    .requests
+                    .get(rid)
+                    .is_some_and(|r| r.incarnation == incarnation)
+            })
+            .copied()
+            .collect()
+    }
+
+    fn has_withdrawn_streams(&self, streams: &[Uuid]) -> bool {
+        let state = self.registrations.lock();
+        streams
+            .iter()
+            .any(|id| state.requests.get(id).is_some_and(|r| r.instance.is_some()))
+    }
+
+    fn cancel_withdrawn_streams(&self, streams: &[Uuid]) {
+        let mut state = self.registrations.lock();
+        let pending: Vec<_> = streams
+            .iter()
+            .filter_map(|&id| {
+                state.requests.get(&id)?.instance.as_ref()?;
+                state.take(id)
+            })
+            .collect();
+        drop(state);
+        for request in pending {
+            request.cancel();
+        }
+    }
+
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
@@ -895,9 +937,14 @@ impl RegisteredResponsePlane for VeloResponseService {
         VeloResponseService::register_response(&self, context, defer_cancellation_until_prologue)
     }
 
-    async fn associate_instance(&self, id: Uuid, instance: &EndpointInstanceId) -> bool {
+    async fn associate_process(
+        &self,
+        id: Uuid,
+        instance: &EndpointInstanceId,
+        incarnation: Option<Uuid>,
+    ) -> bool {
         let mut state = self.registrations.lock();
-        if state.tombstones.contains(instance) {
+        if state.tombstones.contains_process(instance, incarnation) {
             let registration = state.take(id);
             drop(state);
             if let Some(registration) = registration {
@@ -908,6 +955,7 @@ impl RegisteredResponsePlane for VeloResponseService {
         if let Some(request) = state.requests.get_mut(&id) {
             debug_assert!(request.instance.is_none(), "registration associated twice");
             request.instance = Some(instance.clone());
+            request.incarnation = incarnation;
             state
                 .instance_requests
                 .entry(instance.clone())
@@ -934,6 +982,13 @@ impl RegisteredResponsePlane for VeloResponseService {
             registration.cancel();
         }
         registrations.len()
+    }
+
+    fn restore_process(&self, id: &EndpointInstanceId, incarnation: Option<Uuid>) {
+        self.registrations
+            .lock()
+            .tombstones
+            .restore_process(id, incarnation);
     }
 
     async fn clear_instance_tombstone(&self, instance: &EndpointInstanceId) {

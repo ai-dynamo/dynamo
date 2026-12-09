@@ -68,6 +68,12 @@ const SHUTDOWN_TIMEOUT_MESSAGE: &str =
 /// truncation intact.
 pub const EXIT_CODE_SHUTDOWN_TIMEOUT: i32 = 70;
 
+/// Last-resort exit. An engine may hold stdio locks or have registered blocking exit handlers.
+pub fn force_exit_on_shutdown_timeout() -> ! {
+    // SAFETY: _exit accepts any integer status and returns control to the OS immediately.
+    unsafe { libc::_exit(EXIT_CODE_SHUTDOWN_TIMEOUT) }
+}
+
 /// Default graceful shutdown timeout in seconds in debug mode
 pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_DEBUG: u64 = 30;
 
@@ -323,7 +329,7 @@ impl Worker {
 
                 _ = tokio::time::sleep(remaining_shutdown_budget()) => {
                     tracing::debug!("Application did not shutdown in time; terminating");
-                    std::process::exit(EXIT_CODE_SHUTDOWN_TIMEOUT);
+                    force_exit_on_shutdown_timeout();
                 }
             }?;
 

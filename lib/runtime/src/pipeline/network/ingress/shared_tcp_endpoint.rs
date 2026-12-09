@@ -20,7 +20,7 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -112,7 +112,24 @@ pub struct SharedTcpServer {
     tls_acceptor: Option<TlsAcceptor>,
 }
 
+// A cancelled drain must also stop answering liveness probes. Conditional
+// removal leaves a newly registered handler at the same path intact.
+struct DrainingHandler<'a> {
+    server: &'a SharedTcpServer,
+    path: &'a str,
+    handler: Arc<EndpointHandler>,
+}
+
+impl Drop for DrainingHandler<'_> {
+    fn drop(&mut self) {
+        self.server
+            .handlers
+            .remove_if(self.path, |_, current| Arc::ptr_eq(current, &self.handler));
+    }
+}
+
 struct EndpointHandler {
+    accepting: AtomicBool,
     service_handler: Arc<dyn PushWorkHandler>,
     instance_id: u64,
     namespace: String,
@@ -465,6 +482,7 @@ impl SharedTcpServer {
         let fqn_endpoint = format!("{namespace}.{component_name}.{endpoint_name}");
 
         let handler = Arc::new(EndpointHandler {
+            accepting: AtomicBool::new(true),
             service_handler,
             instance_id,
             namespace,
@@ -494,7 +512,20 @@ impl SharedTcpServer {
         endpoint_name: &str,
         drain_timeout: Duration,
     ) {
-        if let Some((_, handler)) = self.handlers.remove(endpoint_path) {
+        // Take the write guard to fence any read-side inflight increment before
+        // deciding that this endpoint has drained.
+        let handler = self.handlers.get_mut(endpoint_path).and_then(|entry| {
+            entry
+                .accepting
+                .swap(false, Ordering::AcqRel)
+                .then(|| Arc::clone(entry.value()))
+        });
+        if let Some(handler) = handler {
+            let _draining = DrainingHandler {
+                server: self,
+                path: endpoint_path,
+                handler: handler.clone(),
+            };
             handler
                 .system_health
                 .lock()
@@ -632,12 +663,32 @@ impl SharedTcpServer {
                 "Received TCP request"
             );
 
+            // Discovery advertises a process-qualified path. Older callers can
+            // still address the stable path. A different process suffix has no handler.
+            let qualified_path =
+                endpoint_path.strip_suffix(crate::pipeline::network::process_address_suffix());
+            if payload.as_ref() == crate::pipeline::network::WORKER_LIVENESS_PROBE {
+                let reply = if qualified_path.is_some_and(|path| handlers.contains_key(path)) {
+                    Bytes::from_static(crate::pipeline::network::WORKER_LIVENESS_PROBE)
+                } else {
+                    Bytes::new()
+                };
+                if !send_response(TcpResponseMessage::new(reply)) {
+                    break;
+                }
+                continue;
+            }
+
             // Count admission before releasing the map guard: removal must not
             // observe zero inflight while this request still holds the handler.
-            let handler = handlers.get(endpoint_path).map(|h| {
-                h.inflight.fetch_add(1, Ordering::SeqCst);
-                h.clone()
-            });
+            let endpoint_path = qualified_path.unwrap_or(endpoint_path);
+            let handler = handlers
+                .get(endpoint_path)
+                .filter(|h| h.accepting.load(Ordering::Acquire))
+                .map(|h| {
+                    h.inflight.fetch_add(1, Ordering::SeqCst);
+                    h.clone()
+                });
 
             let handler = match handler {
                 Some(h) => h,
@@ -929,6 +980,20 @@ mod tests {
 
         tracing::debug!("Endpoint registered");
 
+        let addr = server.clone().bind_and_start().await.unwrap();
+        let client = TcpRequestClient::new().unwrap();
+        let qualified = format!(
+            "{addr}/{endpoint_path}{}",
+            crate::pipeline::network::process_address_suffix()
+        );
+        let probe = || {
+            client.send_request(
+                qualified.clone(),
+                Bytes::from_static(crate::pipeline::network::WORKER_LIVENESS_PROBE),
+                Headers::new(),
+            )
+        };
+
         // Get the endpoint handler to simulate request processing
         let endpoint_handler = server
             .handlers
@@ -946,6 +1011,16 @@ mod tests {
             "unregister_endpoint should still be waiting for inflight request"
         );
 
+        assert_eq!(
+            probe().await.unwrap().as_ref(),
+            crate::pipeline::network::WORKER_LIVENESS_PROBE
+        );
+        assert!(
+            send_ack(&client, &qualified)
+                .await
+                .starts_with(crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes())
+        );
+
         // Decrement inflight counter and notify (simulating what the real code does)
         endpoint_handler.inflight.fetch_sub(1, Ordering::SeqCst);
         endpoint_handler.notify.notify_one();
@@ -955,7 +1030,7 @@ mod tests {
             .expect("unregister_endpoint should complete after inflight request finishes")
             .expect("unregister_endpoint should succeed");
 
-        tracing::info!("Test passed: unregister_endpoint properly waited for inflight TCP request");
+        assert!(probe().await.unwrap().is_empty());
     }
 
     async fn send_ack(client: &TcpRequestClient, address: &str) -> Bytes {
