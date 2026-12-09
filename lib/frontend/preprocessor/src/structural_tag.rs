@@ -493,7 +493,8 @@ fn adapt_unsupported_auto_schemas<'a>(
 /// request-wide fallback, when the error is not tied to individual tools, when
 /// no tool would stay constrained, when a named choice names the refused tool
 /// (the only tool its tag holds), or under schema mode `strict`, where
-/// `strict: false` does not opt a tool out.
+/// `strict: false` does not opt a tool out. Callers pass a request with no
+/// structured-output schema.
 fn build_without_refused_tools(
     parser_name: &str,
     builder: SelectedStructuralTagBuilder,
@@ -501,7 +502,6 @@ fn build_without_refused_tools(
 ) -> Option<serde_json::Value> {
     if !matches!(request.tool_choice, ToolChoice::Auto | ToolChoice::Required)
         || !matches!(request.schema_mode, StructuralTagSchemaMode::Auto)
-        || request.structured_output_schema.is_some()
     {
         return None;
     }
