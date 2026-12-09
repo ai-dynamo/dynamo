@@ -38,6 +38,7 @@ ARG CUDA_MAJOR
 ARG NIXL_REF
 {% endif %}
 ARG MODELEXPRESS_VERSION
+ARG MODELEXPRESS_GIT_REV
 
 WORKDIR /workspace
 
@@ -346,7 +347,7 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     set -eux; \
     export UV_CACHE_DIR=/root/.cache/uv; \
     uv pip install {{ pip_target }} --no-deps \
-        "modelexpress==${MODELEXPRESS_VERSION}"; \
+        "modelexpress @ git+https://github.com/ai-dynamo/modelexpress.git@${MODELEXPRESS_GIT_REV}#subdirectory=modelexpress_client/python"; \
     uv pip install {{ pip_target }} "google-crc32c>=1.5.0"
 {% endif %}
 
