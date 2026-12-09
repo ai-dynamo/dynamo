@@ -17,8 +17,9 @@ mod tests;
 pub use bytes::Bytes;
 
 pub use bus::{
-    DEFAULT_CHANNEL_CAPACITY, InboundItem, ReplicaBus, ReplicaBusError, ReplicaChannel,
-    ReplicaEnvelope, ReplicaMessageError, ReplicaPublishError, ReplicaPublisher, ReplicaSubscriber,
+    DEFAULT_CHANNEL_CAPACITY, InboundHandler, InboundItem, ReplicaBus, ReplicaBusError,
+    ReplicaChannel, ReplicaEnvelope, ReplicaMessageError, ReplicaPublishError, ReplicaPublisher,
+    ReplicaSubscriber,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use bus::{InMemoryReplicaBus, InMemoryReplicaCluster};

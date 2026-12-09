@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 4_096;
 pub(crate) const DEFAULT_MSGPACK_ENCODE_CAPACITY: usize = 128;
 
+pub type InboundHandler = Arc<dyn Fn(InboundItem) + Send + Sync>;
+
 pub(crate) fn encode_msgpack_named<T: Serialize>(
     value: &T,
 ) -> Result<Bytes, rmp_serde::encode::Error> {
@@ -72,7 +74,11 @@ pub enum ReplicaBusError {
     NoRuntime,
 }
 
-type PublishFn = dyn Fn(Bytes) -> Result<(), ReplicaPublishError> + Send + Sync;
+type PublishWithFn = dyn Fn(
+        &mut dyn FnMut() -> Result<Bytes, rmp_serde::encode::Error>,
+    ) -> Result<(), ReplicaMessageError>
+    + Send
+    + Sync;
 
 struct RegistrationGuard {
     on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -101,7 +107,7 @@ impl Drop for RegistrationGuard {
 #[derive(Clone)]
 pub struct ReplicaPublisher {
     replica_id: u64,
-    publish: Arc<PublishFn>,
+    publish_with: Arc<PublishWithFn>,
     guard: Option<Arc<RegistrationGuard>>,
 }
 
@@ -110,9 +116,28 @@ impl ReplicaPublisher {
     where
         F: Fn(Bytes) -> Result<(), ReplicaPublishError> + Send + Sync + 'static,
     {
+        Self::new_with_reserve(replica_id, move |encode| {
+            let payload = encode()?;
+            publish(payload)?;
+            Ok(())
+        })
+    }
+
+    /// Creates a publisher that can reserve outbound capacity before invoking
+    /// `encode`, avoiding serialization and allocation when the queue is full
+    /// or closed.
+    pub fn new_with_reserve<F>(replica_id: u64, publish_with: F) -> Self
+    where
+        F: Fn(
+                &mut dyn FnMut() -> Result<Bytes, rmp_serde::encode::Error>,
+            ) -> Result<(), ReplicaMessageError>
+            + Send
+            + Sync
+            + 'static,
+    {
         Self {
             replica_id,
-            publish: Arc::new(publish),
+            publish_with: Arc::new(publish_with),
             guard: None,
         }
     }
@@ -130,13 +155,16 @@ impl ReplicaPublisher {
     }
 
     pub fn try_publish(&self, payload: impl Into<Bytes>) -> Result<(), ReplicaPublishError> {
-        (self.publish)(payload.into())
+        let mut payload = Some(payload.into());
+        match (self.publish_with)(&mut || Ok(payload.take().unwrap_or_default())) {
+            Ok(()) => Ok(()),
+            Err(ReplicaMessageError::Publish(err)) => Err(err),
+            Err(ReplicaMessageError::Encode(_)) => unreachable!("raw publish never encodes"),
+        }
     }
 
     pub fn try_publish_msgpack<T: Serialize>(&self, value: &T) -> Result<(), ReplicaMessageError> {
-        let payload = encode_msgpack_named(value)?;
-        self.try_publish(payload)?;
-        Ok(())
+        (self.publish_with)(&mut || encode_msgpack_named(value))
     }
 
     /// Explicitly closes the underlying channel registration at most once, even
@@ -201,6 +229,18 @@ pub trait ReplicaBus: Send + Sync {
     fn replica_id(&self) -> u64;
 
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError>;
+
+    /// Optional zero-queue fast path that dispatches inbound items directly on
+    /// the transport's reader task without an extra `mpsc` channel or driver
+    /// task. Backends that do not support non-reentrant inline dispatch return
+    /// `Ok(None)`, and callers fall back to [`Self::open_channel`].
+    fn open_inline(
+        &self,
+        _topic: &str,
+        _on_item: InboundHandler,
+    ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
+        Ok(None)
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -324,10 +364,11 @@ impl ReplicaBus for InMemoryReplicaBus {
         let publish_topic = topic_name.clone();
         let publish_closed = Arc::clone(&closed);
         let replica_id = self.replica_id;
-        let publisher = ReplicaPublisher::new(replica_id, move |payload| {
+        let publisher = ReplicaPublisher::new_with_reserve(replica_id, move |encode| {
             if publish_closed.load(Ordering::Acquire) {
-                return Err(ReplicaPublishError::Closed);
+                return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
             }
+            let payload = encode()?;
             publish_cluster.broadcast(&publish_topic, replica_id, payload);
             Ok(())
         });

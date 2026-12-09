@@ -4,8 +4,9 @@
 //! Event-plane [`ReplicaBus`] adapter backed by Dynamo's `EventPublisher` and
 //! `start_direct_zmq_fan_in` / `EventSubscriber`.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use dynamo_runtime::{
@@ -17,8 +18,9 @@ use dynamo_runtime::{
     },
 };
 use dynamo_state_sync_core::{
-    Bytes, DEFAULT_CHANNEL_CAPACITY, InboundItem, ReplicaBus, ReplicaBusError, ReplicaChannel,
-    ReplicaEnvelope, ReplicaPublishError, ReplicaPublisher, ReplicaSubscriber,
+    Bytes, DEFAULT_CHANNEL_CAPACITY, InboundHandler, InboundItem, ReplicaBus, ReplicaBusError,
+    ReplicaChannel, ReplicaEnvelope, ReplicaMessageError, ReplicaPublishError, ReplicaPublisher,
+    ReplicaSubscriber,
 };
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, mpsc::error::TrySendError};
@@ -29,9 +31,127 @@ use crate::direct_zmq_fan_in::{
     ContinuityMode, FanInEvent, FanInObservation, start_direct_zmq_fan_in,
 };
 
+enum PreOpenState {
+    Pending(VecDeque<InboundItem>),
+    Attaching(VecDeque<InboundItem>),
+    Attached,
+    Closed,
+}
+
+struct InlineDispatch {
+    closed: AtomicBool,
+    attached: OnceLock<InboundHandler>,
+    state: Mutex<PreOpenState>,
+    max_pre_open: usize,
+    dropped_inbound: AtomicU64,
+    subject: &'static str,
+}
+
+impl InlineDispatch {
+    fn new(subject: &'static str, max_pre_open: usize) -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            attached: OnceLock::new(),
+            state: Mutex::new(PreOpenState::Pending(VecDeque::new())),
+            max_pre_open,
+            dropped_inbound: AtomicU64::new(0),
+            subject,
+        }
+    }
+
+    fn dispatch(&self, item: InboundItem) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(handler) = self.attached.get() {
+            handler(item);
+            return;
+        }
+        let mut guard = self.state.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(handler) = self.attached.get() {
+            drop(guard);
+            handler(item);
+            return;
+        }
+        match &mut *guard {
+            PreOpenState::Pending(buf) | PreOpenState::Attaching(buf) => {
+                if buf.len() < self.max_pre_open {
+                    buf.push_back(item);
+                } else {
+                    record_inbound_drop(&self.dropped_inbound, self.subject, "pre_open");
+                }
+            }
+            PreOpenState::Attached | PreOpenState::Closed => {}
+        }
+    }
+
+    fn attach(&self, topic: &str, handler: InboundHandler) -> Result<(), ReplicaBusError> {
+        let mut drained = {
+            let mut guard = self.state.lock();
+            match &mut *guard {
+                PreOpenState::Closed => return Err(ReplicaBusError::Closed),
+                PreOpenState::Attaching(_) | PreOpenState::Attached => {
+                    return Err(ReplicaBusError::DuplicateTopic(topic.to_string()));
+                }
+                PreOpenState::Pending(buf) => {
+                    if buf.is_empty() {
+                        let _ = self.attached.set(handler);
+                        *guard = PreOpenState::Attached;
+                        return Ok(());
+                    }
+                    let items = std::mem::take(buf);
+                    *guard = PreOpenState::Attaching(VecDeque::new());
+                    items
+                }
+            }
+        };
+
+        loop {
+            for item in drained {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(ReplicaBusError::Closed);
+                }
+                handler(item);
+            }
+            let mut guard = self.state.lock();
+            match &mut *guard {
+                PreOpenState::Closed => return Err(ReplicaBusError::Closed),
+                PreOpenState::Attaching(buf) => {
+                    if buf.is_empty() {
+                        let _ = self.attached.set(handler);
+                        *guard = PreOpenState::Attached;
+                        return Ok(());
+                    }
+                    drained = std::mem::take(buf);
+                }
+                PreOpenState::Pending(_) | PreOpenState::Attached => {
+                    unreachable!("attaching state is owned exclusively by this call")
+                }
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        *self.state.lock() = PreOpenState::Closed;
+    }
+
+    fn record_pull_drop(&self, kind: &'static str) {
+        record_inbound_drop(&self.dropped_inbound, self.subject, kind);
+    }
+
+    fn dropped_count(&self) -> u64 {
+        self.dropped_inbound.load(Ordering::Relaxed)
+    }
+}
+
 struct BusTasks {
     cancel: CancellationToken,
     closed: AtomicBool,
+    inbound: Arc<InlineDispatch>,
     publisher_task: Mutex<Option<JoinHandle<()>>>,
     subscriber_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -43,6 +163,7 @@ impl BusTasks {
 
     fn shutdown_now(&self) {
         self.closed.store(true, Ordering::Release);
+        self.inbound.close();
         self.cancel.cancel();
         if let Some(task) = self.publisher_task.lock().take() {
             task.abort();
@@ -81,20 +202,23 @@ fn record_inbound_drop(counter: &AtomicU64, subject: &'static str, kind: &'stati
 
 /// Single-subject [`ReplicaBus`] over Dynamo's event plane.
 ///
-/// Both outbound and inbound queues are bounded and best-effort/lossy under
-/// backpressure: full queues drop new frames rather than stalling the caller or
-/// the shared direct-ZMQ reader.
+/// Outbound publication is bounded and best-effort/lossy under backpressure,
+/// reserving queue capacity before encoding so full or closed queues do no
+/// serialization work. Inbound delivery via [`ReplicaBus::open_inline`] runs
+/// directly on the transport reader task with no intermediate `mpsc` hop; the
+/// pull-based [`ReplicaBus::open_channel`] wrapper uses a bounded lossy queue.
 ///
 /// The bus starts its `EventPublisher` and inbound subscriber asynchronously in
-/// [`Self::start`] so subsequent [`ReplicaBus::open_channel`] calls remain
-/// synchronous. `replica_id()` returns the `EventPublisher`'s fresh
-/// per-incarnation `publisher_id`, matching `source_id` on received frames.
+/// [`Self::start`] so subsequent [`ReplicaBus::open_channel`] /
+/// [`ReplicaBus::open_inline`] calls remain synchronous. `replica_id()` returns
+/// the `EventPublisher`'s fresh per-incarnation `publisher_id`, matching
+/// `source_id` on received frames.
 pub struct EventPlaneSubjectBus {
     replica_id: u64,
     subject: &'static str,
+    inbound_capacity: usize,
     outbound_tx: mpsc::Sender<Bytes>,
-    inbound_rx: Mutex<Option<mpsc::Receiver<InboundItem>>>,
-    dropped_inbound: Arc<AtomicU64>,
+    inbound: Arc<InlineDispatch>,
     tasks: Arc<BusTasks>,
 }
 
@@ -117,40 +241,26 @@ impl EventPlaneSubjectBus {
                 .with_context(|| format!("create event publisher for subject `{subject}`"))?;
         let publisher_id = publisher.publisher_id();
 
-        let (inbound_tx, inbound_rx) = mpsc::channel(inbound_capacity);
-        let dropped_inbound = Arc::new(AtomicU64::new(0));
+        let inbound = Arc::new(InlineDispatch::new(subject, inbound_capacity));
         let cancel = endpoint.drt().primary_token().child_token();
 
         let subscriber_task =
             if should_use_direct_sync(transport_kind, uses_direct_zmq(transport_kind)) {
-                let handler_tx = inbound_tx.clone();
-                let handler_drops = Arc::clone(&dropped_inbound);
+                let handler_inbound = Arc::clone(&inbound);
                 let handler = move |envelope: ValidatedEnvelope| {
-                    let item = InboundItem::Message(ReplicaEnvelope {
+                    handler_inbound.dispatch(InboundItem::Message(ReplicaEnvelope {
                         source_id: envelope.publisher_id,
                         payload: envelope.payload,
-                    });
-                    match handler_tx.try_send(item) {
-                        Ok(()) | Err(TrySendError::Closed(_)) => {}
-                        Err(TrySendError::Full(_)) => {
-                            record_inbound_drop(&handler_drops, subject, "direct_zmq_delta");
-                        }
-                    }
+                    }));
                     Ok(())
                 };
-                let gap_tx = inbound_tx;
-                let gap_drops = Arc::clone(&dropped_inbound);
+                let gap_inbound = Arc::clone(&inbound);
                 let observer = move |observation: FanInObservation| match observation.event {
                     FanInEvent::SequenceGap { missing } => {
-                        match gap_tx.try_send(InboundItem::SequenceGap {
+                        gap_inbound.dispatch(InboundItem::SequenceGap {
                             source_id: observation.publisher_id,
                             missing,
-                        }) {
-                            Ok(()) | Err(TrySendError::Closed(_)) => {}
-                            Err(TrySendError::Full(_)) => {
-                                record_inbound_drop(&gap_drops, subject, "sequence_gap");
-                            }
-                        }
+                        });
                     }
                     FanInEvent::OutOfOrder => tracing::warn!(
                         publisher_id = observation.publisher_id,
@@ -181,7 +291,7 @@ impl EventPlaneSubjectBus {
                 .await
                 .with_context(|| format!("create event subscriber for subject `{subject}`"))?;
                 let subscriber_cancel = cancel.clone();
-                let sub_drops = Arc::clone(&dropped_inbound);
+                let sub_inbound = Arc::clone(&inbound);
                 tokio::spawn(async move {
                     loop {
                         let event = tokio::select! {
@@ -196,21 +306,10 @@ impl EventPlaneSubjectBus {
                                 if envelope.publisher_id == publisher_id {
                                     continue;
                                 }
-                                let item = InboundItem::Message(ReplicaEnvelope {
+                                sub_inbound.dispatch(InboundItem::Message(ReplicaEnvelope {
                                     source_id: envelope.publisher_id,
                                     payload: envelope.payload,
-                                });
-                                match inbound_tx.try_send(item) {
-                                    Ok(()) => {}
-                                    Err(TrySendError::Closed(_)) => return,
-                                    Err(TrySendError::Full(_)) => {
-                                        record_inbound_drop(
-                                            &sub_drops,
-                                            subject,
-                                            "subscriber_delta",
-                                        );
-                                    }
-                                }
+                                }));
                             }
                             Err(error) => {
                                 tracing::trace!(
@@ -248,6 +347,7 @@ impl EventPlaneSubjectBus {
         let tasks = Arc::new(BusTasks {
             cancel,
             closed: AtomicBool::new(false),
+            inbound: Arc::clone(&inbound),
             publisher_task: Mutex::new(Some(publisher_task)),
             subscriber_task: Mutex::new(Some(subscriber_task)),
         });
@@ -255,9 +355,9 @@ impl EventPlaneSubjectBus {
         Ok(Self {
             replica_id: publisher_id,
             subject,
+            inbound_capacity,
             outbound_tx,
-            inbound_rx: Mutex::new(Some(inbound_rx)),
-            dropped_inbound,
+            inbound,
             tasks,
         })
     }
@@ -278,7 +378,7 @@ impl EventPlaneSubjectBus {
     }
 
     pub fn dropped_inbound_count(&self) -> u64 {
-        self.dropped_inbound.load(Ordering::Relaxed)
+        self.inbound.dropped_count()
     }
 
     /// Aborts the publisher task immediately so `EventPublisher` unregisters
@@ -286,7 +386,25 @@ impl EventPlaneSubjectBus {
     /// subscriber task so direct-ZMQ fan-in can run its shutdown cleanup.
     pub fn shutdown_now(&self) {
         self.tasks.shutdown_now();
-        let _ = self.inbound_rx.lock().take();
+    }
+
+    fn make_publisher(&self) -> ReplicaPublisher {
+        let outbound_tx = self.outbound_tx.clone();
+        let publish_tasks = Arc::clone(&self.tasks);
+        ReplicaPublisher::new_with_reserve(self.replica_id, move |encode| {
+            if publish_tasks.is_closed() {
+                return Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed));
+            }
+            let permit = outbound_tx.try_reserve().map_err(|err| match err {
+                TrySendError::Full(()) => ReplicaMessageError::Publish(ReplicaPublishError::Full),
+                TrySendError::Closed(()) => {
+                    ReplicaMessageError::Publish(ReplicaPublishError::Closed)
+                }
+            })?;
+            let payload = encode()?;
+            permit.send(payload);
+            Ok(())
+        })
     }
 }
 
@@ -295,37 +413,43 @@ impl ReplicaBus for EventPlaneSubjectBus {
         self.replica_id
     }
 
+    fn open_inline(
+        &self,
+        topic: &str,
+        on_item: InboundHandler,
+    ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
+        if topic != self.subject {
+            return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
+        }
+        self.inbound.attach(topic, on_item)?;
+
+        let close_tasks = Arc::clone(&self.tasks);
+        let publisher = self.make_publisher().with_close(move || {
+            close_tasks.shutdown_now();
+        });
+        Ok(Some(publisher))
+    }
+
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
         if topic != self.subject {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
 
-        let rx = {
-            let mut slot = self.inbound_rx.lock();
-            if self.tasks.is_closed() {
-                return Err(ReplicaBusError::Closed);
-            }
-            slot.take()
-                .ok_or_else(|| ReplicaBusError::DuplicateTopic(topic.to_string()))?
-        };
-
-        let outbound_tx = self.outbound_tx.clone();
-        let publish_tasks = Arc::clone(&self.tasks);
-        let close_tasks = Arc::clone(&self.tasks);
-        let publisher = ReplicaPublisher::new(self.replica_id, move |payload| {
-            if publish_tasks.is_closed() {
-                return Err(ReplicaPublishError::Closed);
-            }
-            outbound_tx.try_send(payload).map_err(|err| match err {
-                TrySendError::Full(_) => ReplicaPublishError::Full,
-                TrySendError::Closed(_) => ReplicaPublishError::Closed,
-            })
+        let (tx, rx) = mpsc::channel(self.inbound_capacity);
+        let pull_inbound = Arc::clone(&self.inbound);
+        let handler: InboundHandler = Arc::new(move |item| match tx.try_send(item) {
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(_)) => pull_inbound.record_pull_drop("pull_channel"),
         });
+        self.inbound.attach(topic, handler)?;
 
+        let close_tasks = Arc::clone(&self.tasks);
         Ok(
-            ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)).with_close(move || {
-                close_tasks.shutdown_now();
-            }),
+            ReplicaChannel::new(self.make_publisher(), ReplicaSubscriber::new(rx)).with_close(
+                move || {
+                    close_tasks.shutdown_now();
+                },
+            ),
         )
     }
 }
@@ -336,10 +460,12 @@ fn should_use_direct_sync(transport_kind: EventTransportKind, uses_direct: bool)
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     use dynamo_runtime::discovery::{DiscoveryQuery, EventChannelQuery};
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+    use serde::Serialize;
     use serial_test::serial;
 
     use super::*;
@@ -356,7 +482,15 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn subject_bus_validates_inputs_mints_fresh_ids_and_rejects_post_close_publish() {
+    async fn subject_bus_validates_inputs_mints_fresh_ids_and_skips_encode_after_close() {
+        struct CountingSerialize<'a>(&'a AtomicUsize);
+        impl Serialize for CountingSerialize<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                serializer.serialize_u64(1)
+            }
+        }
+
         temp_env::async_with_vars(
             [
                 ("DYN_EVENT_PLANE", Some("zmq")),
@@ -407,10 +541,12 @@ mod tests {
                 ));
 
                 channel.publisher.close();
+                let encodes = AtomicUsize::new(0);
                 assert!(matches!(
-                    cloned_pub.try_publish(Bytes::from_static(b"after-close")),
-                    Err(ReplicaPublishError::Closed)
+                    cloned_pub.try_publish_msgpack(&CountingSerialize(&encodes)),
+                    Err(ReplicaMessageError::Publish(ReplicaPublishError::Closed))
                 ));
+                assert_eq!(encodes.load(Ordering::Relaxed), 0);
                 assert!(matches!(
                     bus_a.open_channel(TEST_SUBJECT),
                     Err(ReplicaBusError::Closed)
