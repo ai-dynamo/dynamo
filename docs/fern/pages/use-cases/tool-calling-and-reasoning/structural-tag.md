@@ -222,7 +222,8 @@ parser and schema combination. Under `auto` and `required` tool choice with
 schema mode `auto`, when the builder rejects only some tools' schemas, Dynamo
 builds the tag with those tools' arguments unconstrained, as if they were sent
 with `strict: false`, and keeps enforcing the other tools. The whole request
-falls back only when no enforced tool would remain.
+falls back when no enforced tool would remain, or when every tool builds on its
+own and the error comes from the combination.
 
 With the `dynamo` chat processor, two families reject the request instead:
 
