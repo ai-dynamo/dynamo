@@ -673,11 +673,42 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
             BackendError::Unknown
         };
 
+        let message = if backend_err == BackendError::Unknown {
+            // `display` above only prints to stderr; this puts the cause in the
+            // structured logs and in the message the frontend logs.
+            let message = message_with_causes(py, &error);
+            tracing::error!(error = %message, "Python engine raised an unclassified exception");
+            message
+        } else {
+            error.to_string()
+        };
         DynamoError::builder()
             .error_type(ErrorType::Backend(backend_err))
-            .message(error.to_string())
+            .message(message)
             .build()
     })
+}
+
+/// Most `__cause__` links [`message_with_causes`] follows; a chain can be cyclic.
+const MAX_CAUSE_DEPTH: usize = 8;
+/// Most characters kept from each cause. Wrappers such as vLLM's HF-processor
+/// error embed the prompt and media in their text.
+const MAX_CAUSE_CHARS: usize = 512;
+
+/// The exception's text followed by its `raise ... from` chain. vLLM raises
+/// `EngineGenerateError()` with no message and the real failure as its cause.
+fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.cause(py);
+    for _ in 0..MAX_CAUSE_DEPTH {
+        let Some(current) = cause else {
+            break;
+        };
+        message.push_str("; caused by ");
+        message.extend(current.to_string().chars().take(MAX_CAUSE_CHARS));
+        cause = current.cause(py);
+    }
+    message
 }
 
 /// Channel depth between the response-forwarding task and the consumer of

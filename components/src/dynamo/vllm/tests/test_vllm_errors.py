@@ -69,7 +69,9 @@ async def test_generator_grammar_error_has_safe_public_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_cls", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize(
+    "error_cls", [RuntimeError, asyncio.CancelledError, EngineGenerateError]
+)
 async def test_generator_preserves_other_failures(error_cls):
     from dynamo.vllm.errors import _translate_vllm_client_errors
 

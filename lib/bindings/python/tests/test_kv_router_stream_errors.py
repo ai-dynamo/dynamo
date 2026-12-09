@@ -30,6 +30,15 @@ async def _generate_error(_request, _context=None):
     yield
 
 
+class _EmptyEngineError(Exception):
+    """Like vLLM's `EngineGenerateError`: no message of its own."""
+
+
+async def _generate_chained_error(_request, _context=None):
+    raise _EmptyEngineError() from RuntimeError("intentional KV-router failure")
+    yield
+
+
 @dataclass
 class _Worker:
     """One endpoint served on its own runtime."""
@@ -103,9 +112,10 @@ async def router_runtime(temp_file_store):
 
 
 @pytest.fixture
-async def error_router_endpoint(router_runtime):
+async def error_router_endpoint(router_runtime, request):
+    handler = getattr(request, "param", _generate_error)
     async with _Worker.serve(
-        f"error-router-{uuid.uuid4().hex}.worker.generate"
+        f"error-router-{uuid.uuid4().hex}.worker.generate", handler
     ) as worker:
         endpoint = router_runtime.endpoint(worker.endpoint_path)
         await _wait_for_single_instance(endpoint)
@@ -127,6 +137,12 @@ async def worker_pair(router_runtime):
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("response_buffer_size", [0, 100])
+@pytest.mark.parametrize(
+    "error_router_endpoint",
+    [_generate_error, _generate_chained_error],
+    ids=["message", "chained_cause"],
+    indirect=True,
+)
 async def test_kv_router_propagates_stream_errors(
     error_router_endpoint, response_buffer_size, monkeypatch
 ):
