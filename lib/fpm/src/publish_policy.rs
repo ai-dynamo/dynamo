@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use dynamo_runtime::config::environment_names::llm::DYN_FPM_PUBLISH_MODE;
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use super::{FPM_VERSION, PendingFpm};
 
@@ -106,12 +107,16 @@ pub(super) enum PublishPolicy {
 
 impl PublishPolicy {
     pub(super) fn from_env() -> Self {
-        match std::env::var(DYN_FPM_PUBLISH_MODE).as_deref() {
-            Ok("on_change") => Self::OnChange(HashMap::new()),
-            Ok("full") | Err(std::env::VarError::NotPresent) => Self::Full,
+        let Some(value) = std::env::var_os(DYN_FPM_PUBLISH_MODE) else {
+            return Self::Full;
+        };
+        match value.to_str().map(str::trim) {
+            Some(mode) if mode.eq_ignore_ascii_case("on_change") => Self::OnChange(HashMap::new()),
+            Some(mode) if mode.eq_ignore_ascii_case("full") => Self::Full,
             _ => {
                 tracing::warn!(
                     variable = DYN_FPM_PUBLISH_MODE,
+                    ?value,
                     "Invalid FPM publish mode, using full"
                 );
                 Self::Full
@@ -162,6 +167,22 @@ mod tests {
             iteration_id: None,
             dp_rank: 0,
             counter_id: 1,
+        }
+    }
+
+    #[test]
+    fn publish_mode_from_env() {
+        for (value, on_change) in [
+            (None, false),
+            (Some(" full "), false),
+            (Some("FULL"), false),
+            (Some(" ON_Change "), true),
+            (Some("on_change"), true),
+            (Some("on-change"), false),
+        ] {
+            temp_env::with_var(DYN_FPM_PUBLISH_MODE, value, || {
+                assert_eq!(PublishPolicy::from_env().is_on_change(), on_change);
+            });
         }
     }
 
@@ -248,7 +269,7 @@ mod tests {
         assert!(Frame::from_direct(&pending).should_publish(&sent[1].unwrap(), Duration::ZERO));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn relay_and_direct_publish_identical_frames_and_retry_failed_sends() {
         let mut pending = decode_pass();
         let mut payload = Vec::new();
@@ -290,6 +311,11 @@ mod tests {
                 assert_eq!(result.is_err(), counter == 1);
             }
             assert_eq!(selected, [2, 4, 5, 6, 7]);
+            let stable = Frame::from_direct(&pending);
+            tokio::time::advance(Duration::from_millis(99)).await;
+            assert!(!policy.should_publish(Some(&stable)));
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(policy.should_publish(Some(&stable)));
         }
     }
 

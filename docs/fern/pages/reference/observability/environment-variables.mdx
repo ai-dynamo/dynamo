@@ -312,6 +312,8 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   On workers with Forward Pass Metrics (FPM) enabled, controls which frames reach the event plane. `full` publishes every
   frame. Use `on_change` for live load monitoring. Local trace capture and health checks still
   observe the full input stream in either mode.
+  Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
+  An unrecognized value logs a warning and selects `full`.
 
   For each data-parallel rank, `on_change` publishes the first pass, every zero-duration frame
   (including heartbeats and queue snapshots), and the first pass after one. During steady work it

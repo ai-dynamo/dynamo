@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::{BufRead, BufReader};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use dynamo_fpm::FpmDirectPublisher;
@@ -18,14 +18,17 @@ use tokio::time::timeout;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let output = dir.path().join("trace");
+    // The trace policy caches the output prefix once per process. Each runtime has its own producer ID.
+    const OUTPUT: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/direct-publication");
     temp_env::async_with_vars(
         [
-            (llm::fpm_trace::DYN_FPM_OUTPUT_PATH, output.to_str()),
+            (llm::fpm_trace::DYN_FPM_OUTPUT_PATH, Some(OUTPUT)),
             (llm::fpm_trace::DYN_FPM_TRACE, Some("1")),
             (llm::fpm_trace::DYN_FPM_MODE, Some("full")),
-            (llm::DYN_FPM_PUBLISH_MODE, Some("on_change")),
+            (llm::fpm_trace::DYN_FPM_JSONL_GZ_ROLL_BYTES, None),
+            (llm::fpm_trace::DYN_FPM_MAX_SEGMENTS, None),
+            (llm::fpm_trace::DYN_FPM_SAMPLE_INTERVAL_MS, None),
+            (llm::DYN_FPM_PUBLISH_MODE, Some("full")),
             ("DYN_HEALTH_CHECK_ENABLED", Some("true")),
             (event_plane::DYN_EVENT_PLANE_HOST, Some("127.0.0.1")),
             (zmq_broker::DYN_ZMQ_BROKER_ENABLED, None),
@@ -37,6 +40,9 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                 DistributedConfig::process_local(),
             )
             .await?;
+            let trace_path = tempfile::TempPath::try_from_path(format!(
+                "{OUTPUT}.{}.000000.jsonl.gz", drt.connection_id()
+            ))?;
             let endpoint = drt
                 .namespace("test")?
                 .component("worker")?
@@ -58,8 +64,11 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     .get_endpoint_progress_notifier(endpoint.name())
                     .unwrap()
             };
-            let (publisher, ranks) =
-                FpmDirectPublisher::new(endpoint.clone(), "worker".into(), 1).await?;
+            let (publisher, ranks) = temp_env::async_with_vars(
+                [(llm::DYN_FPM_PUBLISH_MODE, Some("on_change"))],
+                FpmDirectPublisher::new(endpoint.clone(), "worker".into(), 1),
+            )
+            .await?;
             publisher.disable_idle_heartbeat();
             let rank = &ranks[0];
             let mut subscriber =
@@ -73,6 +82,7 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     break;
                 }
             }
+            let pair_started = Instant::now();
             for _ in 0..2 {
                 rank.publish(ForwardPassSnapshot {
                     wall_time_secs: 0.01,
@@ -97,22 +107,26 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     published.push(frame["counter_id"].as_u64().unwrap());
                 }
             }
-            assert_eq!(published.len(), 1);
+            // Receiving the sentinel bounds the time between the two publisher decisions.
+            let refresh_possible = pair_started.elapsed() >= Duration::from_millis(100);
             // The trace writer holds a graceful shutdown guard until gzip is finalized.
             drt.shutdown();
             drt.primary_token().cancelled().await;
             let mut traced = Vec::new();
-            for entry in dir.path().read_dir()? {
-                let gzip = MultiGzDecoder::new(std::fs::File::open(entry?.path())?);
-                for line in BufReader::new(gzip).lines() {
-                    let row: Value = serde_json::from_str(&line?)?;
-                    let frame = &row["event"]["fpm"];
-                    if frame["wall_time"].as_f64().unwrap() > 0.0 {
-                        traced.push(frame["counter_id"].as_u64().unwrap());
-                    }
+            let gzip = MultiGzDecoder::new(std::fs::File::open(&trace_path)?);
+            for line in BufReader::new(gzip).lines() {
+                let row: Value = serde_json::from_str(&line?)?;
+                let frame = &row["event"]["fpm"];
+                if frame["wall_time"].as_f64().unwrap() > 0.0 {
+                    traced.push(frame["counter_id"].as_u64().unwrap());
                 }
             }
-            assert_eq!(traced, [published[0], published[0] + 1]);
+            assert_eq!(traced.len(), 2);
+            assert_eq!(traced[1], traced[0] + 1);
+            assert!(
+                published == traced[..1] || (refresh_possible && published == traced),
+                "event plane {published:?}, full trace {traced:?}, refresh possible {refresh_possible}"
+            );
             Ok(())
         }),
     )

@@ -134,13 +134,19 @@ impl FpmEventRelay {
 
         let trace = rt.block_on(init_fpm_trace(component));
         let progress = EngineProgress::new(&endpoint);
+        let policy = PublishPolicy::from_env();
 
         let publisher =
             rt.block_on(async { EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await })?;
 
-        rt.spawn(async move {
-            Self::relay_loop(zmq_endpoint, publisher, cancel_clone, trace, progress).await;
-        });
+        rt.spawn(Self::relay_loop(
+            zmq_endpoint,
+            publisher,
+            cancel_clone,
+            trace,
+            progress,
+            policy,
+        ));
 
         Ok(Self { cancel })
     }
@@ -156,6 +162,7 @@ impl FpmEventRelay {
         cancel: CancellationToken,
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
+        mut policy: PublishPolicy,
     ) {
         let socket = match connect_sub_socket(&zmq_endpoint, None).await {
             Ok(socket) => socket,
@@ -165,7 +172,6 @@ impl FpmEventRelay {
             }
         };
         let mut socket = socket;
-        let mut policy = PublishPolicy::from_env();
         tracing::info!("FPM relay: connected to {zmq_endpoint}");
 
         loop {
@@ -466,6 +472,7 @@ impl FpmDirectPublisher {
         let publisher = EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?;
         let trace = init_fpm_trace(component).await;
         let mut progress = EngineProgress::new(&endpoint);
+        let mut policy = PublishPolicy::from_env();
 
         // Shared channel: per-dp_rank tasks send snapshots here. A single publisher task
         // serializes them into a reusable buffer and preserves event-plane publish ordering.
@@ -476,7 +483,6 @@ impl FpmDirectPublisher {
         let publisher_worker_id = worker_id.clone();
         rt.spawn(async move {
             let mut payload = Vec::new();
-            let mut policy = PublishPolicy::from_env();
             loop {
                 tokio::select! {
                     biased;
