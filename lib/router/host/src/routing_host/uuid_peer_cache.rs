@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
 use dynamo_runtime::pipeline::Context;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
-use moka::future::Cache;
+use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -37,28 +37,21 @@ pub(super) struct UuidPeerCache {
 }
 
 impl UuidPeerCache {
-    /// The session for `key`: the one a request still holds, else the idle cache's.
-    async fn session(&self, key: SessionKey) -> Arc<Mutex<Session>> {
-        let held = {
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.retain(|_, session| session.strong_count() > 0);
-            active.get(&key).and_then(std::sync::Weak::upgrade)
-        };
-        let session = match held {
-            Some(session) => session,
-            None => {
-                self.sessions
-                    .get_with(key.clone(), async {
-                        Arc::new(Mutex::new(Session::default()))
-                    })
-                    .await
+    /// The session for `key`: the one a request still holds, else the idle cache's. One
+    /// lock covers the lookup and the publication, so concurrent requests share one mutex.
+    fn session(&self, key: SessionKey) -> Arc<Mutex<Session>> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|_, session| session.strong_count() > 0);
+        let session = match active.get(&key).and_then(std::sync::Weak::upgrade) {
+            Some(session) => {
+                self.sessions.insert(key.clone(), session.clone());
+                session
             }
+            None => self
+                .sessions
+                .get_with(key.clone(), || Arc::new(Mutex::new(Session::default()))),
         };
-        self.sessions.insert(key.clone(), session.clone()).await;
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, Arc::downgrade(&session));
+        active.insert(key, Arc::downgrade(&session));
         session
     }
 
@@ -214,7 +207,18 @@ impl Session {
                 .get(&slot.uuid)
                 .is_none_or(|image| !image.processors.contains(&worker))
         });
-        if !needs_peer {
+        let has_fallback = || {
+            slots.iter().filter(|slot| !slot.fresh).any(|slot| {
+                self.images.get(&slot.uuid).is_some_and(|image| {
+                    image
+                        .sources
+                        .iter()
+                        .any(|(id, _)| *id != worker && is_live(*id))
+                })
+            })
+        };
+        // Without a peer slot, references are needed only to carry eviction fallbacks.
+        if !needs_peer && !has_fallback() {
             return Some(Vec::new());
         }
         slots
@@ -430,7 +434,7 @@ impl RoutingHost {
         slots: Vec<ImageSlot>,
     ) -> Result<Stream, Error> {
         let key = (request.model.clone(), session_id.to_owned());
-        let session = cache.session(key).await;
+        let session = cache.session(key);
         // A request cancelled while an earlier turn of its session streams must not wait.
         let context = request.context();
         let mut session = tokio::select! {
@@ -699,14 +703,29 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_held_session_survives_eviction_from_the_idle_cache() {
-        let cache = UuidPeerCache::new();
+    #[test]
+    fn a_held_session_survives_eviction_from_the_idle_cache() {
+        let cache = Arc::new(UuidPeerCache::new());
         let key = ("model".to_owned(), "session".to_owned());
-        let held = cache.session(key.clone()).await;
-        cache.sessions.invalidate(&key).await;
-        assert!(Arc::ptr_eq(&held, &cache.session(key.clone()).await));
-        drop(held);
+        let held = cache.session(key.clone());
+        cache.sessions.invalidate(&key);
+        assert!(Arc::ptr_eq(&held, &cache.session(key.clone())));
+
+        // Concurrent first lookups, racing evictions, all get the same session.
+        let other = ("model".to_owned(), "other".to_owned());
+        let sessions: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let session = cache.session(other.clone());
+                        cache.sessions.invalidate(&other);
+                        session
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(sessions.iter().all(|s| Arc::ptr_eq(s, &sessions[0])));
     }
 
     #[test]
