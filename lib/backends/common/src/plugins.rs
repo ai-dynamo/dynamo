@@ -145,17 +145,6 @@ impl EngineParameters {
         Ok(Self(value))
     }
 
-    /// Parameters from a plugin-owned type, for a host that parses an engine's settings itself:
-    /// a sidecar maps its typed command line into the type the provider deserializes.
-    pub fn from_serialize<T: serde::Serialize>(value: &T) -> Result<Self, EngineProviderError> {
-        let value = serde_json::to_value(value)
-            .map_err(|error| EngineProviderError::new(format!("parameters: {error}")))?;
-        if !value.is_object() {
-            return Err(EngineProviderError::new("parameters must be a JSON object"));
-        }
-        Ok(Self(value))
-    }
-
     /// Deserialize into a plugin-owned type. Give it `#[serde(deny_unknown_fields)]` so a
     /// mistyped key fails at startup.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, EngineProviderError> {
@@ -395,20 +384,6 @@ mod tests {
             error.to_string().ends_with("it supports: sidecar"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn parameters_round_trip_through_a_plugin_type() {
-        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
-        struct Settings {
-            limit: u32,
-        }
-        let parameters = EngineParameters::from_serialize(&Settings { limit: 3 }).unwrap();
-        assert_eq!(
-            parameters.deserialize::<Settings>().unwrap(),
-            Settings { limit: 3 }
-        );
-        assert!(EngineParameters::from_serialize(&3).is_err());
     }
 
     #[test]
