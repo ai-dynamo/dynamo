@@ -198,6 +198,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             membership_rx,
             transport,
             Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
             DEFAULT_RECOVERY_ATTEMPT_TIMEOUT,
         )
     }
@@ -208,6 +209,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         membership_rx: watch::Receiver<KvSourceMembershipView>,
         transport: Arc<dyn WorkerQueryTransport>,
         recovery_semaphore: Arc<Semaphore>,
+        gap_semaphore: Arc<Semaphore>,
         recovery_attempt_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -219,7 +221,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             slots: DashMap::new(),
             publisher_bindings: DashMap::new(),
             recovery_lane: RecoveryLane::with_semaphore(recovery_semaphore),
-            gap_semaphore: Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            gap_semaphore,
             recovery_attempt_timeout,
             cancellation_token: CancellationToken::new(),
             unbound_batches_dropped: DashMap::new(),
@@ -2187,6 +2189,7 @@ mod tests {
             rx,
             transport.clone(),
             Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(1)),
             Duration::from_millis(20),
         );
         let slow_target = source(&kv_endpoint, 1).recovery_target.unwrap();
@@ -2199,9 +2202,17 @@ mod tests {
         });
         transport.slow_started.notified().await;
 
-        // The snapshot holds the only initial permit. A live gap can dispatch immediately.
+        // The slow gap reaches the worker while the snapshot is still in flight.
+        let gap_target = source(&kv_endpoint, 1).recovery_target.unwrap();
+        let mut slow_gap =
+            Box::pin(client.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1));
+        assert!(futures::poll!(&mut slow_gap).is_pending());
+        assert!(futures::poll!(Box::pin(transport.slow_started.notified())).is_ready());
+
         let gap = client.fetch_recovery_response((2, 0), healthy_target.clone(), Some(7), None, 1);
         tokio::pin!(gap);
+        assert!(futures::poll!(&mut gap).is_pending());
+        drop(slow_gap);
         assert!(matches!(futures::poll!(gap), std::task::Poll::Ready(Ok(_))));
 
         let response = tokio::time::timeout(

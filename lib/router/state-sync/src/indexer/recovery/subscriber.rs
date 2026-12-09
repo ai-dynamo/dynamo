@@ -594,6 +594,7 @@ pub async fn start_target_subscriber<T: RecoveryTarget>(
         component.clone(),
         target,
         membership_watch.clone(),
+        // Pool relay caps all worker queries across pools with one process-wide budget.
         recovery_semaphore.clone(),
         recovery_semaphore,
         recovery_attempt_timeout,
