@@ -543,6 +543,8 @@ pub enum KvEventSource {
         heartbeat_timeout: Option<std::time::Duration>,
         /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
         idempotent_stores: bool,
+        /// Wide-pad multimodal identities; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
+        engine_owned_mm_identity: bool,
     },
     Push {
         on_ready: OnPublisherReady,

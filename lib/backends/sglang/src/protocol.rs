@@ -183,6 +183,9 @@ pub(crate) fn build_generate_request(
         image_data,
         video_data,
         audio_data,
+        cache_salt: request.cache_salt().map(|salt| pb::StringOrList {
+            value: Some(pb::string_or_list::Value::One(salt.to_string())),
+        }),
         priority: routing.and_then(|routing| routing.priority).map(i64::from),
         require_reasoning: Some(request.require_reasoning),
         lora_path: routing
