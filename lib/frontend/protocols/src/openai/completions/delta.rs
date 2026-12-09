@@ -47,13 +47,6 @@ pub struct DeltaGenerator {
     /// For /v1/completions the prompt ids are a PER-CHOICE field and vLLM gates
     /// them on `has_echoed[i]`, indexed by choice.
     emitted_prompt_token_ids: HashSet<u32>,
-    /// The engine's own prompt, when it reports one. See the chat generator's
-    /// field of the same name. No /v1/completions request sets the flag that
-    /// asks for it today -- only a media prompt needs it and this endpoint has
-    /// no messages to carry media -- but the two generators read one capture
-    /// and letting them disagree about it is what put the legacy unexpanded
-    /// sequence in the root field before.
-    engine_prompt_token_ids: Option<Vec<TokenIdType>>,
 }
 
 /// What `echo: true` needs to rebuild the prompt side of a choice: the prompt the
@@ -182,7 +175,6 @@ impl DeltaGenerator {
             ),
             echo: None,
             emitted_prompt_token_ids: HashSet::new(),
-            engine_prompt_token_ids: None,
         }
     }
 
@@ -402,19 +394,17 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         let chunk_token_ids: Option<Vec<crate::types::TokenIdType>> =
             return_token_ids.then(|| delta.token_ids.clone());
         let choice_index = delta.index.unwrap_or(0);
-        if return_token_ids && self.engine_prompt_token_ids.is_none() {
-            self.engine_prompt_token_ids =
-                crate::worker::llm_backend::engine_prompt_token_ids_from_engine_data(
-                    delta.engine_data.as_deref(),
-                );
-        }
+        // This endpoint has no messages, so it cannot carry media, so the prompt
+        // this frontend rendered is always the one the engine runs. The capture is
+        // therefore engine-exact whenever it exists, and no completions request
+        // ever asks a worker to report its own (`return_prompt_token_ids` is set
+        // only for a media prompt). Chat owns the engine-report path.
         let choice_prompt_token_ids: Option<Vec<crate::types::TokenIdType>> =
             if return_token_ids && !self.emitted_prompt_token_ids.contains(&choice_index) {
                 self.state
                     .tracker_ref()
                     .engine_exact_prompt_token_ids()
                     .map(<[crate::types::TokenIdType]>::to_vec)
-                    .or_else(|| self.engine_prompt_token_ids.clone())
             } else {
                 None
             };
@@ -765,53 +755,6 @@ mod tests {
             routing_data: None,
             jailed_text: None,
         }
-    }
-
-    /// /v1/completions reads the same capture as chat and resolves it the same
-    /// way. No completions request asks the engine today (see the generator's
-    /// `engine_prompt_token_ids` field), so this pins the reader rather than a
-    /// live path: the two generators disagreeing about one capture is what put
-    /// the legacy unexpanded sequence in the vLLM-compatible field before.
-    #[test]
-    fn test_prompt_token_ids_prefer_the_engine_report_and_ignore_the_legacy_key() {
-        let mut request = create_test_request();
-        request.common.return_token_ids = Some(true);
-        let mut generator = request.response_generator("req-cmpl-engine".to_string());
-        generator
-            .tracker()
-            .set_prompt_token_ids(vec![1, 2, 3], false);
-
-        let mut output = make_backend_output_with_engine_data();
-        output.engine_data = Some(Box::new(serde_json::json!({
-            "engine_prompt_token_ids": [1, 9, 9, 3],
-            "prompt_token_ids": [1, 2, 3]
-        })));
-
-        let response = generator
-            .choice_from_postprocessor(output)
-            .expect("should produce a response");
-
-        assert_eq!(
-            response.inner.choices[0].prompt_token_ids,
-            Some(vec![1, 9, 9, 3])
-        );
-
-        // Without the engine's key, the legacy one alone must not serve it.
-        let mut request = create_test_request();
-        request.common.return_token_ids = Some(true);
-        let mut generator = request.response_generator("req-cmpl-legacy".to_string());
-        generator
-            .tracker()
-            .set_prompt_token_ids(vec![1, 2, 3], false);
-
-        let mut output = make_backend_output_with_engine_data();
-        output.engine_data = Some(Box::new(serde_json::json!({"prompt_token_ids": [1, 2, 3]})));
-
-        let response = generator
-            .choice_from_postprocessor(output)
-            .expect("should produce a response");
-
-        assert_eq!(response.inner.choices[0].prompt_token_ids, None);
     }
 
     #[test]
