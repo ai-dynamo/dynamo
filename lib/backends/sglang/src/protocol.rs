@@ -9,6 +9,7 @@ use dynamo_backend_common::{
     LLMEngineOutput, LLMEngineOutputExt, MultimodalData, PreprocessedRequest, PromptTokensDetails,
     StopConditions, StopReason, TopLogprob, usage,
 };
+use dynamo_runtime::error::{BackendError, ErrorType, RetryHint};
 use serde_json::{Map, Value};
 
 use dynamo_backend_common::transport::v14::PromptField;
@@ -658,6 +659,7 @@ pub(crate) enum FrameOutput {
 /// Converts one `sglang.api.v1` Generate stream into Dynamo outputs.
 pub(crate) struct ResponseConverter {
     is_prefill: bool,
+    is_decode: bool,
     return_tokens_as_ids: bool,
     stop_conditions: StopConditions,
     prompt_tokens: u32,
@@ -668,12 +670,14 @@ pub(crate) struct ResponseConverter {
 impl ResponseConverter {
     pub(crate) fn new(
         is_prefill: bool,
+        is_decode: bool,
         return_tokens_as_ids: bool,
         stop_conditions: StopConditions,
         prompt_tokens: u32,
     ) -> Self {
         Self {
             is_prefill,
+            is_decode,
             return_tokens_as_ids,
             stop_conditions,
             prompt_tokens,
@@ -704,7 +708,7 @@ impl ResponseConverter {
 
         if self.is_prefill {
             return if is_terminal {
-                terminal_from_meta(&meta, self.prompt_tokens, 0, &self.stop_conditions)
+                terminal_from_meta(false, &meta, self.prompt_tokens, 0, &self.stop_conditions)
                     .map(FrameOutput::Terminal)
             } else {
                 Ok(FrameOutput::Skip)
@@ -717,6 +721,7 @@ impl ResponseConverter {
         self.generated = self.generated.saturating_add(token_ids.len() as u32);
         if is_terminal {
             let mut terminal = terminal_from_meta(
+                self.is_decode,
                 &meta,
                 self.prompt_tokens,
                 self.generated,
@@ -786,6 +791,7 @@ pub(crate) fn coded_error(operation: &str, message: &str, code: u32) -> DynamoEr
 }
 
 pub(crate) fn terminal_from_meta(
+    is_decode: bool,
     meta: &pb::GenerateMetaInfo,
     prompt_tokens: u32,
     generated: u32,
@@ -816,13 +822,15 @@ pub(crate) fn terminal_from_meta(
             return Err(terminal_failure(
                 "abort",
                 &serde_json::json!({
+                    "type": "abort",
                     "message": abort.message,
                     "status_code": abort.status_code,
                     "err_type": abort.err_type,
                 }),
+                is_decode,
             ));
         }
-        FinishKind::Unknown(raw) => (unknown_finish(raw)?, None),
+        FinishKind::Unknown(raw) => (unknown_finish(raw, is_decode)?, None),
     };
     // A zero proto3 scalar may be unreported. Leave it to the frontend estimator.
     let reasoning_tokens = meta.reasoning_tokens.min(u64::from(generated)) as u32;
@@ -838,13 +846,13 @@ pub(crate) fn terminal_from_meta(
 }
 
 /// A finish type outside api.v1's typed arms, passed through as JSON text.
-fn unknown_finish(raw: &str) -> Result<LLMEngineOutput, DynamoError> {
+fn unknown_finish(raw: &str, is_decode: bool) -> Result<LLMEngineOutput, DynamoError> {
     let finish: Value = serde_json::from_str(raw).map_err(|error| {
         client::protocol_error(format!("invalid SGLang finish_reason: {error}"))
     })?;
     match finish.get("type").and_then(Value::as_str) {
         Some("cancelled") => Ok(LLMEngineOutput::cancelled()),
-        Some(kind @ ("abort" | "error")) => Err(terminal_failure(kind, &finish)),
+        Some(kind @ ("abort" | "error")) => Err(terminal_failure(kind, &finish, is_decode)),
         Some(other) => Err(client::protocol_error(format!(
             "SGLang returned unsupported finish_reason type `{other}`"
         ))),
@@ -856,7 +864,7 @@ fn unknown_finish(raw: &str) -> Result<LLMEngineOutput, DynamoError> {
 
 /// A failed generation, classified by its HTTP status code: a 4xx is the
 /// request's fault, anything else the engine's.
-pub(crate) fn terminal_failure(finish_type: &str, finish: &Value) -> DynamoError {
+pub(crate) fn terminal_failure(finish_type: &str, finish: &Value, is_decode: bool) -> DynamoError {
     let message = finish
         .get("message")
         .and_then(Value::as_str)
@@ -870,11 +878,28 @@ pub(crate) fn terminal_failure(finish_type: &str, finish: &Value) -> DynamoError
             .unwrap_or_else(|| "unknown".to_string()),
         err_type.unwrap_or("unknown")
     );
-    if matches!(status_code, Some(400..=499)) {
+    if let Some(error) = kv_transfer_error(finish, is_decode) {
+        error
+    } else if matches!(status_code, Some(400..=499)) {
         client::invalid_argument(detail)
     } else {
         client::protocol_error(detail)
     }
+}
+
+pub(crate) fn kv_transfer_error(finish: &Value, is_decode: bool) -> Option<DynamoError> {
+    let message = finish.get("message")?.as_str()?;
+    (is_decode
+        && finish.get("type").and_then(Value::as_str) == Some("abort")
+        && finish.get("status_code").and_then(Value::as_i64) == Some(500)
+        && message.starts_with("Decode transfer failed for request "))
+    .then(|| {
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message(message)
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build()
+    })
 }
 
 /// A matched user stop token is reported; system and hidden stop tokens are not.

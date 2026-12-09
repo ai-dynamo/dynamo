@@ -67,22 +67,23 @@ fn stream_error(code: u32, message: &str) -> pb::GenerateStreamError {
 }
 
 fn converter() -> ResponseConverter {
-    ResponseConverter::new(false, false, StopConditions::default(), 4)
+    ResponseConverter::new(false, false, false, StopConditions::default(), 4)
 }
 
 #[test]
 fn malformed_terminal_is_rejected() {
     let stop = StopConditions::default();
-    let error = terminal_from_meta(&pb::GenerateMetaInfo::default(), 4, 0, &stop).unwrap_err();
+    let error =
+        terminal_from_meta(false, &pb::GenerateMetaInfo::default(), 4, 0, &stop).unwrap_err();
     assert!(error.to_string().contains("missing finish_reason"));
     let missing_kind = pb::GenerateMetaInfo {
         finish_reason: Some(pb::FinishReason { kind: None }),
         ..Default::default()
     };
-    let error = terminal_from_meta(&missing_kind, 4, 0, &stop).unwrap_err();
+    let error = terminal_from_meta(false, &missing_kind, 4, 0, &stop).unwrap_err();
     assert!(error.to_string().contains("missing a type"));
     for raw in ["invalid", "{}", r#"{"type": "mystery"}"#] {
-        assert_protocol_error(terminal_from_meta(&unknown(raw), 4, 0, &stop).unwrap_err());
+        assert_protocol_error(terminal_from_meta(false, &unknown(raw), 4, 0, &stop).unwrap_err());
     }
 }
 
@@ -121,7 +122,7 @@ fn typed_finish_reasons_preserve_usage_and_user_string() {
             None,
         ),
     ] {
-        let terminal = terminal_from_meta(&meta, 4, 3, &StopConditions::default()).unwrap();
+        let terminal = terminal_from_meta(false, &meta, 4, 3, &StopConditions::default()).unwrap();
         assert_eq!(terminal.finish_reason, Some(expected));
         assert_eq!(terminal.stop_reason, stop);
         assert!(terminal.token_ids.is_empty());
@@ -156,7 +157,7 @@ fn user_stop_tokens_are_preserved_and_system_stop_tokens_are_hidden() {
             stop_token_ids_hidden: hidden_ids,
             ..Default::default()
         };
-        let terminal = terminal_from_meta(&meta, 4, 3, &stop_conditions).unwrap();
+        let terminal = terminal_from_meta(false, &meta, 4, 3, &stop_conditions).unwrap();
         assert_eq!(terminal.stop_reason, expected);
         assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
     }
@@ -183,7 +184,8 @@ fn terminal_errors_preserve_backend_category_and_details() {
             .to_string(),
         );
         for (kind, meta) in [("abort", abort), ("error", error_type)] {
-            let error = terminal_from_meta(&meta, 4, 3, &StopConditions::default()).unwrap_err();
+            let error =
+                terminal_from_meta(false, &meta, 4, 3, &StopConditions::default()).unwrap_err();
             assert_eq!(error.error_type(), ErrorType::Backend(expected));
             let detail = error.to_string();
             assert!(
@@ -199,6 +201,7 @@ fn terminal_errors_preserve_backend_category_and_details() {
         }
     }
     let error = terminal_from_meta(
+        false,
         &meta_with_finish(FinishKind::Abort(Box::default())),
         4,
         0,
@@ -312,7 +315,7 @@ fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
 fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     // Rust incremental streams send input logprobs once, on the first frame,
     // and empty lists afterwards.
-    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let mut converter = ResponseConverter::new(false, false, false, StopConditions::default(), 3);
     let first = pb::GenerateMetaInfo {
         prompt_tokens: 3,
         output_token_logprobs: Some(entries(vec![entry(Some(-0.5), 101, None)])),
@@ -445,7 +448,7 @@ fn terminal_engine_data_handles_prompt_logprob_encodings() {
 
 #[test]
 fn prefill_reports_only_its_terminal_without_tokens() {
-    let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4);
+    let mut converter = ResponseConverter::new(true, false, false, StopConditions::default(), 4);
     assert!(matches!(
         converter
             .frame(frame(&[7], pb::GenerateMetaInfo::default()))
@@ -595,5 +598,62 @@ fn malformed_selected_and_top_logprob_entries_are_rejected() {
             ..Default::default()
         };
         assert_protocol_error(extract_logprobs(&meta, false).unwrap_err());
+    }
+}
+
+#[test]
+fn transfer_abort_migrates_only_disaggregated_decode() {
+    for (is_decode, status, message, migrates) in [
+        (
+            true,
+            500,
+            "Decode transfer failed for request rank=0 rid=req",
+            true,
+        ),
+        (
+            false,
+            500,
+            "Decode transfer failed for request rank=0 rid=req",
+            false,
+        ),
+        (
+            true,
+            400,
+            "Decode transfer failed for request rank=0 rid=req",
+            false,
+        ),
+        (true, 500, "Grammar compiler failed internally", false),
+    ] {
+        let abort = meta_with_finish(FinishKind::Abort(Box::new(pb::FinishAbort {
+            message: Some(message.into()),
+            status_code: Some(status),
+            err_type: None,
+        })));
+        let raw = unknown(
+            &json!({
+                "type": "abort", "message": message, "status_code": status,
+            })
+            .to_string(),
+        );
+        for meta in [abort, raw] {
+            let mut converter =
+                ResponseConverter::new(false, is_decode, false, StopConditions::default(), 4);
+            let error = converter
+                .frame(frame(&[], meta))
+                .err()
+                .expect("abort must fail");
+            let expected = if migrates {
+                BackendError::Disconnected
+            } else if status == 400 {
+                BackendError::InvalidArgument
+            } else {
+                BackendError::Unknown
+            };
+            assert_eq!(error.error_type(), ErrorType::Backend(expected));
+            assert_eq!(
+                error.retry_hint(),
+                migrates.then_some(RetryHint::KvTransferFailed)
+            );
+        }
     }
 }

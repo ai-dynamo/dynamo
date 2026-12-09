@@ -25,7 +25,7 @@ from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.llm import HttpError
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument, KvTransferFailed
+from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
 from dynamo.sglang._compat import (
     cache_salt_kwargs,
     filter_supported_async_generate_kwargs,
@@ -42,6 +42,7 @@ from dynamo.sglang.engine_generate import (
     native_generate_payload,
     native_generate_stream,
     new_sglang_request_id,
+    raise_if_sglang_kv_transfer_error,
 )
 from dynamo.sglang.kv_hints import kv_hint_kwargs
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -112,12 +113,9 @@ def _raise_if_sglang_error(
 
     message = message[:_MAX_ABORT_MESSAGE_LENGTH]
 
-    if (
-        is_disaggregated_decode
-        and status_code == 500
-        and message.startswith("Decode transfer failed for request ")
-    ):
-        raise KvTransferFailed(message)
+    raise_if_sglang_kv_transfer_error(
+        finish_reason, is_disaggregated_decode=is_disaggregated_decode
+    )
 
     if status_code == 400:
         # Explicit InvalidArgument keeps a client-visible validation message

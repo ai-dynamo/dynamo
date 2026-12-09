@@ -5,7 +5,7 @@
 
 use std::{io, time::Duration};
 
-use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
+use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect, inspect_with_decode};
 use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
@@ -344,6 +344,7 @@ impl NativeHttp {
     ) -> BoxStream<'static, Result<LLMEngineOutput, DynamoError>> {
         Box::pin(async_stream::stream! {
             let is_prefill = request.is_prefill;
+            let is_decode = request.is_decode;
             let keep_prefill_output = request.keep_prefill_output;
             let mut prefill_handoff = request.prefill_handoff;
             let stopped_ctx = ctx.inner_arc();
@@ -437,15 +438,18 @@ impl NativeHttp {
                         finish.get("type").and_then(Value::as_str)
                 {
                     abort_guard.request_id = None;
-                    yield Err(protocol::terminal_failure(kind, finish));
+                    yield Err(protocol::terminal_failure(kind, finish, false));
                     return;
                 }
                 // The router counts decode output from token_ids; clients get the
                 // opaque response. Prefill reports none, as on the gRPC path, and
                 // fails on backend errors before its payload is discarded.
-                let Inspected { mut output, terminal, has_output } = match inspect(response, is_prefill) {
+                let Inspected { mut output, terminal, has_output } = match inspect_with_decode(response, is_prefill, is_decode) {
                     Ok(inspected) => inspected,
                     Err(error) => {
+                        if error.retry_hint() == Some(dynamo_runtime::error::RetryHint::KvTransferFailed) {
+                            abort_guard.request_id = None;
+                        }
                         yield Err(error);
                         return;
                     }
@@ -1060,6 +1064,47 @@ mod tests {
             ErrorType::Backend(BackendError::StreamIncomplete)
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_transfer_abort_migrates_only_decode() {
+        let response = json!({"meta_info": {"finish_reason": {
+            "type": "abort", "status_code": 500,
+            "message": "Decode transfer failed for request rank=0 rid=req",
+        }}});
+        for is_decode in [false, true] {
+            let (port, server) =
+                serve_once(format!("data: {response}\n\ndata: [DONE]\n\n"), "200 OK").await;
+            let mut request = native_request(false);
+            request.is_decode = is_decode;
+            let mut stream = native_http(port).generate(
+                request,
+                GenerateContext::new(dynamo_backend_common::testing::mock_context(), None),
+                CancellationToken::new(),
+            );
+            let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap();
+            if is_decode {
+                let error = item.unwrap_err();
+                assert_eq!(
+                    error.error_type(),
+                    ErrorType::Backend(BackendError::Disconnected)
+                );
+                assert_eq!(
+                    error.retry_hint(),
+                    Some(dynamo_runtime::error::RetryHint::KvTransferFailed)
+                );
+            } else {
+                assert!(matches!(
+                    item.unwrap().finish_reason,
+                    Some(dynamo_backend_common::FinishReason::Error(_))
+                ));
+            }
+            assert!(stream.next().await.is_none());
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
