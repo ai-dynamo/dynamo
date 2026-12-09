@@ -29,15 +29,11 @@ pub struct TrtllmParameters {
     pub transport: GrpcTransportParameters,
     /// Hugging Face model ID or local path for tokenization and templates.
     pub model_path: String,
-    #[serde(default)]
     pub context_length: Option<u32>,
     /// Shared secret for signed parent-session routing hints.
-    #[serde(default)]
     pub subagent_affinity_auth_key: Option<String>,
-    #[serde(default)]
     pub structural_tag: Option<StructuralTagFlag>,
     /// Unset keeps the engine's default, which allows them.
-    #[serde(default)]
     pub allow_remote_media_urls: Option<bool>,
 }
 

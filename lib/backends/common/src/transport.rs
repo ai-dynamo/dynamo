@@ -109,7 +109,6 @@ impl Default for GrpcTransportConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcTransportParameters {
-    #[serde(default)]
     pub connections: Option<NonZeroUsize>,
     #[serde(
         default,

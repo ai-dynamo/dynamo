@@ -28,11 +28,8 @@ pub const ENGINE_TYPE: &str = "sglang";
 pub struct SglangParameters {
     #[serde(default)]
     pub transport: GrpcTransportParameters,
-    #[serde(default)]
     pub bootstrap_host: Option<String>,
-    #[serde(default)]
     pub native_http_max_event_bytes: Option<NonZeroUsize>,
-    #[serde(default)]
     pub structural_tag: Option<StructuralTagFlag>,
 }
 
@@ -156,7 +153,10 @@ mod tests {
     fn no_parameters_keep_the_defaults() {
         let defaults = SglangEngineOptions::new(options().endpoint);
         let mut rebuilt = SglangEngineOptions::new(options().endpoint);
-        SglangParameters::default().apply(&mut rebuilt);
+        // What a direct frontend passes: the registry's provider deserializes no parameters.
+        let none: SglangParameters = EngineParameters::empty().deserialize().unwrap();
+        assert_eq!(none, SglangParameters::default());
+        none.apply(&mut rebuilt);
         assert_eq!(rebuilt.transport, defaults.transport);
         assert_eq!(
             rebuilt.native_http_max_event_bytes,

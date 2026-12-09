@@ -28,7 +28,6 @@ pub struct LpxParameters {
     /// model paths are inside its container.
     pub model_path: String,
     /// The model name the engine must serve.
-    #[serde(default)]
     pub served_model_name: Option<String>,
 }
 

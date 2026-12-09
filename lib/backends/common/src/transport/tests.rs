@@ -61,6 +61,10 @@ fn registry_parameters_give_durations_in_whole_seconds() {
             startup_deadline: Some(Duration::from_secs(11)),
         }
     );
+    assert_eq!(
+        serde_json::from_str::<GrpcTransportParameters>("{}").unwrap(),
+        GrpcTransportParameters::default()
+    );
     // The key carries its unit, and a mistyped one fails.
     assert!(serde_json::from_str::<GrpcTransportParameters>(r#"{"retry_interval": 1}"#).is_err());
 }

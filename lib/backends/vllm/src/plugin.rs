@@ -28,11 +28,8 @@ pub struct VllmParameters {
     #[serde(default)]
     pub transport: GrpcTransportParameters,
     /// vLLM's HTTP base URL, for RL compatibility operations.
-    #[serde(default)]
     pub http_endpoint: Option<String>,
-    #[serde(default)]
     pub rl_world_size: Option<NonZeroU32>,
-    #[serde(default)]
     pub structural_tag: Option<StructuralTagFlag>,
 }
 
@@ -148,7 +145,9 @@ mod tests {
     fn no_parameters_keep_the_defaults() {
         let defaults = VllmEngineOptions::new(options().endpoint);
         let mut rebuilt = VllmEngineOptions::new(options().endpoint);
-        VllmParameters::default().apply(&mut rebuilt).unwrap();
+        let none: VllmParameters = EngineParameters::empty().deserialize().unwrap();
+        assert_eq!(none, VllmParameters::default());
+        none.apply(&mut rebuilt).unwrap();
         assert_eq!(rebuilt.transport, defaults.transport);
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
