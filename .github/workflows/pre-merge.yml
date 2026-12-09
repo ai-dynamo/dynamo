@@ -481,10 +481,12 @@ jobs:
       working-directory: ${{ matrix.dir }}
       run: cargo fmt -- --check
     - name: Install cargo-deny
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f  # v2.90.18
-      with:
-        tool: cargo-deny@0.19.0
-        fallback: none
+      run: |
+        archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.0/cargo-deny-0.19.0-x86_64-unknown-linux-musl.tar.gz
+        echo "0e8c2aa59128612c90d9e09c02204e912f29a5b8d9a64671b94608cbe09e064f  $archive" | sha256sum -c
+        tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-deny-0.19.0-x86_64-unknown-linux-musl/cargo-deny
+        install "$RUNNER_TEMP/cargo-deny-0.19.0-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
     - name: Run cargo-deny
       working-directory: ${{ matrix.dir }}
       run: cargo-deny -L error --all-features check licenses bans --config ${{ github.workspace }}/deny.toml
@@ -561,10 +563,12 @@ jobs:
     - name: Set up Rust CI
       uses: ./.github/actions/setup-rust-ci
     - name: Install cargo-hack
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f  # v2.90.18
-      with:
-        tool: cargo-hack@0.6.45
-        fallback: none
+      run: |
+        archive="$RUNNER_TEMP/cargo-hack.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" https://github.com/taiki-e/cargo-hack/releases/download/v0.6.45/cargo-hack-x86_64-unknown-linux-gnu.tar.gz
+        echo "16394b932180a4ae509a22b3b8294fc2525573d8592420133c428457ed676d5d  $archive" | sha256sum -c
+        tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-hack
+        install "$RUNNER_TEMP/cargo-hack" "$HOME/.cargo/bin/cargo-hack"
     - name: Check isolated kv-router feature builds
       # Workspace feature unification hides these; check each feature on its own.
       run: cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
@@ -692,10 +696,12 @@ jobs:
         cargo clippy --locked --no-deps -p dynamo-llm --no-default-features \
           --features kv-router-stress --bench kv_router_bench -- -D warnings
     - name: Install cargo-machete
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f  # v2.90.18
-      with:
-        tool: cargo-machete@0.9.1
-        fallback: none
+      run: |
+        archive="$RUNNER_TEMP/cargo-machete.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" https://github.com/bnjbvr/cargo-machete/releases/download/v0.9.1/cargo-machete-v0.9.1-x86_64-unknown-linux-musl.tar.gz
+        echo "640b0814480b401e4e72201e52a13e1311b8eb8d7c27faa08bbe9886f252f26d  $archive" | sha256sum -c
+        tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-machete-v0.9.1-x86_64-unknown-linux-musl/cargo-machete
+        install "$RUNNER_TEMP/cargo-machete-v0.9.1-x86_64-unknown-linux-musl/cargo-machete" "$HOME/.cargo/bin/cargo-machete"
     - name: Run cargo-machete
       working-directory: ${{ matrix.dir }}
       run: cargo machete
