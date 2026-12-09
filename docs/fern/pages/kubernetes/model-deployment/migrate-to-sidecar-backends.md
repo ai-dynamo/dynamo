@@ -17,7 +17,7 @@ Before you switch, check the [sidecar support matrix](../../developer-guide/know
 | Dynamo frontend and sidecar images | `dynamo-frontend` and `dynamo-sidecar`, 1.6.0 or later |
 | Kubernetes | 1.29 or later, for native sidecar containers |
 | vLLM | Any release whose `vllm-rs` serves `vllm-proto` 0.1.0 or later. Multinode DP needs 0.3.0 (vLLM v0.31.0 or later), and some request controls need 0.6.0; see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions) |
-| SGLang | v0.5.23 or later with `SGLANG_RUST_SERVER=1` for the `main` (1.8.0) sidecar; v0.5.16 to v0.5.22 for the 1.6.x and 1.7.x sidecars |
+| SGLang | v0.5.23 or later, started with `SGLANG_RUST_SERVER=1`. Earlier SGLang releases serve the `sglang.runtime.v1` gRPC API, which the 1.6.x and 1.7.x sidecars used; it is deprecated, and `sglang.api.v1` is a breaking change from it |
 | TensorRT-LLM | A 1.4.0 release candidate or nightly with OpenEngine gRPC; KV-aware routing needs `1.4.0a0.dev202610180820` or later |
 
 The sidecar and engine each speak a versioned gRPC contract. For the proto version of every Dynamo and engine release, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
