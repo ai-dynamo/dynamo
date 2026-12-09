@@ -626,6 +626,47 @@ async fn cancelled_encoder_handoff_never_starts_independent_prefill() {
 }
 
 #[tokio::test]
+async fn schedule_books_nothing_for_a_releasable_export_whose_client_stopped() {
+    use crate::stage_router::StageRouter;
+
+    let router = fresh_decode_router_with_mode(RouterMode::RoundRobin);
+    router.set_test_binding(Some(local_prefill_binding("schedule-cancelled").await));
+    let mut request = inference_request();
+    request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+    let mut request = SingleIn::new(request);
+    request.insert(
+        ENCODER_RESULT_RELEASE_SUPPORTED,
+        EncoderResultReleaseSupported(true),
+    );
+    request.context().stop_generating();
+
+    let Err(error) = router.schedule(&request).await else {
+        panic!("schedule must not book a prefill worker for a stopped client");
+    };
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn trait_preview_keeps_a_must_consume_export_on_remote_prefill() {
+    use crate::stage_router::StageRouter;
+
+    let router = conditional_router(false);
+    router.set_test_binding(Some(local_prefill_binding("preview-must-consume").await));
+    // No release capability in the context, so the export must be consumed.
+    let mut request = inference_request();
+    request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+
+    let preview = router.preview(&SingleIn::new(request)).await.unwrap();
+    assert!(matches!(
+        preview,
+        crate::prefill_router::stage::PrefillPreview::RemotePrefill
+    ));
+}
+
+#[tokio::test]
 async fn releasable_handoff_can_bypass_prefill() {
     let fixture = ConditionalFixture::new("encoder-bypass-controls").await;
     fixture

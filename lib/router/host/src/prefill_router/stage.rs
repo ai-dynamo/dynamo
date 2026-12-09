@@ -15,21 +15,22 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use dynamo_frontend_protocols::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
     worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
 };
 use dynamo_runtime::{
     engine::AsyncEngineContext,
     error::{ErrorType, match_error_chain},
-    pipeline::{AsyncEngineContextProvider, ManyOut, SingleIn, async_trait},
+    pipeline::{AsyncEngineContextProvider, Context, ManyOut, SingleIn, async_trait},
     protocols::annotated::Annotated,
 };
 
 use super::{
     ActivationSnapshot, BYPASS_REMOTE_PREFILL_ANNOTATION, EncoderHandoff, PrefillBinding,
     PrefillRouter, PreparedPrefill, cancellation,
-    conditional_bypass::ConditionalDisaggDecodeDecision, prefill_activation_pending_error,
-    prefill_changed_error, with_bypass_marker,
+    conditional_bypass::ConditionalDisaggDecodeDecision, independent_prefill_context,
+    prefill_activation_pending_error, prefill_changed_error, with_bypass_marker,
 };
 use crate::{
     request_lease::RequestAttemptRelease, routing_host::RoutePlan, stage_router::StageRouter,
@@ -80,11 +81,17 @@ impl StageRouter for PrefillRouter {
     /// Fails closed while a prefill target is still activating. Returns
     /// [`PrefillPlan::Untargeted`] when there is no prefill target, so the
     /// caller can send the request to decode instead.
+    ///
+    /// Nothing is booked for a request `generate` would reject first: one
+    /// whose releasable encoder export outlived its client, or whose LoRA
+    /// policy does not allow a prefill stage.
     async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPlan> {
+        EncoderHandoff::for_request(request).check_cancellation(request.controller())?;
         let Some(binding) = self.binding_for_request(request)? else {
             return Ok(PrefillPlan::Untargeted);
         };
 
+        crate::lora_routing::check_stage(request, dynamo_lora::policy::Stage::Prefill)?;
         require_direct_prefill_worker(&binding, request)?;
         self.select_prefill_worker(binding, request).await
     }
@@ -103,16 +110,25 @@ impl StageRouter for PrefillRouter {
             .await
     }
 
-    /// Send the prefill request to its worker. The prefill is not linked to a
-    /// client's cancellation: a caller that serves a client request uses
-    /// `dispatch_prefill` with that request's context.
+    /// Send `request` to its prefill worker as the prefill leg: capped at one
+    /// token, on its own cancellation context, carrying the session affinity.
+    /// The prefill is not linked to the caller's cancellation. A caller
+    /// inside `prefill_router` that wants a client cancellation to stop the
+    /// prefill calls `dispatch_prefill` with the client's context.
     async fn dispatch(
         &self,
         request: SingleIn<PreprocessedRequest>,
         plan: PrefillPlan,
     ) -> Result<PrefillDispatched> {
         let handoff = EncoderHandoff::for_request(&request);
-        self.dispatch_prefill(request, plan, handoff, None).await
+        let session_affinity = request
+            .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+            .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
+        let (req, context) = request.into_parts();
+        handoff.check_cancellation(context.controller())?;
+        let prefill_request = prefill_leg(req, &context, session_affinity)?;
+        self.dispatch_prefill(prefill_request, plan, handoff, None)
+            .await
     }
 }
 
@@ -129,7 +145,7 @@ impl PrefillRouter {
         if !self.conditional_disagg_policy.is_enabled()
             || handoff == EncoderHandoff::MustConsume
             || requires_prefill
-            || (request.encoder_result.is_some() && request.context().is_stopped())
+            || (request.encoder_result.is_some() && request.controller().is_stopped())
         {
             return Ok(PrefillPreview::RemotePrefill);
         }
@@ -282,6 +298,24 @@ impl PrefillRouter {
             .await?;
         with_bypass_marker(response_stream, client_requested_bypass_marker)
     }
+}
+
+/// The prefill leg of `req`: capped at one token, on its own cancellation
+/// context so it outlives the caller's, and carrying the session affinity.
+pub(super) fn prefill_leg(
+    mut req: PreprocessedRequest,
+    source: &Context<()>,
+    session_affinity: Option<Arc<SessionAffinityId>>,
+) -> Result<SingleIn<PreprocessedRequest>> {
+    req.stop_conditions.max_tokens = Some(1);
+    let mut prefill_request = independent_prefill_context(req, source)?;
+    if let Some(session_affinity) = session_affinity {
+        prefill_request.insert(
+            SESSION_AFFINITY_CONTEXT_KEY,
+            session_affinity.as_ref().clone(),
+        );
+    }
+    Ok(prefill_request)
 }
 
 /// Conditional-disagg bypass is a router-owned decision. Drop any
