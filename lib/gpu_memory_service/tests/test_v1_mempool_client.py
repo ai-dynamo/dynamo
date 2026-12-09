@@ -57,6 +57,7 @@ def test_weight_and_kv_lifecycle(monkeypatch):
         "copy_non_parameter_tensors_to_default_allocator",
         copy_tensors,
     )
+    monkeypatch.setattr(mempool_module, "unused_live_blocks", Mock(return_value=[]))
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
     monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
     monkeypatch.setattr(mempool_module.gc, "collect", Mock())
@@ -105,12 +106,14 @@ def test_rendezvous_in_a_gms_region_allocates_outside_gms_pools(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     # Torch takes a rendezvous's peer tables from the innermost active pool.
     allocated_from = []
-    stub = staticmethod(lambda tensor, group: allocated_from.append(active_pools[-1]))
+    stub = staticmethod(lambda tensor, group: allocated_from.append(active_pools[-1:]))
     symmetric_memory = type("_SymmetricMemory", (), {"rendezvous": stub})
     c10d = SimpleNamespace(_SymmetricMemory=symmetric_memory)
     monkeypatch.setattr(torch._C, "_distributed_c10d", c10d, raising=False)
+    client._route_rendezvous_outside_gms()
     weights_pool = object()
 
+    symmetric_memory.rendezvous("tensor", "group")
     with client._use_pool(mempool_module._WEIGHTS, weights_pool):
         symmetric_memory.rendezvous("tensor", "group")
         with client.unmanaged_region():
@@ -120,9 +123,22 @@ def test_rendezvous_in_a_gms_region_allocates_outside_gms_pools(monkeypatch):
         with client._use_pool(mempool_module._KV_CACHE, weights_pool):
             symmetric_memory.rendezvous("tensor", "group")
 
-    assert allocated_from == [client._peer_table_pool] * 3
-    assert vars(symmetric_memory)["rendezvous"] is stub
+    assert allocated_from == [[]] + [[client._peer_table_pool]] * 3
 
-    monkeypatch.delattr(c10d, "_SymmetricMemory")
-    with client._use_pool(mempool_module._WEIGHTS, weights_pool):
-        assert active_pools == [weights_pool]
+
+def test_publish_warns_about_blocks_no_tensor_uses(monkeypatch, caplog):
+    client = object.__new__(TorchMempoolMemoryClient)
+    client._weights_pool = object()
+    monkeypatch.setattr(
+        mempool_module,
+        "unused_live_blocks",
+        Mock(return_value=[(0x1000, 512), (0x1200, 512)]),
+    )
+    gms_logger = mempool_module.logger
+    monkeypatch.setattr(gms_logger, "propagate", True)
+
+    with caplog.at_level("WARNING", logger=gms_logger.name):
+        client._warn_on_unused_weight_blocks(("model",))
+
+    assert "2 live blocks (1024 bytes)" in caplog.text
+    assert "(0x1000, 512)" in caplog.text

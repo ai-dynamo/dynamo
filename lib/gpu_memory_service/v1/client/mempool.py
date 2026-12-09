@@ -21,6 +21,7 @@ from gpu_memory_service.common.vmm import get_vmm
 from gpu_memory_service.v1.client.memory_manager import GMSClientMemoryManager
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
+    unused_live_blocks,
 )
 
 if TYPE_CHECKING:
@@ -32,10 +33,6 @@ _KV_CACHE = "kv_cache"
 _allocator_owner_lock = threading.Lock()
 _allocator_owner: object | None = None
 _allocator_initializing: object | None = None
-_in_peer_table_region: ContextVar[bool] = ContextVar(
-    "gms_v1_in_peer_table_region",
-    default=False,
-)
 
 
 def _reserve_allocator(owner: object) -> None:
@@ -111,6 +108,7 @@ class TorchMempoolMemoryClient:
             self._malloc_callback = self._malloc
             self._free_callback = self._free
             _claim_allocator(self, self._malloc_callback, self._free_callback)
+            self._route_rendezvous_outside_gms()
         except BaseException:
             self._disconnect_managers_after_failure(kv_cache, weights)
             _release_allocator_reservation(self)
@@ -171,6 +169,7 @@ class TorchMempoolMemoryClient:
                 self._weights.mappings,
             )
             torch.cuda.synchronize(self._device)
+            self._warn_on_unused_weight_blocks(models)
             self._destroy_weights_pool()
             self._raise_if_allocator_failed()
             self._weights.commit()
@@ -242,41 +241,36 @@ class TorchMempoolMemoryClient:
             with (
                 torch.cuda.device(self._device),
                 torch.cuda.use_mem_pool(pool, device=self._device),
-                self._rendezvous_outside_gms(),
             ):
                 yield
         finally:
             self._active_domain.reset(token)
 
-    @contextmanager
-    def _rendezvous_outside_gms(self) -> Iterator[None]:
+    def _route_rendezvous_outside_gms(self) -> None:
         """Keep Torch symmetric-memory peer tables out of GMS memory.
 
-        Each rendezvous allocates device arrays of this process's peer
-        addresses from the active pool. GMS memory is refilled from another
-        process or recreated on restore, so they must stay process-owned.
+        Each rendezvous allocates two device arrays of this process's peer
+        addresses from the active pool. GMS memory is filled from another
+        process or recreated on restore, so a rendezvous inside a GMS region
+        runs in a pool of its own. This wraps a private Torch binding for the
+        life of the process, which owns at most one client. Drop it once Torch
+        stops taking these arrays from the caller's pool.
         """
         c10d = getattr(torch._C, "_distributed_c10d", None)
         symmetric_memory = getattr(c10d, "_SymmetricMemory", None)
         if symmetric_memory is None:
             # A Torch build without symmetric memory cannot rendezvous.
-            yield
             return
-        descriptor = vars(symmetric_memory)["rendezvous"]
         rendezvous = symmetric_memory.rendezvous
 
         def rendezvous_outside_gms(*args, **kwargs):
-            # Only this thread allocates from the GMS pool.
-            if self._active_domain.get() is None or _in_peer_table_region.get():
+            # The active domain is per thread, like Torch's pool routing.
+            if self._active_domain.get() is None:
                 return rendezvous(*args, **kwargs)
             with self._peer_table_region():
                 return rendezvous(*args, **kwargs)
 
         symmetric_memory.rendezvous = staticmethod(rendezvous_outside_gms)
-        try:
-            yield
-        finally:
-            symmetric_memory.rendezvous = descriptor
 
     @contextmanager
     def _peer_table_region(self) -> Iterator[None]:
@@ -285,15 +279,29 @@ class TorchMempoolMemoryClient:
         if self._peer_table_pool is None:
             with torch.cuda.device(self._device):
                 self._peer_table_pool = torch.cuda.MemPool()
-        token = _in_peer_table_region.set(True)
-        try:
-            with (
-                torch.cuda.device(self._device),
-                torch.cuda.use_mem_pool(self._peer_table_pool, device=self._device),
-            ):
-                yield
-        finally:
-            _in_peer_table_region.reset(token)
+        with (
+            torch.cuda.device(self._device),
+            torch.cuda.use_mem_pool(self._peer_table_pool, device=self._device),
+        ):
+            yield
+
+    def _warn_on_unused_weight_blocks(self, models: tuple[object, ...]) -> None:
+        """Report weight-pool memory that native code holds outside any tensor.
+
+        It stays in GMS after publish but holds process-local bytes, which a
+        restore that fills weights from another process (``mx``) replaces.
+        """
+        blocks = unused_live_blocks(self._weights_pool, models)
+        if blocks:
+            logger.warning(
+                "GMS V1 weights hold %d live blocks (%d bytes) that no tensor "
+                "uses, allocated by native code inside a weight region. A "
+                "restore that fills weights from another process overwrites "
+                "them. First blocks (address, bytes): %s",
+                len(blocks),
+                sum(size for _, size in blocks),
+                ", ".join(f"(0x{address:x}, {size})" for address, size in blocks[:8]),
+            )
 
     def _destroy_weights_pool(self) -> None:
         gc.collect()
