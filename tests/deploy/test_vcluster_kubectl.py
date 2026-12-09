@@ -5,6 +5,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -201,13 +202,20 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
             "alive",
             [28, 28, 28],
             "consecutive probe failures",
-            [1, 1, 3],
+            [1, 1, 1],
             id="repeated-failure",
         ),
         pytest.param(
-            "alive", [7], "loopback listener unreachable", [3], id="listener-gone"
+            "alive", [7], "loopback listener unreachable", [1], id="listener-gone"
         ),
-        pytest.param("dead", [], "process exited", [3], id="dead-process"),
+        pytest.param(
+            "alive",
+            [7, 7, 7, 7, 7, 0],
+            "loopback listener unreachable",
+            [1, 1, 1, 1, 1, 3],
+            id="slow-binding-replacement",
+        ),
+        pytest.param("dead", [], "process exited", [1], id="dead-process"),
         pytest.param("unknown", [0], None, [3], id="untracked-but-healthy"),
     ],
 )
@@ -218,6 +226,7 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
     )
     pid_file = tmp_path / "port-forward.pid"
     port_log = tmp_path / "port-forward.log"
+    hold_replacement = probes.count(7) > 1
     (tmp_path / "probes").write_text("".join(f"{status}\n" for status in probes))
     (tmp_path / "ticks-left").write_text(str(max(len(probes), 1)))
     stubs = {
@@ -234,6 +243,7 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
             "  exit 0\n"
             "fi\n"
             'echo "$*"\n'
+            '[ "$HOLD_REPLACEMENT" != "1" ] || exec /bin/sleep 60\n'
         ),
         "sleep": (
             'case "$1" in 1|3) ;; *) exec /bin/sleep "$1";; esac\n'
@@ -265,6 +275,7 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
                     "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
                     "STATE": str(tmp_path),
                     "KUBECONFIG": "host-config",
+                    "HOLD_REPLACEMENT": "1" if hold_replacement else "0",
                 },
             )
             assert result.returncode == 0, result.stderr
@@ -293,3 +304,10 @@ def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason, delays
                 assert "Host API sample: exit=0 total_ms=" in result.stdout
         finally:
             initial_forward.terminate()
+            if hold_replacement and pid_file.exists():
+                replacement_pid = int(pid_file.read_text())
+                if replacement_pid != initial_forward.pid:
+                    try:
+                        os.kill(replacement_pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass

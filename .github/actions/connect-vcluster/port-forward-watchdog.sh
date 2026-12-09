@@ -9,6 +9,7 @@ pf_log="$2"
 namespace="$3"
 vcluster_name="$4"
 failure_limit=3
+startup_grace=10
 
 pid_is_alive() {
     local state
@@ -41,9 +42,11 @@ restart_forward() {
     fi
     kubectl port-forward -n "$namespace" "svc/$vcluster_name" 8443:443 >> "$pf_log" 2>&1 &
     echo "$!" > "$pf_pid_file"
+    startup_deadline=$((SECONDS + startup_grace))
 }
 
 failures=0
+startup_deadline=0
 previous_pid=""
 while true; do
     pf_pid=""
@@ -58,15 +61,22 @@ while true; do
     if [[ -n "$pf_pid" ]] && ! pid_is_alive "$pf_pid"; then
         sample_host_api &
         restart_forward "$pf_pid" "process exited"
+    elif (( startup_deadline > 0 && SECONDS >= startup_deadline )); then
+        restart_forward "$pf_pid" "replacement did not become reachable within startup grace"
     else
         probe_started_at=$(date -u +%FT%TZ)
         probe_status=0
-        probe=$(curl -sk --noproxy 127.0.0.1 --connect-timeout 1 --max-time 2 -o /dev/null \
+        probe_timeout=2
+        if (( startup_deadline > 0 && startup_deadline - SECONDS < probe_timeout )); then
+            probe_timeout=1
+        fi
+        probe=$(curl -sk --noproxy 127.0.0.1 --connect-timeout 1 --max-time "$probe_timeout" -o /dev/null \
             -w 'http=%{http_code} connect_s=%{time_connect} tls_s=%{time_appconnect} first_byte_s=%{time_starttransfer} total_s=%{time_total}' \
             https://127.0.0.1:8443/healthz) || probe_status=$?
         if (( probe_status == 0 )); then
             failures=0
-        else
+            startup_deadline=0
+        elif (( startup_deadline == 0 )); then
             failures=$((failures + 1))
             liveness=unknown
             if [[ -n "$pf_pid" ]]; then
@@ -86,8 +96,7 @@ while true; do
             fi
         fi
     fi
-    # Leave time for the replacement to bind before retry_kubectl's fourth attempt.
-    if (( failures > 0 )); then
+    if (( startup_deadline > 0 || failures > 0 )); then
         sleep 1 || break
     else
         sleep 3 || break
