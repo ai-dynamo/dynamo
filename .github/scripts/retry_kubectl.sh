@@ -6,6 +6,7 @@
 # tunnel. Use -f <file>, not stdin, so every attempt receives the same manifest.
 retry_kubectl() (
     local error_log attempt status
+    local transport_error='unexpected EOF|connection refused|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout'
     error_log=$(mktemp)
     trap 'rm -f "$error_log"' EXIT
     for attempt in 1 2 3 4; do
@@ -17,7 +18,7 @@ retry_kubectl() (
         fi
         cat "$error_log" >&2
         if (( attempt == 4 )) || ! grep -Eiq \
-            'Unable to connect to the server:.*(EOF|connection refused|connection reset|i/o timeout|TLS handshake timeout)|The connection to the server .* was refused|read: connection reset by peer' \
+            "Unable to connect to the server:.*(EOF|$transport_error)|The connection to the server .* was refused|read: connection reset by peer|[[:alpha:]]+ \"https?://[^\"]+\": .*($transport_error)|^(error: )?context deadline exceeded$" \
             "$error_log"; then
             return "$status"
         fi

@@ -29,6 +29,11 @@
 # metadata into every Docker build context.
 !.github
 .github/*
+!.github/actions
+.github/actions/*
+!.github/actions/connect-vcluster
+.github/actions/connect-vcluster/*
+!.github/actions/connect-vcluster/port-forward-watchdog.sh
 !.github/scripts
 .github/scripts/*
 !.github/scripts/apply_dev_version.py

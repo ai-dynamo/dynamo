@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise shell retries without a Kubernetes cluster or real retry delays."""
+"""Exercise vCluster shell recovery without a Kubernetes cluster."""
 
 import json
 import os
@@ -91,6 +91,13 @@ def run_retry(*args):
         "The connection to the server 127.0.0.1:8443 was refused - did you specify the right host or port?",
         "Unable to connect to the server: read: connection reset by peer",
         "Unable to connect to the server: net/http: TLS handshake timeout",
+        'error: error validating "manifest.yaml": error validating data: failed to download openapi: '
+        'Get "https://127.0.0.1:8443/openapi/v2?timeout=30s": dial tcp 127.0.0.1:8443: connect: connection refused',
+        'error: failed to download openapi: Get "https://127.0.0.1:8443/openapi/v2?timeout=30s": unexpected EOF',
+        'error: Get "https://127.0.0.1:8443/api?timeout=30s": context deadline exceeded',
+        'error: Get "https://127.0.0.1:8443/api?timeout=30s": net/http: request canceled '
+        "(Client.Timeout exceeded while awaiting headers)",
+        "error: context deadline exceeded",
     ],
 )
 def test_recovers_connection_failure(kubectl_stub, monkeypatch, error):
@@ -126,6 +133,8 @@ def test_stops_after_three_retries(kubectl_stub, monkeypatch):
         "Error from server (Forbidden): namespaces is forbidden",
         "error: error parsing manifest: unexpected EOF",
         "error: timed out waiting for the condition",
+        'error: failed to download openapi: Get "https://127.0.0.1:8443/openapi/v2?timeout=30s": '
+        "tls: failed to verify certificate: x509: certificate signed by unknown authority",
     ],
 )
 def test_does_not_retry_non_connection_errors(kubectl_stub, monkeypatch, error):
@@ -175,3 +184,95 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
         "healthz_unreachable=true"
         in (output / "vcluster-port-forward-status.log").read_text()
     )
+
+
+@pytest.mark.parametrize(
+    "initial_pid,probes,restart_reason",
+    [
+        pytest.param("alive", [28, 0], None, id="one-slow-probe"),
+        pytest.param("alive", [28, 28, 0, 28, 28], None, id="success-resets-count"),
+        pytest.param(
+            "alive", [28, 7, 28], "consecutive probe failures", id="repeated-failure"
+        ),
+        pytest.param("dead", [], "process exited", id="dead-process"),
+        pytest.param("unknown", [0], None, id="untracked-but-healthy"),
+    ],
+)
+def test_watchdog_recovery(tmp_path, initial_pid, probes, restart_reason):
+    script = (
+        Path(__file__).resolve().parents[2]
+        / ".github/actions/connect-vcluster/port-forward-watchdog.sh"
+    )
+    pid_file = tmp_path / "port-forward.pid"
+    port_log = tmp_path / "port-forward.log"
+    (tmp_path / "probes").write_text("".join(f"{status}\n" for status in probes))
+    (tmp_path / "ticks-left").write_text(str(max(len(probes), 1)))
+    stubs = {
+        "curl": (
+            'read -r status < "$STATE/probes" || exit 99\n'
+            'sed -i "1d" "$STATE/probes"\n'
+            'echo "http=000 connect_s=0.001 tls_s=0.000 first_byte_s=0.000 total_s=1.001"\n'
+            'exit "$status"\n'
+        ),
+        "kubectl": (
+            'if [ "$1" = "--request-timeout=3s" ]; then\n'
+            '  [ "$*" = "--request-timeout=3s get --raw=/version" ] || exit 99\n'
+            '  [ "$KUBECONFIG" = "host-config" ] || exit 98\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "$*"\n'
+        ),
+        "sleep": (
+            '[ "$1" = 5 ] || exec /bin/sleep "$1"\n'
+            'read -r ticks < "$STATE/ticks-left"\n'
+            'echo "$((ticks - 1))" > "$STATE/ticks-left"\n'
+            '[ "$ticks" -gt 1 ]\n'
+        ),
+    }
+    for name, contents in stubs.items():
+        executable = tmp_path / name
+        executable.write_text(f"#!/bin/sh\n{contents}")
+        executable.chmod(0o755)
+
+    with subprocess.Popen(["sleep", "60"]) as initial_forward:
+        try:
+            if initial_pid == "dead":
+                initial_forward.terminate()
+                initial_forward.wait(timeout=2)
+            if initial_pid != "unknown":
+                pid_file.write_text(f"{initial_forward.pid}\n")
+            result = subprocess.run(
+                ["bash", str(script), str(pid_file), str(port_log), "ci-ns", "ci-vc"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env={
+                    **shell_environment(),
+                    "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+                    "STATE": str(tmp_path),
+                    "KUBECONFIG": "host-config",
+                },
+            )
+            assert result.returncode == 0, result.stderr
+            assert (tmp_path / "probes").read_text() == ""
+            if restart_reason:
+                assert initial_forward.wait(timeout=2) is not None
+                assert pid_file.read_text().strip() != str(initial_forward.pid)
+                assert (
+                    port_log.read_text() == "port-forward -n ci-ns svc/ci-vc 8443:443\n"
+                )
+                assert f"reason={restart_reason}" in result.stdout
+            else:
+                assert initial_forward.poll() is None
+                assert not port_log.exists()
+            if 28 in probes:
+                assert "exit=28 http=000 connect_s=0.001 tls_s=0.000" in result.stdout
+                assert "first_byte_s=0.000 total_s=1.001" in result.stdout
+                assert (
+                    f"pid={initial_forward.pid} liveness=alive failures=1/3"
+                    in result.stdout
+                )
+            if 28 in probes or initial_pid == "dead":
+                assert "Host API sample: exit=0 total_ms=" in result.stdout
+        finally:
+            initial_forward.terminate()
