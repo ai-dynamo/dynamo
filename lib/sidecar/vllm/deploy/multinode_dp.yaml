@@ -20,7 +20,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -35,7 +35,7 @@ spec:
         spec:
           initContainers:
           - name: runtime
-            image: <your-registry>/dynamo-sidecar:1.6.0
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar
             args:
@@ -45,7 +45,7 @@ spec:
           containers:
           - name: main
             # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
-            image: vllm/vllm-openai:v0.32.0
+            image: vllm/vllm-openai:<tag>
             env:
             - name: VLLM_USE_RUST_FRONTEND
               value: '1'
@@ -104,7 +104,7 @@ spec:
         spec:
           initContainers:
           - name: runtime
-            image: <your-registry>/dynamo-sidecar:1.6.0
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar
             args:
@@ -113,7 +113,7 @@ spec:
             restartPolicy: Always
           containers:
           - name: main
-            image: vllm/vllm-openai:v0.32.0
+            image: vllm/vllm-openai:<tag>
             env:
             - name: VLLM_USE_RUST_FRONTEND
               value: '1'

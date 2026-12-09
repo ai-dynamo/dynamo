@@ -4,6 +4,7 @@
 //! Parser-generation validation and legacy guided-JSON conversion.
 //! Compatible families use `unified_parser` for streaming and batch.
 
+use dynamo_env_names::llm as env_llm;
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -11,13 +12,12 @@ use std::sync::LazyLock;
 #[cfg(test)]
 use async_stream::stream;
 #[cfg(test)]
+use dynamo_error::annotated::Annotated;
+#[cfg(test)]
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, FinishReason,
     FunctionCallStream, FunctionType,
 };
-use dynamo_runtime::config::environment_names::llm as env_llm;
-#[cfg(test)]
-use dynamo_runtime::protocols::annotated::Annotated;
 #[cfg(test)]
 use futures::{Stream, StreamExt};
 use uuid::Uuid;
@@ -53,10 +53,10 @@ fn v2_family(parser: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) use dynamo_runtime::config::ParserVersion;
+pub(crate) use crate::parser_version::ParserVersion;
 
 pub fn selected_version() -> anyhow::Result<ParserVersion> {
-    dynamo_runtime::config::selected_parser_version()
+    crate::parser_version::selected_parser_version()
 }
 
 #[cfg(test)]
@@ -223,7 +223,7 @@ pub(crate) fn parse_complete(
     family: &str,
 ) -> anyhow::Result<(Vec<ToolCallResponse>, String)> {
     let family = canonical_family(family);
-    let content = if family == dynamo_model_card::parser_family::GLM47_UNIFIED_FAMILY {
+    let content = if family == dynamo_model_card_types::parser_family::GLM47_UNIFIED_FAMILY {
         let incomplete_start = super::unified_parser::glm_unfinished_call(
             content,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,

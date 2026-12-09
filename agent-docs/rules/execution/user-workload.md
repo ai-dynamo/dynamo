@@ -110,7 +110,7 @@ created_at: ""
   own evidence and adversarial review. `hardware[]` describes what the workload serves on; `gpu_ceiling` bounds the
   run's total concurrent GPU holdings and must be at least the assigned DGD's total request. When unset, the assigned
   DGD's own footprint is the bound. `hypothesis-challenger` must reject candidates that change a `pinned` knob or
-  exceed `gpu_ceiling`; `deploy-dynamo-recipe` preflight must verify both before mutation.
+  exceed `gpu_ceiling`; `dynamo-deploy-recipe` preflight must verify both before mutation.
 - `budgets` records the user's stated answers from the interview, verbatim; leave a limit `null` when the user
   declined to state one. These fields are the "granted budget" that `optimize-loop.md` and the challenger's
   stop-request check read; a `null` budget means those checks treat the corresponding limit as ungated and the

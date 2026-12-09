@@ -405,12 +405,12 @@ async fn run_batch(
         .await
         .ok_or_else(DispatchError::cancelled)?
     {
-        if let Some(payload) = frame.into_data().map_err(stream_error)? {
-            if response.replace(payload).is_some() {
-                return Err(DispatchError::malformed(
-                    "pooling worker returned multiple payloads",
-                ));
-            }
+        if let Some(payload) = frame.into_data().map_err(stream_error)?
+            && response.replace(payload).is_some()
+        {
+            return Err(DispatchError::malformed(
+                "pooling worker returned multiple payloads",
+            ));
         }
     }
     if parent_context.is_killed() {
