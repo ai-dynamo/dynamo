@@ -295,15 +295,20 @@ def test_extract_sglang_stop_reason_filters_hidden_token_id_arrays():
     ]
 
 
-def test_user_stop_token_ids_ignores_hidden_ids():
+def test_user_stop_token_ids_ignores_hidden_and_visible_ids():
     assert _user_stop_token_ids(
         {
             "stop_conditions": {
                 "stop_token_ids": [576],
                 "stop_token_ids_hidden": [128001],
+                "stop_token_ids_visible": [128002],
             }
         }
     ) == {576}
+
+
+def test_stop_conditions_preserves_visible_stop_token_ids():
+    assert StopConditions(stop_token_ids_visible=[17]).stop_token_ids_visible == [17]
 
 
 def test_user_stop_token_ids_handles_null_fields():
@@ -1351,6 +1356,9 @@ class _Context:
     def is_stopped(self):
         return False
 
+    def async_killed_or_stopped(self):
+        return asyncio.get_running_loop().create_future()
+
     def notify_first_token(self):
         pass
 
@@ -1763,6 +1771,7 @@ def test_build_sampling_params_holds_tokenizer_free_engine_open_for_min_tokens()
                 "min_tokens": 8,
                 "stop_token_ids": [7],
                 "stop_token_ids_hidden": [151643],
+                "stop_token_ids_visible": [151644],
             },
         }
     )
@@ -3265,6 +3274,52 @@ async def test_process_token_stream_preserves_hidden_stop_token_but_not_reason()
 
     assert chunks[0]["token_ids"] == [128001]
     assert "stop_reason" not in chunks[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_conditions", "expected"),
+    [
+        (
+            {
+                "stop_token_ids": [9, 4, 9],
+                "stop_token_ids_hidden": [4, 2],
+                "stop_token_ids_visible": [2, 17, 17],
+            },
+            [9, 4, 2, 17],
+        ),
+        ({"stop_token_ids_visible": [17]}, [17]),
+    ],
+    ids=["ordered-union", "visible-only"],
+)
+async def test_generate_forwards_visible_stop_token_without_worker_stop_reason(
+    stop_conditions, expected
+):
+    chunk = {
+        "output_ids": [5, 17],
+        "meta_info": {"id": "sample", "finish_reason": {"type": "stop", "matched": 17}},
+    }
+    engine = SimpleNamespace(async_generate=AsyncMock(return_value=_stream([chunk])))
+    config = SimpleNamespace(
+        serving_mode=DisaggregationMode.AGGREGATED,
+        server_args=SimpleNamespace(skip_tokenizer_init=True),
+        dynamo_args=SimpleNamespace(
+            use_sglang_tokenizer=False, enable_rl=False, max_output_tokens=None
+        ),
+    )
+    handler = DecodeWorkerHandler(engine, config)
+    request = {
+        "token_ids": [1],
+        "stop_conditions": stop_conditions,
+    }
+
+    outputs = await _collect(handler.generate(request, _Context()))
+
+    params = engine.async_generate.await_args.kwargs["sampling_params"]
+    assert params["stop_token_ids"] == expected
+    (output,) = outputs
+    assert output["token_ids"] == [5, 17]
+    assert "stop_reason" not in output
 
 
 async def _collect(stream):
