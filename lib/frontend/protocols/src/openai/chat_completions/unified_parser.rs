@@ -3994,25 +3994,20 @@ fn take_qwen_reasoning_response(
     response.map_data(|data| Ok(Box::new(data)))
 }
 
-fn stream_chunks_for_choices(
-    state: &ChoiceState,
-    record: &mut ChoiceRecord,
+fn stream_chunks_for_choices<'a>(
+    state: &'a ChoiceState,
+    record: &'a mut ChoiceRecord,
     choices: Vec<ChatChoiceStream>,
-) -> Vec<FinishedStreamChunk> {
-    choices
-        .into_iter()
-        .enumerate()
-        .map(|(position, choice)| {
-            if state.is_deferred_qwen_xml_reasoning_choice(position) {
-                FinishedStreamChunk::Source(take_qwen_reasoning_response(record))
-            } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten()
-            {
-                FinishedStreamChunk::Boundary(choice, boundary)
-            } else {
-                FinishedStreamChunk::Choice(choice)
-            }
-        })
-        .collect()
+) -> impl Iterator<Item = FinishedStreamChunk> + 'a {
+    choices.into_iter().enumerate().map(|(position, choice)| {
+        if state.is_deferred_qwen_xml_reasoning_choice(position) {
+            FinishedStreamChunk::Source(take_qwen_reasoning_response(record))
+        } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten() {
+            FinishedStreamChunk::Boundary(choice, boundary)
+        } else {
+            FinishedStreamChunk::Choice(choice)
+        }
+    })
 }
 
 fn push_stream_chunks(
@@ -4026,14 +4021,19 @@ fn push_stream_chunks(
         Annotated<Box<NvCreateChatCompletionStreamResponse>>,
     )>,
 ) {
-    for (position, choice) in choices.into_iter().enumerate() {
-        if state.is_deferred_qwen_xml_reasoning_choice(position) {
-            deferred_qwen_responses.push((emitted.len(), take_qwen_reasoning_response(record)));
-        } else {
-            if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten() {
-                phase_boundaries.insert(emitted.len(), boundary);
+    for output in stream_chunks_for_choices(state, record, choices) {
+        match output {
+            FinishedStreamChunk::Error(_) => {
+                unreachable!("stream_chunks_for_choices never emits Error")
             }
-            emitted.push(choice);
+            FinishedStreamChunk::Source(response) => {
+                deferred_qwen_responses.push((emitted.len(), response));
+            }
+            FinishedStreamChunk::Boundary(choice, boundary) => {
+                phase_boundaries.insert(emitted.len(), boundary);
+                emitted.push(choice);
+            }
+            FinishedStreamChunk::Choice(choice) => emitted.push(choice),
         }
     }
 }
