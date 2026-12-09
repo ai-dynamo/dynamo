@@ -230,6 +230,7 @@ async def test_connector_checks_video_before_decoding(
     if connector_class is None:
         pytest.skip("vLLM is not installed")
 
+    monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
     media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
     content = (media / "240p_10_h264_frag.mp4").read_bytes()
     if truncated:
