@@ -2979,6 +2979,64 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_one_refused_tool_leaves_other_tools_constrained() {
+        let tool = |name: &str, strict: bool, properties: Value| {
+            let required: Vec<&String> = properties.as_object().unwrap().keys().collect();
+            json!({"type": "function", "function": {"name": name, "strict": strict, "parameters": {
+                "type": "object", "properties": properties, "required": required,
+                "additionalProperties": false}}})
+        };
+        let search = |strict| tool("search", strict, json!({"query": {"type": "string"}}));
+        // The Kimi K3 builder cannot render this schema (ai-dynamo/frontend-crates#772).
+        let set_flag = |strict| {
+            tool(
+                "set_flag",
+                strict,
+                json!({"value": {"anyOf": [{"type": ["null"], "enum": [false]}]}}),
+            )
+        };
+        let preprocessor = preprocessor("kimi_k3", StructuralTagMode::On);
+        let tag = |tools: Value, tool_choice: Value| {
+            let request = request(json!({"tools": tools, "tool_choice": tool_choice}));
+            let mut common = preprocessed_request();
+            let applied = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, false)
+                .expect("a refused tool schema must not fail the request");
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .and_then(|guided| guided.structural_tag);
+            assert_eq!(
+                applied == GuidedToolConstraint::StructuralTag,
+                tag.is_some()
+            );
+            tag
+        };
+
+        for tool_choice in [json!("auto"), json!("required")] {
+            // The tag the request gets when the client itself opts set_flag out.
+            let expected = tag(json!([search(true), set_flag(false)]), tool_choice.clone())
+                .expect("search keeps its tag");
+            assert!(
+                expected.to_string().contains("query"),
+                "search's arguments stay constrained: {expected}"
+            );
+
+            assert_eq!(
+                tag(json!([search(true), set_flag(true)]), tool_choice.clone()),
+                Some(expected),
+                "only set_flag loses enforcement for tool_choice={tool_choice}"
+            );
+            // Nothing left to constrain: keep the no-tag fallback.
+            assert_eq!(tag(json!([set_flag(true)]), tool_choice), None);
+        }
+
+        // A named choice of the refused tool cannot be narrowed.
+        let named = json!({"type": "function", "function": {"name": "set_flag"}});
+        assert_eq!(tag(json!([search(true), set_flag(true)]), named), None);
+    }
+
+    #[test]
     fn kimi_k3_forced_choices_accept_dynamic_system_tools() {
         for tool_choice in [
             json!("required"),

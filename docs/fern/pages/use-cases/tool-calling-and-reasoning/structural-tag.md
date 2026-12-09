@@ -218,7 +218,11 @@ A parser without structural-tag support keeps its existing best-effort
 tool-calling behavior, and the request is not rejected. If Dynamo cannot build
 an automatically added tag for a request's schemas, it uses the same
 compatibility path, so automatic tool choice can remain unconstrained for that
-parser and schema combination.
+parser and schema combination. Under `auto` and `required` tool choice with
+schema mode `auto`, when the builder rejects only some tools' schemas, Dynamo
+builds the tag with those tools' arguments unconstrained, as if they were sent
+with `strict: false`, and keeps enforcing the other tools. The whole request
+falls back only when no enforced tool would remain.
 
 With the `dynamo` chat processor, two families reject the request instead:
 
