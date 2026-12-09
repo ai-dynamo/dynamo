@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for AIPerf result loading in benchmarks/frontend frontend_perf_analysis.py."""
+"""Tests for AIPerf result loading in the benchmarks/frontend analysis scripts."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ ANALYSIS_DIR = (
 sys.path.insert(0, str(ANALYSIS_DIR))
 
 from frontend_perf_analysis import compare_runs, parse_aiperf_json  # noqa: E402
+from parsing_util import load_aiperf  # noqa: E402
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
 
@@ -116,3 +117,21 @@ def test_compare_reports_regression_behind_metadata_json(
     row = _row(capsys.readouterr().out)
     assert "REGRESSION" in row
     assert row.count("+20.0%") == 2
+
+
+def test_report_loader_skips_metadata_named_export(tmp_path: Path) -> None:
+    aiperf_dir = tmp_path / "aiperf"
+    _write(aiperf_dir / "profile_export_aiperf.json", CONFIG_ONLY)
+    _write(aiperf_dir / "profile_results.json", _export(120, 12))
+
+    result = load_aiperf(tmp_path)
+
+    assert result is not None
+    assert result.ttft_p50_ms == 120
+    assert result.itl_p50_ms == 12
+
+
+def test_report_loader_metadata_only_is_not_a_result(tmp_path: Path) -> None:
+    _write(tmp_path / "aiperf" / "profile_export_aiperf.json", CONFIG_ONLY)
+
+    assert load_aiperf(tmp_path) is None
