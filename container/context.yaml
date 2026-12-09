@@ -105,7 +105,7 @@ vllm:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
     base_image_tag: 26.11-cuda13.5-devel-ubuntu24.04
-    runtime_image_tag: cu135-nightly-899943466f2da961fc8b31da38a951547966b749
+    runtime_image_tag: cu135-nightly-2ef14f90f01ff9db39141c957f6935e6480ea898
     # The cu135 nightly base runs Python 3.14, which no vLLM-Omni release
     # supports. An empty ref leaves the Omni layer out of the runtime.
     vllm_omni_ref: ""
