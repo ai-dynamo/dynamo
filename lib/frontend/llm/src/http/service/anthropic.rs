@@ -798,6 +798,21 @@ async fn anthropic_messages(
                 dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
+        if super::openai::router_admission_rejected(e.as_ref()) {
+            // A policy queue refusal is counted by the router admission metric.
+            if dynamo_error::request_was_rejected(e.as_ref()) {
+                state
+                    .metrics_clone()
+                    .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
+            }
+            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Overload);
+            return anthropic_error(
+                ErrorClass::CapacityExhausted,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "Service temporarily overloaded",
+            );
+        }
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
