@@ -66,6 +66,10 @@ Set `--default-chat-template-kwargs` on the frontend, not on the SGLang worker. 
 > [!WARNING]
 > `--use-sglang-tokenizer` is deprecated. Use `--dyn-chat-processor sglang` on the frontend instead, which provides the same SGLang-native processing with KV router support and the completions endpoint.
 
+## Weight Version Attribution
+
+With SGLang 0.5.23 or later, the Rust frontend can [return weight version spans](../../../../../reference/components/frontend-configuration.mdx#weight-version-attribution) from aggregated Python token workers and native gRPC workers. These paths reject requests that combine attribution with stop strings. Native gRPC also requires a single choice. Labels describe base-model weights.
+
 ## Request Cancellation
 
 When a client disconnects, Dynamo automatically cancels the in-flight request across all workers, freeing compute resources. A background cancellation monitor detects disconnection and aborts the SGLang request.
@@ -153,6 +157,7 @@ SGLang workers expose operational endpoints via Dynamo's system server:
 | `/engine/control/update_weights_from_tensor` | Update model weights from tensor payload |
 | `/engine/control/update_weights_from_distributed` | Update model weights from distributed source |
 | `/engine/control/update_weights_from_ipc` | Update model weights from IPC payload |
+| `/engine/control/get_weight_version` | Read `engine_weight_version` from the in-process SGLang engine's current model info. Available on Python workers that own their engine, with a JSON `{}` request body. |
 | `/engine/control/update_weight_version` | Update weight version metadata |
 
 > [!NOTE]

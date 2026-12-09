@@ -4,11 +4,14 @@
 //! Pure request lowering and response conversion for SGLang's native
 //! `sglang.api.v1` gRPC contract.
 
+use std::sync::Arc;
+
 use dynamo_backend_common::{
     CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, KvHint,
     LLMEngineOutput, LLMEngineOutputExt, MultimodalData, PreprocessedRequest, PromptTokensDetails,
     StopConditions, StopReason, TopLogprob, usage,
 };
+use dynamo_frontend_protocols::worker::llm_backend::WeightVersionSpan;
 use serde_json::{Map, Value};
 
 use dynamo_backend_common::transport::v14::PromptField;
@@ -504,6 +507,17 @@ fn kv_hint_to_proto(hint: &KvHint) -> pb::KvHintsEnvelope {
 /// constraints are refused too: SGLang's Rust server treats them as unset and
 /// would run unconstrained.
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
+    if request.return_weight_versions
+        && request
+            .stop_conditions
+            .stop
+            .as_ref()
+            .is_some_and(|stop| !stop.is_empty())
+    {
+        return Err(client::invalid_request(
+            "stop strings are unsupported with return_weight_versions on SGLang gRPC token output",
+        ));
+    }
     // prompt_embeds requests arrive with empty token_ids, so check them first.
     if request.prompt_embeds.is_some() {
         return Err(client::invalid_request(
@@ -663,6 +677,7 @@ pub(crate) enum FrameOutput {
 pub(crate) struct ResponseConverter {
     is_prefill: bool,
     return_tokens_as_ids: bool,
+    return_weight_versions: bool,
     stop_conditions: StopConditions,
     prompt_tokens: u32,
     generated: u32,
@@ -675,10 +690,12 @@ impl ResponseConverter {
         return_tokens_as_ids: bool,
         stop_conditions: StopConditions,
         prompt_tokens: u32,
+        return_weight_versions: bool,
     ) -> Self {
         Self {
             is_prefill,
             return_tokens_as_ids,
+            return_weight_versions,
             stop_conditions,
             prompt_tokens,
             generated: 0,
@@ -689,6 +706,14 @@ impl ResponseConverter {
     /// Usage observed so far, for an early cancellation.
     pub(crate) fn usage(&self) -> CompletionUsage {
         usage(self.prompt_tokens, self.generated)
+    }
+
+    pub(crate) fn cancelled(&self) -> LLMEngineOutput {
+        let mut output = LLMEngineOutput::cancelled().with_usage(self.usage());
+        if self.return_weight_versions && self.generated == 0 {
+            output.weight_versions = Some(Arc::default());
+        }
+        output
     }
 
     pub(crate) fn frame(
@@ -729,6 +754,15 @@ impl ResponseConverter {
             terminal.token_ids = token_ids;
             terminal.log_probs = log_probs;
             terminal.top_logprobs = top_logprobs;
+            if self.return_weight_versions {
+                terminal.weight_versions = if self.generated == 0 {
+                    Some(Arc::default())
+                } else if meta.weight_versions.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(convert_weight_versions(meta.weight_versions)?))
+                };
+            }
             terminal.engine_data = self.prompt_logprobs.to_value()?.map(|prompt_logprobs| {
                 Box::new(serde_json::json!({"prompt_logprobs": prompt_logprobs}))
             });
@@ -753,7 +787,7 @@ impl ResponseConverter {
         is_cancelled: bool,
     ) -> Result<LLMEngineOutput, DynamoError> {
         if is_cancelled && stream_error_code(error) == CLIENT_CLOSED_REQUEST {
-            return Ok(LLMEngineOutput::cancelled().with_usage(self.usage()));
+            return Ok(self.cancelled());
         }
         Err(stream_error_to_dynamo(error))
     }
@@ -871,6 +905,25 @@ pub(crate) fn terminal_failure(finish_type: &str, finish: &Value) -> DynamoError
     } else {
         client::protocol_error(detail)
     }
+}
+
+fn convert_weight_versions(
+    spans: Vec<pb::WeightVersionSpan>,
+) -> Result<Vec<WeightVersionSpan>, DynamoError> {
+    spans
+        .into_iter()
+        .map(|span| {
+            let offset = |value| {
+                u32::try_from(value)
+                    .map_err(|_| client::protocol_error("invalid SGLang weight version offset"))
+            };
+            Ok(WeightVersionSpan {
+                version: span.version,
+                start: offset(span.start)?,
+                end: offset(span.end)?,
+            })
+        })
+        .collect()
 }
 
 /// A matched user stop token is reported; system and hidden stop tokens are not.

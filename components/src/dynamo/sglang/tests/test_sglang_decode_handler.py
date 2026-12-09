@@ -27,6 +27,7 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
     StopConditions,
 )
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import (
     DecodeWorkerHandler,
     _extract_sglang_stop_reason,
@@ -3438,3 +3439,154 @@ def test_build_native_generate_request_forwards_prefill_dp_rank():
         prefill_dp_rank=3,
     )
     assert native.disagg_prefill_dp_rank == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [False, True])
+async def test_weight_version_spans_stay_with_each_terminal_choice(requested):
+    handler = _new_decode_handler()
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+
+    async def stream():
+        for index in [0, 1]:
+            yield {
+                "index": index,
+                "output_ids": [10, 11],
+                "meta_info": {"finish_reason": None},
+            }
+        for index in [1, 0]:
+            yield {
+                "index": index,
+                "output_ids": [],
+                "meta_info": {
+                    "finish_reason": {"type": "length"},
+                    "completion_tokens": 2,
+                    "weight_versions": [
+                        {"version": "before", "start": 0, "end": 1},
+                        {"version": f"after-{index}", "start": 1, "end": 2},
+                    ],
+                },
+            }
+
+    outputs = [
+        output
+        async for output in handler._process_token_stream(
+            stream(), context, return_weight_versions=requested
+        )
+    ]
+    assert [output["index"] for output in outputs] == [0, 1, 1, 0]
+    assert all("weight_versions" not in output for output in outputs[:2])
+    for output in outputs[2:]:
+        assert output["token_ids"] == []
+        if requested:
+            assert output["weight_versions"] == [
+                {"version": "before", "start": 0, "end": 1},
+                {"version": f"after-{output['index']}", "start": 1, "end": 2},
+            ]
+        else:
+            assert "weight_versions" not in output
+
+
+@pytest.mark.asyncio
+async def test_weight_version_spans_reject_stop_strings_before_engine_submission():
+    handler = _new_decode_handler()
+    with pytest.raises(InvalidArgument, match="stop strings"):
+        async for _ in handler.generate(
+            {"return_weight_versions": True, "stop_conditions": {"stop": ["done"]}},
+            SimpleNamespace(),
+        ):
+            pytest.fail("Unexpected output before request validation")
+
+
+@pytest.mark.asyncio
+async def test_weight_version_spans_normalize_zero_token_choices():
+    handler = _new_decode_handler()
+    context = SimpleNamespace(id=lambda: "request-id", is_stopped=lambda: False)
+
+    async def stream():
+        yield {
+            "meta_info": {
+                "finish_reason": {"type": "length"},
+                "completion_tokens": 0,
+                "weight_versions": [{"version": "unused", "start": 0, "end": 0}],
+            },
+        }
+
+    [terminal] = [
+        output
+        async for output in handler._process_token_stream(
+            stream(), context, return_weight_versions=True
+        )
+    ]
+    assert terminal["weight_versions"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_child", [False, True])
+async def test_get_weight_version_reads_current_engine_model_info(
+    monkeypatch, gateway_child
+):
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.handler_base.is_gateway_child",
+        lambda: gateway_child,
+    )
+    model_info = {"weight_version": "41"}
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.engine = SimpleNamespace(
+        get_model_info=lambda: dict(model_info),
+        tokenizer_manager=SimpleNamespace(
+            pause_generation=lambda: None,
+            continue_generation=lambda: None,
+            release_memory_occupation=lambda: None,
+            resume_memory_occupation=lambda: None,
+        ),
+    )
+    handler.config = SimpleNamespace(dynamo_args=SimpleNamespace(engine_routes=[]))
+    handler.generate_endpoint = Mock()
+    routes = {}
+    handler.register_engine_routes(
+        SimpleNamespace(register_engine_route=routes.__setitem__)
+    )
+    if gateway_child:
+        assert "control/get_weight_version" not in routes
+        return
+    read_version = routes["control/get_weight_version"]
+    assert await read_version({}) == {"engine_weight_version": "41"}
+    model_info["weight_version"] = "42"
+    assert await read_version({}) == {"engine_weight_version": "42"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_all_requests", [False, True])
+async def test_update_weight_version_dispatches_to_scheduler(abort_all_requests):
+    calls = []
+
+    def abort_request(*, abort_all: bool):
+        calls.append(("abort", abort_all))
+
+    async def update_weight_version(request):
+        calls.append(("update", request.new_version))
+
+    tokenizer_manager = SimpleNamespace(
+        abort_request=abort_request, update_weight_version=update_weight_version
+    )
+    handler = SimpleNamespace(
+        engine=SimpleNamespace(tokenizer_manager=tokenizer_manager)
+    )
+
+    response = await BaseWorkerHandler.update_weight_version(
+        handler,
+        {"new_version": "step-42", "abort_all_requests": abort_all_requests},
+    )
+
+    expected_calls = [("abort", True)] if abort_all_requests else []
+    assert calls == [*expected_calls, ("update", "step-42")]
+    assert response == {
+        "success": True,
+        "message": "Weight version updated to step-42",
+        "new_version": "step-42",
+    }

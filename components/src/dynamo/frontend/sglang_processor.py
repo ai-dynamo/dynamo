@@ -657,6 +657,10 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Main entry point: preprocess, route, post-process a chat request."""
+        if request.get("return_weight_versions") is True:
+            raise InvalidArgument(
+                "return_weight_versions is unsupported with --dyn-chat-processor sglang"
+            )
         if request.get("responses_native_tools") and not (
             self.exclude_tools_when_tool_choice_none
             and request.get("tool_choice") == "none"

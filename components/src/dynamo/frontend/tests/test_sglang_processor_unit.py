@@ -7561,3 +7561,16 @@ def test_preprocess_preserves_responses_native_tools(native, choice, exclude):
         assert rendered_tools[0]["type"] == "function"
         assert rendered_tools[0]["function"]["name"] == "read"
     assert request["tools"][0]["function"]["name"] == "read"
+
+
+def test_python_chat_processor_rejects_weight_versions_before_dispatch():
+    processor = SglangProcessor.__new__(SglangProcessor)
+
+    async def collect():
+        return [
+            output
+            async for output in processor.generator({"return_weight_versions": True})
+        ]
+
+    with pytest.raises(InvalidArgument, match="return_weight_versions is unsupported"):
+        asyncio.run(collect())

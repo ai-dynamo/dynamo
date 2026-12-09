@@ -660,7 +660,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
             _hidden = stop_conditions.get("stop_token_ids_hidden") or []
             _plain = stop_conditions.get("stop_token_ids") or []
-            _merged = list(set(_hidden).union(_plain))
+            visible = (
+                stop_conditions.get("stop_token_ids_visible") or []
+                if request.get("return_weight_versions")
+                else []
+            )
+            _merged = list(set(_hidden).union(_plain, visible))
             stop_token_ids = _merged if _merged else None
             # A tokenizer-free SGLang rejects positive min_new_tokens. Let
             # Dynamo's decoder enforce the floor and keep the engine running so
@@ -786,6 +791,28 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         # own meta_info, so only the prefill attempt reports cache reuse.
         return self.serving_mode != DisaggregationMode.DECODE
 
+    def _validate_weight_version_request(self, request: Dict[str, Any]) -> None:
+        if (
+            self.serving_mode != DisaggregationMode.AGGREGATED
+            or self.use_sglang_tokenizer
+            or native_generate_payload(request) is not None
+        ):
+            raise InvalidArgument(
+                "return_weight_versions requires aggregated SGLang token-input serving"
+            )
+        stop_conditions = request.get("stop_conditions") or {}
+        if stop_conditions.get("stop"):
+            raise InvalidArgument(
+                "stop strings are unsupported with return_weight_versions on SGLang token-input serving"
+            )
+        if (
+            stop_conditions.get("min_tokens")
+            and self.config.server_args.skip_tokenizer_init
+        ):
+            raise InvalidArgument(
+                "min_tokens requires the SGLang tokenizer with return_weight_versions"
+            )
+
     async def generate(
         self, request: Dict[str, Any], context: Context
     ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -801,6 +828,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         Raises:
             RuntimeError: If no bootstrap info received from prefill worker.
         """
+        return_weight_versions = request.get("return_weight_versions", False)
+        if return_weight_versions:
+            self._validate_weight_version_request(request)
         if self.serving_mode == DisaggregationMode.DECODE:
             validate_disagg_parallel_sampling(request)
         logging.debug(f"New Request ID: {context.id()}")
@@ -1063,6 +1093,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     submitted_request_id=submitted_request_id,
                     prompt_logprobs_count=prompt_logprobs_count,
                     completion_logprobs_count=completion_logprobs_count,
+                    return_weight_versions=return_weight_versions,
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
@@ -1177,6 +1208,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         report_kv_cache_hit: bool = True,
         prompt_logprobs_count: int | None = None,
         completion_logprobs_count: int | None = None,
+        return_weight_versions: bool = False,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process token-based stream output.
 
@@ -1291,6 +1323,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     usage_metadata_by_index[output_idx] = usage_metadata
 
                 if finish_reason:
+                    if return_weight_versions:
+                        spans = meta_info.get("weight_versions")
+                        if meta_info.get("completion_tokens") == 0:
+                            out["weight_versions"] = []
+                        elif spans is not None:
+                            out["weight_versions"] = spans
                     prompt_payload = (
                         _shared_logprobs.extract_prompt_logprobs_from_sglang_meta(
                             meta_info, prompt_logprobs_count=prompt_logprobs_count

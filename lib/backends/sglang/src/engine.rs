@@ -13,11 +13,12 @@ use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structura
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
-    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
-    PreprocessedRequest, WorkerConfig, usage,
+    KvEventSource, LLMEngine, LLMEngineOutput, LlmRegistration, ModelInput, PreprocessedRequest,
+    WorkerConfig,
 };
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
+    WEIGHT_VERSION_SPANS_CAPABILITY,
 };
 use futures::stream::BoxStream;
 use serde_json::Value;
@@ -439,6 +440,11 @@ impl LLMEngine for SglangEngine {
             .get()
             .ok_or_else(|| client::engine_shutdown("generate called before start"))?;
         let mode = self.disaggregation_mode;
+        if request.return_weight_versions && mode != DisaggregationMode::Aggregated {
+            return Err(client::invalid_request(
+                "return_weight_versions requires aggregated SGLang serving",
+            ));
+        }
         let listeners = &state.listeners;
         let dispatch = listeners.select(&request, mode)?;
         let listener = &listeners.listeners[dispatch.index];
@@ -459,6 +465,11 @@ impl LLMEngine for SglangEngine {
         if let Some(native_request) =
             native_http::request(&request, dispatched.rid(), mode, target)?
         {
+            if request.return_weight_versions {
+                return Err(client::invalid_request(
+                    "return_weight_versions requires the SGLang Generate RPC",
+                ));
+            }
             let native_http = listener.native_http.clone().ok_or_else(|| {
                 client::invalid_argument(
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
@@ -491,11 +502,12 @@ impl LLMEngine for SglangEngine {
             return_tokens_as_ids,
             request.stop_conditions,
             prompt_tokens,
+            request.return_weight_versions,
         );
 
         Ok(dispatched.attach(Box::pin(async_stream::stream! {
             if ctx.is_stopped() || cancel.is_cancelled() {
-                yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, 0)));
+                yield Ok(converter.cancelled());
                 return;
             }
             let shutdown = cancel.clone();
@@ -510,7 +522,7 @@ impl LLMEngine for SglangEngine {
                 response = client::generate(channel, grpc_request) => Some(response),
             };
             let Some(opened) = opened else {
-                yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, 0)));
+                yield Ok(converter.cancelled());
                 return;
             };
             let mut stream = match opened {
@@ -539,11 +551,11 @@ impl LLMEngine for SglangEngine {
                 tokio::select! {
                     biased;
                     _ = &mut request_cancellation => {
-                        yield Ok(LLMEngineOutput::cancelled().with_usage(converter.usage()));
+                        yield Ok(converter.cancelled());
                         break;
                     }
                     _ = &mut shutdown_cancellation => {
-                        yield Ok(LLMEngineOutput::cancelled().with_usage(converter.usage()));
+                        yield Ok(converter.cancelled());
                         break;
                     }
                     message = stream.message() => {
@@ -871,6 +883,12 @@ fn build_engine_config(
         "grpc_service".to_string(),
         Value::String(GRPC_SERVICE.to_string()),
     );
+    if mode == DisaggregationMode::Aggregated {
+        runtime_data.insert(
+            WEIGHT_VERSION_SPANS_CAPABILITY.to_string(),
+            Value::Bool(true),
+        );
+    }
     if let Some(total_tokens) = discovery.native_offloading_capacity {
         runtime_data.insert(
             "native_offloading_capacity".to_string(),
@@ -925,7 +943,9 @@ mod tests {
     use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
-    use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+    use dynamo_model_card::local_model::runtime_config::{
+        StructuralTagConfig, StructuralTagScope, WEIGHT_VERSION_SPANS_CAPABILITY,
+    };
     use serde_json::json;
 
     use super::{
@@ -1307,6 +1327,23 @@ mod tests {
             let host =
                 resolve_bootstrap_host_with_local(Some(" "), endpoint, &info, "::1").unwrap();
             assert_eq!(host.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn only_aggregated_registration_advertises_weight_version_spans() {
+        let info = discovery(|_| {});
+        for mode in [
+            DisaggregationMode::Aggregated,
+            DisaggregationMode::Prefill,
+            DisaggregationMode::Decode,
+        ] {
+            let config =
+                build_engine_config(&info, mode, Some("prefill".into()), Some(5000)).unwrap();
+            assert_eq!(
+                config.runtime_data.get(WEIGHT_VERSION_SPANS_CAPABILITY),
+                (mode == DisaggregationMode::Aggregated).then_some(&json!(true))
+            );
         }
     }
 

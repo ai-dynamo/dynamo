@@ -12,6 +12,7 @@ from typing import Any, List, Optional
 
 import sglang as sgl
 import yaml
+from packaging.version import Version
 from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.server_args import ServerArgs
@@ -285,6 +286,10 @@ async def _register_model_with_runtime_config(
             json.dumps(True),
         )
         logging.info("Published SGLang engine-native generate capability")
+        if worker_type == WorkerType.Aggregated and Version(
+            version("sglang")
+        ) >= Version("0.5.23"):
+            runtime_config.set_engine_specific("weight_version_spans", json.dumps(True))
         if _supports_systemone_serial(
             server_args, input_type, output_type, worker_type
         ):

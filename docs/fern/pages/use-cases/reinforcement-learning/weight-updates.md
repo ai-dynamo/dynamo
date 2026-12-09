@@ -117,12 +117,16 @@ curl --fail-with-body "$WORKER_URL/engine/control/update_weights_from_disk" \
   -d "{\"model_path\":\"$TARGET_PATH\",\"weight_version\":\"$TARGET_VERSION\",\"flush_cache\":true,\"keep_pause\":true}" \
   | jq -e '.success == true'
 
+curl --fail-with-body "$WORKER_URL/engine/control/get_weight_version" \
+  -H 'Content-Type: application/json' \
+  -d '{}' | jq -e --arg version "$TARGET_VERSION" '.engine_weight_version == $version'
+
 curl --fail-with-body "$WORKER_URL/engine/continue_generation" \
   -H 'Content-Type: application/json' \
   -d '{"torch_empty_cache":false}' | jq -e '.status == "ok"'
 ```
 
-Repeat this sequence across the framework-selected worker set under one barrier. The fixed update response reports `success`, `message`, and paused-request count, but SGLang does not currently expose the vLLM discovery and `get_weight_version` contract. Keep the target version in the orchestrator, check every response body, and require post-update generation before admitting the worker.
+Apply and verify the target version on every framework-selected Python SGLang worker before continuing generation on any worker. The update response reports `success`, `message`, and the paused-request count. If the framework installs weights through a raw RPC, call `/engine/control/update_weight_version` with `{"new_version":"step-42","abort_all_requests":false}` after the RPC succeeds, then read the version before continuing generation.
 
 The built-in disk update can flush SGLang's local cache. Validate any additional host, disk, or shared cache tier separately. Distributed, tensor, and IPC update routes use the request schemas of the installed SGLang version; the [SGLang engine-route reference](../../developer-guide/knowledge-base/modular-components/backends/sglang/reference-guide.md#engine-routes) documents the fixed routes and explicit method allowlist.
 
