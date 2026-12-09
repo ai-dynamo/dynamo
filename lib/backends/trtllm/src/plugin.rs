@@ -23,7 +23,7 @@ pub const ENGINE_TYPE: &str = "trtllm";
 
 /// The TensorRT-LLM settings a host passes beyond the engine's address and its worker
 /// configuration. The sidecar sets every field from its command line
-/// ([`TrtllmParameters::from_options`]). It holds a secret, so it is not `Debug`.
+/// ([`TrtllmParameters::from_options`]).
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrtllmParameters {
