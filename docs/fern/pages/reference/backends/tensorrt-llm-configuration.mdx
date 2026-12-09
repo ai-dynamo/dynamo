@@ -72,7 +72,9 @@ The worker builds these TensorRT-LLM engine arguments from flags on this page:
 | `--max-seq-len` | `max_seq_len` |
 | `--max-beam-width` | `max_beam_width` |
 | `--free-gpu-memory-fraction` | `kv_cache_config.free_gpu_memory_fraction` |
-| `--publish-metrics` | `enable_iter_perf_stats` |
+| `--model` | `model` |
+| `--load-format` | `load_format` |
+| `--publish-metrics`, or the forward-pass metrics opt-in | `enable_iter_perf_stats` |
 | `--guided-decoding-backend` | `guided_decoding_backend` |
 
 `--override-engine-args`, dotted `--trtllm.<key>` flags, and the YAML file passed with `--extra-engine-args` can set the same engine arguments. The worker applies the sources in this order, and a later source replaces an earlier one:
@@ -92,7 +94,7 @@ kv_cache_config:
 
 Inside `kv_cache_config`, the merge is per field: a YAML file that sets other fields and omits `free_gpu_memory_fraction` keeps the flag value.
 
-After the merge, the worker still adjusts a few engine arguments that it manages itself. It removes `num_postprocess_workers`, and with `--publish-kv-events` it can set `kv_cache_config.event_buffer_max_size` when that field is unset.
+After the merge, the worker still adjusts a few engine arguments that it manages itself. It removes `num_postprocess_workers`, and with `--publish-kv-events` it can set `kv_cache_config.event_buffer_max_size` when that field is unset or `0`.
 
 The worker logs a warning that contains `override_engine_args will replace` when `--override-engine-args` or a `--trtllm.*` flag replaces a value. The YAML file replaces flag values without a warning. To check the values that the worker passes to TensorRT-LLM, look for the INFO line that contains `TensorRT-LLM engine args:` in the worker startup log.
 
