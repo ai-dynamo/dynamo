@@ -20,11 +20,10 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
-pub mod speculative_prefill;
+mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
-pub mod tools;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]
@@ -700,8 +699,8 @@ mod embedding_base64_transport_tests {
     }
 }
 
-pub const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
-pub const ANNOTATION_TOKEN_IDS: &str = "token_ids";
+const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
+const ANNOTATION_TOKEN_IDS: &str = "token_ids";
 pub const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mode";
 
 /// Drain a standalone router's forwarded `routing_data` onto this request's tracker so the
@@ -3370,7 +3369,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Builds a preprocessor with an optional speculative-prefill shutdown token.
-    pub fn new_with_parts_and_cancel(
+    fn new_with_parts_and_cancel(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -3384,25 +3383,6 @@ impl OpenAIPreprocessor {
             speculative_prefill_cancel,
             true,
             None,
-        )
-    }
-
-    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
-    pub fn new_with_parts_and_runtime_configs(
-        mdc: ModelDeploymentCard,
-        formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: dynamo_tokenizers::Tokenizer,
-        speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: RuntimeConfigWatch,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_parts_inner(
-            mdc,
-            (formatter, PromptToolHistory::AsProvided),
-            tokenizer,
-            None,
-            speculative_prefill_cancel,
-            true,
-            Some(runtime_configs),
         )
     }
 
@@ -5337,30 +5317,6 @@ impl OpenAIPreprocessor {
         Ok((Vec::new(), None))
     }
 
-    /// Build image-only exact routing info without changing the worker-bound
-    /// token IDs. Kept as the public compatibility surface; request
-    /// preprocessing uses the mixed-media builder internally.
-    #[cfg(feature = "mm-routing")]
-    pub fn gather_mm_exact_routing_info(
-        &self,
-        builder: &mut PreprocessedRequestBuilder,
-        image_entries: &[MmImageEntry],
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-    ) -> Result<()> {
-        let entries: Vec<_> = image_entries
-            .iter()
-            .map(|entry| MmRoutingEntry::Image {
-                mm_hash: entry.mm_hash,
-                width: entry.width,
-                height: entry.height,
-            })
-            .collect();
-        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids, None) {
-            builder.mm_routing_info(Some(info));
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "mm-routing")]
     fn build_mm_exact_routing_info(
         &self,
@@ -7247,7 +7203,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Transform engine embedding output stream to OpenAI embedding response stream
-    pub fn transform_embedding_postprocessor_stream<S>(
+    fn transform_embedding_postprocessor_stream<S>(
         stream: S,
         original_request: NvCreateEmbeddingRequest,
     ) -> impl Stream<Item = Annotated<NvCreateEmbeddingResponse>> + Send
@@ -7304,7 +7260,7 @@ impl OpenAIPreprocessor {
 
     /// Determine if we should apply the tool calling jail based on configuration
     /// Returns Ok(true) if jail should be applied, Ok(false) if not, or Err if invalid config
-    pub fn should_apply_tool_jail(
+    fn should_apply_tool_jail(
         tool_call_parser: Option<&String>,
         tool_choice: Option<&ChatCompletionToolChoiceOption>,
         has_tools: bool,
@@ -7395,7 +7351,6 @@ impl OpenAIPreprocessor {
             Annotated as JailAnnotated, apply_tool_calling_jail,
             apply_tool_calling_jail_with_guided_streaming,
         };
-        use std::sync::{Arc, Mutex};
 
         // The jail operates on the shared `Create` payload and never touches the
         // dynamo-only typed `llm_metrics`, which `transform_postprocessor_stream`

@@ -27,12 +27,12 @@ static LIBJPEG_TURBO_UNAVAILABLE_WARNING: Once = Once::new();
 
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub enum ImageLayout {
+pub(crate) enum ImageLayout {
     HWC,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub struct ImageMetadata {
+pub(crate) struct ImageMetadata {
     pub(crate) format: Option<ImageFormat>,
     pub(crate) color_type: ColorType,
     pub(crate) layout: ImageLayout,
