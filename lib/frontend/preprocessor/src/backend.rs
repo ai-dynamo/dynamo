@@ -805,7 +805,9 @@ fn check_weight_version_output(
         .ok_or_else(|| weight_version_error("too many generated tokens for weight versions"))?;
 
     match (&output.finish_reason, output.weight_versions.as_deref()) {
-        (Some(FinishReason::Error(_)), _) | (None, None) => return Ok(()),
+        (Some(FinishReason::Error(_)), _) | (Some(FinishReason::Cancelled) | None, None) => {
+            return Ok(());
+        }
         (None, Some(_)) => {
             return Err(weight_version_error(
                 "weight versions arrived before the terminal output",
@@ -1617,6 +1619,16 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cancelled_choice_can_omit_weight_versions() {
+        let mut counts = [2];
+        let output = LLMEngineOutput {
+            finish_reason: Some(FinishReason::Cancelled),
+            ..Default::default()
+        };
+        check_weight_version_output(&mut counts, &output).unwrap();
     }
 
     #[test]

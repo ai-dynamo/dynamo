@@ -27,7 +27,7 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     DeltaGenerator, NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_frontend_protocols::worker::FinishReason;
-use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
+use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, WeightVersionSpan};
 
 type Chunk = NvCreateChatCompletionStreamResponse;
 
@@ -51,6 +51,8 @@ pub struct ParsedOutput {
     stop_reason: Option<StopReason>,
     /// The engine's usage report, as it sent it.
     completion_usage: Option<CompletionUsage>,
+    /// Complete attribution for the terminal step of this choice.
+    weight_versions: Option<Arc<Vec<WeightVersionSpan>>>,
     /// The engine's `engine_data`, as it sent it.
     engine_data: Option<Box<serde_json::Value>>,
     /// Reasoning tokens this choice has generated so far, when the processor's parser counts
@@ -93,7 +95,7 @@ impl ParsedOutput {
             stop_reason: self.stop_reason,
             index: self.index,
             completion_usage: self.completion_usage,
-            weight_versions: None,
+            weight_versions: self.weight_versions,
             disaggregated_params: None,
             encoder_result: None,
             worker_trace_link: None,
@@ -323,6 +325,7 @@ impl ChatResponseStage {
 mod tests {
     use super::*;
     use crate::request_envelope::RequestEnvelope;
+    use dynamo_frontend_protocols::openai::weight_versions::WithChoiceWeightVersions;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -424,6 +427,30 @@ mod tests {
         assert_eq!(usage["prompt_tokens"], 3);
         assert_eq!(usage["completion_tokens"], 4);
         assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn parsed_terminal_steps_preserve_weight_versions() {
+        let spans = serde_json::json!([{"version": "42", "start": 0, "end": 1}]);
+        let (chunks, _) = respond_annotated(
+            serde_json::json!({"stream": true, "return_weight_versions": true}),
+            vec![
+                step(serde_json::json!({"delta": {"content": "a"}, "token_ids": [10]})),
+                step(serde_json::json!({"finish_reason": "stop", "weight_versions": spans})),
+            ],
+        )
+        .await;
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .filter_map(|chunk| {
+                assert!(chunk.error.is_none(), "{:?}", chunk.error);
+                chunk
+                    .data
+                    .map(|data| serde_json::to_value(WithChoiceWeightVersions(data)).unwrap())
+            })
+            .collect();
+        assert!(chunks[0]["choices"][0].get("weight_versions").is_none());
+        assert_eq!(chunks[1]["choices"][0]["weight_versions"], spans);
     }
 
     /// A choice cancelled after a partial tool call reports `stop`, not `tool_calls`.
