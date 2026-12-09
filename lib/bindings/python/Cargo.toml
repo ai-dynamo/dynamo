@@ -183,5 +183,5 @@ strip = false
 # Static parser registry from ai-dynamo/frontend-crates#663. Replace
 # with the released version above once that change is published on crates.io.
 [patch.crates-io]
-dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
-dynamo-structural-tag = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "1740dd8a919168a67ea6da86f07ca3745e3631ff" }
+dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "e81097674035b64a26774b1778213455869bc2b9" }
+dynamo-structural-tag = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "e81097674035b64a26774b1778213455869bc2b9" }
