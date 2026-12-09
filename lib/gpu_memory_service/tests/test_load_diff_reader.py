@@ -68,6 +68,23 @@ def test_rebuild_runs_quant_methods_in_pre_processed_mode():
         reader._rebuild({"a": _layer(_Unsupported())})
 
 
+class _ModuleMethod(_Method, torch.nn.Module):
+    """A quant method that is also a module, like vLLM's unquantized MoE
+    method (a CustomOp): assigning it to a module registers a submodule."""
+
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+
+
+def test_rebuild_runs_quant_methods_held_as_submodules():
+    layer = _layer(_ModuleMethod())
+    assert "quant_method" in layer._modules
+
+    reader._rebuild({"a": layer})
+
+    assert layer.kernel_built_pre_processed is True
+
+
 def test_module_checks_drop_deleted_parameters_and_refuse_differences():
     writer_side = _layer(_Method())
     del writer_side._parameters["weight"]
@@ -220,6 +237,60 @@ def test_attach_imports_every_allocation_first_when_bulk_import_is_on(
     else:
         assert calls == materialized
     assert not model.c.weight.is_meta
+
+
+def _spec(kind, source):
+    return SimpleNamespace(
+        meta=SimpleNamespace(tensor_type=kind),
+        materialize=lambda manager, device_index: source,
+    )
+
+
+def test_parameters_loading_registered_attach_as_private_copies(monkeypatch):
+    """vLLM 0.34 refills such parameters in place during the rebuild; on a
+    read-only GMS mapping that write fails."""
+    source = torch.arange(4.0)
+    monkeypatch.setattr(
+        reader.GMSTensorSpec,
+        "load_all",
+        lambda manager: {"derived": _spec("parameter", source)},
+    )
+    model = _layer()
+    published = {"aliases": {"derived": "derived"}, "storage_aliases": {}}
+
+    registered = reader._attach(SimpleNamespace(), model, published, 0)
+
+    assert registered == [("derived", source)]
+    assert isinstance(model.derived, torch.nn.Parameter)
+    assert torch.equal(model.derived, source)
+    assert model.derived.data_ptr() != source.data_ptr()
+
+
+def test_a_plain_attribute_holding_another_modules_parameter_stays_plain(
+    monkeypatch,
+):
+    """vLLM's routed experts keep the gate's hash_indices_table this way."""
+    source = torch.arange(4.0)
+    specs = {
+        "experts.table": _spec("tensor_attr", source),
+        "gate.table": _spec("parameter", source),
+    }
+    monkeypatch.setattr(reader.GMSTensorSpec, "load_all", lambda manager: specs)
+    model = torch.nn.Module()
+    model.gate = torch.nn.Module()
+    model.gate.table = torch.nn.Parameter(torch.empty(4, device="meta"))
+    model.experts = torch.nn.Module()
+    object.__setattr__(model.experts, "table", model.gate.table)
+    published = {
+        "aliases": {"experts.table": "experts.table", "gate.table": "experts.table"},
+        "storage_aliases": {},
+    }
+
+    reader._attach(SimpleNamespace(), model, published, 0)
+
+    assert model.experts.table is model.gate.table
+    assert "table" not in model.experts._parameters
+    assert model.gate.table.data_ptr() == source.data_ptr()
 
 
 def test_zero_element_meta_tensors_are_materialized_and_others_reported():
@@ -410,3 +481,63 @@ def test_expert_maps_are_built_on_the_given_device_under_meta(monkeypatch):
             cls._calculate_expert_maps(stub)
         cls._calculate_expert_maps(stub)
     assert seen == ["cuda", "cpu"]
+
+
+class _Derives(_Method):
+    """Registers a parameter derived from the weight, and refills it in place
+    when it exists, as vLLM 0.34's replace_parameter does."""
+
+    factor = 2.0
+
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        value = layer.weight.detach() * self.factor
+        if "derived" in layer._parameters:
+            layer.derived.data.copy_(value)
+            layer.refilled = True
+        else:
+            layer.register_parameter(
+                "derived", torch.nn.Parameter(value, requires_grad=False)
+            )
+
+
+def _published_derived():
+    writer = _toy(_Derives)
+    construct = state.snapshot(writer)
+    with torch.no_grad():
+        writer.weight.copy_(torch.arange(4.0).reshape(2, 2))
+    writer.quant_method.process_weights_after_loading(writer)
+    _load(writer)
+    final = state.snapshot(writer)
+    tensors = {
+        "weight": ("parameter", writer.weight),
+        "counter": ("buffer", writer.counter),
+        "derived": ("parameter", writer.derived),
+    }
+    published = {
+        "identity": {"model": "toy"},
+        "sources": {},
+        "modules": {name: module_row(m) for name, m in writer.named_modules()},
+        "aliases": {name: name for name in tensors},
+        "storage_aliases": {},
+        "final": final,
+        "changed": state.diff(construct, final),
+    }
+    return writer, published, tensors
+
+
+def test_restore_checks_that_the_rebuild_reproduces_registered_parameters(restore):
+    writer, published, tensors = _published_derived()
+
+    model = restore(published, tensors, build=lambda: _toy(_Derives))
+
+    assert model.refilled is True  # the rebuild wrote into the private copy
+    assert torch.equal(model.derived, writer.derived)
+
+
+def test_restore_refuses_a_rebuild_that_computes_another_value(restore, monkeypatch):
+    _, published, tensors = _published_derived()
+    monkeypatch.setattr(_Derives, "factor", 3.0)
+
+    with pytest.raises(RuntimeError, match=r"different values .*\['derived'\]"):
+        restore(published, tensors, build=lambda: _toy(_Derives))

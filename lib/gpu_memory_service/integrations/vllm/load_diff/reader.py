@@ -63,8 +63,9 @@ def restore(
             model = initialize_model(vllm_config=vllm_config, model_config=model_config)
     modules = dict(model.named_modules())
     _check_modules(modules, published["modules"])
-    _attach(manager, model, published, device_index)
+    registered = _attach(manager, model, published, device_index)
     _rebuild(modules)
+    _check_derived(model, registered)
     _materialize_empty(model, device)
     report = apply(model, published["final"], published["changed"])
     loaded_sources = set(sources) | descriptor.source_modules(model)
@@ -79,6 +80,13 @@ def restore(
     still_meta = _remaining_meta(model, device)
 
     logger.info("[GMS] load diff: %s", report.summary())
+    if registered:
+        logger.info(
+            "[GMS] load diff: %d parameters that loading registered are private "
+            "copies (%.2f MiB)",
+            len(registered),
+            sum(t.numel() * t.element_size() for _, t in registered) / (1 << 20),
+        )
     if report.nondeterministic:
         logger.info(
             "[GMS] load diff: %d values differ from the writer's where loading "
@@ -130,7 +138,11 @@ def _current(owner, key: str):
     return getattr(owner, key, None)
 
 
-def _attach(manager, model: torch.nn.Module, published: dict, device_index: int):
+def _attach(
+    manager, model: torch.nn.Module, published: dict, device_index: int
+) -> list[tuple[str, torch.Tensor]]:
+    """Attach the published tensors; return (name, published tensor) for each
+    parameter that loading registered, which the reader holds as a private copy."""
     specs = GMSTensorSpec.load_all(manager)
     aliases = published["aliases"]
     if set(specs) != set(aliases):
@@ -149,7 +161,7 @@ def _attach(manager, model: torch.nn.Module, published: dict, device_index: int)
         for name, spec in specs.items()
         if spec.meta.tensor_type == "parameter"
     }
-    attached, derived = {}, []
+    attached, derived, registered_by_loading = {}, [], []
     # Not inference_mode: the engine later writes private tensors in place.
     with torch.no_grad():
         for name, spec in specs.items():
@@ -158,9 +170,17 @@ def _attach(manager, model: torch.nn.Module, published: dict, device_index: int)
             if tensor is None:
                 current = _current(owner, key)
                 as_parameter = aliases[name] in parameters
-                tensor = _materialize(
-                    manager, spec, current, name, device_index, as_parameter
-                )
+                if as_parameter and current is None:
+                    # Registered by the writer's loading, so derived from the
+                    # weights: the rebuild recomputes it, and vLLM refills such
+                    # parameters in place, which a read-only mapping refuses.
+                    source = spec.materialize(manager, device_index)
+                    tensor = torch.nn.Parameter(source.clone(), requires_grad=False)
+                    registered_by_loading.append((name, source))
+                else:
+                    tensor = _materialize(
+                        manager, spec, current, name, device_index, as_parameter
+                    )
                 attached[aliases[name]] = tensor
             if isinstance(owner, list):
                 owner[int(key)] = tensor
@@ -176,11 +196,21 @@ def _attach(manager, model: torch.nn.Module, published: dict, device_index: int)
                 # Derived from a tensor attached under its own name (e.g.
                 # MoERunner.expert_map); checked once everything is attached.
                 derived.append((name, owner, key, tensor))
+            elif isinstance(owner, torch.nn.Module) and key in vars(owner):
+                # A plain attribute stays plain, also when it holds another
+                # module's parameter (vLLM's routed experts keep the gate's
+                # hash_indices_table); setattr would register it, and fail.
+                vars(owner)[key] = tensor
             else:
                 setattr(owner, key, tensor)
     for name, owner, key, tensor in derived:
         if _current(owner, key) is not tensor:
             raise RuntimeError(f"Load-diff read-only attribute mismatch: {name}")
+    _check_storage_aliases(model, published)
+    return registered_by_loading
+
+
+def _check_storage_aliases(model: torch.nn.Module, published: dict) -> None:
     for name, (canonical, offset) in published["storage_aliases"].items():
         a, b = _resolve_module_attr(model, name), _resolve_module_attr(model, canonical)
         if isinstance(a[0], (list, tuple)) or isinstance(b[0], (list, tuple)):
@@ -224,11 +254,20 @@ def _materialize(
     return current
 
 
+def _quant_method(module: torch.nn.Module) -> QuantizeMethodBase | None:
+    """The module's quant method. A quant method that is itself a module
+    (vLLM's unquantized MoE method is a CustomOp) is held as a submodule."""
+    method = vars(module).get("quant_method")
+    if method is None:
+        method = module._modules.get("quant_method")
+    return method if isinstance(method, QuantizeMethodBase) else None
+
+
 def _rebuild(modules: dict) -> None:
     methods = {
-        name: vars(m)["quant_method"]
+        name: method
         for name, m in modules.items()
-        if isinstance(vars(m).get("quant_method"), QuantizeMethodBase)
+        if (method := _quant_method(m)) is not None
     }
     unsupported = sorted(
         f"{type(method).__name__} ({name})"
@@ -243,6 +282,32 @@ def _rebuild(modules: dict) -> None:
     with torch.no_grad(), weights_already_processed():
         for name, method in methods.items():
             method.process_weights_after_loading(modules[name])
+
+
+def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if (a.shape, a.dtype) != (b.shape, b.dtype):
+        return False
+    flat = [t.detach().contiguous().reshape(-1).view(torch.uint8) for t in (a, b)]
+    return torch.equal(*flat)
+
+
+def _check_derived(model: torch.nn.Module, derived: list) -> None:
+    """The rebuild reproduced every parameter that loading registered.
+
+    These are private copies of the writer's values, and the rebuild may
+    recompute them in place or replace them: what it leaves must be the
+    writer's bytes.
+    """
+    differ = []
+    for name, published in derived:
+        value = _current(*_resolve_module_attr(model, name))
+        if not (torch.is_tensor(value) and _same_bytes(value, published)):
+            differ.append(name)
+    if differ:
+        raise RuntimeError(
+            "Load-diff rebuild computed different values from the writer for "
+            f"parameters that loading registered: {differ[:10]}"
+        )
 
 
 def _is_empty_meta(value) -> bool:
