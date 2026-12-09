@@ -443,7 +443,8 @@ impl ErrorReason {
             | "backend.cannot_connect"
             | "backend.disconnected"
             | "backend.engine_shutdown"
-            | "backend.stream_incomplete" => Some(ErrorClass::Unavailable),
+            | "backend.stream_incomplete"
+            | "backend.dispatch_cancelled" => Some(ErrorClass::Unavailable),
             "transport.connection_timeout"
             | "backend.response_timeout"
             | "backend.connection_timeout"
