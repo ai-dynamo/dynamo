@@ -663,10 +663,13 @@ impl<C: ClientCodec> Assembler<C> {
     }
 
     /// Swap the request's joined values into `chunk`; `Pass::Undo` swaps
-    /// them back.
+    /// them back in reverse order, so nested snapshot fields restore exactly.
     fn apply(&mut self, chunk: &mut Value, pass: Pass) {
         let retry = self.has_snapshots && self.attempt > self.snapshot_attempt;
         let undo = pass == Pass::Undo;
+        if undo {
+            self.swap_first(chunk, retry, pass);
+        }
         if let Some(prefill) = &mut self.prefill {
             if undo {
                 self.rules.swap(FieldClass::Prompt, prefill, chunk);
@@ -679,14 +682,20 @@ impl<C: ClientCodec> Assembler<C> {
         {
             self.rules.swap_snapshot(prompt, chunk, false);
         }
-        // A retry streams these on the same chunks as the first attempt.
-        if retry && let Some(first) = &mut self.first {
-            // The unary response keeps every first-attempt value.
-            self.rules.swap_snapshot(first, chunk, pass != Pass::Finish);
+        if !undo {
+            self.swap_first(chunk, retry, pass);
         }
         if retry && !undo {
             self.rules
                 .add_offsets(&self.counters, self.delivered, chunk);
+        }
+    }
+
+    /// A retry streams first-attempt values on the same chunks as the first
+    /// attempt; the unary response keeps every one.
+    fn swap_first(&mut self, chunk: &mut Value, retry: bool, pass: Pass) {
+        if retry && let Some(first) = &mut self.first {
+            self.rules.swap_snapshot(first, chunk, pass != Pass::Finish);
         }
     }
 
@@ -784,10 +793,13 @@ mod tests {
             let mut assembler = Assembler::new(Arc::new(rules), true);
             prop_assert_eq!(assembler.render(chunk.clone(), Clone::clone), chunk.clone());
             assembler.migrate(1);
-            let retry = json!({"meta": {"count": 99, "prompt": []}, "output_ids": [2]});
-            let rendered = assembler.render(retry, Clone::clone);
-            prop_assert_eq!(&rendered["meta"], &chunk["meta"]);
-            prop_assert_eq!(&rendered["output_ids"], &json!([2]));
+            // Every retry chunk keeps the first attempt's values.
+            for id in [2, 3] {
+                let retry = json!({"meta": {"count": 99, "prompt": []}, "output_ids": [id]});
+                let rendered = assembler.render(retry, Clone::clone);
+                prop_assert_eq!(&rendered["meta"], &chunk["meta"]);
+                prop_assert_eq!(&rendered["output_ids"], &json!([id]));
+            }
         }
 
         /// SGLang's Rust server sends prompt values on the first chunk only;

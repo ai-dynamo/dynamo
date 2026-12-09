@@ -140,7 +140,7 @@ pub fn validate(
         .get("sampling_params")
         .and_then(|s| s.get("max_new_tokens"))
         .and_then(Value::as_u64);
-    if input >= limit || stated.is_some_and(|budget| input + budget > limit) {
+    if input >= limit || stated.is_some_and(|budget| budget > limit - input) {
         return Err(format!(
             "{input} input tokens and max_new_tokens {stated:?} do not fit a context of {limit}"
         ));

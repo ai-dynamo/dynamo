@@ -398,6 +398,13 @@ impl Harness {
                     if let Some(n) = base_chunks.len().checked_sub(1) {
                         prop_assert_eq!(chunks.len(), n + 2);
                         prop_assert_eq!(&chunks[..n], &base_chunks[..n]);
+                        prop_assert_eq!(&chunks[n]["output_ids"], &base_chunks[n]["output_ids"]);
+                        let retry = &chunks[n + 1]["output_ids"];
+                        prop_assert!(
+                            retry.is_null() || retry == &json!([]),
+                            "the retry generated {}",
+                            retry
+                        );
                     }
                     if let Some(rules) = &rules {
                         let essential = |v: Option<Value>| v.map(|v| essentials(rules, &v));
