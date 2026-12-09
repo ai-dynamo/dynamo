@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use dynamo_backend_common::BackendError;
+use dynamo_backend_common::error::backend_error;
 use dynamo_backend_common::plugins::*;
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
 use dynamo_backend_common::transport::GrpcTransportParameters;
@@ -109,10 +111,9 @@ pub fn engine_factory(parameters: TrtllmParameters) -> EngineFactory {
                 TrtllmNode::Follower(follower) => {
                     EngineBuild::Node(Box::new(move |drt, shutdown| {
                         async move {
-                            follower
-                                .relay(drt, shutdown)
-                                .await
-                                .map_err(|error| DynamoError::msg(format!("{error:#}")))
+                            follower.relay(drt, shutdown).await.map_err(|error| {
+                                backend_error(BackendError::Unknown, format!("{error:#}"))
+                            })
                         }
                         .boxed()
                     }))
