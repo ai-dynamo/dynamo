@@ -1413,6 +1413,13 @@ func TestValidateDGDRRunJobExecutionBindsTheTokenAndDataCache(t *testing.T) {
 			wantErr: "planner environment differs",
 		},
 		{
+			name: "legacy fsGroup with a cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.SecurityContext.FSGroup = ptr.To[int64](65532)
+			},
+			wantErr: "pod fsGroup differs",
+		},
+		{
 			name: "writable cache claim",
 			mutate: func(job *batchv1.Job) {
 				job.Spec.Template.Spec.Volumes[3].PersistentVolumeClaim.ReadOnly = false

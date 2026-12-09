@@ -1335,9 +1335,10 @@ func validateDGDRRunPodSecurityContext(security *corev1.PodSecurityContext, run 
 	}
 
 	// The pod requests no fsGroup. Earlier operators set fsGroup 65532 on every Run Job; such a Job
-	// mounts no trace claim, so a Run without a trace keeps accepting it and an operator upgrade does
-	// not fail its in-flight sweep.
-	if security.FSGroup != nil && (dgdrRunTraceClaim(run) != nil || *security.FSGroup != dgdrRunLegacyFSGroup) {
+	// mounts no trace or data cache claim, so a Run without either keeps accepting it and an operator
+	// upgrade does not fail its in-flight sweep.
+	if security.FSGroup != nil && (dgdrRunTraceClaim(run) != nil || dgdrRunDataCache(run) != nil ||
+		*security.FSGroup != dgdrRunLegacyFSGroup) {
 		return errors.New("pod fsGroup differs")
 	}
 	if !apiequality.Semantic.DeepEqual(security.SupplementalGroups, dgdrRunPodSecurityContext(run).SupplementalGroups) {
@@ -1433,7 +1434,6 @@ func validateDGDRRunVolumes(
 		}
 	}
 
-	// A Run with a data cache mounts exactly its claim, with the requested access.
 	if source := dgdrRunDataCache(run); source != nil {
 		cache, found := dgdrRunVolume(volumes, dgdrRunDataCacheVolume)
 		if !found || !apiequality.Semantic.DeepEqual(cache, dgdrRunDataCacheClaimVolume(source)) {
