@@ -1884,15 +1884,6 @@ fn push_coalesced(out: &mut Vec<UnifiedParserEvent>, delta: UnifiedParserEvent) 
     }
 }
 
-#[cfg(test)]
-fn coalesce(deltas: Vec<UnifiedParserEvent>) -> Vec<UnifiedParserEvent> {
-    let mut out = Vec::with_capacity(deltas.len());
-    for delta in deltas {
-        push_coalesced(&mut out, delta);
-    }
-    out
-}
-
 /// Pick the one fanout child that keeps the source chunk's token metrics.
 ///
 /// The reasoning-usage estimator runs after unified parsing and attributes the source
@@ -3999,15 +3990,19 @@ fn stream_chunks_for_choices<'a>(
     record: &'a mut ChoiceRecord,
     choices: Vec<ChatChoiceStream>,
 ) -> impl Iterator<Item = FinishedStreamChunk> + 'a {
-    choices.into_iter().enumerate().map(|(position, choice)| {
-        if state.is_deferred_qwen_xml_reasoning_choice(position) {
-            FinishedStreamChunk::Source(take_qwen_reasoning_response(record))
-        } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten() {
-            FinishedStreamChunk::Boundary(choice, boundary)
-        } else {
-            FinishedStreamChunk::Choice(choice)
-        }
-    })
+    choices
+        .into_iter()
+        .enumerate()
+        .map(move |(position, choice)| {
+            if state.is_deferred_qwen_xml_reasoning_choice(position) {
+                FinishedStreamChunk::Source(take_qwen_reasoning_response(record))
+            } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten()
+            {
+                FinishedStreamChunk::Boundary(choice, boundary)
+            } else {
+                FinishedStreamChunk::Choice(choice)
+            }
+        })
 }
 
 fn push_stream_chunks(
@@ -7638,14 +7633,17 @@ pub(crate) mod tests {
 
     #[test]
     fn adjacent_same_kind_deltas_coalesce_but_calls_never_do() {
-        let merged = coalesce(vec![
+        let mut merged = Vec::new();
+        for delta in [
             UnifiedParserEvent::Text("he".into()),
             UnifiedParserEvent::Text("llo".into()),
             call_delta(0, Some("f"), "{"),
             call_delta(0, None, "}"),
             UnifiedParserEvent::Reasoning("a".into()),
             UnifiedParserEvent::Reasoning("b".into()),
-        ]);
+        ] {
+            push_coalesced(&mut merged, delta);
+        }
         assert_eq!(merged.len(), 4);
         assert_eq!(merged[0], UnifiedParserEvent::Text("hello".into()));
         assert_eq!(merged[1], call_delta(0, Some("f"), "{"));
