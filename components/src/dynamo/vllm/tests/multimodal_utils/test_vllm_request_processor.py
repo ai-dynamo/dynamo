@@ -2445,8 +2445,7 @@ async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
     await transfer({"mm_hashes": ["1111111111111111"]}, [])
     assert processor._injected_mm_hashes == {new_marked_hash: False}
 
-    # Without forwarded hashes, the transfer injects under vLLM's native hash,
-    # which vLLM can compute again for a raw item that has no Dynamo UUID.
+    # Without forwarded hashes, the transfer injects under vLLM's native hash.
     # Past the prune point, the record drops hashes vLLM no longer caches.
     processor._injected_mm_hashes["evicted_hash"] = True
     processor._injected_mm_hashes_prune_at = 1

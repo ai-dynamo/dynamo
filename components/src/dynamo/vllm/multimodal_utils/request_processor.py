@@ -457,10 +457,8 @@ class VllmMultimodalRequestProcessor:
         self._inkling2_placeholders_cached = False
         self._mistral_placeholders: Optional[MistralImagePlaceholders] = None
         self._mistral_placeholders_cached = False
-        # Hashes whose sender-cache entry a transfer injected with empty
-        # prompt_updates, mapped to whether the hash is vLLM's native one
-        # (no forwarded routing hash). A raw-media render must not read those
-        # entries.
+        # Hashes a transfer injected with empty prompt_updates, mapped to whether
+        # each is vLLM's native hash. Raw-media renders must not read them.
         self._injected_mm_hashes: dict[str, bool] = {}
         self._injected_mm_hashes_prune_at = _INJECTED_MM_HASHES_PRUNE_AT
 
@@ -1067,10 +1065,8 @@ class VllmMultimodalRequestProcessor:
                 "mm_processor_cache",
                 None,
             )
-            # Only the LRU sender cache must learn about transferred items: it
-            # shadows engine core's receiver cache, which stores every item it
-            # is sent. The shm and processor_only caches have no such shadow,
-            # and an injected entry there could not be invalidated.
+            # Only the LRU sender cache shadows engine core's receiver cache; an
+            # entry injected into shm or processor_only could not be invalidated.
             if input_processor is not None and isinstance(
                 cache, LruKeyReplicatedSenderCache
             ):
@@ -1139,9 +1135,8 @@ class VllmMultimodalRequestProcessor:
             modality not in uuids or None in uuids[modality]
             for modality in multi_modal_data
         ):
-            # vLLM hashes these items itself, so they can only hit an entry a
-            # transfer without forwarded routing hashes injected under the
-            # same native hash. That hash is not known here.
+            # vLLM hashes these items itself, so they can only hit a native-hash
+            # entry, and that hash is not known here.
             stale.update(
                 mm_hash
                 for mm_hash, native in self._injected_mm_hashes.items()
