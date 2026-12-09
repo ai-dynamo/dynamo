@@ -53,6 +53,18 @@ fn as_parameters_the_durations_are_whole_seconds_and_a_missing_key_keeps_the_def
     );
     // The key carries its unit, and a mistyped one fails.
     assert!(serde_json::from_str::<GrpcTransportConfig>(r#"{"retry_interval": 1}"#).is_err());
+    // A zero fails here, when the parameters are resolved, as it does on the sidecars' flags.
+    for zero in [
+        r#"{"connections": 0}"#,
+        r#"{"connect_attempt_timeout_secs": 0}"#,
+        r#"{"retry_interval_secs": 0}"#,
+        r#"{"startup_deadline_secs": 0}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<GrpcTransportConfig>(zero).is_err(),
+            "{zero}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
