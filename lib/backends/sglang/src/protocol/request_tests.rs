@@ -1240,3 +1240,26 @@ fn encoder_result_becomes_the_handoff_without_source_media() {
             .is_none()
     );
 }
+
+#[test]
+fn request_namespace_is_forwarded_as_cache_salt() {
+    let salt = |mapped: pb::GenerateRequest| match mapped.cache_salt?.value? {
+        pb::string_or_list::Value::One(salt) => Some(salt),
+        pb::string_or_list::Value::Many(_) => panic!("cache_salt must be one string"),
+    };
+    let mut request = request();
+    assert_eq!(
+        salt(build(&request, DisaggregationMode::Aggregated).unwrap()),
+        None
+    );
+    request.routing = Some(RoutingHints {
+        cache_namespace: Some("tenant".into()),
+        ..Default::default()
+    });
+    for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Prefill] {
+        assert_eq!(
+            salt(build(&request, mode).unwrap()).as_deref(),
+            Some("tenant")
+        );
+    }
+}

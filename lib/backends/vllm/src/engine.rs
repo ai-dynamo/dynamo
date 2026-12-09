@@ -1295,6 +1295,7 @@ impl LLMEngine for VllmEngine {
                 dp_rank,
                 image_token_id,
                 idempotent_stores: false,
+                engine_owned_mm_identity: false,
             });
         }
         if ranks.len() != expected_dp_size as usize {
