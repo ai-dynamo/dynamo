@@ -761,7 +761,6 @@ def test_missing_op_latency_data_without_fallback_reports_recovery(
     )
 
     assert model._engine_model is None
-    # AISimulate's error names the dataset pin.
     assert "op-latency data ai-dynamo/aisim-data@" in caplog.text
     assert "To recover, pre-seed AISIM_DATA_CACHE" in caplog.text
     assert advice in caplog.text
