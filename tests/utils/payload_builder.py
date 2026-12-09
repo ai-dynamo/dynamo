@@ -366,6 +366,7 @@ def public_error_payload(
     expected_error_code: int,
     expected_message: str,
     stream: bool = False,
+    expected_pre_stream_status_code: int | None = None,
 ) -> PublicErrorPayload:
     """Check an observed error response using the same loaded CI deployment."""
     return PublicErrorPayload(
@@ -374,6 +375,7 @@ def public_error_payload(
         expected_status_code=expected_status_code,
         expected_error_code=expected_error_code,
         expected_message=expected_message,
+        expected_pre_stream_status_code=expected_pre_stream_status_code,
         expected_response=[],
         expected_log=[],
         http_stream=stream,

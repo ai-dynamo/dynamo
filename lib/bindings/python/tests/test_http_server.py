@@ -42,7 +42,6 @@ from dynamo._core import (
     _raise_routed_http_error,
 )
 from dynamo.common.http import HttpConnectionError, HttpStatusError, HttpTimeoutError
-from dynamo.frontend.utils import PromptLogprobsAccumulator
 from dynamo.llm import HttpAsyncEngine, HttpError, HttpService
 from dynamo.runtime import DistributedRuntime
 
@@ -206,6 +205,25 @@ def _raise_binding_regression_error(case: str) -> None:
                 }
             )
         raise error
+    if kind == "http_projection":
+        mode = parts[1]
+        if mode == "wrong_lora_status":
+            raise HttpError(code=400, message="lora_not_found")
+        if mode == "lora_suffix":
+            raise HttpError(code=422, message="invalid_lora_adapter token=PRIVATE_LORA")
+        if mode == "media":
+            try:
+                raise HttpConnectionError("PRIVATE_HTTP_MEDIA")
+            except HttpConnectionError as error:
+                raise HttpError(
+                    code=422, message="received media explanation"
+                ) from error
+        if mode == "programming":
+            try:
+                raise TypeError("PRIVATE_HTTP_PROGRAMMING")
+            except TypeError as error:
+                raise HttpError(code=422, message="wrapper " + str(error)) from error
+        raise AssertionError(f"unknown HTTP projection case: {case}")
     if kind == "hard_media":
         mode = parts[1]
         payload = {
@@ -801,9 +819,11 @@ class MockHttpEngine:
         elif MSG_CONTAINS_STATUS_ERROR.lower() in user_message.lower():
             raise _StatusLikeError(status=415, message=MSG_CONTAINS_STATUS_ERROR)
         elif MSG_CONTAINS_UNPROCESSABLE_CODE.lower() in user_message.lower():
-            raise HttpError(code=422, message="private token=secret")
+            raise HttpError(code=422, message=MSG_CONTAINS_UNPROCESSABLE_CODE)
         elif MSG_CONTAINS_UNPROCESSABLE_STATUS.lower() in user_message.lower():
-            raise _StatusLikeError(status=422, message="private token=secret")
+            raise _StatusLikeError(
+                status=422, message=MSG_CONTAINS_UNPROCESSABLE_STATUS
+            )
         elif MSG_CONTAINS_INVALID_ARGUMENT.lower() in user_message.lower():
             raise ValueError(MSG_CONTAINS_INVALID_ARGUMENT)
         elif MSG_CONTAINS_INTERNAL_ERROR.lower() in user_message.lower():
@@ -1013,13 +1033,13 @@ HTTP_ERROR_CASES = (
     (
         MSG_CONTAINS_UNPROCESSABLE_CODE,
         422,
-        "Unprocessable Entity",
+        MSG_CONTAINS_UNPROCESSABLE_CODE,
         "Unprocessable Entity",
     ),
     (
         MSG_CONTAINS_UNPROCESSABLE_STATUS,
         422,
-        "Unprocessable Entity",
+        MSG_CONTAINS_UNPROCESSABLE_STATUS,
         "Unprocessable Entity",
     ),
     (
@@ -1296,7 +1316,11 @@ def test_video_public_message_matches_binding_allowlist():
 @pytest.mark.parametrize(
     ("case", "unary_status", "stream_status", "expected_message"),
     [
-        pytest.param(*row, id=row[0].replace(":", "_"))
+        pytest.param(
+            *row,
+            id=("raw_startup_" if row[0].startswith("http_dispatch:") else "")
+            + row[0].replace(":", "_"),
+        )
         for row in [
             ("authored_implicit", 400, 400, AUTHORED_VALIDATION_MESSAGE),
             ("authored_explicit", 400, 400, AUTHORED_VALIDATION_MESSAGE),
@@ -1309,8 +1333,18 @@ def test_video_public_message_matches_binding_allowlist():
             ("copied_media_from_none", 400, 400, "Invalid request"),
             ("retained_media_from_none", 400, 400, "Invalid request"),
             ("retained_legacy_from_none", 400, 400, "Invalid request"),
-            ("vllm_media_422", 422, 400, "Invalid request"),
-            ("vllm_media_422_from_none", 422, 400, "Invalid request"),
+            (
+                "vllm_media_422",
+                422,
+                400,
+                ("Unprocessable Entity", "Invalid request"),
+            ),
+            (
+                "vllm_media_422_from_none",
+                422,
+                400,
+                ("Unprocessable Entity", "Invalid request"),
+            ),
             ("vllm_nonmedia_422", 422, 400, NONMEDIA_422_MESSAGE),
             ("unknown_runtime", 500, 500, "engine rejected the request"),
             *[
@@ -1352,7 +1386,12 @@ def test_video_public_message_matches_binding_allowlist():
                 )
             ],
             ("incomplete_media:safe", 415, 415, "Unsupported video media"),
-            ("incomplete_media:unsafe", 415, 415, "Unsupported media type"),
+            (
+                "incomplete_media:unsafe",
+                415,
+                415,
+                ("Unsupported Media Type", "Unsupported media type"),
+            ),
             ("startup:filesystem:direct", 500, 500, "Failed to generate completions"),
             ("startup:unknown_runtime", 500, 500, "Failed to generate completions"),
             ("startup:plain_http:7", 500, 500, "Internal server error"),
@@ -1360,11 +1399,33 @@ def test_video_public_message_matches_binding_allowlist():
             ("startup:plain_http:7:retained", 500, 500, "Internal server error"),
             ("plain_http:7:retained", 500, 500, "Internal server error"),
             ("startup:plain_http:422", 422, 422, "received raw HTTP explanation"),
+            *[
+                (
+                    f"{prefix}http_projection:{mode}",
+                    status,
+                    status if prefix else committed,
+                    message if prefix else (message, "Invalid request"),
+                )
+                for prefix in ("", "startup:")
+                for mode, status, committed, message in (
+                    ("wrong_lora_status", 400, 400, "Bad Request"),
+                    ("lora_suffix", 422, 400, "Unprocessable Entity"),
+                    ("media", 422, 400, "Unprocessable Entity"),
+                    ("programming", 422, 400, "Unprocessable Entity"),
+                )
+            ],
             ("startup:relay:worker:public", 500, 500, "received worker explanation"),
             ("startup:incomplete_media:safe", 415, 415, "Unsupported video media"),
-            ("startup:incomplete_media:unsafe", 415, 415, "Unsupported media type"),
+            ("startup:incomplete_media:unsafe", 415, 415, "Unsupported Media Type"),
             *[
-                (f"{prefix}hard_media:{mode}", 415, 415, "Unsupported media type")
+                (
+                    f"{prefix}hard_media:{mode}",
+                    415,
+                    415,
+                    "Unsupported Media Type"
+                    if prefix
+                    else ("Unsupported Media Type", "Unsupported media type"),
+                )
                 for prefix in ("", "startup:")
                 for mode in ("full", "worker", "family")
             ],
@@ -1509,9 +1570,9 @@ def test_video_public_message_matches_binding_allowlist():
                 for source in ("request", "worker")
             ],
             ("http_dispatch:7", 500, 500, "Internal server error"),
-            ("http_dispatch:422", 422, 422, "Invalid request"),
+            ("http_dispatch:422", 422, 422, "Unprocessable Entity"),
             ("http_dispatch:502", 500, 500, "Internal server error"),
-            ("http_dispatch:504", 500, 500, "Internal server error"),
+            ("http_dispatch:504", 504, 504, "Internal server error"),
         ]
     ],
 )
@@ -1525,6 +1586,9 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
         pytest.importorskip("vllm.exceptions")
     status = stream_status if stream else unary_status
     committed = stream and not case.startswith(("http_dispatch:", "startup:"))
+    if isinstance(expected_message, tuple):
+        # Early HTTP rendering and committed SSE have separate fallback owners.
+        expected_message = expected_message[stream]
     base_url, model_name = pixel_limit_http_server
     data = {
         "model": model_name,
@@ -1579,13 +1643,15 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
             503: "Service Unavailable",
+            504: "Gateway Timeout",
             529: "Overloaded",
         }[status]
     assert error["type"] == expected_type, raw
-    if not committed and case in ("http_dispatch:502", "http_dispatch:504"):
+    if not committed and case == "http_dispatch:502":
         assert error["details"] == {"backend_status": int(case.split(":")[1])}, raw
     elif not committed and (
-        case in ("http_dispatch:7", "relay:full:invalid_worker")
+        case in ("http_dispatch:7", "http_dispatch:504", "relay:full:invalid_worker")
+        or case.startswith(("plain_http:7", "numeric:sdk:7:"))
         or case.startswith("startup:")
         or case.startswith("relay:worker:dispatch_public_")
     ):

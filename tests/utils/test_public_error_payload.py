@@ -113,3 +113,59 @@ def test_public_error_requires_exact_status_and_code(failure):
 
     with pytest.raises(AssertionError, match="Expected (HTTP|error code)"):
         _payload().process_response(response)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_opted_in_stream_accepts_early_json_or_committed_sse(committed):
+    payload = _payload(True)
+    payload.expected_pre_stream_status_code = 400
+    response = _response(
+        {"error": {"code": 400, "message": "Invalid request"}}, committed
+    )
+
+    assert payload.accepts_status_code(response.status_code)
+    payload.process_response(response)
+
+
+def test_early_json_requires_explicit_stream_opt_in():
+    response = _response({"code": 400, "message": "Invalid request"})
+    payload = _payload(True)
+    assert not payload.accepts_status_code(400)
+    with pytest.raises(AssertionError, match="Expected HTTP"):
+        payload.process_response(response)
+
+
+@pytest.mark.parametrize("failure", ["header", "status", "code", "message", "private"])
+def test_early_json_keeps_public_error_checks(failure):
+    payload = _payload(True)
+    payload.expected_pre_stream_status_code = 400
+    response = _response({"code": 400, "message": "Invalid request"})
+    if failure == "header":
+        response.headers["content-type"] = "text/event-stream"
+    elif failure == "status":
+        response.status_code = 503
+    else:
+        document = json.loads(response.text)
+        if failure == "code":
+            document["code"] = 500
+        elif failure == "message":
+            document["message"] = "different message"
+        else:
+            document["details"] = "Connection refused"
+        response.text = json.dumps(document)
+
+    with pytest.raises(AssertionError):
+        payload.process_response(response)
+
+
+@pytest.mark.parametrize("early_opt_in", [False, True])
+def test_public_error_rejects_sse_content_after_error(early_opt_in):
+    payload = _payload(True)
+    if early_opt_in:
+        payload.expected_pre_stream_status_code = 400
+    response = _response({"error": {"code": 400, "message": "Invalid request"}}, True)
+    late = json.dumps({"choices": [{"delta": {"content": "late output"}}]})
+    response.text += f"data: {late}\n\n"
+
+    with pytest.raises(AssertionError, match="SSE content after error"):
+        payload.process_response(response)

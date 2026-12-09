@@ -38,6 +38,13 @@ def _sglang_at_least(minimum: str) -> bool:
         return False
 
 
+def _media_fetch_error_contract() -> tuple[int, str]:
+    # SGLang 1.0 wraps fetch failures in ValueError; the older XPU pin does not.
+    if _sglang_at_least("1.0.0"):
+        return 400, "Invalid request"
+    return 500, "Internal server error"
+
+
 def _xfail_mm_routing_namespace():
     # SGLang 1.0.0 salts each multimodal request's cache namespace from its
     # media identities (sgl-project/sglang#47120), and its KV events do not
@@ -133,17 +140,14 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                                     stream=stream,
                                 )
                                 for image_url, error_code, message in (
-                                    # Port 1 is an intentionally failing input URL,
-                                    # not a fixed port for a test service.
+                                    # Port 1 is intentionally unreachable, not a test service.
                                     (
                                         "http://127.0.0.1:1/x.png",
-                                        500,
-                                        "Internal server error",
+                                        *_media_fetch_error_contract(),
                                     ),
                                     (
                                         "http://media.invalid/x.png",
-                                        500,
-                                        "Internal server error",
+                                        *_media_fetch_error_contract(),
                                     ),
                                     (
                                         "data:image/png;base64,bm90IGFuIGltYWdl",
@@ -162,7 +166,10 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                                         "temperature": 1.0,
                                         "max_tokens": 8,
                                     },
-                                    expected_status_code=400,
+                                    expected_status_code=200 if stream else 400,
+                                    expected_pre_stream_status_code=400
+                                    if stream
+                                    else None,
                                     expected_error_code=400,
                                     expected_message=(
                                         "SGLang disaggregated serving supports only n=1. "

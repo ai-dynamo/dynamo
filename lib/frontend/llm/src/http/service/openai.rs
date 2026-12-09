@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Display,
     sync::{Arc, LazyLock},
@@ -1091,10 +1092,9 @@ impl ErrorMessage {
             .downcast_ref::<dynamo_runtime::error::DynamoError>()
             .cloned();
         match err.downcast::<HttpError>() {
-            Ok(http_error) => with_backend_body(
-                ErrorMessage::from_backend_http_error(http_error),
-                body_source.as_ref(),
-            ),
+            Ok(http_error) => {
+                ErrorMessage::from_backend_http_error_with_source(http_error, body_source.as_ref())
+            }
             Err(err) => {
                 ErrorMessage::internal_server_error_with_details(alt_msg, format!("{err:#}"))
             }
@@ -1138,23 +1138,35 @@ impl ErrorMessage {
     }
 
     /// Keep legacy status triage while applying shared disclosure to received text.
-    fn from_backend_http_error(mut err: HttpError) -> ErrorResponse {
+    fn from_backend_http_error(err: HttpError) -> ErrorResponse {
+        Self::from_backend_http_error_with_source(err, None)
+    }
+
+    fn from_backend_http_error_with_source(
+        mut err: HttpError,
+        captured_source: Option<&DynamoError>,
+    ) -> ErrorResponse {
         let Ok(status) = StatusCode::from_u16(err.code) else {
             return ErrorMessage::sanitized_with_details(SanitizedError::Internal, err.message);
         };
         let class = backend_http_error_class(status, Some(&err.message));
-        let mut source = dynamo_runtime::error::DynamoError::builder()
-            .class(class)
-            .upstream_error(
-                dynamo_runtime::error::UpstreamError::new(err.message.clone())
-                    .error_type("dynamo.http.HttpError")
-                    .code(err.code.to_string())
-                    .http_status(err.code),
-            );
-        if let Some(public) = dynamo_lora::runtime::public_error_code(err.code, &err.message) {
-            source = source.public_message(public);
-        }
-        let source = source.build();
+        let source = match captured_source {
+            Some(source) => Cow::Borrowed(source),
+            None => {
+                let mut source = DynamoError::builder().class(class).upstream_error(
+                    dynamo_runtime::error::UpstreamError::new(err.message.clone())
+                        .error_type("dynamo.http.HttpError")
+                        .code(err.code.to_string())
+                        .http_status(err.code),
+                );
+                if let Some(public) =
+                    dynamo_lora::runtime::public_error_code(err.code, &err.message)
+                {
+                    source = source.public_message(public);
+                }
+                Cow::Owned(source.build())
+            }
+        };
         if status.is_client_error()
             && status.as_u16() != 499
             && class != ErrorClass::CapacityExhausted
@@ -1167,8 +1179,7 @@ impl ErrorMessage {
         }
         let mut response = Self::from_http_error(class, err);
         // Status triage above has already replaced received text with a trusted fallback.
-        let fallback = response.1.message.clone();
-        apply_semantic_body(&mut response, &source, Some(fallback));
+        apply_semantic_body(&mut response, &source, BlockedFallback::KeepTrustedMessage);
         response
     }
 }
@@ -3555,10 +3566,17 @@ mod status_policy_tests {
     #[serial_test::serial(failure_metrics)]
     fn http_body_context_preserves_main_raw_status_ownership() {
         for (status, expected) in [(422, 422), (502, 500), (503, 503), (504, 504)] {
-            for blocked in [false, true] {
+            for (family, error_type) in [
+                (None, None),
+                (Some("media_fetch"), None),
+                (None, Some("builtins.TypeError")),
+            ] {
                 let mut upstream = UpstreamError::new("received HTTP explanation").http_status(418);
-                if blocked {
-                    upstream = upstream.family("media_fetch");
+                if let Some(family) = family {
+                    upstream = upstream.family(family);
+                }
+                if let Some(error_type) = error_type {
+                    upstream = upstream.error_type(error_type);
                 }
                 let captured = DynamoError::builder()
                     .class(ErrorClass::InvalidRequest)
@@ -3573,11 +3591,14 @@ mod status_policy_tests {
                 let response = ErrorMessage::from_anyhow(error, "fallback");
                 assert_eq!(response.0.as_u16(), expected);
                 assert_eq!(response.1.code, expected);
-                if blocked {
-                    assert!(!response.1.message.contains("received HTTP explanation"));
-                    if expected == 500 {
-                        assert_eq!(response.1.message, "Internal server error");
-                    }
+                if family.is_some() || error_type.is_some() {
+                    assert_eq!(
+                        response.1.message,
+                        match status {
+                            422 => "Unprocessable Entity",
+                            _ => "Internal server error",
+                        }
+                    );
                 } else {
                     assert_eq!(response.1.message, "received HTTP explanation");
                 }
@@ -3588,6 +3609,73 @@ mod status_policy_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn generator_http_errors_preserve_trusted_status_fallbacks() {
+        for (status, received, expected) in [
+            (400, "lora_not_found", "Bad Request"),
+            (
+                422,
+                "invalid_lora_adapter token=PRIVATE_GENERATOR",
+                "Unprocessable Entity",
+            ),
+            (
+                422,
+                "received validation explanation",
+                "received validation explanation",
+            ),
+        ] {
+            let error = DynamoError::builder()
+                .class(error_class_for_http_status(status))
+                .diagnostic(serde_json::json!({"code": status, "message": received}).to_string())
+                .upstream_error(
+                    UpstreamError::new(received)
+                        .family("http")
+                        .http_status(status),
+                )
+                .build();
+            let mut event = Annotated::<String>::from_error(String::new());
+            event.error = Some(error);
+            let info = extract_backend_error_if_present(&event).unwrap();
+            assert!(info.has_explicit_status);
+            let response = backend_error_response(info, false);
+            assert_eq!(response.0.as_u16(), status);
+            assert_eq!(response.1.code, status);
+            assert_eq!(response.1.message, expected);
+            assert!(response.1.details.is_none());
+            assert!(
+                !serde_json::to_string(&response.1.0)
+                    .unwrap()
+                    .contains("PRIVATE_")
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn source_body_wrappers_do_not_trust_received_response_messages() {
+        let source = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .upstream_error(UpstreamError::new("PRIVATE_SOURCE").family("media_fetch"))
+            .build();
+        let response = || {
+            ErrorMessage::from_http_error(
+                ErrorClass::InvalidRequest,
+                HttpError {
+                    code: 422,
+                    message: "PRIVATE_RECEIVED_RESPONSE".into(),
+                },
+            )
+        };
+        for projected in [
+            with_backend_body(response(), Some(&source)),
+            with_source_body(response(), &source),
+        ] {
+            assert_eq!(projected.0.as_u16(), 422);
+            assert_eq!(projected.1.message, "Invalid request");
+            assert!(projected.1.details.is_none());
         }
     }
 
@@ -3654,11 +3742,17 @@ mod status_policy_tests {
     }
 }
 
+enum BlockedFallback {
+    ClassCatalog,
+    // Only for fixed, canonical or registered text selected by status rendering.
+    KeepTrustedMessage,
+}
+
 /// Apply shared message/detail projection without changing status or metrics.
 fn apply_semantic_body(
     response: &mut ErrorResponse,
     error: &dynamo_runtime::error::DynamoError,
-    trusted_fallback: Option<String>,
+    fallback: BlockedFallback,
 ) {
     let body = public_error_body(error, Protocol::OpenAi);
     // This validated field is generated by main's 5xx normalization, not a worker.
@@ -3671,22 +3765,26 @@ fn apply_semantic_body(
         .and_then(|details| details.get("backend_status"))
         .and_then(serde_json::Value::as_u64)
         .filter(|status| (500..=599).contains(status));
-    if body.blocked {
-        let class = if response.1.metric_error_type == Some(ErrorType::Overload) {
-            ErrorClass::CapacityExhausted
-        } else if response.0 == StatusCode::INTERNAL_SERVER_ERROR {
-            ErrorClass::Internal
-        } else {
-            backend_http_error_class(response.0, None)
-        };
-        response.1.message = trusted_fallback.unwrap_or_else(|| {
-            match dynamo_error::http::http_action_for_class(class) {
+    match (body.blocked, fallback) {
+        (true, BlockedFallback::KeepTrustedMessage) => {}
+        (true, BlockedFallback::ClassCatalog) => {
+            let class = if response.1.metric_error_type == Some(ErrorType::Overload) {
+                ErrorClass::CapacityExhausted
+            } else if response.0 == StatusCode::INTERNAL_SERVER_ERROR {
+                ErrorClass::Internal
+            } else {
+                backend_http_error_class(response.0, None)
+            };
+            response.1.message = match dynamo_error::http::http_action_for_class(class) {
                 ClientErrorAction::Respond { public_message, .. } => public_message.to_string(),
                 ClientErrorAction::NoDelivery => "Request cancelled".to_string(),
+            };
+        }
+        (false, _) => {
+            if let Some(message) = body.message {
+                response.1.message = message;
             }
-        });
-    } else if let Some(message) = body.message {
-        response.1.message = message;
+        }
     }
     response.1.details = body
         .details
@@ -3710,7 +3808,7 @@ fn with_backend_body(
     source: Option<&dynamo_runtime::error::DynamoError>,
 ) -> ErrorResponse {
     if let Some(error) = source {
-        apply_semantic_body(&mut response, error, None);
+        apply_semantic_body(&mut response, error, BlockedFallback::ClassCatalog);
     }
     response
 }
@@ -3721,7 +3819,7 @@ fn with_source_body(
     source: &(dyn std::error::Error + 'static),
 ) -> ErrorResponse {
     if let Some(error) = first_dynamo_error(source) {
-        apply_semantic_body(&mut response, error, None);
+        apply_semantic_body(&mut response, error, BlockedFallback::ClassCatalog);
     }
     response
 }
@@ -4250,7 +4348,11 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
     if let Some(error_type) = metric_error_type {
         response.1.metric_error_type = Some(error_type);
     }
-    with_backend_body(response, body_source.as_ref())
+    // Every branch above chose sanitized, canonical or exactly registered text.
+    if let Some(source) = body_source.as_ref() {
+        apply_semantic_body(&mut response, source, BlockedFallback::KeepTrustedMessage);
+    }
+    response
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

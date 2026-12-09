@@ -172,30 +172,43 @@ class PublicErrorPayload(HttpErrorPayload):
 
     expected_message: str = field(kw_only=True)
     expected_error_code: int = field(kw_only=True)
+    expected_pre_stream_status_code: int | None = field(default=None, kw_only=True)
+
+    def accepts_status_code(self, status_code: int) -> bool:
+        return super().accepts_status_code(status_code) or (
+            self.body.get("stream") is True
+            and self.expected_status_code == 200
+            and status_code == self.expected_pre_stream_status_code
+        )
 
     def validate(self, response: Any, content: str) -> None:
-        assert (
-            response.status_code == self.expected_status_code
+        assert self.accepts_status_code(
+            response.status_code
         ), f"Expected HTTP {self.expected_status_code}, got {response.status_code}: {content}"
-        if self.body.get("stream") is True and self.expected_status_code == 200:
-            content_type = response.headers.get("content-type", "").split(";", 1)[0]
+        content_type = response.headers.get("content-type", "").split(";", 1)[0]
+        if self.body.get("stream") is True and response.status_code == 200:
             assert (
                 content_type.strip().lower() == "text/event-stream"
             ), f"Expected an SSE response, got {content_type!r}: {content}"
             # Decode only complete events; a final data line without a blank line is incomplete.
             frames = content.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
             assert not frames[-1], f"Expected complete SSE frame delimiters: {content}"
-            errors = [
-                chunk["error"]
-                for frame in frames[:-1]
-                for chunk in parse_sse_json_chunks(frame)
-                if "error" in chunk
+            chunks = [
+                chunk for frame in frames[:-1] for chunk in parse_sse_json_chunks(frame)
             ]
+            errors = [chunk["error"] for chunk in chunks if "error" in chunk]
             assert (
                 len(errors) == 1
             ), f"Expected exactly one SSE error frame, got {len(errors)}: {content}"
+            first_error = next(i for i, chunk in enumerate(chunks) if "error" in chunk)
+            assert not any(
+                chunk.get("choices") for chunk in chunks[first_error:]
+            ), f"Unexpected SSE content after error: {content}"
             error = errors[0]
         else:
+            assert (
+                content_type.strip().lower() == "application/json"
+            ), f"Expected a JSON error response, got {content_type!r}: {content}"
             document = json.loads(content)
             assert isinstance(document, dict), f"Expected an error object: {content}"
             error = document.get("error", document)
