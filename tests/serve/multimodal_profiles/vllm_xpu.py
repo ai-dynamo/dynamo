@@ -70,8 +70,16 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 timeout_s=300,
                 tests=[
                     # Vanilla / baseline single-XPU multimodal smoke
-                    # (HTTP-URL image, no frontend decoding).
-                    MmCase(payload=make_image_payload(["green"])),
+                    # (HTTP-URL image, no frontend decoding). The one multimodal
+                    # case the XPU PR lane runs (xpu_pre_merge, see pr-xpu.yaml).
+                    MmCase(
+                        payload=make_image_payload(["green"]),
+                        marks=[
+                            pytest.mark.post_merge,
+                            pytest.mark.xpu_1,
+                            pytest.mark.xpu_pre_merge,
+                        ],
+                    ),
                     # Vanilla inline base64 path (no Rust frontend decode).
                     MmCase(
                         suffix="b64",
