@@ -143,7 +143,7 @@ where
 
         let inline_topic = topic_name.clone();
         let inline_on_event = Arc::clone(&on_event);
-        let decode_errors = Arc::new(AtomicU64::new(0));
+        let decode_errors = AtomicU64::new(0);
         if let Some(publisher) = bus.open_inline(
             &topic_name,
             Arc::new(move |item| {

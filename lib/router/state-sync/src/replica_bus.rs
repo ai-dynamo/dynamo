@@ -5,10 +5,11 @@
 //! `start_direct_zmq_fan_in` / `EventSubscriber`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, ensure};
+use arc_swap::ArcSwapOption;
 use dynamo_runtime::{
     component::Endpoint,
     discovery::EventTransportKind,
@@ -40,10 +41,10 @@ enum PreOpenState {
 
 struct InlineDispatch {
     closed: AtomicBool,
-    attached: OnceLock<InboundHandler>,
+    attached: ArcSwapOption<InboundHandler>,
     state: Mutex<PreOpenState>,
     max_pre_open: usize,
-    dropped_inbound: AtomicU64,
+    dropped_inbound: Arc<AtomicU64>,
     subject: &'static str,
 }
 
@@ -51,10 +52,10 @@ impl InlineDispatch {
     fn new(subject: &'static str, max_pre_open: usize) -> Self {
         Self {
             closed: AtomicBool::new(false),
-            attached: OnceLock::new(),
+            attached: ArcSwapOption::empty(),
             state: Mutex::new(PreOpenState::Pending(VecDeque::new())),
             max_pre_open,
-            dropped_inbound: AtomicU64::new(0),
+            dropped_inbound: Arc::new(AtomicU64::new(0)),
             subject,
         }
     }
@@ -63,7 +64,7 @@ impl InlineDispatch {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if let Some(handler) = self.attached.get() {
+        if let Some(handler) = self.attached.load().as_deref() {
             handler(item);
             return;
         }
@@ -71,7 +72,8 @@ impl InlineDispatch {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if let Some(handler) = self.attached.get() {
+        if let Some(handler) = self.attached.load().as_deref() {
+            let handler = Arc::clone(handler);
             drop(guard);
             handler(item);
             return;
@@ -91,6 +93,9 @@ impl InlineDispatch {
     fn attach(&self, topic: &str, handler: InboundHandler) -> Result<(), ReplicaBusError> {
         let mut drained = {
             let mut guard = self.state.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(ReplicaBusError::Closed);
+            }
             match &mut *guard {
                 PreOpenState::Closed => return Err(ReplicaBusError::Closed),
                 PreOpenState::Attaching(_) | PreOpenState::Attached => {
@@ -98,7 +103,7 @@ impl InlineDispatch {
                 }
                 PreOpenState::Pending(buf) => {
                     if buf.is_empty() {
-                        let _ = self.attached.set(handler);
+                        self.attached.store(Some(Arc::new(handler)));
                         *guard = PreOpenState::Attached;
                         return Ok(());
                     }
@@ -117,11 +122,14 @@ impl InlineDispatch {
                 handler(item);
             }
             let mut guard = self.state.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(ReplicaBusError::Closed);
+            }
             match &mut *guard {
                 PreOpenState::Closed => return Err(ReplicaBusError::Closed),
                 PreOpenState::Attaching(buf) => {
                     if buf.is_empty() {
-                        let _ = self.attached.set(handler);
+                        self.attached.store(Some(Arc::new(handler)));
                         *guard = PreOpenState::Attached;
                         return Ok(());
                     }
@@ -135,12 +143,15 @@ impl InlineDispatch {
     }
 
     fn close(&self) {
+        let mut guard = self.state.lock();
         self.closed.store(true, Ordering::Release);
-        *self.state.lock() = PreOpenState::Closed;
+        *guard = PreOpenState::Closed;
+        drop(guard);
+        self.attached.store(None);
     }
 
-    fn record_pull_drop(&self, kind: &'static str) {
-        record_inbound_drop(&self.dropped_inbound, self.subject, kind);
+    fn dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped_inbound)
     }
 
     fn dropped_count(&self) -> u64 {
@@ -436,10 +447,13 @@ impl ReplicaBus for EventPlaneSubjectBus {
         }
 
         let (tx, rx) = mpsc::channel(self.inbound_capacity);
-        let pull_inbound = Arc::clone(&self.inbound);
+        let drop_counter = self.inbound.dropped_counter();
+        let subject = self.subject;
         let handler: InboundHandler = Arc::new(move |item| match tx.try_send(item) {
             Ok(()) | Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => pull_inbound.record_pull_drop("pull_channel"),
+            Err(TrySendError::Full(_)) => {
+                record_inbound_drop(&drop_counter, subject, "pull_channel");
+            }
         });
         self.inbound.attach(topic, handler)?;
 
@@ -533,7 +547,7 @@ mod tests {
                     Err(ReplicaBusError::UnsupportedTopic(_))
                 ));
 
-                let channel = bus_a.open_channel(TEST_SUBJECT).unwrap();
+                let mut channel = bus_a.open_channel(TEST_SUBJECT).unwrap();
                 let cloned_pub = channel.publisher.clone();
                 assert!(matches!(
                     bus_a.open_channel(TEST_SUBJECT),
@@ -541,6 +555,12 @@ mod tests {
                 ));
 
                 channel.publisher.close();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(1), channel.subscriber.recv())
+                        .await
+                        .expect("subscriber recv must terminate immediately after close"),
+                    None
+                );
                 let encodes = AtomicUsize::new(0);
                 assert!(matches!(
                     cloned_pub.try_publish_msgpack(&CountingSerialize(&encodes)),

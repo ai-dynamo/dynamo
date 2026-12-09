@@ -247,7 +247,8 @@ pub trait ReplicaBus: Send + Sync {
 #[derive(Default)]
 pub struct InMemoryReplicaCluster {
     next_replica_id: AtomicU64,
-    topics: DashMap<String, DashMap<u64, mpsc::Sender<InboundItem>>>,
+    next_channel_gen: AtomicU64,
+    topics: DashMap<String, DashMap<u64, (u64, mpsc::Sender<InboundItem>)>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -255,6 +256,7 @@ impl InMemoryReplicaCluster {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             next_replica_id: AtomicU64::new(1),
+            next_channel_gen: AtomicU64::new(1),
             topics: DashMap::new(),
         })
     }
@@ -286,6 +288,7 @@ impl InMemoryReplicaCluster {
             }
             if let Err(mpsc::error::TrySendError::Closed(_)) = entry
                 .value()
+                .1
                 .try_send(InboundItem::SequenceGap { source_id, missing })
             {
                 dead.push(*entry.key());
@@ -308,7 +311,7 @@ impl InMemoryReplicaCluster {
                 source_id,
                 payload: payload.clone(),
             });
-            if let Err(mpsc::error::TrySendError::Closed(_)) = entry.value().try_send(item) {
+            if let Err(mpsc::error::TrySendError::Closed(_)) = entry.value().1.try_send(item) {
                 dead.push(*entry.key());
             }
         }
@@ -316,9 +319,11 @@ impl InMemoryReplicaCluster {
         self.prune_dead(topic, dead);
     }
 
-    fn unregister(&self, topic: &str, replica_id: u64) {
+    fn unregister(&self, topic: &str, replica_id: u64, gen_id: u64) {
         if let Some(peers) = self.topics.get(topic) {
-            peers.remove(&replica_id);
+            peers.remove_if(&replica_id, |_, (registered_gen, _)| {
+                *registered_gen == gen_id
+            });
         }
     }
 
@@ -328,7 +333,7 @@ impl InMemoryReplicaCluster {
         }
         if let Some(peers) = self.topics.get(topic) {
             for id in dead {
-                peers.remove_if(&id, |_, tx| tx.is_closed());
+                peers.remove_if(&id, |_, (_, tx)| tx.is_closed());
             }
         }
     }
@@ -349,12 +354,16 @@ impl ReplicaBus for InMemoryReplicaBus {
     fn open_channel(&self, topic: &str) -> Result<ReplicaChannel, ReplicaBusError> {
         let topic_name = topic.to_string();
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
+        let gen_id = self
+            .cluster
+            .next_channel_gen
+            .fetch_add(1, Ordering::Relaxed);
 
         let peers = self.cluster.topics.entry(topic_name.clone()).or_default();
         match peers.entry(self.replica_id) {
             Entry::Occupied(_) => return Err(ReplicaBusError::DuplicateTopic(topic_name)),
             Entry::Vacant(slot) => {
-                slot.insert(tx);
+                slot.insert((gen_id, tx));
             }
         }
         drop(peers);
@@ -378,7 +387,7 @@ impl ReplicaBus for InMemoryReplicaBus {
         Ok(
             ReplicaChannel::new(publisher, ReplicaSubscriber::new(rx)).with_close(move || {
                 closed.store(true, Ordering::Release);
-                close_cluster.unregister(&close_topic, replica_id);
+                close_cluster.unregister(&close_topic, replica_id, gen_id);
             }),
         )
     }
