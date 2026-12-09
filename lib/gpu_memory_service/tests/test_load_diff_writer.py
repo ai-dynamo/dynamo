@@ -61,3 +61,16 @@ def test_vllm_shard_records_are_cleared_before_the_final_snapshot():
 
     assert loaded.loaded_shard_ids == {}
     assert "loaded_shard_ids" not in vars(plain)
+
+
+class _Method:
+    def __init__(self, supported):
+        self.supports_pre_processed_weights = supported
+
+
+def test_only_quant_methods_without_a_pre_processed_path_are_signed():
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+    model[0].quant_method = _Method(False)
+    model[1].quant_method = _Method(True)
+
+    assert set(writer.unrebuilt_states(model)) == {"0"}

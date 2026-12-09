@@ -34,7 +34,7 @@ from gpu_memory_service.client.torch.module import (
 from gpu_memory_service.client.torch.tensor import GMSTensorSpec
 from gpu_memory_service.common.vmm import get_vmm_device_type
 from gpu_memory_service.integrations.vllm.load_diff import descriptor
-from gpu_memory_service.integrations.vllm.load_diff.state import apply, owners
+from gpu_memory_service.integrations.vllm.load_diff.state import Signer, apply, owners
 from gpu_memory_service.integrations.vllm.load_diff.writer import module_row
 from gpu_memory_service.integrations.vllm.patches import expert_maps_on
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
@@ -69,10 +69,11 @@ def restore(
     modules = dict(model.named_modules())
     _check_modules(modules, published["modules"])
     registered = _attach(manager, model, published, device_index)
-    _rebuild(modules)
+    unrebuilt = _rebuild(modules)
     _check_derived(model, registered)
     _materialize_empty(model, device)
     report = apply(model, published["final"], published["changed"])
+    differ = _check_unrebuilt(modules, unrebuilt, published["unrebuilt"])
     loaded_sources = set(sources) | descriptor.source_modules(model)
     descriptor.check_match(sources, descriptor.source_hashes(loaded_sources), "source")
 
@@ -85,6 +86,13 @@ def restore(
     still_meta = _remaining_meta(model, device)
 
     logger.info("[GMS] load diff: %s", report.summary())
+    if unrebuilt:
+        logger.info(
+            "[GMS] load diff: %d quant methods have no pre-processed path; kept "
+            "as constructed plus the diff and checked against the writer: %s",
+            len(unrebuilt),
+            sorted({type(_quant_method(modules[n])).__name__ for n in unrebuilt}),
+        )
     if registered:
         logger.info(
             "[GMS] load diff: %d parameters that loading registered are private "
@@ -106,13 +114,14 @@ def restore(
         report.linked,
         report.deleted,
     )
-    if report.fatal or still_meta:
+    if report.fatal or still_meta or differ:
         raise RuntimeError(
             "Load-diff attach could not reproduce what the writer's loading "
             f"created: owners {report.missing_owners[:5]}, objects "
             f"{report.missing_objects[:10]}, tensors {report.missing_tensors[:10]}, "
             f"conflicts {report.conflicts[:10]}, unapplied tokens "
-            f"{report.unapplied_tokens[:10]}, still on meta {still_meta[:10]}"
+            f"{report.unapplied_tokens[:10]}, still on meta {still_meta[:10]}, "
+            f"quant methods not rebuilt whose state differs {differ[:10]}"
         )
     return model.eval()
 
@@ -277,25 +286,42 @@ def _quant_method(module: torch.nn.Module) -> QuantizeMethodBase | None:
     return method if isinstance(method, QuantizeMethodBase) else None
 
 
-def _rebuild(modules: dict) -> None:
+def _rebuild(modules: dict) -> list[str]:
+    """Rebuild every quant method that has a pre-processed path; return the
+    names of the modules whose method has none.
+
+    Those keep their construction state plus what the diff carries, and are
+    checked against the writer's state afterwards: a method whose loading
+    builds an object (e.g. a MoE kernel) is then refused for the missing
+    object, one that only sets values the diff carries attaches.
+    """
     methods = {
         name: method
         for name, m in modules.items()
         if (method := _quant_method(m)) is not None
     }
-    unsupported = sorted(
-        f"{type(method).__name__} ({name})"
+    # In module order, as the writer signs them.
+    unrebuilt = [
+        name
         for name, method in methods.items()
         if not method.supports_pre_processed_weights
-    )
-    if unsupported:
-        raise RuntimeError(
-            "Load diff needs quant methods that support pre-processed "
-            f"weights; unsupported: {unsupported[:10]}"
-        )
+    ]
     with torch.no_grad(), weights_already_processed():
         for name, method in methods.items():
-            method.process_weights_after_loading(modules[name])
+            if name not in unrebuilt:
+                method.process_weights_after_loading(modules[name])
+    return unrebuilt
+
+
+def _check_unrebuilt(modules: dict, unrebuilt: list[str], published: dict) -> list:
+    """Names of the not-rebuilt quant methods whose state differs from the
+    writer's, at any depth."""
+    signer = Signer()
+    return [
+        name
+        for name in unrebuilt
+        if signer.digest(_quant_method(modules[name])) != published.get(name)
+    ]
 
 
 def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:

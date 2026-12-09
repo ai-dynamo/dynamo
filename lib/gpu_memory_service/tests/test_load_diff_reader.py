@@ -20,6 +20,7 @@ from gpu_memory_service.integrations.vllm import model_loader, patches  # noqa: 
 from gpu_memory_service.integrations.vllm.load_diff import reader, state  # noqa: E402
 from gpu_memory_service.integrations.vllm.load_diff.writer import (  # noqa: E402
     module_row,
+    unrebuilt_states,
 )
 from vllm.model_executor.layers.fused_moe import expert_map_manager  # noqa: E402
 from vllm.model_executor.layers.quantization.base_config import (  # noqa: E402
@@ -61,11 +62,12 @@ def _layer(method=None):
 
 
 def test_rebuild_runs_quant_methods_in_pre_processed_mode():
-    modules = {"a": _layer(_Method()), "b": _layer()}
-    reader._rebuild(modules)
+    modules = {"a": _layer(_Method()), "b": _layer(), "c": _layer(_Unsupported())}
+
+    assert reader._rebuild(modules) == ["c"]
+
     assert modules["a"].kernel_built_pre_processed is True
-    with pytest.raises(RuntimeError, match=r"_Unsupported \(a\)"):
-        reader._rebuild({"a": _layer(_Unsupported())})
+    assert not hasattr(modules["c"], "kernel_built_pre_processed")
 
 
 class _ModuleMethod(_Method, torch.nn.Module):
@@ -339,9 +341,9 @@ def _load(layer):
     layer.kernel_built_pre_processed = True
 
 
-def _published(load=_load):
+def _published(load=_load, method_cls=_Method):
     """A writer's model after ``load``, and the descriptor it publishes."""
-    writer = _toy()
+    writer = _toy(method_cls)
     construct = state.snapshot(writer)
     load(writer)
     final = state.snapshot(writer)
@@ -357,6 +359,7 @@ def _published(load=_load):
         "storage_aliases": {},
         "final": final,
         "changed": state.diff(construct, final),
+        "unrebuilt": unrebuilt_states(writer),
     }
     return writer, published, tensors
 
@@ -544,6 +547,7 @@ def _published_derived():
         "storage_aliases": {},
         "final": final,
         "changed": state.diff(construct, final),
+        "unrebuilt": unrebuilt_states(writer),
     }
     return writer, published, tensors
 
@@ -563,3 +567,34 @@ def test_restore_refuses_a_rebuild_that_computes_another_value(restore, monkeypa
 
     with pytest.raises(RuntimeError, match=r"different values .*\['derived'\]"):
         restore(published, tensors, build=lambda: _toy(_Derives))
+
+
+class _Holds(_Unsupported):
+    """No pre-processed path; holds an object from construction."""
+
+    def __init__(self):
+        self.kernel = SimpleNamespace(tuned=False)
+
+
+def test_restore_keeps_a_method_without_pre_processed_path_that_matches(restore):
+    """Loading set only values the diff carries (Nemotron-3-Super's ModelOpt
+    linear layers on vLLM 0.34)."""
+    _, published, tensors = _published(method_cls=_Holds)
+
+    model = restore(published, tensors, build=lambda: _toy(_Holds))
+
+    assert model.scale_float == 0.5  # carried by the diff, not rebuilt
+
+
+def test_restore_refuses_a_method_without_pre_processed_path_that_differs(restore):
+    """Loading changed an object that construction made, inside the method:
+    only the signature shows it."""
+
+    def load(layer):
+        _load(layer)
+        layer.quant_method.kernel.tuned = True
+
+    _, published, tensors = _published(load, method_cls=_Holds)
+
+    with pytest.raises(RuntimeError, match=r"not rebuilt whose state differs \[''\]"):
+        restore(published, tensors, build=lambda: _toy(_Holds))
