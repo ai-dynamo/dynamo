@@ -103,6 +103,7 @@ async fn replay_peer_dump(
 mod tests {
     use std::sync::Arc;
 
+    use dynamo_kv_events::event::KvCacheEventData;
     use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
     use dynamo_kv_indexer::KvIndexerMetrics;
     use dynamo_kv_indexer::testing::store_event;
@@ -110,6 +111,22 @@ mod tests {
 
     use super::super::backend::Indexer;
     use super::*;
+
+    /// The recurrent checkpoints a dump lists, as (worker, block hash).
+    fn checkpoints(events: &[RouterEvent]) -> Vec<(u64, u64)> {
+        let mut listed = Vec::new();
+        for event in events {
+            if event.kv_cache_group.is_none() {
+                continue;
+            }
+            if let KvCacheEventData::Stored(store) = &event.event.data {
+                let hashes = store.blocks.iter().map(|block| block.block_hash.0);
+                listed.extend(hashes.map(|hash| (event.worker_id, hash)));
+            }
+        }
+        listed.sort_unstable();
+        listed
+    }
 
     /// A peer's dump brings back a fleet's hybrid ranks with their recurrent
     /// checkpoints, and its dense ranks as dense. This indexer declares no
@@ -138,6 +155,8 @@ mod tests {
         }
         let events = source.dump_events().await.unwrap();
         let event_count = events.len();
+        let peer_checkpoints = checkpoints(&events);
+        assert_eq!(peer_checkpoints.len(), 2 * HYBRID.len());
         // What the peer's `/dump` serves.
         let served = serde_json::json!({
             "test-model:default": { "block_size": BLOCK_SIZE, "events": events },
@@ -157,7 +176,9 @@ mod tests {
             assert!(checkpoint_table.is_hybrid(worker), "{worker_id}");
         }
         assert!(!checkpoint_table.is_hybrid(WorkerWithDpRank::new(DENSE, 0)));
-        // This indexer dumps as many events as it was given.
-        assert_eq!(recovered.dump_events().await.unwrap().len(), event_count);
+        // This indexer dumps the events it was given, with every checkpoint.
+        let recovered_events = recovered.dump_events().await.unwrap();
+        assert_eq!(recovered_events.len(), event_count);
+        assert_eq!(checkpoints(&recovered_events), peer_checkpoints);
     }
 }
