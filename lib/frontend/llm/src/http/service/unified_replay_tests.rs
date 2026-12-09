@@ -777,6 +777,7 @@ async fn kimi_k3_http_recovers_missing_call_close_and_drops_truncated_call() {
     assert!(replay_tool_calls(&body).is_empty());
     assert!(!body.contains("echo partial"));
     assert!(!body.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(body.contains("\"finish_reason\":\"length\""));
     println!("Captured Kimi K3 truncated Chat Completions SSE:\n{body}");
 }
 

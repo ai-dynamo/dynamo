@@ -2430,7 +2430,7 @@ pub struct ChoiceState {
     /// Tool indices whose UnifiedParser events have not emitted an explicit completion.
     pending_tool_calls: HashSet<usize>,
     parser_call_completion: HashMap<usize, bool>,
-    /// Public indices whose streamed Kimi attempts were abandoned and may be retried.
+    /// Kimi call slots whose truncation evidence may be cleared by a completed retry.
     abandoned_kimi_tool_indices: HashSet<usize>,
     /// Pass-through OpenAI call argument fragments awaiting terminal or JSON completion.
     pending_parsed_tool_calls: HashMap<usize, String>,
@@ -3086,11 +3086,6 @@ impl ChoiceState {
                     allocation,
                 );
                 self.tool_emitted = true;
-                if call.complete {
-                    for abandoned_index in self.abandoned_kimi_tool_indices.drain() {
-                        self.parser_call_completion.remove(&abandoned_index);
-                    }
-                }
                 let complete = self
                     .parser_call_completion
                     .entry(tool_index)
@@ -3348,8 +3343,23 @@ impl ChoiceState {
         }
         if self.stream_kimi_native_tool_calls {
             for delta in &deltas {
-                if let UnifiedParserEvent::ToolCallAbandoned { tool_index } = delta {
-                    self.abandon_kimi_native_tool_call(*tool_index);
+                match delta {
+                    UnifiedParserEvent::ToolCall(call) => {
+                        stable_tool_index(
+                            call.tool_index + self.tool_index_offset,
+                            &mut self.parser_tool_indices,
+                            &self.opened_calls,
+                            &mut self.next_tool_index,
+                            ToolIndexAllocation::Sequential,
+                        );
+                        if call.complete {
+                            self.clear_kimi_abandonment_evidence();
+                        }
+                    }
+                    UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                        self.abandon_kimi_native_tool_call(*tool_index);
+                    }
+                    _ => {}
                 }
             }
             return deltas;
@@ -3360,7 +3370,7 @@ impl ChoiceState {
             let mut call = match delta {
                 UnifiedParserEvent::ToolCall(call) => call,
                 UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
-                    self.pending_kimi_native_tool_calls.remove(&tool_index);
+                    self.abandon_kimi_native_tool_call(tool_index);
                     continue;
                 }
                 other => {
@@ -3387,17 +3397,44 @@ impl ChoiceState {
             if let Some(buffered) = completed {
                 call.name = buffered.name.or(call.name);
                 call.arguments = buffered.arguments;
+                // Reserve the public slot here, in parser-event order. If a later
+                // call in this same backend chunk is abandoned, its truncation must
+                // belong to the slot after this completed sibling.
+                stable_tool_index(
+                    call.tool_index + self.tool_index_offset,
+                    &mut self.parser_tool_indices,
+                    &self.opened_calls,
+                    &mut self.next_tool_index,
+                    ToolIndexAllocation::Sequential,
+                );
+                self.clear_kimi_abandonment_evidence();
                 ready.push(UnifiedParserEvent::ToolCall(call));
             }
         }
         ready
     }
 
+    fn clear_kimi_abandonment_evidence(&mut self) {
+        for abandoned_index in self.abandoned_kimi_tool_indices.drain() {
+            self.parser_call_completion.remove(&abandoned_index);
+        }
+    }
+
     fn abandon_kimi_native_tool_call(&mut self, parser_tool_index: usize) {
         self.pending_kimi_native_tool_calls
             .remove(&parser_tool_index);
         let parser_tool_index = parser_tool_index + self.tool_index_offset;
-        if let Some(tool_index) = self.parser_tool_indices.get(&parser_tool_index).copied() {
+        let tool_index = self
+            .parser_tool_indices
+            .get(&parser_tool_index)
+            .copied()
+            .or_else(|| {
+                // Complete-only fragments have no public index yet. Record truncation at
+                // the next public slot without advancing it, so a completed retry can
+                // claim that slot and clear the abandonment evidence.
+                (!self.stream_kimi_native_tool_calls).then_some(self.next_tool_index)
+            });
+        if let Some(tool_index) = tool_index {
             self.pending_tool_calls.remove(&tool_index);
             self.parser_call_completion.insert(tool_index, false);
             self.abandoned_kimi_tool_indices.insert(tool_index);
@@ -3852,6 +3889,8 @@ struct ChoiceRecord {
     parser_tool_indices: HashMap<usize, usize>,
     passthrough_tool_indices: HashMap<usize, usize>,
     next_tool_index: usize,
+    /// Abandoned Kimi attempts whose truncation evidence may be cleared by a retry.
+    abandoned_kimi_tool_indices: HashSet<usize>,
     /// Incomplete events from the live UnifiedParser instance.
     pending_tool_calls: HashSet<usize>,
     parser_call_completion: HashMap<usize, bool>,
@@ -4124,6 +4163,8 @@ impl ChoiceRecord {
         self.next_tool_index = self.next_tool_index.max(state.next_tool_index);
         self.pending_tool_calls
             .clone_from(&state.pending_tool_calls);
+        self.abandoned_kimi_tool_indices
+            .clone_from(&state.abandoned_kimi_tool_indices);
         for (&index, &complete) in &state.parser_call_completion {
             self.parser_call_completion
                 .entry(index)
@@ -5151,6 +5192,9 @@ where
                                     state
                                         .pending_tool_calls
                                         .extend(record.pending_tool_calls.iter().copied());
+                                    state
+                                        .abandoned_kimi_tool_indices
+                                        .extend(record.abandoned_kimi_tool_indices.iter().copied());
                                     state
                                         .pending_parsed_tool_calls
                                         .clone_from(&record.pending_parsed_tool_calls);
@@ -7436,6 +7480,239 @@ pub(crate) mod tests {
         let terminal = state.choices_for(&base, Vec::new(), true, Some(FinishReason::Stop));
         assert_eq!(terminal.len(), 1);
         assert_eq!(terminal[0].finish_reason, Some(FinishReason::Length));
+    }
+
+    #[tokio::test]
+    async fn truncated_kimi_call_keeps_length_finish_reason_in_both_modes() {
+        let prefix = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>",
+        );
+        let arguments = "echo unfinished";
+
+        for streaming in [false, true] {
+            for split in 1..arguments.len() {
+                let first = format!("{prefix}{}", &arguments[..split]);
+                let second = &arguments[split..];
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([chunk(&first, false), chunk(second, true)]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let finish_reasons: Vec<_> = choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect();
+
+                assert_eq!(
+                    finish_reasons,
+                    vec![FinishReason::Length],
+                    "truncation must remain visible in streaming mode {streaming} at argument split {split}"
+                );
+                assert_eq!(
+                    choices
+                        .iter()
+                        .any(|choice| choice.delta.tool_calls.is_some()),
+                    streaming,
+                    "only streaming mode exposes the incomplete call fragments at argument split {split}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_kimi_completed_sibling_before_abandonment_keeps_length_for_every_chunking() {
+        let completed = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo good",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|>",
+        );
+        let truncated = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+        );
+        let combined = format!("{completed}{truncated}");
+
+        for streaming in [false, true] {
+            let mut baseline = None;
+            for split in std::iter::once(None).chain((1..combined.len()).map(Some)) {
+                let inputs = match split {
+                    Some(split) => vec![
+                        chunk(&combined[..split], false),
+                        chunk(&combined[split..], true),
+                    ],
+                    None => vec![chunk(&combined, true)],
+                };
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter(inputs),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let calls = streamed_calls(&choices);
+                let finish_reasons: Vec<_> = choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect();
+
+                assert!(
+                    calls
+                        .iter()
+                        .any(|(_, arguments)| arguments.contains("echo good")),
+                    "the complete sibling must survive streaming={streaming}, split={split:?}"
+                );
+                assert_eq!(
+                    calls
+                        .iter()
+                        .any(|(_, arguments)| arguments.contains("echo unfinished")),
+                    streaming,
+                    "only streaming mode exposes the abandoned call fragments"
+                );
+                assert_eq!(
+                    finish_reasons,
+                    vec![FinishReason::Length],
+                    "the later abandonment must remain visible for streaming={streaming}, split={split:?}"
+                );
+                let normalized = (calls, finish_reasons);
+                if let Some(baseline) = &baseline {
+                    assert_eq!(
+                        &normalized, baseline,
+                        "normalized output must not depend on chunk split for streaming={streaming}, split={split:?}"
+                    );
+                } else {
+                    baseline = Some(normalized);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_kimi_abandonment_with_completed_retry_does_not_keep_length() {
+        let first = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+        );
+        let retry = concat!(
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+
+        for streaming in [false, true] {
+            let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                stream::iter([chunk(first, false), chunk(retry, true)]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::None,
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                streaming,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let calls: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                .flatten()
+                .collect();
+            let finish_reasons: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.finish_reason)
+                .collect();
+
+            assert!(calls.iter().any(|call| {
+                call.function
+                    .as_ref()
+                    .and_then(|function| function.arguments.as_deref())
+                    .is_some_and(|arguments| arguments.contains("echo retry"))
+            }));
+            assert_eq!(finish_reasons, vec![FinishReason::ToolCalls]);
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_completed_retry_after_parts_detour_clears_abandonment_in_both_modes() {
+        let first = concat!(
+            "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo unfinished",
+            "<|close|>response<|sep|><|open|>tools<|sep|>",
+        );
+        let retry = concat!(
+            "<|open|>response<|sep|><|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+        let mut parts_detour = chunk("", false);
+        parts_detour.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .content = Some(ChatCompletionMessageContent::Parts(Vec::new()));
+
+        for streaming in [false, true] {
+            let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                stream::iter([
+                    chunk(first, false),
+                    parts_detour.clone(),
+                    chunk(retry, true),
+                ]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::None,
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                streaming,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let calls: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                .flatten()
+                .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                .collect();
+
+            assert!(
+                calls
+                    .iter()
+                    .any(|arguments| arguments.contains("echo retry"))
+            );
+            assert_eq!(
+                choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect::<Vec<_>>(),
+                vec![FinishReason::ToolCalls],
+                "completed retry after Parts detour must clear truncation in streaming={streaming}"
+            );
+        }
     }
 
     #[test]
