@@ -1429,9 +1429,9 @@ func TestValidateDGDRRunJobExecutionBindsTheTokenAndDataCache(t *testing.T) {
 		{
 			name: "missing cache claim",
 			mutate: func(job *batchv1.Job) {
-				job.Spec.Template.Spec.Volumes = job.Spec.Template.Spec.Volumes[:3]
+				job.Spec.Template.Spec.Volumes[3].Name = "other-volume"
 			},
-			wantErr: "input, snapshot or publisher credential volumes differ",
+			wantErr: "data cache volume differs",
 		},
 		{
 			name: "missing cache mount",

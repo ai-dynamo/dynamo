@@ -226,8 +226,9 @@ spec:
 `huggingFaceToken` names a Secret key in the Request namespace. The Run Job passes it to the
 AISimulate container only, as `HF_TOKEN`. AISimulate sends it with every Hugging Face download,
 which raises the rate limits and allows gated models. Use a read-only token. The Secret must exist:
-until it does, the container waits with `CreateContainerConfigError` and the Run stays `Pending`
-with that reason.
+until it does, the container waits with `CreateContainerConfigError`. The Run stays in phase
+`Running`, with condition reason `ContainerWaiting` and `CreateContainerConfigError` in its
+message.
 
 ```bash
 kubectl create secret generic hf-search-token -n inference --from-literal=HF_TOKEN=<read-only-token>
@@ -236,9 +237,12 @@ kubectl create secret generic hf-search-token -n inference --from-literal=HF_TOK
 `dataCache.persistentVolumeClaim` names a claim in the Request namespace. The Run Job mounts the
 whole claim at `/var/cache/aisim` into the AISimulate container only and sets `AISIM_DATA_CACHE` to
 that path. The cache holds the operation data, not model metadata. The operator does not create
-or seed the claim, and a missing claim keeps the Run's pod `Pending`. The container runs as UID
-1000 and the pod sets no `fsGroup`, so UID 1000 must be able to read the claim, and to write it
-unless the mount is read-only. Concurrent Runs can share one claim when its access mode allows it,
+or seed the claim. When the claim does not exist or cannot be mounted, the Run's pod stays
+`Pending` and the Run does not finish; the pod's events say why. The container runs as UID 1000
+and the pod sets no `fsGroup`, so UID 1000 must be able to read the claim, and to write it unless
+the mount is read-only. A new volume's root directory often belongs to root with mode `0755`; in
+that case make UID 1000 its owner once, for example with `chown 1000 <mount path>` from a Pod
+that runs as root, before you seed it or attach it writable. Concurrent Runs can share one claim when its access mode allows it,
 for example `ReadWriteMany`: AISimulate writes each file atomically.
 
 Choose one of two ways to use the cache:

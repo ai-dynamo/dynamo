@@ -1181,6 +1181,15 @@ func TestDynamoGraphDeploymentRequestValidator_Validate(t *testing.T) {
 			wantSchemaErr: `spec.aisim.huggingFaceToken.key: Invalid value: "": spec.aisim.huggingFaceToken.key in body should be at least 1 chars long`,
 		},
 		{
+			name: "v1beta2 Hugging Face token key must not start with ..",
+			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
+				spec["aisim"] = map[string]any{"huggingFaceToken": map[string]any{"name": "hf-search-token", "key": "..token"}}
+			}),
+			gpuDiscovery:  true,
+			discovered:    discoveredH200,
+			wantSchemaErr: `spec.aisim.huggingFaceToken.key: Invalid value: "string": key must not be '.' or start with '..'`,
+		},
+		{
 			name: "v1beta2 omitted trace format defaults to Dynamo",
 			request: v1beta2DGDRForAdmission(func(spec map[string]any) {
 				trace := v1beta2TraceForAdmission("w.jsonl")

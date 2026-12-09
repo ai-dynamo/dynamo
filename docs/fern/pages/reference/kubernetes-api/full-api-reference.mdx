@@ -4880,7 +4880,8 @@ AISimDataCachePVCSource names a PersistentVolumeClaim, in the Request namespace,
 AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
 /var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
 pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
-is set. A Run whose claim does not exist or cannot be mounted stays Pending.
+is set. When the claim does not exist or cannot be mounted, the Run's pod stays Pending and the
+Run does not finish; the pod's events say why.
 
 
 **Kind:** `type`
@@ -4940,7 +4941,7 @@ See [RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api
 </ParamField>
 
 <ParamField path="huggingFaceToken" type="SecretKeyReference">
-HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends it when it downloads the operation data and the model configuration from Hugging Face, which raises the Hub rate limits and allows gated models. The Secret and key must exist: until they do, the AISimulate container does not start and the Run stays Pending with the container's waiting reason. It is not part of the AISimulate input.
+HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends it when it downloads the operation data and the model configuration from Hugging Face, which raises the Hub rate limits and allows gated models. The Secret and key must exist: until they do, the AISimulate container does not start, and the Run stays in phase Running with condition reason ContainerWaiting and CreateContainerConfigError in its message. It is not part of the AISimulate input.
 See [SecretKeyReference](#secretkeyreference).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>

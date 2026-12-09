@@ -10064,8 +10064,9 @@ spec:
                         token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends
                         it when it downloads the operation data and the model configuration from Hugging Face, which
                         raises the Hub rate limits and allows gated models. The Secret and key must exist: until they
-                        do, the AISimulate container does not start and the Run stays Pending with the container's
-                        waiting reason. It is not part of the AISimulate input.
+                        do, the AISimulate container does not start, and the Run stays in phase Running with
+                        condition reason ContainerWaiting and CreateContainerConfigError in its message. It is not
+                        part of the AISimulate input.
                       properties:
                         key:
                           description: Key is the key within the Secret.
@@ -10073,6 +10074,9 @@ spec:
                           minLength: 1
                           pattern: ^[-._a-zA-Z0-9]+$
                           type: string
+                          x-kubernetes-validations:
+                            - message: key must not be '.' or start with '..'
+                              rule: self != '.' && !self.startsWith('..')
                         name:
                           description: Name is the Secret name.
                           maxLength: 253

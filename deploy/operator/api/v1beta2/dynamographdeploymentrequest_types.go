@@ -379,8 +379,9 @@ type AISimSpec struct {
 	// token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends
 	// it when it downloads the operation data and the model configuration from Hugging Face, which
 	// raises the Hub rate limits and allows gated models. The Secret and key must exist: until they
-	// do, the AISimulate container does not start and the Run stays Pending with the container's
-	// waiting reason. It is not part of the AISimulate input.
+	// do, the AISimulate container does not start, and the Run stays in phase Running with
+	// condition reason ContainerWaiting and CreateContainerConfigError in its message. It is not
+	// part of the AISimulate input.
 	// +optional
 	HuggingFaceToken *SecretKeyReference `json:"huggingFaceToken,omitempty"`
 
@@ -404,6 +405,7 @@ type SecretKeyReference struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +kubebuilder:validation:XValidation:rule="self != '.' && !self.startsWith('..')",message="key must not be '.' or start with '..'"
 	Key string `json:"key"`
 }
 
@@ -418,7 +420,8 @@ type AISimDataCacheSpec struct {
 // AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
 // /var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
 // pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
-// is set. A Run whose claim does not exist or cannot be mounted stays Pending.
+// is set. When the claim does not exist or cannot be mounted, the Run's pod stays Pending and the
+// Run does not finish; the pod's events say why.
 type AISimDataCachePVCSource struct {
 	// ClaimName is the PersistentVolumeClaim that holds the cache.
 	// +required
