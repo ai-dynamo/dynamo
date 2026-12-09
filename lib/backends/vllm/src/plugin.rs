@@ -40,25 +40,39 @@ impl VllmParameters {
     /// The parameters that rebuild `options` through the factory: every setting but the engine's
     /// address and the worker configuration, which the target carries.
     pub fn from_options(options: &VllmEngineOptions) -> Self {
+        // Exhaustive, so a new option fails to compile until it is carried.
+        let VllmEngineOptions {
+            endpoint: _,
+            transport,
+            http_endpoint,
+            rl_world_size,
+            structural_tag,
+            worker: _,
+        } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(&options.transport),
-            http_endpoint: options
-                .http_endpoint
+            transport: GrpcTransportParameters::from_config(transport),
+            http_endpoint: http_endpoint
                 .as_ref()
                 .map(|endpoint| endpoint.as_str().to_string()),
-            rl_world_size: options.rl_world_size,
-            structural_tag: options.structural_tag.clone(),
+            rl_world_size: *rl_world_size,
+            structural_tag: structural_tag.clone(),
         }
     }
 
     fn apply(self, options: &mut VllmEngineOptions) -> Result<(), DynamoError> {
-        self.transport.apply(&mut options.transport);
-        options.http_endpoint = self
-            .http_endpoint
+        // Exhaustive, so a new parameter fails to compile until it is applied.
+        let Self {
+            transport,
+            http_endpoint,
+            rl_world_size,
+            structural_tag,
+        } = self;
+        transport.apply(&mut options.transport);
+        options.http_endpoint = http_endpoint
             .map(|endpoint| HttpEndpoint::parse(&endpoint, "--vllm-http-endpoint"))
             .transpose()?;
-        options.rl_world_size = self.rl_world_size;
-        options.structural_tag = self.structural_tag;
+        options.rl_world_size = rl_world_size;
+        options.structural_tag = structural_tag;
         Ok(())
     }
 }

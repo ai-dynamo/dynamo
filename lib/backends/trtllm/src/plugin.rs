@@ -45,23 +45,43 @@ impl TrtllmParameters {
     /// The parameters that rebuild `options` through the factory: every setting but the engine's
     /// address and the worker configuration, which the target carries.
     pub fn from_options(options: &TrtllmEngineOptions) -> Self {
+        // Exhaustive, so a new option fails to compile until it is carried.
+        let TrtllmEngineOptions {
+            endpoint: _,
+            transport,
+            model_path,
+            context_length,
+            subagent_affinity_auth_key,
+            structural_tag,
+            allow_remote_media_urls,
+            worker: _,
+        } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(&options.transport),
-            model_path: options.model_path.clone(),
-            context_length: options.context_length,
-            subagent_affinity_auth_key: options.subagent_affinity_auth_key.clone(),
-            structural_tag: options.structural_tag.clone(),
-            allow_remote_media_urls: Some(options.allow_remote_media_urls),
+            transport: GrpcTransportParameters::from_config(transport),
+            model_path: model_path.clone(),
+            context_length: *context_length,
+            subagent_affinity_auth_key: subagent_affinity_auth_key.clone(),
+            structural_tag: structural_tag.clone(),
+            allow_remote_media_urls: Some(*allow_remote_media_urls),
         }
     }
 
     fn into_options(self, endpoint: GrpcEndpoint) -> TrtllmEngineOptions {
-        let mut options = TrtllmEngineOptions::new(endpoint, self.model_path);
-        self.transport.apply(&mut options.transport);
-        options.context_length = self.context_length;
-        options.subagent_affinity_auth_key = self.subagent_affinity_auth_key;
-        options.structural_tag = self.structural_tag;
-        if let Some(allow) = self.allow_remote_media_urls {
+        // Exhaustive, so a new parameter fails to compile until it is applied.
+        let Self {
+            transport,
+            model_path,
+            context_length,
+            subagent_affinity_auth_key,
+            structural_tag,
+            allow_remote_media_urls,
+        } = self;
+        let mut options = TrtllmEngineOptions::new(endpoint, model_path);
+        transport.apply(&mut options.transport);
+        options.context_length = context_length;
+        options.subagent_affinity_auth_key = subagent_affinity_auth_key;
+        options.structural_tag = structural_tag;
+        if let Some(allow) = allow_remote_media_urls {
             options.allow_remote_media_urls = allow;
         }
         options

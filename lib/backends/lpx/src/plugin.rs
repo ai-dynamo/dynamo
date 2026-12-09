@@ -36,17 +36,31 @@ impl LpxParameters {
     /// The parameters that rebuild `options` through the factory: every setting but the engine's
     /// address and the worker configuration, which the target carries.
     pub fn from_options(options: &LpxEngineOptions) -> Self {
+        // Exhaustive, so a new option fails to compile until it is carried.
+        let LpxEngineOptions {
+            endpoint: _,
+            transport,
+            model_path,
+            served_model_name,
+            worker: _,
+        } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(&options.transport),
-            model_path: options.model_path.clone(),
-            served_model_name: options.served_model_name.clone(),
+            transport: GrpcTransportParameters::from_config(transport),
+            model_path: model_path.clone(),
+            served_model_name: served_model_name.clone(),
         }
     }
 
     fn into_options(self, endpoint: GrpcEndpoint) -> LpxEngineOptions {
-        let mut options = LpxEngineOptions::new(endpoint, self.model_path);
-        self.transport.apply(&mut options.transport);
-        options.served_model_name = self.served_model_name;
+        // Exhaustive, so a new parameter fails to compile until it is applied.
+        let Self {
+            transport,
+            model_path,
+            served_model_name,
+        } = self;
+        let mut options = LpxEngineOptions::new(endpoint, model_path);
+        transport.apply(&mut options.transport);
+        options.served_model_name = served_model_name;
         options
     }
 }

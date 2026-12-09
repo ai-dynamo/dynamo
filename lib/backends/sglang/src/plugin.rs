@@ -41,21 +41,38 @@ impl SglangParameters {
     /// address and the worker configuration, which the target carries, and the bootstrap-host
     /// fallback, which follows the host.
     pub fn from_options(options: &SglangEngineOptions) -> Self {
+        // Exhaustive, so a new option fails to compile until it is carried.
+        let SglangEngineOptions {
+            endpoint: _,
+            transport,
+            bootstrap_host,
+            bootstrap_host_fallback: _,
+            native_http_max_event_bytes,
+            structural_tag,
+            worker: _,
+        } = options;
         Self {
-            transport: GrpcTransportParameters::from_config(&options.transport),
-            bootstrap_host: options.bootstrap_host.clone(),
-            native_http_max_event_bytes: Some(options.native_http_max_event_bytes),
-            structural_tag: options.structural_tag.clone(),
+            transport: GrpcTransportParameters::from_config(transport),
+            bootstrap_host: bootstrap_host.clone(),
+            native_http_max_event_bytes: Some(*native_http_max_event_bytes),
+            structural_tag: structural_tag.clone(),
         }
     }
 
     fn apply(self, options: &mut SglangEngineOptions) {
-        self.transport.apply(&mut options.transport);
-        options.bootstrap_host = self.bootstrap_host;
-        if let Some(bytes) = self.native_http_max_event_bytes {
+        // Exhaustive, so a new parameter fails to compile until it is applied.
+        let Self {
+            transport,
+            bootstrap_host,
+            native_http_max_event_bytes,
+            structural_tag,
+        } = self;
+        transport.apply(&mut options.transport);
+        options.bootstrap_host = bootstrap_host;
+        if let Some(bytes) = native_http_max_event_bytes {
             options.native_http_max_event_bytes = bytes;
         }
-        options.structural_tag = self.structural_tag;
+        options.structural_tag = structural_tag;
     }
 }
 

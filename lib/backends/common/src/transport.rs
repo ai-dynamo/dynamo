@@ -141,26 +141,40 @@ fn whole_seconds<'de, D: serde::Deserializer<'de>>(
 impl GrpcTransportParameters {
     /// Every setting of `config`, exactly: a typed caller's sub-second duration is kept.
     pub fn from_config(config: &GrpcTransportConfig) -> Self {
+        // Exhaustive, so a new setting fails to compile until it is carried.
+        let GrpcTransportConfig {
+            connections,
+            connect_attempt_timeout,
+            retry_interval,
+            startup_deadline,
+        } = *config;
         Self {
-            connections: Some(config.connections),
-            connect_attempt_timeout: Some(config.connect_attempt_timeout),
-            retry_interval: Some(config.retry_interval),
-            startup_deadline: Some(config.startup_deadline),
+            connections: Some(connections),
+            connect_attempt_timeout: Some(connect_attempt_timeout),
+            retry_interval: Some(retry_interval),
+            startup_deadline: Some(startup_deadline),
         }
     }
 
     /// Overwrite the fields of `config` that are set here.
     pub fn apply(self, config: &mut GrpcTransportConfig) {
-        if let Some(connections) = self.connections {
+        // Exhaustive, so a new parameter fails to compile until it is applied.
+        let Self {
+            connections,
+            connect_attempt_timeout,
+            retry_interval,
+            startup_deadline,
+        } = self;
+        if let Some(connections) = connections {
             config.connections = connections;
         }
-        if let Some(timeout) = self.connect_attempt_timeout {
+        if let Some(timeout) = connect_attempt_timeout {
             config.connect_attempt_timeout = timeout;
         }
-        if let Some(interval) = self.retry_interval {
+        if let Some(interval) = retry_interval {
             config.retry_interval = interval;
         }
-        if let Some(deadline) = self.startup_deadline {
+        if let Some(deadline) = startup_deadline {
             config.startup_deadline = deadline;
         }
     }
