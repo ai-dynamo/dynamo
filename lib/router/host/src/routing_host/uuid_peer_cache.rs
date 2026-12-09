@@ -398,17 +398,23 @@ impl RoutingHost {
             .sessions
             .get_with(key, async { Arc::new(Mutex::new(Session::default())) })
             .await;
-        let mut session = session.lock_owned().await;
+        // A request cancelled while an earlier turn of its session streams must not wait.
+        let context = request.context();
+        let mut session = tokio::select! {
+            session = session.lock_owned() => session,
+            () = context.stopped() => return Err(invalid_argument("request cancelled")),
+        };
         let phase = RequestPhase::Aggregated;
         let owner = session.owner;
         let is_live = |id| self.inner.client.is_instance_discovered(id);
         let explicit = explicit_target(request.content(), phase)?;
         let mut destination = owner.filter(|worker| is_live(worker.worker_id));
         if let Some(target) = explicit {
-            destination = Some(WorkerWithDpRank::new(
+            destination = Some(super::kv_selection::resolve_pinned_worker_rank(
                 target.worker_id,
-                target.dp_rank.unwrap_or(0),
-            ));
+                target.dp_rank,
+                self.kv_router().unique_dp_rank_for_worker(target.worker_id),
+            )?);
         } else if let Some(current) = destination
             && let Some(alternate) = self
                 .peer_move_target(&request, &session, &slots, current, &budget)

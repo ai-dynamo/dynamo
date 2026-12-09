@@ -340,8 +340,7 @@ fn assemble(
             // Eagerly register router request metrics (as zeros) so they are
             // scrapeable before any requests arrive. Both the frontend pipeline
             // and the standalone router create RoutingHost, so this covers both.
-            let peer_cache_enabled =
-                std::env::var(super::uuid_peer_cache::ENABLE_ENV).as_deref() == Ok("1");
+            let peer_cache_enabled = super::uuid_peer_cache_enabled();
             anyhow::ensure!(
                 !peer_cache_enabled || affinity.is_none(),
                 "UUID peer cache supplies its own session lease in KV routing"

@@ -84,7 +84,10 @@ def _peer(uuid: str, mm_hash: str, host: str = "127.0.0.1") -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_mixed_fresh_local_and_peer_slots() -> None:
     renderer = FakeRenderer()
-    prompt = _prompt(["pixels", None, None], ["fresh", "local", "old"])
+    prompt = {
+        **_prompt(["pixels", None, None], ["fresh", "local", "old"]),
+        "mm_processor_kwargs": {"max_pixels": 1024},
+    }
     refs = [
         None,
         {"uuid": "local", "local": True, "image_grid_thw": [1, 6, 6]},
@@ -102,6 +105,11 @@ async def test_mixed_fresh_local_and_peer_slots() -> None:
     ]
     assert grids == [PIXELS_GRID, PIXELS_GRID, [1, 2, 2]]
     assert renderer.calls[-1][1] is True
+    # Every render, including the subset of pixel and local slots, keeps the options.
+    assert all(
+        call["mm_processor_kwargs"] == {"max_pixels": 1024}
+        for call, _ in renderer.calls
+    )
 
 
 @pytest.mark.asyncio

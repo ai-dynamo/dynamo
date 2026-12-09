@@ -4086,7 +4086,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         original_prompt = prompt
         uuid_transfer_params = None
         if peer_refs:
-            if request.get("lora_name") or mm_processor_kwargs:
+            if self._resolve_lora_request(request.get("model")) or mm_processor_kwargs:
                 raise InvalidArgument(
                     "UUID peer cache requires fixed Qwen vision settings"
                 )

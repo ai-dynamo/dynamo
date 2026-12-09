@@ -60,6 +60,11 @@ mod request_guard;
 mod uuid_peer_cache;
 
 pub(crate) use builder::hosted_picker;
+
+/// Whether the UUID peer cache (`DYN_UUID_PEER_CACHE=1`) owns session leases in this process.
+pub(crate) fn uuid_peer_cache_enabled() -> bool {
+    std::env::var(uuid_peer_cache::ENABLE_ENV).as_deref() == Ok("1")
+}
 pub use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;

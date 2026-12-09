@@ -56,6 +56,14 @@ async def render_peer_prompt(
         transfer_params[ref["mm_hash"]] = transfer
 
     renderer = engine.renderer
+    # Options such as mm_processor_kwargs feed the processor and the cache hash, so the
+    # subset renders below must carry them like the full prompt does.
+    options = {
+        key: value
+        for key, value in prompt.items()
+        if key
+        not in ("prompt", "prompt_token_ids", "multi_modal_data", "multi_modal_uuids")
+    }
     raw = None
     if raw_indices:
         image_token = engine.vllm_config.model_config.hf_config.image_token_id
@@ -64,6 +72,7 @@ async def render_peer_prompt(
             (result,) = await renderer.render_cmpl_async(
                 [
                     {
+                        **options,
                         "prompt_token_ids": [image_token] * len(indices),
                         "multi_modal_data": {"image": [images[i] for i in indices]},
                         "multi_modal_uuids": {"image": [uuids[i] for i in indices]},
