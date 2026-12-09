@@ -22,6 +22,7 @@ members = [
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
+    "lib/ft-controller",
     "lib/router/kv-hashing",
     "lib/mocker",
     "lib/mocker/engine",
@@ -49,6 +50,7 @@ members = [
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
+    "lib/backends/robot-policy",
     "lib/backends/vllm",
     "lib/backends/trtllm",
     "lib/backends/lpx",
@@ -216,6 +218,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "stream",
     "rustls-tls",
 ] }
+rmp = "0.8"
 rmp-serde = { version = "1" }
 serde_bytes = { version = "0.11" }
 seqlock = { version = "0.2.0" }
