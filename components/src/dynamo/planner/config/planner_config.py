@@ -20,7 +20,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, fields
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -43,7 +43,7 @@ from pydantic import (
     model_validator,
 )
 
-from dynamo.common.ais_perf_model import load_document
+from dynamo.common.ais_perf_model import config_to_dict, load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.defaults import SLAPlannerDefaults
@@ -172,17 +172,7 @@ def ais_perf_model_role_config(
         # Use the installed SDK's fields/defaults; never duplicate its
         # expanding schema or discard an unrecognized input field.
         request = ForwardPassPerfModelConfig(**written)
-        # Resolving the default root (also when unset) downloads op-latency
-        # data on a cold cache; resolve only explicit roots here.
-        named_roots = tuple(
-            entry
-            for entry in request.systems_paths
-            # The SDK's own test for the default root, without strip().
-            if not (isinstance(entry, str) and entry.lower() == "default")
-        )
-        payload = replace(request, systems_paths=named_roots).to_dict(
-            resolve_systems_paths=bool(named_roots)
-        )
+        payload = config_to_dict(request)
         # AISimulate exposes native APIs lazily through module __getattr__.
         cast(Any, RustForwardPassPerfModel).normalize_config(json.dumps(payload))
         # Keep authored roots portable and controls explicit; to_dict()

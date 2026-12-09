@@ -14,11 +14,16 @@ import sys
 from dataclasses import fields
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import yaml
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
+from dynamo.common import ais_perf_model
+from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
+from dynamo.llm import AisPerfConfig
 from dynamo.planner import __main__ as planner_main
 from dynamo.planner.config import planner_config
 from dynamo.planner.config.planner_config import (
@@ -179,6 +184,37 @@ def test_load_needs_no_op_latency_data(no_op_latency_data, target, systems_paths
     )
 
     assert config.optimization_target == target
+
+
+@pytest.mark.parametrize("systems_paths", [[], ["default"], ["default", "."]])
+def test_shared_local_interpolation_needs_no_op_latency_data(
+    no_op_latency_data, tmp_path, systems_paths
+):
+    parquet_path = tmp_path / "fpms.parquet"
+    pq.write_table(pa.table({"latency": [2.0]}), parquet_path)
+    written = {
+        **_CONTENT,
+        "worker_type": "decode",
+        "estimation_mode": "fpm_interpolation",
+        "systems_paths": systems_paths,
+        "estimator_config": {
+            "fpm_interpolation": {"fpm_parquet_path": str(parquet_path)}
+        },
+    }
+    request = ForwardPassPerfModelConfig(**written)
+
+    normalized = ais_perf_model.normalized_config(written)
+    assert AisPerfConfig(config=written).to_dict() == normalized
+    bound = AisPerfConfig(config=request)
+    assert bound.to_dict() == normalized
+    assert AisPerfConfig(config=bound).to_dict() == normalized
+    assert parse_ais_perf_config(request) == normalized
+    assert normalized["estimation_mode"] == "fpm_interpolation"
+    assert normalized["estimator_config"] == written["estimator_config"]
+    assert normalized["systems_paths"] == (
+        [str(Path.cwd())] if "." in systems_paths else []
+    )
+    assert list(request.systems_paths) == systems_paths
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])

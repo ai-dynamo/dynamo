@@ -21,10 +21,12 @@ import os
 import shutil
 import tempfile
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from aisim_core.ais_perf_model import AisPerfModelDocument
+    from aisim_core.sdk import ForwardPassPerfModelConfig
 
 AIS_PERF_MODEL_ENV = "DYN_AIS_PERF_MODEL"
 ROUTER_WORKER_TYPE_ENV = "DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE"
@@ -210,7 +212,19 @@ def normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]:
     except TypeError as error:
         # A key the class does not take is a wrong value in the user's config.
         raise ValueError(f"ais_perf_model: {error}") from error
-    return config.to_dict()
+    return config_to_dict(config)
+
+
+def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
+    """Normalize explicit roots; leave the default dataset for estimator creation."""
+    named_roots = tuple(
+        entry
+        for entry in config.systems_paths
+        if not (isinstance(entry, str) and entry.lower() == "default")
+    )
+    return replace(config, systems_paths=named_roots).to_dict(
+        resolve_systems_paths=bool(named_roots)
+    )
 
 
 def save_tuned_state_snapshot(

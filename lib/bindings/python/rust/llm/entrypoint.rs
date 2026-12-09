@@ -111,16 +111,23 @@ pub(super) fn normalize_ais_perf_config(
     py: Python<'_>,
     config: &Bound<'_, PyAny>,
 ) -> PyResult<serde_json::Value> {
-    let mapping = if config.hasattr("to_dict")? {
-        config.call_method0("to_dict")?
-    } else {
-        py.import("builtins")?.call_method1("dict", (config,))?
-    };
-    let canonical = py
+    let config_class = py
         .import("aisim_core.sdk")?
-        .getattr("ForwardPassPerfModelConfig")?
-        .call((), Some(mapping.cast::<pyo3::types::PyDict>()?))?;
-    Ok(pythonize::depythonize(&canonical.call_method0("to_dict")?)?)
+        .getattr("ForwardPassPerfModelConfig")?;
+    let canonical = if config.is_instance(&config_class)? {
+        config.clone()
+    } else {
+        let mapping = if config.hasattr("to_dict")? {
+            config.call_method0("to_dict")?
+        } else {
+            py.import("builtins")?.call_method1("dict", (config,))?
+        };
+        config_class.call((), Some(mapping.cast::<pyo3::types::PyDict>()?))?
+    };
+    let normalized = py
+        .import("dynamo.common.ais_perf_model")?
+        .call_method1("config_to_dict", (canonical,))?;
+    Ok(pythonize::depythonize(&normalized)?)
 }
 
 #[pymethods]
