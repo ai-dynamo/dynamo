@@ -1467,6 +1467,17 @@ impl CheckpointReadView {
     }
 }
 
+/// The owner whose checkpoint presence a tagged event changes; `None` for
+/// an event the table keeps nothing for: an untagged one, another group
+/// kind, or an owner that does not resolve.
+pub(crate) fn presence_owner(event: &RouterEvent) -> Option<ResidencyOwner> {
+    let tag = event.kv_cache_group?;
+    if tag.kind != KvCacheGroupKind::RecurrentCheckpoint {
+        return None;
+    }
+    event.residency_owner().ok()
+}
+
 /// The owners whose checkpoints a clear invalidates: at most one worker rank
 /// and one cache owner.
 pub(crate) fn cleared_owners(event: &RouterEvent) -> [Option<ResidencyOwner>; 2] {
@@ -1811,13 +1822,11 @@ impl KvCacheGroupResidency {
         event: &RouterEvent,
         queued: impl FnOnce(&mut Vec<ResidencyOwner>),
     ) -> bool {
-        let Some(tag) = event.kv_cache_group else {
+        if event.kv_cache_group.is_none() {
             return false;
-        };
-        if tag.kind != KvCacheGroupKind::RecurrentCheckpoint {
-            return true;
         }
-        let Ok(owner) = event.residency_owner() else {
+        // A tagged event that the table keeps nothing for is still consumed.
+        let Some(owner) = presence_owner(event) else {
             return true;
         };
         match &event.event.data {

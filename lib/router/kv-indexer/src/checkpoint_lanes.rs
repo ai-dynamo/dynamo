@@ -38,10 +38,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::approximate_lru::await_lane_reply;
-use crate::kv_cache_groups::cleared_owners;
+use crate::kv_cache_groups::{cleared_owners, presence_owner};
 use crate::prelude::{
-    KvCacheEventData, KvCacheGroupKind, ResidencyOwner, ResidencyOwnerKeyExt, RouterEvent,
-    WorkerId, WorkerWithDpRank,
+    KvCacheEventData, ResidencyOwner, ResidencyOwnerKeyExt, RouterEvent, WorkerId, WorkerWithDpRank,
 };
 use crate::{KvCacheGroupResidency, KvRouterError, panic_payload_message};
 
@@ -170,22 +169,15 @@ impl LaneBarrier {
     }
 }
 
-/// The owner whose checkpoint presence a tagged event changes; `None` for
-/// an event the table keeps nothing for: an untagged one, another group
-/// kind, or an owner that does not resolve.
-fn presence_owner(event: &RouterEvent) -> Option<ResidencyOwner> {
-    let tag = event.kv_cache_group?;
-    if tag.kind != KvCacheGroupKind::RecurrentCheckpoint {
-        return None;
-    }
-    event.residency_owner().ok()
-}
-
 /// The owner that an event registers if the table does not list it: of the
 /// events that change an owner's presence, only a `Stored` registers it.
+/// The lookahead asks this of every task it holds, so the event's kind is
+/// checked before its owner is resolved.
 fn registered_owner(event: &RouterEvent) -> Option<ResidencyOwner> {
-    let stores = matches!(event.event.data, KvCacheEventData::Stored(_));
-    presence_owner(event).filter(|_| stores)
+    if !matches!(event.event.data, KvCacheEventData::Stored(_)) {
+        return None;
+    }
+    presence_owner(event)
 }
 
 /// The checkpoint table and the lanes that apply its changes.
@@ -454,8 +446,8 @@ impl CheckpointLanes {
 mod tests {
     use super::*;
     use crate::prelude::{
-        ExternalSequenceBlockHash, KvCacheEvent, KvCacheGroupTag, KvCacheRemoveData,
-        KvCacheStoreData, KvCacheStoredBlockData, LocalBlockHash, StorageTier,
+        ExternalSequenceBlockHash, KvCacheEvent, KvCacheGroupKind, KvCacheGroupTag,
+        KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData, LocalBlockHash, StorageTier,
     };
 
     const DEVICE: StorageTier = StorageTier::Device;
@@ -621,7 +613,7 @@ mod tests {
     /// A burst of first events registers its owners with one registry
     /// snapshot. The tasks are still applied in the order they were queued:
     /// a removal unlists its worker, and the worker's next event registers
-    /// it again.
+    /// it again. A queued `Removed` event registers no owner.
     #[test]
     fn a_burst_of_first_events_registers_its_owners_with_one_snapshot() {
         // No lane starts: the test applies what it queues.
@@ -682,6 +674,19 @@ mod tests {
         assert!(has_checkpoint(&lanes, fresh, 32));
         // The removal's snapshot lists the other ten.
         assert_eq!(table.replaced_snapshot_workers(), Some(10));
+
+        // Only a store registers its owner. A removal of a worker the table
+        // does not list, queued behind another worker's first store, does
+        // not list it: a rank that was just unlisted may still have events
+        // of its publisher in the lane.
+        let first = WorkerWithDpRank::new(12, 0);
+        let gone = WorkerWithDpRank::new(13, 0);
+        apply(vec![
+            Task::Event(tagged(event(first, stored(40)))),
+            Task::Event(tagged(event(gone, removed(7)))),
+        ]);
+        assert!(table.is_hybrid(first) && has_checkpoint(&lanes, first, 40));
+        assert!(!table.is_hybrid(gone));
     }
 
     /// A replayed dump's tagged events are queued with no wait between
