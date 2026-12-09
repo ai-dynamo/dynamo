@@ -93,6 +93,7 @@ impl ParsedOutput {
             stop_reason: self.stop_reason,
             index: self.index,
             completion_usage: self.completion_usage,
+            weight_versions: None,
             disaggregated_params: None,
             encoder_result: None,
             worker_trace_link: None,
