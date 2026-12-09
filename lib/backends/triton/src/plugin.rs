@@ -50,9 +50,9 @@ pub struct TritonParameters {
 }
 
 impl TritonParameters {
-    /// The target URL and the parameters that rebuild `options` through the factory, or `None`
-    /// when `options` names no endpoint (`validate` rejects that first).
-    pub fn from_options(options: &TritonEngineOptions) -> Option<(String, Self)> {
+    /// The target URL and the parameters that rebuild `options` through the factory. Options
+    /// that name no endpoint fail as they do in [`TritonEngineOptions::validate`].
+    pub fn from_options(options: &TritonEngineOptions) -> Result<(String, Self), DynamoError> {
         let (url, protocol) = match (&options.grpc_endpoint, &options.http_endpoint) {
             (Some(grpc), None) => (grpc.as_str().to_string(), TritonProtocol::Grpc),
             (None, Some(http)) => (http.as_str().to_string(), TritonProtocol::Http),
@@ -62,7 +62,7 @@ impl TritonParameters {
                     http_endpoint: http.as_str().to_string(),
                 },
             ),
-            (None, None) => return None,
+            (None, None) => return Err(crate::engine::no_endpoint()),
         };
         let parameters = Self {
             protocol,
@@ -71,7 +71,7 @@ impl TritonParameters {
             classify_models: options.classify_models.clone(),
             embeddings_models: options.embeddings_models.clone(),
         };
-        Some((url, parameters))
+        Ok((url, parameters))
     }
 
     fn into_options(self, url: &str) -> Result<TritonEngineOptions, DynamoError> {
@@ -169,7 +169,13 @@ mod tests {
             assert_eq!(rebuilt.classify_models, expected.classify_models);
             assert_eq!(rebuilt.embeddings_models, expected.embeddings_models);
         }
-        assert!(TritonParameters::from_options(&options(false, false)).is_none());
+        let no_endpoint = options(false, false);
+        assert_eq!(
+            TritonParameters::from_options(&no_endpoint)
+                .unwrap_err()
+                .to_string(),
+            no_endpoint.validate().unwrap_err().to_string()
+        );
     }
 
     #[test]

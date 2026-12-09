@@ -28,9 +28,7 @@ pub fn run() -> anyhow::Result<()> {
         // SAFETY: `main` calls `run` first, and this runs before `run_engine` starts the Tokio runtime, while the process has one thread.
         unsafe { std::env::set_var(name, value) };
     }
-    let Some((url, parameters)) = TritonParameters::from_options(&options) else {
-        anyhow::bail!("give Triton's gRPC or HTTP endpoint");
-    };
+    let (url, parameters) = TritonParameters::from_options(&options)?;
     // `run_engine` serves every model's worker until one stops or a signal arrives.
     let (runtime, build) = dynamo_sidecar_common::engine_bootstrap(
         plugin::engine_factory(parameters),
