@@ -34,8 +34,15 @@ class _EmptyEngineError(Exception):
     """Like vLLM's `EngineGenerateError`: no message of its own."""
 
 
+_PROMPT = "user prompt text"
+
+
 async def _generate_chained_error(_request, _context=None):
-    raise _EmptyEngineError() from RuntimeError("intentional KV-router failure")
+    # vLLM's chain: an empty `EngineGenerateError`, over the HF-processor wrapper
+    # whose text embeds the prompt, over the real failure.
+    wrapper = ValueError(f"Failed to apply Processor on data={{'text': '{_PROMPT}'}}")
+    wrapper.__cause__ = RuntimeError("intentional KV-router failure " + "x" * 1000)
+    raise _EmptyEngineError() from wrapper
     yield
 
 
@@ -155,8 +162,11 @@ async def test_kv_router_propagates_stream_errors(
         KvRouterConfig(use_kv_events=False),
     )
 
-    with pytest.raises(ValueError, match="intentional KV-router failure"):
+    with pytest.raises(ValueError, match="intentional KV-router failure") as excinfo:
         await _generate_and_collect(router, response_buffer_size)
+    assert _PROMPT not in str(excinfo.value)
+    # The innermost cause's text is capped.
+    assert "x" * 1000 not in str(excinfo.value)
 
 
 @pytest.mark.asyncio

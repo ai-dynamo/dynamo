@@ -691,12 +691,14 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
 
 /// Most `__cause__` links [`message_with_causes`] follows; a chain can be cyclic.
 const MAX_CAUSE_DEPTH: usize = 8;
-/// Most characters kept from each cause. Wrappers such as vLLM's HF-processor
-/// error embed the prompt and media in their text.
+/// Most characters kept from the innermost cause's text.
 const MAX_CAUSE_CHARS: usize = 512;
 
 /// The exception's text followed by its `raise ... from` chain. vLLM raises
 /// `EngineGenerateError()` with no message and the real failure as its cause.
+/// Intermediate causes contribute only their type name: wrappers such as
+/// vLLM's HF-processor `ValueError("Failed to apply ... on data=...")` embed
+/// the prompt and media in their text, which a diagnostic must not carry.
 fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
     let mut message = error.to_string();
     let mut cause = error.cause(py);
@@ -704,9 +706,17 @@ fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
         let Some(current) = cause else {
             break;
         };
+        let next = current.cause(py);
         message.push_str("; caused by ");
-        message.extend(current.to_string().chars().take(MAX_CAUSE_CHARS));
-        cause = current.cause(py);
+        if next.is_some() {
+            match current.get_type(py).qualname() {
+                Ok(name) => message.push_str(&name.to_string_lossy()),
+                Err(_) => message.push_str("<unknown>"),
+            }
+        } else {
+            message.extend(current.to_string().chars().take(MAX_CAUSE_CHARS));
+        }
+        cause = next;
     }
     message
 }
