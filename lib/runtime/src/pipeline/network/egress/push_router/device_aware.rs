@@ -16,6 +16,15 @@ use crate::{
     },
 };
 
+/// Read `DYN_ENCODER_CUDA_TO_CPU_RATIO` once at router construction (default 8).
+pub(super) fn cuda_to_cpu_ratio() -> usize {
+    std::env::var("DYN_ENCODER_CUDA_TO_CPU_RATIO")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value >= 1)
+        .unwrap_or(8)
+}
+
 struct DeviceAwareCandidates {
     candidates: Vec<RouteCandidate>,
     context: RouteContext,
@@ -196,26 +205,12 @@ where
 
     pub(super) fn peek_device_aware(&self, instance_ids: &[u64]) -> Option<u64> {
         let state = self.occupancy_state.as_deref()?;
-        let device_type_map: HashMap<u64, Option<DeviceType>> = self
-            .client
-            .instances()
-            .iter()
-            .map(|instance| (instance.instance_id, instance.device_type.clone()))
-            .collect();
-        let cuda_to_cpu_ratio = std::env::var("DYN_ENCODER_CUDA_TO_CPU_RATIO")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value >= 1)
-            .unwrap_or(8);
+        let device_type_map = self.device_type_map();
         let candidates = instance_ids
             .iter()
             .map(|worker_id| RouteCandidate {
                 target: RouteTarget::worker(*worker_id),
-                device: if matches!(device_type_map.get(worker_id), Some(Some(DeviceType::Cpu))) {
-                    RouteDevice::Cpu
-                } else {
-                    RouteDevice::Accelerator
-                },
+                device: device_type_map.get(worker_id).copied().unwrap_or_default(),
                 cache_hits: 0,
             })
             .collect::<Vec<_>>();
@@ -224,15 +219,14 @@ where
                 &candidates,
                 RouteContext {
                     required_cache_hits: 0,
-                    non_cpu_to_cpu_ratio: cuda_to_cpu_ratio,
+                    non_cpu_to_cpu_ratio: self.device_aware_cuda_to_cpu_ratio,
                 },
             )
             .map(|decision| decision.target.worker_id)
     }
 
-    fn device_aware_candidates(&self, request: &T, instance_ids: &[u64]) -> DeviceAwareCandidates {
-        let device_type_map = self
-            .client
+    fn device_type_map(&self) -> HashMap<u64, RouteDevice> {
+        self.client
             .instances()
             .iter()
             .map(|instance| {
@@ -243,12 +237,11 @@ where
                 };
                 (instance.instance_id, device)
             })
-            .collect::<HashMap<_, _>>();
-        let cuda_to_cpu_ratio = std::env::var("DYN_ENCODER_CUDA_TO_CPU_RATIO")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value >= 1)
-            .unwrap_or(8);
+            .collect()
+    }
+
+    fn device_aware_candidates(&self, request: &T, instance_ids: &[u64]) -> DeviceAwareCandidates {
+        let device_type_map = self.device_type_map();
 
         let (request_cache_keys, cache_matched_candidates) =
             if let (Some(indexer), Some(extractor)) = (
@@ -289,7 +282,7 @@ where
             candidates,
             context: RouteContext {
                 required_cache_hits: request_cache_key_count,
-                non_cpu_to_cpu_ratio: cuda_to_cpu_ratio,
+                non_cpu_to_cpu_ratio: self.device_aware_cuda_to_cpu_ratio,
             },
             embedding_cache_hit,
             request_cache_keys: request_cache_keys.len(),

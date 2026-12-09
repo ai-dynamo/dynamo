@@ -32,6 +32,7 @@ mod watchers;
 pub use device_aware::DeviceAwareSelection;
 pub use pinned_route::PinnedRoute;
 
+use device_aware::cuda_to_cpu_ratio;
 use fault_detection::{response_inactivity_timeout, response_stream_establish_timeout};
 use transport::TransportDispatch;
 use watchers::{spawn_instance_removal_watcher, spawn_multimodal_cache_cleanup_watcher};
@@ -100,6 +101,10 @@ where
 
     /// Shared request occupancy state, present when the mode or a selector reads in-flight counts.
     occupancy_state: Option<Arc<RoutingOccupancyState>>,
+
+    /// Cached `DYN_ENCODER_CUDA_TO_CPU_RATIO` for `RouterMode::DeviceAwareWeighted`.
+    /// Read once at construction to avoid an env lookup per request.
+    device_aware_cuda_to_cpu_ratio: usize,
 
     /// Optional cache index for direct multimodal embedding cache lookups.
     /// Currently consumed by `RouterMode::DeviceAwareWeighted`.
@@ -316,6 +321,7 @@ where
             response_timeout: response_inactivity_timeout(),
             establish_timeout: response_stream_establish_timeout(),
             occupancy_state,
+            device_aware_cuda_to_cpu_ratio: cuda_to_cpu_ratio(),
             multimodal_cache_indexer,
             multimodal_cache_key_extractor,
             _phantom: PhantomData,
