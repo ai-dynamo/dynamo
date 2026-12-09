@@ -34,9 +34,11 @@ ARG SCCACHE_REGION=""
 # protos import. libclang-dev is needed by bindgen (nixl-sys transitive dep).
 # libzmq3-dev + pkg-config are needed by the `zmq` crate the in-process
 # selection service uses for KV-event and replica-sync sockets.
+# cmake builds the tokenizer's bundled SentencePiece library.
 # python3 runs container/compliance/cargo_sbom.py in the build RUN below.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    cmake \
     protobuf-compiler \
     libprotobuf-dev \
     libclang-dev \
