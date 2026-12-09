@@ -170,21 +170,12 @@ where
         best
     }
 
-    /// The device each instance registered with, read from discovery on the first call.
+    /// The device each instance registered with. It reads the client's device map, which
+    /// discovery keeps current, so call it before taking the admission lock: a lookup then
+    /// only reads that map.
     pub fn device_type_lookup(&self) -> impl Fn(u64) -> Option<DeviceType> + '_ {
-        let devices = OnceCell::new();
-        move |instance_id| {
-            devices
-                .get_or_init(|| {
-                    self.client
-                        .instances()
-                        .into_iter()
-                        .filter_map(|instance| Some((instance.instance_id, instance.device_type?)))
-                        .collect::<HashMap<_, _>>()
-                })
-                .get(&instance_id)
-                .cloned()
-        }
+        let devices = self.client.device_types();
+        move |instance_id| devices.get(&instance_id).cloned()
     }
 
     /// Snapshot workers currently eligible for a new routing decision.

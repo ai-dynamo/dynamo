@@ -13,7 +13,7 @@ use futures::StreamExt;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::component::{Endpoint, Instance};
+use crate::component::{DeviceType, Endpoint, Instance};
 use crate::config::environment_names::runtime as env_runtime;
 use crate::discovery::{Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId};
 use crate::routing_policy::{RoutingOccupancyState, get_or_create_routing_occupancy_state};
@@ -353,6 +353,14 @@ impl RoutingInstances {
     }
 }
 
+/// Each instance's registered device. An instance that reports none is left out.
+fn device_types(instances: &[Instance]) -> HashMap<u64, DeviceType> {
+    instances
+        .iter()
+        .filter_map(|instance| Some((instance.instance_id, instance.device_type.clone()?)))
+        .collect()
+}
+
 #[derive(Debug)]
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
@@ -530,6 +538,9 @@ pub struct Client {
     pub instance_source: Arc<tokio::sync::watch::Receiver<Vec<Instance>>>,
     // Immutable routing snapshot. Free IDs are derived from discovered IDs and overloaded IDs.
     routing_instances: Arc<RoutingInstancesState>,
+    // Each discovered instance's registered device, rebuilt by the instance monitor so a
+    // routing decision reads it without cloning the instances or taking a lock.
+    device_types: Arc<ArcSwap<HashMap<u64, DeviceType>>>,
     // Client clones and standalone watchers jointly own the reconciliation task.
     instance_avail_owner: Arc<tokio::sync::watch::Receiver<Vec<u64>>>,
     /// Interval for periodic reconciliation of instance_avail with instance_source.
@@ -597,17 +608,18 @@ impl Client {
         // callers who proceed immediately after wait_for_instances (which reads
         // instance_source directly) will also find instances in instance_avail
         // (which is read by the routing methods like random/round_robin).
-        let initial_ids: Vec<u64> = instance_source
-            .borrow()
-            .iter()
-            .map(|instance| instance.id())
-            .collect();
+        let (initial_ids, initial_device_types) = {
+            let instances = instance_source.borrow();
+            let ids: Vec<u64> = instances.iter().map(|instance| instance.id()).collect();
+            (ids, device_types(&instances))
+        };
         let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
         let client = Client {
             endpoint: endpoint.clone(),
             endpoint_discovery_source,
             instance_source: instance_source.clone(),
             routing_instances: Arc::new(routing_instances),
+            device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
             reconcile_interval,
         };
@@ -618,6 +630,12 @@ impl Client {
     /// Instances available from watching key-value store
     pub fn instances(&self) -> Vec<Instance> {
         self.instance_source.borrow().clone()
+    }
+
+    /// The device each discovered instance registered with, keyed by instance id. Discovery
+    /// changes rebuild it off the request path, so reading it clones nothing and takes no lock.
+    pub fn device_types(&self) -> arc_swap::Guard<Arc<HashMap<u64, DeviceType>>> {
+        self.device_types.load()
     }
 
     pub(crate) fn instance_by_id(&self, instance_id: u64) -> Option<Instance> {
@@ -736,11 +754,13 @@ impl Client {
         });
 
         let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let initial_device_types = device_types(&instance_rx.borrow());
         let client = Self {
             endpoint: self.endpoint.clone(),
             endpoint_discovery_source: self.endpoint_discovery_source.clone(),
             instance_source: Arc::new(instance_rx),
             routing_instances: Arc::new(routing_instances),
+            device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
             reconcile_interval: self.reconcile_interval,
         };
@@ -916,16 +936,17 @@ impl Client {
         let endpoint = self.endpoint.clone();
         let endpoint_discovery_source = self.endpoint_discovery_source.clone();
         let routing_instances = self.routing_instances.clone();
+        let device_types = self.device_types.clone();
         let instance_source = self.instance_source.clone();
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
             while !cancel_token.is_cancelled() {
-                let instance_ids: Vec<u64> = rx
-                    .borrow_and_update()
-                    .iter()
-                    .map(|instance| instance.id())
-                    .collect();
+                let instance_ids: Vec<u64> = {
+                    let instances = rx.borrow_and_update();
+                    device_types.store(Arc::new(self::device_types(&instances)));
+                    instances.iter().map(|instance| instance.id()).collect()
+                };
 
                 let snapshot = routing_instances.reconcile_discovered(instance_ids);
 
@@ -1293,6 +1314,7 @@ mod tests {
             endpoint_discovery_source: Arc::new(source),
             instance_source: Arc::new(source_rx),
             routing_instances: Arc::new(routing),
+            device_types: Arc::default(),
             instance_avail_owner: Arc::new(available),
             reconcile_interval: Duration::ZERO,
         };
@@ -1312,6 +1334,72 @@ mod tests {
         client.routing_instances.reconcile_discovered(vec![]);
         drop(source_tx);
         assert!(client.wait_for_routable_instances().await.is_err());
+        rt.shutdown();
+    }
+
+    /// The instance monitor rebuilds the device map when discovery changes, so a routing
+    /// decision reads current devices without cloning the instances.
+    #[tokio::test]
+    async fn device_types_follow_discovery() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_device_types".to_string())
+            .unwrap()
+            .component("encoder".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        let instance = |instance_id, device_type| Instance {
+            namespace: "test_device_types".into(),
+            component: "encoder".into(),
+            endpoint: "generate".into(),
+            instance_id,
+            transport: TransportType::Nats("test.subject".into()),
+            device_type,
+            request_plane_codec: None,
+        };
+        let (source_tx, source_rx) = tokio::sync::watch::channel(vec![instance(1, None)]);
+        let source =
+            EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
+        let (routing, available) = RoutingInstancesState::new(vec![]);
+        let client = Client {
+            endpoint,
+            endpoint_discovery_source: Arc::new(source),
+            instance_source: Arc::new(source_rx),
+            routing_instances: Arc::new(routing),
+            device_types: Arc::default(),
+            instance_avail_owner: Arc::new(available),
+            reconcile_interval: Duration::ZERO,
+        };
+        let cancel_token = CancellationToken::new();
+        client.monitor_instance_source_with_cancellation(cancel_token.clone(), false);
+
+        source_tx
+            .send(vec![
+                instance(1, None),
+                instance(2, Some(DeviceType::Cpu)),
+                instance(3, Some(DeviceType::Cuda)),
+            ])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.device_types().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the monitor publishes the new devices");
+        let devices = client.device_types();
+        assert_eq!(devices.get(&2), Some(&DeviceType::Cpu));
+        assert_eq!(devices.get(&3), Some(&DeviceType::Cuda));
+        assert_eq!(
+            devices.get(&1),
+            None,
+            "an instance without a device is left out"
+        );
+
+        cancel_token.cancel();
         rt.shutdown();
     }
 
