@@ -898,6 +898,7 @@ mod tests {
 
         let responses = vec![
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
@@ -938,6 +939,7 @@ mod tests {
                 model_eos: Vec::new(),
             }),
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),

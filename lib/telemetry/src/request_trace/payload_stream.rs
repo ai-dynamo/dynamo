@@ -232,6 +232,7 @@ mod tests {
         };
 
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test-id".to_string(),
@@ -278,6 +279,7 @@ mod tests {
         };
 
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test-id".to_string(),
@@ -326,6 +328,7 @@ mod tests {
         };
 
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test-id".to_string(),
@@ -374,6 +377,7 @@ mod tests {
         };
 
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test-id".to_string(),
@@ -708,6 +712,7 @@ mod tests {
         // Test that metadata (id, event, comment) is preserved through passthrough
         let chunk_with_metadata = Annotated {
             data: Some(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),

@@ -549,6 +549,7 @@ mod tests {
                 logprobs: None,
             };
             let data = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -598,6 +599,7 @@ mod tests {
             logprobs: None,
         };
         let stream_data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test-stream".to_string(),
@@ -661,6 +663,7 @@ mod tests {
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -1378,6 +1381,7 @@ mod tests {
             id: Some("test-id".to_string()),
             data: Some(
                 dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+                    prompt_token_ids: None,
                     message_boundary: None,
                     inner: CreateChatCompletionStreamResponse {
                         id: "test-id".to_string(),
@@ -1698,6 +1702,7 @@ mod tests {
                 logprobs: None,
             };
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: REQUEST_ID.to_string(),

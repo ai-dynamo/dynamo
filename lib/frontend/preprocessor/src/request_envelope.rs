@@ -99,6 +99,7 @@ impl RequestEnvelope {
                 .nvext()
                 .and_then(|nvext| nvext.extra_fields.as_ref())
                 .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids")),
+            prompt_has_media: crate::OpenAIPreprocessor::request_has_media(chat),
         }));
         scope
     }
@@ -231,6 +232,13 @@ struct RequestFacts {
     nvext_args: Option<JsonObject>,
     sampling_args: Option<JsonObject>,
     wants_prompt_token_ids: bool,
+    /// Whether the prompt carries media, so the sequence this stage renders is
+    /// NOT the one the engine receives: one placeholder token stands in for each
+    /// medium until the engine's input processor expands it. Mirrors the rule in
+    /// `OpenAIPreprocessor::capture_prompt_token_ids`; the two capture paths must
+    /// not disagree, or the root `return_token_ids` field serves the unexpanded
+    /// sequence.
+    prompt_has_media: bool,
 }
 
 /// One request's engine-agnostic facts, read when the request arrives.
@@ -308,12 +316,10 @@ impl RequestScope {
         let prompt_tokens = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
         self.prompt_tokens.store(prompt_tokens, Ordering::Relaxed);
         if let Some(tracker) = &self.tracker
-            && self
-                .request
-                .as_deref()
-                .is_some_and(|facts| facts.wants_prompt_token_ids)
+            && let Some(facts) = self.request.as_deref()
+            && facts.wants_prompt_token_ids
         {
-            tracker.set_prompt_token_ids(token_ids.to_vec());
+            tracker.set_prompt_token_ids(token_ids.to_vec(), !facts.prompt_has_media);
         }
     }
 
