@@ -16,13 +16,15 @@
 //! (`dynamo-worker-selection`), queue rejection (`dynamo-admission`), the fullness rule and
 //! the scheduler-load replica wire (`dynamo-slot-tracker`), and the active-load message
 //! workers publish on the event plane (`dynamo-state-sync`, `load::ActiveLoad`: its subscribers
-//! live there and its publisher lives in `dynamo-llm`).
+//! live there and its publisher lives in `dynamo-backend-common`).
 
 pub mod attempt;
 pub mod columns;
+pub mod endpoint;
 pub mod identity;
 pub mod session;
 pub mod worker;
 pub mod worker_type;
 
+pub use endpoint::EndpointId;
 pub use worker_type::WorkerType;

@@ -16,7 +16,7 @@ For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the 
 
 | Path | Contents |
 |------|----------|
-| `common/` | Code shared by all sidecars |
+| `common/` | Code shared by all sidecar binaries: the command line, the runner and jemalloc. The engine connection is `dynamo_backend_common::transport` |
 | `vllm/`, `sglang/`, `trtllm/`, `lpx/`, `triton/` | One crate per engine |
 | `../backends/vllm/`, `../backends/sglang/`, `../backends/trtllm/`, `../backends/lpx/`, `../backends/triton/` | The vLLM, SGLang, TensorRT-LLM, LPX and Triton engines that their sidecar crates host |
 | `testkit/` | Shared CPU integration tests: real sidecars against fake engines |
@@ -24,8 +24,9 @@ For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the 
 
 Each engine crate uses the same folders: `src/` for code, `deploy/` for
 Kubernetes manifests, and `launch/` for launch scripts. Do not add new folders.
-Vendored protobuf files go in the backend crate's `proto/` folder, as in
-`lib/backends/trtllm/proto/`.
+Prefer a published contract crate (`vllm-proto`, `sglang-api-types`,
+`openengine`) to vendoring. Vendored protobuf files go in the backend crate's
+`proto/` folder, as in `lib/backends/triton/proto/`.
 
 ## Writing sidecar code
 
@@ -33,8 +34,8 @@ Vendored protobuf files go in the backend crate's `proto/` folder, as in
   as block size, context limit, parsers and model aliases. Do not add new
   calculations in the sidecar, where the copy goes stale when the engine
   changes. If the engine does not expose a value, add it to the engine's API.
-- **Shared behavior goes in `common/`; engine behavior stays in its crate.**
-  For SGLang, vLLM, TensorRT-LLM, LPX and Triton that crate is `lib/backends/<engine>`, not the sidecar crate.
+- **Shared sidecar behavior goes in `common/`; engine behavior stays in its crate.**
+  For SGLang, vLLM, TensorRT-LLM, LPX and Triton that crate is `lib/backends/<engine>`, not the sidecar crate. Code that several engines share goes in `dynamo-backend-common` (the engine connection is `dynamo_backend_common::transport`), not in `common/`: a backend crate cannot depend on `dynamo-sidecar-common`.
 
 ## Testing
 

@@ -1067,14 +1067,15 @@ def reasoning_payloads() -> list[BasePayload]:
         **sampling,
         "messages": [{"role": "user", "content": f"{question} Answer in one word."}],
     }
-    # "source" is not in the prompt, so only the enforced grammar produces it.
+    # "source" is not in the prompt, so only the grammar produces it. Keep it first:
+    # last, the grammar forbids "}" after "capital" and allows endless whitespace.
     answer_schema = {
         "type": "object",
         "properties": {
-            "capital": {"type": "string"},
             "source": {"type": "string", "enum": ["dynamo-sidecar-e2e"]},
+            "capital": {"type": "string"},
         },
-        "required": ["capital", "source"],
+        "required": ["source", "capital"],
         "additionalProperties": False,
     }
     with_schema = {

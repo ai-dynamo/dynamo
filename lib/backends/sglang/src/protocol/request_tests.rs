@@ -411,13 +411,6 @@ fn unsupported_sampling_controls_are_rejected() {
             },
             "include_stop_str_in_output",
         ),
-        (
-            SamplingOptions {
-                logit_bias: Some(std::collections::HashMap::from([(18, -10.0)])),
-                ..Default::default()
-            },
-            "logit_bias",
-        ),
     ] {
         let mut request = request();
         request.sampling_options = options;
@@ -426,6 +419,19 @@ fn unsupported_sampling_controls_are_rejected() {
             label,
         );
     }
+}
+
+#[test]
+fn logit_bias_reaches_native_sampling_params() {
+    let mut request = request();
+    request.sampling_options.logit_bias = Some(HashMap::from([(18, -10.0), (42, 5.5)]));
+
+    let mapped = build(&request, DisaggregationMode::Aggregated).unwrap();
+
+    assert_eq!(
+        sampling(&mapped).logit_bias,
+        HashMap::from([("18".to_string(), -10.0), ("42".to_string(), 5.5)])
+    );
 }
 
 #[test]
@@ -1092,4 +1098,44 @@ fn grpc_input_ids_are_checked_with_the_media_sent_to_sglang() {
     .unwrap();
     assert_eq!(input_ids(&mapped), [1, 100]);
     assert!(mapped.image_data.is_some());
+}
+
+#[test]
+fn the_prompt_codec_writes_the_message_prost_writes() {
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
+    use pb::token_ids_or_list::Value;
+    use prost_v14::Message;
+
+    let input_ids = |value| Some(pb::TokenIdsOrList { value: Some(value) });
+    // `stream` (field 4) follows `input_ids` (field 3), so prost writes the prompt before it.
+    // The codec writes every other field, then the prompt, each as prost writes it.
+    let token_ids = pb::GenerateRequest {
+        input_ids: input_ids(Value::One(pb::TokenIds {
+            ids: vec![1, 300, 70_000, -1],
+        })),
+        stream: Some(true),
+        ..Default::default()
+    };
+    let rest = pb::GenerateRequest {
+        input_ids: None,
+        ..token_ids.clone()
+    };
+    let prompt = pb::GenerateRequest {
+        input_ids: token_ids.input_ids.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(token_ids.clone()),
+        [rest.encode_to_vec(), prompt.encode_to_vec()].concat()
+    );
+
+    // A batch of prompts is left to prost.
+    let batch = pb::GenerateRequest {
+        input_ids: input_ids(Value::Many(Default::default())),
+        ..token_ids
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(batch.clone()),
+        batch.encode_to_vec()
+    );
 }

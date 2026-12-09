@@ -25,4 +25,16 @@ The Dynamo router as a set of small crates. Every arrow into a stage starts at t
 | `dynamo-metrics` | Names, factory, collector helper with monotonic baselines | prometheus |
 | `dynamo-kv-router` | Compose a router and be the one crate plugins name; flat config; every adapter behind a feature | scheduler, metrics; optional axum, reqwest, zmq, dynamo-kv-events |
 
+## Runtime-coupled crates
+
+These crates sit above the thirteen and depend on `dynamo-runtime` for transport, discovery, and the event plane.
+
+| Path | Crate | One sentence |
+|---|---|---|
+| `host/` | `dynamo-router-host` | The request path: `KvRouter`, `RoutingHost`, the prefill and encode hops, session affinity and request migration around the selection core |
+| `state-sync/` | `dynamo-state-sync` | Keeps a router's view of its workers up to date: KV index ingest and recovery, slot-tracker replica sync, worker load, and KV event-source membership |
+| `kv-state-agent/` | `dynamo-kv-state-agent` | Per-slot agents that turn an engine's raw KV events into router events, and the standalone host that multiplexes them |
+| `plugins/builtin/` | `dynamo-router-policies` | The router plugins shipped with Dynamo |
+| `plugins/catalog/` | `dynamo-worker-selection-policy-catalog` | The default build-time worker-selection policy catalog |
+
 On the request path but not router crates: `dynamo-llm` (the frontend host) and `dynamo-runtime` (transport and route pickers; depends on no router crate).

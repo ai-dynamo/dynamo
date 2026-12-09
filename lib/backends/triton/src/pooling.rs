@@ -875,7 +875,8 @@ mod tests {
             Reply::json("200 OK", serde_json::json!({})),
         ])
         .await;
-        let endpoint = dynamo_sidecar_common::HttpEndpoint::parse(&endpoint, "test").unwrap();
+        let endpoint =
+            dynamo_backend_common::transport::HttpEndpoint::parse(&endpoint, "test").unwrap();
         let client = crate::client::TritonClient::from_http(
             crate::http::HttpClient::connect(&endpoint, transport())
                 .await
@@ -943,7 +944,8 @@ mod tests {
             infer_reply("embedding", "FP32", &[4], fp32(&[0.5, -1.0, 0.0, 1.0])),
         ])
         .await;
-        let endpoint = dynamo_sidecar_common::HttpEndpoint::parse(&endpoint, "test").unwrap();
+        let endpoint =
+            dynamo_backend_common::transport::HttpEndpoint::parse(&endpoint, "test").unwrap();
         let client = crate::client::TritonClient::from_http(
             crate::http::HttpClient::connect(&endpoint, transport())
                 .await
