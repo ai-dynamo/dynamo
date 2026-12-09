@@ -279,6 +279,7 @@
 /scripts/                                                                                               @ai-dynamo/dynamo-ops-codeowners
 /deny.toml                                                                                              @ai-dynamo/dynamo-ops-codeowners
 /.gitignore                                                                                             @ai-dynamo/dynamo-ops-codeowners
+/.lfsconfig                                                                                             @ai-dynamo/dynamo-ops-codeowners
 /Cargo.lock                                                                                             @ai-dynamo/dynamo-ops-codeowners
 /Cargo.toml                                                                                             @ai-dynamo/dynamo-ops-codeowners
 /.coveragerc                                                                                            @ai-dynamo/dynamo-ops-codeowners
