@@ -1,14 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use dynamo_tokens::SequenceHash;
 
 #[derive(Debug)]
 struct Observed {
     context_tokens: AtomicUsize,
     /// 0 until a choice of the reply finishes, then 1, or 2 once one finished with a tool call.
     reply_end: AtomicU8,
+    /// Canonical KV block hashes materialized from streamed output tokens when the
+    /// classifier declares [`super::RequestInputs::OUTPUT_HASHES`]. Empty (no heap
+    /// allocation) otherwise.
+    output_sequence_hashes: Mutex<Vec<SequenceHash>>,
 }
 
 /// Lock-free access to what the host has observed for one request: its latest logical
@@ -32,6 +38,7 @@ impl RequestProgress {
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(0),
+            output_sequence_hashes: Mutex::new(Vec::new()),
         });
         (
             Self {
@@ -65,6 +72,19 @@ impl RequestProgress {
             reply_end => Some(reply_end == 2),
         }
     }
+
+    /// Canonical KV block hashes materialized from streamed output tokens (continuing the
+    /// prompt's [`super::ClassifyRequest::sequence_hashes`] chain).
+    ///
+    /// Populated only when the classifier declares [`super::RequestInputs::OUTPUT_HASHES`];
+    /// empty otherwise.
+    pub fn output_sequence_hashes(&self) -> Vec<SequenceHash> {
+        self.observed
+            .output_sequence_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 impl RequestProgressUpdater {
@@ -81,5 +101,14 @@ impl RequestProgressUpdater {
         self.observed
             .reply_end
             .fetch_max(1 + u8::from(tool_call), Ordering::Relaxed);
+    }
+
+    /// Append canonical KV block hashes materialized from streamed output tokens.
+    pub fn append_output_sequence_hashes(&self, hashes: impl IntoIterator<Item = SequenceHash>) {
+        self.observed
+            .output_sequence_hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(hashes);
     }
 }

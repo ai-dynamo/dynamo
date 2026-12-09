@@ -168,7 +168,6 @@ async fn complete(
             request_id: request_id.to_owned(),
             worker,
             context_tokens: Some(ISL),
-            cached_tokens: None,
         })
         .await;
 }

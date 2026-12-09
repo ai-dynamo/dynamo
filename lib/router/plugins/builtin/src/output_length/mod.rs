@@ -230,7 +230,6 @@ mod tests {
                 request_id: request_id.to_owned(),
                 worker: WORKER,
                 context_tokens,
-                cached_tokens: None,
             },
             now,
         );

@@ -256,29 +256,45 @@ pub type AbortCause = dyn Error + Send + Sync + 'static;
 /// plugin keying state by request id observes each lifecycle's `classify` and
 /// events in order and never receives a stale terminal event after the id's
 /// next `classify`.
-/// Phase of one engine scheduler iteration reported for a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkStepPhase {
-    Prefill,
-    Decode,
+/// Optional per-request inputs a [`RequestClassifier`] declares.
+///
+/// The host reads [`RequestClassifier::required_request_inputs`] once at install and
+/// collects only the declared inputs, so classifiers that leave them unset pay zero
+/// overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestInputs(u8);
+
+impl RequestInputs {
+    /// Request no optional per-request inputs.
+    pub const NONE: Self = Self(0);
+    /// Request canonical KV block hashes (`SequenceHash`) materialized from streamed output
+    /// tokens (continuing the prompt's [`ClassifyRequest::sequence_hashes`] chain), readable
+    /// from [`RequestProgress::output_sequence_hashes`].
+    pub const OUTPUT_HASHES: Self = Self(1 << 0);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
-/// One per-request work record emitted by an engine scheduler iteration.
-///
-/// Delivered only when the classifier opts in via [`RequestClassifier::wants_work_steps`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkStepEvent {
-    pub request_id: String,
-    pub worker: WorkerWithDpRank,
-    pub phase: WorkStepPhase,
-    /// Tokens scheduled in this iteration (`p`).
-    pub scheduled_tokens: usize,
-    /// Prefix tokens already computed/cached before this iteration (`d`).
-    pub computed_tokens: usize,
-    /// Whether the engine accepted the iteration's work (false if preempted/rejected).
-    pub accepted: bool,
-    /// Wall-clock duration of the engine iteration in nanoseconds (0 if unavailable).
-    pub wall_time_ns: u64,
+impl std::ops::BitOr for RequestInputs {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
 }
 
 #[derive(Debug)]
@@ -296,20 +312,11 @@ pub enum ClassifyEvent {
         request_id: String,
         worker: WorkerWithDpRank,
         context_tokens: Option<usize>,
-        /// Engine-reported prompt tokens served from prefix cache, when available.
-        cached_tokens: Option<usize>,
     },
     Aborted {
         request_id: String,
         worker: Option<WorkerWithDpRank>,
         error: Option<Arc<AbortCause>>,
-    },
-    /// Opt-in per-iteration engine work telemetry for an in-flight request.
-    WorkStep(WorkStepEvent),
-    /// Signals that one or more work-step batches from `worker` were dropped.
-    WorkStepGap {
-        worker: WorkerWithDpRank,
-        dropped: u64,
     },
 }
 
@@ -360,13 +367,12 @@ pub trait RequestClassifier: Send + 'static {
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
 
-    /// Opt-in capability flag for per-iteration engine work-step telemetry
-    /// ([`ClassifyEvent::WorkStep`] and [`ClassifyEvent::WorkStepGap`]).
+    /// Declare optional per-request inputs the host should capture for this classifier.
     ///
-    /// Read once at install. Defaults to `false` so deployments pay zero overhead
-    /// when the active classifier does not consume step-level engine telemetry.
-    fn wants_work_steps(&self) -> bool {
-        false
+    /// Read once at install. Defaults to [`RequestInputs::NONE`] so deployments pay zero
+    /// overhead when the active classifier does not request them.
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::NONE
     }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router

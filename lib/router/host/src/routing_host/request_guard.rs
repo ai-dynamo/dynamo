@@ -693,9 +693,14 @@ impl RequestGuard {
             )),
         });
         let approximate_lru = cleanup.approximate_lru.clone();
-        let output_hashes = approximate_lru
-            .as_ref()
-            .map(|_| CanonicalOutputTracker::new(request, block_size as u32, chooser.is_eagle()));
+        let wants_classifier_output_hashes =
+            cleanup.request_lifecycle.as_ref().is_some_and(|lifecycle| {
+                lifecycle
+                    .required_request_inputs()
+                    .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
+            });
+        let output_hashes = (approximate_lru.is_some() || wants_classifier_output_hashes)
+            .then(|| CanonicalOutputTracker::new(request, block_size as u32, chooser.is_eagle()));
         let mut output_blocks = OutputBlockTracker::new(
             track_output_blocks,
             isl_tokens,
@@ -807,6 +812,16 @@ impl RequestGuard {
         self.approximate_lru.is_some()
     }
 
+    pub(super) fn wants_output_hashes(&self) -> bool {
+        self.output_hashes.is_some()
+    }
+
+    pub(super) fn set_output_hashes_prompt_parent(&mut self, parent_hash: Option<u64>) {
+        if let Some(output_hashes) = self.output_hashes.as_mut() {
+            output_hashes.set_prompt_parent(parent_hash);
+        }
+    }
+
     pub(super) async fn acquire_approximate_lru(
         &mut self,
         hashes: RoutingDecisionHashes,
@@ -821,8 +836,18 @@ impl RequestGuard {
         };
         let mode = lease.acquire(hashes, private_blocks).await?;
         if mode != ApproximateAcquireMode::Lru {
-            self.output_hashes = None;
-            return Ok(());
+            let keep_for_classifier =
+                self.cleanup
+                    .request_lifecycle_mut()
+                    .is_some_and(|lifecycle| {
+                        lifecycle
+                            .required_request_inputs()
+                            .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
+                    });
+            if !keep_for_classifier {
+                self.output_hashes = None;
+                return Ok(());
+            }
         }
         if let Some(output_hashes) = self.output_hashes.as_mut() {
             output_hashes.set_prompt_parent(parent_hash);
@@ -865,19 +890,13 @@ impl RequestGuard {
         };
         lifecycle.responding();
         lifecycle.observe_output_tokens(new_tokens);
-        if let Some(usage) = item
+        if let Some(total_tokens) = item
             .data
             .as_ref()
             .and_then(|data| data.completion_usage.as_ref())
+            .map(|usage| usage.total_tokens as usize)
         {
-            lifecycle.observe_context_tokens(usage.total_tokens as usize);
-            if let Some(cached) = usage
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|details| details.cached_tokens)
-            {
-                lifecycle.observe_cached_tokens(cached as usize);
-            }
+            lifecycle.observe_context_tokens(total_tokens);
         }
     }
 
@@ -912,17 +931,28 @@ impl RequestGuard {
     }
 
     fn materialize_output_hashes(&mut self, item: &Annotated<LLMEngineOutput>) {
+        let Some(data) = item.data.as_ref() else {
+            return;
+        };
+        let Some(output_hashes) = self.output_hashes.as_mut() else {
+            return;
+        };
+        let branch_index = data.index.unwrap_or(0);
+        let Some(materialized) = output_hashes.observe(branch_index, &data.token_ids) else {
+            return;
+        };
+        if branch_index == 0
+            && let Some(lifecycle) = self.cleanup.request_lifecycle_mut()
+        {
+            lifecycle.observe_output_sequence_hashes(
+                materialized.blocks.iter().map(|block| block.sequence_hash),
+            );
+        }
         if self
             .cleanup
             .lifecycle()
             .is_some_and(RequestAttemptLease::is_active)
-            && let (Some(data), Some(output_hashes), Some(lease)) = (
-                item.data.as_ref(),
-                self.output_hashes.as_mut(),
-                self.approximate_lru.as_ref(),
-            )
-            && let Some(materialized) =
-                output_hashes.observe(data.index.unwrap_or(0), &data.token_ids)
+            && let Some(lease) = self.approximate_lru.as_ref()
             && let Err(error) = lease.materialize(
                 materialized.parent_hash,
                 materialized.blocks,
@@ -1435,5 +1465,44 @@ mod decode_progress_tests {
         assert_eq!(decode_progress_output_limit(&request, phase), Some(128));
         request.sampling_options.best_of = Some(2);
         assert_eq!(decode_progress_output_limit(&request, phase), None);
+    }
+
+    #[test]
+    fn canonical_output_tracker_extends_prompt_sequence_hashes() {
+        let block_size = 4u32;
+        let prompt: Vec<u32> = vec![10, 11, 12, 13, 14, 15];
+        let output: Vec<u32> = vec![16, 17, 18, 19, 20, 21, 22];
+
+        let mut prompt_hashes =
+            dynamo_kv_hashing::routing::TokensWithHashes::new(prompt.clone(), block_size);
+        let prompt_seq = prompt_hashes.get_or_compute_seq_hashes().to_vec();
+        assert_eq!(prompt_seq.len(), 1);
+
+        let mut combined = prompt.clone();
+        combined.extend_from_slice(&output);
+        let mut full_hashes =
+            dynamo_kv_hashing::routing::TokensWithHashes::new(combined, block_size);
+        let full_seq = full_hashes.get_or_compute_seq_hashes().to_vec();
+        assert_eq!(full_seq.len(), 3);
+        assert_eq!(full_seq[0], prompt_seq[0]);
+
+        let request = PreprocessedRequest::builder()
+            .model("test".to_string())
+            .token_ids(prompt)
+            .stop_conditions(Default::default())
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap();
+        let mut tracker = CanonicalOutputTracker::new(&request, block_size, false);
+        tracker.set_prompt_parent(prompt_seq.last().copied());
+
+        let mut emitted = Vec::new();
+        for &tok in &output {
+            if let Some(materialized) = tracker.observe(0, &[tok]) {
+                emitted.extend(materialized.blocks.iter().map(|b| b.sequence_hash));
+            }
+        }
+        assert_eq!(emitted, vec![full_seq[1], full_seq[2]]);
     }
 }
