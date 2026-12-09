@@ -297,8 +297,8 @@ Traces show which component handled a slow request but not where its time went i
 With NVTX annotations on, every Dynamo range for a request has a static stage name and carries a
 64-bit key derived from the request id in its NVTX payload. Each process also emits a
 `dynamo.request rid=<id>` identity mark that maps the key back to the request id, trace id, and
-`x-request-id`. You can capture each process under Nsight Systems (`nsys`), pick the request, and
-print one cross-process timeline with a TTFT breakdown. The request id is the same one that appears
+`x-request-id`. Capture each process under Nsight Systems (`nsys`), pick the request, and print
+one cross-process timeline with a TTFT breakdown. The request id is the same one that appears
 in the response `id` (`chatcmpl-<id>` or `cmpl-<id>`) and as `request_id` on OpenTelemetry spans.
 
 This covers Dynamo-controlled stages: frontend, routing, worker admission, handler, and response
@@ -313,13 +313,16 @@ them like logs before sharing them.
 <Steps toc={true}>
 <Step title="Launch each process under nsys" id="launch-under-nsys">
 
-Set `DYN_NVTX=1` and wrap every Dynamo process you want in the timeline, one report per process. Add
-`DYN_LIFECYCLE_TRACE_ENABLED=1` for the lifecycle stages and OTLP export to see the OpenTelemetry
-join (see [Inspect Traces and Exported Logs](#inspect-traces-and-exported-logs)):
+Set `DYN_NVTX=1` and wrap every Dynamo process you want in the timeline, one report per process.
+To include the lifecycle stages, set `DYN_LIFECYCLE_TRACE_ENABLED=1`. To join OpenTelemetry spans
+in the last step, turn on OTLP export and run the local trace stack (see
+[Inspect Traces and Exported Logs](#inspect-traces-and-exported-logs)):
 
 ```bash
 export DYN_NVTX=1
 export DYN_LIFECYCLE_TRACE_ENABLED=1
+# Optional, for the OpenTelemetry join in step 4 (--tempo):
+export OTEL_EXPORT_ENABLED=true
 
 nsys profile -t nvtx,osrt -o frontend --force-overwrite true \
   python3 -m dynamo.frontend --router-mode kv &
@@ -363,15 +366,16 @@ Any of these identifies the request later: the response `id` (`chatcmpl-<rid>`),
 request's identity mark, which is how the join tool resolves them.
 
 </Step>
-<Step title="Stop the processes" id="stop-processes">
+<Step title="Collect the reports" id="stop-processes">
 
-`nsys` writes each report when its process exits. Stop the processes with `SIGINT` (Ctrl+C or
-`kill -INT`) and wait for `frontend.nsys-rep`, `prefill.nsys-rep`, and `decode.nsys-rep` to appear.
+`nsys` writes each report when its process exits, or when the capture window closes if you used
+`--duration`. For a full-length capture, stop the processes with `SIGINT` (Ctrl+C or `kill -INT`).
+Either way, wait for `frontend.nsys-rep`, `prefill.nsys-rep`, and `decode.nsys-rep` to appear.
 
-If you export OpenTelemetry spans, wait a few seconds after the request finishes before stopping.
-The OTLP batch exporter sends spans every 5 seconds by default (`OTEL_BSP_SCHEDULE_DELAY`, in
-milliseconds), and the frontend's long-lived spans, such as `http-request`, can otherwise be lost at
-shutdown.
+If you export OpenTelemetry spans, wait a few seconds after the request finishes before stopping a
+full-length capture. The OTLP batch exporter sends spans every 5 seconds by default
+(`OTEL_BSP_SCHEDULE_DELAY`, in milliseconds), and the frontend's long-lived spans, such as
+`http-request`, can otherwise be lost at shutdown.
 
 </Step>
 <Step title="Print the request timeline" id="print-timeline">

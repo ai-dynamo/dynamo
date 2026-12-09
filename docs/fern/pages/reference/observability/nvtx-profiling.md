@@ -12,8 +12,8 @@ runtime and the Python components are annotated separately and share one runtime
 
 Every Dynamo range that belongs to a request carries a 64-bit key derived from the request id in
 its NVTX payload, and each process emits an identity mark that maps the key back to the request id,
-trace id, and `x-request-id`. You can start from a request that misbehaved, such as a time to first
-token (TTFT) spike, and find its frontend, routing, worker, and response-streaming ranges in each
+trace id, and `x-request-id`. Starting from a request that misbehaved, such as a Time To First
+Token (TTFT) spike, you can find its frontend, routing, worker, and response-streaming ranges in each
 process's report. For the step-by-step workflow, see
 [Follow One Request into Nsight Systems](../../cli/operations/observability.mdx#follow-one-request-into-nsight-systems).
 
@@ -132,10 +132,10 @@ dynamo.request rid=<rid>[ trace=<trace-id>][ xrid=<x-request-id>][ engine_rid=<e
   mirror emits one for `http-request` on the frontend and one for `handle_payload` on each worker.
   A handler range that carries attributes, such as `engine_rid`, emits another.
 
-Which attributes appear depends on whether a process has trace context. A process has trace context
-when OpenTelemetry export is on, or when it logs JSONL (`DYN_LOGGING_CONSOLE_FORMAT=jsonl`, or the
-legacy `DYN_LOGGING_JSONL=1`) with export off. With trace context and no export, Dynamo still
-generates trace ids locally but does not send them to a collector.
+Which attributes appear depends on whether the process has trace context. A process has trace
+context when OpenTelemetry export is on or when it logs JSONL (`DYN_LOGGING_CONSOLE_FORMAT=jsonl`, or
+the legacy `DYN_LOGGING_JSONL=1`). Without export, Dynamo still generates trace ids locally; it does
+not send them to a collector.
 
 | | Frontend identity mark | Worker identity mark |
 |---|---|---|
@@ -194,7 +194,7 @@ only when `DYN_LIFECYCLE_TRACE_ENABLED=1` is set on that process.
 | Stage | Kind | Covers |
 |---|---|---|
 | `http-request` | Mirrored span | The whole HTTP request; carries the frontend identity mark |
-| `request.lifecycle`*, `request.preprocessing`*, `response.streaming`* | Mirrored span | Lifecycle, preprocessing, and response-streaming phases |
+| `request.lifecycle`\*, `request.preprocessing`\*, `response.streaming`\* | Mirrored span | Lifecycle, preprocessing, and response-streaming phases |
 | `frontend.http.chat.handler` | Range | The `/v1/chat/completions` handler, until it returns the response or the stream |
 | `frontend.http.chat.validate` | Range | Request normalization and field validation, including `engine_lookup` |
 | `frontend.http.chat.engine_lookup` | Range | Resolving the model to an engine and its parsing options |
@@ -227,6 +227,9 @@ The `frontend.http.*` ranges and the `first_chunk` marker are newer than v1.7.0.
 
 ## Worker Stages
 
+Stages marked with an asterisk appear only when `DYN_LIFECYCLE_TRACE_ENABLED=1` is set on both
+the frontend and the worker, and only for workers registered through the Python bindings.
+
 | Stage | Kind | Covers |
 |---|---|---|
 | `handle_payload` | Mirrored span | The worker-side request span; carries the worker identity mark |
@@ -235,8 +238,8 @@ The `frontend.http.*` ranges and the `first_chunk` marker are newer than v1.7.0.
 | `worker.ingress.open_response_stream` | Range | Opening the response stream back to the frontend |
 | `worker.ingress.generate` | Range | Dispatching the request into the engine. For a Python worker, this is the call that builds the response generator, not token generation. |
 | `worker.admission_gate.wait` | Range | Time the request queued in the backend admission gate. Only when admission control is on, which an engine request limit (`DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT` or `--engine-request-limit`) turns on. |
-| `worker.admission`*, `request.dispatch`* | Mirrored span | Worker lifecycle phases |
-| `worker.operation.<role>`*, `response.streaming.<role>`* | Mirrored span | Worker lifecycle phases. `<role>` is `prefill`, `decode`, or `encode`. An aggregated worker emits `worker.operation` and `response.streaming.worker`. |
+| `worker.admission`\*, `request.dispatch`\* | Mirrored span | Worker lifecycle phases |
+| `worker.operation.<role>`\*, `response.streaming.<role>`\* | Mirrored span | Worker lifecycle phases. `<role>` is `prefill`, `decode`, or `encode`. An aggregated worker emits `worker.operation` and `response.streaming.worker`. |
 | `pybridge.invoke_generator` | Range | Acquiring the GIL, building the Python request, and calling the handler's `generate`; ends before the generator is first advanced |
 | `worker.handler.prepare:<role>` | Range | From handler entry to the engine generate call |
 | `worker.engine.first_output:<role>` | Range | From the engine generate call to the engine's first output, or to handler exit if there is none |
@@ -248,13 +251,11 @@ The `frontend.http.*` ranges and the `first_chunk` marker are newer than v1.7.0.
 | `worker.egress.publish` | Range | Writing the chunk to the frontend |
 
 The handler ranges are emitted by the vLLM, SGLang, and TensorRT-LLM handlers; their `<role>` is
-`prefill`, `decode`, or `aggregated`, and TensorRT-LLM encode workers use `encode`. The worker
-lifecycle stages need `DYN_LIFECYCLE_TRACE_ENABLED=1` on both the frontend and the worker, and appear
-only for workers registered through the Python bindings. The `dynamo.mocker` worker emits `handle_payload` and the
-`worker.ingress.*` and `worker.egress.*` stages, plus `worker.admission_gate.wait` when admission
-control is on.
+`prefill`, `decode`, or `aggregated`, and TensorRT-LLM encode workers use `encode`. The
+`dynamo.mocker` worker emits `handle_payload` and the `worker.ingress.*` and `worker.egress.*`
+stages, plus `worker.admission_gate.wait` when admission control is on.
 
-Two instantaneous markers:
+The worker also emits two instantaneous markers:
 
 - `worker.ingress.prologue_sent` marks the point the worker acknowledges the response stream to the
   frontend. It is emitted only when that send succeeds, so a request that progressed without it
@@ -320,7 +321,7 @@ To query a report yourself, export it:
 nsys export --type sqlite --output decode.sqlite decode.nsys-rep
 ```
 
-Facts you need:
+What the queries rely on:
 
 - **Table and columns.** Request events are in `NVTX_EVENTS`. The stage is in `text` and the request
   key is in `uint64Value`. Event types: `34` mark, `59` push/pop range, `60` start/end range.
@@ -367,7 +368,7 @@ sqlite3 decode.sqlite "
          OR instr(text, 'dynamo.request rid=6f1c2b0e-4a57-4c0c-9b3f-0d5e8a1b7c42 ') = 1);"
 ```
 
-You can also compute the key directly with `rid_key` above, which does not need the identity mark.
+To skip the identity mark, compute the key from the request id with `rid_key` above.
 
 **Every event for a key**, ordered by absolute start time:
 
@@ -393,8 +394,7 @@ Annotation is cheap when `DYN_NVTX` is unset and costs measurable CPU time when 
 Treat the figures as estimates on other hardware. The frontend emits about two ranges per streamed
 token (`detokenize` and `sse_chunk`). The worker emits three per chunk (`worker.egress.chunk` and its
 `encode` and `publish` parts), plus two `pybridge.*` ranges on a Python worker. At high token rates,
-the profiler shows up in CPU time.
-Keep profiled runs out of measured benchmarks.
+the profiler shows up in CPU time. Keep profiled runs out of measured benchmarks.
 
 At high token rates, `nsys` also writes raw trace data to `/tmp` at several times the size of the
 final report. In one run at 4096 concurrent streams, a full-length capture buffered about 25 GB in
