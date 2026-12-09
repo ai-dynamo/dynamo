@@ -2731,6 +2731,8 @@ impl ChoiceState {
         self.message_boundaries.push(boundary);
         match delta {
             UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd => {}
+            // OpenAI cannot retract emitted fragments; keep their incomplete-call evidence.
+            UnifiedParserEvent::ToolCallAbandoned { .. } => {}
             UnifiedParserEvent::Text(text) => {
                 choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
             }
