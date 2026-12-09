@@ -5,6 +5,7 @@ package controller
 
 import (
 	"bytes"
+	"maps"
 	"testing"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -173,13 +174,19 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 		t.Log("Recreate the DGD under the same name before garbage collection removes the earlier DGD's Secret")
 		leftover := before.DeepCopy()
 		leftover.ResourceVersion = ""
+		persisted := &v1beta1.DynamoGraphDeployment{}
+		require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(original), persisted))
+		require.Equal(t, string(original.UID), persisted.Annotations[mpiSSHKeyCreatedAnnotation])
 		recreated := newMPISSHTestDGD("team-a", "graph", "uid-recreated", mpiSSHTestOriginVersion)
+		recreated.Annotations = maps.Clone(persisted.Annotations)
 		reconciler = newMPISSHTestReconciler(t, recreated, leftover)
 		reconcileMPISSHTestDGD(t, reconciler, recreated)
 
 		t.Log("The recreated DGD mounts a different Secret and key pair that it controls")
 		after := mountedMPISSHSecret(t, reconciler.Client, recreated)
 		require.NotEqual(t, before.Name, after.Name)
+		require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(recreated), persisted))
+		require.Equal(t, string(recreated.UID), persisted.Annotations[mpiSSHKeyCreatedAnnotation])
 		preserved := &corev1.Secret{}
 		require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(leftover), preserved))
 		require.Equal(t, before.Data, preserved.Data)
@@ -263,9 +270,9 @@ func TestDGDMPISSHSecretForAuthoredVolume(t *testing.T) {
 				case "volume":
 					pod.Volumes = []corev1.Volume{{Name: "ssh", Secret: &corev1.SecretVolumeSource{SecretName: mpiSSHTestSecretName, Items: []corev1.KeyToPath{{Key: "known_hosts", Path: "known_hosts"}}}}}
 				case "env":
-					pod.Containers[0].Env = []corev1.EnvVar{{Name: "MPI_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: mpiSSHTestSecretName}, Key: "private.key"}}}}
+					pod.Containers[0].Env = []corev1.EnvVar{{Name: "MPI_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Name: mpiSSHTestSecretName, Key: "private.key"}}}}
 				case "envFrom":
-					pod.Containers[0].EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: mpiSSHTestSecretName}}}}
+					pod.Containers[0].EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{Name: mpiSSHTestSecretName}}}
 				}
 				before := dgd.Spec.DeepCopy()
 				reconciler := newMPISSHTestReconciler(t, dgd)
@@ -287,10 +294,10 @@ func TestDGDMPISSHSecretDeletionRequiresDGDRecreation(t *testing.T) {
 	reconciler := newMPISSHTestReconciler(t, dgd)
 	sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
 	require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
-	require.Equal(t, "true", dgd.Annotations[mpiSSHKeyCreatedAnnotation])
+	require.Equal(t, string(dgd.UID), dgd.Annotations[mpiSSHKeyCreatedAnnotation])
 	persisted := &v1beta1.DynamoGraphDeployment{}
 	require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(dgd), persisted))
-	require.Equal(t, "true", persisted.Annotations[mpiSSHKeyCreatedAnnotation])
+	require.Equal(t, string(dgd.UID), persisted.Annotations[mpiSSHKeyCreatedAnnotation])
 
 	t.Log("Delete the key and refuse to publish a replacement under the same name")
 	identity := &corev1.Secret{}

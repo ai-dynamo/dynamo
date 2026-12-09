@@ -88,11 +88,11 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 	}
 
 	// Record provisioning before any workload is rendered so a lost key is never replaced by name.
-	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] == "" {
+	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] != string(dgd.UID) {
 		if dgd.Annotations == nil {
 			dgd.Annotations = make(map[string]string)
 		}
-		dgd.Annotations[mpiSSHKeyCreatedAnnotation] = "true"
+		dgd.Annotations[mpiSSHKeyCreatedAnnotation] = string(dgd.UID)
 		return r.client.Update(ctx, dgd)
 	}
 	return nil
@@ -188,7 +188,7 @@ func (r *dgdSSHKeysReconciler) ensureDGDSecret(ctx context.Context, dgd *nvidiac
 		return err
 	}
 
-	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] != "" {
+	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] == string(dgd.UID) {
 		return fmt.Errorf("MPI SSH key %s is missing; recreate the DGD to provision a new key", key)
 	}
 
