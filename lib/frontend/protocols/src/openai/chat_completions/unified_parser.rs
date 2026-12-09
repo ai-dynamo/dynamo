@@ -4777,6 +4777,49 @@ where
                     // starting at `Response`, not the outer request-level `prefill` —
                     // see the `Vacant` arm below and the field doc on `ChoiceRecord`.
                     record.detoured = true;
+                    let has_parsed_tool_calls = original
+                        .delta
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty());
+                    let has_buffered_native_kimi_call = states
+                        .get(&original.index)
+                        .is_some_and(|state| !state.pending_kimi_native_tool_calls.is_empty());
+                    // Buffered Kimi calls have not reserved public indices yet; flush them before
+                    // allocating indices for already-parsed calls in the detour.
+                    if has_parsed_tool_calls
+                        && has_buffered_native_kimi_call
+                        && let Some(mut state) = states.remove(&original.index)
+                    {
+                        let deltas = state.finish_for_terminal(original.finish_reason, false);
+                        if let Some(error) = state.parse_error.take() {
+                            yield Annotated::from_error(error.to_string());
+                            return;
+                        }
+                        let flushed = state.choices_for(
+                            &empty_choice(original.index),
+                            deltas,
+                            true,
+                            None,
+                        );
+                        for output in stream_chunks_for_choices(&state, record, flushed) {
+                            match output {
+                                FinishedStreamChunk::Error(error) => {
+                                    yield Annotated::from_error(error.to_string());
+                                    return;
+                                }
+                                FinishedStreamChunk::Source(response) => {
+                                    deferred_qwen_responses.push((emitted.len(), response));
+                                }
+                                FinishedStreamChunk::Boundary(choice, boundary) => {
+                                    phase_boundaries.insert(emitted.len(), boundary);
+                                    emitted.push(choice);
+                                }
+                                FinishedStreamChunk::Choice(choice) => emitted.push(choice),
+                            }
+                        }
+                        record.remember_state(&state);
+                    }
                     if let Some(state) = states.get(&original.index) {
                         record.remember_state(state);
                     }
@@ -10277,6 +10320,80 @@ pub(crate) mod tests {
                 .and_then(|function| function.name.as_deref()),
             None
         );
+
+        let kimi_call = concat!(
+            "<|open|>tools<|sep|>",
+            "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo naïve",
+            "<|close|>argument<|sep|><|close|>call<|sep|>",
+        );
+        let mut kimi_collisions = Vec::new();
+        for streaming in [false, true] {
+            for split in (0..=kimi_call.len()).filter(|split| kimi_call.is_char_boundary(*split)) {
+                let mut parsed_call = chunk("", false);
+                let choice = &mut parsed_call.data.as_mut().unwrap().inner.choices[0];
+                choice.delta.content = None;
+                choice.delta.tool_calls = Some(vec![ChatCompletionMessageToolCallChunk {
+                    custom: None,
+                    index: 0,
+                    id: Some("parsed-call".to_string()),
+                    r#type: Some(FunctionType::Function),
+                    function: Some(FunctionCallStream {
+                        name: Some("upstream".to_string()),
+                        arguments: Some("{}".to_string()),
+                    }),
+                }]);
+
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([
+                        chunk(&kimi_call[..split], false),
+                        chunk(&kimi_call[split..], false),
+                        parsed_call,
+                    ]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let calls: Vec<_> = collect_choices(&responses)
+                    .iter()
+                    .filter_map(|choice| choice.delta.tool_calls.as_ref())
+                    .flatten()
+                    .collect();
+                let native_call = calls
+                    .iter()
+                    .find(|call| {
+                        call.function
+                            .as_ref()
+                            .and_then(|function| function.name.as_deref())
+                            == Some("bash")
+                    })
+                    .expect("buffered native Kimi call must be flushed at the parsed detour");
+                let parsed_call = calls
+                    .iter()
+                    .find(|call| {
+                        call.function
+                            .as_ref()
+                            .and_then(|function| function.name.as_deref())
+                            == Some("upstream")
+                    })
+                    .expect("already-parsed tool call must be preserved");
+                if native_call.index != 0 || parsed_call.index != 1 {
+                    kimi_collisions.push(format!(
+                        "streaming={streaming}, split={split}, native={}, parsed={}",
+                        native_call.index, parsed_call.index
+                    ));
+                }
+            }
+        }
+        assert!(
+            kimi_collisions.is_empty(),
+            "Kimi detour call index collisions: {kimi_collisions:?}"
+        );
     }
 
     #[tokio::test]
@@ -14441,6 +14558,7 @@ pub(crate) mod tests {
                         ArgumentFraming::default(),
                     )
                     .unwrap();
+                    adapter.stream_kimi_native_tool_calls = false;
                     let mut library = Vec::new();
                     let mut wire = Vec::new();
                     let mut start = 0;
@@ -14658,6 +14776,9 @@ pub(crate) mod tests {
                 ArgumentFraming::default(),
             )
             .unwrap();
+            if family == KIMI_K3_UNIFIED_FAMILY {
+                state.stream_kimi_native_tool_calls = require_early;
+            }
             let events = state.push(&input[..stop]);
             let early = state.choices_for(&empty_choice(0), events, true, None);
             if require_early {

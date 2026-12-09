@@ -713,15 +713,45 @@ async fn kimi_k3_http_streams_text_then_completes_long_call_only_after_close() {
         visible_text,
         "assistant text did not stream before the call closed"
     );
+    let pre_close_drain = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+        while let Some(bytes) = source.next().await {
+            pending.extend_from_slice(&bytes.unwrap());
+            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                let line = String::from_utf8(pending.drain(..=end).collect()).unwrap();
+                body.push_str(&line);
+                read_replay_delta(&line, &mut names, &mut arguments, &mut ids, &mut finishes);
+            }
+        }
+    })
+    .await;
+    assert!(
+        pre_close_drain.is_err(),
+        "response stream ended while the replay backend was still paused"
+    );
+    let mut pre_close_line_started = pending.iter().any(|byte| !byte.is_ascii_whitespace());
+    assert!(
+        !String::from_utf8_lossy(&pending).contains("\"tool_calls\""),
+        "tool-call SSE fragment arrived before call close"
+    );
     assert!(names.is_empty());
-    assert!(arguments.is_empty());
-    assert!(ids.is_empty());
+    assert!(
+        arguments.is_empty(),
+        "tool arguments arrived before call close"
+    );
+    assert!(ids.is_empty(), "tool call ID arrived before call close");
     release.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(bytes) = source.next().await {
             pending.extend_from_slice(&bytes.unwrap());
             while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
                 let line = String::from_utf8(pending.drain(..=end).collect()).unwrap();
+                if pre_close_line_started {
+                    assert!(
+                        !line.contains("\"tool_calls\""),
+                        "tool-call SSE line started before call close"
+                    );
+                    pre_close_line_started = false;
+                }
                 body.push_str(&line);
                 read_replay_delta(&line, &mut names, &mut arguments, &mut ids, &mut finishes);
             }
