@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::{
-    EngineHost, EngineParameters, EnginePluginRegistry, EngineProviderError,
+    EngineCategory, EngineHost, EngineParameters, EnginePluginRegistry, EngineProviderError,
 };
 use dynamo_engine_plugins::{
     default_registry, engine_plugin_registry, install_engine_plugin_registry,
@@ -26,6 +26,7 @@ fn the_first_installed_registry_is_the_one_every_caller_gets() {
     registry
         .register(
             "catalog-engine",
+            EngineCategory::Llm,
             &[EngineHost::Direct],
             Arc::new(|_: &EngineParameters| {
                 Err(EngineProviderError::new("not built in this test"))

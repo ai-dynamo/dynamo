@@ -735,6 +735,21 @@ impl EntrypointArgs {
             ));
         }
 
+        let direct_router_mode: dynamo_runtime::pipeline::RouterMode = router_config
+            .as_ref()
+            .map(|rc| rc.router_mode.clone().into())
+            .unwrap_or(dynamo_runtime::pipeline::RouterMode::RoundRobin);
+        let direct = direct_backend
+            .map(|backend| {
+                let backend = resolve_direct_backend(&backend, direct_router_mode)
+                    .map_err(PyValueError::new_err)?;
+                Ok::<_, PyErr>(DirectEngines {
+                    backend,
+                    urls: engine_urls.unwrap_or_default(),
+                })
+            })
+            .transpose()?;
+
         Ok(EntrypointArgs {
             engine_type,
             model_path,
@@ -767,16 +782,7 @@ impl EntrypointArgs {
             migration_max_seq_len,
             chat_engine_factory,
             ais_perf_config,
-            direct: direct_backend
-                .map(|backend| {
-                    let backend =
-                        resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
-                    Ok::<_, PyErr>(DirectEngines {
-                        backend,
-                        urls: engine_urls.unwrap_or_default(),
-                    })
-                })
-                .transpose()?,
+            direct,
         })
     }
 }
@@ -973,25 +979,67 @@ pub(crate) fn linked_engine_plugins(
 
 /// What `--direct-backend` names: the policy-scheduler pool, or the factory of an engine type
 /// from the engine plugins linked into this build. An unknown type is refused with the linked
-/// types and `policy-scheduler`, and one that does not list the direct host with the hosts it
-/// supports. [`EntrypointArgs`] resolves it when it is built, before `make_engine` runs.
-fn resolve_direct_backend(backend: &str) -> Result<DirectBackend, String> {
+/// types and `policy-scheduler`, one that does not list the direct host with the hosts it
+/// supports, and an action engine with a router mode actions cannot use. [`EntrypointArgs`]
+/// resolves it when it is built, before `make_engine` runs.
+fn resolve_direct_backend(
+    backend: &str,
+    router_mode: dynamo_runtime::pipeline::RouterMode,
+) -> Result<DirectBackend, String> {
     if backend == POLICY_SCHEDULER {
+        if !router_mode.supports_actions() {
+            return Err(format!(
+                "--direct-backend {backend:?} supports --router-mode round-robin, random, or least-loaded; got {}",
+                router_mode.telemetry_label()
+            ));
+        }
         return Ok(DirectBackend::PolicyScheduler);
     }
-    dynamo_engine_plugins::engine_plugin_registry()
+    resolve_direct_plugin_from(
+        dynamo_engine_plugins::engine_plugin_registry(),
+        backend,
+        router_mode,
+    )
+    .map(DirectBackend::Plugin)
+    .map_err(|error| match error {
+        DirectPluginError::UnknownType { name, available } => format!(
+            "--direct-backend: unknown engine type {name:?}; available: {available}, {POLICY_SCHEDULER}"
+        ),
+        DirectPluginError::Message(message) => message,
+    })
+}
+
+enum DirectPluginError {
+    UnknownType { name: String, available: String },
+    Message(String),
+}
+
+fn resolve_direct_plugin_from(
+    registry: &plugins::EnginePluginRegistry,
+    backend: &str,
+    router_mode: dynamo_runtime::pipeline::RouterMode,
+) -> Result<plugins::EngineFactory, DirectPluginError> {
+    let factory = registry
         .resolve(
             plugins::EngineHost::Direct,
             backend,
             &EngineParameters::empty(),
         )
-        .map(DirectBackend::Plugin)
         .map_err(|error| match error {
-            plugins::EnginePluginRegistryError::UnknownType { name, available } => format!(
-                "--direct-backend: unknown engine type {name:?}; available: {available}, {POLICY_SCHEDULER}"
-            ),
-            other => format!("--direct-backend: {other}"),
-        })
+            plugins::EnginePluginRegistryError::UnknownType { name, available } => {
+                DirectPluginError::UnknownType { name, available }
+            }
+            other => DirectPluginError::Message(format!("--direct-backend: {other}")),
+        })?;
+    if registry.kind(backend) == Some(plugins::EngineCategory::Action)
+        && !router_mode.supports_actions()
+    {
+        return Err(DirectPluginError::Message(format!(
+            "--direct-backend {backend:?} supports --router-mode round-robin, random, or least-loaded; got {}",
+            router_mode.telemetry_label()
+        )));
+    }
+    Ok(factory)
 }
 
 /// The namespace direct engines register in: the one this frontend's model
@@ -1188,6 +1236,8 @@ where
 
 #[cfg(test)]
 mod direct_engine_tests {
+    use futures::FutureExt;
+
     use super::*;
 
     #[test]
@@ -1202,21 +1252,72 @@ mod direct_engine_tests {
 
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
+        let rr = dynamo_runtime::pipeline::RouterMode::RoundRobin;
         assert!(matches!(
-            resolve_direct_backend("sglang"),
+            resolve_direct_backend("sglang", rr),
             Ok(DirectBackend::Plugin(_))
         ));
         assert!(matches!(
-            resolve_direct_backend("policy-scheduler"),
+            resolve_direct_backend("policy-scheduler", rr),
             Ok(DirectBackend::PolicyScheduler)
         ));
-        let Err(error) = resolve_direct_backend("toy") else {
+        assert!(matches!(
+            resolve_direct_backend(
+                "policy-scheduler",
+                dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+            ),
+            Ok(DirectBackend::PolicyScheduler)
+        ));
+        let Err(error) = resolve_direct_backend("toy", rr) else {
             panic!("an engine type that is not linked must not resolve");
         };
         assert_eq!(
             error,
             r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
         );
+    }
+
+    #[test]
+    fn an_action_plugin_rejects_unsupported_router_modes_at_startup() {
+        let mut registry = plugins::EnginePluginRegistry::default();
+        registry
+            .register(
+                "robot",
+                plugins::EngineCategory::Action,
+                &[plugins::EngineHost::Direct],
+                Arc::new(|_: &EngineParameters| {
+                    let factory: plugins::EngineFactory = Arc::new(|_| {
+                        futures::future::ready(Err(dynamo_backend_common::error::invalid_argument(
+                            "unused",
+                        )))
+                        .boxed()
+                    });
+                    Ok(factory)
+                }),
+            )
+            .unwrap();
+        for mode in [
+            dynamo_runtime::pipeline::RouterMode::RoundRobin,
+            dynamo_runtime::pipeline::RouterMode::Random,
+            dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+        ] {
+            assert!(resolve_direct_plugin_from(&registry, "robot", mode).is_ok());
+        }
+        for mode in [
+            dynamo_runtime::pipeline::RouterMode::KV,
+            dynamo_runtime::pipeline::RouterMode::Direct,
+            dynamo_runtime::pipeline::RouterMode::DeviceAwareWeighted,
+        ] {
+            let Err(DirectPluginError::Message(message)) =
+                resolve_direct_plugin_from(&registry, "robot", mode)
+            else {
+                panic!("action plugin must reject {mode:?}");
+            };
+            assert!(
+                message.contains("round-robin, random, or least-loaded"),
+                "{message}"
+            );
+        }
     }
 
     /// A catalog that registers the engine type `name` for the direct host.
@@ -1227,6 +1328,7 @@ mod direct_engine_tests {
         move |registry| {
             registry.register(
                 name,
+                plugins::EngineCategory::Llm,
                 &[plugins::EngineHost::Direct],
                 Arc::new(|_: &EngineParameters| {
                     Err(plugins::EngineProviderError::new("not built in this test"))

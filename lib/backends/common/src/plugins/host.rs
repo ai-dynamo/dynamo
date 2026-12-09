@@ -42,7 +42,12 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
         name: &str,
         parameters: &EngineParameters,
     ) -> Result<EngineFactory, EnginePluginRegistryError> {
-        let Some(Registered { hosts, provider }) = self.engines.get(name) else {
+        let Some(Registered {
+            kind,
+            hosts,
+            provider,
+        }) = self.engines.get(name)
+        else {
             return Err(EnginePluginRegistryError::UnknownType {
                 name: name.to_string(),
                 available: if self.engines.is_empty() {
@@ -63,10 +68,27 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
                     .join(", "),
             });
         }
-        provider(parameters).map_err(|source| EnginePluginRegistryError::Provider {
-            engine_type: name.to_string(),
+        let declared_kind = *kind;
+        let engine_type = name.to_string();
+        let inner = provider(parameters).map_err(|source| EnginePluginRegistryError::Provider {
+            engine_type: engine_type.clone(),
             source,
-        })
+        })?;
+        Ok(Arc::new(move |target| {
+            let inner = inner.clone();
+            let engine_type = engine_type.clone();
+            async move {
+                let (built, config) = inner(target).await?;
+                let actual = built.category();
+                if actual != declared_kind {
+                    return Err(crate::error::invalid_argument(format!(
+                        "engine type {engine_type:?} declared {declared_kind}, but built {actual}"
+                    )));
+                }
+                Ok((built, config))
+            }
+            .boxed()
+        }))
     }
 }
 

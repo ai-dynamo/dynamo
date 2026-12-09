@@ -54,7 +54,7 @@ use thiserror::Error;
 // What a plugin's factory builds and returns.
 pub use crate::engine::{LLMEngine, RawEngine};
 pub use crate::error::{BackendError, DynamoError, ErrorType};
-pub use crate::worker::{EngineKind, WorkerConfig};
+pub use crate::worker::{EngineCategory, EngineKind, WorkerConfig};
 
 /// How the engine a plugin builds is hosted. A plugin usually builds the same engine for both;
 /// the host tells it which so it can adjust what depends on the process it runs in, such as the
@@ -188,6 +188,12 @@ pub enum EnginePluginRegistryError {
     Duplicate { name: String },
     #[error("engine type {name:?} must support at least one host")]
     NoHosts { name: String },
+    #[error("engine type {name:?} ({kind}) cannot be registered for {host} mode")]
+    IncompatibleHost {
+        name: String,
+        kind: EngineCategory,
+        host: EngineHost,
+    },
     #[error("unknown engine type {name:?}; available: {available}")]
     UnknownType { name: String, available: String },
     #[error(
@@ -214,17 +220,32 @@ pub struct EnginePluginRegistry {
 
 #[derive(Clone)]
 struct Registered {
+    kind: EngineCategory,
     hosts: Vec<EngineHost>,
     provider: EngineProvider,
 }
 
+fn host_supports_kind(host: EngineHost, kind: EngineCategory) -> bool {
+    matches!(
+        (host, kind),
+        (
+            EngineHost::Direct,
+            EngineCategory::Llm | EngineCategory::Action
+        ) | (
+            EngineHost::Sidecar,
+            EngineCategory::Llm | EngineCategory::Raw
+        )
+    )
+}
+
 impl EnginePluginRegistry {
-    /// Register an engine type and the hosts it supports. List [`EngineHost::Direct`] only once
-    /// the engine's direct mode is built and tested. A host listed twice counts once. A name
-    /// that is already registered fails rather than replacing it.
+    /// Register an engine type, its category, and the hosts it supports. List [`EngineHost::Direct`]
+    /// only once the engine's direct mode is built and tested. A host listed twice counts once. A
+    /// name that is already registered fails rather than replacing it.
     pub fn register(
         &mut self,
         name: impl Into<String>,
+        kind: EngineCategory,
         hosts: &[EngineHost],
         provider: EngineProvider,
     ) -> Result<(), EnginePluginRegistryError> {
@@ -239,14 +260,18 @@ impl EnginePluginRegistry {
             return Err(EnginePluginRegistryError::Duplicate { name });
         }
         let mut supported = Vec::with_capacity(hosts.len());
-        for host in hosts {
-            if !supported.contains(host) {
-                supported.push(*host);
+        for &host in hosts {
+            if !host_supports_kind(host, kind) {
+                return Err(EnginePluginRegistryError::IncompatibleHost { name, kind, host });
+            }
+            if !supported.contains(&host) {
+                supported.push(host);
             }
         }
         self.engines.insert(
             name,
             Registered {
+                kind,
                 hosts: supported,
                 provider,
             },
@@ -257,6 +282,11 @@ impl EnginePluginRegistry {
     /// The registered engine types, in name order.
     pub fn engine_types(&self) -> impl Iterator<Item = &str> {
         self.engines.keys().map(String::as_str)
+    }
+
+    /// The category the engine type `name` declared, if it is registered.
+    pub fn kind(&self, name: &str) -> Option<EngineCategory> {
+        self.engines.get(name).map(|engine| engine.kind)
     }
 
     /// The hosts the engine type `name` supports, if it is registered.
@@ -288,21 +318,68 @@ mod tests {
     fn registration_rejects_an_empty_or_repeated_name() {
         let mut registry = EnginePluginRegistry::default();
         assert!(matches!(
-            registry.register("", BOTH, provider()),
+            registry.register("", EngineCategory::Llm, BOTH, provider()),
             Err(EnginePluginRegistryError::EmptyName)
         ));
-        registry.register("echo", BOTH, provider()).unwrap();
+        registry
+            .register("echo", EngineCategory::Llm, BOTH, provider())
+            .unwrap();
+        assert_eq!(registry.kind("echo"), Some(EngineCategory::Llm));
         assert!(matches!(
-            registry.register("echo", BOTH, provider()),
+            registry.register("echo", EngineCategory::Llm, BOTH, provider()),
             Err(EnginePluginRegistryError::Duplicate { name }) if name == "echo"
         ));
     }
 
     #[test]
+    fn registration_rejects_incompatible_kind_and_host() {
+        let mut registry = EnginePluginRegistry::default();
+        assert!(matches!(
+            registry.register(
+                "raw-direct",
+                EngineCategory::Raw,
+                &[EngineHost::Direct],
+                provider(),
+            ),
+            Err(EnginePluginRegistryError::IncompatibleHost {
+                kind: EngineCategory::Raw,
+                host: EngineHost::Direct,
+                ..
+            })
+        ));
+        assert!(matches!(
+            registry.register(
+                "action-sidecar",
+                EngineCategory::Action,
+                &[EngineHost::Sidecar],
+                provider(),
+            ),
+            Err(EnginePluginRegistryError::IncompatibleHost {
+                kind: EngineCategory::Action,
+                host: EngineHost::Sidecar,
+                ..
+            })
+        ));
+        registry
+            .register(
+                "action-direct",
+                EngineCategory::Action,
+                &[EngineHost::Direct],
+                provider(),
+            )
+            .unwrap();
+        assert_eq!(registry.kind("action-direct"), Some(EngineCategory::Action));
+    }
+
+    #[test]
     fn an_unknown_engine_type_lists_the_registered_ones() {
         let mut registry = EnginePluginRegistry::default();
-        registry.register("b", BOTH, provider()).unwrap();
-        registry.register("a", BOTH, provider()).unwrap();
+        registry
+            .register("b", EngineCategory::Llm, BOTH, provider())
+            .unwrap();
+        registry
+            .register("a", EngineCategory::Llm, BOTH, provider())
+            .unwrap();
         let Err(error) = registry.resolve(EngineHost::Direct, "c", &EngineParameters::empty())
         else {
             panic!("an unregistered engine type must not resolve");
@@ -329,7 +406,9 @@ mod tests {
     #[test]
     fn a_provider_rejects_parameters_at_resolution() {
         let mut registry = EnginePluginRegistry::default();
-        registry.register("echo", BOTH, provider()).unwrap();
+        registry
+            .register("echo", EngineCategory::Llm, BOTH, provider())
+            .unwrap();
         assert!(
             registry
                 .resolve(EngineHost::Direct, "echo", &EngineParameters::empty())
@@ -349,10 +428,15 @@ mod tests {
     fn a_host_resolves_only_an_engine_type_that_supports_it() {
         let mut registry = EnginePluginRegistry::default();
         registry
-            .register("sidecar-only", &[EngineHost::Sidecar], provider())
+            .register(
+                "sidecar-only",
+                EngineCategory::Llm,
+                &[EngineHost::Sidecar],
+                provider(),
+            )
             .unwrap();
         assert!(matches!(
-            registry.register("nowhere", &[], provider()),
+            registry.register("nowhere", EngineCategory::Llm, &[], provider()),
             Err(EnginePluginRegistryError::NoHosts { .. })
         ));
         let parameters = EngineParameters::empty();
@@ -374,7 +458,9 @@ mod tests {
     fn a_host_listed_twice_is_supported_once() {
         let mut registry = EnginePluginRegistry::default();
         let hosts = [EngineHost::Sidecar, EngineHost::Sidecar];
-        registry.register("echo", &hosts, provider()).unwrap();
+        registry
+            .register("echo", EngineCategory::Llm, &hosts, provider())
+            .unwrap();
         assert_eq!(registry.hosts("echo"), Some(&[EngineHost::Sidecar][..]));
         let Err(error) = registry.resolve(EngineHost::Direct, "echo", &EngineParameters::empty())
         else {

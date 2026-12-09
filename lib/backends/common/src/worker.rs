@@ -298,6 +298,25 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
+/// The kind of engine a plugin builds, known before its factory runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EngineCategory {
+    Llm,
+    Raw,
+    Action,
+}
+
+impl std::fmt::Display for EngineCategory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            EngineCategory::Llm => "llm",
+            EngineCategory::Raw => "raw",
+            EngineCategory::Action => "action",
+        })
+    }
+}
+
 /// An engine a host drives, tagged by request modality: the sidecar [`Worker`]
 /// or the direct-mode host in [`crate::direct`]. The variants share the
 /// lifecycle (driven via the forwarders below); they differ in the adapter
@@ -316,6 +335,14 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
+    /// The category of this engine instance.
+    pub fn category(&self) -> EngineCategory {
+        match self {
+            EngineKind::Llm(_) => EngineCategory::Llm,
+            EngineKind::Raw(_) => EngineCategory::Raw,
+            EngineKind::Action(_) => EngineCategory::Action,
+        }
+    }
     pub(crate) async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.start(worker_id).await,

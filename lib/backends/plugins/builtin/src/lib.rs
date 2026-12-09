@@ -47,7 +47,7 @@ pub fn default_registry() -> EnginePluginRegistry {
 
 #[cfg(test)]
 mod tests {
-    use dynamo_backend_common::plugins::EngineHost;
+    use dynamo_backend_common::plugins::{EngineCategory, EngineHost};
 
     use super::*;
 
@@ -64,6 +64,7 @@ mod tests {
     fn sglang_ships_for_the_direct_host_only() {
         let registry = default_registry();
         assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
+        assert_eq!(registry.kind("sglang"), Some(EngineCategory::Llm));
         assert_eq!(registry.hosts("sglang"), Some(&[EngineHost::Direct][..]));
     }
 }

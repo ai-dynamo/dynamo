@@ -17,7 +17,7 @@ use dynamo_backend_common::direct::{
 use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
 use dynamo_backend_common::plugins::{
-    EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
+    EngineCategory, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
 };
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
@@ -247,6 +247,7 @@ impl Frontend {
         registry
             .register(
                 "fake",
+                EngineCategory::Llm,
                 &[EngineHost::Direct],
                 Arc::new(move |parameters: &EngineParameters| {
                     parameters.expect_none()?;
