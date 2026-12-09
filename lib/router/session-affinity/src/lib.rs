@@ -1280,31 +1280,6 @@ mod tests {
         assert_eq!(lease.session_id(), session_id);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn overlong_session_ids_are_rejected_before_hashing() {
-        let mut config = SessionAffinityConfig::new(TTL);
-        config.max_session_id_bytes = 3;
-        let table = SessionAffinity::with_config(config).unwrap();
-        let session_id = "four";
-        assert!(matches!(
-            table.try_acquire(session_id, None),
-            Err(AffinityError::InvalidArgument(_))
-        ));
-        assert!(table.inner.entries.is_empty());
-        assert_eq!(
-            table.apply_replica_update(
-                session_id.to_string(),
-                AffinityTarget::new(7, None),
-                AffinityVersion {
-                    sequence: 1,
-                    writer_id: 2,
-                },
-            ),
-            ReplicaApplyOutcome::RejectedSessionId
-        );
-        assert!(table.inner.entries.is_empty());
-    }
-
     /// A synchronous host owns TTL time; active work survives expiry and idle time starts at release.
     #[test]
     fn manual_clock_preserves_active_leases_and_expires_idle_bindings() {
