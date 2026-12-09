@@ -69,6 +69,9 @@ const REQUEST_CHANNEL_BUFFER: usize = 1024;
 /// Maximum retries when another task is connecting (prevents unbounded recursion)
 const MAX_CONNECT_RETRIES: usize = 5;
 
+/// `HostPool::dial_outcome` bit set when the latest dial failed
+const DIAL_FAILED: u64 = 1;
+
 /// Default global connect concurrency limit across all hosts
 const DEFAULT_GLOBAL_CONNECT_LIMIT: usize = 64;
 
@@ -1073,14 +1076,11 @@ struct HostPool {
     connecting: AtomicBool,
     /// Wake CAS losers when a connect attempt completes (success or failure)
     connect_notify: tokio::sync::Notify,
-    /// `connect_clock_ms()` at the most recent dial to `addr` if it failed, or 0
-    /// if it succeeded. CAS losers never dial, so on retry exhaustion a recent failure
-    /// tells an unreachable address apart from local contention, which must not
-    /// quarantine a healthy worker. An old failure is ignored, because the
-    /// worker may have recovered while the gate owner waited for a permit.
-    last_connect_failure_ms: AtomicU64,
-    /// Monotonic base for `last_connect_failure_ms`
-    connect_epoch: tokio::time::Instant,
+    /// Completed dials to `addr` (upper bits) and whether the latest one failed
+    /// (`DIAL_FAILED` bit). CAS losers never dial, so on retry exhaustion a dial
+    /// that failed during their retries tells an unreachable address apart from
+    /// local contention, which must not quarantine a healthy worker.
+    dial_outcome: AtomicU64,
     /// Maximum connections for this host
     max_connections: usize,
     /// Target address
@@ -1103,8 +1103,7 @@ impl HostPool {
             next_id: AtomicU64::new(0),
             connecting: AtomicBool::new(false),
             connect_notify: tokio::sync::Notify::new(),
-            last_connect_failure_ms: AtomicU64::new(0),
-            connect_epoch: tokio::time::Instant::now(),
+            dial_outcome: AtomicU64::new(0),
             max_connections: config.pool_size,
             addr,
             connect_timeout: config.connect_timeout,
@@ -1222,6 +1221,7 @@ impl HostPool {
         }
 
         // --- Phase B: connect (no locks held, CAS gate prevents stampede) ---
+        let dials_before = self.dial_outcome.load(Ordering::Acquire);
         // Bounded retry loop instead of recursion
         for retry in 0..MAX_CONNECT_RETRIES {
             if self
@@ -1250,13 +1250,7 @@ impl HostPool {
 
                 // Record the outcome before opening the gate so a waiter that
                 // exhausts its retries right after sees this dial's result.
-                let failure_ms = if connect_result.is_err() {
-                    self.connect_clock_ms()
-                } else {
-                    0
-                };
-                self.last_connect_failure_ms
-                    .store(failure_ms, Ordering::Release);
+                self.record_dial(connect_result.is_err());
                 self.connecting.store(false, Ordering::Release);
 
                 match connect_result {
@@ -1355,7 +1349,7 @@ impl HostPool {
             self.addr,
             MAX_CONNECT_RETRIES
         );
-        if self.recent_connect_failure() {
+        if self.failed_dial_since(dials_before) {
             return Err(cannot_connect_error(self.addr, cause));
         }
         Err(anyhow::anyhow!(
@@ -1366,22 +1360,20 @@ impl HostPool {
         ))
     }
 
-    /// Whether a dial to `addr` failed within the longest time a CAS loser can
-    /// wait (`MAX_CONNECT_RETRIES` connect timeouts), plus one timeout of slack.
-    fn recent_connect_failure(&self) -> bool {
-        let failed_at = self.last_connect_failure_ms.load(Ordering::Acquire);
-        if failed_at == 0 {
-            return false;
-        }
-        let window_ms = (self.connect_timeout.as_millis() as u64)
-            .saturating_mul(MAX_CONNECT_RETRIES as u64 + 1);
-        self.connect_clock_ms().saturating_sub(failed_at) <= window_ms
+    /// Count a completed dial and record whether it failed.
+    fn record_dial(&self, failed: bool) {
+        let _ = self
+            .dial_outcome
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |outcome| {
+                Some((((outcome >> 1) + 1) << 1) | if failed { DIAL_FAILED } else { 0 })
+            });
     }
 
-    /// Monotonic millis since the pool was created, starting at 1 so 0 can mean
-    /// "no failure".
-    fn connect_clock_ms(&self) -> u64 {
-        self.connect_epoch.elapsed().as_millis() as u64 + 1
+    /// Whether a dial completed after `dials_before` was read and the latest
+    /// dial failed.
+    fn failed_dial_since(&self, dials_before: u64) -> bool {
+        let outcome = self.dial_outcome.load(Ordering::Acquire);
+        outcome >> 1 != dials_before >> 1 && outcome & DIAL_FAILED != 0
     }
 }
 
@@ -2072,12 +2064,7 @@ mod tests {
         );
         assert_eq!(client.stats.errors.load(Ordering::Relaxed), 1);
         assert!(
-            client
-                .pool
-                .hosts
-                .get(&addr)
-                .unwrap()
-                .recent_connect_failure(),
+            client.pool.hosts.get(&addr).unwrap().failed_dial_since(0),
             "a failed dial must be remembered for connect-gate waiters"
         );
     }
@@ -2100,8 +2087,7 @@ mod tests {
         let limiter = tokio::sync::Semaphore::new(1);
         let (result, ()) = tokio::join!(pool.get_connection(&limiter), async {
             tokio::time::sleep(Duration::from_millis(125)).await;
-            pool.last_connect_failure_ms
-                .store(pool.connect_clock_ms(), Ordering::Release);
+            pool.record_dial(true);
         });
         let err = match result {
             Ok(_) => panic!("expected connect retry exhaustion"),
@@ -2154,11 +2140,11 @@ mod tests {
         );
     }
 
-    /// A dial failure older than the retry window is stale: the worker may have
-    /// recovered while the gate owner waited for a global connect permit, so
-    /// retry exhaustion must be `Unavailable`, not `CannotConnect`.
-    #[tokio::test(start_paused = true)]
-    async fn test_connect_retry_exhaustion_after_stale_failed_dial_is_unavailable() {
+    /// A dial that failed before the waiter started does not count: the worker
+    /// may have recovered while the gate owner waits for a global connect
+    /// permit, so retry exhaustion must be `Unavailable`, not `CannotConnect`.
+    #[tokio::test]
+    async fn test_connect_retry_exhaustion_after_prior_failed_dial_is_unavailable() {
         let pool = HostPool::new(
             "127.0.0.1:1".parse().unwrap(),
             &TcpRequestConfig {
@@ -2166,13 +2152,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Another task holds the connect gate, and the last dial failed long ago.
-        pool.connecting.store(true, Ordering::Release);
-        pool.last_connect_failure_ms
-            .store(pool.connect_clock_ms(), Ordering::Release);
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        pool.record_dial(true);
+        let limiter = tokio::sync::Semaphore::new(1);
+        let permit = limiter.acquire().await.unwrap();
 
-        let err = match pool.get_connection(&tokio::sync::Semaphore::new(1)).await {
+        // The first task wins the connect gate and blocks on the held permit;
+        // the second waits on the gate until its retries run out.
+        let (_owner, waiter) = tokio::join!(pool.get_connection(&limiter), async {
+            let result = pool.get_connection(&limiter).await;
+            drop(permit);
+            result
+        });
+        let err = match waiter {
             Ok(_) => panic!("expected connect retry exhaustion"),
             Err(err) => err,
         };
