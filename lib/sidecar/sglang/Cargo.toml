@@ -24,11 +24,9 @@ mm-routing = ["dynamo-sglang/mm-routing"]
 jemalloc = ["dynamo-sidecar-common/jemalloc"]
 
 [dependencies]
+dynamo-backend-common = { workspace = true }
 dynamo-sglang = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
-
-[dev-dependencies]
-dynamo-backend-common = { workspace = true }

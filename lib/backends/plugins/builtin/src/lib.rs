@@ -61,9 +61,12 @@ mod tests {
     }
 
     #[test]
-    fn sglang_ships_for_the_direct_host_only() {
+    fn sglang_ships_for_both_hosts() {
         let registry = default_registry();
         assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
-        assert_eq!(registry.hosts("sglang"), Some(&[EngineHost::Direct][..]));
+        assert_eq!(
+            registry.hosts("sglang"),
+            Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
+        );
     }
 }
