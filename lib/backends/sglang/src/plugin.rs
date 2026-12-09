@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
-use dynamo_backend_common::structural_tag::StructuralTagParameter;
+use dynamo_backend_common::structural_tag::StructuralTagFlag;
 use dynamo_backend_common::transport::GrpcTransportParameters;
 use futures::FutureExt;
 use serde::Deserialize;
@@ -33,7 +33,7 @@ pub struct SglangParameters {
     #[serde(default)]
     pub native_http_max_event_bytes: Option<NonZeroUsize>,
     #[serde(default)]
-    pub structural_tag: Option<StructuralTagParameter>,
+    pub structural_tag: Option<StructuralTagFlag>,
 }
 
 impl SglangParameters {
@@ -45,7 +45,7 @@ impl SglangParameters {
             transport: GrpcTransportParameters::from_config(&options.transport),
             bootstrap_host: options.bootstrap_host.clone(),
             native_http_max_event_bytes: Some(options.native_http_max_event_bytes),
-            structural_tag: options.structural_tag.clone().map(Into::into),
+            structural_tag: options.structural_tag.clone(),
         }
     }
 
@@ -55,7 +55,7 @@ impl SglangParameters {
         if let Some(bytes) = self.native_http_max_event_bytes {
             options.native_http_max_event_bytes = bytes;
         }
-        options.structural_tag = self.structural_tag.map(Into::into);
+        options.structural_tag = self.structural_tag;
     }
 }
 
@@ -101,7 +101,6 @@ fn bootstrap_host_fallback(host: EngineHost) -> BootstrapHostFallback {
 mod tests {
     use std::time::Duration;
 
-    use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;

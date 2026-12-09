@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
-use dynamo_backend_common::structural_tag::StructuralTagParameter;
+use dynamo_backend_common::structural_tag::StructuralTagFlag;
 use dynamo_backend_common::transport::GrpcTransportParameters;
 use futures::FutureExt;
 use serde::Deserialize;
@@ -33,7 +33,7 @@ pub struct VllmParameters {
     #[serde(default)]
     pub rl_world_size: Option<NonZeroU32>,
     #[serde(default)]
-    pub structural_tag: Option<StructuralTagParameter>,
+    pub structural_tag: Option<StructuralTagFlag>,
 }
 
 impl VllmParameters {
@@ -47,7 +47,7 @@ impl VllmParameters {
                 .as_ref()
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: options.rl_world_size,
-            structural_tag: options.structural_tag.clone().map(Into::into),
+            structural_tag: options.structural_tag.clone(),
         }
     }
 
@@ -58,7 +58,7 @@ impl VllmParameters {
             .map(|endpoint| HttpEndpoint::parse(&endpoint, "--vllm-http-endpoint"))
             .transpose()?;
         options.rl_world_size = self.rl_world_size;
-        options.structural_tag = self.structural_tag.map(Into::into);
+        options.structural_tag = self.structural_tag;
         Ok(())
     }
 }
@@ -95,7 +95,6 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;

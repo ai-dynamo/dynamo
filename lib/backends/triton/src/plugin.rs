@@ -21,7 +21,7 @@ pub const ENGINE_TYPE: &str = "triton";
 /// Which of Triton's APIs a target's URL names. Triton serves KServe v2 over gRPC, HTTP or both,
 /// and a plaintext gRPC URL looks like an HTTP one, so the parameters say which it is.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TritonProtocol {
     /// The URL is Triton's gRPC endpoint.
     #[default]
@@ -174,6 +174,29 @@ mod tests {
             assert_eq!(rebuilt.embeddings_models, expected.embeddings_models);
         }
         assert!(TritonParameters::from_options(&options(false, false)).is_none());
+    }
+
+    #[test]
+    fn registry_parameters_reject_an_unknown_key_inside_the_protocol() {
+        let protocol = |json: &str| {
+            EngineParameters::from_json(json)
+                .unwrap()
+                .deserialize::<TritonParameters>()
+                .map(|parameters| parameters.protocol)
+        };
+        assert_eq!(
+            protocol(r#"{"protocol": {"both": {"http_endpoint": "http://triton.example:8000"}}}"#)
+                .unwrap(),
+            TritonProtocol::Both {
+                http_endpoint: "http://triton.example:8000".to_string()
+            }
+        );
+        assert!(
+            protocol(
+                r#"{"protocol": {"both": {"http_endpoint": "http://triton.example:8000", "http_endpont": "x"}}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

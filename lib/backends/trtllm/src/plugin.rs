@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
-use dynamo_backend_common::structural_tag::StructuralTagParameter;
+use dynamo_backend_common::structural_tag::StructuralTagFlag;
 use dynamo_backend_common::transport::GrpcTransportParameters;
 use futures::FutureExt;
 use serde::Deserialize;
@@ -35,7 +35,7 @@ pub struct TrtllmParameters {
     #[serde(default)]
     pub subagent_affinity_auth_key: Option<String>,
     #[serde(default)]
-    pub structural_tag: Option<StructuralTagParameter>,
+    pub structural_tag: Option<StructuralTagFlag>,
     /// Unset keeps the engine's default, which allows them.
     #[serde(default)]
     pub allow_remote_media_urls: Option<bool>,
@@ -50,7 +50,7 @@ impl TrtllmParameters {
             model_path: options.model_path.clone(),
             context_length: options.context_length,
             subagent_affinity_auth_key: options.subagent_affinity_auth_key.clone(),
-            structural_tag: options.structural_tag.clone().map(Into::into),
+            structural_tag: options.structural_tag.clone(),
             allow_remote_media_urls: Some(options.allow_remote_media_urls),
         }
     }
@@ -60,7 +60,7 @@ impl TrtllmParameters {
         self.transport.apply(&mut options.transport);
         options.context_length = self.context_length;
         options.subagent_affinity_auth_key = self.subagent_affinity_auth_key;
-        options.structural_tag = self.structural_tag.map(Into::into);
+        options.structural_tag = self.structural_tag;
         if let Some(allow) = self.allow_remote_media_urls {
             options.allow_remote_media_urls = allow;
         }
@@ -112,7 +112,6 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::GrpcTransportConfig;
 
     use super::*;
