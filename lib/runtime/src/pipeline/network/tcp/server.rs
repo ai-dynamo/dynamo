@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use socket2::SockRef;
+use socket2::{SockRef, TcpKeepalive};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -46,6 +46,100 @@ use crate::utils::ip_resolver::{resolve_host_or_interface, resolve_local_host};
 use anyhow::{Result, anyhow as error};
 
 pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
+
+/// Kernel TCP keepalive for accepted call-home response-stream sockets.
+///
+/// The frontend only reads these sockets, and a non-streaming worker sends
+/// nothing between the prologue and its single final frame, which can take
+/// minutes to hours. A worker host that vanishes without FIN or RST would
+/// therefore leave the read pending forever. Keepalive probes are answered by
+/// a live peer's kernel regardless of application activity, so only an
+/// unreachable host fails them. The resulting read error takes the existing
+/// path: the stream ends without `complete_final` and surfaces as
+/// `Disconnected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallHomeKeepalive {
+    idle: Duration,
+    interval: Duration,
+    retries: u32,
+}
+
+impl CallHomeKeepalive {
+    const DEFAULT_IDLE_SECS: u64 = 30;
+    const DEFAULT_INTERVAL_SECS: u64 = 10;
+    const DEFAULT_RETRIES: u32 = 3;
+
+    fn from_env() -> Option<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Returns `None` when keepalive is disabled (idle set to `0`).
+    /// Unparseable values fall back to the defaults.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        use crate::config::environment_names::tcp_response_stream as env;
+
+        fn parse<T: std::str::FromStr + Copy + std::fmt::Display>(
+            lookup: &impl Fn(&str) -> Option<String>,
+            name: &str,
+            default: T,
+        ) -> T {
+            match lookup(name) {
+                None => default,
+                Some(raw) => raw.trim().parse().unwrap_or_else(|_| {
+                    tracing::warn!(%name, value = %raw, %default, "invalid value; using default");
+                    default
+                }),
+            }
+        }
+
+        let idle = parse(
+            &lookup,
+            env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS,
+            Self::DEFAULT_IDLE_SECS,
+        );
+        if idle == 0 {
+            return None;
+        }
+        let interval = parse(
+            &lookup,
+            env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS,
+            Self::DEFAULT_INTERVAL_SECS,
+        )
+        .max(1);
+        let retries = parse(
+            &lookup,
+            env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES,
+            Self::DEFAULT_RETRIES,
+        )
+        .max(1);
+        Some(Self {
+            idle: Duration::from_secs(idle),
+            interval: Duration::from_secs(interval),
+            retries,
+        })
+    }
+
+    /// Longest time an unresponsive peer can hold the connection open.
+    fn user_timeout(&self) -> Duration {
+        self.idle + self.interval * self.retries
+    }
+
+    fn apply(&self, socket: SockRef<'_>) -> std::io::Result<()> {
+        let params = TcpKeepalive::new()
+            .with_time(self.idle)
+            .with_interval(self.interval);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let params = params.with_retries(self.retries);
+        socket.set_tcp_keepalive(&params)?;
+        // Keepalive only probes when no data is unacknowledged; a control
+        // message written to a dead peer would otherwise wait for the kernel's
+        // retransmission limit (~15 min by default). With keepalive enabled,
+        // TCP_USER_TIMEOUT also decides when a failed probe sequence aborts.
+        #[cfg(target_os = "linux")]
+        socket.set_tcp_user_timeout(Some(self.user_timeout()))?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, Builder, Default)]
 pub struct ServerOptions {
@@ -837,6 +931,18 @@ async fn tcp_listener(
 
     let mut accept_backoff = AcceptBackoff::default();
 
+    let keepalive = CallHomeKeepalive::from_env();
+    match keepalive {
+        Some(ka) => tracing::debug!(
+            idle_secs = ka.idle.as_secs(),
+            interval_secs = ka.interval.as_secs(),
+            retries = ka.retries,
+            user_timeout_secs = ka.user_timeout().as_secs(),
+            "tcp keepalive enabled on call-home streams"
+        ),
+        None => tracing::info!("tcp keepalive disabled on call-home streams"),
+    }
+
     loop {
         // todo - add instrumentation
         // todo - add counter for all accepted connections
@@ -871,6 +977,12 @@ async fn tcp_listener(
             Err(e) => {
                 tracing::warn!("failed to set tcp stream to linger: {e}");
             }
+        }
+
+        if let Some(keepalive) = keepalive
+            && let Err(e) = keepalive.apply(SockRef::from(&stream))
+        {
+            tracing::warn!("failed to set tcp keepalive on call-home stream: {e}");
         }
 
         // Spawn per-connection so the accept loop is never blocked by a slow
@@ -1427,6 +1539,147 @@ mod tests {
     use std::net::IpAddr;
     use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
+
+    fn lookup_from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    #[test]
+    fn call_home_keepalive_defaults_when_unset() {
+        let ka = CallHomeKeepalive::from_lookup(|_| None).expect("enabled by default");
+        assert_eq!(ka.idle, Duration::from_secs(30));
+        assert_eq!(ka.interval, Duration::from_secs(10));
+        assert_eq!(ka.retries, 3);
+        assert_eq!(ka.user_timeout(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn call_home_keepalive_zero_idle_disables() {
+        use crate::config::environment_names::tcp_response_stream as env;
+        let vars = [(env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS, "0")];
+        assert_eq!(CallHomeKeepalive::from_lookup(lookup_from(&vars)), None);
+    }
+
+    #[test]
+    fn call_home_keepalive_parses_overrides_and_clamps_to_one() {
+        use crate::config::environment_names::tcp_response_stream as env;
+        let vars = [
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS, " 5 "),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS, "0"),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES, "0"),
+        ];
+        let ka = CallHomeKeepalive::from_lookup(lookup_from(&vars)).unwrap();
+        assert_eq!(ka.idle, Duration::from_secs(5));
+        assert_eq!(ka.interval, Duration::from_secs(1));
+        assert_eq!(ka.retries, 1);
+        assert_eq!(ka.user_timeout(), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn call_home_keepalive_invalid_values_use_defaults() {
+        use crate::config::environment_names::tcp_response_stream as env;
+        let vars = [
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS, "abc"),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS, "-1"),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES, ""),
+        ];
+        assert_eq!(
+            CallHomeKeepalive::from_lookup(lookup_from(&vars)),
+            CallHomeKeepalive::from_lookup(|_| None)
+        );
+    }
+
+    #[test]
+    fn call_home_keepalive_apply_sets_socket_options() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let ka = CallHomeKeepalive {
+            idle: Duration::from_secs(7),
+            interval: Duration::from_secs(2),
+            retries: 4,
+        };
+        ka.apply(SockRef::from(&accepted)).unwrap();
+
+        let sock = SockRef::from(&accepted);
+        assert!(sock.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(7));
+            assert_eq!(sock.keepalive_interval().unwrap(), Duration::from_secs(2));
+            assert_eq!(sock.keepalive_retries().unwrap(), 4);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            sock.tcp_user_timeout().unwrap(),
+            Some(Duration::from_secs(15))
+        );
+    }
+
+    /// Connected loopback pair whose accepted (frontend) side carries `ka`.
+    fn keepalive_pair(ka: CallHomeKeepalive) -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (frontend, _) = listener.accept().unwrap();
+        ka.apply(SockRef::from(&frontend)).unwrap();
+        (frontend, peer)
+    }
+
+    const SHORT_KEEPALIVE: CallHomeKeepalive = CallHomeKeepalive {
+        idle: Duration::from_secs(1),
+        interval: Duration::from_secs(1),
+        retries: 1,
+    };
+
+    /// A live worker that sends nothing for longer than the whole keepalive
+    /// budget (for example a long non-streaming generation) must keep its stream.
+    #[test]
+    fn call_home_keepalive_keeps_silent_live_peer() {
+        use std::io::{Read, Write};
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE);
+        std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
+
+        assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
+        peer.write_all(b"final-frame").unwrap();
+        frontend
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 11];
+        frontend.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"final-frame");
+    }
+
+    /// The frontend only writes small control frames (`Stop`/`Kill`) on a
+    /// call-home socket. A live worker that never reads them must keep its
+    /// stream: its kernel acknowledges the bytes into the receive buffer, so no
+    /// data stays unacknowledged and `TCP_USER_TIMEOUT` never starts. (A peer
+    /// whose receive window stays at zero can be aborted by `TCP_USER_TIMEOUT`
+    /// on newer kernels; control frames are far too small to fill the window.)
+    #[test]
+    fn call_home_keepalive_keeps_peer_not_reading_control_frames() {
+        use std::io::{Read, Write};
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE);
+        for _ in 0..4 {
+            frontend.write_all(br#"{"kill":null}"#).unwrap();
+        }
+        std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
+        assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
+
+        peer.write_all(b"final-frame").unwrap();
+        frontend
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 11];
+        frontend.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"final-frame");
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut control = [0u8; 4 * 13];
+        peer.read_exact(&mut control).unwrap();
+    }
 
     #[test]
     fn build_tls_acceptor_no_env_vars_is_plaintext() {
