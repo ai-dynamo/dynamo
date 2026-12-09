@@ -34,7 +34,7 @@ use crate::discovery::{
 };
 use crate::identity::{
     CanonicalModelId, CanonicalModelRegistration, KvQueryHashFormat, KvQuerySemantics, ModelAlias,
-    PoolRelayIdentity, WorkerRole,
+    ModelTarget, PoolRelayIdentity, WorkerRole,
 };
 use crate::pool_registry::{
     PoolActorConfig, PoolAttachRequest, PoolAttachment, PoolRegistry, PoolServingFacts,
@@ -47,6 +47,16 @@ use dynamo_state_sync::load::ActiveLoad;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_ID: u64 = 7;
+
+fn relay_error_reason(status: &tonic::Status) -> Option<proto::RelayErrorReason> {
+    let value = status
+        .metadata()
+        .get("kv-relay-error-reason")?
+        .to_str()
+        .ok()?;
+    proto::RelayErrorReason::from_str_name(value)
+        .filter(|reason| *reason != proto::RelayErrorReason::Unspecified)
+}
 
 #[derive(Clone)]
 struct GlobalReceiverProbe(
@@ -359,8 +369,11 @@ async fn attach_pool(registry: &PoolRegistry, pool_id: PoolId) -> PoolAttachment
         .attach(PoolAttachRequest {
             pool_id,
             endpoint: EndpointId::from("backend.generate"),
-            registrations: vec![CanonicalModelRegistration::new(
-                CanonicalModelId::new("llama").unwrap(),
+            registrations: vec![CanonicalModelRegistration::with_target(
+                CanonicalModelId::new("llama").unwrap().clone(),
+                ModelTarget::Base {
+                    base_model: CanonicalModelId::new("llama").unwrap(),
+                },
                 vec![ModelAlias::new("chat").unwrap()],
             )],
             query_semantics: KvQuerySemantics::new(64, KvQueryHashFormat::DynamoStandardV1)
@@ -375,8 +388,11 @@ async fn attach_pool(registry: &PoolRegistry, pool_id: PoolId) -> PoolAttachment
 }
 
 fn membership_view(endpoint: EndpointId, indexer_domain: IndexerDomainId) -> DcMembershipView {
-    let registration = CanonicalModelRegistration::new(
-        CanonicalModelId::new("llama").unwrap(),
+    let registration = CanonicalModelRegistration::with_target(
+        CanonicalModelId::new("llama").unwrap().clone(),
+        ModelTarget::Base {
+            base_model: CanonicalModelId::new("llama").unwrap(),
+        },
         vec![ModelAlias::new("chat").unwrap()],
     );
     let query_semantics = KvQuerySemantics::new(64, KvQueryHashFormat::DynamoStandardV1).unwrap();
@@ -773,7 +789,7 @@ async fn replacement_generation_rejects_stale_subscribe_and_requires_a_new_snaps
         .unwrap_err();
     assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
-        proto::relay_error_reason(&stale),
+        relay_error_reason(&stale),
         Some(proto::RelayErrorReason::ProducerChanged)
     );
 
@@ -811,7 +827,7 @@ async fn pool_stream_limit_returns_resource_exhausted_and_allows_resubscribe() {
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::ResourceExhausted);
     assert_eq!(
-        proto::relay_error_reason(&rejected),
+        relay_error_reason(&rejected),
         Some(proto::RelayErrorReason::ResourceLimit)
     );
 
@@ -845,7 +861,7 @@ async fn application_error_reasons_cross_the_grpc_boundary() {
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
-        proto::relay_error_reason(&status),
+        relay_error_reason(&status),
         Some(proto::RelayErrorReason::ContractMismatch)
     );
     let (_catalog, producer) = initial_catalog(&mut client).await;
@@ -875,7 +891,7 @@ async fn application_error_reasons_cross_the_grpc_boundary() {
     ] {
         let status = subscribe_pool(&mut client, request).await.unwrap_err();
         assert_eq!(status.code(), code);
-        assert_eq!(proto::relay_error_reason(&status), Some(reason));
+        assert_eq!(relay_error_reason(&status), Some(reason));
     }
     let mut stream = subscribe_pool(&mut client, producer.clone()).await.unwrap();
     receive_snapshot(&mut stream, &producer).await;
@@ -920,7 +936,7 @@ async fn serving_load_streams_complete_windows_from_the_aggregate() {
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
-        proto::relay_error_reason(&status),
+        relay_error_reason(&status),
         Some(proto::RelayErrorReason::ContractMismatch)
     );
     let status = client
@@ -931,7 +947,7 @@ async fn serving_load_streams_complete_windows_from_the_aggregate() {
         .await
         .unwrap_err();
     assert_eq!(
-        proto::relay_error_reason(&status),
+        relay_error_reason(&status),
         Some(proto::RelayErrorReason::InvalidRequest)
     );
 
@@ -993,7 +1009,7 @@ async fn serving_load_has_an_independent_subscriber_limit() {
     let rejected = client.subscribe_serving_load(request()).await.unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::ResourceExhausted);
     assert_eq!(
-        proto::relay_error_reason(&rejected),
+        relay_error_reason(&rejected),
         Some(proto::RelayErrorReason::ResourceLimit)
     );
     // Pool-load streams are admitted separately.

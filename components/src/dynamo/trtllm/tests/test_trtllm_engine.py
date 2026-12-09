@@ -64,6 +64,36 @@ class TestTensorRTLLMEngine:
 
         assert engine.get_kv_cache_capacity() == {}
 
+    def test_fatal_error_prefers_executor_fatal_error(self):
+        engine = TensorRTLLMEngine(engine_args={})
+        fatal = RuntimeError("executor died")
+        engine._llm = mock.Mock()
+        engine._llm._executor = mock.Mock(spec=["_fatal_error", "engine"])
+        engine._llm._executor._fatal_error = fatal
+        engine._llm._executor.engine = mock.Mock(spec=["_event_loop_error"])
+        engine._llm._executor.engine._event_loop_error = RuntimeError("loop died")
+
+        assert engine.get_health_check_fatal_error() is fatal
+
+    def test_fatal_error_reads_single_process_event_loop_error(self):
+        engine = TensorRTLLMEngine(engine_args={})
+        loop_error = RuntimeError("CUDA error: unspecified launch failure")
+        engine._llm = mock.Mock()
+        engine._llm._executor = mock.Mock(spec=["_fatal_error", "engine"])
+        engine._llm._executor._fatal_error = None
+        engine._llm._executor.engine = mock.Mock(spec=["_event_loop_error"])
+        engine._llm._executor.engine._event_loop_error = loop_error
+
+        assert engine.get_health_check_fatal_error() is loop_error
+
+    def test_fatal_error_is_none_for_healthy_proxy_executor(self):
+        engine = TensorRTLLMEngine(engine_args={})
+        engine._llm = mock.Mock()
+        engine._llm._executor = mock.Mock(spec=["_fatal_error"])
+        engine._llm._executor._fatal_error = None
+
+        assert engine.get_health_check_fatal_error() is None
+
 
 @pytest.mark.asyncio
 async def test_get_llm_engine_forwards_backend():

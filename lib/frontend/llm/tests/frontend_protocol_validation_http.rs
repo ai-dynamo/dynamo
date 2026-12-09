@@ -151,7 +151,7 @@ async fn chat_custom_tools_unary_stream_and_replay_preserve_openai_shapes() {
             let captured = svc.engine.take_requests().await;
             assert_eq!(captured.len(),2);
             for request in &captured {
-                let worker = request.python_chat_processor_request_json(&Default::default()).unwrap();
+                let worker = request.python_chat_processor_request_json(Default::default()).unwrap();
                 assert_eq!(worker["tools"][0]["type"],"function");
                 assert!(worker["tools"][0].get("custom").is_none());
                 assert_eq!(worker["tools"][0]["function"]["parameters"]["properties"]["input"]["type"],"string");
@@ -242,6 +242,49 @@ async fn chat_custom_unsupported_grammar_and_wrong_choice_do_not_reach_engine() 
                 "both custom and function",
             )
             .await;
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn chat_deprecated_function_fields_are_client_errors() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        for streaming in [false, true] {
+            for (field, value, message) in [
+                (
+                    "functions",
+                    json!([{"name":"lookup","parameters":{"type":"object"}}]),
+                    "`functions` is deprecated",
+                ),
+                (
+                    "function_call",
+                    json!("auto"),
+                    "`function_call` is deprecated",
+                ),
+            ] {
+                let mut request = json!({"model":MODEL,"stream":streaming,
+                    "messages":[{"role":"user","content":"hi"}]});
+                request[field] = value;
+                assert_openai_error(
+                    post_json(&svc, "/v1/chat/completions", request).await,
+                    ExpectedError::UnsupportedContent,
+                    message,
+                )
+                .await;
+            }
+        }
+        for request_type in [RequestType::Unary, RequestType::Stream] {
+            assert_error_metrics(
+                &svc,
+                &Endpoint::ChatCompletions,
+                &request_type,
+                &[(ErrorType::NotImplemented, 2), (ErrorType::Internal, 0)],
+            );
         }
         assert!(svc.engine.take_requests().await.is_empty());
         svc.shutdown().await;

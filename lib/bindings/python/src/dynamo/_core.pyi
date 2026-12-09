@@ -1374,6 +1374,7 @@ class KvEventPublisher:
         video_token_id: Optional[int] = None,
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
+        recurrent_groups: Optional[List[int]] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1402,6 +1403,10 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            recurrent_groups: KV cache group indexes of the model's recurrent state.
+                When set, the publisher joins the events of these groups into one
+                tagged event per complete checkpoint. When None, events of recurrent
+                groups are filtered.
         """
 
     def publish_stored(
@@ -1928,6 +1933,23 @@ class ModelType:
     Values are Chat, Completions, Embedding, Classify, Pooling, Rerank,
     TensorBased, Images, Audios, Transcriptions, Videos, Realtime, and Empty
     (no OpenAI surface).
+
+    Actions is experimental and is not an OpenAI surface: a robot action policy,
+    served on one bidirectional stream of opaque frames per client session. What
+    an Actions worker serves, and its frame format, can change in any release.
+    A worker reads and writes a frame's `data` as `bytes` on the default msgpack
+    request-plane codec, where a `str` is rejected, and as a base64 `str` with
+    `DYN_REQUEST_PLANE_CODEC=json`. That holds for text frames too. On the JSON
+    codec write the base64 `str`: `bytes` is accepted there, but it travels as
+    an array of numbers, nearly three times the size and over ten times slower
+    for the frontend to decode.
+
+    A frontend from before Actions rejects a whole model card that has it, so
+    `ModelType.Chat | ModelType.Actions` hides the chat model from that frontend
+    too. Register Actions on its own endpoint, with its own `register_model`
+    call, or combine it with another type only once every frontend runs a
+    release that has Actions. An endpoint holds one model card: a second
+    `register_model` on the endpoint that serves the chat model fails.
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
     # carried by WorkerType. Symmetric with the other ModelType.Foo members.
@@ -1945,6 +1967,8 @@ class ModelType:
     Transcriptions: ModelType
     Videos: ModelType
     Realtime: ModelType
+    # Experimental robot action policies; requires ModelInput.Text.
+    Actions: ModelType
     # Sequence-classification / cross-encoder pooling models served on /v1/classify.
     Classify: ModelType
     # Raw pooler output served on /v1/pooling (token embeddings, logits, rewards).
@@ -2316,7 +2340,7 @@ async def register_model(
         - `lora_name`: The served model name for the LoRA model
         - `base_model_path`: Path to the base model that the LoRA extends
 
-    For TensorBased, Images, Videos, and Realtime models, Hugging Face
+    For TensorBased, Images, Videos, Realtime, and Actions models, Hugging Face
     downloads are skipped and a minimal model card is registered directly. Their
     model_path may be an external service identifier. Pass tensor protocol metadata
     through `tensor_model_config` for TensorBased models.
@@ -2324,7 +2348,8 @@ async def register_model(
     External adapters that do not need model assets can pass `skip_model_assets=True`
     to register a minimal card without fetching or loading weights, configuration,
     or tokenizer files. Audio models retain their metadata by default; external
-    audio adapters must explicitly opt in. Audio aliases are preserved in both paths.
+    audio adapters must explicitly opt in. Audio aliases are preserved in both paths,
+    and so are the aliases of an Actions model.
 
     Model serving readiness:
         `worker_type` and `needs` describe the worker's processing stage and
@@ -2820,6 +2845,45 @@ def run_mocker_synthetic_trace_replay(
     """
     ...
 
+def run_mocker_offline_replay(
+    traffic: Mapping[str, Any],
+    *,
+    extra_engine_args: Optional[Mapping[str, Any]] = None,
+    prefill_engine_args: Optional[Mapping[str, Any]] = None,
+    decode_engine_args: Optional[Mapping[str, Any]] = None,
+    router_config: Optional[KvRouterConfig] = None,
+    ais_perf_config: Optional[AisPerfConfig] = None,
+    num_workers: int = 1,
+    num_prefill_workers: int = 1,
+    num_decode_workers: int = 1,
+    router_mode: Literal["round_robin", "kv_router"] = "round_robin",
+    report_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    model_name: Optional[str] = None,
+    sla_ttft_ms: Optional[float] = None,
+    sla_itl_ms: Optional[float] = None,
+    sla_e2e_ms: Optional[float] = None,
+    capture_per_request: bool = False,
+    capture_planner_details: bool = True,
+    scaling_policy: Optional[Any] = None,
+    capture_telemetry: bool = False,
+    telemetry_sample_interval_ms: float = 1_000.0,
+    telemetry_callback: Optional[ReplayTelemetryCallback] = None,
+    telemetry_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    kv_event_lag_ms: Optional[float] = None,
+    deterministic: bool = False,
+    conversation_affinity: Optional[Dict[str, Any]] = None,
+) -> _OfflineReplayResult:
+    """Replay offline the workload AISim's traffic builder makes from ``traffic``.
+
+    ``traffic`` is the payload AISim's engine stack sends to that builder
+    (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
+    same requests. The traffic carries its cap on the requests in flight and
+    its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
+    workers' KV capacity. The other arguments work as in
+    ``run_mocker_trace_replay``.
+    """
+    ...
+
 class PoolRelay:
     def __init__(
         self,
@@ -3252,11 +3316,11 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
-            direct_backend: Engine family the frontend dials directly ("sglang"); set
+            direct_backend: Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
                 only in --direct mode, where the dynamic engine serves the external
                 engines listed in engine_urls instead of discovered workers
-            engine_urls: Engine gRPC endpoints in --direct mode; each engine
-                reports its own role
+            engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
+                where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor
         """

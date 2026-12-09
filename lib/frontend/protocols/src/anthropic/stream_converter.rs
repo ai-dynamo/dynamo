@@ -1391,7 +1391,7 @@ mod tests {
         use futures::StreamExt;
 
         use crate::openai::chat_completions::unified_parser;
-        use dynamo_runtime::protocols::annotated::Annotated;
+        use dynamo_error::annotated::Annotated;
 
         let expected = serde_json::json!({"count": 2, "content": "hello"});
         let tools = vec![ToolDefinition {
