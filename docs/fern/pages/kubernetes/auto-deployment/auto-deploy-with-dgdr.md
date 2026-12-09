@@ -203,9 +203,7 @@ kubectl create secret generic hf-token-secret \
 
 The generated Planner references the secret as optional, so it still starts in a namespace without it.
 
-</Step>
-
-<Step title="Cache AISim performance data">
+### Cache AISim performance data
 
 The profiler's rapid search, the generated Planner, and generated mocker workers use AISim performance tables. The first process in each Pod that needs them downloads about 250 MiB from the Hugging Face dataset `ai-dynamo/aisim-data`, at the revision the image's AISim release pins, and writes about 250 MiB more of composed tables next to the download. By default this cache lives in the container filesystem, so every new Pod downloads again. Without Hugging Face access and without the tables, the Planner exits with `MissingDataError`.
 
@@ -255,22 +253,29 @@ spec:
                 env:
                 - name: AISIM_DATA_CACHE
                   value: /aisim-cache/aisim
-                - name: HF_HOME
-                  value: /aisim-cache/huggingface
                 - name: AISIM_DATA_OFFLINE
-                  value: "1"
-                - name: HF_HUB_OFFLINE
                   value: "1"
                 volumeMounts:
                 - name: aisim-cache
                   mountPath: /aisim-cache
 ```
 
-- `AISIM_DATA_CACHE` holds the AISim dataset and the composed tables. It must be writable.
-- `HF_HOME` holds the model metadata that Hugging Face clients read, such as `config.json` and the tokenizer files. It is separate from the AISim dataset.
-- The profiler keeps Hugging Face access and the token, so it fills the cache on its first run. The Planner starts after profiling, so with `AISIM_DATA_OFFLINE=1` and `HF_HUB_OFFLINE=1` it reads the cache and makes no download. Leave both variables out while the cache is still empty.
+- `AISIM_DATA_CACHE` holds the AISim dataset and the composed tables, for the profiler and the Planner. It must be writable.
+- `HF_HOME` is set on the profiler only. It keeps the model metadata that the profiler reads with Hugging Face clients, such as `config.json`, so later profiling runs reuse it. The Planner does not read `HF_HOME`, so the Planner override does not set it.
+- The profiler keeps Hugging Face access and the token, so it fills the AISim cache on its first run. The Planner starts after profiling, so with `AISIM_DATA_OFFLINE=1` it reads the AISim tables from the cache and makes no AISim table download. Leave `AISIM_DATA_OFFLINE` out while the cache is still empty. The Planner may still read the model's `config.json` from Hugging Face; see the `DefaultHFModels` note under **Pre-seed the cache**.
 - Add the variables and volumes through `env` and `volumes`, which merge with the generated lists by `name`. Do not set `envFrom` in the override: it replaces the generated list, which holds the Hugging Face secret reference.
-- To share the cache with generated mocker workers, add the same volume and variables to their components. Leave `HF_HOME` out on a worker that uses `modelCache`, because the generated DGD points that worker's `HF_HOME` at the model cache.
+- To share the cache with generated mocker workers, add the same volume and AISim variables to their components.
+
+> [!WARNING]
+> The `Planner` entry in `overrides.dgd` works only when the profiler applies the
+> override to the final DGD alone, as in the default `rapid` search. With
+> `searchStrategy: thorough`, or with `features.planner.pre_deployment_sweeping_mode: thorough`
+> together with `enable_throughput_scaling` or `features.mocker.enabled`, the profiler also applies
+> `overrides.dgd` to the DGDs it benchmarks before it adds the Planner, and profiling fails
+> with `override target "Planner" is not present in the generated blueprint`. In those
+> cases keep only the `profilingJob` part, set `autoApply: false`, and add the Planner
+> volume and variables to the generated DGD before you apply it (see
+> [Review the generated DGD](#review-the-generated-dgd)).
 
 **Pre-seed the cache.** When the cluster has no Hugging Face access, fill the PVC once from a place that has it. Use the same `dynamo-planner` image as the DGDR: AISim names the composed tables after the files packaged in the image, so another image may compose them again.
 
@@ -311,7 +316,7 @@ spec:
 ```
 
 - `op_latency_pin()` prints the dataset repository and the commit that the image's AISim release pins. `default_systems_path()` downloads that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and composes the tables that the Planner reads. `aisim data fetch --category op-latency` downloads the same revision without composing the tables.
-- `hf download` writes the model metadata into `HF_HOME`. Replace `Qwen/Qwen3-8B` with your model.
+- `hf download` writes the model metadata into `HF_HOME` for the profiler, which reads it there. The Planner does not read this copy. Replace `Qwen/Qwen3-8B` with your model.
 - AISim ships the `config.json` of the models it lists by default. For another model, AISim reads `config.json` from Hugging Face when it starts, so the Planner for that model still needs Hugging Face access. To check a model, run `python3 -c "from aisim_core.sdk.common import DefaultHFModels; print('<model>' in DefaultHFModels)"` in the image.
 - If you already have a copy of the dataset revision, mount it and set `AISIM_OP_LATENCY_LOCAL` to its directory instead. `AISIM_DATA_CACHE` must still be writable.
 
