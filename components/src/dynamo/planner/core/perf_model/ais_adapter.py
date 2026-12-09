@@ -178,6 +178,9 @@ class PlannerEnginePerfModel:
             )
             return
 
+        # Set when the fallback estimator refuses the config, so the error
+        # below does not advise a fallback_policy the config already has.
+        fallback_refusal: Optional[ValueError] = None
         try:
             ais_config = self._build_ais_config()
             try:
@@ -206,11 +209,7 @@ class PlannerEnginePerfModel:
                 except ValueError as fallback_error:
                     # Some configs, such as ngram speculation, need op-level
                     # timing; report the missing data rather than this.
-                    logger.warning(
-                        "fpm_regression cannot serve the AIS config for %s: %s",
-                        self._worker_type,
-                        fallback_error,
-                    )
+                    fallback_refusal = fallback_error
                     raise e from fallback_error
             diagnostics = self._engine_diagnostics()
             logger.info(
@@ -221,15 +220,24 @@ class PlannerEnginePerfModel:
             )
             self._engine_model_key = model_key
         except DataFetchError as e:
+            if fallback_refusal is None:
+                fallback_advice = (
+                    ", or set fallback_policy: allow to use an estimator that "
+                    "needs no op-latency data"
+                )
+            else:
+                fallback_advice = (
+                    "; the fpm_regression fallback, which needs no op-latency "
+                    f"data, cannot serve this config: {fallback_refusal}"
+                )
             logger.error(
                 "Failed to initialize AIS engine perf model for %s: the AISimulate "
                 "op-latency data could not be loaded. The perf model stays "
                 "unavailable. To recover, pre-seed AISIM_DATA_CACHE, set "
-                "AISIM_OP_LATENCY_LOCAL to a local copy of the dataset, set "
-                "systems_paths to existing directories, or set "
-                "fallback_policy: allow to use an estimator that needs no "
-                "op-latency data. Cause: %s",
+                "AISIM_OP_LATENCY_LOCAL to a local copy of the dataset, or set "
+                "systems_paths to existing directories%s. Cause: %s",
                 self._worker_type,
+                fallback_advice,
                 e,
             )
             self._engine_model = None

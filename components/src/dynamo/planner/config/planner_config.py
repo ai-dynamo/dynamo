@@ -20,7 +20,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -152,8 +152,8 @@ def ais_perf_model_role_config(
     ``config`` holds AISimulate ``ForwardPassPerfModelConfig`` keys and no
     ``from``. A ``worker_type`` it writes must be ``worker_type``. AISimulate
     checks the values and reads the paths the config names, so those must
-    exist where this is called. Unset or ``default`` ``systems_paths`` are
-    left for the estimator build: they name the pinned op-latency dataset,
+    exist where this is called. Unset or ``default`` ``systems_paths`` entries
+    are left for the estimator build: they name the pinned op-latency dataset,
     which AISimulate downloads on first use. A wrong config is a
     ``ValueError``.
     """
@@ -174,14 +174,17 @@ def ais_perf_model_role_config(
         request = ForwardPassPerfModelConfig(**written)
         # Resolving the default root composes the op-latency dataset, which
         # downloads it on a cold cache. Checking the config needs no data, so
-        # the default root is resolved only when the estimator is built.
-        uses_default_root = all(
-            isinstance(entry, str) and entry.strip().lower() == "default"
+        # only explicit roots are resolved here; the default root is resolved
+        # when the estimator is built. Unset means the default root too.
+        named_roots = tuple(
+            entry
             for entry in request.systems_paths
+            # The SDK's own test for the default root, without strip().
+            if not (isinstance(entry, str) and entry.lower() == "default")
         )
-        payload = request.to_dict(resolve_systems_paths=not uses_default_root)
-        if uses_default_root:
-            payload["systems_paths"] = []
+        payload = replace(request, systems_paths=named_roots).to_dict(
+            resolve_systems_paths=bool(named_roots)
+        )
         # AISimulate exposes native APIs lazily through module __getattr__.
         cast(Any, RustForwardPassPerfModel).normalize_config(json.dumps(payload))
         # Keep authored roots portable and controls explicit; to_dict()

@@ -728,10 +728,12 @@ def test_missing_op_latency_data_follows_fallback_policy(
 
 
 @pytest.mark.parametrize(
-    "settings",
+    "settings,advice",
     [
         pytest.param(
-            {"estimation_mode": "op_level", "fallback_policy": "deny"}, id="deny"
+            {"estimation_mode": "op_level", "fallback_policy": "deny"},
+            "or set fallback_policy: allow",
+            id="deny",
         ),
         # fpm_regression cannot model ngram speculation.
         pytest.param(
@@ -742,12 +744,14 @@ def test_missing_op_latency_data_follows_fallback_policy(
                     "params": {"num_speculative_tokens": 2},
                 },
             },
+            "the fpm_regression fallback, which needs no op-latency data, "
+            "cannot serve this config",
             id="fallback-cannot-serve",
         ),
     ],
 )
 def test_missing_op_latency_data_without_fallback_reports_recovery(
-    no_op_latency_data, caplog, settings
+    no_op_latency_data, caplog, settings, advice
 ):
     model = PlannerEnginePerfModel(
         worker_type="decode",
@@ -758,4 +762,5 @@ def test_missing_op_latency_data_without_fallback_reports_recovery(
     assert model._engine_model is None
     # AISimulate's error names the dataset pin.
     assert "op-latency data ai-dynamo/aisim-data@" in caplog.text
-    assert "AISIM_OP_LATENCY_LOCAL" in caplog.text
+    assert "To recover, pre-seed AISIM_DATA_CACHE" in caplog.text
+    assert advice in caplog.text

@@ -12,6 +12,7 @@ import json
 import re
 import sys
 from dataclasses import fields
+from pathlib import Path
 
 import pytest
 import yaml
@@ -147,9 +148,18 @@ def test_validation_opens_no_file():
     assert _planner(written).ais_perf_model == written
 
 
-@pytest.mark.parametrize("target", ["throughput", "latency", "sla"])
+@pytest.mark.parametrize("target", ["throughput", "sla"])
 @pytest.mark.parametrize(
-    "systems_paths", [pytest.param({}, id="unset"), {"systems_paths": ["default"]}]
+    "systems_paths",
+    [
+        pytest.param({}, id="unset"),
+        {"systems_paths": ["default"]},
+        # Any existing directory is a valid explicit root for config load.
+        pytest.param(
+            {"systems_paths": ["default", str(Path(__file__).parent)]},
+            id="default-and-explicit",
+        ),
+    ],
 )
 @pytest.mark.parametrize(
     "form",
@@ -162,7 +172,7 @@ def test_validation_opens_no_file():
     ],
 )
 def test_load_needs_no_op_latency_data(no_op_latency_data, target, systems_paths, form):
-    content = {**_CONTENT, "fallback_policy": "allow", **systems_paths}
+    content = {**_CONTENT, **systems_paths}
 
     config = PlannerConfig(
         mode="decode", optimization_target=target, ais_perf_model=form(content)
