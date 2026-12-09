@@ -32,14 +32,9 @@ defusedxml>=0.7.1,<1
 # installs its own diffusion extra.
 diffusers==0.40.0
 distlib>=0.3.7,<1
-durationpy==0.12
 filelock>=3.24.2,<5
-google-auth==2.63.2
-# AISim and Dynamo are installed with --no-deps; keep their import packages explicit.
-ijson<=3.6.0
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive above
 joblib>=1.0,<1.6  # Keep the dependency-free support line for --no-deps installs
-kubernetes==32.0.1
 # Refresh the upstream image's bundled mooncake wheel: older builds vendor a
 # stale Go dependency set inside libetcd_wrapper.so, and current wheels carry
 # the updated etcd client stack. The cu130 SGLang image installs the CUDA 13
@@ -58,12 +53,10 @@ packaging>=23.1,<27
 pillow>=13.0.0,<14  # bounded: this file installs with --force-reinstall
 pip==26.2.2
 platformdirs>=3.9.1,<5
-plotly==7.2.0
 # The upstream SGLang image bundles pyasn1 at an older patch release. Floor it
 # so the install moves it to the current patch line. pyasn1 has no
 # dependencies, so the --no-deps install is complete.
 pyasn1>=0.6.5,<0.7
-pyasn1-modules==0.4.2
 pyjwt>=2.15.1,<3
 # NVDEC hardware decode for H.264/H.265 video input (dynamo common.multimodal.
 # nvdec_decoder), restoring those codecs after the video-DECODE purge in
@@ -78,10 +71,8 @@ python-discovery>=1.6,<2
 # Dynamo installs with --no-deps, so the shared image-cache client must be
 # installed explicitly even though the cache is disabled by default.
 redis>=6.2.0,<9.0.0
-requests-oauthlib==2.0.0
 tornado>=6.5.10,<7
 urllib3>=2.8.0,<3
 virtualenv>=21.14.4,<22
-websocket-client==1.9.2
 yarl>=1.25.1,<2.0
 zstandard==0.23.0

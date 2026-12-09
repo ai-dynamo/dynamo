@@ -268,17 +268,12 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# Keep the upstream Python solve intact: install only Dynamo-owned wheels and
-# suppress transitive dependency resolution unless a later validation proves a
-# missing package must be added explicitly.
-
 # Install Dynamo runtime wheels and the optional GMS wheel.
 # Use --no-deps to prevent dependency conflicts with the upstream solve.
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
     if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
         if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
@@ -563,9 +558,9 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# AISim is installed with --no-deps; catch missing CLI and simulation dependencies.
-RUN aisimulate --version && \
-    {{ python_executable }} -c 'import dynamo.replay.simulation'
+{% set aisim_python = python_executable %}
+{% set aisim_installer = "uv pip install " + pip_target %}
+{% include "templates/aisim_install.Dockerfile" %}
 {% endif %}
 
 # Remove the vLLM source tree shipped in the base image to avoid pytest

@@ -168,7 +168,6 @@ COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /o
 RUN pip install --no-deps \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisim-*.whl \
         /opt/dynamo/wheelhouse/nixl/nixl*.whl \
         "distro==1.9.0"
 {% else %}
@@ -176,8 +175,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip && \
     pip install --break-system-packages --no-deps \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
-        /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisim-*.whl
+        /opt/dynamo/wheelhouse/ai_dynamo*any.whl
 
 # Install accelerate for diffusion/video worker pipelines (diffusers requires it
 # for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
@@ -526,9 +524,9 @@ RUN set -eux; \
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# AISim is installed with --no-deps; catch missing CLI and simulation dependencies.
-RUN aisimulate --version && \
-    python3 -c 'import dynamo.replay.simulation'
+{% set aisim_python = "python3" %}
+{% set aisim_installer = "python3 -m pip install" if device == "xpu" else "python3 -m pip install --break-system-packages" %}
+{% include "templates/aisim_install.Dockerfile" %}
 {% endif %}
 
 USER dynamo

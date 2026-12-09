@@ -315,16 +315,12 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     # Dynamo's own wheels — --no-deps preserves upstream's solve.
     uv pip install --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
     \
     # Third-party deps Dynamo wheels declare but upstream lacks. The
     # requirements.trtllm.txt file itself carries a `--no-binary imageio-ffmpeg`
     # directive that keeps the GPL-encumbered prebuilt ffmpeg off disk; IMAGEIO_FFMPEG_EXE
     # below points imageio at the in-tree LGPL CLI.
     uv pip install --no-deps --requirement /tmp/requirements.trtllm.txt && \
-    # AISim is installed with --no-deps; fail the build if its CLI or the Dynamo stack it loads cannot import.
-    aisimulate --version && \
-    python3 -c 'import dynamo.replay.simulation' && \
     \
     if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
@@ -520,6 +516,12 @@ RUN --mount=type=bind,from=workspace_files,source=/workspace_src,target=/tmp/wor
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc
 
 WORKDIR /workspace
+
+{% if target not in ("dev", "local-dev") %}
+{% set aisim_python = "python3" %}
+{% set aisim_installer = "uv pip install" %}
+{% include "templates/aisim_install.Dockerfile" %}
+{% endif %}
 
 USER dynamo
 
