@@ -1,5 +1,6 @@
 const ical = require('node-ical');
 const fs = require('fs');
+const { WINDOW_MS, occurrences } = require('./events/occurrences');
 
 const ICS_URL = 'https://calendar.google.com/calendar/ical/c_c2448d2efb09eac2ddee1f34524124135bd3f4554868769059105e18e1b97e8f%40group.calendar.google.com/public/full.ics';
 
@@ -66,9 +67,8 @@ async function main() {
   const events = await ical.async.fromURL(ICS_URL);
   const now = new Date();
 
-  const all = Object.values(events)
-    .filter(e => e.type === 'VEVENT' && e.start && e.summary && String(e.status || '').toUpperCase() !== 'CANCELLED')
-    .sort((a, b) => a.start - b.start);
+  // Recurring series expanded into their meetings, soonest first.
+  const all = occurrences(events, new Date(now.getTime() - WINDOW_MS), new Date(now.getTime() + WINDOW_MS));
 
   const past = all.filter(e => (e.end || e.start) < now).slice(-2);
   const future = all.filter(e => (e.end || e.start) >= now).slice(0, 3);

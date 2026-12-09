@@ -15,11 +15,11 @@ import {
   type DynamoEvent,
 } from "./events.generated";
 import {
-  MONTH_INDEX,
+  eventsInMonth,
+  isBeforeToday,
   resolveCalendarMonth,
   resolveToday,
 } from "./calendar-today";
-import { eventsInMonth, upcomingWithMeeting } from "./community-meeting";
 
 const CALENDAR_URL =
   "https://calendar.google.com/calendar/u/0/r?cid=Y19jMjQ0OGQyZWZiMDllYWMyZGRlZTFmMzQ1MjQxMjQxMzViZDNmNDU1NDg2ODc2OTA1OTEwNWUxOGUxYjk3ZThmQGdyb3VwLmNhbGVuZGFyLmdvb2dsZS5jb20";
@@ -114,10 +114,9 @@ export function EventsCalendar() {
   // Days in the displayed month that have something scheduled, so the grid
   // still carries event information now that the highlight marks today.
   const eventDays = new Set(
-    eventsInMonth([...UPCOMING_EVENTS, ...PAST_EVENTS], year, month, MONTH_INDEX)
+    eventsInMonth([...UPCOMING_EVENTS, ...PAST_EVENTS], year, month)
       .map((event) => Number(event.day)),
   );
-  const upcoming = upcomingWithMeeting(UPCOMING_EVENTS);
 
   return (
     <section
@@ -163,6 +162,7 @@ export function EventsCalendar() {
                     [
                       day === selectedDay ? "is-selected" : "",
                       eventDays.has(day) ? "has-event" : "",
+                      isBeforeToday(today, year, month, day) ? "is-past" : "",
                     ]
                       .filter(Boolean)
                       .join(" ") || undefined
@@ -193,8 +193,8 @@ export function EventsCalendar() {
           </div>
 
           <div className="dynamo-calendar__events">
-            {upcoming.length > 0 ? (
-              upcoming.slice(0, 4).map((event) => (
+            {UPCOMING_EVENTS.length > 0 ? (
+              UPCOMING_EVENTS.slice(0, 4).map((event) => (
                 <UpcomingEvent
                   key={`${event.start}-${event.title}`}
                   event={event}

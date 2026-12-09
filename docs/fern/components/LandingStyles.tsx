@@ -1153,6 +1153,16 @@ article:has(.dynamo-welcome) > header .fern-page-subtitle p {
   background: white;
 }
 
+/* Days before today, as of the last calendar refresh, fade back so the month
+   reads forward from today. A past event keeps its dot, in gray. */
+.dynamo-calendar__month-grid > .is-past {
+  opacity: 0.45;
+}
+
+.dynamo-calendar__month-grid > .has-event.is-past::after {
+  background: var(--grayscale-a9);
+}
+
 .dynamo-calendar__source {
   display: flex;
   align-items: center;
@@ -1659,6 +1669,8 @@ article:has(.dynamo-community-page) {
 
 .dynamo-community-text-link:hover { color: var(--dynamo-community-green) !important; }
 
+.dynamo-community-meeting__copy > .dynamo-community-meeting__note { margin-top: 0.9rem; font-size: 0.78rem; }
+
 .dynamo-community-calendar, .dynamo-community-channels { margin-top: 3.5rem; }
 
 .dynamo-community-calendar__window {
@@ -1818,6 +1830,17 @@ article:has(.dynamo-community-page) {
   color: color-mix(in srgb, var(--dynamo-community-green) 72%, var(--dynamo-community-ink));
 }
 
+/* Days before today, as of the last calendar refresh, gray out, event days
+   included, so the month reads forward from today. Placed after the has-event
+   rules, which these override at equal specificity. */
+.dynamo-community-calendar__day.is-past {
+  background: color-mix(in srgb, var(--grayscale-a3) 85%, transparent);
+}
+
+.dynamo-community-calendar__day.is-past .dynamo-community-calendar__number {
+  color: color-mix(in srgb, var(--dynamo-community-muted) 55%, transparent);
+}
+
 .dynamo-community-calendar__event-slot {
   position: relative;
   min-height: 3.5rem;
@@ -1860,6 +1883,17 @@ article:has(.dynamo-community-page) {
   -webkit-line-clamp: 2;
 }
 
+/* An event that had ended by the last refresh, today's included. Before the
+   hover rules, so hovering still lifts it. */
+.dynamo-community-calendar__event-slot.is-past > a {
+  background: color-mix(in srgb, var(--grayscale-a4) 45%, transparent);
+  color: var(--dynamo-community-muted) !important;
+}
+
+.dynamo-community-calendar__event-slot.is-past time {
+  color: inherit;
+}
+
 .dynamo-community-calendar__event-slot > a:hover,
 .dynamo-community-calendar__event-slot > a:focus-visible {
   z-index: 12;
@@ -1891,6 +1925,25 @@ article:has(.dynamo-community-page) {
 .dynamo-community-calendar__day:nth-child(7n - 1) .dynamo-community-calendar__event-slot > a:focus-visible {
   right: 0;
   left: auto;
+}
+
+.dynamo-community-calendar__more {
+  display: block;
+  padding: 0.1rem 0.48rem;
+  color: var(--dynamo-community-muted) !important;
+  font-size: 0.64rem;
+  font-weight: 750;
+  text-decoration: none !important;
+}
+
+.dynamo-community-calendar__more:hover,
+.dynamo-community-calendar__more:focus-visible {
+  color: color-mix(in srgb, var(--dynamo-community-green) 78%, var(--dynamo-community-ink)) !important;
+}
+
+.dynamo-community-calendar__more:focus-visible {
+  outline: 2px solid var(--dynamo-community-green);
+  outline-offset: 2px;
 }
 
 .dynamo-community-calendar__upcoming {
