@@ -193,3 +193,41 @@ fn active_requests_pickers_select_through_the_hosted_api() {
     let _: Result<WorkerId, SelectionFailure> =
         picker.select(&[], None, &HostedSelectionRequest::new(0));
 }
+
+/// Prefers a CPU worker, reading each row's device with no input group.
+struct CpuFirstPicker;
+
+impl WorkerPicker for CpuFirstPicker {
+    fn pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        let is_cpu = |row| {
+            let device: Option<WorkerDevice> = input.device(row);
+            device == Some(WorkerDevice::Cpu)
+        };
+        (0..input.len())
+            .find(|&row| is_cpu(row))
+            .or((!input.is_empty()).then_some(0))
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("empty candidate table"))
+    }
+}
+
+#[test]
+fn pickers_read_the_hosts_worker_devices() {
+    let Ok(picker) = WorkerSelectionPolicy::new("encode", Vec::new(), Box::new(CpuFirstPicker))
+        .into_hosted_picker()
+    else {
+        panic!("a picker-only policy runs hosted");
+    };
+    let devices = |worker_id: u64| match worker_id {
+        4 => Some(WorkerDevice::Cpu),
+        6 => Some(WorkerDevice::Accelerator),
+        _ => None,
+    };
+    let selected = picker
+        .select_with_devices(&[2, 6, 4], None, &devices, &HostedSelectionRequest::new(0))
+        .unwrap();
+    assert_eq!(selected, 4);
+}
