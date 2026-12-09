@@ -2966,6 +2966,11 @@ mod tests {
                 false,
             ),
             (ErrorType::Conflict, ErrorType::CannotConnect, false),
+            (
+                ErrorType::Backend(BackendError::Cancelled),
+                ErrorType::Unavailable,
+                false,
+            ),
             (ErrorType::NotImplemented, ErrorType::NotImplemented, false),
             (ErrorType::Internal, ErrorType::CannotConnect, true),
             (
@@ -2989,6 +2994,67 @@ mod tests {
                 "unexpected route classification for {error_type:?}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pre_stream_backend_cancelled_leaves_worker_routable_under_fault_detection() {
+        use crate::pipeline::network::{
+            ResponseStreamPrologue, StreamPrologueError,
+            egress::addressed_router::pre_stream_failure_error,
+        };
+
+        let (client, rt) = options_test_client("test_pre_stream_backend_cancelled_fault").await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+
+        let wire = serde_json::to_vec(&ResponseStreamPrologue {
+            error: Some("Generate Error: Cancelled: Generate: CANCELLED (Cancelled)".to_string()),
+            typed_error: Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Cancelled))
+                    .message("Generate: CANCELLED (Cancelled)")
+                    .build(),
+            ),
+        })
+        .unwrap();
+        let decoded: ResponseStreamPrologue = serde_json::from_slice(&wire).unwrap();
+        let prologue_err = StreamPrologueError {
+            message: decoded.error.expect("wire error text"),
+            typed_error: decoded.typed_error,
+        };
+        let err = router
+            .wrap_with_fault_detection(
+                Err(pre_stream_failure_error(prologue_err).into()),
+                instance_id,
+                tracing::Span::none(),
+            )
+            .expect_err("dispatch failure propagates");
+        let dynamo_err = err
+            .downcast_ref::<DynamoError>()
+            .expect("returns DynamoError");
+        assert_eq!(dynamo_err.error_type(), ErrorType::Unavailable);
+        assert_eq!(dynamo_err.reason().as_str(), "backend.dispatch_cancelled");
+        assert!(std::error::Error::source(dynamo_err).is_none());
+        assert!(
+            client.instance_ids_avail().contains(&instance_id),
+            "pre-stream backend cancellation must not inhibit a healthy worker"
+        );
+
+        let untyped = StreamPrologueError::from_message("Generate Error: legacy disconnect");
+        let _ = router.wrap_with_fault_detection(
+            Err(pre_stream_failure_error(untyped).into()),
+            instance_id,
+            tracing::Span::none(),
+        );
+        assert!(
+            !client.instance_ids_avail().contains(&instance_id),
+            "an untyped legacy prologue must still inhibit the worker"
+        );
+
+        rt.shutdown();
     }
 
     #[test]

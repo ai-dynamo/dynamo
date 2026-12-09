@@ -12,7 +12,7 @@ use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
 use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
-use crate::error::{DynamoError, ErrorClass, ErrorType};
+use crate::error::{DynamoError, ErrorClass, ErrorReason, ErrorType};
 use crate::logging::inject_trace_headers_into_map;
 use crate::metrics::frontend_perf::STAGE_DURATION_SECONDS;
 use crate::metrics::request_plane::{
@@ -98,7 +98,25 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// the outer type, so causes typed one of [`MIGRATION_SENSITIVE_ERROR_REASONS`]
 /// are withheld rather than attached. The worker's text stays in the message
 /// either way; only the machine-readable type is withheld.
+/// A typed `backend.cancelled` prologue from a live caller returns a
+/// retry-eligible `Unavailable` (`backend.dispatch_cancelled`) without a
+/// `CannotConnect` ancestor so fault detection leaves the worker routable.
 pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
+    if let Some(typed) = error.typed_error.as_ref()
+        && typed.reason().as_str() == "backend.cancelled"
+    {
+        return DynamoError::builder()
+            .error_type(ErrorType::Unavailable)
+            .reason(
+                ErrorReason::new("backend.dispatch_cancelled")
+                    .expect("backend.dispatch_cancelled is a registered catalog reason"),
+            )
+            .message(format!(
+                "Worker generate() failed before response stream: {error}"
+            ))
+            .build();
+    }
+
     let builder = DynamoError::builder()
         .error_type(ErrorType::CannotConnect)
         .message(format!(
