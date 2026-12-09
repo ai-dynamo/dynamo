@@ -49,6 +49,7 @@ members = [
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
+    "lib/backends/robot-policy",
     "lib/backends/vllm",
     "lib/backends/trtllm",
     "lib/backends/lpx",
@@ -98,7 +99,7 @@ dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.9.0
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.9.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.9.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
-aisim-core = { version = "=0.15.0-dev.202611230000000114" }
+aisim-core = { version = "=0.15.0-dev.202612010000000115" }
 
 # Local crates
 dynamo-runtime = { path = "lib/runtime", version = "1.9.0" }
@@ -216,6 +217,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "stream",
     "rustls-tls",
 ] }
+rmp = "0.8"
 rmp-serde = { version = "1" }
 serde_bytes = { version = "0.11" }
 seqlock = { version = "0.2.0" }
