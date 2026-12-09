@@ -61,7 +61,7 @@ The migration system handles two distinct failure scenarios:
 
 **Scenario**: The connection is lost or an ongoing request ends with a migratable error.
 
-**Error Pattern**: A migratable stream error is reported before generation completes.
+**Error Pattern**: A migratable stream error is reported before generation completes. For example, when a vLLM decode worker cannot load the KV cache from its prefill worker, it ends the request with a migratable error, so the request is retried on another prefill and decode pair.
 
 **Migration Process**:
 

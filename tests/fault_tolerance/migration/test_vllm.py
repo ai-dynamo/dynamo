@@ -6,12 +6,17 @@ Test Execution Times (Last Run: 2026-01-09):
 - test_request_migration_vllm_aggregated: ~95s
 - test_request_migration_vllm_kv_transfer: N/A
 - test_request_migration_vllm_decode: ~115s
+- test_request_migration_vllm_prefill_lost_before_kv_load: ~50s
 """
 
 import json
 import logging
 import os
+import signal
+import threading
+import time
 
+import psutil
 import pytest
 
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME, DynamoPortRange
@@ -27,6 +32,7 @@ from .utils import (
     managed_processes_concurrently,
     run_migration_test,
     wait_for_endpoint_instances,
+    wait_for_worker_request_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -614,3 +620,117 @@ def test_request_migration_vllm_decode(
                     migration_limit, migration_max_seq_len
                 ),
             )
+
+
+@pytest.mark.timeout(350)
+@pytest.mark.nightly
+@pytest.mark.profiled_vram_gib(6.9)
+@pytest.mark.requested_vllm_kv_cache_bytes(331_711_000)
+@pytest.mark.parametrize(
+    ("migration_limit", "request_plane"),
+    [
+        pytest.param(3, "nats", id="migration_enabled-nats"),
+        pytest.param(0, "tcp", id="migration_disabled-tcp"),
+    ],
+    indirect=["request_plane"],
+)
+def test_request_migration_vllm_prefill_lost_before_kv_load(
+    request,
+    runtime_services_dynamic_ports,
+    set_ucx_tls_no_mm,
+    predownload_models,
+    migration_limit,
+):
+    """
+    The prefill worker dies after handing off a request but before the decode
+    worker has loaded its KV cache, so vLLM fails the KV load on decode.
+
+    Setup: 2 prefill workers + 1 decode worker
+
+    The decode engine core is paused (SIGSTOP) while the request is prefilled
+    and handed off, and resumed once that prefill worker is killed. Its NIXL
+    handshake with the dead prefill then fails, and vLLM finishes the request
+    with finish_reason="error". With migration enabled, the request must be
+    retried on the surviving prefill worker; with it disabled, it must fail.
+    """
+    with DynamoFrontendProcess(
+        request,
+        migration_limit=migration_limit,
+        migration_max_seq_len=None,
+    ) as frontend:
+        prefill1 = DynamoWorkerProcess(
+            request,
+            "prefill1",
+            frontend.frontend_port,
+            is_prefill=True,
+            max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
+        )
+        prefill2 = DynamoWorkerProcess(
+            request,
+            "prefill2",
+            frontend.frontend_port,
+            is_prefill=True,
+            max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
+        )
+        decode = DynamoWorkerProcess(
+            request,
+            "decode",
+            frontend.frontend_port,
+            is_prefill=False,
+            max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
+        )
+        with managed_processes_concurrently(prefill1, prefill2, decode):
+            wait_for_endpoint_instances(
+                frontend.frontend_port,
+                {("prefill", "generate"): 2, ("backend", "generate"): 1},
+            )
+
+            # The engine core and its helpers; the Dynamo process stays
+            # responsive and logs the request when it arrives.
+            decode_engine = psutil.Process(decode.get_pid()).children(recursive=True)
+            prefill_procs = [psutil.Process(p.get_pid()) for p in (prefill1, prefill2)]
+
+            def prefill_killed() -> bool:
+                return any(
+                    not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE
+                    for proc in prefill_procs
+                )
+
+            def resume_decode_after_prefill_killed() -> None:
+                deadline = time.monotonic() + 30
+                while not prefill_killed() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                for proc in decode_engine:
+                    proc.send_signal(signal.SIGCONT)
+
+            def wait_for_handoff() -> None:
+                # Decode logs the request once prefill has handed it off.
+                wait_for_worker_request_id(decode, "Decode Request ID: ", "")
+                threading.Thread(
+                    target=resume_decode_after_prefill_killed, daemon=True
+                ).start()
+
+            for proc in decode_engine:
+                proc.send_signal(signal.SIGSTOP)
+            try:
+                run_migration_test(
+                    frontend,
+                    prefill1,
+                    prefill2,
+                    receiving_pattern="Prefill Request ID: ",
+                    migration_limit=migration_limit,
+                    migration_max_seq_len=None,
+                    immediate_kill=True,
+                    use_chat_completion=True,
+                    stream=True,
+                    max_tokens=KV_TRANSFER_MAX_TOKENS,
+                    use_long_prompt=True,
+                    long_prompt_repetitions=KV_TRANSFER_PROMPT_REPETITIONS,
+                    before_worker_fault=wait_for_handoff,
+                )
+            finally:
+                for proc in decode_engine:
+                    try:
+                        proc.send_signal(signal.SIGCONT)
+                    except psutil.NoSuchProcess:
+                        pass

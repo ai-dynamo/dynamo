@@ -100,6 +100,7 @@ from dynamo.llm import (
 )
 from dynamo.llm.exceptions import (
     Cancelled,
+    Disconnected,
     EngineShutdown,
     InvalidArgument,
     WorkerOverloaded,
@@ -4249,6 +4250,23 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
+                        if (
+                            kv_params is not None
+                            and tok.get("finish_reason") == "error"
+                        ):
+                            # vLLM finishes a request with a bare "error" for a
+                            # retryable internal failure. On the decode leg of a
+                            # prefill handoff that is usually a failed KV load
+                            # from the prefill worker (kv_load_failure_policy
+                            # "fail"), so let the frontend migrate the request to
+                            # a new prefill/decode pair. Disconnected rather than
+                            # StreamIncomplete: the router quarantines a worker
+                            # that returns StreamIncomplete, and this one is healthy.
+                            raise Disconnected(
+                                f"vLLM failed disaggregated decode request {request_id} "
+                                "with finish_reason=error; loading its KV cache from "
+                                "the prefill worker likely failed"
+                            )
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
