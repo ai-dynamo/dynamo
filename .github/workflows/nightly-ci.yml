@@ -901,6 +901,8 @@ jobs:
         id: setup
         uses: ./.github/actions/setup-dynamo-operator
         with:
+          # Sole writer of this name; retry cleanup rather than adopting a stale release.
+          reset_existing: 'true'
           vcluster_name: nightly-efa-${{ github.run_id }}
           # From ECR, like the test images below: these nodes pull ECR without a secret.
           registry: ${{ vars.ECR_REGISTRY }}

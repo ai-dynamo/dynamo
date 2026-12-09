@@ -71,10 +71,19 @@ kubectl() {
 
 
 @pytest.mark.parametrize(
-    ("helm_mode", "secret_status"),
-    [("works", 0), ("fails", 0), ("missing", 0), ("missing", 1)],
+    ("namespace", "helm_mode", "secret_status", "expect_secret_delete", "status"),
+    [
+        ("dynamo-deploy-test", "works", 0, False, 0),
+        ("dynamo-deploy-test", "fails", 0, False, 1),
+        ("dynamo-deploy-test", "times-out", 0, False, 1),
+        ("dynamo-deploy-test", "missing", 0, True, 0),
+        ("dynamo-deploy-test", "missing", 1, True, 1),
+        ("gh-test", "fails", 0, True, 0),
+    ],
 )
-def test_shared_namespace_fallback_removes_helm_release(helm_mode, secret_status):
+def test_fallback_helm_release_cleanup(
+    namespace, helm_mode, secret_status, expect_secret_delete, status
+):
     step = next(
         step
         for step in action_steps("teardown-dynamo-operator")
@@ -87,6 +96,7 @@ def test_shared_namespace_fallback_removes_helm_release(helm_mode, secret_status
 timeout() {
     [ "$1 $2 $3 $4" = "--kill-after=10s 150s helm uninstall" ] || return 2
     echo "timeout $*"
+    [ "$HELM_MODE" != times-out ] || return 124
     shift 2
     "$@"
 }
@@ -97,24 +107,33 @@ helm() {
 }
 kubectl() {
     case "$1 $2" in
-        "get namespace") echo namespace/dynamo-deploy-test ;;
+        "get namespace") echo "namespace/$NAMESPACE" ;;
         "delete secret") echo "kubectl $*"; return "$SECRET_STATUS" ;;
         "delete statefulset") echo "kubectl $*" ;;
     esac
 }
 """,
-        "dynamo-deploy-test",
+        namespace,
     )
-    assert result.returncode == secret_status, result.stderr
+    assert result.returncode == status, result.stderr
     assert "kubectl delete statefulset ci-test" in result.stdout
     assert (
-        "timeout --kill-after=10s 150s helm uninstall ci-test -n dynamo-deploy-test"
+        f"timeout --kill-after=10s 150s helm uninstall ci-test -n {namespace}"
         in result.stdout
     ) == (helm_mode != "missing")
     assert (
-        "kubectl delete secret -n dynamo-deploy-test -l owner=helm,name=ci-test"
+        f"kubectl delete secret -n {namespace} -l owner=helm,name=ci-test"
         in result.stdout
-    ) == (helm_mode != "works")
+    ) == expect_secret_delete
+
+
+def test_efa_setup_resets_existing_vcluster():
+    path = ACTIONS.parent / "workflows/nightly-ci.yml"
+    if not path.exists():
+        pytest.skip("GitHub Actions source is not available")
+    steps = yaml.safe_load(path.read_text())["jobs"]["efa-deploy-operator"]["steps"]
+    setup = next(step for step in steps if step.get("id") == "setup")
+    assert setup["with"]["reset_existing"] == "true"
 
 
 @pytest.mark.parametrize("namespace", ["gh-test", "dynamo-deploy-test"])

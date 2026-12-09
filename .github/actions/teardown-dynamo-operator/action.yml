@@ -100,9 +100,20 @@ runs:
           ! timeout --kill-after=10s 5m vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1; then
           echo "::warning::vcluster delete unavailable or failed; falling back to Helm and kubectl"
           release_cleanup_failed=false
-          if ! command -v helm >/dev/null || \
-            ! timeout --kill-after=10s 150s helm uninstall "${VCLUSTER_NAME}" \
+          delete_release_secrets=false
+          if command -v helm >/dev/null; then
+            if ! timeout --kill-after=10s 150s helm uninstall "${VCLUSTER_NAME}" \
               -n "${NAMESPACE}" --ignore-not-found --timeout 2m; then
+              if [ "${NAMESPACE}" = "dynamo-deploy-test" ]; then
+                release_cleanup_failed=true
+              else
+                delete_release_secrets=true
+              fi
+            fi
+          else
+            delete_release_secrets=true
+          fi
+          if [ "${delete_release_secrets}" = true ]; then
             if ! kubectl delete secret -n "${NAMESPACE}" \
               -l "owner=helm,name=${VCLUSTER_NAME}" \
               --ignore-not-found --timeout=30s --request-timeout=30s; then
