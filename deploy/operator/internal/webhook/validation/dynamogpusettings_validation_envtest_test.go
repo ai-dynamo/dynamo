@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -60,6 +61,28 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 			},
 		},
 		{
+			name: "a Pod power limit over 10,000 W is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Pods[0].PowerLimitWatts = 10001
+					return settings
+				}(),
+				wantSchemaError: `spec.pods[0].powerLimitWatts: Invalid value: 10001: spec.pods[0].powerLimitWatts in body should be less than or equal to 10000`,
+			},
+		},
+		{
+			name: "a GPU power limit of 0 W is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.GPUs[0].PowerLimitWatts = 0
+					return settings
+				}(),
+				wantSchemaError: `spec.gpus[0].powerLimitWatts: Invalid value: 0: spec.gpus[0].powerLimitWatts in body should be greater than or equal to 1`,
+			},
+		},
+		{
 			name: "a power limit written in milliwatts is refused",
 			test: admissionTestCase{
 				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
@@ -79,6 +102,17 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					return settings
 				}(),
 				wantSchemaError: `spec.default.powerLimitWatts: Invalid value: 0: spec.default.powerLimitWatts in body should be greater than or equal to 1`,
+			},
+		},
+		{
+			name: "a default power limit over 10,000 W is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Default.PowerLimitWatts = 10001
+					return settings
+				}(),
+				wantSchemaError: `spec.default.powerLimitWatts: Invalid value: 10001: spec.default.powerLimitWatts in body should be less than or equal to 10000`,
 			},
 		},
 		{
@@ -112,6 +146,17 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					return settings
 				}(),
 				wantSchemaError: `spec.fallback.powerLimitWatts: Invalid value: 0: spec.fallback.powerLimitWatts in body should be greater than or equal to 1`,
+			},
+		},
+		{
+			name: "a fallback power limit over 10,000 W is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Fallback.PowerLimitWatts = 10001
+					return settings
+				}(),
+				wantSchemaError: `spec.fallback.powerLimitWatts: Invalid value: 10001: spec.fallback.powerLimitWatts in body should be less than or equal to 10000`,
 			},
 		},
 		{
@@ -154,6 +199,44 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					return settings
 				}(),
 				wantSchemaError: `spec.pods: Too many: 2049: must have at most 2048 items`,
+			},
+		},
+		{
+			name: "more GPU entries than the limit are refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.GPUs = make([]nvidiacomv1alpha1.DynamoGPUSettingsGPU, 4097)
+					for i := range settings.Spec.GPUs {
+						settings.Spec.GPUs[i] = nvidiacomv1alpha1.DynamoGPUSettingsGPU{
+							GPUUUID: fmt.Sprintf("GPU-0b0a5d5a-ec0b-c0f1-d3e4-%012x", i), PowerLimitWatts: 600,
+						}
+					}
+					return settings
+				}(),
+				wantSchemaError: `spec.gpus: Too many: 4097: must have at most 4096 items`,
+			},
+		},
+		{
+			name: "a Pod name in upper case is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Pods[0].PodName = "Llama-Decode-0"
+					return settings
+				}(),
+				wantSchemaError: `spec.pods[0].podName: Invalid value: "Llama-Decode-0": spec.pods[0].podName in body should match '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'`,
+			},
+		},
+		{
+			name: "a Pod name longer than 253 characters is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Pods[0].PodName = strings.Repeat("a", 254)
+					return settings
+				}(),
+				wantSchemaError: `spec.pods[0].podName: Too long: may not be longer than 253`,
 			},
 		},
 		{
@@ -246,6 +329,28 @@ func TestDynamoGPUSettingsSchema(t *testing.T) {
 					return settings
 				}(),
 				wantSchemaError: `spec.controller: Invalid value: "example.com/power": spec.controller in body should match '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'`,
+			},
+		},
+		{
+			name: "a controller name longer than 63 characters is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.Controller = strings.Repeat("a", 64)
+					return settings
+				}(),
+				wantSchemaError: `spec.controller: Too long: may not be longer than 63`,
+			},
+		},
+		{
+			name: "a decisionNumber of 0 is refused",
+			test: admissionTestCase{
+				object: func() *nvidiacomv1alpha1.DynamoGPUSettings {
+					settings := gpuSettingsForAdmission()
+					settings.Spec.DecisionNumber = 0
+					return settings
+				}(),
+				wantSchemaError: `spec.decisionNumber: Invalid value: 0: spec.decisionNumber in body should be greater than or equal to 1`,
 			},
 		},
 		{
