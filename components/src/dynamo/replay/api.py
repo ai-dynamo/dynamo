@@ -549,9 +549,11 @@ def _with_planner_telemetry(replay_kwargs: dict[str, Any], adapter) -> dict[str,
     They emulate the frontend's latency histograms from the completion
     feedback of the replay telemetry. A caller that configured telemetry
     keeps its sinks and sampling interval; the Planner's callback is chained
-    after the caller's.
+    after the caller's. A scaling policy without ``telemetry_request`` asks
+    for nothing.
     """
-    request = adapter.telemetry_request()
+    telemetry_request = getattr(adapter, "telemetry_request", None)
+    request = telemetry_request() if telemetry_request is not None else None
     if request is None:
         return replay_kwargs
     callback, interval_ms = request

@@ -159,6 +159,12 @@ def test_planner_without_series_options_leaves_the_replay_arguments_alone() -> N
     assert api._with_planner_telemetry(kwargs, _PlannerAdapter(None)) is kwargs
 
 
+def test_scaling_policy_without_the_hook_leaves_the_replay_arguments_alone() -> None:
+    kwargs = {"capture_per_request": True}
+    assert api._with_planner_telemetry(kwargs, None) is kwargs
+    assert api._with_planner_telemetry(kwargs, object()) is kwargs
+
+
 def test_planner_series_options_turn_on_callback_only_telemetry() -> None:
     def planner_callback(_sample):
         return None
