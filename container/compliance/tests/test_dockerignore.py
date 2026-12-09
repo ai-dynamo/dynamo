@@ -17,24 +17,51 @@ pytestmark = [
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
-
-@pytest.mark.skipif(
-    not (REPO_ROOT / ".dockerignore").exists(),
-    reason=".dockerignore is excluded from container build contexts",
+# Folders that the root .dockerignore removes from the build context.
+EXCLUDED_DIRS = (
+    "deploy/global-discovery-mcs",
+    "deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade",
+    "lib/runtime/examples",
 )
-def test_dockerignore_excludes_shipped_lockfiles() -> None:
-    rules = {
-        line.strip()
-        for line in (REPO_ROOT / ".dockerignore").read_text().splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    }
-    assert {
-        "deploy/**/go.mod",
-        "deploy/**/go.sum",
-        "deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade/",
-        "deploy/global-discovery-mcs/",
-        "lib/runtime/examples/",
-    } <= rules
-    assert "lib/bindings/python/Cargo.lock" not in rules
-    assert "deploy/utils/" not in rules
-    assert "deploy/operator/" not in rules
+# Paths that root-context images still need.
+KEPT = (
+    "deploy/operator/Dockerfile",
+    "deploy/utils",
+    "lib/bindings/python/Cargo.lock",
+)
+
+
+def _go_manifests_under_deploy() -> list[str]:
+    deploy = REPO_ROOT / "deploy"
+    return sorted(
+        str(path.relative_to(REPO_ROOT))
+        for name in ("go.mod", "go.sum")
+        for path in deploy.rglob(name)
+    )
+
+
+def test_dockerignore_excludes_uncompiled_sources() -> None:
+    dockerignore = REPO_ROOT / ".dockerignore"
+    if dockerignore.exists():
+        # Source checkout: the rules exist, and no rule names a kept path.
+        rules = {
+            line.strip()
+            for line in dockerignore.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        expected = {"deploy/**/go.mod", "deploy/**/go.sum"}
+        expected |= {f"{path}/" for path in EXCLUDED_DIRS}
+        assert expected <= rules
+        for path in KEPT:
+            assert path not in rules and f"{path}/" not in rules
+        return
+
+    # Image built from the root context: .dockerignore excludes itself, so
+    # check the files that Docker copied. A later negation or a broader
+    # pattern changes this result.
+    missing = [path for path in KEPT if not (REPO_ROOT / path).exists()]
+    assert not missing, f"Kept paths are missing from the build context: {missing}"
+    present = [path for path in EXCLUDED_DIRS if (REPO_ROOT / path).exists()]
+    assert not present, f"Excluded folders reached the build context: {present}"
+    manifests = _go_manifests_under_deploy()
+    assert not manifests, f"Go manifests reached the build context: {manifests}"
