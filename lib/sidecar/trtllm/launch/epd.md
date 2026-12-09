@@ -5,12 +5,17 @@ SPDX-License-Identifier: Apache-2.0
 
 # Image encoder disaggregation
 
+> [!NOTE]
+> Image EPD is available from TensorRT-LLM nightly `1.4.0rc6.dev202612040007`.
+
 These experimental examples require matching TensorRT-LLM OpenEngine and
 Dynamo sidecar builds implementing unary Encode, encoded-media references and
 explicit release. The engine schema release must be one of `TESTED_SCHEMA_RELEASES` in
 `lib/backends/trtllm/src/lib.rs`, which the launchers' preflight repeats; older
 runtimes cannot run these topologies. Image handoffs support TP/PP/CP=1; video and audio
 encoder handoffs are not supported.
+
+## Routing and transfer
 
 These topologies do not support Dynamo image-aware KV routing. Native prefix-cache
 reuse can still occur, but it does not establish image-block overlap for Dynamo

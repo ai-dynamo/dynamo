@@ -17,6 +17,7 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::types::experimental::actions::ActionBidirectionalEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -220,6 +221,7 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
+    pub(crate) action_engine: Option<ActionBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
@@ -290,6 +292,7 @@ impl WorkerSet {
             transcriptions_engine: None,
             tensor_engine: None,
             realtime_engine: None,
+            action_engine: None,
             generate_engine: None,
             systemone_preprocessor: None,
             image_routing: None,
@@ -408,6 +411,10 @@ impl WorkerSet {
         self.realtime_engine.is_some()
     }
 
+    pub fn has_action_engine(&self) -> bool {
+        self.action_engine.is_some()
+    }
+
     pub fn has_generate_engine(&self) -> bool {
         self.generate_engine.is_some()
     }
@@ -457,6 +464,7 @@ impl WorkerSet {
             || self.has_audios_engine()
             || self.has_transcriptions_engine()
             || self.has_realtime_engine()
+            || self.has_action_engine()
             || self.has_generate_engine()
     }
 
@@ -576,6 +584,12 @@ impl WorkerSet {
         self.generate_engine = Some(engine);
     }
 
+    /// Install an action-policy engine directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_action_engine(&mut self, engine: ActionBidirectionalEngine) {
+        self.action_engine = Some(engine);
+    }
+
     /// Install the System One preprocessor directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_systemone_preprocessor(&mut self, preprocessor: Arc<OpenAIPreprocessor>) {
@@ -678,6 +692,7 @@ impl WorkerSet {
         retain_for_requests!(transcriptions_engine);
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
+        retain_for_requests!(action_engine);
         retain_for_requests!(generate_engine);
         self.allocator_trim_wrapped = true;
     }
@@ -721,6 +736,8 @@ impl WorkerSet {
             // Realtime is bidirectional, so the server-streaming LoRA context wrapper cannot
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
+            // Bidirectional like Realtime: no LoRA context wrapper, so fail closed.
+            action_engine: None,
             generate_engine,
             systemone_preprocessor: None,
             image_routing: None,
@@ -761,6 +778,7 @@ impl Drop for WorkerSet {
 mod tests {
     use super::*;
     use crate::types::Annotated;
+    use crate::types::experimental::actions::{ActionFrame, ActionResponse};
     use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
     use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
     use crate::types::openai::chat_completions::{
@@ -783,7 +801,7 @@ mod tests {
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::engine::AsyncEngine;
-    use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
+    use dynamo_runtime::pipeline::{Error, ManyIn, ManyOut, SingleIn};
     use std::{marker::PhantomData, sync::Mutex};
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
@@ -836,6 +854,19 @@ mod tests {
         Resp: dynamo_runtime::engine::Data,
     {
         async fn generate(&self, _req: SingleIn<Req>) -> Result<ManyOut<Annotated<Resp>>, Error> {
+            unimplemented!("stub for is_prefill_set classification tests only")
+        }
+    }
+
+    /// [`StubEngine`] for the action slot, whose response is not an `Annotated`.
+    struct StubActionEngine;
+
+    #[async_trait]
+    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, Error> for StubActionEngine {
+        async fn generate(
+            &self,
+            _frames: ManyIn<ActionFrame>,
+        ) -> Result<ManyOut<ActionResponse>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
     }
@@ -1016,9 +1047,10 @@ mod tests {
     }
 
     #[test]
-    fn adapter_view_does_not_advertise_unwrapped_realtime_engine() {
+    fn adapter_view_does_not_advertise_unwrapped_bidirectional_engines() {
         let mut base = make_worker_set("ns1", "abc123");
         base.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
+        base.action_engine = Some(Arc::new(StubActionEngine));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
@@ -1029,6 +1061,8 @@ mod tests {
 
         assert!(base.has_realtime_engine());
         assert!(!adapter.has_realtime_engine());
+        assert!(base.has_action_engine());
+        assert!(!adapter.has_action_engine());
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
@@ -1122,6 +1156,12 @@ mod tests {
             has_realtime_engine,
             Arc::new(crate::engines::EchoBidirectionalEngine),
             "realtime"
+        );
+        check!(
+            action_engine,
+            has_action_engine,
+            Arc::new(StubActionEngine),
+            "action"
         );
         check!(
             generate_engine,

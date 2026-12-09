@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import sys
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,16 +32,57 @@ COMMANDS = {
 
 MODES = {
     ("claude", "verify"): "plan",
-    ("claude", "act"): "bypassPermissions",
+    ("claude", "act"): "plan",
     ("codex", "verify"): "read-only",
-    ("codex", "act"): "agent",
+    ("codex", "act"): "read-only",
     ("opencode", "verify"): "plan",
-    ("opencode", "act"): "build",
+    ("opencode", "act"): "plan",
 }
+AUTO_APPROVE_ACT_MODES = {
+    "claude": "bypassPermissions",
+    "codex": "agent",
+    "opencode": "build",
+}
+
+PASSTHROUGH_ENV_VARS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
+)
 
 
 @dataclass(frozen=True)
 class HarnessConfig:
+    api_key: str
     command: tuple[str, ...]
     environment: dict[str, str]
     gateway_url: str | None
@@ -52,8 +94,9 @@ class HarnessConfig:
 class HarnessClient:
     """Collect text responses and enforce the requested capability boundary."""
 
-    def __init__(self, capability: str):
+    def __init__(self, capability: str, auto_approve: bool = False):
         self.capability = capability
+        self.auto_approve = auto_approve
         self.parts: list[str] = []
 
     async def request_permission(
@@ -65,6 +108,14 @@ class HarnessClient:
     ) -> dict[str, Any]:
         del session_id, tool_call, kwargs
         if self.capability == "act":
+            if not self.auto_approve:
+                sys.stderr.write(
+                    "[drive_harness] permission request rejected (fail-closed): "
+                    "pass --auto-approve with --capability act to allow autonomous "
+                    "one-time tool approvals.\n"
+                )
+                sys.stderr.flush()
+                return {"outcome": {"outcome": "cancelled"}}
             for option in options:
                 if option.kind == "allow_once":
                     return {
@@ -89,7 +140,7 @@ class HarnessClient:
         return "".join(self.parts).strip()
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--harness", choices=sorted(COMMANDS), required=True)
     parser.add_argument("--base-url", required=True)
@@ -97,8 +148,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, required=True)
     parser.add_argument("--add-dir", action="append", default=[], type=Path)
     parser.add_argument("--capability", choices=("verify", "act"), default="verify")
+    parser.add_argument(
+        "--auto-approve",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly opt in to auto-approving allow_once tool permission requests "
+            "when --capability act is set (fail-closed by default)."
+        ),
+    )
     parser.add_argument("--api-key-env", default="DYNAMO_API_KEY")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.auto_approve and args.capability != "act":
+        parser.error("--auto-approve requires --capability act")
+    return args
 
 
 def normalize_base_url(value: str) -> tuple[str, str]:
@@ -109,6 +172,15 @@ def normalize_base_url(value: str) -> tuple[str, str]:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError("--base-url must be an absolute HTTP(S) URL")
     return root, f"{root}/v1"
+
+
+def _redact_url_for_log(url: str) -> str:
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return f"{parsed.scheme}://{netloc}{parsed.path}"
 
 
 def validate_paths(cwd: Path, additional: list[Path]) -> tuple[Path, list[Path]]:
@@ -126,16 +198,30 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
     if not args.model.strip():
         raise ValueError("--model must not be empty")
     root_url, openai_url = normalize_base_url(args.base_url)
-    environment = dict(os.environ)
-    api_key = environment.get(args.api_key_env) or "dummy"
+    environment = {}
+    for name in PASSTHROUGH_ENV_VARS:
+        value = os.environ.get(name)
+        if value is not None:
+            environment[name] = value
+    api_key = os.environ.get(args.api_key_env) or "dummy"
     gateway_url = None
     session_model = args.model
 
     if args.harness == "claude":
         gateway_url = root_url
+        environment["ANTHROPIC_SMALL_FAST_MODEL"] = (
+            os.environ.get("ANTHROPIC_SMALL_FAST_MODEL") or args.model
+        )
+        # Disabling the attribution header preserves KV cache hits on Dynamo.
+        environment["CLAUDE_CODE_ATTRIBUTION_HEADER"] = (
+            os.environ.get("CLAUDE_CODE_ATTRIBUTION_HEADER") or "0"
+        )
+        gateway_hint_headers = os.environ.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS")
+        if gateway_hint_headers:
+            environment["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = gateway_hint_headers
     elif args.harness == "codex":
         gateway_url = openai_url
-        codex_config_raw = environment.get("CODEX_CONFIG", "{}")
+        codex_config_raw = os.environ.get("CODEX_CONFIG", "{}")
         codex_config = json.loads(codex_config_raw)
         if not isinstance(codex_config, dict):
             raise ValueError("CODEX_CONFIG must contain a JSON object")
@@ -170,11 +256,16 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
             }
         )
 
+    mode = MODES[(args.harness, args.capability)]
+    if args.capability == "act" and args.auto_approve:
+        mode = AUTO_APPROVE_ACT_MODES[args.harness]
+
     return HarnessConfig(
+        api_key=api_key,
         command=COMMANDS[args.harness],
         environment=environment,
         gateway_url=gateway_url,
-        mode=MODES[(args.harness, args.capability)],
+        mode=mode,
         model=args.model,
         session_model=session_model,
     )
@@ -262,11 +353,23 @@ def emit(value: Any) -> None:
 
 async def run(args: argparse.Namespace) -> None:
     cwd, additional = validate_paths(args.cwd, args.add_dir)
+    root_url, _ = normalize_base_url(args.base_url)
     config = build_config(args)
     if shutil.which(config.command[0]) is None:
         raise FileNotFoundError(f"executable not found: {config.command[0]}")
 
-    client = HarnessClient(args.capability)
+    if args.capability == "act" and not args.auto_approve:
+        sys.stderr.write(
+            "[drive_harness] act without --auto-approve stays read-only.\n"
+        )
+    sys.stderr.write(
+        f"[drive_harness] starting harness={args.harness} "
+        f"base_url={_redact_url_for_log(root_url)} "
+        f"cwd={cwd} capability={args.capability} auto_approve={args.auto_approve}\n"
+    )
+    sys.stderr.flush()
+
+    client = HarnessClient(args.capability, auto_approve=args.auto_approve)
     async with spawn_agent_process(
         client,
         *config.command,
@@ -283,11 +386,10 @@ async def run(args: argparse.Namespace) -> None:
                 client_capabilities=capabilities,
             )
             if config.gateway_url:
-                api_key = config.environment.get(args.api_key_env) or "dummy"
                 headers = (
-                    {"x-api-key": api_key}
+                    {"x-api-key": config.api_key}
                     if args.harness == "claude"
-                    else {"Authorization": f"Bearer {api_key}"}
+                    else {"Authorization": f"Bearer {config.api_key}"}
                 )
                 gateway = {
                     "baseUrl": config.gateway_url,
@@ -353,7 +455,23 @@ def main() -> int:
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:
+        sys.stderr.write("[drive_harness] interrupted\n")
+        sys.stderr.flush()
         return 130
+    except (
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+        json.JSONDecodeError,
+    ) as error:
+        sys.stderr.write(f"[drive_harness] {type(error).__name__}: {error}\n")
+        sys.stderr.flush()
+        return 1
+    except Exception:
+        sys.stderr.write(traceback.format_exc())
+        sys.stderr.flush()
+        return 2
     return 0
 
 
