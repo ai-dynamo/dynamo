@@ -125,12 +125,12 @@ async fn output_budget_is_clamped_to_the_remaining_context_window() {
         ));
         assert_eq!(terminal.usage.as_ref().unwrap().completion_tokens, 4);
 
-        for prompt_len in [8, 9] {
+        for (prompt_len, code) in [(8, Code::InvalidArgument), (9, Code::Internal)] {
             clamped.input = Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
                 ids: vec![1; prompt_len],
             }));
             let error = generate_error(&service, clamped.clone()).await;
-            assert_eq!(error.code(), Code::InvalidArgument);
+            assert_eq!(error.code(), code);
             assert!(error.message().contains("context length"), "{error}");
         }
     }
@@ -173,6 +173,48 @@ async fn every_streamed_token_carries_a_logprob_when_requested() {
             assert!(token.tokens.iter().all(|info| info.logprob.is_none()));
         }
     }
+}
+
+/// The real servicer sends no `TokenOutput.text` when `extra.detokenize` is
+/// false, decodes `TokenInfo.token` only on the logprobs path, and refuses a
+/// non-boolean `detokenize`.
+#[tokio::test]
+async fn token_strings_follow_detokenize_and_logprobs() {
+    let service = service();
+    let detokenize = |kind| prost_types::Struct {
+        fields: [("detokenize".to_string(), Value { kind: Some(kind) })].into(),
+    };
+    for (request_id, extra, logprobs) in [
+        ("req-ids", Some(detokenize(Kind::BoolValue(false))), false),
+        ("req-lp", Some(detokenize(Kind::BoolValue(false))), true),
+        ("req-text", None, false),
+    ] {
+        let has_text = extra.is_none();
+        let mut request = request(request_id, 4);
+        request.extra = extra;
+        request.response = Some(pb::ResponseOptions {
+            return_output_logprobs: Some(logprobs),
+            ..Default::default()
+        });
+        let responses = drain(&service, request).await.unwrap();
+        let mut streamed = 0;
+        for event in events(&responses) {
+            if let pb::generate_response::Event::Token(token) = event {
+                assert_eq!(!token.text.is_empty(), has_text, "{request_id}");
+                let [info] = token.tokens.as_slice() else {
+                    panic!("{request_id}: expected one TokenInfo per event");
+                };
+                assert_eq!(!info.token.is_empty(), logprobs, "{request_id}");
+                streamed += 1;
+            }
+        }
+        assert_eq!(streamed, 4, "{request_id}");
+    }
+
+    let mut request = request("req-bad", 4);
+    request.extra = Some(detokenize(Kind::StringValue("false".to_string())));
+    let error = generate_error(&service, request).await;
+    assert_eq!(error.code(), Code::InvalidArgument);
 }
 
 /// Pins the terminal shape the sidecar requires: exactly one `finished`, never
@@ -364,9 +406,14 @@ async fn zero_max_tokens_is_rejected_rather_than_defaulted() {
 async fn unsupported_request_features_are_refused() {
     let service = service();
     type Mutate = fn(&mut pb::GenerateRequest);
-    let cases: [(&str, Mutate); 5] = [
+    let cases: [(&str, Mutate); 6] = [
         ("multimodal media", |r| {
             r.media.push(pb::MediaItem::default());
+        }),
+        ("encoder handoffs", |r| {
+            r.encoded_media = Some(pb::EncodedMediaRef {
+                opaque_state: vec![1],
+            });
         }),
         ("LoRA selection", |r| r.lora_name = "adapter".to_string()),
         ("num_sequences", |r| {
@@ -560,6 +607,39 @@ async fn a_matched_stop_token_ends_the_request_with_stop_and_a_match() {
             r#match: Some(pb::stop_match::Match::StopTokenId(stop_token)),
         })
     );
+}
+
+#[tokio::test]
+async fn a_visible_stop_token_is_streamed_before_the_terminal() {
+    let service = service();
+    let stop_token = deterministic_token_id(config().seed, "req-stop-visible", 2);
+    let mut stopping = request("req-stop-visible", 8);
+    stopping.stopping = Some(pb::StoppingOptions {
+        max_tokens: Some(8),
+        conditions: vec![pb::StopCondition {
+            condition: Some(pb::stop_condition::Condition::StopTokenId(stop_token)),
+        }],
+        include_stop_in_output: Some(true),
+        ..Default::default()
+    });
+
+    let responses = drain(&service, stopping).await.unwrap();
+    let events = events(&responses);
+    let streamed: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            pb::generate_response::Event::Token(token) => Some(&token.tokens),
+            _ => None,
+        })
+        .flatten()
+        .map(|token| token.token_id)
+        .collect();
+    assert_eq!(streamed.len(), 3, "the matched stop token must be streamed");
+    assert_eq!(streamed[2], stop_token);
+    let pb::generate_response::Event::Finished(finished) = events.last().unwrap() else {
+        panic!("the stream must end with a terminal");
+    };
+    assert_eq!(finished.reason, pb::FinishReason::Stop as i32);
 }
 
 /// `min_tokens` outranks a stop condition, as it does on a real engine.

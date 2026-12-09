@@ -29,8 +29,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
 from io import BytesIO
-from typing import Any, Callable, Dict, List, Optional, cast
+from pathlib import Path
+from typing import Any, Callable, ClassVar, Dict, List, Optional, cast
 
+import psutil
 import requests
 
 from dynamo import prometheus_names  # type: ignore[attr-defined]
@@ -103,6 +105,9 @@ class BasePayload:
 
     def before_request(self) -> None:
         """Prepare observations immediately before each HTTP request attempt."""
+
+    def accepts_status_code(self, status_code: int) -> bool:
+        return status_code == self.expected_status_code
 
     def response_handler(self, response: Any) -> str:
         """Extract a text representation of the response for logging/validation."""
@@ -244,6 +249,129 @@ class HttpCancellationPayload(BasePayload):
         return content
 
 
+def _listener_pid(port: int) -> int:
+    for conn in psutil.net_connections(kind="tcp"):
+        if (
+            conn.status == psutil.CONN_LISTEN
+            and conn.laddr
+            and conn.laddr.port == port
+            and conn.pid is not None
+        ):
+            return conn.pid
+    raise AssertionError(f"No process listens on port {port}")
+
+
+def _kill_tree(pid: int) -> None:
+    try:
+        parent = psutil.Process(pid)
+        processes = [parent, *parent.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return
+    for process in processes:
+        try:
+            process.kill()
+        except psutil.NoSuchProcess:
+            pass
+
+
+@dataclass
+class EngineFailurePayload(BasePayload):
+    """Kill the engine serving a chat stream; migration must finish the stream.
+
+    `workers` are launch-script worker indices N. The worker whose sidecar
+    (DYN_SYSTEM_PORT{N}) reports the in-flight request loses its engine
+    (DYN_ENGINE_GRPC_PORT{N}) to SIGKILL, and the sidecar stays up. The
+    deployment needs DYN_MIGRATION_LIMIT > 0, and DYN_LAUNCH_WAIT_ALL=1 so the
+    launch script outlives the engine. It loses that worker, so run it last.
+    """
+
+    workers: tuple[int, ...] = field(kw_only=True)
+    endpoint: str = "/v1/chat/completions"
+    http_stream: bool = True
+    timeout: int = 180
+    chunks_before_fault: int = 5
+    _system_ports: dict[int, int] = field(default_factory=dict, init=False)
+    _engine_ports: dict[int, int] = field(default_factory=dict, init=False)
+    _frontend_port: int = field(default=0, init=False)
+    _migrations_before: float = field(default=0, init=False)
+
+    def bind_environment(self, env: dict[str, str]) -> None:
+        self._frontend_port = int(env["DYN_HTTP_PORT"])
+        for index in self.workers:
+            self._system_ports[index] = int(env[f"DYN_SYSTEM_PORT{index}"])
+            self._engine_ports[index] = int(env[f"DYN_ENGINE_GRPC_PORT{index}"])
+
+    def _scrape(self, port: int, name: str, labels: dict[str, str]) -> float:
+        with requests.get(f"http://127.0.0.1:{port}/metrics", timeout=2) as response:
+            response.raise_for_status()
+            return sum_metric_samples(response.text, name, labels)
+
+    def _migrations(self) -> float:
+        return self._scrape(
+            self._frontend_port,
+            "dynamo_frontend_model_migration_total",
+            {"migration_type": "ongoing_request"},
+        )
+
+    def before_request(self) -> None:
+        self._migrations_before = self._migrations()
+
+    def _serving_worker(self) -> int:
+        deadline = time.monotonic() + 10
+        while True:
+            for index, port in self._system_ports.items():
+                inflight = self._scrape(
+                    port,
+                    "dynamo_component_inflight_requests",
+                    {"dynamo_endpoint": "generate"},
+                )
+                if inflight > 0:
+                    return index
+            assert time.monotonic() < deadline, "No worker reports the request"
+            time.sleep(0.05)
+
+    def response_handler(self, response: requests.Response) -> str:
+        try:
+            response.raise_for_status()
+            deadline = time.monotonic() + self.timeout
+            parts: list[str] = []
+            chunks = 0
+            finish_reason = None
+            usage = None
+            faulted = False
+            for line in response.iter_lines(chunk_size=1):
+                assert time.monotonic() < deadline, "Stream exceeded its deadline"
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                chunk = json.loads(data)
+                assert "error" not in chunk, ("Stream failed after fault", chunk)
+                usage = chunk.get("usage") or usage
+                for choice in chunk.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content") or delta.get("reasoning_content")
+                    if content:
+                        parts.append(content)
+                        chunks += 1
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                if not faulted and chunks >= self.chunks_before_fault:
+                    engine_port = self._engine_ports[self._serving_worker()]
+                    _kill_tree(_listener_pid(engine_port))
+                    faulted = True
+        finally:
+            response.close()
+        assert faulted, "Stream ended before the fault was injected"
+        assert finish_reason == "length", f"Unexpected finish: {finish_reason}"
+        assert usage is not None, "Missing usage"
+        assert usage["completion_tokens"] == self.body["max_tokens"], usage
+        # The router may first retry the faulted worker, which is still
+        # registered, so more than one migration is fine.
+        assert self._migrations() > self._migrations_before, "Request did not migrate"
+        return "".join(parts)
+
+
 @dataclass
 class SGLangGenerateCancellationPayload(HttpCancellationPayload):
     """Cancel native SGLang generation through the Dynamo HTTP frontend."""
@@ -259,7 +387,8 @@ class SGLangGenerateCancellationPayload(HttpCancellationPayload):
 
     def _generated_content(self, chunk: dict) -> str:
         assert chunk["meta_info"].get("finish_reason") is None, chunk
-        output_ids = chunk["output_ids"]
+        # SGLang's Rust server omits output_ids from a chunk without tokens.
+        output_ids = chunk.get("output_ids", [])
         return json.dumps(output_ids) if output_ids else ""
 
 
@@ -382,6 +511,305 @@ class ChatPayload(BasePayload):
             f"Expected {self.expected_num_choices} choices, "
             f"got {len(choices)}: {result}"
         )
+
+
+@dataclass
+class EncoderImagePayload(ChatPayload):
+    """Image output, usage parity and one dispatch per configured EPD stage."""
+
+    color: str = field(default="green", kw_only=True)
+    split: bool = field(default=False, kw_only=True)
+    baseline_path: Path | None = field(default=None, kw_only=True)
+    is_baseline: bool = field(default=False, kw_only=True)
+    _env: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _before: tuple[float, ...] = field(default=(), init=False, repr=False)
+
+    def bind_environment(self, env: dict[str, str]) -> None:
+        self._env = env
+
+    def _stage_counts(self, *, require_present: bool) -> tuple[float, ...]:
+        name = (
+            f"{prometheus_names.name_prefix.COMPONENT}_"
+            f"{prometheus_names.work_handler.REQUESTS_TOTAL}"
+        )
+        counts = []
+        for index in range(1, 4 if self.split else 3):
+            port = self._env[f"DYN_SYSTEM_PORT{index}"]
+            response = requests.get(f"http://{self.host}:{port}/metrics", timeout=5)
+            response.raise_for_status()
+            samples = find_metric_samples(
+                response.text, name, {prometheus_names.labels.ENDPOINT: "generate"}
+            )
+            if require_present and not samples:
+                raise ValueError(f"Missing {name} on port {port}")
+            counts.append(sum(samples))
+        return tuple(counts)
+
+    def before_request(self) -> None:
+        if not self.is_baseline:
+            self._before = self._stage_counts(require_present=False)
+
+    def process_response(self, response: Any) -> str:
+        if self.baseline_path is None:
+            raise ValueError("Missing aggregate baseline path")
+        observation = self._validate_observation(response, self.baseline_path)
+        content = self.response_handler(response)
+        self.validate(response, content)
+        if self.is_baseline:
+            self.baseline_path.write_text(json.dumps(observation))
+        return content
+
+    def _validate_observation(
+        self, response: Any, baseline_path: Path
+    ) -> dict[str, Any]:
+        result = response.json()
+        usage = result["usage"]
+        if type(usage["prompt_tokens"]) is not int or usage["prompt_tokens"] <= 64:
+            raise ValueError(f"Expected expanded prompt usage: {usage!r}")
+        if (
+            type(usage["completion_tokens"]) is not int
+            or usage["completion_tokens"] <= 0
+        ):
+            raise ValueError(f"Expected positive completion usage: {usage!r}")
+        if usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]:
+            raise ValueError(f"Inconsistent token usage: {usage!r}")
+        if (usage.get("prompt_tokens_details") or {}).get("cached_tokens") not in (
+            None,
+            0,
+        ):
+            raise ValueError(f"Expected uncached image request: {usage!r}")
+        if result["choices"][0].get("finish_reason") != "stop":
+            raise ValueError(f"Unexpected EPD finish reason: {result['choices'][0]!r}")
+        observation = {
+            "request": {k: v for k, v in self.body.items() if k != "model"},
+            "color": self.color,
+            "usage": {"prompt_tokens": usage["prompt_tokens"]},
+        }
+        if not self.is_baseline:
+            if observation != json.loads(baseline_path.read_text()):
+                raise ValueError(
+                    f"EPD response differs from aggregate baseline: {observation!r}"
+                )
+            after = self._stage_counts(require_present=True)
+            if len(self._before) != len(after) or any(
+                end - start != 1 for start, end in zip(self._before, after)
+            ):
+                raise ValueError(
+                    f"Expected one request per stage: {self._before!r} -> {after!r}"
+                )
+            if self.split:
+                workers = (result.get("nvext") or {}).get("worker_id")
+                if (
+                    not isinstance(workers, dict)
+                    or type(workers.get("prefill_worker_id")) is not int
+                    or type(workers.get("decode_worker_id")) is not int
+                    or workers["prefill_worker_id"] == workers["decode_worker_id"]
+                ):
+                    raise ValueError(
+                        f"Expected distinct prefill and decode workers: {workers!r}"
+                    )
+        return observation
+
+    def validate(self, response: Any, content: str) -> None:
+        # Only generated-content failures may retry; stage and usage failures are final.
+        super().validate(response, content)
+        choice = response.json()["choices"][0]
+        answer = choice["message"].get("content")
+        if (
+            not isinstance(answer, str)
+            or answer.strip().rstrip(".").lower() != self.color
+        ):
+            raise AssertionError(choice)
+
+
+@dataclass
+class MediaAccuracyPayload(ChatPayload):
+    """Native media accuracy and expanded usage through the public frontend."""
+
+    media_part: ClassVar[str]
+    require_expanded_prompt: ClassVar[bool] = True
+    media_source: Callable[[int], str] = field(kw_only=True, repr=False)
+    _iteration: int = field(default=0, init=False, repr=False)
+    _request_body: dict = field(default_factory=dict, init=False, repr=False)
+
+    def body_for_iteration(self, iteration: int) -> dict:
+        self._iteration = iteration
+        body = deepcopy(self.body)
+        content = body["messages"][0]["content"]
+        content[0] = {
+            "type": self.media_part,
+            self.media_part: {"url": self.media_source(iteration)},
+        }
+        self._request_body = body
+        return body
+
+    def process_response(self, response: Any) -> str:
+        self._validate_usage(response)
+        return super().process_response(response)
+
+    def validate(self, response: Any, content: str) -> None:
+        self._validate_usage(response)
+        super().validate(response, content)
+
+    def _validate_usage(self, response: Any) -> dict[str, Any]:
+        result = response.json()
+        usage = result["usage"]
+        for name in ("prompt_tokens", "completion_tokens"):
+            if type(usage.get(name)) is not int or usage[name] <= 0:
+                raise ValueError(f"Invalid media token usage: {usage}")
+        if usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]:
+            raise ValueError(f"Invalid media token usage: {usage}")
+        if result["choices"][0]["finish_reason"] not in ("stop", "length"):
+            raise ValueError(f"Unexpected media finish reason: {result}")
+        if self.require_expanded_prompt:
+            prompt_ids = result.get("nvext", {}).get("prompt_token_ids")
+            if not isinstance(prompt_ids, list) or not prompt_ids:
+                raise ValueError(f"Missing media prompt token IDs: {result}")
+            if usage["prompt_tokens"] <= len(prompt_ids):
+                raise ValueError(f"Media prompt usage was not expanded: {usage}")
+        return result
+
+
+@dataclass
+class ImageAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "image_url"
+    expected_colors: tuple[str, str] = ("red", "blue")
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        colors = [
+            word
+            for word in re.findall(r"[a-z]+", content.lower())
+            if word in ("red", "blue")
+        ]
+        assert colors[:2] == list(self.expected_colors), content
+
+
+@dataclass
+class VideoAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "video_url"
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        assert {"triangle", "triangular"}.intersection(
+            re.findall(r"[a-z]+", content.lower())
+        ), content
+
+
+@dataclass
+class AudioAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "audio_url"
+    require_expanded_prompt: ClassVar[bool] = False
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        assert "thoughts affected hester" in " ".join(
+            re.findall(r"[a-z]+", content.lower())
+        ), content
+
+
+@dataclass
+class ImageCacheIdentityPayload(ImageAccuracyPayload):
+    """Warm one image, isolate aliases, then reject stale identity for changed pixels."""
+
+    cache_block_size: int = 64
+    _observed: list[tuple[int, int, float]] = field(
+        default_factory=list, init=False, repr=False
+    )
+
+    def before_request(self) -> None:
+        if self._iteration != 1 or len(self._observed) > 1:
+            return
+        self._wait_for_complete_prompt(self._observed[0][0])
+
+    def _wait_for_complete_prompt(self, prompt: int) -> None:
+        expected = (prompt // self.cache_block_size) / math.ceil(
+            prompt / self.cache_block_size
+        )
+        probe = deepcopy(self._request_body)
+        # Query-only selections have no final chunk and therefore no timing.
+        probe.update(stream=False, max_tokens=1)
+        probe["nvext"] = {"extra_fields": ["timing", "worker_id"]}
+        deadline = time.monotonic() + 60
+        observed = None
+        while time.monotonic() < deadline:
+            response = requests.post(self.url(), json=probe, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+            try:
+                require_router_worker_id(result)
+            except AssertionError as error:
+                raise ValueError(
+                    "Image routing probe omitted worker identity"
+                ) from error
+            usage = result.get("usage", {})
+            if usage.get("prompt_tokens") != prompt:
+                raise ValueError(f"Image probe prompt usage changed: {result}")
+            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            # Fail before a readiness probe can repair missing primary-request caching.
+            complete_tokens = (
+                (prompt - 1) // self.cache_block_size * self.cache_block_size
+            )
+            if type(cached) is not int or cached < complete_tokens:
+                raise ValueError(f"Image probe found incomplete cached prompt: {usage}")
+            observed = result.get("nvext", {}).get("timing", {}).get("kv_hit_rate")
+            if isinstance(observed, (float, int)) and observed >= expected - 1e-9:
+                return
+            time.sleep(0.1)
+        raise ValueError(
+            f"Image KV events did not cover complete prompt blocks: {observed} < {expected}"
+        )
+
+    def process_response(self, response: Any) -> str:
+        self.expected_colors = (
+            ("blue", "red") if self._iteration == 3 else ("red", "blue")
+        )
+        result = self._validate_usage(response)
+        usage = result["usage"]
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if type(cached) is not int or not 0 <= cached <= usage["prompt_tokens"]:
+            raise ValueError(f"Invalid image cached token count: {usage}")
+        hit_rate = result.get("nvext", {}).get("timing", {}).get("kv_hit_rate")
+        if type(hit_rate) not in (float, int) or not 0 <= hit_rate <= 1:
+            raise ValueError(f"Invalid image KV hit rate: {result}")
+        prompt = usage["prompt_tokens"]
+        if prompt < self.cache_block_size * 2:
+            raise ValueError(f"Image prompt does not span enough cache blocks: {usage}")
+        if self._observed and prompt != self._observed[0][0]:
+            raise ValueError(f"Image prompt usage changed: {prompt}, {self._observed}")
+        if len(self._observed) == self._iteration:
+            if self._iteration == 1:
+                complete_tokens = (
+                    (prompt - 1) // self.cache_block_size * self.cache_block_size
+                )
+                expected = (prompt // self.cache_block_size) / math.ceil(
+                    prompt / self.cache_block_size
+                )
+                if cached <= self._observed[0][1] or cached < complete_tokens:
+                    raise ValueError(f"Repeated image did not reuse its cache: {usage}")
+                if hit_rate < expected - 1e-9:
+                    raise ValueError(
+                        f"Repeated image KV hit rate is too low: {hit_rate}"
+                    )
+            elif self._iteration in (2, 3):
+                if cached >= self._observed[1][1]:
+                    raise ValueError(
+                        f"Different image identity reused cached tokens: {usage}"
+                    )
+                if self._iteration == 2 and hit_rate >= self._observed[1][2]:
+                    raise ValueError(
+                        f"Alias image identity reused router cache: {hit_rate}"
+                    )
+            # Content retries warm this request; retain only its first cache observation.
+            self._observed.append((prompt, cached, hit_rate))
+            if self._iteration == 2:
+                self._wait_for_complete_prompt(prompt)
+        elif len(self._observed) != self._iteration + 1:
+            raise ValueError("Image identity requests ran out of order")
+        return super().process_response(response)
+
+    def final_validation(self) -> None:
+        assert len(self._observed) == 4, "All image identity cases must execute"
 
 
 @dataclass
@@ -945,6 +1373,9 @@ class StreamingChatPayload(BasePayload):
     expected_finish_reason: str | None = None
     expected_completion_tokens: int | None = None
     min_token_chunks: int = 0
+    # Set by response_handler for subclasses that check reasoning deltas.
+    streamed_reasoning: str = field(default="", init=False)
+    reasoning_after_answer: bool = field(default=False, init=False)
 
     def process_response(self, response: Any) -> str:
         try:
@@ -955,6 +1386,9 @@ class StreamingChatPayload(BasePayload):
     def response_handler(self, response: Any) -> str:
         response.raise_for_status()
         content_parts = []
+        reasoning_parts = []
+        answer_started = False
+        self.reasoning_after_answer = False
         output_logprobs = []
         completion_ids = []
         terminal_nvext = {}
@@ -988,7 +1422,13 @@ class StreamingChatPayload(BasePayload):
                 assert finish_reason is None, "Received choices after terminal chunk"
                 assert len(choices) == 1 and choices[0]["index"] == 0, chunk
                 choice = choices[0]
-                content_parts.append(choice["delta"].get("content") or "")
+                delta_content = choice["delta"].get("content") or ""
+                delta_reasoning = choice["delta"].get("reasoning_content") or ""
+                if delta_reasoning:
+                    reasoning_parts.append(delta_reasoning)
+                    self.reasoning_after_answer |= answer_started
+                answer_started |= bool(delta_content.strip())
+                content_parts.append(delta_content)
                 logprobs = choice.get("logprobs") or {}
                 chunk_logprobs = logprobs.get("content") or []
                 output_logprobs.extend(chunk_logprobs)
@@ -1010,6 +1450,7 @@ class StreamingChatPayload(BasePayload):
                 assert usage is None, "Duplicate terminal usage"
                 usage = chunk["usage"]
 
+        self.streamed_reasoning = "".join(reasoning_parts)
         assert is_done, "Stream ended without [DONE]"
         assert (
             token_chunks >= self.min_token_chunks
@@ -1019,7 +1460,9 @@ class StreamingChatPayload(BasePayload):
             "length",
         }, f"Missing or unexpected finish reason: {finish_reason!r}"
         if self.expected_finish_reason is not None:
-            assert finish_reason == self.expected_finish_reason
+            assert (
+                finish_reason == self.expected_finish_reason
+            ), f"finish_reason {finish_reason!r}, expected {self.expected_finish_reason!r}"
         content = "".join(content_parts)
         assert content.strip(), "Stream returned no content"
         if self.body.get("stream_options", {}).get("include_usage"):
@@ -1084,13 +1527,35 @@ class StreamingChatPayload(BasePayload):
         return content
 
 
+def _validate_single_tool_call(call: Dict[str, Any], arguments: Dict[str, Any]) -> None:
+    assert call.get("type") == "function", f"Not a function call: {call}"
+    assert call.get("id"), f"Tool call has no id: {call}"
+    assert (
+        json.loads(call["function"]["arguments"]) == arguments
+    ), f"Wrong arguments: {call}"
+
+
+def _one_value(values: List[Any]) -> Any:
+    # Later stream deltas may repeat a tool call's id, type, or name, but never change it.
+    distinct = {value for value in values if value is not None}
+    assert len(distinct) == 1, f"Expected one value, got {distinct}"
+    return distinct.pop()
+
+
 @dataclass
 class ToolCallingChatPayload(ChatPayload):
     """ChatPayload that validates tool calls in the response."""
 
-    def __init__(self, *args, expected_tool_name: Optional[str] = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        expected_tool_name: Optional[str] = None,
+        expected_arguments: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.expected_tool_name = expected_tool_name
+        self.expected_arguments = expected_arguments
 
     def validate(self, response, content: str) -> None:
         """Validate that tool calls exist in the response.
@@ -1150,6 +1615,151 @@ class ToolCallingChatPayload(ChatPayload):
             else:
                 logger.info(f"Found expected keywords in tool args: {found}")
 
+        if self.expected_arguments is not None:
+            assert len(tool_calls) == 1, f"Expected one tool call, got {tool_calls}"
+            assert not (message.get("content") or "").strip(), f"Content: {message}"
+            _validate_single_tool_call(tool_calls[0], self.expected_arguments)
+
+
+@dataclass
+class StreamingToolCallingChatPayload(BasePayload):
+    expected_tool_name: str = field(kw_only=True)
+    expected_arguments: Dict[str, Any] = field(kw_only=True)
+    expected_finish_reason: str = field(kw_only=True)
+    endpoint: str = "/v1/chat/completions"
+    http_stream: bool = True
+
+    def response_handler(self, response: Any) -> str:
+        response.raise_for_status()
+        text = response.content.decode("utf-8")
+        events = [
+            line[5:].strip() for line in text.splitlines() if line.startswith("data:")
+        ]
+        assert events[-1:] == ["[DONE]"], "Stream did not end with [DONE]"
+        chunks = parse_sse_json_chunks(text)
+        assert not any("error" in chunk for chunk in chunks), chunks
+        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        assert all(choice["index"] == 0 for choice in choices), choices
+        deltas = [choice.get("delta") or {} for choice in choices]
+        content = "".join(delta.get("content") or "" for delta in deltas)
+        assert not content.strip(), f"Unexpected content: {content!r}"
+        parts = [part for delta in deltas for part in delta.get("tool_calls") or []]
+        assert {part["index"] for part in parts} == {0}, f"Not one tool call: {parts}"
+        functions = [part.get("function") or {} for part in parts]
+        call = {
+            "id": _one_value([part.get("id") for part in parts]),
+            "type": _one_value([part.get("type") for part in parts]),
+            "function": {
+                "name": _one_value([function.get("name") for function in functions]),
+                "arguments": "".join(f.get("arguments") or "" for f in functions),
+            },
+        }
+        assert call["function"]["name"] == self.expected_tool_name, call
+        _validate_single_tool_call(call, self.expected_arguments)
+        finish_reasons = [choice.get("finish_reason") for choice in choices]
+        assert finish_reasons[-1:] == [self.expected_finish_reason], finish_reasons[-1:]
+        assert not any(finish_reasons[:-1]), f"Choices after the end: {finish_reasons}"
+        return call["function"]["arguments"]
+
+
+def _response_schema(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The JSON Schema a chat request's response_format requires, if any."""
+    response_format = body.get("response_format") or {}
+    if response_format.get("type") != "json_schema":
+        return None
+    return response_format["json_schema"]["schema"]
+
+
+def _validate_structured_content(body: Dict[str, Any], content: str) -> Any:
+    """Parse structured output and check it against the request's JSON Schema."""
+    try:
+        parsed = json.loads(content)
+    except (json.JSONDecodeError, TypeError) as e:
+        raise AssertionError(
+            "Structured output is not valid JSON; the grammar was not enforced. "
+            f"Content: {content!r}"
+        ) from e
+    schema = _response_schema(body)
+    if schema is not None:
+        # Lazy: the pytest-marker-report hook imports tests/utils without jsonschema.
+        import jsonschema
+
+        try:
+            jsonschema.validate(parsed, schema)
+        except jsonschema.ValidationError as e:
+            raise AssertionError(
+                f"Structured output violates the requested schema: {e.message}. "
+                f"Content: {content!r}"
+            ) from e
+    return parsed
+
+
+@dataclass
+class StreamingStructuredOutputPayload(StreamingChatPayload):
+    """Assemble a streamed structured-output reply and check it against its schema."""
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        parsed = _validate_structured_content(self.body, content)
+        logger.info("Streamed structured output validated: %s", parsed)
+
+
+_REASONING_MARKUP = ("<think>", "</think>")
+
+
+def _validate_reasoning_split(reasoning: str, content: str) -> None:
+    assert reasoning.strip(), (
+        "Missing reasoning_content: the reasoning parser did not separate the "
+        f"model's thinking. Content: {content!r}"
+    )
+    assert content.strip(), f"Missing final answer after reasoning: {reasoning!r}"
+    for tag in _REASONING_MARKUP:
+        assert tag not in reasoning, f"{tag!r} leaked into reasoning: {reasoning!r}"
+        assert tag not in content, f"{tag!r} leaked into the answer: {content!r}"
+
+
+@dataclass
+class ReasoningChatPayload(ChatPayload):
+    """Check that a reasoning model's reply is split into reasoning and answer.
+
+    The answer must be complete (finish_reason "stop"), and a json_schema
+    response_format must hold for the answer, so the grammar has to start after
+    the reasoning.
+    """
+
+    def response_handler(self, response: Any) -> str:
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"].get("content") or ""
+
+    def validate(self, response: Any, content: str) -> None:
+        choice = response.json()["choices"][0]
+        reasoning = choice["message"].get("reasoning_content") or ""
+        _validate_reasoning_split(reasoning, content)
+        assert choice["finish_reason"] == "stop", f"Incomplete answer: {choice}"
+        if _response_schema(self.body) is not None:
+            _validate_structured_content(self.body, content)
+        super().validate(response, content)
+
+
+@dataclass
+class StreamingReasoningChatPayload(StreamingChatPayload):
+    """Streaming ReasoningChatPayload: reasoning deltas must all precede the answer."""
+
+    expected_finish_reason: str | None = "stop"
+
+    def response_handler(self, response: Any) -> str:
+        try:
+            content = super().response_handler(response)
+        except AssertionError as e:
+            raise AssertionError(
+                f"{e}; reasoning ends {self.streamed_reasoning[-500:]!r}"
+            ) from e
+        assert (
+            not self.reasoning_after_answer
+        ), f"reasoning_content arrived after the answer started: {content!r}"
+        _validate_reasoning_split(self.streamed_reasoning, content)
+        return content
+
 
 @dataclass
 class GuidedDecodingChatPayload(ChatPayload):
@@ -1170,14 +1780,13 @@ class GuidedDecodingChatPayload(ChatPayload):
         self.expected_finish_reason = expected_finish_reason
         self.needs_token_ids = needs_token_ids
 
+    def response_handler(self, response: Any) -> str:
+        # The schema applies to the answer, never to reasoning_content.
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"].get("content") or ""
+
     def validate(self, response, content: str) -> None:
-        try:
-            parsed = json.loads(content)
-        except (json.JSONDecodeError, TypeError) as e:
-            raise AssertionError(
-                "Guided decoding response is not valid JSON — grammar backend "
-                f"likely disabled. Content: {content!r}"
-            ) from e
+        parsed = _validate_structured_content(self.body, content)
 
         assert isinstance(parsed, dict), (
             "Guided decoding response should be a JSON object, "
@@ -1282,6 +1891,9 @@ class CachedTokensChatPayload(ChatPayload):
         # block-count, etc.), move into a RouterMetricsAssertion
         # mixin/subclass.
         self.min_avg_kv_hit_rate = min_avg_kv_hit_rate
+        # Require new router_kv_hit_rate observations on R2+. A subclass may
+        # drop the floor at run time and keep this check.
+        self.require_kv_hit_rate_observations = min_avg_kv_hit_rate > 0
         self._metrics_baseline: Optional[tuple[float, float]] = None
 
     def validate(self, response: Any, content: str) -> None:
@@ -1336,7 +1948,7 @@ class CachedTokensChatPayload(ChatPayload):
         if (
             self._metrics_baseline is None
             and self._request_count == 1
-            and self.min_avg_kv_hit_rate > 0
+            and self.require_kv_hit_rate_observations
         ):
             self._metrics_baseline = self._scrape_router_kv_hit_rate()
 
@@ -1372,8 +1984,8 @@ class CachedTokensChatPayload(ChatPayload):
 
     def final_validation(self) -> None:
         """Assert cached_tokens >= min_cached_tokens on at least one repeat
-        (only when min_cached_tokens > 0), and (if set) router_kv_hit_rate
-        post-R1 mean >= min_avg_kv_hit_rate.
+        (only when min_cached_tokens > 0), and (if set) new router_kv_hit_rate
+        observations with a post-R1 mean >= min_avg_kv_hit_rate.
         """
         # Only assert cached tokens when a positive threshold is set; a caller
         # validating purely via the router metric passes min_cached_tokens=0.
@@ -1389,11 +2001,11 @@ class CachedTokensChatPayload(ChatPayload):
                 "✓ Final validation PASSED: cached_tokens found in repeated requests"
             )
 
-        if self.min_avg_kv_hit_rate <= 0:
+        if not self.require_kv_hit_rate_observations:
             return
         if self._metrics_baseline is None:
             raise AssertionError(
-                "min_avg_kv_hit_rate set but no metrics baseline captured "
+                "router_kv_hit_rate check set but no metrics baseline captured "
                 "(R1 validate() didn't run or /metrics was unreachable)."
             )
         after = self._scrape_router_kv_hit_rate()
@@ -1412,6 +2024,12 @@ class CachedTokensChatPayload(ChatPayload):
                 f"MM-routing likely not engaging on repeat requests."
             )
         avg = d_sum / d_count
+        if self.min_avg_kv_hit_rate <= 0:
+            logger.info(
+                f"✓ router_kv_hit_rate: {d_count} new observations over R2+ "
+                f"(mean {avg:.3f}, no floor)"
+            )
+            return
         if avg < self.min_avg_kv_hit_rate:
             raise AssertionError(
                 f"router_kv_hit_rate: mean over R2+ ({avg:.3f}) below required "
@@ -1457,8 +2075,7 @@ class ClearKVBlocksPayload(ChatPayload):
         prompt_tokens = (usage or {}).get("prompt_tokens")
         if usage is None or prompt_tokens is None or prompt_tokens <= 0:
             raise AssertionError(
-                f"{phase}: response carried no prompt-token usage evidence: "
-                f"{usage!r}"
+                f"{phase}: response carried no prompt-token usage evidence: {usage!r}"
             )
         details = usage.get("prompt_tokens_details")
         if not isinstance(details, dict) or "cached_tokens" not in details:
@@ -1503,8 +2120,7 @@ class ClearKVBlocksPayload(ChatPayload):
             )
 
         clear_url = (
-            f"http://{self.host}:{self.system_ports[0]}"
-            "/engine/control/clear_kv_blocks"
+            f"http://{self.host}:{self.system_ports[0]}/engine/control/clear_kv_blocks"
         )
         response = requests.post(clear_url, json={}, timeout=self.timeout)
         response.raise_for_status()
@@ -1653,8 +2269,7 @@ class ElasticEPScalePayload(ChatPayload):
         if self._scaled:
             return
         scale_url = (
-            f"http://{self.host}:{self.system_ports[0]}"
-            "/engine/control/scale_elastic_ep"
+            f"http://{self.host}:{self.system_ports[0]}/engine/control/scale_elastic_ep"
         )
         logger.info(
             "Scaling elastic EP to data_parallel_size=%s via %s",
@@ -1963,6 +2578,116 @@ class ResponsesStreamPayload(BasePayload):
 
     def response_handler(self, response: Any) -> str:
         return ResponsesStreamPayload.extract_content(response)
+
+
+def _validate_responses_logprobs(entries: Any, top_logprobs: int) -> None:
+    """Check `output_text.logprobs` entries from the Responses API."""
+    assert entries, "Expected output_text logprobs when include requests them"
+    for entry in entries:
+        assert isinstance(entry["token"], str), f"Invalid token: {entry!r}"
+        value = entry["logprob"]
+        assert math.isfinite(value) and value <= 0, f"Invalid logprob: {entry!r}"
+        # Output parts carry `bytes`; the text stream events do not.
+        if "bytes" in entry:
+            assert isinstance(entry["bytes"], list), f"Invalid token bytes: {entry!r}"
+        assert (
+            len(entry["top_logprobs"]) <= top_logprobs
+        ), f"More alternatives than requested: {entry!r}"
+        for top in entry["top_logprobs"]:
+            assert isinstance(top["token"], str), f"Invalid top token: {top!r}"
+            assert math.isfinite(top["logprob"]) and top["logprob"] <= 0
+
+
+@dataclass
+class ResponsesPayloadWithLogprobs(ResponsesPayload):
+    """Non-streaming Responses payload that requests and validates output logprobs.
+
+    One score per generated token must reach `output_text.logprobs`, so the entry
+    count is checked against `usage.output_tokens`.
+    """
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        result = response.json()
+        top_logprobs = self.body.get("top_logprobs") or 0
+        assert (
+            result.get("top_logprobs") == top_logprobs
+        ), f"top_logprobs echo mismatch: {result.get('top_logprobs')} != {top_logprobs}"
+        text_part = result["output"][0]["content"][0]
+        entries = text_part.get("logprobs")
+        _validate_responses_logprobs(entries, top_logprobs)
+        output_tokens = result["usage"]["output_tokens"]
+        assert (
+            len(entries) == output_tokens
+        ), f"Expected {output_tokens} logprob entries, got {len(entries)}"
+        logger.info(
+            "Responses logprobs validation passed: %d entries, top_logprobs=%d",
+            len(entries),
+            top_logprobs,
+        )
+
+
+@dataclass
+class ResponsesStreamPayloadWithLogprobs(ResponsesStreamPayload):
+    """Streaming Responses payload that validates logprobs on text events.
+
+    Every `output_text.delta` carries a logprobs array; `output_text.done` and the
+    completed output carry the full record, which starts with the concatenated delta
+    scores and may end with scores that arrived after the last delta (hidden EOS).
+    """
+
+    def response_handler(self, response: Any) -> str:
+        response.raise_for_status()
+        events: list[tuple[str, Any]] = []
+        event_type = ""
+        for line in response.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            if line.startswith("event: "):
+                event_type = line[len("event: ") :]
+            elif line.startswith("data: "):
+                data_str = line[len("data: ") :]
+                if data_str != "[DONE]":
+                    events.append((event_type, json.loads(data_str)))
+
+        top_logprobs = self.body.get("top_logprobs") or 0
+        deltas = [e for t, e in events if t == "response.output_text.delta"]
+        assert deltas, "Missing output_text.delta events"
+        assert all(
+            isinstance(d.get("logprobs"), list) for d in deltas
+        ), "Every output_text.delta must carry a logprobs array"
+        delta_tokens = [lp["token"] for d in deltas for lp in d["logprobs"]]
+        assert delta_tokens, "No logprobs on any output_text.delta"
+
+        done_events = [e for t, e in events if t == "response.output_text.done"]
+        assert (
+            len(done_events) == 1
+        ), f"Expected 1 output_text.done, got {len(done_events)}"
+        done_entries = done_events[0]["logprobs"]
+        _validate_responses_logprobs(done_entries, top_logprobs)
+        done_tokens = [lp["token"] for lp in done_entries]
+        assert (
+            done_tokens[: len(delta_tokens)] == delta_tokens
+        ), "output_text.done logprobs must start with the delta logprobs"
+
+        completed = [e for t, e in events if t == "response.completed"]
+        assert (
+            len(completed) == 1
+        ), f"Expected 1 response.completed, got {len(completed)}"
+        final = completed[0]["response"]
+        assert final.get("top_logprobs") == top_logprobs, "top_logprobs echo mismatch"
+        final_entries = final["output"][0]["content"][0]["logprobs"]
+        assert [lp["token"] for lp in final_entries] == done_tokens
+        output_tokens = final["usage"]["output_tokens"]
+        assert (
+            len(done_tokens) == output_tokens
+        ), f"Expected {output_tokens} logprob entries, got {len(done_tokens)}"
+        logger.info(
+            "Responses stream logprobs validation passed: %d on deltas, %d total",
+            len(delta_tokens),
+            len(done_tokens),
+        )
+        return "".join(d["delta"] for d in deltas)
 
 
 @dataclass
@@ -3175,16 +3900,14 @@ class TRTLLMMetricsPayload(MetricsPayload):
                 # stats arrive from the engine. Any rank reporting a positive
                 # block count proves the polling thread published.
                 name=f"{total_blocks} (positive on some rank)",
-                pattern=lambda name: (
-                    rf"{total_blocks}(?:\{{[^}}]*\}})?\s+([\d.eE+-]+)"
-                ),
+                pattern=lambda name: rf"{total_blocks}(?:\{{[^}}]*\}})?\s+([\d.eE+-]+)",
                 validator=lambda value: any(float(v) > 0 for v in value),
                 error_msg=lambda name, value: (
                     f"{name}: every rank reported a non-positive block count "
                     f"(values: {value}). The stats polling thread never "
                     f"published iteration stats."
                 ),
-                success_msg=lambda name, value: (f"SUCCESS: {name} (values: {value})"),
+                success_msg=lambda name, value: f"SUCCESS: {name} (values: {value})",
                 multiline=True,
             ),
             MetricCheck(
@@ -3207,7 +3930,7 @@ class TRTLLMMetricsPayload(MetricsPayload):
                     f"(values: {value}). The engine's request metrics are not "
                     f"reaching the collector."
                 ),
-                success_msg=lambda name, value: (f"SUCCESS: {name} (values: {value})"),
+                success_msg=lambda name, value: f"SUCCESS: {name} (values: {value})",
                 multiline=True,
             ),
         ]
@@ -3446,16 +4169,17 @@ class AudioSpeechPayload(BasePayload):
 
         with wave.open(BytesIO(audio_bytes), "rb") as wav:
             sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
             sample_width = wav.getsampwidth()
             channels = wav.getnchannels()
-            frames = wav.readframes(frame_count)
+            frames = wav.readframes(wav.getnframes())
+        # Count what was read: a streamed WAV header carries a 0xFFFFFFFF
+        # placeholder data size, so getnframes() reports about 2**31 frames.
+        frame_count = len(frames) // (sample_width * channels)
 
         if self.expected_sample_rate is not None:
-            assert sample_rate == self.expected_sample_rate, (
-                f"Expected {self.expected_sample_rate} Hz audio, "
-                f"got {sample_rate} Hz"
-            )
+            assert (
+                sample_rate == self.expected_sample_rate
+            ), f"Expected {self.expected_sample_rate} Hz audio, got {sample_rate} Hz"
 
         duration_s = frame_count / sample_rate if sample_rate else 0.0
         assert duration_s >= self.min_duration_s, (
