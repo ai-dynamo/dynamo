@@ -1243,12 +1243,15 @@ impl HostPool {
                     TcpConnection::connect(self.addr, self.connect_timeout, self.channel_buffer)
                         .await;
 
+                // Record the outcome before opening the gate so a waiter that
+                // exhausts its retries right after sees this dial's result.
+                self.last_connect_failed
+                    .store(connect_result.is_err(), Ordering::Release);
                 self.connecting.store(false, Ordering::Release);
 
                 match connect_result {
                     Ok(stream) => {
                         let new_conn = Arc::new(stream);
-                        self.last_connect_failed.store(false, Ordering::Release);
 
                         // --- Phase C: lock LRU, insert, rebuild snapshot, unlock ---
                         {
@@ -1277,7 +1280,6 @@ impl HostPool {
                         return Ok(new_conn);
                     }
                     Err(e) => {
-                        self.last_connect_failed.store(true, Ordering::Release);
                         self.connect_notify.notify_waiters();
                         return Err(cannot_connect_error(self.addr, e));
                     }
@@ -1717,7 +1719,7 @@ impl RequestPlaneClient for TcpRequestClient {
         let conn = self.pool.get_connection(addr).await.map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
-            tracing::warn!(%addr, error = %e, "TCP connection unavailable");
+            tracing::warn!(%addr, error = %format_args!("{e:#}"), "TCP connection unavailable");
             e
         })?;
 
@@ -2042,6 +2044,16 @@ mod tests {
             "cold connection failure must retain its cause"
         );
         assert_eq!(client.stats.errors.load(Ordering::Relaxed), 1);
+        assert!(
+            client
+                .pool
+                .hosts
+                .get(&addr)
+                .unwrap()
+                .last_connect_failed
+                .load(Ordering::Acquire),
+            "a failed dial must be remembered for connect-gate waiters"
+        );
     }
 
     /// A CAS loser that exhausts its connect retries after another task's dial
