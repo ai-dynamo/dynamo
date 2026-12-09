@@ -492,9 +492,11 @@ fn adapt_unsupported_auto_schemas<'a>(
 /// [`adapt_unsupported_auto_schemas`] does. Returns `None`, keeping the
 /// request-wide fallback, when the error is not tied to individual tools, when
 /// no tool would stay constrained, when a named choice names the refused tool
-/// (the only tool its tag holds), or under schema mode `strict`, where
-/// `strict: false` does not opt a tool out. Callers pass a request with no
-/// structured-output schema.
+/// (the only tool its tag holds), under schema mode `strict`, where
+/// `strict: false` does not opt a tool out, or when a tool that would stay
+/// enforced uses a regex the grammar backend cannot compile, which the
+/// fallback never sent it. Callers pass a request with no structured-output
+/// schema.
 fn build_without_refused_tools(
     parser_name: &str,
     builder: SelectedStructuralTagBuilder,
@@ -517,9 +519,18 @@ fn build_without_refused_tools(
             refused.push((tool.name.as_str(), error));
         }
     }
+    let enforced = || {
+        request.tools.iter().filter(|tool| {
+            tool.strict != Some(false) && !refused.iter().any(|(name, _)| *name == tool.name)
+        })
+    };
     if refused.is_empty()
-        || request.tools.iter().all(|tool| {
-            tool.strict == Some(false) || refused.iter().any(|(name, _)| *name == tool.name)
+        || enforced().next().is_none()
+        || enforced().any(|tool| {
+            tool.parameters
+                .as_ref()
+                .and_then(unsupported_schema_construct)
+                .is_some()
         })
     {
         return None;

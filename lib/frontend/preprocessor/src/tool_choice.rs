@@ -3034,6 +3034,15 @@ mod tests {
         // A named choice of the refused tool cannot be narrowed.
         let named = json!({"type": "function", "function": {"name": "set_flag"}});
         assert_eq!(tag(json!([search(true), set_flag(true)]), named), None);
+
+        // A tool that would stay enforced with a regex the grammar backend
+        // cannot compile keeps the no-tag fallback the request had before.
+        let lookahead = tool(
+            "search",
+            true,
+            json!({"value": {"type": "string", "pattern": "^(?=abc)abc$"}}),
+        );
+        assert_eq!(tag(json!([set_flag(true), lookahead]), json!("auto")), None);
     }
 
     #[test]
