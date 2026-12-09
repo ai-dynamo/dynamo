@@ -1059,7 +1059,7 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
             .await
             .unwrap()
             .expect("optional Prefill permits a media bypass");
-        let worker = decision.plan.worker().worker_id;
+        let worker = decision.plan.target().worker_id;
         request.routing_mut().decode_worker_id = Some(worker);
         let expected_binding = decision.encoder_binding;
         assert!(
