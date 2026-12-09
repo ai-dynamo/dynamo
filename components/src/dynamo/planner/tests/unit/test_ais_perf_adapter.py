@@ -785,6 +785,7 @@ def test_missing_op_latency_data_without_fallback_reports_recovery(
     ],
 )
 @pytest.mark.parametrize("client_module", ["httpx", "httpx2"])
+@pytest.mark.timeout(30)
 def test_hub_disconnect_is_handled_as_missing_op_latency_data(
     no_op_latency_data, monkeypatch, caplog, settings, expected_source, client_module
 ):

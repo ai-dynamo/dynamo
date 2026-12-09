@@ -60,6 +60,7 @@ def _engine_args(worker_type: str | None = None):
     )
 
 
+@pytest.mark.timeout(60)
 def test_ais_perf_config_does_not_require_component_distribution(monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
