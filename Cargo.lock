@@ -3896,6 +3896,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -4052,6 +4053,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
