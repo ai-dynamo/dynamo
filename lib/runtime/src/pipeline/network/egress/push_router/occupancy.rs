@@ -1,11 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    pin::Pin,
-    sync::{Arc, atomic::AtomicU64},
-    task::Poll,
-};
+use std::{pin::Pin, sync::Arc, task::Poll};
 
 use futures::Stream;
 
@@ -27,20 +23,6 @@ impl OccupancyPermit {
     pub(super) fn acquire(state: Arc<RoutingOccupancyState>, instance_id: u64) -> Self {
         Self {
             reservation: Some(state.reserve(instance_id)),
-        }
-    }
-
-    pub(super) fn from_counter(
-        state: Arc<RoutingOccupancyState>,
-        instance_id: u64,
-        counter: Arc<AtomicU64>,
-    ) -> Self {
-        Self {
-            reservation: Some(OccupancyReservation::from_counter(
-                state,
-                instance_id,
-                counter,
-            )),
         }
     }
 
@@ -146,8 +128,7 @@ mod tests {
     #[test]
     fn occupancy_permit_decrements_before_stream_creation() {
         let state = Arc::new(RoutingOccupancyState::default());
-        let counter = state.increment(42);
-        let permit = OccupancyPermit::from_counter(state.clone(), 42, counter);
+        let permit = OccupancyPermit::acquire(state.clone(), 42);
         assert_eq!(state.load(42), 1);
         drop(permit);
         assert_eq!(state.load(42), 0);
@@ -156,8 +137,7 @@ mod tests {
     #[test]
     fn occupancy_tracked_stream_decrements_on_drop() {
         let state = Arc::new(RoutingOccupancyState::default());
-        let counter = state.increment(7);
-        let permit = OccupancyPermit::from_counter(state.clone(), 7, counter);
+        let permit = OccupancyPermit::acquire(state.clone(), 7);
         let ctx: Arc<dyn AsyncEngineContext> = Arc::new(Controller::default());
         let stream = permit.into_tracked_stream(ResponseStream::new(
             Box::pin(tokio_stream::iter(vec![TestResponse { error: None }])),
@@ -171,8 +151,7 @@ mod tests {
     #[tokio::test]
     async fn occupancy_tracked_stream_decrements_on_completion() {
         let state = Arc::new(RoutingOccupancyState::default());
-        let counter = state.increment(7);
-        let permit = OccupancyPermit::from_counter(state.clone(), 7, counter);
+        let permit = OccupancyPermit::acquire(state.clone(), 7);
         let ctx: Arc<dyn AsyncEngineContext> = Arc::new(Controller::default());
         let mut stream = permit.into_tracked_stream(ResponseStream::new(
             Box::pin(tokio_stream::iter(vec![TestResponse { error: None }])),
@@ -190,8 +169,7 @@ mod tests {
     #[tokio::test]
     async fn occupancy_tracked_stream_releases_before_yielding_error() {
         let state = Arc::new(RoutingOccupancyState::default());
-        let counter = state.increment(7);
-        let permit = OccupancyPermit::from_counter(state.clone(), 7, counter);
+        let permit = OccupancyPermit::acquire(state.clone(), 7);
         let ctx: Arc<dyn AsyncEngineContext> = Arc::new(Controller::default());
         let error = DynamoError::builder()
             .error_type(ErrorType::WorkerOverloaded)
@@ -217,8 +195,7 @@ mod tests {
     fn same_id_readd_keeps_existing_permit_accounting() {
         let state = Arc::new(RoutingOccupancyState::default());
         state.retain(&[7]);
-        let old_counter = state.increment(7);
-        let old_permit = OccupancyPermit::from_counter(state.clone(), 7, old_counter);
+        let old_permit = OccupancyPermit::acquire(state.clone(), 7);
 
         state.retain(&[]);
         assert_eq!(state.load(7), 1);
