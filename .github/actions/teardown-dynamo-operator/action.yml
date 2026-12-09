@@ -16,6 +16,7 @@ runs:
   using: "composite"
   steps:
     - name: Stop vCluster port-forward watchdog
+      continue-on-error: true
       shell: bash
       run: |
         echo "::group::Stop vCluster port-forward watchdog"
@@ -49,14 +50,19 @@ runs:
         echo "::endgroup::"
 
     - name: Setup host kubeconfig
+      id: host-kubeconfig
       if: inputs.kubeconfig_base64 != ''
       shell: bash
+      env:
+        HOST_KUBECONFIG_BASE64: ${{ inputs.kubeconfig_base64 }}
       run: |
-        echo "${{ inputs.kubeconfig_base64 }}" | base64 -d > ${{ github.workspace }}/.kubeconfig
-        chmod 600 ${{ github.workspace }}/.kubeconfig
-        echo "KUBECONFIG=${{ github.workspace }}/.kubeconfig" >> $GITHUB_ENV
+        umask 077
+        printf '%s' "${HOST_KUBECONFIG_BASE64}" | base64 -d > "${GITHUB_WORKSPACE}/.kubeconfig"
+        chmod 600 "${GITHUB_WORKSPACE}/.kubeconfig"
+        echo "KUBECONFIG=${GITHUB_WORKSPACE}/.kubeconfig" >> "${GITHUB_ENV}"
 
     - name: Install vCluster CLI
+      continue-on-error: true
       uses: $/.github/actions/install-vcluster-cli
 
     - name: Delete vCluster
@@ -68,29 +74,8 @@ runs:
         echo "::group::Delete vCluster ${VCLUSTER_NAME}"
         set -euo pipefail
 
-        # Cleanup gates the next lifecycle; retry API errors without treating
-        # an unsuccessful query as proof that the namespace is absent.
-        get_namespace() {
-          local attempt output query_status
-          for attempt in 1 2 3; do
-            if output=$(kubectl get namespace "${NAMESPACE}" --ignore-not-found \
-              --request-timeout=30s -o name); then
-              printf '%s' "${output}"
-              return 0
-            else
-              query_status=$?
-            fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "::error::Namespace query failed after ${attempt} attempts" >&2
-              return "${query_status}"
-            fi
-            echo "::warning::Namespace query failed; retrying in 5s (${attempt}/3)" >&2
-            sleep 5
-          done
-        }
-
-        namespace=$(get_namespace)
-        if [ -z "${namespace}" ]; then
+        if namespace=$(kubectl get namespace "${NAMESPACE}" --ignore-not-found \
+          --request-timeout=30s -o name) && [ -z "${namespace}" ]; then
           echo "Namespace ${NAMESPACE} does not exist; nothing to delete"
           echo "::endgroup::"
           exit 0
@@ -111,44 +96,71 @@ runs:
           --wait=true \
           --timeout=300s || true
 
-        if ! vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1; then
-          echo "::warning::vcluster delete failed; deleting vCluster resources directly"
+        if ! command -v vcluster >/dev/null || \
+          ! timeout --kill-after=10s 5m vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1; then
+          echo "::warning::vcluster delete unavailable or failed; deleting vCluster resources directly"
           kubectl delete statefulset "${VCLUSTER_NAME}" \
             -n "${NAMESPACE}" \
-            --ignore-not-found 2>&1 || true
+            --ignore-not-found --wait=false --request-timeout=30s 2>&1 || true
           kubectl delete pvc,secret,svc,configmap \
             -n "${NAMESPACE}" \
             -l "release=${VCLUSTER_NAME}" \
-            --ignore-not-found 2>&1 || true
+            --ignore-not-found --wait=false --request-timeout=30s 2>&1 || true
         fi
 
         kubectl wait "statefulset/${VCLUSTER_NAME}" -n "${NAMESPACE}" \
           --for=delete --timeout=120s 2>/dev/null || true
 
-        if kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" >/dev/null 2>&1; then
-          echo "::error::vCluster ${VCLUSTER_NAME} still exists in ${NAMESPACE} after cleanup"
-          kubectl get pods,statefulsets -n "${NAMESPACE}" -l app=vcluster -o wide || true
-          exit 1
+        if ! statefulset=$(kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" \
+          --ignore-not-found --request-timeout=30s -o name) || [ -n "${statefulset}" ]; then
+          if [ "${NAMESPACE}" = "dynamo-deploy-test" ]; then
+            echo "::error::Could not verify removal of vCluster ${VCLUSTER_NAME} in ${NAMESPACE}"
+            kubectl get pods,statefulsets -n "${NAMESPACE}" -l app=vcluster -o wide --request-timeout=30s || true
+            exit 1
+          fi
+          echo "::warning::Could not verify removal of vCluster ${VCLUSTER_NAME}; proceeding to namespace deletion"
         fi
 
+        echo "::endgroup::"
+
+    - name: Delete host namespace
+      if: always() && (inputs.kubeconfig_base64 == '' || steps.host-kubeconfig.outcome == 'success')
+      shell: bash
+      env:
+        NAMESPACE: ${{ inputs.vcluster_namespace }}
+      run: |
+        set -euo pipefail
         if [ "${NAMESPACE}" = "dynamo-deploy-test" ]; then
           echo "Preserving shared namespace ${NAMESPACE}"
-          echo "::endgroup::"
           exit 0
         fi
 
-        if ! kubectl delete namespace "${NAMESPACE}" --wait=true --timeout=300s; then
+        echo "::group::Delete host namespace ${NAMESPACE}"
+        if ! kubectl delete namespace "${NAMESPACE}" --ignore-not-found --wait=true --timeout=300s; then
           echo "::error::Namespace ${NAMESPACE} did not delete cleanly"
-          kubectl get daemonset,pods,pvc,svc -n "${NAMESPACE}" -o wide || true
-          kubectl get all -n "${NAMESPACE}" -o wide || true
-          kubectl describe namespace "${NAMESPACE}" || true
+          kubectl get daemonset,pods,pvc,svc -n "${NAMESPACE}" -o wide --request-timeout=30s || true
+          kubectl get all -n "${NAMESPACE}" -o wide --request-timeout=30s || true
+          kubectl describe namespace "${NAMESPACE}" --request-timeout=30s || true
           exit 1
         fi
 
-        namespace=$(get_namespace)
+        # Cleanup gates the next lifecycle; an unsuccessful query is not
+        # proof that the namespace is absent.
+        for attempt in 1 2 3; do
+          if namespace=$(kubectl get namespace "${NAMESPACE}" --ignore-not-found \
+            --request-timeout=30s -o name); then
+            break
+          fi
+          if [ "${attempt}" -eq 3 ]; then
+            echo "::error::Namespace query failed after ${attempt} attempts"
+            exit 1
+          fi
+          echo "::warning::Namespace query failed; retrying in 5s (${attempt}/3)"
+          sleep 5
+        done
         if [ -n "${namespace}" ]; then
           echo "::error::Namespace ${NAMESPACE} still exists after delete completed"
-          kubectl get daemonset,pods,pvc,svc -n "${NAMESPACE}" -o wide || true
+          kubectl get daemonset,pods,pvc,svc -n "${NAMESPACE}" -o wide --request-timeout=30s || true
           exit 1
         fi
 
