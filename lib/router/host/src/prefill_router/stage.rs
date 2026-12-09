@@ -4,11 +4,12 @@
 //! `PrefillRouter` as a [`StageRouter`], and the plan and dispatch steps the
 //! operator's `generate` is composed from.
 //!
-//! `generate` calls `preview` through the trait. In place of `schedule` and
-//! `dispatch` it calls the steps they are made of (`binding_for_request`,
-//! `require_direct_prefill_worker`, `select_prefill_worker`,
-//! `dispatch_prefill`), because it holds the Prefill phase barrier across
-//! them and links the prefill to the client's cancellation.
+//! `generate` calls the steps the trait methods are made of, not the methods:
+//! `preview_decode` in place of `preview`, so the future is not boxed, and
+//! `binding_for_request`, `require_direct_prefill_worker`,
+//! `select_prefill_worker` and `dispatch_prefill` in place of `schedule` and
+//! `dispatch`, because it holds the Prefill phase barrier across them and
+//! links the prefill to the client's cancellation.
 
 use std::sync::Arc;
 
@@ -96,9 +97,38 @@ impl StageRouter for PrefillRouter {
     /// remote prefill. Cancellation and invalid arguments fail the request.
     /// Any other planning error falls back to remote prefill.
     async fn preview(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPreview> {
+        let handoff = EncoderHandoff::for_request(request);
+        let requires_prefill = self.encoder_result_requires_prefill(request);
+        self.preview_decode(request, handoff, requires_prefill)
+            .await
+    }
+
+    /// Send the prefill request to its worker. The prefill is not linked to a
+    /// client's cancellation: a caller that serves a client request uses
+    /// `dispatch_prefill` with that request's context.
+    async fn dispatch(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+        plan: PrefillPlan,
+    ) -> Result<PrefillDispatched> {
+        let handoff = EncoderHandoff::for_request(&request);
+        self.dispatch_prefill(request, plan, handoff, None).await
+    }
+}
+
+impl PrefillRouter {
+    /// The body of [`StageRouter::preview`], for a caller that already holds
+    /// the request's `handoff` and whether its export needs a prefill worker.
+    /// `generate` calls it directly, so its future is not boxed.
+    pub(super) async fn preview_decode(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        handoff: EncoderHandoff,
+        requires_prefill: bool,
+    ) -> Result<PrefillPreview> {
         if !self.conditional_disagg_policy.is_enabled()
-            || EncoderHandoff::for_request(request) == EncoderHandoff::MustConsume
-            || self.encoder_result_requires_prefill(request)
+            || handoff == EncoderHandoff::MustConsume
+            || requires_prefill
             || (request.encoder_result.is_some() && request.context().is_stopped())
         {
             return Ok(PrefillPreview::RemotePrefill);
@@ -130,20 +160,6 @@ impl StageRouter for PrefillRouter {
         }
     }
 
-    /// Send the prefill request to its worker. The prefill is not linked to a
-    /// client's cancellation: a caller that serves a client request uses
-    /// `dispatch_prefill` with that request's context.
-    async fn dispatch(
-        &self,
-        request: SingleIn<PreprocessedRequest>,
-        plan: PrefillPlan,
-    ) -> Result<PrefillDispatched> {
-        let handoff = EncoderHandoff::for_request(&request);
-        self.dispatch_prefill(request, plan, handoff, None).await
-    }
-}
-
-impl PrefillRouter {
     /// Choose the prefill worker for `binding` without sending to it. KV
     /// routing books the worker; built-in modes take their reservations.
     /// `dispatch_prefill` prepares the request for the worker it is sent to

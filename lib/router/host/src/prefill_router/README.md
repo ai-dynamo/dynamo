@@ -69,8 +69,11 @@ Each user handles the states as follows:
 Known gap: the EPP column does not fail closed during `Pending`. See
 [Use 3](#use-3-the-inference-gateway-epp).
 
-The hot path reads the lifecycle state with one atomic load. It takes the
-target lock only when the state is not `Active`.
+The hot path reads the lifecycle state with one atomic load. A request without
+an encoder export takes the target lock only when the state is not `Active`.
+A request with an export also takes it once at the send, to check that the
+binding it was planned for is still the active one (`dispatch_prefill`, and
+`dispatch_local_decode` when the bypass decision used a binding).
 
 ## Use 1: The Frontend Pipeline
 
@@ -142,7 +145,7 @@ A request that arrives from the encode hop carries an encoder export
 |---|---|---|
 | `None` | No export. | The rules below do not apply. |
 | `Releasable` | The encoder can release an unused export. | If the client has stopped, the request is cancelled before prefill is dispatched, and the encoder releases the export. |
-| `MustConsume` | The encoder cannot release it. | The request always runs remote prefill. It never takes the conditional bypass, and its prefill is never linked to the client's cancellation. |
+| `MustConsume` | The encoder cannot release it. | While a prefill target is active, the request runs remote prefill: it never takes the conditional bypass. Its prefill is never linked to the client's cancellation. |
 
 Two more rules apply to any export:
 
