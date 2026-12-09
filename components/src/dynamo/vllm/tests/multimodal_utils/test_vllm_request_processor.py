@@ -2338,7 +2338,12 @@ async def test_receive_transferred_kwargs_skips_injection_without_lru_cache(
 
 
 class _SenderCacheRenderer(SimpleNamespace):
-    """vLLM's sender-cache invalidation queue, without the rest of the renderer."""
+    """vLLM's sender-cache invalidation queue, without the rest of the renderer.
+
+    Binds vLLM 0.34.0's private ``BaseRenderer._drain_mm_cache_invalidations``
+    and needs its private ``_mm_cache_invalidation_lock`` and
+    ``_pending_mm_cache_invalidations`` fields; update them if vLLM renames them.
+    """
 
     queue_mm_cache_invalidations = BaseRenderer.queue_mm_cache_invalidations
     drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
@@ -2434,15 +2439,32 @@ async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
     await render_raw(image_url, {"mm_hashes": [transferred_hash]})
     assert cache.get_and_update_item(None, marked_hash) == (None, ["update"])
 
+    # A new forwarded hash is recorded; a raw item with no Dynamo UUID cannot
+    # hit it, so it must stay cached below.
+    new_marked_hash = "1111111111111111" + "0" * 48
+    await transfer({"mm_hashes": ["1111111111111111"]}, [])
+    assert processor._injected_mm_hashes == {new_marked_hash: False}
+
     # Without forwarded hashes, the transfer injects under vLLM's native hash,
     # which vLLM can compute again for a raw item that has no Dynamo UUID.
+    # Past the prune point, the record drops hashes vLLM no longer caches.
+    processor._injected_mm_hashes["evicted_hash"] = True
+    processor._injected_mm_hashes_prune_at = 1
     await transfer({}, ["native_hash"])
     assert cache.is_cached_item("native_hash")
+    assert processor._injected_mm_hashes == {
+        new_marked_hash: False,
+        "native_hash": True,
+    }
+    assert processor._injected_mm_hashes_prune_at == mod._INJECTED_MM_HASHES_PRUNE_AT
+
     await render_raw(
         {"video_url": [{"Url": "https://example.com/v.mp4"}]},
         {"mm_processor_kwargs": {"fps": 1}},
     )
     assert not cache.is_cached_item("native_hash")
+    assert cache.is_cached_item(new_marked_hash)
+    assert processor._injected_mm_hashes == {new_marked_hash: False}
     assert cache.is_cached_item(marked_hash)
 
 

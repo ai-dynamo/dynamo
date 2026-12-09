@@ -458,8 +458,10 @@ class VllmMultimodalRequestProcessor:
         self._mistral_placeholders: Optional[MistralImagePlaceholders] = None
         self._mistral_placeholders_cached = False
         # Hashes whose sender-cache entry a transfer injected with empty
-        # prompt_updates. A raw-media render must not read those entries.
-        self._injected_mm_hashes: set[str] = set()
+        # prompt_updates, mapped to whether the hash is vLLM's native one
+        # (no forwarded routing hash). A raw-media render must not read those
+        # entries.
+        self._injected_mm_hashes: dict[str, bool] = {}
         self._injected_mm_hashes_prune_at = _INJECTED_MM_HASHES_PRUNE_AT
 
         if use_unified_vision_chunk is None:
@@ -1082,8 +1084,9 @@ class VllmMultimodalRequestProcessor:
                 else:
                     # vLLM replaces a hit with None in place. A remaining item
                     # was a miss, now cached with empty prompt_updates.
+                    native = not forwarded_mm_hashes
                     self._injected_mm_hashes.update(
-                        mm_hash
+                        (mm_hash, native)
                         for mm_hash, item in zip(feature_hashes, kwargs_items)
                         if item is not None
                     )
@@ -1092,8 +1095,8 @@ class VllmMultimodalRequestProcessor:
                         > self._injected_mm_hashes_prune_at
                     ):
                         self._injected_mm_hashes = {
-                            mm_hash
-                            for mm_hash in self._injected_mm_hashes
+                            mm_hash: native
+                            for mm_hash, native in self._injected_mm_hashes.items()
                             if cache.is_cached_item(mm_hash)
                         }
                         self._injected_mm_hashes_prune_at = max(
@@ -1126,24 +1129,28 @@ class VllmMultimodalRequestProcessor:
         if not self._injected_mm_hashes or not multi_modal_data:
             return
         uuids = mm_uuids or {}
+        stale = {
+            mm_hash
+            for hashes in uuids.values()
+            for mm_hash in hashes
+            if mm_hash in self._injected_mm_hashes
+        }
         if any(
             modality not in uuids or None in uuids[modality]
             for modality in multi_modal_data
         ):
-            # vLLM hashes these items itself. A transfer without forwarded
-            # routing hashes injects under that native hash, which is not
-            # known here.
-            stale = set(self._injected_mm_hashes)
-        else:
-            stale = {
+            # vLLM hashes these items itself, so they can only hit an entry a
+            # transfer without forwarded routing hashes injected under the
+            # same native hash. That hash is not known here.
+            stale.update(
                 mm_hash
-                for hashes in uuids.values()
-                for mm_hash in hashes
-                if mm_hash in self._injected_mm_hashes
-            }
+                for mm_hash, native in self._injected_mm_hashes.items()
+                if native
+            )
         if not stale:
             return
-        self._injected_mm_hashes -= stale
+        for mm_hash in stale:
+            del self._injected_mm_hashes[mm_hash]
         self.engine_client.renderer.queue_mm_cache_invalidations(list(stale))
 
     async def resolve_mm_uuids(
