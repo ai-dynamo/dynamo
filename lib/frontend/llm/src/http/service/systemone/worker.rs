@@ -10,11 +10,13 @@ use dynamo_frontend_protocols::worker::decision::{
 pub(super) fn prepare(
     request: Arc<CanonicalRequest>,
     max_input_tokens: usize,
+    read_kwargs: serde_json::Map<String, serde_json::Value>,
 ) -> DecisionWorkerRequest {
     DecisionWorkerRequest {
         protocol: CanonicalDecisionProtocol::V1,
         request,
         max_input_tokens,
+        read_kwargs,
     }
 }
 
@@ -164,6 +166,7 @@ mod tests {
         stream_context: Mutex<Option<Arc<dyn AsyncEngineContext>>>,
         stream_polls: Arc<AtomicUsize>,
         requested_model: Mutex<Option<String>>,
+        read_kwargs: Mutex<Option<serde_json::Map<String, serde_json::Value>>>,
     }
 
     impl CanonicalWorker {
@@ -174,6 +177,7 @@ mod tests {
                 stream_context: Mutex::new(None),
                 stream_polls: Arc::new(AtomicUsize::new(0)),
                 requested_model: Mutex::new(None),
+                read_kwargs: Mutex::new(None),
             })
         }
     }
@@ -192,6 +196,8 @@ mod tests {
         ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>, Error> {
             assert!(request.max_input_tokens > 0);
             *self.requested_model.lock().unwrap() = Some(request.request.model.clone());
+            *self.read_kwargs.lock().unwrap() = Some(request.read_kwargs.clone());
+
             if let Some(parent) = &self.parent {
                 let child = Context::new(()).context();
                 *self.stream_context.lock().unwrap() = Some(child.clone());
@@ -324,6 +330,17 @@ mod tests {
         card.worker_type = Some(WorkerType::Aggregated);
         card.runtime_config.max_num_seqs = Some(8);
         card.runtime_config.data_parallel_size = 4;
+        let mut capabilities = capabilities;
+        if let Some(value) = capabilities
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_read_kwargs")
+        {
+            card.runtime_config.runtime_data.insert(
+                dynamo_model_card::decision::DECISION_READ_KWARGS.into(),
+                value,
+            );
+        }
         card.runtime_config
             .runtime_data
             .insert(DECISION_WORKER_V1.into(), capabilities);
@@ -512,7 +529,12 @@ mod tests {
             .unwrap();
             let response = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                super::super::handle_request(state.clone(), "admission-metrics".into(), request),
+                super::super::handle_request(
+                    state.clone(),
+                    "admission-metrics".into(),
+                    request,
+                    Default::default(),
+                ),
             )
             .await
             .unwrap();
@@ -574,12 +596,10 @@ mod tests {
             "narrow",
             narrow,
         );
-        let wide = register_with(
-            &state,
-            CanonicalWorker::new(Reply::Good, None),
-            "wide",
-            descriptor(),
-        );
+        let worker = CanonicalWorker::new(Reply::Good, None);
+        let mut options_capable = descriptor();
+        options_capable["supports_read_kwargs"] = json!(true);
+        let wide = register_with(&state, worker.clone(), "wide", options_capable);
         let selection = state
             .manager()
             .get_systemone_execution_selection("public-model", |caps| caps.max_candidates >= 40)
@@ -594,16 +614,25 @@ mod tests {
         request
             .chat_template_kwargs
             .insert("worker_policy".into(), json!(true));
-        let prepared = prepare(Arc::new(request.clone()), 100);
+        let prepared = prepare(Arc::new(request.clone()), 100, Default::default());
         assert_eq!(prepared.request.temperature, 2.0);
         assert_eq!(prepared.request.chat_template_kwargs["worker_policy"], true);
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            super::super::handle_request(state.clone(), "generic-policy".into(), request),
+            super::super::handle_request(
+                state.clone(),
+                "generic-policy".into(),
+                request,
+                serde_json::from_value(json!({"framework_option":true})).unwrap(),
+            ),
         )
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            worker.read_kwargs.lock().unwrap().as_ref().unwrap()["framework_option"],
+            true
+        );
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
@@ -622,6 +651,25 @@ mod tests {
                     >= 40),
             Err(SystemOneSelectionError::Unavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn old_workers_cannot_silently_ignore_request_options() {
+        let service = service_v2::HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let worker = CanonicalWorker::new(Reply::Good, None);
+        let _members = register(&state, worker.clone());
+        let before = state.systemone_admission().available_permits();
+        let response = super::super::handle_request(
+            state.clone(),
+            "old-worker-options".into(),
+            canonical_request(),
+            serde_json::from_value(json!({"framework_option":true})).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(worker.read_kwargs.lock().unwrap().is_none());
+        assert_eq!(state.systemone_admission().available_permits(), before);
     }
 
     #[tokio::test]
@@ -755,7 +803,7 @@ mod tests {
             let request = canonical_request();
             let result = execute(
                 &selection,
-                prepare(Arc::new(request), 100),
+                prepare(Arc::new(request), 100, Default::default()),
                 "test",
                 Context::new(()).context(),
             )
@@ -788,7 +836,11 @@ mod tests {
             std::time::Duration::from_secs(2),
             super::super::dispatch(
                 selection,
-                PreparedDecision::WorkerCanonicalV1(prepare(request.clone(), 100)),
+                PreparedDecision::WorkerCanonicalV1(prepare(
+                    request.clone(),
+                    100,
+                    Default::default(),
+                )),
                 "cancel-ready-metadata".into(),
                 parent,
                 permit,
@@ -826,7 +878,12 @@ mod tests {
         let request = canonical_request();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            execute(&selection, prepare(Arc::new(request), 100), "test", parent),
+            execute(
+                &selection,
+                prepare(Arc::new(request), 100, Default::default()),
+                "test",
+                parent,
+            ),
         )
         .await
         .unwrap();

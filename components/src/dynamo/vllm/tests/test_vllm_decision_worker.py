@@ -804,3 +804,60 @@ def test_systemone_single_level_score_is_preserved_by_conversion():
             request["questions"][0]["instructions"],
             ["Only"],
         )
+
+
+@pytest.mark.asyncio
+async def test_native_read_options_are_validated_and_request_local():
+    instance = worker()
+    observed = []
+    native_read = instance.strategy.read
+
+    def check_options(options):
+        if options != {"framework_option": "enabled"}:
+            raise decisions.StructuredDecisionError("unsupported native read option")
+
+    async def read(*args, **kwargs):
+        observed.append(kwargs.pop("read_kwargs", None))
+        return await native_read(*args, **kwargs)
+
+    instance.strategy.check_read_kwargs = check_options
+    assert instance.capabilities()["supports_read_kwargs"]
+    instance.strategy.read = read
+    request = envelope()
+    request["read_kwargs"] = {"framework_option": "enabled"}
+    await instance.execute(request, context(), None)
+    await instance.execute(envelope(), context(), None)
+    assert observed == [{"framework_option": "enabled"}, None]
+    request["read_kwargs"] = {"unknown": True}
+    with pytest.raises(InvalidArgument, match="unsupported native read option"):
+        await instance.execute(request, context(), None)
+    assert len(observed) == 2
+    assert instance.admission._value == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [None, [], True, "packed"])
+async def test_invalid_native_read_options_do_not_submit_engine_work(options):
+    instance = worker()
+    request = envelope()
+    request["read_kwargs"] = options
+    with pytest.raises(InvalidArgument, match="JSON object"):
+        await instance.execute(request, context(), None)
+    assert not instance.engine.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_empty", [False, True])
+async def test_old_runtime_rejects_nonempty_native_options_but_keeps_default_path(
+    explicit_empty,
+):
+    instance = worker()
+    assert not instance.capabilities().get("supports_read_kwargs", False)
+    default = envelope()
+    if explicit_empty:
+        default["read_kwargs"] = {}
+    await instance.execute(default, context(), None)
+    request = envelope()
+    request["read_kwargs"] = {"framework_option": True}
+    with pytest.raises(InvalidArgument, match="runtime does not support"):
+        await instance.execute(request, context(), None)

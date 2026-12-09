@@ -9,6 +9,9 @@ pub use crate::model_card::ScoringBackend;
 /// Whole-request canonical execution, independent of the serving framework.
 pub const DECISION_WORKER_V1: &str = "worker_canonical_decision_v1";
 
+/// The canonical worker validates and applies request-local framework options.
+pub const DECISION_READ_KWARGS: &str = "worker_decision_read_kwargs";
+
 /// Selects who owns decision prompt preparation and score interpretation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionExecution {

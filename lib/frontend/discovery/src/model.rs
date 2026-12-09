@@ -916,10 +916,21 @@ impl Model {
         &self,
         supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
+        self.get_systemone_execution_selection_with_read_kwargs(false, supports)
+    }
+
+    pub(crate) fn get_systemone_execution_selection_with_read_kwargs(
+        &self,
+        requires_read_kwargs: bool,
+        supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
+    ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         let worker_sets = self.worker_sets.load();
         let mut advertised = worker_sets
             .values()
-            .filter_map(|ws| ws.decision_profile())
+            .filter_map(|ws| {
+                ws.decision_profile()
+                    .map(|(_, capabilities)| (ws, capabilities))
+            })
             .peekable();
         if advertised.peek().is_none() {
             return Err(SystemOneSelectionError::Unsupported);
@@ -927,12 +938,16 @@ impl Model {
         // If no advertised profile supports the request, return a serving profile
         // so the caller can report a validation error. A compatible but unavailable
         // profile must not cause dispatch to a different, incompatible set.
-        let require_compatible = advertised.any(|(_, capabilities)| supports(capabilities));
+        let compatible = |ws: &WorkerSet, capabilities: &dynamo_decisions::Capabilities| {
+            supports(capabilities)
+                && (!requires_read_kwargs || ws.card().supports_decision_read_kwargs())
+        };
+        let require_compatible = advertised.any(|(ws, capabilities)| compatible(ws, capabilities));
         self.select_worker_set_from_snapshot(
             &worker_sets,
             |ws| {
                 let (_, capabilities) = ws.decision_profile()?;
-                (ws.has_decision_engine() && (!require_compatible || supports(capabilities)))
+                (ws.has_decision_engine() && (!require_compatible || compatible(ws, capabilities)))
                     .then_some(())
             },
             WorkerSet::decision_worker_count,
@@ -1854,6 +1869,52 @@ mod tests {
             panic!("expected canonical decision engine");
         };
         assert!(Arc::ptr_eq(engine, &canonical));
+    }
+
+    #[test]
+    fn canonical_request_options_select_only_supporting_cohorts() {
+        use dynamo_model_card::decision::DECISION_WORKER_V1;
+        let model = Model::new("decision-model".into());
+        let (frontend, _frontend_members) = systemone_worker_set("frontend", |_| {});
+        model.add_worker_set("frontend".into(), frontend);
+        let mut members = Vec::new();
+        for (namespace, supports) in [("old-worker", false), ("options-worker", true)] {
+            let mut card = ModelDeploymentCard::with_name_only("decision-model");
+            card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+            let descriptor = serde_json::json!({
+                "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                "measured_cache_reads":false,"prompt_format_version":1
+            });
+            card.runtime_config
+                .runtime_data
+                .insert(DECISION_WORKER_V1.into(), descriptor);
+            if supports {
+                card.runtime_config.runtime_data.insert(
+                    dynamo_model_card::decision::DECISION_READ_KWARGS.into(),
+                    serde_json::json!(true),
+                );
+            }
+            let mut workers = WorkerSet::new(namespace.into(), namespace.into(), card);
+            workers.canonical_decision_engine = Some(Arc::new(StubGenerateEngine));
+            let (sender, receiver) = watch::channel(vec![1]);
+            workers.set_instance_watcher(receiver);
+            members.push(sender);
+            model.add_worker_set(namespace.into(), Arc::new(workers));
+        }
+        let selected = model
+            .get_systemone_execution_selection_with_read_kwargs(true, |_| true)
+            .unwrap();
+        assert!(selected.card.supports_decision_read_kwargs());
+        assert!(matches!(
+            selected.engine,
+            DecisionEngine::WorkerCanonicalV1(_)
+        ));
+        members[1].send_replace(vec![]);
+        assert!(matches!(
+            model.get_systemone_execution_selection_with_read_kwargs(true, |_| true),
+            Err(SystemOneSelectionError::Unavailable)
+        ));
+        assert!(model.get_systemone_execution_selection(|_| true).is_ok());
     }
 
     #[test]
