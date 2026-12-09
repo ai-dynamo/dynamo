@@ -172,10 +172,8 @@ def ais_perf_model_role_config(
         # Use the installed SDK's fields/defaults; never duplicate its
         # expanding schema or discard an unrecognized input field.
         request = ForwardPassPerfModelConfig(**written)
-        # Resolving the default root composes the op-latency dataset, which
-        # downloads it on a cold cache. Checking the config needs no data, so
-        # only explicit roots are resolved here; the default root is resolved
-        # when the estimator is built. Unset means the default root too.
+        # Resolving the default root (also when unset) downloads op-latency
+        # data on a cold cache; resolve only explicit roots here.
         named_roots = tuple(
             entry
             for entry in request.systems_paths
