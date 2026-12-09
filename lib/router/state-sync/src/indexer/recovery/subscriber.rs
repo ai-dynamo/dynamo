@@ -584,17 +584,19 @@ pub async fn start_target_subscriber<T: RecoveryTarget>(
     membership_watch: KvSourceMembershipWatch,
     model: String,
     worker_type: &'static str,
-    recovery_semaphore: Arc<Semaphore>,
+    initial_semaphore: Arc<Semaphore>,
+    gap_semaphore: Arc<Semaphore>,
     recovery_attempt_timeout: Duration,
     cancellation_token: CancellationToken,
 ) -> Result<RecoverySupervisor<T>> {
     let transport_kind = component.drt().default_event_transport_kind();
     let cancel = cancellation_token.child_token();
-    let client = WorkerQueryClient::spawn_with_recovery_limit(
+    let client = WorkerQueryClient::spawn_with_recovery_limits(
         component.clone(),
         target,
         membership_watch.clone(),
-        recovery_semaphore,
+        initial_semaphore,
+        gap_semaphore,
         recovery_attempt_timeout,
         cancel.child_token(),
     )
