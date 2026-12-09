@@ -55,11 +55,37 @@ struct CachedCapacity {
     captured_at: Instant,
 }
 
+struct CachedGateDecision {
+    epoch: u64,
+    winner: Option<(String, Option<WorkerWithDpRank>, Option<i32>)>,
+    hold_until: Option<Instant>,
+    valid_until: Instant,
+}
+
 struct DuruInnerState {
     ta: ThunderAgentState,
     live_u: LiveU,
     history: SessionBlockHistory,
     requests: HashMap<String, RequestMeta>,
+    epoch: u64,
+    cached_gate: Option<CachedGateDecision>,
+}
+
+impl DuruInnerState {
+    fn invalidate_gate_cache(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cached_gate = None;
+    }
+
+    fn sync_expired_programs(&mut self, now: Instant) {
+        let expired = self.ta.expire_retained_programs_list(now);
+        if !expired.is_empty() {
+            for session_id in expired {
+                self.live_u.end_agent(&session_id, now);
+            }
+            self.invalidate_gate_cache();
+        }
+    }
 }
 
 struct SharedState {
@@ -90,6 +116,8 @@ impl SharedState {
                 live_u: LiveU::new(initial_capacity),
                 history: SessionBlockHistory::default(),
                 requests: HashMap::new(),
+                epoch: 0,
+                cached_gate: None,
             }),
             capacity_provider,
             cached_capacity: Mutex::new(None),
@@ -120,7 +148,8 @@ impl SharedState {
     }
 
     fn resolve_root_id(&self, session: &SessionContext) -> String {
-        if let Some(values) = session.agent_headers().get(&self.config.root_header)
+        if let Some(header) = self.config.root_header.as_deref()
+            && let Some(values) = session.agent_headers().get(header)
             && let Some(first) = values.iter().find(|value| !value.trim().is_empty())
         {
             return first.trim().to_owned();
@@ -201,6 +230,7 @@ impl RequestClassifier for DuruClassifier {
         let now = Instant::now();
         let ingress_score = {
             let mut inner = self.inner.state.lock();
+            inner.sync_expired_programs(now);
             inner
                 .ta
                 .register(registration, now)
@@ -232,6 +262,7 @@ impl RequestClassifier for DuruClassifier {
                     progress,
                 },
             );
+            inner.invalidate_gate_cache();
             score
         };
 
@@ -248,6 +279,7 @@ impl RequestClassifier for DuruClassifier {
         let capacities = self.inner.capacities();
         let should_notify = {
             let mut inner = self.inner.state.lock();
+            inner.sync_expired_programs(now);
             match &event {
                 ClassifyEvent::Completed {
                     request_id,
@@ -316,7 +348,11 @@ impl RequestClassifier for DuruClassifier {
                 }
                 ClassifyEvent::Sent { .. } | ClassifyEvent::Responding { .. } | _ => {}
             }
-            let freed = inner.ta.on_event(event, &capacities, now);
+            let freed = inner
+                .ta
+                .on_event_without_greedy_resume(event, &capacities, now);
+            inner.sync_expired_programs(now);
+            inner.invalidate_gate_cache();
             freed || inner.ta.has_queued_requests()
         };
         if should_notify {
@@ -348,9 +384,27 @@ impl DispatchGate for DuruGate {
         let capacities = self.inner.capacities();
         let now = Instant::now();
         let mut inner = self.inner.state.lock();
+        inner.sync_expired_programs(now);
 
         if inner.ta.is_immediate_admission(request_id) {
             return inner.ta.check(request_id, &capacities, now);
+        }
+
+        if let Some(cached) = inner.cached_gate.as_ref()
+            && cached.epoch == inner.epoch
+            && now < cached.valid_until
+        {
+            if let Some((winner_id, target, priority)) = &cached.winner
+                && winner_id == request_id
+            {
+                return DispatchDecision::Go {
+                    target: *target,
+                    backend_priority: *priority,
+                };
+            }
+            return DispatchDecision::Hold {
+                until: cached.hold_until,
+            };
         }
 
         let dynamic_capacity = self
@@ -368,6 +422,7 @@ impl DispatchGate for DuruGate {
         let has_established_waiters = heads.iter().any(|(_, _, _, first)| !*first);
         let new_program_ceiling = has_established_waiters.then(|| inner.ta.resume_ceiling());
 
+        let mut next_alpha_wake: Option<Instant> = None;
         let mut ranked: Vec<(String, Instant, Option<f64>)> = heads
             .into_iter()
             .map(|(req_id, session_id, registered_at, _first)| {
@@ -389,14 +444,37 @@ impl DispatchGate for DuruGate {
                     &self.inner.cost_model,
                     self.inner.config.prefill_budget,
                 );
+                if let Some(alpha) = self.inner.config.alpha
+                    && !DuruPolicy::may_force_admit(Some(alpha), score)
+                {
+                    let lookahead = self.inner.cost_model.next_five_secs(
+                        prompt_tokens,
+                        standalone_cached_tokens,
+                        self.inner.config.prefill_budget,
+                    );
+                    if let Some(crossing) = inner
+                        .live_u
+                        .next_alpha_crossing(root_id, lookahead, alpha, now)
+                    {
+                        next_alpha_wake =
+                            Some(next_alpha_wake.map_or(crossing, |cur| cur.min(crossing)));
+                    }
+                }
                 (req_id, registered_at, score)
             })
             .collect();
 
         ranked.sort_by(|a, b| DuruPolicy::cmp_candidates(a.2, a.1, &a.0, b.2, b.1, &b.0));
 
-        // Pick the highest-U candidate that can dispatch (normal fit or alpha exception).
-        // Lower-U candidates that fit only win as backfill when higher-U candidates do not fit.
+        let mut hold_until = inner.ta.next_retention_expiry();
+        if let Some(alpha_at) = next_alpha_wake {
+            hold_until = Some(hold_until.map_or(alpha_at, |cur| cur.min(alpha_at)));
+        }
+
+        // Pick the highest-U candidate that can dispatch (normal fit, resume timeout, or alpha
+        // exception). Lower-U candidates that fit only win as backfill when higher-U candidates
+        // do not fit.
+        let mut winner: Option<(String, Option<WorkerWithDpRank>, Option<i32>)> = None;
         for (candidate_id, _arrival, score) in ranked {
             let decision = inner.ta.check_with_policy(
                 &candidate_id,
@@ -404,19 +482,22 @@ impl DispatchGate for DuruGate {
                 now,
                 new_program_ceiling,
                 false,
-                false,
+                true,
             );
-            if let DispatchDecision::Go { target, .. } = decision {
-                return if candidate_id == request_id {
-                    DispatchDecision::Go {
+            match decision {
+                DispatchDecision::Go { target, .. } => {
+                    winner = Some((
+                        candidate_id,
                         target,
-                        backend_priority: self.inner.config.quantize_priority(score),
+                        self.inner.config.quantize_priority(score),
+                    ));
+                    break;
+                }
+                DispatchDecision::Hold { until } => {
+                    if let Some(until) = until {
+                        hold_until = Some(hold_until.map_or(until, |cur| cur.min(until)));
                     }
-                } else {
-                    DispatchDecision::Hold {
-                        until: inner.ta.next_retention_expiry(),
-                    }
-                };
+                }
             }
             if DuruPolicy::may_force_admit(self.inner.config.alpha, score) {
                 let forced = inner.ta.check_with_policy(
@@ -425,26 +506,40 @@ impl DispatchGate for DuruGate {
                     now,
                     new_program_ceiling,
                     true,
-                    false,
+                    true,
                 );
                 if let DispatchDecision::Go { target, .. } = forced {
-                    return if candidate_id == request_id {
-                        DispatchDecision::Go {
-                            target,
-                            backend_priority: self.inner.config.quantize_priority(score),
-                        }
-                    } else {
-                        DispatchDecision::Hold {
-                            until: inner.ta.next_retention_expiry(),
-                        }
-                    };
+                    winner = Some((
+                        candidate_id,
+                        target,
+                        self.inner.config.quantize_priority(score),
+                    ));
+                    break;
                 }
             }
         }
 
-        DispatchDecision::Hold {
-            until: inner.ta.next_retention_expiry(),
-        }
+        let valid_until = {
+            let snapshot_until = now + CAPACITY_SNAPSHOT_TTL;
+            hold_until.map_or(snapshot_until, |until| snapshot_until.min(until))
+        };
+        let decision = match &winner {
+            Some((winner_id, target, priority)) if winner_id == request_id => {
+                DispatchDecision::Go {
+                    target: *target,
+                    backend_priority: *priority,
+                }
+            }
+            _ => DispatchDecision::Hold { until: hold_until },
+        };
+        let epoch = inner.epoch;
+        inner.cached_gate = Some(CachedGateDecision {
+            epoch,
+            winner,
+            hold_until,
+            valid_until,
+        });
+        decision
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -457,6 +552,7 @@ impl DispatchGate for DuruGate {
             inner
                 .ta
                 .dispatched(request_id, target, &capacities, Instant::now());
+            inner.invalidate_gate_cache();
             inner.ta.has_queued_requests()
         };
         if has_remaining {
