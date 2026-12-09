@@ -188,6 +188,7 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("shell_startup_environment", [False], indirect=True)
 @pytest.mark.parametrize(
     "initial_pid,probes,restart_reason,delays",
     [
