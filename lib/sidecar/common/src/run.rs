@@ -295,13 +295,14 @@ mod tests {
         .await;
     }
 
-    fn local_runtime_vars() -> [(&'static str, Option<&'static str>); 5] {
+    fn local_runtime_vars() -> [(&'static str, Option<&'static str>); 6] {
         [
             ("DYN_SYSTEM_PORT", None),
             ("DYN_DISCOVERY_BACKEND", Some("mem")),
             ("DYN_REQUEST_PLANE", Some("tcp")),
             ("DYN_EVENT_PLANE", Some("zmq")),
             ("NATS_SERVER", None),
+            ("DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS", Some("0")),
         ]
     }
 
@@ -360,6 +361,167 @@ mod tests {
             .await
             .unwrap_err();
             assert!(error.to_string().contains("no engine to serve"), "{error}");
+            runtime.shutdown();
+        })
+        .await;
+    }
+
+    enum LostAction {
+        Wait,
+        Fail(&'static str),
+        Panic(&'static str),
+    }
+
+    struct FakeMultiWorkerEngine {
+        model: &'static str,
+        ready: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        trigger: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        lost: LostAction,
+        cleaned: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl LLMEngine for FakeMultiWorkerEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig {
+                model: self.model.to_string(),
+                ..EngineConfig::default()
+            })
+        }
+
+        async fn on_endpoint_ready(
+            &self,
+            _endpoint: dynamo_runtime::component::Endpoint,
+        ) -> Result<(), DynamoError> {
+            if let Some(tx) = self.ready.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+
+        async fn generate(
+            &self,
+            _request: PreprocessedRequest,
+            _ctx: GenerateContext,
+        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            unreachable!()
+        }
+
+        async fn engine_lost(&self) -> DynamoError {
+            if let Some(rx) = self.trigger.lock().await.take() {
+                let _ = rx.await;
+            }
+            match self.lost {
+                LostAction::Wait => std::future::pending().await,
+                LostAction::Fail(message) => DynamoError::msg(message),
+                LostAction::Panic(message) => panic!("{message}"),
+            }
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            self.cleaned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn multi_worker_config(endpoint: &str) -> WorkerConfig {
+        WorkerConfig {
+            endpoint: endpoint.to_string(),
+            enable_kv_routing: false,
+            enable_local_indexer: false,
+            ..WorkerConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn when_one_worker_loses_its_engine_the_others_shut_down() {
+        temp_env::async_with_vars(local_runtime_vars(), async {
+            let runtime = Runtime::from_current().unwrap();
+            let (sibling_ready_tx, sibling_ready_rx) = tokio::sync::oneshot::channel();
+            let cleaned_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cleaned_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let engine_a = Arc::new(FakeMultiWorkerEngine {
+                model: "model-a",
+                ready: std::sync::Mutex::new(None),
+                trigger: tokio::sync::Mutex::new(Some(sibling_ready_rx)),
+                lost: LostAction::Fail("worker-a lost"),
+                cleaned: cleaned_a.clone(),
+            });
+            let engine_b = Arc::new(FakeMultiWorkerEngine {
+                model: "model-b",
+                ready: std::sync::Mutex::new(Some(sibling_ready_tx)),
+                trigger: tokio::sync::Mutex::new(None),
+                lost: LostAction::Wait,
+                cleaned: cleaned_b.clone(),
+            });
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run_until_shutdown(
+                    RuntimeConfig::default(),
+                    async move {
+                        Ok(EngineBuild::Engines(vec![
+                            (EngineKind::Llm(engine_a), multi_worker_config("model-a")),
+                            (EngineKind::Llm(engine_b), multi_worker_config("model-b")),
+                        ]))
+                    },
+                    &runtime,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .expect("multi-worker shutdown completes")
+            .unwrap_err();
+            assert!(error.to_string().contains("worker-a lost"), "{error}");
+            assert!(cleaned_a.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(cleaned_b.load(std::sync::atomic::Ordering::SeqCst));
+            runtime.shutdown();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn when_the_first_worker_panics_the_others_still_drain_and_clean_up() {
+        temp_env::async_with_vars(local_runtime_vars(), async {
+            let runtime = Runtime::from_current().unwrap();
+            let (sibling_ready_tx, sibling_ready_rx) = tokio::sync::oneshot::channel();
+            let cleaned_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let engine_a = Arc::new(FakeMultiWorkerEngine {
+                model: "model-a",
+                ready: std::sync::Mutex::new(None),
+                trigger: tokio::sync::Mutex::new(Some(sibling_ready_rx)),
+                lost: LostAction::Panic("worker-a panicked"),
+                cleaned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+            let engine_b = Arc::new(FakeMultiWorkerEngine {
+                model: "model-b",
+                ready: std::sync::Mutex::new(Some(sibling_ready_tx)),
+                trigger: tokio::sync::Mutex::new(None),
+                lost: LostAction::Wait,
+                cleaned: cleaned_b.clone(),
+            });
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run_until_shutdown(
+                    RuntimeConfig::default(),
+                    async move {
+                        Ok(EngineBuild::Engines(vec![
+                            (EngineKind::Llm(engine_a), multi_worker_config("model-a")),
+                            (EngineKind::Llm(engine_b), multi_worker_config("model-b")),
+                        ]))
+                    },
+                    &runtime,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .expect("multi-worker panic shutdown completes")
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("an engine worker task panicked"),
+                "{error}"
+            );
+            assert!(cleaned_b.load(std::sync::atomic::Ordering::SeqCst));
             runtime.shutdown();
         })
         .await;
