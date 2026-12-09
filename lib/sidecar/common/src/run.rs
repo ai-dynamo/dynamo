@@ -3,6 +3,8 @@
 
 use std::{future::Future, sync::Arc};
 
+use anyhow::Context;
+use dynamo_backend_common::plugins::EngineBuild;
 use dynamo_backend_common::{
     DynamoError, EngineKind, LLMEngine, RuntimeConfig, Worker, WorkerConfig,
 };
@@ -28,16 +30,17 @@ pub fn run<E: LLMEngine + 'static>(
 ) -> anyhow::Result<()> {
     run_engine((runtime_config, async move {
         let (engine, config) = bootstrap.await?;
-        Ok((EngineKind::Llm(Arc::new(engine)), config))
+        Ok(EngineBuild::one(EngineKind::Llm(Arc::new(engine)), config))
     }))
 }
 
-/// [`run`] for an engine of any kind the `Worker` serves, as an engine plugin's factory builds
-/// it. The `Worker` rejects a kind it does not serve.
+/// [`run`] for what an engine plugin's factory builds: each engine is hosted in its own
+/// `Worker`, and when one stops the others are shut down; a node that serves no engine runs its
+/// task until shutdown. The `Worker` rejects a kind it does not serve.
 pub fn run_engine(
     (runtime_config, bootstrap): (
         RuntimeConfig,
-        impl Future<Output = EngineBootstrapResult<EngineKind>>,
+        impl Future<Output = Result<EngineBuild, DynamoError>>,
     ),
 ) -> anyhow::Result<()> {
     run_task(|runtime, shutdown| async move {
@@ -99,7 +102,7 @@ where
 
 async fn run_until_shutdown(
     runtime_config: RuntimeConfig,
-    bootstrap: impl Future<Output = EngineBootstrapResult<EngineKind>>,
+    bootstrap: impl Future<Output = Result<EngineBuild, DynamoError>>,
     runtime: &Runtime,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -107,26 +110,76 @@ async fn run_until_shutdown(
     let bootstrap = async move {
         // Keep engine discovery failures distinct from runtime/Worker failures
         // for embedded launchers' existing error contracts.
-        let (engine, config) = bootstrap.await.map_err(SidecarStartupError::Dynamo)?;
-        anyhow::ensure!(
-            config.runtime == expected_runtime,
-            "sidecar runtime settings changed during engine discovery"
-        );
-        Ok::<_, anyhow::Error>((engine, config))
+        let build = bootstrap.await.map_err(SidecarStartupError::Dynamo)?;
+        if let EngineBuild::Engines(engines) = &build {
+            anyhow::ensure!(!engines.is_empty(), "the engine built no engine to serve");
+            for (_, config) in engines {
+                anyhow::ensure!(
+                    config.runtime == expected_runtime,
+                    "sidecar runtime settings changed during engine discovery"
+                );
+            }
+        }
+        Ok::<_, anyhow::Error>(build)
     };
-    run_drt_task_until_shutdown(
-        runtime_config,
-        bootstrap,
-        |drt, (engine, config), shutdown| async move {
+    run_drt_task_until_shutdown(runtime_config, bootstrap, serve, runtime, shutdown).await
+}
+
+/// Host what the engine built until it stops or `shutdown` is cancelled.
+async fn serve(
+    drt: DistributedRuntime,
+    build: EngineBuild,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    match build {
+        EngineBuild::Engines(mut engines) if engines.len() == 1 => {
+            let (engine, config) = engines.remove(0);
             Worker::from_kind(engine, config)
                 .run_with_drt(drt, shutdown)
                 .await
                 .map_err(Into::into)
-        },
-        runtime,
-        shutdown,
-    )
-    .await
+        }
+        EngineBuild::Engines(engines) => serve_each(drt, engines, shutdown).await,
+        EngineBuild::Node(task) => task(drt, shutdown).await.map_err(Into::into),
+        _ => anyhow::bail!("the sidecar cannot host what this engine built"),
+    }
+}
+
+/// Host each engine in its own `Worker`. The first to stop, or `shutdown`, ends them all; the
+/// result is the first worker's, or the first error after it.
+async fn serve_each(
+    drt: DistributedRuntime,
+    engines: Vec<(EngineKind, WorkerConfig)>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let mut workers = tokio::task::JoinSet::new();
+    for (engine, config) in engines {
+        let drt = drt.clone();
+        let shutdown = shutdown.clone();
+        workers.spawn(async move {
+            Worker::from_kind(engine, config)
+                .run_with_drt(drt, shutdown)
+                .await
+                .map_err(anyhow::Error::from)
+        });
+    }
+    let first = workers
+        .join_next()
+        .await
+        .context("the sidecar started without engine workers")?;
+    shutdown.cancel();
+    let mut result = first.context("an engine worker task panicked")?;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if result.is_ok() => result = Err(error),
+            Err(error) if result.is_ok() => {
+                result = Err(anyhow::Error::new(error).context("an engine worker task panicked"))
+            }
+            _ => {}
+        }
+    }
+    result
 }
 
 async fn run_drt_task_until_shutdown<T, B, F, Fut>(
@@ -181,6 +234,7 @@ mod tests {
     use dynamo_backend_common::{
         EngineConfig, GenerateContext, LLMEngineOutput, PreprocessedRequest,
     };
+    use futures::FutureExt;
     use futures::stream::BoxStream;
 
     struct UnstartedEngine;
@@ -228,7 +282,7 @@ mod tests {
                             runtime.mark_shutting_down();
                             match outcome {
                                 "pending" => std::future::pending().await,
-                                "success" => Ok((
+                                "success" => Ok(EngineBuild::one(
                                     EngineKind::Llm(Arc::new(UnstartedEngine)),
                                     WorkerConfig::default(),
                                 )),
@@ -262,6 +316,74 @@ mod tests {
                 }
             },
         )
+        .await;
+    }
+
+    fn local_runtime_vars() -> [(&'static str, Option<&'static str>); 5] {
+        [
+            ("DYN_SYSTEM_PORT", None),
+            ("DYN_DISCOVERY_BACKEND", Some("mem")),
+            ("DYN_REQUEST_PLANE", Some("tcp")),
+            ("DYN_EVENT_PLANE", Some("zmq")),
+            ("NATS_SERVER", None),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_node_runs_its_task_until_shutdown() {
+        temp_env::async_with_vars(local_runtime_vars(), async {
+            let runtime = Runtime::from_current().unwrap();
+            let shutdown = CancellationToken::new();
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = ran.clone();
+            let node: dynamo_backend_common::plugins::NodeTask =
+                Box::new(move |_drt, shutdown: CancellationToken| {
+                    async move {
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        shutdown.cancelled().await;
+                        Ok(())
+                    }
+                    .boxed()
+                });
+            let stop = shutdown.clone();
+            let stopper = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                stop.cancel();
+            });
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run_until_shutdown(
+                    RuntimeConfig::default(),
+                    async { Ok(EngineBuild::Node(node)) },
+                    &runtime,
+                    shutdown,
+                ),
+            )
+            .await
+            .expect("the node stops at shutdown");
+            stopper.await.unwrap();
+            result.unwrap();
+            assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+            runtime.shutdown();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_build_with_no_engine_fails() {
+        temp_env::async_with_vars(local_runtime_vars(), async {
+            let runtime = Runtime::from_current().unwrap();
+            let error = run_until_shutdown(
+                RuntimeConfig::default(),
+                async { Ok(EngineBuild::Engines(Vec::new())) },
+                &runtime,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("no engine to serve"), "{error}");
+            runtime.shutdown();
+        })
         .await;
     }
 }
