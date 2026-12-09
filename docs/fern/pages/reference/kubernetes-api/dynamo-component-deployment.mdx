@@ -464,6 +464,14 @@ Nested struct types referenced by the fields above, broken out here to keep the 
 
 Groups opt-in preview features for a component. Referenced by `experimental`. Nested types (`GMSClientPodSpec`, `ComponentCheckpointJobConfig`, `DynamoCheckpointIdentity`) are expanded inline under the field that references them.
 
+<ParamField path="power" type="PowerSpec">
+  Configures a runtime GPU power limit for a worker embedded in a DGD. Standalone DCDs reject this field. See [Runtime GPU power limits](dynamo-graph-deployment.mdx#runtime-gpu-power-limits) for examples, supported deployment paths, and annotation conflicts.
+
+  <ParamField path="limitWattsPerGPU" type="integer">
+    Requested power limit in watts per GPU. Required when `power` is set. Minimum `1`.
+  </ParamField>
+</ParamField>
+
 <Warning>
   These preview features can change or disappear between `v1beta1` releases without a name-preserving graduation path. They are excluded from the `v1beta1` deprecation policy — do not rely on them for production workloads.
 </Warning>

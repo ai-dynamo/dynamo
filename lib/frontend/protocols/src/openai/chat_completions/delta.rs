@@ -342,6 +342,9 @@ impl DeltaGenerator {
                         "token parser message phases require a boundary-aware projection"
                     );
                 }
+                UnifiedParserEvent::ToolCallAbandoned { .. } => {
+                    anyhow::bail!("token parser tool abandonment requires a buffering projection");
+                }
                 UnifiedParserEvent::Text(_) | UnifiedParserEvent::Reasoning(_) => continue,
             }
             response.inner.choices.push(choice);
@@ -535,6 +538,26 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_projection_rejects_tool_abandonment_without_sending_a_partial_response() {
+        use crate::request_state::token_parser::TokenParserOutput;
+        use dynamo_parsers_v2::UnifiedParserEvent;
+
+        let mut generator = create_test_request().response_generator("token-abandon".into());
+        let mut backend = final_backend_output();
+        backend.token_parser_output = Some(Box::new(TokenParserOutput {
+            events: vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            separate_reasoning: true,
+            has_tool_calls: false,
+        }));
+        let error = generator.choice_from_postprocessor(backend).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a buffering projection")
+        );
+    }
+
     #[test]
     fn token_parser_projection_preserves_event_order_and_completed_calls() {
         use crate::request_state::token_parser::TokenParserOutput;

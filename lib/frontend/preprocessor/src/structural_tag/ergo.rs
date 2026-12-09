@@ -179,22 +179,25 @@ mod tests {
 
     #[test]
     fn named_choice_filters_definitions_and_preserves_count_policy() {
-        let tag = build(
-            &request(json!({
-                "tool_choice": {"type": "function", "function": {"name": "first"}},
-                "parallel_tool_calls": false
-            })),
-            false,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(tag["format"]["tags"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            tag["format"]["tags"][0]["content"]["elements"][0]["value"],
-            "{\"name\":\"first\",\"arguments\":"
-        );
-        assert_eq!(tag["format"]["at_least_one"], true);
-        assert_eq!(tag["format"]["stop_after_first"], true);
+        for parallel in [None, Some(false), Some(true)] {
+            let mut value = json!({
+                "tool_choice": {"type": "function", "function": {"name": "first"}}
+            });
+            if let Some(parallel) = parallel {
+                value["parallel_tool_calls"] = json!(parallel);
+            }
+            let tag = build(&request(value), false).unwrap().unwrap();
+            assert_eq!(tag["format"]["tags"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                tag["format"]["tags"][0]["content"]["elements"][0]["value"],
+                "{\"name\":\"first\",\"arguments\":"
+            );
+            assert_eq!(tag["format"]["at_least_one"], true);
+            assert_eq!(
+                tag["format"]["stop_after_first"], true,
+                "parallel={parallel:?}"
+            );
+        }
     }
 
     #[test]
