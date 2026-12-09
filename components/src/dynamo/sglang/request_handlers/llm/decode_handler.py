@@ -25,7 +25,7 @@ from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.llm import HttpError
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
+from dynamo.llm.exceptions import EngineShutdown, InvalidArgument, KvTransferFailed
 from dynamo.sglang._compat import (
     cache_salt_kwargs,
     filter_supported_async_generate_kwargs,
@@ -94,7 +94,9 @@ def _sglang_abort_error_message(finish_reason: Mapping[str, Any]) -> str | None:
     return message
 
 
-def _raise_if_sglang_error(finish_reason: dict[str, Any]) -> None:
+def _raise_if_sglang_error(
+    finish_reason: dict[str, Any], *, is_disaggregated_decode: bool = False
+) -> None:
     """Propagate error-bearing aborts before their placeholder output is emitted."""
     message = _sglang_abort_error_message(finish_reason)
     if message is None:
@@ -109,6 +111,13 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any]) -> None:
         status_code = 500
 
     message = message[:_MAX_ABORT_MESSAGE_LENGTH]
+
+    if (
+        is_disaggregated_decode
+        and status_code == 500
+        and message.startswith("Decode transfer failed for request ")
+    ):
+        raise KvTransferFailed(message)
 
     if status_code == 400:
         # Explicit InvalidArgument keeps a client-visible validation message
@@ -1275,7 +1284,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         raise EngineShutdown(
                             "Engine was shut down during token generation"
                         )
-                    _raise_if_sglang_error(finish_reason)
+                    _raise_if_sglang_error(
+                        finish_reason,
+                        is_disaggregated_decode=self.serving_mode
+                        == DisaggregationMode.DECODE,
+                    )
                     out["finish_reason"] = normalize_finish_reason(
                         finish_reason["type"]
                     )
@@ -1440,7 +1453,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         raise EngineShutdown(
                             "Engine was shut down during token generation"
                         )
-                    _raise_if_sglang_error(finish_reason)
+                    _raise_if_sglang_error(
+                        finish_reason,
+                        is_disaggregated_decode=self.serving_mode
+                        == DisaggregationMode.DECODE,
+                    )
                     finish_reason_type = normalize_finish_reason(finish_reason["type"])
                 else:
                     finish_reason_type = None

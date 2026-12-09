@@ -16,7 +16,7 @@ from dynamo.common.constants import DisaggregationMode
 from dynamo.common.http.url_validator import UrlValidationError
 from dynamo.common.metadata_upload import MetadataUploader
 from dynamo.llm import HttpError
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
+from dynamo.llm.exceptions import EngineShutdown, InvalidArgument, KvTransferFailed
 from dynamo.sglang.engine_generate import (
     build_native_generate_request,
     native_generate_stream,
@@ -445,6 +445,66 @@ def _abort_chunk(finish_reason):
             "completion_tokens": 1,
         },
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "processor_name", ["_process_token_stream", "_process_text_stream"]
+)
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    ("serving_mode", "status_code", "message", "expected_error"),
+    [
+        (
+            DisaggregationMode.DECODE,
+            500,
+            "Decode transfer failed for request rank=0 rid=request-id",
+            KvTransferFailed,
+        ),
+        (
+            DisaggregationMode.AGGREGATED,
+            500,
+            "Decode transfer failed for request rank=0 rid=request-id",
+            HttpError,
+        ),
+        (
+            DisaggregationMode.DECODE,
+            400,
+            "Decode transfer failed for request rank=0 rid=request-id",
+            InvalidArgument,
+        ),
+        (
+            DisaggregationMode.DECODE,
+            500,
+            "Grammar compiler failed internally",
+            HttpError,
+        ),
+    ],
+)
+async def test_decode_transfer_abort_migrates_only_disaggregated_server_failure(
+    processor_name, serving_mode, status_code, message, expected_error, abort_context
+):
+    handler = _new_decode_handler(serving_mode=serving_mode)
+    finish_reason = {
+        "type": "abort",
+        "message": message,
+        "status_code": status_code,
+    }
+    stream = getattr(handler, processor_name)(
+        _stream([_abort_chunk(finish_reason)]), abort_context
+    )
+
+    with pytest.raises(expected_error) as error:
+        await anext(stream)
+
+    if expected_error is HttpError:
+        assert error.value.code == status_code
+        assert error.value.message == message
+    else:
+        assert str(error.value) == message
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    abort_context.notify_first_token.assert_not_called()
 
 
 @pytest.mark.asyncio
