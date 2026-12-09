@@ -680,9 +680,13 @@ impl PrefillRouter {
         self.binding.load_full()
     }
 
+    /// The binding to route `request` through: `None` when there is no
+    /// prefill target, an error while one is activating. Without the
+    /// frontend's request, as for the Runtime EPP, there is no encoder export
+    /// to check before passing through.
     pub(super) fn binding_for_request(
         &self,
-        request: &PreprocessedRequest,
+        request: Option<&PreprocessedRequest>,
     ) -> Result<Option<Arc<PrefillBinding>>> {
         if self.lifecycle_state() == PrefillLifecycleState::Active
             && let Some(binding) = self.binding.load_full()
@@ -697,10 +701,12 @@ impl PrefillRouter {
                 &self.namespace,
             )),
             ActivationSnapshot::Untargeted => {
-                self.validate_passthrough(
-                    request,
-                    self.handoff_needs_prefill.load(Ordering::Acquire),
-                )?;
+                if let Some(request) = request {
+                    self.validate_passthrough(
+                        request,
+                        self.handoff_needs_prefill.load(Ordering::Acquire),
+                    )?;
+                }
                 Ok(None)
             }
         }

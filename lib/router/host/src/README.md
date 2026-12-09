@@ -164,24 +164,30 @@ errors, which return to the client.
 
 ## What selection reads from a request
 
-| Input | Source |
-|---|---|
-| Request id, cancellation | the `Context` around the request |
-| Policy class | context metadata key `policy-class` (header `x-dynamo-meta-policy-class`) |
-| Session-affinity id | the `Context`, set by the HTTP layer |
-| Agent session context | `PreprocessedRequest::agent_context` |
-| Tokens, multimodal block info | `PreprocessedRequest::block_mm_routing_info` |
-| Pins, DP ranks, priority, LoRA, cache namespace, constraints, allowed workers | `PreprocessedRequest::routing` (`RoutingHints`), from `nvext` and `x-dynamo-*` headers |
-| Scoring and accounting overrides | `PreprocessedRequest::router_config_override` |
-| Aggregated prompt-logprob cache credit | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
-| Excluded workers, parked classifier lifecycle | `PreprocessedRequest::migration_state` |
-| Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
-| Encoder handoff / mandatory prefill | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
-| Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
-| Decode progress (experimental picker input) | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting. The standalone EPP has no producer and supplies none. |
+Selection reads a request through the `RouteRequest` trait (`route_request.rs`). Planning
+(`RoutingHost::plan_route`, `preview_kv_route`, `StageRouter::schedule`) takes
+`&dyn RouteRequest`, so a host that never builds the frontend's `PreprocessedRequest` selects
+through the same path. Dispatch and the prefill stage's `preview`, which reads the encoder
+handoff, still take a `PreprocessedRequest`. Every method has a default meaning "not supplied".
 
-The frontend's prefill operator owns the handoff bypass decision. Runtime EPP query and
-reservation inputs are unchanged.
+| Input | `RouteRequest` method | Frontend source (`SingleIn<PreprocessedRequest>`) |
+|---|---|---|
+| Request id, cancellation | `engine_context` | the `Context` around the request |
+| Tokens, multimodal block info | `routing_tokens` | `PreprocessedRequest::block_mm_routing_info` |
+| Pins, DP ranks, priority, LoRA, cache namespace, constraints, allowed workers | `routing_hints` | `PreprocessedRequest::routing` (`RoutingHints`), from `nvext` and `x-dynamo-*` headers |
+| Scoring and accounting overrides | `router_config_override` | `PreprocessedRequest::router_config_override` |
+| Aggregated prompt-logprob cache credit | `requests_prompt_logprobs` | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
+| Policy class | `policy_class` | context metadata key `policy-class` (header `x-dynamo-meta-policy-class`) |
+| Agent session context | `agent_context` | `PreprocessedRequest::agent_context` |
+| Session-affinity id | `session_affinity_id` | the `Context`, set by the HTTP layer |
+| Excluded workers, parked classifier lifecycle | `migration_state` | `PreprocessedRequest::migration_state` |
+| Staged KV that only this decode can release | `staged_kv_cleanup` | `PreprocessedRequest::staged_kv_cleanup` |
+| Query-only selection | `is_query_only` | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
+| Multimodal cache keys (device-aware mode), LoRA candidate and admission policies | `preprocessed` | the whole `PreprocessedRequest`; without it, device-aware routing weighs device types without cache hits, and the LoRA policies are skipped |
+| Encoder handoff / mandatory prefill | none: read by the prefill operator, not by selection | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
+| Decode progress (experimental picker input) | none | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting. The standalone EPP has no producer and supplies none. |
+
+The frontend's prefill operator owns the handoff bypass decision.
 
 The token-only Runtime EPP selection API has no output options and retains its existing cache
 behavior. Worker sampling options are unaffected by this conservative accounting rule.

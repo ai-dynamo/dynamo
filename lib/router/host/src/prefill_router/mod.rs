@@ -486,7 +486,7 @@ impl
         }
         handoff.check_cancellation(engine_ctx.as_ref())?;
         if self.lifecycle_state() != PrefillLifecycleState::Active
-            && self.binding_for_request(&req)?.is_none()
+            && self.binding_for_request(Some(&req))?.is_none()
         {
             self.validate_passthrough(&req, requires_prefill)?;
             return next.generate(context.map(|_| req)).await;
@@ -497,7 +497,7 @@ impl
         // against the binding it serves through, since a replaced target can
         // change the mode.
         if let Some(binding) = self.binding() {
-            require_direct_prefill_worker(&binding, &req)?;
+            require_direct_prefill_worker(&binding, req.routing.as_ref())?;
         }
 
         let session_affinity = context
@@ -788,7 +788,7 @@ impl PrefillRouter {
         let prefill_engine_ctx = prefill_context.context();
 
         // A tracker barrier may have outlived the target or its serving generation.
-        let Some(binding) = self.binding_for_request(&req)? else {
+        let Some(binding) = self.binding_for_request(Some(&req))? else {
             self.validate_passthrough(&req, requires_prefill)?;
             drop(prefill_phase_barrier);
             {
@@ -796,7 +796,7 @@ impl PrefillRouter {
             }
             return next.generate(context.map(|_| req)).await;
         };
-        require_direct_prefill_worker(&binding, &req)?;
+        require_direct_prefill_worker(&binding, req.routing.as_ref())?;
         let RemotePrefill {
             outcome,
             topology_constraints,
