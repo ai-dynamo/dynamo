@@ -7300,42 +7300,37 @@ pub(crate) mod tests {
 
     #[test]
     fn streamed_abandoned_kimi_call_without_retry_keeps_length_finish_reason() {
-        temp_env::with_var(
-            dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
-            Some("true"),
-            || {
-                let mut state = ChoiceState::new(
-                    KIMI_K3_UNIFIED_FAMILY,
-                    &[],
-                    UnifiedParserStartingState::None,
-                    UnifiedToolOutputMode::Native,
-                    true,
-                    ArgumentFraming::default(),
-                )
-                .unwrap();
-                let base = empty_choice(0);
-                let partial = state.choices_for(
-                    &base,
-                    vec![partial_call_delta(0, Some("abandoned"), "{\"command\":")],
-                    true,
-                    None,
-                );
-                assert_eq!(partial.len(), 1);
-                assert_eq!(partial[0].delta.tool_calls.as_ref().unwrap()[0].index, 0);
-
-                let abandoned = state.choices_for(
-                    &base,
-                    vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
-                    true,
-                    None,
-                );
-                assert!(abandoned.is_empty());
-
-                let terminal = state.choices_for(&base, Vec::new(), true, Some(FinishReason::Stop));
-                assert_eq!(terminal.len(), 1);
-                assert_eq!(terminal[0].finish_reason, Some(FinishReason::Length));
-            },
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        state.stream_kimi_native_tool_calls = true;
+        let base = empty_choice(0);
+        let partial = state.choices_for(
+            &base,
+            vec![partial_call_delta(0, Some("abandoned"), "{\"command\":")],
+            true,
+            None,
         );
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].delta.tool_calls.as_ref().unwrap()[0].index, 0);
+
+        let abandoned = state.choices_for(
+            &base,
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+        assert!(abandoned.is_empty());
+
+        let terminal = state.choices_for(&base, Vec::new(), true, Some(FinishReason::Stop));
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].finish_reason, Some(FinishReason::Length));
     }
 
     #[test]
