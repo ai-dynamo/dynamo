@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for AIPerf result loading in benchmarks/frontend frontend_perf_analysis.py."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+# The analysis scripts import each other by module name, so add their dir to sys.path.
+ANALYSIS_DIR = (
+    Path(__file__).resolve().parents[3]
+    / "benchmarks"
+    / "frontend"
+    / "scripts"
+    / "analysis"
+)
+sys.path.insert(0, str(ANALYSIS_DIR))
+
+from frontend_perf_analysis import compare_runs, parse_aiperf_json  # noqa: E402
+
+pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
+
+POINT = "c1_isl128"
+CONFIG_ONLY = {"input_config": {"loadgen": {"concurrency": 1}}}
+
+
+def _export(ttft_p50: float, itl_p50: float) -> dict:
+    return {
+        "time_to_first_token": {"p50": ttft_p50},
+        "inter_token_latency": {"p50": itl_p50},
+    }
+
+
+def _write(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def _row(output: str) -> str:
+    # Table rows start with the key; the regression summary has "<key>:".
+    rows = [line for line in output.splitlines() if line.split()[:1] == [POINT]]
+    assert len(rows) == 1, output
+    return rows[0]
+
+
+def test_metadata_only_json_is_not_a_result(tmp_path: Path) -> None:
+    _write(tmp_path / "config.json", CONFIG_ONLY)
+
+    assert parse_aiperf_json(tmp_path) is None
+
+
+def test_result_found_after_metadata_json(tmp_path: Path) -> None:
+    # config.json sorts ahead of result.json in the *.json fallback.
+    _write(tmp_path / "config.json", CONFIG_ONLY)
+    _write(tmp_path / "result.json", _export(120, 12))
+
+    result = parse_aiperf_json(tmp_path)
+
+    assert result is not None
+    assert result.ttft_p50_ms == 120
+    assert result.itl_p50_ms == 12
+
+
+def test_recorded_zero_values_are_a_result(tmp_path: Path) -> None:
+    _write(tmp_path / "profile_export_aiperf.json", _export(0, 0))
+
+    result = parse_aiperf_json(tmp_path)
+
+    assert result is not None
+    assert result.ttft_p50_ms == 0
+    assert result.itl_p50_ms == 0
+
+
+def test_non_object_json_is_skipped(tmp_path: Path) -> None:
+    _write(tmp_path / "a_list.json", [1, 2, 3])
+    _write(tmp_path / "result.json", _export(120, 12))
+
+    result = parse_aiperf_json(tmp_path)
+
+    assert result is not None
+    assert result.ttft_p50_ms == 120
+
+
+def test_compare_missing_candidate_result_has_no_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(
+        tmp_path / "baseline" / POINT / "profile_export_aiperf.json", _export(100, 10)
+    )
+    _write(tmp_path / "candidate" / POINT / "config.json", CONFIG_ONLY)
+
+    compare_runs(tmp_path / "baseline", tmp_path / "candidate")
+
+    row = _row(capsys.readouterr().out)
+    assert "MISSING" in row
+    assert "IMPROVED" not in row
+    assert "REGRESSION" not in row
+
+
+def test_compare_reports_regression_behind_metadata_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(
+        tmp_path / "baseline" / POINT / "profile_export_aiperf.json", _export(100, 10)
+    )
+    _write(tmp_path / "candidate" / POINT / "config.json", CONFIG_ONLY)
+    _write(tmp_path / "candidate" / POINT / "result.json", _export(120, 12))
+
+    compare_runs(tmp_path / "baseline", tmp_path / "candidate")
+
+    row = _row(capsys.readouterr().out)
+    assert "REGRESSION" in row
+    assert row.count("+20.0%") == 2
