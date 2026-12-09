@@ -20,7 +20,7 @@ use crate::discovery::{DiscoveryMetadata, EventScope};
 
 /// Field manager name for discovery snapshot writes.
 const FIELD_MANAGER: &str = "dynamo-worker";
-const WRITE_ID_ANNOTATION: &str = "nvidia.com/discovery-write-id";
+pub(super) const WRITE_ID_ANNOTATION: &str = "nvidia.com/discovery-write-id";
 const APPLY_ATTEMPTS: u32 = 3;
 const APPLY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const APPLY_RETRY_DELAY: Duration = Duration::from_millis(500);

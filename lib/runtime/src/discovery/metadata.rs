@@ -276,6 +276,31 @@ impl DiscoveryMetadata {
         })
     }
 
+    /// Returns a copy with any model card replaced by its accepted entry in `reconciled`,
+    /// or `None` when every card already matches.
+    pub(crate) fn with_reconciled_model_cards(
+        &self,
+        reconciled: &HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+    ) -> Option<Self> {
+        let needs_update = self.model_cards.values().any(|card| {
+            reconciled
+                .get(&card.id())
+                .is_some_and(|accepted| accepted != card)
+        });
+        if !needs_update {
+            return None;
+        }
+        let mut updated = self.clone();
+        for card in updated.model_cards.values_mut() {
+            if let Some(accepted) = reconciled.get(&card.id())
+                && accepted != card
+            {
+                *card = accepted.clone();
+            }
+        }
+        Some(updated)
+    }
+
     /// Get all registered instances (endpoints, model cards, and event channels)
     pub fn get_all(&self) -> Vec<DiscoveryInstance> {
         self.endpoints
