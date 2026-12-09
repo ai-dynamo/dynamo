@@ -58,7 +58,7 @@ const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const DEFAULT_GRPC_RETRY_INTERVAL_SECS: u64 = 1;
 const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrpcTransportConfig {
     pub connections: NonZeroUsize,
     pub connect_attempt_timeout: Duration,
@@ -103,44 +103,65 @@ impl Default for GrpcTransportConfig {
 }
 
 /// [`GrpcTransportConfig`] as an engine plugin's parameters: a sidecar passes its transport
-/// flags through its plugin with it. A field left unset keeps the default.
+/// flags through its plugin with it. A field left unset keeps the default. As registry
+/// parameters the durations are whole seconds (`connect_attempt_timeout_secs`), as the sidecars'
+/// flags are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcTransportParameters {
     #[serde(default)]
     pub connections: Option<NonZeroUsize>,
-    #[serde(default)]
-    pub connect_attempt_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub retry_interval_secs: Option<u64>,
-    #[serde(default)]
-    pub startup_deadline_secs: Option<u64>,
+    #[serde(
+        default,
+        rename = "connect_attempt_timeout_secs",
+        deserialize_with = "whole_seconds"
+    )]
+    pub connect_attempt_timeout: Option<Duration>,
+    #[serde(
+        default,
+        rename = "retry_interval_secs",
+        deserialize_with = "whole_seconds"
+    )]
+    pub retry_interval: Option<Duration>,
+    #[serde(
+        default,
+        rename = "startup_deadline_secs",
+        deserialize_with = "whole_seconds"
+    )]
+    pub startup_deadline: Option<Duration>,
+}
+
+fn whole_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    let seconds: Option<u64> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(seconds.map(Duration::from_secs))
 }
 
 impl GrpcTransportParameters {
-    /// Every setting of `config`, in whole seconds, as the sidecars' flags give them.
+    /// Every setting of `config`, exactly: a typed caller's sub-second duration is kept.
     pub fn from_config(config: &GrpcTransportConfig) -> Self {
         Self {
             connections: Some(config.connections),
-            connect_attempt_timeout_secs: Some(config.connect_attempt_timeout.as_secs()),
-            retry_interval_secs: Some(config.retry_interval.as_secs()),
-            startup_deadline_secs: Some(config.startup_deadline.as_secs()),
+            connect_attempt_timeout: Some(config.connect_attempt_timeout),
+            retry_interval: Some(config.retry_interval),
+            startup_deadline: Some(config.startup_deadline),
         }
     }
 
-    /// Set the fields that are set on `config`.
+    /// Overwrite the fields of `config` that are set here.
     pub fn apply(self, config: &mut GrpcTransportConfig) {
         if let Some(connections) = self.connections {
             config.connections = connections;
         }
-        if let Some(secs) = self.connect_attempt_timeout_secs {
-            config.connect_attempt_timeout = Duration::from_secs(secs);
+        if let Some(timeout) = self.connect_attempt_timeout {
+            config.connect_attempt_timeout = timeout;
         }
-        if let Some(secs) = self.retry_interval_secs {
-            config.retry_interval = Duration::from_secs(secs);
+        if let Some(interval) = self.retry_interval {
+            config.retry_interval = interval;
         }
-        if let Some(secs) = self.startup_deadline_secs {
-            config.startup_deadline = Duration::from_secs(secs);
+        if let Some(deadline) = self.startup_deadline {
+            config.startup_deadline = deadline;
         }
     }
 }

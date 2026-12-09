@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::transport::pool::connect_pool_with;
-use crate::transport::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig, lazy_channel};
+use crate::transport::{
+    GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig, GrpcTransportParameters, lazy_channel,
+};
 use crate::{BackendError, ErrorType};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
@@ -30,6 +32,37 @@ fn config() -> GrpcTransportConfig {
         retry_interval: Duration::from_millis(10),
         startup_deadline: Duration::from_millis(100),
     }
+}
+
+#[test]
+fn parameters_carry_a_config_exactly_and_an_unset_field_keeps_it() {
+    // `config()` is sub-second, which a typed caller can set and the sidecars' flags cannot.
+    let mut rebuilt = GrpcTransportConfig::default();
+    GrpcTransportParameters::from_config(&config()).apply(&mut rebuilt);
+    assert_eq!(rebuilt, config());
+
+    let mut untouched = config();
+    GrpcTransportParameters::default().apply(&mut untouched);
+    assert_eq!(untouched, config());
+}
+
+#[test]
+fn registry_parameters_give_durations_in_whole_seconds() {
+    let parameters: GrpcTransportParameters = serde_json::from_str(
+        r#"{"connections": 2, "connect_attempt_timeout_secs": 7, "startup_deadline_secs": 11}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parameters,
+        GrpcTransportParameters {
+            connections: NonZeroUsize::new(2),
+            connect_attempt_timeout: Some(Duration::from_secs(7)),
+            retry_interval: None,
+            startup_deadline: Some(Duration::from_secs(11)),
+        }
+    );
+    // The key carries its unit, and a mistyped one fails.
+    assert!(serde_json::from_str::<GrpcTransportParameters>(r#"{"retry_interval": 1}"#).is_err());
 }
 
 #[tokio::test(start_paused = true)]

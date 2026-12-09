@@ -96,11 +96,7 @@ mod tests {
         };
         expected.served_model_name = Some("served".to_string());
         let rebuilt = LpxParameters::from_options(&expected).into_options(endpoint);
-        let (got, want) = (&rebuilt.transport, &expected.transport);
-        assert_eq!(got.connections, want.connections);
-        assert_eq!(got.connect_attempt_timeout, want.connect_attempt_timeout);
-        assert_eq!(got.retry_interval, want.retry_interval);
-        assert_eq!(got.startup_deadline, want.startup_deadline);
+        assert_eq!(rebuilt.transport, expected.transport);
         assert_eq!(rebuilt.model_path, "org/model");
         assert_eq!(rebuilt.served_model_name, expected.served_model_name);
     }

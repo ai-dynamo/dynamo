@@ -124,11 +124,7 @@ mod tests {
         VllmParameters::from_options(&expected)
             .apply(&mut rebuilt)
             .unwrap();
-        let (got, want) = (&rebuilt.transport, &expected.transport);
-        assert_eq!(got.connections, want.connections);
-        assert_eq!(got.connect_attempt_timeout, want.connect_attempt_timeout);
-        assert_eq!(got.retry_interval, want.retry_interval);
-        assert_eq!(got.startup_deadline, want.startup_deadline);
+        assert_eq!(rebuilt.transport, expected.transport);
         assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
         assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
@@ -139,10 +135,7 @@ mod tests {
         let defaults = VllmEngineOptions::new(options().endpoint);
         let mut rebuilt = VllmEngineOptions::new(options().endpoint);
         VllmParameters::default().apply(&mut rebuilt).unwrap();
-        assert_eq!(
-            rebuilt.transport.connections,
-            defaults.transport.connections
-        );
+        assert_eq!(rebuilt.transport, defaults.transport);
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);

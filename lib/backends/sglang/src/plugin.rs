@@ -126,11 +126,7 @@ mod tests {
         let expected = options();
         let mut rebuilt = SglangEngineOptions::new(expected.endpoint.clone());
         SglangParameters::from_options(&expected).apply(&mut rebuilt);
-        let (got, want) = (&rebuilt.transport, &expected.transport);
-        assert_eq!(got.connections, want.connections);
-        assert_eq!(got.connect_attempt_timeout, want.connect_attempt_timeout);
-        assert_eq!(got.retry_interval, want.retry_interval);
-        assert_eq!(got.startup_deadline, want.startup_deadline);
+        assert_eq!(rebuilt.transport, expected.transport);
         assert_eq!(rebuilt.bootstrap_host, expected.bootstrap_host);
         assert_eq!(
             rebuilt.native_http_max_event_bytes,
@@ -144,10 +140,7 @@ mod tests {
         let defaults = SglangEngineOptions::new(options().endpoint);
         let mut rebuilt = SglangEngineOptions::new(options().endpoint);
         SglangParameters::default().apply(&mut rebuilt);
-        assert_eq!(
-            rebuilt.transport.connections,
-            defaults.transport.connections
-        );
+        assert_eq!(rebuilt.transport, defaults.transport);
         assert_eq!(
             rebuilt.native_http_max_event_bytes,
             defaults.native_http_max_event_bytes
