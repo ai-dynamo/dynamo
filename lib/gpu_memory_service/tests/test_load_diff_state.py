@@ -4,6 +4,7 @@
 """Load diff: snapshots, the diff, and applying it to another model."""
 
 import enum
+import functools
 import json
 import math
 import sys
@@ -100,6 +101,23 @@ def test_diff_lists_only_what_loading_changed():
     }
     assert set(changed["layer|quant_method"]) == {"kernel", "backend_ready"}
     assert "|module" not in changed
+
+
+class _Lazy(torch.nn.Module):
+    @functools.cached_property
+    def spec(self):
+        return ((4, 2), torch.bfloat16)
+
+
+def test_cached_property_values_are_not_state():
+    """vLLM's GDN layers cache _checkpoint_buffer_spec on first access, which
+    the writer's loading may make and the reader's attach does not."""
+    model = torch.nn.Sequential(_Lazy())
+    construct = state.snapshot(model)
+    assert model[0].spec == ((4, 2), torch.bfloat16)
+    assert "spec" in vars(model[0])
+
+    assert state.diff(construct, state.snapshot(model)) == {}
 
 
 def test_apply_sets_load_time_values_and_deletions():

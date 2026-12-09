@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import enum
+import functools
 import hashlib
 import json
 import math
@@ -236,6 +237,12 @@ def owners(module: torch.nn.Module) -> Iterator[tuple[str, object]]:
             yield name, owner
 
 
+def _is_cache(owner, key: str) -> bool:
+    """Whether ``key`` is a ``functools.cached_property`` value: a cache the
+    owner fills on first access, which the reader fills on its own."""
+    return isinstance(getattr(type(owner), key, None), functools.cached_property)
+
+
 def snapshot(model: torch.nn.Module) -> dict:
     """``{"<module>|<owner>": {attr: description}}`` for every module.
 
@@ -252,7 +259,7 @@ def snapshot(model: torch.nn.Module) -> dict:
             rows[owner_name] = {
                 key: _describe_attr(owner, key)
                 for key in vars(owner)
-                if not key.startswith("__")
+                if not key.startswith("__") and not _is_cache(owner, key)
             }
         # Deepest owner first, so a ref points at the object's home.
         for owner_name, owner in sorted(found, key=lambda o: -OWNERS.index(o[0])):
