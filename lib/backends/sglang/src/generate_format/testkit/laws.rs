@@ -390,7 +390,9 @@ impl Harness {
                     prop_assert!(chunks.len() <= base_chunks.len());
                     prop_assert_eq!(&chunks[..n], &base_chunks[..n]);
                     if let (Some(last), Some(base)) = (chunks.get(n), base_chunks.get(n)) {
-                        prop_assert_eq!(&last["output_ids"], &base["output_ids"]);
+                        let base = &base["output_ids"];
+                        prop_assert!(base.is_array(), "the client shape renders no `output_ids`");
+                        prop_assert_eq!(&last["output_ids"], base);
                     }
                 }
                 Outcome::Delivered { chunks, unary } if scenario.lose_terminal => {
@@ -398,7 +400,9 @@ impl Harness {
                     if let Some(n) = base_chunks.len().checked_sub(1) {
                         prop_assert_eq!(chunks.len(), n + 2);
                         prop_assert_eq!(&chunks[..n], &base_chunks[..n]);
-                        prop_assert_eq!(&chunks[n]["output_ids"], &base_chunks[n]["output_ids"]);
+                        let base = &base_chunks[n]["output_ids"];
+                        prop_assert!(base.is_array(), "the client shape renders no `output_ids`");
+                        prop_assert_eq!(&chunks[n]["output_ids"], base);
                         let retry = &chunks[n + 1]["output_ids"];
                         prop_assert!(
                             retry.is_null() || retry == &json!([]),
