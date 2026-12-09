@@ -668,7 +668,7 @@ jobs:
       build_timeout_minutes: 120
       inline_compliance: false
       archive_sources: false
-      image_tag_suffix: '-cuda135'
+      image_tag_suffix: '-rubin-cuda135'
     permissions:
       contents: read
       actions: read
@@ -896,7 +896,7 @@ jobs:
       gpu_test_timeout_minutes: 45
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
-      image_tag_suffix: '-cuda135'
+      image_tag_suffix: '-rubin-cuda135'
     secrets: inherit
 
   vllm-multi-gpu-test:
