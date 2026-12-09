@@ -3965,11 +3965,12 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
         let body: serde_json::Value = resp.json().await.expect("body must be JSON");
         assert_eq!(body["code"], 404);
+        assert_eq!(body["type"], "Not Found");
         assert_eq!(
             body["message"],
             "No registered model currently serves `/v1/chat/completions`. \
              Its workers may be stopped or still starting. \
-             Check the model list (`/v1/models`) and retry once a model \
+             Check the frontend's model list and retry once a model \
              that serves this endpoint is registered."
         );
 
@@ -4013,7 +4014,7 @@ mod tests {
             body["error"]["message"],
             "No registered model currently serves `/v1/messages`. \
              Its workers may be stopped or still starting. \
-             Check the model list (`/v1/models`) and retry once a model \
+             Check the frontend's model list and retry once a model \
              that serves this endpoint is registered."
         );
         assert_eq!(body["request_id"], request_id);

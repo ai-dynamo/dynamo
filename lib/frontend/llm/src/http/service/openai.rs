@@ -6162,11 +6162,13 @@ pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
             message: format!(
                 "No registered model currently serves `{}`. \
                  Its workers may be stopped or still starting. \
-                 Check the model list (`/v1/models`) and retry once a model \
+                 Check the frontend's model list and retry once a model \
                  that serves this endpoint is registered.",
                 uri.path()
             ),
-            error_type: map_error_code_to_error_type(code),
+            // Not `map_error_code_to_error_type`: it reports "Overloaded" when the
+            // configured overload status is `404`.
+            error_type: semantic_error_type(ErrorClass::NotFound, code),
             code: code.as_u16(),
             details: None,
             context_length: None,
