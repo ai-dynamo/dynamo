@@ -299,16 +299,17 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Set up Go for Helm upgrade-action tests
         uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
         with:
-          # The only Go code here is this test module. setup-go sets
-          # GOTOOLCHAIN=local, so install the version that its go.mod names.
-          go-version-file: deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade/go.mod
+          go-version-file: deploy/operator/go.mod
           cache: false
       - name: Lint and test
-        run: make -C deploy/helm/charts/platform lint test
+        # setup-go exports GOTOOLCHAIN=local. The upgrade-preflight test module
+        # can name a newer Go than setup-go installs, so let go fetch that
+        # toolchain from the Go module proxy.
+        run: GOTOOLCHAIN=auto make -C deploy/helm/charts/platform lint test
 
 # ============================================================================
 # Power Agent
@@ -360,7 +361,7 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Lint and test Helm chart
         run: make -C deploy/helm/charts/power-agent lint test
 
