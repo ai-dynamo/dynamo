@@ -7,6 +7,8 @@ use anyhow::Result;
 use dynamo_frontend_protocols::worker::llm_backend::PreprocessedRequest;
 use dynamo_runtime::pipeline::{SingleIn, async_trait};
 
+use crate::RouteRequest;
+
 /// One routing stage of a disaggregated request.
 ///
 /// A stage router answers three questions, each as a separate call:
@@ -38,9 +40,11 @@ pub(crate) trait StageRouter: Send + Sync {
     // one, under the Prefill phase barrier. The EPP is the intended first
     // caller.
     #[allow(dead_code)]
-    async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<Self::Plan>;
+    async fn schedule(&self, request: &dyn RouteRequest) -> Result<Self::Plan>;
 
     /// Look at the next stage for this request without dispatching anything.
+    /// It takes the frontend's request: the prefill stage's preview reads the
+    /// request's encoder export, which a [`RouteRequest`] does not carry.
     // No caller yet: `PrefillRouter::generate` calls the inherent
     // `preview_decode`, whose future is not boxed.
     #[allow(dead_code)]

@@ -19,6 +19,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   leases and releases them on completion or expiry.
 - `role_routing.rs`: the routing settings each worker role runs with: how a serving set's or
   prefill pool's advertised `router_config` combines with the frontend's.
+- `route_request.rs`: `RouteRequest`, what worker selection reads from a request. Planning takes
+  it, so the Runtime EPP selects without building a `PreprocessedRequest`.
 - `routing_host.rs`: `RoutingHost`, the pipeline's terminal engine. Owns selection, dispatch,
   and response cleanup for one worker set.
   - `routing_host/kv.rs`: the KV path: preview, plan, select, track, dispatch.
@@ -95,8 +97,10 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   cleanup budget runs out.
 - Fail closed while the prefill target is `Pending`. Pass through only when `Untargeted`.
 - Do not let clients request a conditional bypass.
-- When you add a selection input, add it to the inputs table in `README.md` and decide whether
-  the Runtime EPP (`deploy/inference-gateway/ext-proc/src/epp.rs`) must supply it too.
+- Selection reads a request only through `RouteRequest`. When you add a selection input, add a
+  method to it, implement it for `SingleIn<PreprocessedRequest>`, add it to the inputs table in
+  `README.md`, and decide whether the Runtime EPP
+  (`deploy/inference-gateway/ext-proc/src/epp.rs`) must supply it too.
 - The Runtime EPP builds its own decode scoring override (`decode_router_config_override` in
   `epp.rs`). Change it together with `build_decode_router_override` in
   `prefill_router/mod.rs`, or the two hosts score decode differently.

@@ -16,7 +16,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use dynamo_frontend_protocols::{
     request_state::tracker::RequestPhase,
-    worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
+    worker::{
+        llm_backend::{LLMEngineOutput, PreprocessedRequest},
+        preprocessor::RoutingHints,
+    },
 };
 use dynamo_runtime::{
     engine::AsyncEngineContext,
@@ -32,7 +35,8 @@ use super::{
     prefill_changed_error, with_bypass_marker,
 };
 use crate::{
-    request_lease::RequestAttemptRelease, routing_host::RoutePlan, stage_router::StageRouter,
+    RouteRequest, request_lease::RequestAttemptRelease, routing_host::RoutePlan,
+    stage_router::StageRouter,
 };
 
 /// Where the prefill stage runs for one request.
@@ -80,12 +84,12 @@ impl StageRouter for PrefillRouter {
     /// Fails closed while a prefill target is still activating. Returns
     /// [`PrefillPlan::Untargeted`] when there is no prefill target, so the
     /// caller can send the request to decode instead.
-    async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPlan> {
-        let Some(binding) = self.binding_for_request(request)? else {
+    async fn schedule(&self, request: &dyn RouteRequest) -> Result<PrefillPlan> {
+        let Some(binding) = self.binding_for_request(request.preprocessed())? else {
             return Ok(PrefillPlan::Untargeted);
         };
 
-        require_direct_prefill_worker(&binding, request)?;
+        require_direct_prefill_worker(&binding, request.routing_hints())?;
         self.select_prefill_worker(binding, request).await
     }
 
@@ -167,7 +171,7 @@ impl PrefillRouter {
     pub(super) async fn select_prefill_worker(
         &self,
         binding: Arc<PrefillBinding>,
-        request: &SingleIn<PreprocessedRequest>,
+        request: &dyn RouteRequest,
     ) -> Result<PrefillPlan> {
         let route = binding
             .router
@@ -301,9 +305,9 @@ pub(super) fn strip_client_bypass_marker(req: &mut PreprocessedRequest) -> bool 
 /// prefill mode lives.
 pub(super) fn require_direct_prefill_worker(
     binding: &PrefillBinding,
-    request: &PreprocessedRequest,
+    routing: Option<&RoutingHints>,
 ) -> Result<()> {
-    let preselected_worker = request.routing.as_ref().and_then(|r| r.prefill_worker_id);
+    let preselected_worker = routing.and_then(|r| r.prefill_worker_id);
     if binding.prefill_router_mode.is_direct_routing() && preselected_worker.is_none() {
         anyhow::bail!(
             "Prefill worker ID required in Direct routing mode but none found in request. \
