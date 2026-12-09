@@ -6143,6 +6143,31 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
     )
 }
 
+/// Returns an OpenAI-compatible JSON `404` error response for a mounted
+/// inference route that is switched off because no registered model serves it,
+/// for example after the last worker of that model type stops.
+pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
+    let code = StatusCode::NOT_FOUND;
+    record_local_failure(ErrorClass::NotFound);
+    (
+        code,
+        Json(ErrorMessage {
+            message: format!(
+                "No registered model currently serves `{}`. \
+                 Its workers may be stopped or still starting. \
+                 Check the model list (`/v1/models`) and retry once a model \
+                 that serves this endpoint is registered.",
+                uri.path()
+            ),
+            error_type: map_error_code_to_error_type(code),
+            code: code.as_u16(),
+            details: None,
+            context_length: None,
+            metric_error_type: None,
+        }),
+    )
+}
+
 /// Canonical, customer-facing message for "model is registered but not yet
 /// ready to serve requests" (deployment still initializing or incomplete).
 ///

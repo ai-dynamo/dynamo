@@ -1582,9 +1582,10 @@ fn anthropic_error_unrecorded(status: StatusCode, error_type: &str, message: &st
         .into_response()
 }
 
-/// Returns the Anthropic error for a request the readiness gate rejects.
+/// Returns the Anthropic error for a request the readiness gate or the
+/// disabled-endpoint gate rejects.
 ///
-/// The gate runs outside `anthropic_error_middleware`, so this adds the same
+/// Both gates run outside `anthropic_error_middleware`, so this adds the same
 /// `request-id` header and body field. The caller has already recorded the failure.
 pub(crate) fn readiness_rejection_response(
     headers: &HeaderMap,

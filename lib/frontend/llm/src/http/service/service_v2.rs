@@ -79,6 +79,27 @@ async fn unmatched_route_fallback(
     }
 }
 
+/// Returns a protocol-compatible JSON `404` error response for a mounted
+/// inference route whose endpoint type is switched off.
+///
+/// The Anthropic Messages route receives an Anthropic error envelope. All
+/// other routes receive an OpenAI-compatible envelope.
+fn disabled_endpoint_response(
+    endpoint_type: EndpointType,
+    request: &axum::extract::Request,
+) -> axum::response::Response {
+    // Records the not-found failure once; the Anthropic body below must not record again.
+    let (status, axum::Json(error)) = super::openai::disabled_endpoint_response(request.uri());
+    if endpoint_type == EndpointType::AnthropicMessages {
+        return super::anthropic::readiness_rejection_response(
+            request.headers(),
+            status,
+            error.message(),
+        );
+    }
+    (status, axum::Json(error)).into_response()
+}
+
 /// Returns whether `path` is `namespace` or a route beneath it.
 fn path_within_namespace(path: &str, namespace: &str) -> bool {
     let namespace = namespace.trim_end_matches('/');
@@ -1779,7 +1800,7 @@ impl HttpServiceConfigBuilder {
                             Ok(next.run(req).await)
                         } else {
                             tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
-                            Err(axum::http::StatusCode::NOT_FOUND)
+                            Err(disabled_endpoint_response(endpoint_type, &req))
                         }
                     }
                 },
@@ -3711,6 +3732,82 @@ mod tests {
             openai_body.get("error").is_none(),
             "sibling paths must use the OpenAI error envelope"
         );
+
+        handle.abort();
+    }
+
+    /// Verifies that an inference route with no registered model returns a JSON
+    /// `404 Not Found` response.
+    #[tokio::test]
+    async fn test_disabled_endpoint_returns_json_404() {
+        let (port, state, handle) = spawn_service(|builder| builder).await;
+        state.flags.set(&EndpointType::Chat, false);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["code"], 404);
+        assert_eq!(
+            body["message"],
+            "No registered model currently serves `/v1/chat/completions`. \
+             Its workers may be stopped or still starting. \
+             Check the model list (`/v1/models`) and retry once a model \
+             that serves this endpoint is registered."
+        );
+
+        handle.abort();
+    }
+
+    /// Verifies that the Anthropic Messages route with no registered model
+    /// returns the Anthropic error envelope.
+    #[tokio::test]
+    // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
+    #[serial_test::serial]
+    async fn test_disabled_anthropic_endpoint_returns_anthropic_envelope() {
+        let (port, state, handle) =
+            spawn_service(|builder| builder.enable_anthropic_endpoints(true)).await;
+        state.flags.set(&EndpointType::AnthropicMessages, false);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": "model",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let request_id = resp
+            .headers()
+            .get("request-id")
+            .expect("request-id header must be set")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "not_found_error");
+        assert_eq!(
+            body["error"]["message"],
+            "No registered model currently serves `/v1/messages`. \
+             Its workers may be stopped or still starting. \
+             Check the model list (`/v1/models`) and retry once a model \
+             that serves this endpoint is registered."
+        );
+        assert_eq!(body["request_id"], request_id);
 
         handle.abort();
     }
