@@ -4,8 +4,12 @@
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use rustc_hash::FxHashMap;
 
-use crate::event::{KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData};
-use crate::residency::{ResidencyDomain, StorageTier};
+use crate::event::{
+    BlockIdMappingUpdate, KvCacheEvent, KvCacheEventData, KvCacheRemoveData, KvCacheStoreData,
+    KvCacheStoredBlockData,
+};
+use crate::placement::PlacementEvent;
+use crate::residency::{KvCacheGroupKind, KvCacheGroupTag, ResidencyDomain, StorageTier};
 
 use super::dedup::{EventDedupFilter, EventDedupPolicy};
 
@@ -338,4 +342,53 @@ fn same_hash_on_different_ranks_are_independent() {
     // Remove hash 1 on rank 0 again — refcount 1→0, passes through
     let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[1]));
     assert!(result.is_some());
+}
+
+/// The publisher, direct listener and state agent all admit through `admit`.
+#[test]
+fn admit_keeps_canonical_and_recurrent_events_out_of_attention_counts() {
+    let policy = EventDedupPolicy::RefCounted;
+    let event = |data| {
+        PlacementEvent::local_gpu(
+            7,
+            KvCacheEvent {
+                event_id: 0,
+                data,
+                dp_rank: 0,
+            },
+        )
+    };
+    let mut filter = EventDedupFilter::new();
+    filter
+        .admit(policy, event(KvCacheEventData::Stored(store_data(&[1]))))
+        .unwrap();
+
+    // A recurrent checkpoint or a canonical store at that hash adds no reference.
+    let mut recurrent = event(KvCacheEventData::Stored(store_data(&[1])));
+    recurrent.placement.kv_cache_group = Some(KvCacheGroupTag {
+        kind: KvCacheGroupKind::RecurrentCheckpoint,
+    });
+    assert!(filter.admit(policy, recurrent).is_some());
+    let mut canonical = event(KvCacheEventData::Stored(store_data(&[1])));
+    canonical.block_id_mapping = Some(Box::default());
+    assert!(filter.admit(policy, canonical).is_some());
+    let removed = filter
+        .admit(policy, event(KvCacheEventData::Removed(remove_data(&[1]))))
+        .unwrap();
+    assert_eq!(
+        removed.event.data,
+        KvCacheEventData::Removed(remove_data(&[1]))
+    );
+
+    // A canonical removal with no routing blocks left still carries its aliases.
+    let mut alias_only = event(KvCacheEventData::Removed(remove_data(&[])));
+    alias_only.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
+        stored: Vec::new(),
+        removed: vec![ExternalSequenceBlockHash(9)],
+    }));
+    assert_eq!(filter.admit(policy, alias_only.clone()), Some(alias_only));
+    assert_eq!(
+        filter.admit(policy, event(KvCacheEventData::Removed(remove_data(&[])))),
+        None
+    );
 }

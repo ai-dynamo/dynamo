@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
+use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_indexer::host::{KvRouterError, LocalKvIndexer};
 use dynamo_runtime::transports::event_plane::EventPublisher;
 use dynamo_scheduler::host::RouterEventSink;
@@ -129,17 +129,7 @@ pub(super) fn event_plane_event_batches(
         let mut batch_blocks = 0usize;
         while let Some(event) = events.get(batch_end) {
             let batch_events = batch_end - batch_start;
-            let event_blocks = match &event.event.data {
-                KvCacheEventData::Stored(data) => data.blocks.len(),
-                KvCacheEventData::Removed(data) => data.block_hashes.len(),
-                KvCacheEventData::Cleared => 0,
-            };
-            let event_blocks = event_blocks.saturating_add(
-                event
-                    .block_id_mapping
-                    .as_ref()
-                    .map_or(0, |mapping| mapping.stored.len() + mapping.removed.len()),
-            );
+            let event_blocks = event.block_count();
             if batch_events > 0
                 && (batch_events >= max_events
                     || batch_blocks.saturating_add(event_blocks) > max_blocks)

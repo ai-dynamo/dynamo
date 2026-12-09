@@ -105,14 +105,14 @@ impl<K: Eq> PlacementEventCoalescer<K> {
                 pending.stored.extend(next.stored);
                 pending.removed.extend(next.removed);
             }
-            if event_block_count(pending) >= max_batch_blocks {
+            if pending.block_count() >= max_batch_blocks {
                 return [lane.take().map(|(_, event)| event), None];
             }
             return [None, None];
         }
 
         let flushed = lane.take().map(|(_, event)| event);
-        if event_block_count(&event) >= max_batch_blocks {
+        if event.block_count() >= max_batch_blocks {
             return [flushed, Some(event)];
         }
         *lane = Some((key, event));
@@ -174,20 +174,6 @@ fn compatible_data(
         (KvCacheEventData::Removed(_), KvCacheEventData::Removed(_)) => true,
         _ => false,
     }
-}
-
-fn event_block_count(event: &PlacementEvent) -> usize {
-    let routing_blocks = match &event.event.data {
-        KvCacheEventData::Stored(data) => data.blocks.len(),
-        KvCacheEventData::Removed(data) => data.block_hashes.len(),
-        KvCacheEventData::Cleared => 0,
-    };
-    routing_blocks.saturating_add(
-        event
-            .block_id_mapping
-            .as_ref()
-            .map_or(0, |mapping| mapping.stored.len() + mapping.removed.len()),
-    )
 }
 
 /// Accumulator for in-flight KV cache events that will be merged into a single
@@ -280,39 +266,16 @@ impl BatchingState {
 
     async fn emit_ready(
         &mut self,
-        mut placement_event: PlacementEvent,
+        placement_event: PlacementEvent,
         local_indexer: &Option<Arc<LocalKvIndexer>>,
         worker_id: u64,
         dedup: &mut EventDedupFilter,
         output: &mut Vec<RouterEvent>,
     ) {
-        let tier = placement_event.placement.tier;
-        let domain = placement_event.placement.residency_domain;
-        // A recurrent event reports checkpoint presence; an alias update already
-        // accounts for its native copies. Neither participates in attention refcounts.
-        if placement_event.placement.kv_cache_group.is_none()
-            && placement_event.block_id_mapping.is_none()
-        {
-            let policy = self.dedup_policy(domain);
-            let dp_rank = placement_event.event.dp_rank;
-            placement_event.event.data = match placement_event.event.data {
-                KvCacheEventData::Removed(data) => {
-                    let Some(filtered) =
-                        dedup.filter_remove_in_domain(dp_rank, tier, domain, policy, data)
-                    else {
-                        return;
-                    };
-                    KvCacheEventData::Removed(filtered)
-                }
-                KvCacheEventData::Stored(data) => {
-                    dedup.track_store_in_domain(dp_rank, tier, domain, policy, &data);
-                    KvCacheEventData::Stored(data)
-                }
-                KvCacheEventData::Cleared => {
-                    unreachable!("Cleared is handled by the publisher's barrier policy")
-                }
-            };
-        }
+        let policy = self.dedup_policy(placement_event.placement.residency_domain);
+        let Some(mut placement_event) = dedup.admit(policy, placement_event) else {
+            return;
+        };
         placement_event.event.event_id = self.next_publish_id;
         let _ = emit(
             local_indexer,

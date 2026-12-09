@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_kv_events::event::RouterEvent;
+use serde::Serialize;
+
+use dynamo_kv_events::event::{KvCacheEventData, KvCacheStoreData, RouterEvent};
 use dynamo_kv_events::placement::PlacementEvent;
+use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventNormalizer, decode_event_batch};
 use dynamo_kv_hashing::LocalBlockHash;
+use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use crate::{
@@ -14,6 +18,78 @@ pub(super) const BLOCK: usize = 16;
 
 pub(super) fn worker(id: u64) -> WorkerWithDpRank {
     WorkerWithDpRank::new(id, 0)
+}
+
+pub(super) fn text(start: u64) -> Vec<u64> {
+    (start..start + BLOCK as u64).collect()
+}
+
+pub(super) fn image(values: [u64; 4], len: usize) -> Vec<u64> {
+    (0..len).map(|index| values[index % 4]).collect()
+}
+
+pub(super) fn routing_pad(label: u64, len: usize) -> Vec<u64> {
+    vec![u64::from(pad_value_for_mm_hash(label)); len]
+}
+
+/// Encodes one SGLang event the way SGLang publishes it and decodes it with the
+/// production decoder.
+pub(super) fn decode_one(wire: impl Serialize) -> RawKvEvent {
+    let batch = (0.0f64, vec![wire], None::<i32>);
+    let bytes = rmp_serde::to_vec_named(&batch).expect("encode");
+    decode_event_batch(&bytes)
+        .expect("SGLang-shaped batch decodes")
+        .events
+        .into_iter()
+        .next()
+        .expect("one event")
+}
+
+/// An SGLang source with wide pad values that echoes routing labels.
+pub(super) fn sglang_mm_normalizer() -> ZmqEventNormalizer {
+    ZmqEventNormalizer::new(BLOCK as u32)
+        .with_engine_owned_mm_identity(true)
+        .with_mm_request_cache_scope(true)
+}
+
+pub(super) fn run(
+    normalizer: &mut ZmqEventNormalizer,
+    worker_id: u64,
+    event_id: u64,
+    wire: impl Serialize,
+) -> PlacementEvent {
+    run_on(normalizer, worker(worker_id), event_id, wire)
+}
+
+pub(super) fn run_on(
+    normalizer: &mut ZmqEventNormalizer,
+    worker: WorkerWithDpRank,
+    event_id: u64,
+    wire: impl Serialize,
+) -> PlacementEvent {
+    normalizer
+        .normalize(decode_one(wire), event_id, worker)
+        .expect("accepted events always yield a placement event")
+}
+
+pub(super) fn store_data(event: &PlacementEvent) -> Option<&KvCacheStoreData> {
+    match &event.event.data {
+        KvCacheEventData::Stored(store) => Some(store),
+        _ => None,
+    }
+}
+
+pub(super) fn removed_ids(event: &PlacementEvent) -> Vec<u64> {
+    match &event.event.data {
+        KvCacheEventData::Removed(remove) => {
+            remove.block_hashes.iter().map(|hash| hash.0).collect()
+        }
+        other => panic!("expected a removal, got {other:?}"),
+    }
+}
+
+pub(super) fn is_noop(event: &PlacementEvent) -> bool {
+    matches!(&event.event.data, KvCacheEventData::Removed(remove) if remove.block_hashes.is_empty())
 }
 
 pub(super) fn router_event(worker_id: u64, event: &PlacementEvent) -> RouterEvent {

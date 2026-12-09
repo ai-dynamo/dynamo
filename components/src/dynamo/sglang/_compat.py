@@ -29,6 +29,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from types import ModuleType
 from typing import Any
@@ -534,6 +535,8 @@ def supports_mm_routing_labels(engine: Any) -> bool:
     Labels are routing metadata only: SGLang reports them as spans on its KV
     events and never uses them for cache identity.
     """
+    if getattr(engine, "async_generate", None) is None:
+        return False
     return "mm_routing_labels" in filter_supported_async_generate_kwargs(
         engine, {"mm_routing_labels": None}
     )
@@ -545,6 +548,14 @@ def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
     SGLang must echo labels and the caller's ``request_cache_salt``; every
     block of the source then gets a Dynamo canonical ID.
     """
+    return _supports_mm_request_cache_scope(
+        engine, server_args, routing_labels=supports_mm_routing_labels(engine)
+    )
+
+
+def _supports_mm_request_cache_scope(
+    engine: Any, server_args: Any, *, routing_labels: bool
+) -> bool:
     kv_events_config = getattr(server_args, "kv_events_config", None)
     if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
         return False
@@ -554,7 +565,7 @@ def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
     if not (
         config.get("format") == "dynamo"
         and "request_cache_salt" in BlockStored.__struct_fields__
-        and supports_mm_routing_labels(engine)
+        and routing_labels
     ):
         return False
     manager = getattr(engine, "tokenizer_manager", None)
@@ -568,6 +579,43 @@ def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
         and not getattr(server_args, "language_model_only", False)
         and get_sglang_model_config(server_args).is_multimodal
     )
+
+
+@dataclass(frozen=True)
+class MmRoutingMode:
+    """How Dynamo routes an engine's media, resolved once per engine.
+
+    The fields stay independent on the wire: a wide-pad build without request
+    scope excludes media blocks but keeps native IDs for text.
+    """
+
+    # Events carry SGLang's wide pad values; unlabeled media blocks are excluded.
+    engine_owned_mm_identity: bool
+    # ``async_generate`` accepts ``mm_routing_labels``.
+    routing_labels: bool
+    # Labeled spans are translated and every block gets a canonical ID.
+    request_cache_scope: bool
+
+
+_MM_ROUTING_MODE_ATTR = "_dynamo_mm_routing_mode"
+
+
+def sglang_mm_routing_mode(engine: Any, server_args: Any) -> MmRoutingMode:
+    """The engine's ``MmRoutingMode``, resolved on first use and kept on the engine
+    so registration, KV publishing and request handling agree."""
+    mode = getattr(engine, _MM_ROUTING_MODE_ATTR, None)
+    if isinstance(mode, MmRoutingMode):
+        return mode
+    routing_labels = supports_mm_routing_labels(engine)
+    mode = MmRoutingMode(
+        engine_owned_mm_identity=sglang_has_wide_mm_pad_values(),
+        routing_labels=routing_labels,
+        request_cache_scope=_supports_mm_request_cache_scope(
+            engine, server_args, routing_labels=routing_labels
+        ),
+    )
+    setattr(engine, _MM_ROUTING_MODE_ATTR, mode)
+    return mode
 
 
 def supports_external_mm_hashes(engine: Any) -> bool:
@@ -836,6 +884,8 @@ __all__ = [
     "supports_full_assistant_ebnf",
     "template_always_reasons",
     "supports_external_mm_hashes",
+    "MmRoutingMode",
+    "sglang_mm_routing_mode",
     "supports_mm_routing_labels",
     "supports_mm_request_cache_scope",
     "sglang_uses_engine_owned_mm_identity",

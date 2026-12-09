@@ -44,11 +44,11 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
+    sglang_mm_routing_mode,
     sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
     supports_full_assistant_ebnf,
-    supports_mm_request_cache_scope,
 )
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import DynamoConfig, use_modelexpress_remote_instance
@@ -272,7 +272,7 @@ async def _register_model_with_runtime_config(
     canonical_block_ids = (
         engine is not None
         and dynamo_args.use_kv_events
-        and supports_mm_request_cache_scope(engine, server_args)
+        and sglang_mm_routing_mode(engine, server_args).request_cache_scope
     )
     if runtime_config is not None and forwards_kv_hints:
         publish_kvcr_hint_capabilities(

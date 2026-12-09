@@ -34,6 +34,7 @@ from dynamo.common.constants import DisaggregationMode, EmbeddingTransferMode
 from dynamo.common.snapshot.constants import SNAPSHOT_CONTROL_DIR_ENV
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import (
+    MmRoutingMode,
     add_sglang_cli_compat,
     cache_salt_kwargs,
     diffusers_text_encoder_precision_kwargs,
@@ -44,6 +45,7 @@ from dynamo.sglang._compat import (
     require_reasoning_kwargs,
     resolved_server_args,
     sglang_has_wide_mm_pad_values,
+    sglang_mm_routing_mode,
     sglang_uses_engine_owned_mm_identity,
     sglang_uses_mla_backend,
     supports_external_mm_hashes,
@@ -1536,6 +1538,47 @@ def test_request_media_scope_requires_complete_wire_contract(
     ) is (expected and skip_hash not in ("1", "true"))
 
 
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("legacy", MmRoutingMode(False, False, False)),
+        # Media is excluded, but text keeps native IDs without request scope.
+        ("wide_pad_only", MmRoutingMode(True, True, False)),
+        ("scoped", MmRoutingMode(True, True, True)),
+    ],
+)
+def test_mm_routing_mode_is_resolved_once_per_engine(monkeypatch, mode, expected):
+    """Registration, KV publishing and request handling must read one answer."""
+    wide = mode != "legacy"
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    monkeypatch.setattr(sglang_compat, "sglang_has_wide_mm_pad_values", lambda: wide)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": ("request_cache_salt",)}),
+    )
+
+    class LabelEngine:
+        async def async_generate(self, mm_routing_labels=None):
+            return None
+
+    class LegacyEngine:
+        async def async_generate(self):
+            return None
+
+    engine = LabelEngine() if wide else LegacyEngine()
+    engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
+    event_format = "dynamo" if mode == "scoped" else "default"
+    server_args = SimpleNamespace(kv_events_config=json.dumps({"format": event_format}))
+    assert sglang_mm_routing_mode(engine, server_args) == expected
+
+    # A later probe that would answer differently does not change the mode.
+    monkeypatch.setattr(
+        sglang_compat, "sglang_has_wide_mm_pad_values", lambda: not wide
+    )
+    assert sglang_mm_routing_mode(engine, SimpleNamespace()) == expected
+
+
 @pytest.mark.parametrize("layout", ["current", "legacy"])
 def test_qwen_video_preprocessor_import_layout(monkeypatch, layout):
     current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
@@ -2714,8 +2757,12 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
     monkeypatch.setattr(
         sglang_register,
-        "supports_mm_request_cache_scope",
-        lambda engine, config: request_scope,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: MmRoutingMode(
+            engine_owned_mm_identity=True,
+            routing_labels=True,
+            request_cache_scope=request_scope,
+        ),
     )
 
     model_path = "Qwen/Qwen3-0.6B" if model_source == "hf" else str(tmp_path)

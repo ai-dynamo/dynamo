@@ -5,7 +5,8 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{KvCacheRemoveData, KvCacheStoreData};
+use crate::event::{KvCacheEventData, KvCacheRemoveData, KvCacheStoreData};
+use crate::placement::PlacementEvent;
 use crate::residency::{ResidencyDomain, StorageTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,39 @@ impl<'de> Deserialize<'de> for RefCounts {
 impl EventDedupFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Admits one event to an index under `policy`, the policy of its residency
+    /// domain. Returns `None` for a removal with nothing left to report.
+    ///
+    /// Recurrent-state events name checkpoints and skip the counts. Canonical events
+    /// skip them too, since the normalizer counts their native copies, and pass even
+    /// with no routing blocks left so every consumer sees their alias changes.
+    pub fn admit(
+        &mut self,
+        policy: EventDedupPolicy,
+        mut event: PlacementEvent,
+    ) -> Option<PlacementEvent> {
+        if event.placement.kv_cache_group.is_some() || event.block_id_mapping.is_some() {
+            return Some(event);
+        }
+        let dp_rank = event.event.dp_rank;
+        let tier = event.placement.tier;
+        let domain = event.placement.residency_domain;
+        event.event.data = match event.event.data {
+            KvCacheEventData::Stored(data) => {
+                self.track_store_in_domain(dp_rank, tier, domain, policy, &data);
+                KvCacheEventData::Stored(data)
+            }
+            KvCacheEventData::Removed(data) => KvCacheEventData::Removed(
+                self.filter_remove_in_domain(dp_rank, tier, domain, policy, data)?,
+            ),
+            KvCacheEventData::Cleared => {
+                self.clear_rank_domain(dp_rank, domain, policy);
+                KvCacheEventData::Cleared
+            }
+        };
+        Some(event)
     }
 
     /// Track a store event. Increments refcount for each block hash on the

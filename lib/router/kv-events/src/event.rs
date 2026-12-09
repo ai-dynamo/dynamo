@@ -57,6 +57,26 @@ pub enum KvCacheEventData {
     Cleared,
 }
 
+impl KvCacheEventData {
+    /// Stored blocks or removed hashes; a clear names none.
+    pub fn block_count(&self) -> usize {
+        match self {
+            Self::Stored(data) => data.blocks.len(),
+            Self::Removed(data) => data.block_hashes.len(),
+            Self::Cleared => 0,
+        }
+    }
+}
+
+/// Routing blocks plus native alias entries: the unit of event batch limits.
+pub(crate) fn event_block_count(
+    data: &KvCacheEventData,
+    mapping: Option<&BlockIdMappingUpdate>,
+) -> usize {
+    data.block_count()
+        .saturating_add(mapping.map_or(0, |m| m.stored.len() + m.removed.len()))
+}
+
 /// Represents the data associated with a stored cache event.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct KvCacheStoreData {
@@ -189,6 +209,11 @@ pub struct RouterEvent {
 const _: () = assert!(std::mem::size_of::<RouterEvent>() <= 208);
 
 impl RouterEvent {
+    /// Routing blocks plus native alias entries: the unit of event batch limits.
+    pub fn block_count(&self) -> usize {
+        event_block_count(&self.event.data, self.block_id_mapping.as_deref())
+    }
+
     /// Create a new `RouterEvent`.
     ///
     /// ### Arguments

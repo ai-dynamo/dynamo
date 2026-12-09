@@ -673,20 +673,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         let mut failed_barrier = None;
 
         for placement_event in coalesced {
-            let domain = placement_event.placement.residency_domain;
-            let mut router_event = placement_event
-                .into_router_event_for_worker(event_worker_id)
-                .with_state_source(self.identity.cache_owner_id);
-            let dedup_policy = match domain {
-                ResidencyDomain::Worker if router_event.block_id_mapping.is_none() => {
-                    worker_dedup_policy
-                }
-                ResidencyDomain::Worker => EventDedupPolicy::SetLike,
-                // This state agent creates CacheOwner events only from KVCR ownership.
-                ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
-            };
-            let mut event = router_event.event;
-            if event.dp_rank != self.slot_dp_rank {
+            if placement_event.event.dp_rank != self.slot_dp_rank {
                 self.fail_source(
                     self.attachment
                         .as_ref()
@@ -696,48 +683,23 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 );
                 anyhow::bail!(
                     "ingress rank {} does not match stable slot rank {}",
-                    event.dp_rank,
+                    placement_event.event.dp_rank,
                     self.slot_dp_rank
                 );
             }
-            let tier = router_event.storage_tier;
-            // Recurrent-group events are set-like presence at hashes the
-            // attention group also uses; they must not touch the attention
-            // group's reference counts.
-            event.data = match event.data {
-                data if router_event.kv_cache_group.is_some() => data,
-                KvCacheEventData::Removed(data) => {
-                    let Some(filtered) = self
-                        .dedup
-                        .filter_remove_in_domain(event.dp_rank, tier, domain, dedup_policy, data)
-                        .or_else(|| {
-                            router_event.block_id_mapping.as_ref().map(|_| {
-                                dynamo_kv_events::event::KvCacheRemoveData {
-                                    block_hashes: Vec::new(),
-                                }
-                            })
-                        })
-                    else {
-                        continue;
-                    };
-                    KvCacheEventData::Removed(filtered)
-                }
-                KvCacheEventData::Stored(data) => {
-                    self.dedup.track_store_in_domain(
-                        event.dp_rank,
-                        tier,
-                        domain,
-                        dedup_policy,
-                        &data,
-                    );
-                    KvCacheEventData::Stored(data)
-                }
-                KvCacheEventData::Cleared => {
-                    self.dedup
-                        .clear_rank_domain(event.dp_rank, domain, dedup_policy);
-                    KvCacheEventData::Cleared
-                }
+            let dedup_policy = match placement_event.placement.residency_domain {
+                ResidencyDomain::Worker => worker_dedup_policy,
+                // This state agent creates CacheOwner events only from KVCR ownership.
+                ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
             };
+            let Some(placement_event) = self.dedup.admit(dedup_policy, placement_event) else {
+                continue;
+            };
+            let domain = placement_event.placement.residency_domain;
+            let mut router_event = placement_event
+                .into_router_event_for_worker(event_worker_id)
+                .with_state_source(self.identity.cache_owner_id);
+            let mut event = router_event.event;
             event.event_id = self.next_outbound_id;
             let Some(next_outbound_id) = self.next_outbound_id.checked_add(1) else {
                 self.fail_source(
@@ -1601,22 +1563,7 @@ async fn unregister_required(
 }
 
 fn event_block_count(events: &[PlacementEvent]) -> usize {
-    events
-        .iter()
-        .map(|event| {
-            let blocks = match &event.event.data {
-                KvCacheEventData::Stored(data) => data.blocks.len(),
-                KvCacheEventData::Removed(data) => data.block_hashes.len(),
-                KvCacheEventData::Cleared => 0,
-            };
-            blocks.saturating_add(
-                event
-                    .block_id_mapping
-                    .as_ref()
-                    .map_or(0, |mapping| mapping.stored.len() + mapping.removed.len()),
-            )
-        })
-        .sum()
+    events.iter().map(PlacementEvent::block_count).sum()
 }
 
 struct VllmListener {

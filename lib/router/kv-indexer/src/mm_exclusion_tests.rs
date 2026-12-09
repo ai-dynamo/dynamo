@@ -10,10 +10,9 @@
 
 use serde_json::{Value, json};
 
-use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, KvCacheStoreData, RouterEvent};
-use dynamo_kv_events::placement::PlacementEvent;
+use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
-use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventNormalizer, decode_event_batch};
+use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
@@ -22,25 +21,13 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use crate::positional::PositionalIndexer;
 use crate::{LowerTierIndexer, ThreadPoolIndexer};
 
-use crate::mm_test_utils::{BLOCK, Indexes, router_event, worker};
+use crate::mm_test_utils::*;
 const A: u64 = 1;
 const LABEL_U: u64 = 0x9e37_79b9_7f4a_7c15;
 const IMAGE_X: [u64; 4] = [1 << 40, 2 << 40, 3 << 40, 4 << 40];
 const E_T: u64 = 1;
 const E_IX: u64 = 2;
 const E_KX: u64 = 3;
-
-fn text(start: u64) -> Vec<u64> {
-    (start..start + BLOCK as u64).collect()
-}
-
-fn image(values: [u64; 4], len: usize) -> Vec<u64> {
-    (0..len).map(|index| values[index % 4]).collect()
-}
-
-fn routing_pad(label: u64, len: usize) -> Vec<u64> {
-    vec![u64::from(pad_value_for_mm_hash(label)); len]
-}
 
 fn block(id: u64, tokens: Vec<u64>) -> (u64, Vec<u64>) {
     (id, tokens)
@@ -72,57 +59,6 @@ fn removed(ids: &[u64]) -> Value {
 
 fn cleared() -> Value {
     json!({"type": "AllBlocksCleared"})
-}
-
-fn decode_one(wire: Value) -> RawKvEvent {
-    let bytes = rmp_serde::to_vec_named(&(0.0f64, vec![wire], None::<i32>)).unwrap();
-    decode_event_batch(&bytes).unwrap().events.remove(0)
-}
-
-fn engine_owned_normalizer() -> ZmqEventNormalizer {
-    ZmqEventNormalizer::new(BLOCK as u32)
-        .with_engine_owned_mm_identity(true)
-        .with_mm_request_cache_scope(true)
-}
-
-fn run(
-    normalizer: &mut ZmqEventNormalizer,
-    worker_id: u64,
-    event_id: u64,
-    wire: Value,
-) -> PlacementEvent {
-    run_on(normalizer, worker(worker_id), event_id, wire)
-}
-
-fn run_on(
-    normalizer: &mut ZmqEventNormalizer,
-    worker: WorkerWithDpRank,
-    event_id: u64,
-    wire: Value,
-) -> PlacementEvent {
-    normalizer
-        .normalize(decode_one(wire), event_id, worker)
-        .expect("accepted events always yield a placement event")
-}
-
-fn store_data(event: &PlacementEvent) -> Option<&KvCacheStoreData> {
-    match &event.event.data {
-        KvCacheEventData::Stored(store) => Some(store),
-        _ => None,
-    }
-}
-
-fn removed_ids(event: &PlacementEvent) -> Vec<u64> {
-    match &event.event.data {
-        KvCacheEventData::Removed(remove) => {
-            remove.block_hashes.iter().map(|hash| hash.0).collect()
-        }
-        other => panic!("expected a removal, got {other:?}"),
-    }
-}
-
-fn is_noop(event: &PlacementEvent) -> bool {
-    matches!(&event.event.data, KvCacheEventData::Removed(remove) if remove.block_hashes.is_empty())
 }
 
 fn hashes(tokens: &[u64], is_eagle: bool) -> Vec<LocalBlockHash> {
@@ -226,7 +162,7 @@ async fn image_is_excluded_with_its_descendants() {
 /// has not seen yet (an image-first request right after startup).
 #[tokio::test]
 async fn fully_excluded_store_is_a_noop_for_an_unseen_worker() {
-    let mut normalizer = engine_owned_normalizer();
+    let mut normalizer = sglang_mm_normalizer();
     let mut indexes = Indexes::new();
     let event = run(
         &mut normalizer,
@@ -266,7 +202,7 @@ async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
     use crate::cuckoo::{CkfConfig, DcCkfState};
 
     for capacity in [0, 1] {
-        let mut normalizer = engine_owned_normalizer().with_engine_mm_excluded_capacity(capacity);
+        let mut normalizer = sglang_mm_normalizer().with_engine_mm_excluded_capacity(capacity);
         let mut indexes = Indexes::new();
         let mut relay = DcCkfState::new(CkfConfig::new(64)).unwrap();
         let continuation = || stored(Some(E_T), &[block(E_KX, text(300))]);
@@ -373,7 +309,7 @@ async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
 #[tokio::test]
 async fn malformed_multimodal_stores_do_not_suppress_text_eviction() {
     for excluded_parent in [false, true] {
-        let mut normalizer = engine_owned_normalizer();
+        let mut normalizer = sglang_mm_normalizer();
         let mut indexes = Indexes::new();
         let text_store = run(
             &mut normalizer,
@@ -436,7 +372,7 @@ fn unflagged_source_keeps_legacy_pads() {
     let kept = run(&mut unflagged, A, 1, wire());
     assert_eq!(store_data(&kept).unwrap().blocks.len(), 2);
 
-    let mut flagged = engine_owned_normalizer();
+    let mut flagged = sglang_mm_normalizer();
     let cut = run(&mut flagged, A, 1, wire());
     assert_eq!(store_data(&cut).unwrap().blocks.len(), 1);
 }
@@ -493,7 +429,7 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
 /// only that rank's exclusions; another tier never held the excluded blocks.
 #[test]
 fn exclusions_are_scoped_to_worker_rank_and_tier() {
-    let mut normalizer = engine_owned_normalizer();
+    let mut normalizer = sglang_mm_normalizer();
     let rank0 = WorkerWithDpRank::new(A, 0);
     let rank1 = WorkerWithDpRank::new(A, 1);
     let image_store = || {

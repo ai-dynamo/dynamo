@@ -745,7 +745,7 @@ def test_nonleader_kv_publishers_use_the_leaders_media_mode(
 
     monkeypatch.setattr(publisher_mod, "KvEventPublisher", FakeKvEventPublisher)
     monkeypatch.setattr(
-        publisher_mod, "sglang_has_wide_mm_pad_values", lambda: engine_owned
+        sglang_compat, "sglang_has_wide_mm_pad_values", lambda: engine_owned
     )
     monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
     fields = ("request_cache_salt",) if engine_owned else ()

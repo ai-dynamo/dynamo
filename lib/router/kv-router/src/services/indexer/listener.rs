@@ -9,8 +9,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use dynamo_kv_events::cursor::{CursorObservation, CursorState};
-use dynamo_kv_events::event::KvCacheEventData;
-use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::zmq_wire::{
     EventDedupFilter, EventDedupPolicy, RawKvEvent, ZmqEventNormalizer, decode_event_batch,
 };
@@ -148,52 +146,6 @@ impl ReplayRecoveryProgress {
     }
 }
 
-/// vLLM reports each cached copy of a block, so one eviction must not unindex it.
-/// SGLang reports one removal per block, so its sources use `SetLike` and skip the
-/// counts. Returns `None` when a removal has no block left to report.
-fn apply_block_refcounts(
-    dedup: &mut EventDedupFilter,
-    policy: EventDedupPolicy,
-    mut placement_event: PlacementEvent,
-) -> Option<PlacementEvent> {
-    // Canonical aliases are already reference-counted by the normalizer.
-    let policy = if placement_event.block_id_mapping.is_some() {
-        EventDedupPolicy::SetLike
-    } else {
-        policy
-    };
-    // The ZMQ normalizer builds only `Placement::local_worker` placements (the `Worker`
-    // domain), so the source's policy covers every event here. If it ever emits
-    // `CacheOwner` events, pick the policy per domain, as the dynamo-llm publisher's
-    // state agent does.
-    let tier = placement_event.placement.tier;
-    let domain = placement_event.placement.residency_domain;
-    let dp_rank = placement_event.event.dp_rank;
-    placement_event.event.data = match placement_event.event.data {
-        KvCacheEventData::Stored(data) => {
-            dedup.track_store_in_domain(dp_rank, tier, domain, policy, &data);
-            KvCacheEventData::Stored(data)
-        }
-        KvCacheEventData::Removed(data) => {
-            let filtered = dedup.filter_remove_in_domain(dp_rank, tier, domain, policy, data);
-            KvCacheEventData::Removed(match filtered {
-                Some(data) => data,
-                None if placement_event.block_id_mapping.is_some() => {
-                    dynamo_kv_events::event::KvCacheRemoveData {
-                        block_hashes: vec![],
-                    }
-                }
-                None => return None,
-            })
-        }
-        KvCacheEventData::Cleared => {
-            dedup.clear_rank_domain(dp_rank, domain, policy);
-            KvCacheEventData::Cleared
-        }
-    };
-    Some(placement_event)
-}
-
 #[derive(Clone)]
 pub(super) struct ListenerIngestState {
     pub(super) normalizer: ZmqEventNormalizer,
@@ -237,6 +189,8 @@ struct ListenerLoop {
     replay_endpoint: Option<String>,
     watermark: Arc<AtomicU64>,
     ingest: Arc<Mutex<ListenerIngestState>>,
+    /// vLLM reports each cached copy of a block, so one eviction must not unindex it;
+    /// SGLang reports one removal per block (`SetLike`).
     dedup_policy: EventDedupPolicy,
     messages_processed: u64,
     #[cfg(test)]
@@ -319,9 +273,9 @@ impl ListenerLoop {
         ) else {
             return Ok(false);
         };
-        let Some(placement_event) =
-            apply_block_refcounts(&mut ingest.dedup, self.dedup_policy, placement_event)
-        else {
+        // The normalizer builds only `Worker`-domain placements, so the source's
+        // policy covers every event here.
+        let Some(placement_event) = ingest.dedup.admit(self.dedup_policy, placement_event) else {
             return Ok(false);
         };
         let router_event = placement_event

@@ -72,6 +72,11 @@ impl PlacementEvent {
         }
     }
 
+    /// Routing blocks plus native alias entries: the unit of event batch limits.
+    pub fn block_count(&self) -> usize {
+        crate::event::event_block_count(&self.event.data, self.block_id_mapping.as_deref())
+    }
+
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
         self

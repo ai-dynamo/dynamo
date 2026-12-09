@@ -4,6 +4,7 @@
 use super::*;
 use crate::services::indexer::registry::WorkerRegistry;
 use crate::services::indexer::server::{AppState, create_router};
+use dynamo_kv_events::event::KvCacheEventData;
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::identity::RoutingPartitionId;
@@ -980,4 +981,163 @@ async fn legacy_peer_snapshot_keeps_only_native_sources(
     })
     .await
     .expect("legacy recovery completes");
+}
+
+/// How long a peer snapshot stalls a translated listener under sustained
+/// ingestion without replay, and whether that loses events. A measurement, not
+/// a CI test; `DYN_PAUSE_BLOCKS` and `DYN_PAUSE_RATE` (events/s) size it. Keep
+/// the total under the default indexer's capacity (~250k blocks), which drops
+/// stores beyond it:
+/// cargo test -p dynamo-kv-router --features http,ingest-zmq,peer-recovery --lib
+///   snapshot_ingest_pause -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn snapshot_ingest_pause() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+            .max(1)
+    };
+    let prefill_blocks = env("DYN_PAUSE_BLOCKS", 200_000);
+    let rate = env("DYN_PAUSE_RATE", 5_000);
+    const CHAIN: u64 = 64;
+
+    let context = zmq::Context::new();
+    let publisher = context.socket(zmq::PUB).unwrap();
+    publisher.bind("tcp://127.0.0.1:*").unwrap();
+    let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let registry = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+    register(&registry, &endpoint, true).await;
+    let watermark = registry.workers.get(&1).unwrap().listeners[&0].watermark();
+    let listener = tokio::spawn(registered_listener(&registry, &endpoint).run());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // One store per event: `blocks` root-chained blocks with unique tokens.
+    let store = |first_block: u64, blocks: u64| {
+        wire(json!({
+            "type": "BlockStored",
+            "block_hashes": (first_block..first_block + blocks).collect::<Vec<_>>(),
+            "token_ids": (first_block * 4..(first_block + blocks) * 4).collect::<Vec<_>>(),
+            "block_size": 4, "cache_salt": "tenant"
+        }))
+    };
+    let send = |publisher: &zmq::Socket, seq: u64, payload: Vec<u8>| {
+        publisher
+            .send_multipart([Vec::new(), seq.to_be_bytes().to_vec(), payload], 0)
+            .unwrap();
+    };
+    let wait_for = |seq: u64| {
+        let watermark = watermark.clone();
+        async move {
+            let applied = || {
+                let mark = watermark.load(Ordering::Acquire);
+                mark != u64::MAX && mark >= seq
+            };
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !applied() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "listener stalled at {} waiting for {seq}",
+                    watermark.load(Ordering::Acquire)
+                )
+            });
+        }
+    };
+
+    let mut seq = 0;
+    let mut next_block = 1;
+    while next_block <= prefill_blocks {
+        send(&publisher, seq, store(next_block, CHAIN));
+        next_block += CHAIN;
+        seq += 1;
+        if seq % 500 == 0 {
+            wait_for(seq - 1).await;
+        }
+    }
+    wait_for(seq - 1).await;
+
+    // Sustained single-block stores at `rate` while peers take snapshots.
+    let stop = Arc::new(AtomicBool::new(false));
+    let sender = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let period = Duration::from_secs_f64(1.0 / rate as f64);
+            let start = Instant::now();
+            let mut sent = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                send(&publisher, seq + sent, store(next_block + sent, 1));
+                sent += 1;
+                if let Some(wait) =
+                    (start + period * sent as u32).checked_duration_since(Instant::now())
+                {
+                    std::thread::sleep(wait);
+                }
+            }
+            (seq + sent - 1, next_block + sent)
+        })
+    };
+    let probe = {
+        let watermark = watermark.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let (mut last, mut since, mut longest) = (0, Instant::now(), Duration::ZERO);
+            while !stop.load(Ordering::Relaxed) {
+                let now = watermark.load(Ordering::Acquire);
+                if now != last {
+                    longest = longest.max(since.elapsed());
+                    (last, since) = (now, Instant::now());
+                }
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            longest.max(since.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut dumps = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        registry.dump_with_normalization().await.unwrap();
+        dumps.push(start.elapsed());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (last_seq, end_block) = sender.join().unwrap();
+    let longest_stall = probe.await.unwrap();
+    wait_for(last_seq).await;
+
+    let events: Vec<dynamo_kv_events::event::RouterEvent> = serde_json::from_value(
+        registry.dump_with_normalization().await.unwrap()["model:default"]["events"].clone(),
+    )
+    .unwrap();
+    let indexed: usize = events
+        .iter()
+        .map(|event| match &event.event.data {
+            KvCacheEventData::Stored(data) => data.blocks.len(),
+            _ => 0,
+        })
+        .sum();
+    eprintln!(
+        "prefill_blocks={prefill_blocks} rate={rate}/s dumps_ms={:?} \
+         longest_watermark_stall_ms={:.1} indexed={indexed} sent={}",
+        dumps.iter().map(|d| d.as_millis()).collect::<Vec<_>>(),
+        longest_stall.as_secs_f64() * 1e3,
+        end_block - 1,
+    );
+    assert_eq!(
+        indexed as u64,
+        end_block - 1,
+        "events lost: ZMQ queues overflowed or the subscriber joined late"
+    );
+    cancel.cancel();
+    listener.abort();
 }

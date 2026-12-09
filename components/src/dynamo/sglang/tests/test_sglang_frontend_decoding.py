@@ -563,7 +563,7 @@ async def test_handlers_forward_scoped_routing_labels(
 ):
     import inspect
 
-    from dynamo.sglang._compat import supports_mm_routing_labels
+    from dynamo.sglang._compat import sglang_mm_routing_mode
 
     handler = (
         _new_prefill_handler()
@@ -579,18 +579,21 @@ async def test_handlers_forward_scoped_routing_labels(
         captured.update(kwargs)
         return _empty_stream()
 
-    if labels_case == "unsupported":
-        # Model an older engine's declared optional arguments; the recorder
-        # still captures the complete handler call for assertions below.
-        fake_async_generate.__signature__ = inspect.Signature(
-            [
-                inspect.Parameter(
-                    "cache_salt", inspect.Parameter.KEYWORD_ONLY, default=None
-                )
-            ]
-        )
+    # Declare the engine's optional arguments; an older engine lacks the labels.
+    # The recorder still captures the complete handler call.
+    accepted = ["cache_salt"]
+    if labels_case != "unsupported":
+        accepted.append("mm_routing_labels")
+    fake_async_generate.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None)
+            for name in accepted
+        ]
+    )
     handler.engine = SimpleNamespace(async_generate=fake_async_generate)
-    handler._mm_routing_labels_supported = supports_mm_routing_labels(handler.engine)
+    handler._mm_routing_labels_supported = sglang_mm_routing_mode(
+        handler.engine, SimpleNamespace()
+    ).routing_labels
     handler._mm_hashes_supported = False
     salt = "tenant-a"
     request = {

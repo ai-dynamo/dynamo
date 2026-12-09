@@ -89,7 +89,7 @@ def test_descriptors_use_only_reported_sources(
     monkeypatch, wide_pad_values, request_scope
 ):
     monkeypatch.setattr(
-        state_agent, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
+        _compat, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
     )
     engine, config, source, _ = fixture()
     monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
@@ -145,12 +145,13 @@ def test_linker_descriptor_uses_reported_owner_endpoint_and_event_source(
     monkeypatch, mode, wide_pad_values, request_scope
 ):
     monkeypatch.setattr(
-        state_agent, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
-    )
-    monkeypatch.setattr(
         state_agent,
-        "supports_mm_request_cache_scope",
-        lambda engine, config: request_scope,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: _compat.MmRoutingMode(
+            engine_owned_mm_identity=wide_pad_values,
+            routing_labels=request_scope,
+            request_cache_scope=request_scope,
+        ),
     )
     engine, config, source, _ = linker_fixture()
     config.serving_mode = mode
@@ -179,8 +180,12 @@ def test_linker_registration_uses_state_agent(monkeypatch, request_scope):
 
     monkeypatch.setattr(
         register,
-        "supports_mm_request_cache_scope",
-        lambda engine, config: request_scope,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: _compat.MmRoutingMode(
+            engine_owned_mm_identity=True,
+            routing_labels=True,
+            request_cache_scope=request_scope,
+        ),
     )
     engine, config, source, _ = linker_fixture()
     config.server_args.model_path = config.server_args.served_model_name = "test-model"
