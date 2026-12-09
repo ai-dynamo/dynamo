@@ -53,7 +53,17 @@ impl TritonParameters {
     /// The target URL and the parameters that rebuild `options` through the factory. Options
     /// that name no endpoint fail as they do in [`TritonEngineOptions::validate`].
     pub fn from_options(options: &TritonEngineOptions) -> Result<(String, Self), DynamoError> {
-        let (url, protocol) = match (&options.grpc_endpoint, &options.http_endpoint) {
+        // Exhaustive, so a new option fails to compile until it is carried.
+        let TritonEngineOptions {
+            grpc_endpoint,
+            http_endpoint,
+            transport,
+            model_names,
+            classify_models,
+            embeddings_models,
+            worker: _,
+        } = options;
+        let (url, protocol) = match (grpc_endpoint, http_endpoint) {
             (Some(grpc), None) => (grpc.as_str().to_string(), TritonProtocol::Grpc),
             (None, Some(http)) => (http.as_str().to_string(), TritonProtocol::Http),
             (Some(grpc), Some(http)) => (
@@ -66,17 +76,25 @@ impl TritonParameters {
         };
         let parameters = Self {
             protocol,
-            transport: GrpcTransportParameters::from_config(&options.transport),
-            model_names: options.model_names.clone(),
-            classify_models: options.classify_models.clone(),
-            embeddings_models: options.embeddings_models.clone(),
+            transport: GrpcTransportParameters::from_config(transport),
+            model_names: model_names.clone(),
+            classify_models: classify_models.clone(),
+            embeddings_models: embeddings_models.clone(),
         };
         Ok((url, parameters))
     }
 
     fn into_options(self, url: &str) -> Result<TritonEngineOptions, DynamoError> {
+        // Exhaustive, so a new parameter fails to compile until it is applied.
+        let Self {
+            protocol,
+            transport: transport_parameters,
+            model_names,
+            classify_models,
+            embeddings_models,
+        } = self;
         let grpc = || GrpcEndpoint::parse(url, "--grpc-endpoint");
-        let (grpc_endpoint, http_endpoint) = match self.protocol {
+        let (grpc_endpoint, http_endpoint) = match protocol {
             TritonProtocol::Grpc => (Some(grpc()?), None),
             TritonProtocol::Http => (None, Some(HttpEndpoint::parse(url, "--http-endpoint")?)),
             TritonProtocol::Both { http_endpoint } => (
@@ -85,14 +103,14 @@ impl TritonParameters {
             ),
         };
         let mut transport = GrpcTransportConfig::default();
-        self.transport.apply(&mut transport);
+        transport_parameters.apply(&mut transport);
         Ok(TritonEngineOptions {
             grpc_endpoint,
             http_endpoint,
             transport,
-            model_names: self.model_names,
-            classify_models: self.classify_models,
-            embeddings_models: self.embeddings_models,
+            model_names,
+            classify_models,
+            embeddings_models,
             worker: WorkerConfig::default(),
         })
     }
