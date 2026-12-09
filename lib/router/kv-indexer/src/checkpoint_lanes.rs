@@ -17,6 +17,13 @@
 //! ([`KvCacheGroupResidency::predict_checkpoint`]), and the worker's lane
 //! drops it with the worker's checkpoints.
 //!
+//! Other threads change the attention indexes, so the task that delivers
+//! two changes orders them. A lookup reads a rank the table does not list
+//! as a dense worker and credits its whole attention prefix. The store that
+//! lists a rank is therefore applied before the task delivers the rank's
+//! attention blocks (`CheckpointLanes::admit`), and a removal unlists the
+//! rank after its attention blocks are gone (`Indexer::remove_worker`).
+//!
 //! The lanes start with the first tagged event or declared owner. A fleet
 //! without hybrid workers starts none and queues nothing: its table stays
 //! empty, so a clear or a removal has nothing to do there.
@@ -45,6 +52,9 @@ enum Task {
     RemoveWorkerRank(WorkerWithDpRank),
     /// Answered once the lane has applied everything queued before it.
     Barrier(oneshot::Sender<()>),
+    /// Stops the lane until the test releases it.
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>),
 }
 
 struct Lane {
@@ -119,6 +129,11 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
             Task::Barrier(applied) => {
                 // The waiter may have gone.
                 let _ = applied.send(());
+            }
+            #[cfg(test)]
+            Task::Hold(released) => {
+                // Dropping the sender releases the lane too.
+                let _ = released.recv();
             }
         }
     }
@@ -206,8 +221,12 @@ impl CheckpointLanes {
     /// comes back for the attention indexes; an untagged clear also clears
     /// the checkpoints of the owners it names.
     ///
-    /// The barrier completes once the lanes have applied a clear, and is
-    /// empty for any other event.
+    /// The barrier completes once the lanes have applied a clear, or a
+    /// `Stored` of an owner the table does not list. That store lists the
+    /// owner as hybrid. Until then a lookup reads the owner's attention
+    /// blocks as a dense worker's, so the caller waits before it delivers
+    /// them. The barrier is empty for any other event: an owner waits once,
+    /// for the store that announces it, and not at all if it was declared.
     pub(crate) fn admit(
         &self,
         event: RouterEvent,
@@ -230,9 +249,15 @@ impl CheckpointLanes {
         if is_clear {
             return (None, self.clear_event(&event));
         }
-        let lanes = self.start();
-        let queued = self.lane(lanes, owner).send(Task::Event(event));
-        (None, queued.map(|()| LaneBarrier::default()))
+        let lists_owner = KvCacheGroupResidency::owner_registered_by(&event).is_some()
+            && !self.table.lists(owner);
+        let lane = self.lane(self.start(), owner);
+        let mut barrier = LaneBarrier::default();
+        let mut queued = lane.send(Task::Event(event));
+        if lists_owner && queued.is_ok() {
+            queued = barrier.after(lane);
+        }
+        (None, queued.map(|()| barrier))
     }
 
     fn clear_event(&self, event: &RouterEvent) -> Result<LaneBarrier, KvRouterError> {
@@ -319,6 +344,17 @@ impl CheckpointLanes {
             barrier.after(lane)?;
         }
         Ok(barrier)
+    }
+
+    /// Stop the owner's lane behind what it has queued, until the sender
+    /// that comes back is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, owner: ResidencyOwner) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel();
+        self.lane(self.start(), owner)
+            .send(Task::Hold(released))
+            .unwrap();
+        release
     }
 
     /// Wait until every lane has applied what was queued before this call.
@@ -562,6 +598,67 @@ mod tests {
         assert!(has_checkpoint(&lanes, fresh, 32));
         // The removal's snapshot lists the other ten.
         assert_eq!(table.replaced_snapshot_workers(), Some(10));
+    }
+
+    /// The store that lists an owner is applied when its wait returns, so
+    /// the task that delivers it can then deliver the owner's attention
+    /// blocks. Every later event of the owner is only queued, and so is a
+    /// declared owner's first store.
+    #[tokio::test]
+    async fn the_store_that_lists_an_owner_is_waited_for() {
+        let lanes = lanes(2);
+        let worker = WorkerWithDpRank::new(7, 0);
+        let declared = WorkerWithDpRank::new(8, 0);
+        // An announcement: a tagged store that names no checkpoint.
+        let announcement = || {
+            let KvCacheEventData::Stored(mut data) = stored(0) else {
+                unreachable!()
+            };
+            data.blocks.clear();
+            tagged(event(worker, KvCacheEventData::Stored(data)))
+        };
+
+        let held = lanes.hold(ResidencyOwner::worker(worker));
+        let listing = consume(&lanes, announcement());
+        assert_eq!(listing.replies.len(), 1);
+        let mut listed = tokio::spawn(listing.wait());
+        // The lane has not applied the store, and the wait has not returned.
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(100), &mut listed);
+        assert!(waited.await.is_err());
+        assert!(!lanes.table().is_hybrid(worker));
+        drop(held);
+        listed.await.unwrap().unwrap();
+        assert!(lanes.table().is_hybrid(worker));
+
+        // The owner is listed: nothing more of it is waited for.
+        assert!(consume(&lanes, announcement()).replies.is_empty());
+        assert!(
+            consume(&lanes, tagged(event(worker, stored(11))))
+                .replies
+                .is_empty()
+        );
+        assert!(
+            consume(&lanes, tagged(event(worker, removed(11))))
+                .replies
+                .is_empty()
+        );
+
+        // A removal of an owner the table does not list registers nothing,
+        // and a declared owner's first store finds it listed.
+        assert!(
+            consume(&lanes, tagged(event(declared, removed(12))))
+                .replies
+                .is_empty()
+        );
+        lanes.declare(&[ResidencyOwner::worker(declared)]);
+        lanes.flush().await.unwrap();
+        assert!(
+            consume(&lanes, tagged(event(declared, stored(12))))
+                .replies
+                .is_empty()
+        );
+        lanes.flush().await.unwrap();
+        assert!(has_checkpoint(&lanes, declared, 12));
     }
 
     /// A clear, a rank reset and a removal are complete when their wait

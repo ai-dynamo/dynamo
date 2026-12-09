@@ -2112,7 +2112,13 @@ impl KvCacheGroupResidency {
     }
 
     pub fn is_hybrid(&self, worker: WorkerWithDpRank) -> bool {
-        self.owners.contains_key(&ResidencyOwner::worker(worker))
+        self.lists(ResidencyOwner::worker(worker))
+    }
+
+    /// Whether the registry lists the owner. A declaration or a recurrent
+    /// checkpoint `Stored` lists it, and a removal unlists it.
+    pub(crate) fn lists(&self, owner: ResidencyOwner) -> bool {
+        self.owners.contains_key(&owner)
     }
 
     /// A hybrid worker that was just routed a prompt of `position` full blocks

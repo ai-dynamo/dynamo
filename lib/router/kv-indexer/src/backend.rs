@@ -358,8 +358,10 @@ impl Indexer {
     pub async fn apply_event(&self, mut event: RouterEvent) {
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
-            if let Err(error) = checkpoints {
-                tracing::error!(%error, "Failed to queue a recurrent checkpoint change");
+            // Waits as the other two paths do: for a clear, and for the
+            // store that lists a hybrid owner.
+            if let Err(error) = checkpoints_applied(checkpoints).await {
+                tracing::error!(%error, "Failed to apply a recurrent checkpoint change");
             }
             let Some(rest) = rest else {
                 return;
@@ -397,10 +399,12 @@ impl Indexer {
         let mut reset_error = None;
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            // A tagged event waits only if it is a clear or the store that
+            // lists its owner as hybrid.
             let Some(rest) = rest else {
                 return checkpoints_applied(checkpoints).await;
             };
-            // Only a clear leaves something to wait for.
+            // An untagged event that changes checkpoints is a clear.
             if let Err(error) = checkpoints_applied(checkpoints).await {
                 tracing::warn!(%error, "Failed to reset recurrent checkpoint presence");
                 reset_error = Some(error);
@@ -551,8 +555,11 @@ impl Indexer {
     /// A tagged event belongs to presence alone, never to the attention
     /// indexes, so `None` comes back in its place. An untagged event comes
     /// back; an untagged clear invalidates both, and the barrier completes
-    /// once the lanes have applied its checkpoint part. Callers pass only an
-    /// event that [`changes_checkpoints`].
+    /// once the lanes have applied its checkpoint part. The barrier of a
+    /// tagged store that lists its owner as hybrid completes once the owner
+    /// is listed, and the caller waits for it before it delivers the
+    /// owner's attention blocks. Callers pass only an event that
+    /// [`changes_checkpoints`].
     fn queue_checkpoint_change(
         &self,
         event: RouterEvent,
@@ -568,7 +575,8 @@ impl Indexer {
     /// Admit one event with backpressure: a `Cleared` event completes only once
     /// every local tier has applied it (a completion barrier for recovery), a
     /// device event waits for the primary's queue to accept it, and a lower-tier
-    /// or recurrent checkpoint event is enqueued. Unlike
+    /// or recurrent checkpoint event is enqueued. The recurrent checkpoint store
+    /// that lists its owner as hybrid completes once the owner is listed. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
         // Checked before the checkpoint lanes take a tagged event, so that
@@ -589,7 +597,8 @@ impl Indexer {
         };
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
-            // Only a clear leaves something to wait for.
+            // A clear leaves something to wait for, and so does the store
+            // that lists its owner as hybrid.
             checkpoints_applied(checkpoints).await?;
             let Some(rest) = rest else {
                 return Ok(());
@@ -812,15 +821,16 @@ impl Indexer {
         Ok(())
     }
 
+    /// Remove every rank of a worker from the local indexes.
+    ///
+    /// The attention indexes go first and the recurrent layout last. A
+    /// lookup reads a rank the checkpoint table does not list as a dense
+    /// worker, so a hybrid rank that was unlisted first would be credited
+    /// with the whole attention prefix it still had. Listed, it is credited
+    /// no further than its checkpoints while its attention blocks go.
     pub async fn remove_worker(&self, worker_id: WorkerId) {
         if let Some(side) = self.approx() {
             side.remove_worker(worker_id).await;
-        }
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
-            && let Err(error) =
-                checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker(worker_id)).await
-        {
-            tracing::error!(worker_id, %error, "Failed to remove a worker's recurrent checkpoints");
         }
         match self {
             Indexer::Single {
@@ -832,6 +842,11 @@ impl Indexer {
                     indexer.remove_worker(worker_id).await;
                 }
                 primary.remove_worker(worker_id).await;
+                // This primary only queues a removal; the other indexes
+                // have applied theirs when they return.
+                if let Err(error) = primary.flush_and_wait().await {
+                    tracing::error!(worker_id, %error, "Failed to wait for a worker's removal from the primary index");
+                }
             }
             Indexer::Concurrent {
                 primary,
@@ -848,6 +863,12 @@ impl Indexer {
             } => recurrent_layouts.remove_worker(worker_id),
             Indexer::None => {}
         }
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+            && let Err(error) =
+                checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker(worker_id)).await
+        {
+            tracing::error!(worker_id, %error, "Failed to remove a worker's recurrent checkpoints");
+        }
         if let Err(error) = self
             .enqueue_session_update_and_wait(SessionMutation::WorkerRemoved { worker_id })
             .await
@@ -856,19 +877,11 @@ impl Indexer {
         }
     }
 
+    /// Remove one rank of a worker from the local indexes, in the order
+    /// [`Self::remove_worker`] keeps: the recurrent layout goes last.
     pub async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
         if let Some(side) = self.approx() {
             side.remove_worker_dp_rank(worker_id, dp_rank).await;
-        }
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
-            && let Err(error) = checkpoints_applied(
-                lower_tier
-                    .checkpoint_lanes()
-                    .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank)),
-            )
-            .await
-        {
-            tracing::error!(worker_id, dp_rank, %error, "Failed to remove a worker rank's recurrent checkpoints");
         }
         match self {
             Indexer::Single {
@@ -880,6 +893,11 @@ impl Indexer {
                     indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
                 }
                 primary.remove_worker_dp_rank(worker_id, dp_rank).await;
+                // This primary only queues a removal; the other indexes
+                // have applied theirs when they return.
+                if let Err(error) = primary.flush_and_wait().await {
+                    tracing::error!(worker_id, dp_rank, %error, "Failed to wait for a worker rank's removal from the primary index");
+                }
             }
             Indexer::Concurrent {
                 primary,
@@ -895,6 +913,16 @@ impl Indexer {
                 recurrent_layouts, ..
             } => recurrent_layouts.remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank)),
             Indexer::None => {}
+        }
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+            && let Err(error) = checkpoints_applied(
+                lower_tier
+                    .checkpoint_lanes()
+                    .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank)),
+            )
+            .await
+        {
+            tracing::error!(worker_id, dp_rank, %error, "Failed to remove a worker rank's recurrent checkpoints");
         }
         if let Err(error) = self
             .enqueue_session_update_and_wait(SessionMutation::Cleared {
@@ -2172,6 +2200,155 @@ mod tests {
         indexer.retire_recurrent_layout(worker);
         flush(&indexer).await;
         assert!(lower_tier.group_residency().is_hybrid(worker));
+    }
+
+    /// The lower-tier indexers of a local indexer, which hold its checkpoint
+    /// lanes.
+    fn local_lower_tier(indexer: &Indexer) -> &LowerTierIndexers {
+        match indexer {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier
+            }
+            Indexer::Remote { .. } | Indexer::None => unreachable!("a local indexer"),
+        }
+    }
+
+    /// A removal unlists a hybrid rank after its attention blocks are gone.
+    /// A lookup reads a rank the table does not list as a dense worker, so a
+    /// rank that was unlisted first would be credited with the attention
+    /// prefix it still had.
+    #[tokio::test]
+    async fn a_removed_hybrid_rank_stays_listed_until_its_attention_blocks_are_gone() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        for (threads, whole_worker) in [(1, false), (1, true), (4, false), (4, true)] {
+            let indexer = create_indexer(16, threads);
+            let lower_tier = local_lower_tier(&indexer);
+            let counts = indexer.track_resident_blocks().unwrap();
+            indexer.declare_recurrent_layout(worker);
+            indexer
+                .apply_event(make_store_event_with_dp_rank(1, &[1, 2, 3], 0))
+                .await;
+            flush(&indexer).await;
+            assert_eq!(counts.load().get(worker), Some(3));
+            assert!(lower_tier.group_residency().is_hybrid(worker));
+
+            // The checkpoint lane is stopped, so the removal cannot unlist
+            // the rank yet. The attention blocks go all the same.
+            let held = lower_tier
+                .checkpoint_lanes()
+                .hold(ResidencyOwner::worker(worker));
+            let removal = tokio::spawn({
+                let indexer = indexer.clone();
+                async move {
+                    if whole_worker {
+                        indexer.remove_worker(worker.worker_id).await;
+                    } else {
+                        indexer
+                            .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                            .await;
+                    }
+                }
+            });
+            wait_until(|| counts.load().get(worker).is_none()).await;
+            assert!(lower_tier.group_residency().is_hybrid(worker));
+            assert!(!removal.is_finished());
+
+            drop(held);
+            removal.await.unwrap();
+            assert!(!lower_tier.group_residency().is_hybrid(worker));
+        }
+    }
+
+    /// A publisher announces a hybrid rank with a tagged store, then sends
+    /// its attention stores. The task that delivers them hands over no
+    /// attention store until the checkpoint lane has listed the rank: a
+    /// lookup reads an unlisted rank as a dense worker and would credit
+    /// those blocks in full. Each way an event reaches the indexer waits.
+    #[tokio::test]
+    async fn a_hybrid_rank_is_listed_before_its_attention_blocks_are_indexed() {
+        use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, ResidencyOwner};
+        use crate::testing::make_store_event_with_dp_rank;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Ingest {
+            Apply,
+            Routed,
+            Try,
+        }
+
+        async fn deliver(indexer: &Indexer, ingest: Ingest, event: RouterEvent) {
+            match ingest {
+                Ingest::Apply => indexer.apply_event(event).await,
+                Ingest::Routed => indexer.apply_event_routed(event).await.unwrap(),
+                Ingest::Try => indexer.try_apply_event(event).await.unwrap(),
+            }
+        }
+
+        // A tagged store that names no checkpoint.
+        fn announcement(worker: WorkerWithDpRank) -> RouterEvent {
+            RouterEvent::with_storage_tier(
+                worker.worker_id,
+                KvCacheEvent {
+                    event_id: 1,
+                    data: KvCacheEventData::Stored(KvCacheStoreData {
+                        parent_hash: None,
+                        start_position: None,
+                        blocks: Vec::new(),
+                    }),
+                    dp_rank: worker.dp_rank,
+                },
+                StorageTier::Device,
+            )
+            .with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            })
+        }
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        for threads in [1, 4] {
+            for ingest in [Ingest::Apply, Ingest::Routed, Ingest::Try] {
+                let indexer = create_indexer(16, threads);
+                let lower_tier = local_lower_tier(&indexer);
+                let counts = indexer.track_resident_blocks().unwrap();
+                let held = lower_tier
+                    .checkpoint_lanes()
+                    .hold(ResidencyOwner::worker(worker));
+                let delivery = tokio::spawn({
+                    let indexer = indexer.clone();
+                    async move {
+                        deliver(&indexer, ingest, announcement(worker)).await;
+                        let attention = make_store_event_with_dp_rank(1, &[1, 2, 3], 0);
+                        deliver(&indexer, ingest, attention).await;
+                    }
+                });
+
+                // The checkpoint lane is stopped. The attention index
+                // drains, and holds nothing of the rank: the announcement
+                // is still waiting.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match &indexer {
+                    Indexer::Single { primary, .. } => {
+                        let _ = primary.flush().await;
+                    }
+                    Indexer::Concurrent { primary, .. } => {
+                        let _ = primary.flush().await;
+                    }
+                    Indexer::Remote { .. } | Indexer::None => unreachable!(),
+                }
+                assert_eq!(counts.load().get(worker), None, "{threads} {ingest:?}");
+                assert!(!lower_tier.group_residency().is_hybrid(worker));
+                assert!(!delivery.is_finished());
+
+                drop(held);
+                delivery.await.unwrap();
+                flush(&indexer).await;
+                assert!(lower_tier.group_residency().is_hybrid(worker));
+                assert_eq!(counts.load().get(worker), Some(3), "{threads} {ingest:?}");
+            }
+        }
     }
 
     #[test]
