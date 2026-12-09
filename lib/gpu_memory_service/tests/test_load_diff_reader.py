@@ -293,13 +293,35 @@ def test_a_plain_attribute_holding_another_modules_parameter_stays_plain(
     assert model.gate.table.data_ptr() == source.data_ptr()
 
 
+def test_other_holders_of_a_replaced_parameter_are_relinked(monkeypatch):
+    """An MoE router keeps the gate's score-correction bias from construction;
+    the descriptor does not describe the router, so attach alone leaves it on
+    meta (Nemotron-3.5 on vLLM 0.34: 23 layers)."""
+    source = torch.arange(4.0)
+    monkeypatch.setattr(
+        reader.GMSTensorSpec,
+        "load_all",
+        lambda manager: {"gate.bias": _spec("parameter", source)},
+    )
+    model = torch.nn.Module()
+    model.gate = torch.nn.Module()
+    model.gate.bias = torch.nn.Parameter(torch.empty(4, device="meta"))
+    model.router = SimpleNamespace(bias=model.gate.bias)
+    published = {"aliases": {"gate.bias": "gate.bias"}, "storage_aliases": {}}
+
+    reader._attach(SimpleNamespace(), model, published, 0)
+
+    assert model.router.bias is model.gate.bias
+    assert reader._remaining_meta(model, torch.device("cpu")) == []
+
+
 def test_zero_element_meta_tensors_are_materialized_and_others_reported():
     model = _layer()
     model.register_buffer("rope", torch.empty(8, 0, device="meta"), persistent=False)
     model.register_buffer("real", torch.empty(8, 2, device="meta"), persistent=False)
     placeholders = [torch.empty(0, device="meta")]
     model.kv_cache = placeholders
-    assert reader._remaining_meta(model, torch.device("cpu")) == ["real"]
+    assert reader._remaining_meta(model, torch.device("cpu")) == ["<model>.real"]
     assert model.rope.device.type == "cpu" and tuple(model.rope.shape) == (8, 0)
     assert model.kv_cache is placeholders
     assert placeholders[0].device.type == "cpu"

@@ -25,7 +25,12 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
-from gpu_memory_service.client.torch.module import _resolve_module_attr
+from gpu_memory_service.client.torch.module import (
+    _resolve_module_attr,
+    find_meta_tensors,
+    materialize_empty_meta_tensors,
+    relink_replaced_tensors,
+)
 from gpu_memory_service.client.torch.tensor import GMSTensorSpec
 from gpu_memory_service.common.vmm import get_vmm_device_type
 from gpu_memory_service.integrations.vllm.load_diff import descriptor
@@ -161,7 +166,7 @@ def _attach(
         for name, spec in specs.items()
         if spec.meta.tensor_type == "parameter"
     }
-    attached, derived, registered_by_loading = {}, [], []
+    attached, derived, registered_by_loading, replaced = {}, [], [], []
     # Not inference_mode: the engine later writes private tensors in place.
     with torch.no_grad():
         for name, spec in specs.items():
@@ -182,6 +187,8 @@ def _attach(
                         manager, spec, current, name, device_index, as_parameter
                     )
                 attached[aliases[name]] = tensor
+                if torch.is_tensor(current) and current is not tensor:
+                    replaced.append((current, tensor))
             if isinstance(owner, list):
                 owner[int(key)] = tensor
             elif isinstance(owner, tuple):
@@ -207,6 +214,13 @@ def _attach(
         if _current(owner, key) is not tensor:
             raise RuntimeError(f"Load-diff read-only attribute mismatch: {name}")
     _check_storage_aliases(model, published)
+    # Holders the descriptor does not describe (an MoE router keeps the gate's
+    # bias from construction) still hold the meta tensors attach replaced.
+    relinked = relink_replaced_tensors(model, replaced)
+    if relinked:
+        logger.info(
+            "[GMS] load diff: pointed %d other references at attached tensors", relinked
+        )
     return registered_by_loading
 
 
@@ -349,14 +363,8 @@ def _materialize_empty(model: torch.nn.Module, device: torch.device) -> None:
 
 
 def _remaining_meta(model: torch.nn.Module, device: torch.device) -> list[str]:
-    """Names of tensors still on meta, after zero-element ones are materialized."""
+    """Paths of tensors still on meta, at any depth of the state modules hold,
+    after zero-element ones are materialized."""
     _materialize_empty(model, device)
-    named = list(model.named_parameters()) + list(model.named_buffers())
-    missing = [name for name, tensor in named if tensor.is_meta]
-    for name, module in model.named_modules():
-        for owner_name, owner in owners(module):
-            for key, value in vars(owner).items():
-                items = value if type(value) in (list, tuple) else (value,)
-                if any(torch.is_tensor(x) and x.is_meta for x in items):
-                    missing.append(f"{name}|{owner_name}.{key}")
-    return missing
+    materialize_empty_meta_tensors(model, device)
+    return find_meta_tensors(model)
