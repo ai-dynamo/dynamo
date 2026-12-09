@@ -14,27 +14,29 @@ use pyo3::{
 };
 use pyo3_async_runtimes::TaskLocals;
 
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec};
+use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
 use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
-use dynamo_llm::discovery::LoadThresholdConfig as RsLoadThresholdConfig;
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
-use dynamo_llm::entrypoint::RouterConfig as RsRouterConfig;
 use dynamo_llm::entrypoint::input::Input;
-use dynamo_llm::entrypoint::{ChatEngineFactoryCallback, HttpFrontend, PrefillRoutedEngine};
-use dynamo_llm::frontend_config::{
+use dynamo_mocker_engine::make_mocker_engine;
+use dynamo_model_card::frontend_config::{
     ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,
 };
-use dynamo_llm::local_model::DEFAULT_HTTP_PORT;
-use dynamo_llm::local_model::runtime_config::TokenizerBackend;
-use dynamo_llm::local_model::{LocalModel, LocalModelBuilder};
-use dynamo_llm::mocker::make_mocker_engine;
-use dynamo_llm::model_card::ModelDeploymentCard as RsModelDeploymentCard;
-use dynamo_llm::reasoning_field::ReasoningField;
-use dynamo_llm::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
-use dynamo_llm::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+use dynamo_model_card::local_model::DEFAULT_HTTP_PORT;
+use dynamo_model_card::local_model::runtime_config::TokenizerBackend;
+use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, NativeParserOverrides};
+use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
+use dynamo_model_card::reasoning_field::ReasoningField;
+use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
+use dynamo_model_card::router_config::RouterConfig as RsRouterConfig;
+use dynamo_preprocessor::request_envelope::RequestEnvelope;
+use dynamo_router_host::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
 use dynamo_scheduler::host::{
     RouterPrefillLoadModel as RsRouterPrefillLoadModel,
     TrackingHashAlgorithm as RsTrackingHashAlgorithm,
@@ -47,6 +49,7 @@ use super::replay::{
 };
 use dynamo_mocker::config::MockerConfig;
 use dynamo_runtime::discovery::ModelCardInstanceId as RsModelCardInstanceId;
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::protocols::EndpointId;
 
 use super::local_model::ModelRuntimeConfig;
@@ -525,6 +528,7 @@ pub(crate) struct EntrypointArgs {
     metrics_config: Option<MetricsConfig>,
     frontend_api_config: Option<FrontendApiConfig>,
     chat_template_defaults: ChatTemplateDefaults,
+    native_parser_overrides: NativeParserOverrides,
     tls_cert_path: Option<PathBuf>,
     tls_key_path: Option<PathBuf>,
     tls_client_ca_cert_path: Option<PathBuf>,
@@ -539,13 +543,21 @@ pub(crate) struct EntrypointArgs {
     migration_max_seq_len: Option<u32>,
     chat_engine_factory: Option<PyEngineFactory>,
     ais_perf_config: Option<AisPerfConfig>,
+    direct: Option<DirectEngines>,
+}
+
+/// Engines the frontend dials directly over their native gRPC API (`--direct`).
+#[derive(Clone, Debug)]
+struct DirectEngines {
+    backend: String,
+    urls: Vec<String>,
 }
 
 #[pymethods]
 impl EntrypointArgs {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None))]
+    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None))]
     pub fn new(
         py: Python<'_>,
         engine_type: EngineType,
@@ -585,6 +597,10 @@ impl EntrypointArgs {
         reject_media: Option<bool>,
         reject_media_status_code: Option<u16>,
         default_chat_template_kwargs: Option<&Bound<'_, PyAny>>,
+        direct_backend: Option<String>,
+        engine_urls: Option<Vec<String>>,
+        native_tool_call_parser: Option<String>,
+        native_reasoning_parser: Option<String>,
     ) -> PyResult<Self> {
         let endpoint_id_obj: Option<EndpointId> = endpoint_id.as_deref().map(EndpointId::from);
         if (tls_cert_path.is_some() && tls_key_path.is_none())
@@ -657,8 +673,16 @@ impl EntrypointArgs {
         }
         runtime_config.validate_config()?;
 
+        // TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
+        if enable_anthropic_api.is_some() {
+            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    "enable_anthropic_api is deprecated and ignored and will be removed in v1.9; /v1/messages is on by default"
+                );
+            });
+        }
         let mut frontend_api_config = FrontendApiConfig::from_optional_flags(
-            enable_anthropic_api,
             enable_systemone_api,
             strip_anthropic_preamble,
             enable_streaming_tool_dispatch,
@@ -677,6 +701,18 @@ impl EntrypointArgs {
             );
         }
 
+        let native_parser_overrides = NativeParserOverrides {
+            tool_call_parser: native_tool_call_parser.filter(|name| !name.is_empty()),
+            reasoning_parser: native_reasoning_parser.filter(|name| !name.is_empty()),
+        };
+        if !native_parser_overrides.is_empty()
+            && (!matches!(engine_type, EngineType::Dynamic) || chat_engine_factory.is_some())
+        {
+            return Err(PyValueError::new_err(
+                "Parser overrides require the native Dynamo chat processor",
+            ));
+        }
+
         Ok(EntrypointArgs {
             engine_type,
             model_path,
@@ -692,6 +728,7 @@ impl EntrypointArgs {
             metrics_config: metrics_prefix.map(|prefix| MetricsConfig::new(Some(prefix))),
             frontend_api_config,
             chat_template_defaults,
+            native_parser_overrides,
             tls_cert_path,
             tls_key_path,
             tls_client_ca_cert_path,
@@ -708,6 +745,10 @@ impl EntrypointArgs {
             migration_max_seq_len,
             chat_engine_factory,
             ais_perf_config,
+            direct: direct_backend.map(|backend| DirectEngines {
+                backend,
+                urls: engine_urls.unwrap_or_default(),
+            }),
         })
     }
 }
@@ -751,6 +792,7 @@ pub fn make_engine<'p>(
         builder.frontend_api_config(frontend_api_config);
     }
     builder.chat_template_defaults(args.chat_template_defaults.clone());
+    builder.native_parser_overrides(args.native_parser_overrides.clone());
     builder
         .tls_cert_path(args.tls_cert_path.clone())
         .tls_key_path(args.tls_key_path.clone())
@@ -804,6 +846,7 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 
             Box::pin(async move {
                 let runtime_config = card.runtime_config.clone();
+                let envelope = RequestEnvelope::from_card(&card);
                 // Acquire GIL to call Python callback and convert coroutine to future
                 let py_future = Python::attach(|py| {
                     let py_instance_id =
@@ -816,7 +859,10 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
                         .map_err(|e| anyhow::anyhow!("Failed to create Python MDC: {e}"))?;
                     let py_routed = Py::new(
                         py,
-                        crate::llm::routed_engine::RoutedEngine::new(routed_engine),
+                        crate::llm::routed_engine::RoutedEngine::new(
+                            routed_engine,
+                            envelope.clone(),
+                        ),
                     )
                     .map_err(|e| anyhow::anyhow!("Failed to create Python RoutedEngine: {e}"))?;
 
@@ -840,13 +886,67 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
                     let engine: PythonAsyncEngine = py_result.extract(py).map_err(|e| {
                         anyhow::anyhow!("Failed to extract PythonAsyncEngine: {}", e)
                     })?;
-                    Ok::<_, anyhow::Error>(Arc::new(engine.chat_engine(runtime_config)))
+                    Ok::<_, anyhow::Error>(Arc::new(engine.chat_engine(runtime_config, envelope)))
                 })?;
 
                 Ok(engine)
             })
         },
     )
+}
+
+/// Start the engines a `--direct` frontend dials. Their dispatch is registered
+/// with the runtime, which routes every request for them through it.
+async fn serve_direct_engines(
+    drt: &dynamo_runtime::DistributedRuntime,
+    direct: DirectEngines,
+    model_name: Option<String>,
+    namespace: String,
+    model_path: Option<String>,
+) -> anyhow::Result<()> {
+    let options = DirectEngineOptions {
+        namespace,
+        model_path,
+    };
+    let specs = direct_engine_specs(&direct.urls)?;
+    let (specs, factory) = match direct.backend.as_str() {
+        "policy-scheduler" => {
+            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
+        }
+        "sglang" => (specs, dynamo_sglang::direct::direct_engine_factory(options)),
+        other => anyhow::bail!(
+            "--direct-backend {other} is not supported; expected sglang or policy-scheduler"
+        ),
+    };
+    dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
+    Ok(())
+}
+
+/// The namespace direct engines register in: the one this frontend's model
+/// filter admits. A namespace prefix takes precedence over the namespace
+/// there, so it does here.
+fn direct_namespace(namespace: Option<&str>, namespace_prefix: Option<&str>) -> String {
+    match NamespaceFilter::from_namespace_and_prefix(namespace, namespace_prefix) {
+        NamespaceFilter::Exact(admitted) | NamespaceFilter::Prefix(admitted) => admitted,
+        NamespaceFilter::Global => "dynamo".to_string(),
+    }
+}
+
+/// One engine per `--engine-url`, named by its endpoint's normal form, so
+/// every spelling of an address is the same engine. A malformed address fails
+/// startup.
+fn direct_engine_specs(
+    urls: &[String],
+) -> Result<Vec<DirectEngineSpec>, dynamo_runtime::error::DynamoError> {
+    urls.iter()
+        .map(|url| {
+            let endpoint =
+                dynamo_backend_common::transport::GrpcEndpoint::parse(url, "--engine-url")?;
+            Ok(DirectEngineSpec {
+                url: endpoint.as_str().to_string(),
+            })
+        })
+        .collect()
 }
 
 async fn select_engine(
@@ -859,7 +959,7 @@ async fn select_engine(
             // There is no validation for the echo engine
             RsEngineConfig::InProcessText {
                 model: Box::new(local_model),
-                engine: dynamo_llm::engines::make_echo_engine(),
+                engine: dynamo_discovery::engines::make_echo_engine(),
             }
         }
         EngineType::Dynamic => {
@@ -872,6 +972,18 @@ async fn select_engine(
                     Python::attach(|py| create_ais_prefill_load_estimator(py, config.config()))
                 })
                 .transpose()?;
+            if let Some(direct) = args.direct {
+                serve_direct_engines(
+                    &distributed_runtime.inner,
+                    direct,
+                    args.model_name.clone(),
+                    direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
+                    args.model_path
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                )
+                .await?;
+            }
             RsEngineConfig::Dynamic {
                 model: Box::new(local_model),
                 chat_engine_factory,
@@ -966,19 +1078,11 @@ pub fn run_input<'p>(
     )
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
-        if matches!(&input_enum, Input::Http) {
-            HttpFrontend::default()
-                .frontend_route_extensions(frontend_route_extensions)
-                .plugins(plugins)
-                .run(distributed_runtime.inner.clone(), engine_config.inner)
-                .await
-                .map_err(to_pyerr)?;
-            return Ok(());
-        }
-        dynamo_llm::entrypoint::input::run_input_with_frontend_route_extensions(
+        dynamo_llm::entrypoint::input::run_input_with_plugins_and_extensions(
             distributed_runtime.inner.clone(),
             input_enum,
             engine_config.inner,
+            plugins,
             frontend_route_extensions,
         )
         .await
@@ -996,8 +1100,8 @@ fn validate_router_plugin_input(
         if !is_kv_routing {
             return Err("linked router plugins require --router-mode kv");
         }
-        if !matches!(input, Input::Http) {
-            return Err("linked router plugins require HTTP frontend input");
+        if matches!(input, Input::Endpoint(_)) {
+            return Err("linked router plugins require a frontend input");
         }
     }
     Ok(())
@@ -1008,6 +1112,35 @@ where
     E: Display,
 {
     PyException::new_err(format!("{}", err))
+}
+
+#[cfg(test)]
+mod direct_engine_tests {
+    use super::*;
+
+    #[test]
+    fn spellings_of_one_address_are_one_engine_and_a_malformed_one_fails() {
+        let urls = ["10.0.0.7:30001", "grpc://10.0.0.7:30001/"].map(String::from);
+        let specs = direct_engine_specs(&urls).unwrap();
+        assert_eq!(specs[0], specs[1]);
+
+        let rejected = direct_engine_specs(&["https://engine:30001".to_string()]).unwrap_err();
+        assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
+    }
+
+    #[test]
+    fn direct_engines_register_in_a_namespace_the_frontend_filter_admits() {
+        for (namespace, prefix) in [
+            (None, None),
+            (Some("serving"), None),
+            (None, Some("production")),
+            (Some("serving"), Some("production")),
+        ] {
+            let filter = NamespaceFilter::from_namespace_and_prefix(namespace, prefix);
+            let registered = direct_namespace(namespace, prefix);
+            assert!(filter.matches(&registered), "{filter:?} drops {registered}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1031,13 +1164,18 @@ mod plugin_input_tests {
         let plugins = RouterPlugins::default()
             .with_worker_selection(dynamo_router_policies::default_factory());
         assert!(validate_router_plugin_input(&plugins, &Input::Http, true).is_ok());
+        assert!(validate_router_plugin_input(&plugins, &Input::Grpc, true).is_ok());
         assert_eq!(
             validate_router_plugin_input(&plugins, &Input::Http, false),
             Err("linked router plugins require --router-mode kv")
         );
         assert_eq!(
-            validate_router_plugin_input(&plugins, &Input::Grpc, true),
-            Err("linked router plugins require HTTP frontend input")
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Endpoint("dyn://ns.comp.ep".to_string()),
+                true,
+            ),
+            Err("linked router plugins require a frontend input")
         );
     }
 }

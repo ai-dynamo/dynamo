@@ -10,7 +10,7 @@ use super::unified_client::RequestPlaneClient;
 use super::*;
 use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
-use crate::dynamo_nvtx_range;
+use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
 use crate::error::{DynamoError, ErrorClass, ErrorType};
 use crate::logging::inject_trace_headers_into_map;
@@ -55,7 +55,7 @@ use tracing::Instrument;
 /// Error reasons that must never be attached as the cause of a pre-stream
 /// failure, because migration classification walks the whole cause chain.
 ///
-/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/llm/src/migration.rs`.
+/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/router/host/src/migration.rs`.
 pub(crate) const MIGRATION_SENSITIVE_ERROR_REASONS: &[&str] = &[
     "request.cancelled",
     "request.deadline_exceeded",
@@ -130,7 +130,7 @@ fn is_worker_request_rejection(class: ErrorClass) -> bool {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    /// The semantic reason set is pinned by a cross-crate test in `lib/llm/src/migration.rs`.
+    /// The semantic reason set is pinned by a cross-crate test in `lib/router/host/src/migration.rs`.
     pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
         super::MIGRATION_SENSITIVE_ERROR_REASONS
     }
@@ -963,7 +963,8 @@ impl AddressedPushRouter {
             .await?;
         }
 
-        let _nvtx_wait = dynamo_nvtx_range!("transport.response.wait_backend");
+        let _nvtx_wait =
+            dynamo_nvtx_request_range!("transport.response.wait_backend", context.id());
         tracing::trace!(request_id = context.id(), "awaiting transport handshake");
 
         // Dropping the pending wait on expiry removes the response registration.
@@ -1101,7 +1102,7 @@ impl AddressedPushRouter {
             .as_nanos() as u64;
         headers.insert("x-frontend-send-ts-ns".to_string(), send_ts_ns.to_string());
 
-        let _nvtx_send = dynamo_nvtx_range!("transport.tcp.send");
+        let _nvtx_send = dynamo_nvtx_request_range!("transport.tcp.send", request_id);
         let ack = self
             .req_client
             .send_request(address, buffer, headers)
@@ -1281,7 +1282,7 @@ where
 
 // A router built without a dispatch does not call `generate` or
 // `generate_bidirectional` here: to save a boxed future per request, its
-// default dispatch (`TransportDispatch` in push_router.rs) calls what they
+// default dispatch (`TransportDispatch` in push_router/transport.rs) calls what they
 // forward to. Keep them forwarding only: logic added to them would not run
 // for those routers. The lifecycle hooks are the ones it calls.
 #[async_trait::async_trait]

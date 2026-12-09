@@ -7,7 +7,7 @@
 
 [package]
 name = "dynamo-py3"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2024"
 authors = ["NVIDIA"]
 license = "Apache-2.0"
@@ -35,7 +35,7 @@ media-ffmpeg = ["dynamo-llm/media-ffmpeg"]
 kv-indexer = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/ingest-zmq", "dynamo-kv-router/peer-recovery"]
 kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]
 # Exposes the optional Relay stats/snapshot methods to Python diagnostic builds.
-ckf-diagnostics = ["dynamo-llm/ckf-diagnostics"]
+ckf-diagnostics = ["dynamo-pool-relay/ckf-diagnostics"]
 slot-tracker = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/replica-sync-zmq"]
 select-service = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/ingest-zmq", "dynamo-kv-router/replica-sync-zmq", "dynamo-kv-router/peer-recovery"]
 # Replay parity benchmark builds. Deterministic replay itself is the `deterministic`
@@ -54,7 +54,6 @@ mm-routing = [
     "dynamo-llm/mm-routing",
     "dynamo-vllm-sidecar/mm-routing",
     "dynamo-sglang-sidecar/mm-routing",
-    "dynamo-trtllm-sidecar/mm-routing",
 ]
 # Enable the native S3 destination for the request-trace sink. Production wheel
 # builds enable this flag in container/templates/wheel_builder.Dockerfile so
@@ -66,13 +65,26 @@ request-trace-s3 = ["dynamo-llm/request-trace-s3"]
 # former AIC crate surface. The `python` feature is required for
 # AicEngineBuilder; this extension supplies the interpreter, so the dependency
 # must not enable `extension-module`.
-aisim-core = { version = "=0.15.0-dev.202611230000000114", optional = true, features = ["python"] }
+aisim-core = { version = "=0.15.0-dev.202612010000000115", optional = true, features = ["python"] }
 dynamo-runtime = { path = "../../runtime" }
+dynamo-pool-relay = { path = "../../global/pool-relay" }
+dynamo-discovery = { path = "../../frontend/discovery" }
+dynamo-router-host = { path = "../../router/host" }
+dynamo-lora = { path = "../../lora" }
+dynamo-preprocessor = { path = "../../frontend/preprocessor" }
+dynamo-state-sync = { path = "../../router/state-sync" }
+dynamo-frontend-protocols = { path = "../../frontend/protocols" }
+dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
-dynamo-parsers = { version = "=11.0.11" }
-dynamo-backend-common = { path = "../../backend-common" }
+dynamo-mocker-engine = { path = "../../mocker/engine" }
+dynamo-parsers = { version = "=12.0.2" }
+dynamo-backend-common = { path = "../../backends/common" }
+dynamo-fpm = { path = "../../fpm" }
+dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
+dynamo-robot-policy = { path = "../../backends/robot-policy" }
+dynamo-sglang = { path = "../../backends/sglang" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang", default-features = false }
 dynamo-trtllm-sidecar = { path = "../../sidecar/trtllm", default-features = false }
@@ -107,16 +119,17 @@ uuid = { version = "1.18.1" }
 # kv-indexer / slot-tracker / shared kv-router types
 dynamo-kv-router = { path = "../../router/kv-router" }
 dynamo-admission = { path = "../../router/admission" }
-dynamo-kv-events = { path = "../../kv-events" }
-dynamo-kv-hashing = { path = "../../kv-hashing" }
+dynamo-kv-events = { path = "../../router/kv-events" }
+dynamo-kv-hashing = { path = "../../router/kv-hashing" }
 dynamo-kv-indexer = { path = "../../router/kv-indexer" }
 dynamo-router-protocol = { path = "../../router/protocol" }
 dynamo-scheduler = { path = "../../router/scheduler" }
 dynamo-worker-selection = { path = "../../router/worker-selection" }
-dynamo-router-policies = { path = "../../router-plugins/builtin" }
-dynamo-worker-selection-policy-catalog = { path = "../../router-plugins/catalog", optional = true }
+dynamo-router-policies = { path = "../../router/plugins/builtin" }
+dynamo-worker-selection-policy-catalog = { path = "../../router/plugins/catalog", optional = true }
 # The replaceable /generate format catalog; custom images point this name at their own.
-dynamo-generate-format-catalog = { path = "../../generate-format-catalog" }
+dynamo-generate-format = { path = "../../frontend/generate-format" }
+dynamo-generate-format-catalog = { path = "../../frontend/generate-format-catalog" }
 clap = { version = "4.5", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
@@ -142,10 +155,10 @@ pythonize = "0.30"
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-dynamo-llm = { path = "../../llm" }
+dynamo-llm = { path = "../../frontend/llm" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-dynamo-llm = { path = "../../llm", default-features = false }
+dynamo-llm = { path = "../../frontend/llm", default-features = false }
 
 # Python loads this extension with dlopen, so jemalloc must not use initial-exec TLS.
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
@@ -161,11 +174,6 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dev-dependencies]
 tikv-jemalloc-ctl = { version = "0.6", default-features = false }
-
-# At opt-level 2+, LLVM does not finish compiling the fast_image_resize code in this crate
-# when SVE is on (for example target-cpu=native on Grace).
-[profile.release.package.llm-multimodal]
-opt-level = 1
 
 [profile.profiling]
 inherits = "release"

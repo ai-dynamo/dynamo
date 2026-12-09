@@ -8,7 +8,6 @@ use pyo3::prelude::*;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use super::*;
 use crate::{Endpoint, to_pyerr};
 
 #[pyclass]
@@ -16,7 +15,7 @@ pub struct KvStateAgentHost {
     endpoint: dynamo_runtime::component::Endpoint,
     max_slots: usize,
     slots_per_socket: usize,
-    inner: Arc<OnceCell<Arc<llm_rs::kv_router::publisher::KvStateAgentHost>>>,
+    inner: Arc<OnceCell<Arc<dynamo_kv_state_agent::KvStateAgentHost>>>,
 }
 
 #[pymethods]
@@ -40,8 +39,8 @@ impl KvStateAgentHost {
         crate::future_into_py(py, async move {
             inner
                 .get_or_try_init(|| async move {
-                    llm_rs::kv_router::publisher::KvStateAgentHost::start(
-                        llm_rs::kv_router::publisher::KvStateAgentHostConfig {
+                    dynamo_kv_state_agent::KvStateAgentHost::start(
+                        dynamo_kv_state_agent::KvStateAgentHostConfig {
                             endpoint,
                             max_slots,
                             slots_per_socket,
@@ -81,7 +80,7 @@ impl KvStateAgentHost {
 }
 
 impl KvStateAgentHost {
-    fn started(&self) -> PyResult<Arc<llm_rs::kv_router::publisher::KvStateAgentHost>> {
+    fn started(&self) -> PyResult<Arc<dynamo_kv_state_agent::KvStateAgentHost>> {
         self.inner
             .get()
             .cloned()
@@ -97,7 +96,7 @@ struct AttachmentDescriptorInput {
     indexer_domain_id: String,
     kv_block_size: u32,
     #[serde(default)]
-    ingress_protocol: Option<llm_rs::discovery::kv_state_agent::KvStateIngressProtocol>,
+    ingress_protocol: Option<dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol>,
     raw_zmq_endpoint: String,
     #[serde(default)]
     raw_topic: String,
@@ -117,8 +116,8 @@ struct AttachmentDescriptorInput {
 pub struct KvStateAttachmentOwner {
     endpoint: dynamo_runtime::component::Endpoint,
     worker_id: u64,
-    descriptors: Arc<Vec<llm_rs::kv_router::publisher::KvStateAttachmentDescriptor>>,
-    inner: Arc<OnceCell<Arc<llm_rs::kv_router::publisher::KvStateAttachmentOwner>>>,
+    descriptors: Arc<Vec<dynamo_kv_state_agent::KvStateAttachmentDescriptor>>,
+    inner: Arc<OnceCell<Arc<dynamo_kv_state_agent::KvStateAttachmentOwner>>>,
 }
 
 #[pymethods]
@@ -130,7 +129,7 @@ impl KvStateAttachmentOwner {
         let descriptors = inputs
             .into_iter()
             .map(|input| {
-                Ok(llm_rs::kv_router::publisher::KvStateAttachmentDescriptor {
+                Ok(dynamo_kv_state_agent::KvStateAttachmentDescriptor {
                     cache_owner_id: input.cache_owner_id.parse()?,
                     worker: dynamo_router_protocol::worker::WorkerWithDpRank {
                         worker_id,
@@ -140,7 +139,7 @@ impl KvStateAttachmentOwner {
                     indexer_domain_id: input.indexer_domain_id.parse()?,
                     kv_block_size: input.kv_block_size,
                     ingress_protocol: input.ingress_protocol.unwrap_or(
-                        llm_rs::discovery::kv_state_agent::KvStateIngressProtocol::VllmResidencyV1,
+                        dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol::VllmResidencyV1,
                     ),
                     raw_zmq_endpoint: input.raw_zmq_endpoint,
                     raw_topic: input.raw_topic,
@@ -169,7 +168,7 @@ impl KvStateAttachmentOwner {
         crate::future_into_py(py, async move {
             inner
                 .get_or_try_init(|| async move {
-                    llm_rs::kv_router::publisher::KvStateAttachmentOwner::start(
+                    dynamo_kv_state_agent::KvStateAttachmentOwner::start(
                         endpoint,
                         worker_id,
                         descriptors.as_ref().clone(),
@@ -189,7 +188,7 @@ impl KvStateAttachmentOwner {
 }
 
 impl KvStateAttachmentOwner {
-    fn started(&self) -> PyResult<Arc<llm_rs::kv_router::publisher::KvStateAttachmentOwner>> {
+    fn started(&self) -> PyResult<Arc<dynamo_kv_state_agent::KvStateAttachmentOwner>> {
         self.inner.get().cloned().ok_or_else(|| {
             PyRuntimeError::new_err("KvStateAttachmentOwner.start() must complete first")
         })

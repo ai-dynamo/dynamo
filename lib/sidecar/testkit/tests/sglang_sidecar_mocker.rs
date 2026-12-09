@@ -10,10 +10,11 @@ use dynamo_backend_common::{
     LLMEngine, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
-use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
-use dynamo_sglang_sidecar::{
-    SglangSidecarEngine, proto::sglang_service_server::SglangServiceServer,
+use dynamo_sglang::{
+    GrpcEndpoint, GrpcTransportConfig, SglangEngine, SglangEngineOptions,
+    proto::sglang_service_server::SglangServiceServer,
 };
+use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -27,14 +28,18 @@ struct RunningServer {
 
 impl RunningServer {
     async fn start(mode: ServerMode, engine_args: MockerConfig) -> Self {
-        let service = SglangMockerService::new(
+        Self::start_with(
             MockerServerConfig {
                 mode,
                 ..Default::default()
             },
             engine_args,
         )
-        .unwrap();
+        .await
+    }
+
+    async fn start_with(config: MockerServerConfig, engine_args: MockerConfig) -> Self {
+        let service = SglangMockerService::new(config, engine_args).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown, shutdown_rx) = oneshot::channel();
@@ -79,26 +84,19 @@ fn fast_engine_args() -> MockerConfig {
     .unwrap()
 }
 
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangSidecarEngine {
-    let mut argv = vec![
-        "dynamo-sglang-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--grpc-connections".to_string(),
-        "1".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-        "--grpc-retry-interval-secs".to_string(),
-        "1".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-    ];
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
+    let mut options =
+        SglangEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
+    options.transport = GrpcTransportConfig {
+        connections: std::num::NonZeroUsize::new(1).unwrap(),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        retry_interval: std::time::Duration::from_secs(1),
+        startup_deadline: std::time::Duration::from_secs(5),
+    };
     if mode.is_prefill() {
-        argv.extend(["--bootstrap-host".to_string(), "127.0.0.1".to_string()]);
+        options.bootstrap_host = Some("127.0.0.1".to_string());
     }
-    tokio::task::spawn_blocking(move || SglangSidecarEngine::from_args(Some(argv)).unwrap().0)
-        .await
-        .unwrap()
+    SglangEngine::connect(options).await.unwrap().0
 }
 
 fn request(max_tokens: u32) -> PreprocessedRequest {
@@ -124,7 +122,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &SglangSidecarEngine,
+    engine: &SglangEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     collect_with_context(
@@ -136,7 +134,7 @@ async fn collect(
 }
 
 async fn collect_with_context(
-    engine: &SglangSidecarEngine,
+    engine: &SglangEngine,
     request: PreprocessedRequest,
     context: Arc<dyn AsyncEngineContext>,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
@@ -347,5 +345,88 @@ async fn sidecar_relays_stored_and_evicted_blocks() {
     let server = RunningServer::start(ServerMode::Aggregated, args).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
     engine.start(0).await.unwrap();
-    common::check_kv_events(&engine, block_size).await;
+    common::check_kv_events(&engine, block_size, true).await;
+    engine.cleanup().await.unwrap();
+}
+
+#[path = "../../../mocker/servers/tests/common/parity.rs"]
+mod parity;
+
+/// The `GetServerInfo` fields the sidecar reads that registration does not show.
+async fn server_info(endpoint: &str) -> (String, serde_json::Value) {
+    let info = dynamo_sglang::proto::sglang_service_client::SglangServiceClient::connect(
+        endpoint.to_string(),
+    )
+    .await
+    .unwrap()
+    .get_server_info(dynamo_sglang::proto::GetServerInfoRequest {})
+    .await
+    .unwrap()
+    .into_inner();
+    (
+        info.version,
+        serde_json::json!({
+            "num_reserved_tokens": info.num_reserved_tokens,
+            "incremental_streaming_output": info.incremental_streaming_output,
+            "disaggregation_mode": info.disaggregation_mode,
+            "allow_auto_truncate": info.allow_auto_truncate,
+            "skip_tokenizer_init": info.skip_tokenizer_init,
+        }),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs a live SGLang engine; run lib/mocker/servers/parity/run.py"]
+async fn parity_with_live_engine() {
+    let live = parity::LiveEngine::from_env();
+    let engine = sidecar(&live.endpoint, DisaggregationMode::Aggregated).await;
+    let config = engine.start(0).await.unwrap();
+    let args = MockerConfig::from_value(parity::mocker_engine_args("sglang", &config)).unwrap();
+    let llm = config.llm.clone().unwrap();
+    let context_length = llm.context_length.unwrap();
+    let block_size = llm.kv_cache_block_size.unwrap();
+    let server = RunningServer::start_with(
+        MockerServerConfig {
+            context_length,
+            ..Default::default()
+        },
+        args,
+    )
+    .await;
+    let mocker = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
+    let mocker_config = mocker.start(0).await.unwrap();
+
+    let (mocker_version, mocker_info) = server_info(&server.endpoint).await;
+    let (live_version, live_info) = server_info(&live.endpoint).await;
+    assert_eq!(mocker_info, live_info);
+    // The mocker serves gRPC only; real SGLang also offers native HTTP generation.
+    let mut engine_registration = parity::registration(&config);
+    engine_registration["runtime_data"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|key| key != "sglang_generate");
+    assert_eq!(parity::registration(&mocker_config), engine_registration);
+    parity::assert_same(
+        &parity::aggregated(
+            &parity::served(&config),
+            &engine,
+            context_length,
+            block_size,
+        )
+        .await,
+        &parity::aggregated(
+            &parity::served(&mocker_config),
+            &mocker,
+            context_length,
+            block_size,
+        )
+        .await,
+    );
+    for backend in [&engine, &mocker] {
+        common::check_kv_events(backend, block_size, false).await;
+    }
+    engine.cleanup().await.unwrap();
+    mocker.cleanup().await.unwrap();
+    assert_eq!(mocker_version, live_version);
+    live.assert_version(dynamo_sglang_mocker::ENGINE_VERSION);
 }

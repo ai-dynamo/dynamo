@@ -6,6 +6,6 @@
 mod server;
 mod unimplemented_rpcs;
 
-pub use server::{MockerServerConfig, ServerMode, SglangMockerService};
+pub use server::{ENGINE_VERSION, MockerServerConfig, ServerMode, SglangMockerService};
 #[doc(hidden)]
 pub use unimplemented_rpcs::__deps;

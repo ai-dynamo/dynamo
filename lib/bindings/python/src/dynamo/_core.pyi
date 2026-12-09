@@ -33,6 +33,40 @@ def log_message(level: str, message: str, module: str, file: str, line: int) -> 
     """
     ...
 
+def nvtx_enabled() -> bool:
+    """True iff built with the `nvtx` feature and DYN_NVTX is on (after runtime init)."""
+    ...
+
+def nvtx_request_mark(
+    stage: str, request_id: str, attrs: Optional[Dict[str, str]] = None
+) -> None:
+    """Record a request-scoped NVTX marker: message `<stage>`, payload `rid_key(request_id)`.
+
+    The payload is FNV-1a-64 of the UTF-8 id with the top bit cleared. A non-empty
+    `attrs` first emits an identity mark `dynamo.request rid=<request_id> [attrs]` (keys
+    in the fixed order trace, xrid, engine_rid, then the rest sorted) with the same
+    payload. No formatting or FFI when NVTX is disabled.
+    """
+    ...
+
+def nvtx_request_range(
+    stage: str, request_id: str, attrs: Optional[Dict[str, str]] = None
+) -> NvtxRange:
+    """Open a request-scoped NVTX start/end range (message `<stage>`, payload
+    `rid_key(request_id)`); non-empty `attrs` also emit the identity mark. Inert when
+    NVTX is disabled."""
+    ...
+
+class NvtxRange:
+    """Handle for a request-scoped NVTX range. Ends on `end()`, `with` exit or drop."""
+
+    def end(self) -> None:
+        """End the range. Idempotent."""
+        ...
+
+    def __enter__(self) -> "NvtxRange": ...
+    def __exit__(self, *exc: Any) -> None: ...
+
 def get_tool_parser_names() -> list[str]:
     """Get list of available tool parser names."""
     ...
@@ -921,7 +955,17 @@ class SelectionService:
     def loads(
         self, *, model_name: Optional[str] = None, routing_group: Optional[str] = None
     ) -> JsonLike:
-        """Current per-model active load (pending counts + per-worker potential loads)."""
+        """Current per-model active load (pending counts + per-worker potential loads).
+
+        Each model entry also has `expired_requests`, the requests removed by expiry
+        since the service started. A worker row with an active request also has
+        `oldest_request_age_secs`. Treat that key as optional: the age is read after
+        the counts, so a request that finishes in between leaves it out.
+
+        Each call reads every active request, so its cost grows with their number:
+        poll it, do not call it once per request. The call blocks its thread for that
+        read; from an event loop, run it with `asyncio.to_thread`.
+        """
         ...
 
     async def potential_loads(self, request: JsonLike) -> JsonLike:
@@ -1330,6 +1374,7 @@ class KvEventPublisher:
         video_token_id: Optional[int] = None,
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
+        recurrent_groups: Optional[List[int]] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1358,6 +1403,10 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            recurrent_groups: KV cache group indexes of the model's recurrent state.
+                When set, the publisher joins the events of these groups into one
+                tagged event per complete checkpoint. When None, events of recurrent
+                groups are filtered.
         """
 
     def publish_stored(
@@ -1455,7 +1504,8 @@ class FpmDirectPublisher:
     single event-plane publisher task. Python callers do not manage
     heartbeat: when ``publish`` is not called for ``IDLE_HEARTBEAT_INTERVAL``
     (1.0s, matching vLLM's ``HEARTBEAT_INTERVAL``), the Rust side emits a
-    zeroed snapshot on that rank's channel.
+    zeroed snapshot on that rank's channel, until ``disable_idle_heartbeat``
+    is called.
     """
 
     def __init__(
@@ -1489,6 +1539,7 @@ class FpmDirectPublisher:
         queued_num_decode_requests: int,
         queued_sum_decode_kv_tokens: int,
         wall_time_secs: float,
+        iteration_id: int | None = None,
     ) -> None:
         """
         Publish one iteration's FPM snapshot for the given DP rank.
@@ -1502,6 +1553,21 @@ class FpmDirectPublisher:
         var_queued_prefill_length, var_queued_decode_kv_tokens) are defaulted
         to 0.0 per the MVP scope; a follow-up PR can add Welford-based
         variance computation.
+
+        ``iteration_id`` is the id of the engine iteration that the snapshot
+        reports, for an engine that numbers them: the snapshots of one
+        iteration from the DP ranks of a worker carry the same id. Leave it
+        ``None`` for a snapshot without a finished pass.
+        """
+        ...
+
+    def disable_idle_heartbeat(self) -> None:
+        """
+        Leave the 1s idle heartbeats to an engine that reports its own idle
+        state. The publisher then sends what ``publish`` is given, and a
+        heartbeat only for a rank that gets no frame while its peers do: the
+        engine left that rank out because it has no work. This cannot be
+        turned back.
         """
         ...
 
@@ -1594,6 +1660,11 @@ class FpmEventSubscriber:
         """
         Return the latest FPM bytes for every tracked (worker_id, dp_rank).
 
+        This is each rank's latest sample as it arrived: samples are not
+        filtered by age, and the DP ranks of a worker are not aligned to one
+        iteration, so two ranks can show different ``iteration_id`` values.
+        ``get_recent_stats_with_health()`` returns the aligned view.
+
         Cleanup of removed engines is handled by the MDC discovery watch
         task spawned by ``start_tracking()``.
 
@@ -1611,6 +1682,13 @@ class FpmEventSubscriber:
         Age is measured from local receive time, including idle heartbeats.
         The age limit is set by ``start_tracking()`` and changed by ``set_max_age()``.
         Missing ranks include discovered workers that have not published a sample.
+
+        The DP ranks of a worker can report an iteration at different moments.
+        When their latest samples carry different ``iteration_id`` values, the
+        snapshot holds, for every rank, the sample of the newest iteration that
+        all of them have reported. It holds each rank's latest sample when a
+        latest sample has no ``iteration_id``, or when no such iteration is
+        among the few most recent samples that are kept per rank.
         """
         ...
 
@@ -1855,6 +1933,23 @@ class ModelType:
     Values are Chat, Completions, Embedding, Classify, Pooling, Rerank,
     TensorBased, Images, Audios, Transcriptions, Videos, Realtime, and Empty
     (no OpenAI surface).
+
+    Actions is experimental and is not an OpenAI surface: a robot action policy,
+    served on one bidirectional stream of opaque frames per client session. What
+    an Actions worker serves, and its frame format, can change in any release.
+    A worker reads and writes a frame's `data` as `bytes` on the default msgpack
+    request-plane codec, where a `str` is rejected, and as a base64 `str` with
+    `DYN_REQUEST_PLANE_CODEC=json`. That holds for text frames too. On the JSON
+    codec write the base64 `str`: `bytes` is accepted there, but it travels as
+    an array of numbers, nearly three times the size and over ten times slower
+    for the frontend to decode.
+
+    A frontend from before Actions rejects a whole model card that has it, so
+    `ModelType.Chat | ModelType.Actions` hides the chat model from that frontend
+    too. Register Actions on its own endpoint, with its own `register_model`
+    call, or combine it with another type only once every frontend runs a
+    release that has Actions. An endpoint holds one model card: a second
+    `register_model` on the endpoint that serves the chat model fails.
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
     # carried by WorkerType. Symmetric with the other ModelType.Foo members.
@@ -1872,6 +1967,8 @@ class ModelType:
     Transcriptions: ModelType
     Videos: ModelType
     Realtime: ModelType
+    # Experimental robot action policies; requires ModelInput.Text.
+    Actions: ModelType
     # Sequence-classification / cross-encoder pooling models served on /v1/classify.
     Classify: ModelType
     # Raw pooler output served on /v1/pooling (token embeddings, logits, rewards).
@@ -2243,7 +2340,7 @@ async def register_model(
         - `lora_name`: The served model name for the LoRA model
         - `base_model_path`: Path to the base model that the LoRA extends
 
-    For TensorBased, Images, Videos, and Realtime models, Hugging Face
+    For TensorBased, Images, Videos, Realtime, and Actions models, Hugging Face
     downloads are skipped and a minimal model card is registered directly. Their
     model_path may be an external service identifier. Pass tensor protocol metadata
     through `tensor_model_config` for TensorBased models.
@@ -2251,7 +2348,8 @@ async def register_model(
     External adapters that do not need model assets can pass `skip_model_assets=True`
     to register a minimal card without fetching or loading weights, configuration,
     or tokenizer files. Audio models retain their metadata by default; external
-    audio adapters must explicitly opt in. Audio aliases are preserved in both paths.
+    audio adapters must explicitly opt in. Audio aliases are preserved in both paths,
+    and so are the aliases of an Actions model.
 
     Model serving readiness:
         `worker_type` and `needs` describe the worker's processing stage and
@@ -2294,6 +2392,8 @@ async def update_model_taints(
     metadata and cannot be supplied by callers.
     """
     ...
+
+def _is_kimi_k3_prompt_hint(hint: str) -> bool: ...
 
 def lora_name_to_id(lora_name: str) -> int:
     """Generate a deterministic integer ID from a LoRA name using blake3 hash."""
@@ -2745,6 +2845,45 @@ def run_mocker_synthetic_trace_replay(
     """
     ...
 
+def run_mocker_offline_replay(
+    traffic: Mapping[str, Any],
+    *,
+    extra_engine_args: Optional[Mapping[str, Any]] = None,
+    prefill_engine_args: Optional[Mapping[str, Any]] = None,
+    decode_engine_args: Optional[Mapping[str, Any]] = None,
+    router_config: Optional[KvRouterConfig] = None,
+    ais_perf_config: Optional[AisPerfConfig] = None,
+    num_workers: int = 1,
+    num_prefill_workers: int = 1,
+    num_decode_workers: int = 1,
+    router_mode: Literal["round_robin", "kv_router"] = "round_robin",
+    report_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    model_name: Optional[str] = None,
+    sla_ttft_ms: Optional[float] = None,
+    sla_itl_ms: Optional[float] = None,
+    sla_e2e_ms: Optional[float] = None,
+    capture_per_request: bool = False,
+    capture_planner_details: bool = True,
+    scaling_policy: Optional[Any] = None,
+    capture_telemetry: bool = False,
+    telemetry_sample_interval_ms: float = 1_000.0,
+    telemetry_callback: Optional[ReplayTelemetryCallback] = None,
+    telemetry_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    kv_event_lag_ms: Optional[float] = None,
+    deterministic: bool = False,
+    conversation_affinity: Optional[Dict[str, Any]] = None,
+) -> _OfflineReplayResult:
+    """Replay offline the workload AISim's traffic builder makes from ``traffic``.
+
+    ``traffic`` is the payload AISim's engine stack sends to that builder
+    (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
+    same requests. The traffic carries its cap on the requests in flight and
+    its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
+    workers' KV capacity. The other arguments work as in
+    ``run_mocker_trace_replay``.
+    """
+    ...
+
 class PoolRelay:
     def __init__(
         self,
@@ -3118,6 +3257,7 @@ class EntrypointArgs:
         *,
         tls_client_ca_cert_path: Optional[str] = None,
         metrics_prefix: Optional[str] = None,
+        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
         enable_anthropic_api: Optional[bool] = None,
         enable_systemone_api: Optional[bool] = None,
         strip_anthropic_preamble: Optional[bool] = None,
@@ -3129,6 +3269,10 @@ class EntrypointArgs:
         reject_media: Optional[bool] = None,
         reject_media_status_code: Optional[int] = None,
         default_chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        direct_backend: Optional[str] = None,
+        engine_urls: Optional[List[str]] = None,
+        native_tool_call_parser: Optional[str] = None,
+        native_reasoning_parser: Optional[str] = None,
     ) -> None:
         """
         Create EntrypointArgs.
@@ -3160,7 +3304,7 @@ class EntrypointArgs:
             chat_engine_factory: Optional Python chat completions engine factory callback
             ais_perf_config: Canonical AIS configuration for default KV routing
             metrics_prefix: Optional Prometheus metrics prefix override
-            enable_anthropic_api: Optional Anthropic Messages API override
+            enable_anthropic_api: Deprecated; accepted but ignored
             enable_systemone_api: Optional System One typed-decisions API override
             strip_anthropic_preamble: Optional Anthropic preamble stripping override
             enable_streaming_tool_dispatch: Optional streaming tool dispatch override
@@ -3172,6 +3316,13 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
+            direct_backend: Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
+                only in --direct mode, where the dynamic engine serves the external
+                engines listed in engine_urls instead of discovered workers
+            engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
+                where each engine reports its own role, or one per policy-scheduler replica
+            native_tool_call_parser: Tool call parser override for the native chat processor
+            native_reasoning_parser: Reasoning parser override for the native chat processor
         """
         ...
 

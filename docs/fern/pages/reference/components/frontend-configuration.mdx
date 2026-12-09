@@ -41,6 +41,19 @@ Question branches in one request share a cache namespace and are pinned to the f
 
 ## HTTP and networking
 
+To reduce upload size for large inference requests, compress the JSON body with
+Zstandard and send it with `Content-Type: application/json` and `Content-Encoding: zstd`.
+
+```bash
+zstd -q -c request.json | curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Content-Encoding: zstd' \
+  --data-binary @-
+```
+
+The frontend applies `DYN_HTTP_BODY_LIMIT_MB` to both the compressed upload
+and the decompressed JSON. Requests that exceed the limit receive HTTP 413.
+
 <ParamField path="--http-host" type="string" default="0.0.0.0">
   HTTP listen address: an IPv4 or IPv6 address, with optional brackets around IPv6. `0.0.0.0`
   accepts IPv4 connections only; on IPv6-only hosts, set `::`.
@@ -105,8 +118,9 @@ The Rust HTTP server also reads these environment variables, which are not expos
 </ParamField>
 
 <ParamField path="DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS" type="integer" default="5">
-  Maximum time the Frontend waits for admitted HTTP response bodies and `/v1/realtime` WebSocket
-  tasks to finish after shutdown begins. New inference requests are rejected while draining.
+  Maximum time the Frontend waits for admitted HTTP response bodies, `/v1/realtime` WebSocket
+  tasks, and KServe gRPC RPCs to finish after shutdown begins. New inference requests are rejected
+  while draining. A KServe gRPC RPC still running when the time is up is cancelled.
 </ParamField>
 
 <ParamField path="DYN_HTTP_OVERLOAD_STATUS_CODE" type="integer" default="529">
@@ -131,7 +145,10 @@ The Rust HTTP server also reads these environment variables, which are not expos
 
   The wait ends when the first non-annotation backend event arrives or the window expires.
   Annotation frames, such as the request ID, do not end the wait. The frontend buffers at most 16 of
-  them; a 17th ends the wait early. For how clients see errors after the wait, see
+  them; a 17th ends the wait early. For chat completions, Responses, and Anthropic messages, a
+  chunk without output does not end the wait either: one with no content, reasoning, refusal, tool
+  call, or finish reason, such as a role-only chunk. The frontend buffers at most 16 of those too,
+  and a 17th ends the wait. For how clients see errors after the wait, see
   [Streaming errors](#streaming-errors).
 </ParamField>
 
@@ -720,7 +737,7 @@ For guidance on choosing thresholds, see [Request Rejection](../../kubernetes/fa
 </ParamField>
 
 <ParamField path="--grpc-metrics-port" type="integer" default="8788">
-  HTTP metrics port for the gRPC service.
+  HTTP port for the gRPC service's system routes (`/health`, `/live`, `/metrics`). Only used with `--kserve-grpc-server`.
 
   Environment variable: `DYN_GRPC_METRICS_PORT`
 </ParamField>
@@ -872,20 +889,89 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 - **Multiple providers:** Repeating the CLI option or listing whitespace-separated environment
   values loads multiple providers. Duplicate provider names are de-duplicated.
 
-### Other experimental options
+### Direct engine mode
 
-<ParamField path="--enable-anthropic-api" type="boolean" default="false">
-  Enable `/v1/messages` (the Anthropic Messages API).
+In direct mode the frontend dials inference engines over their native gRPC API. The engines run with
+no Dynamo sidecar beside them, and the frontend needs no discovery service. For SGLang engines,
+routing, disaggregated prefill and decode serving, and request migration work as they do with
+sidecars. For the limits, see
+the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
 
-  With a V2 unified parser that provides per-call completion evidence, streaming responses release
-  completed tool blocks in call order once the identity is available and the arguments form a valid
-  JSON object. This lets clients receive a completed call while later calls are still generating.
-  V1 parsers, including those selected with `DYN_PARSER_VERSION=1`, retain the finish-reason or
-  end-of-stream fallback. Calls whose argument string remains empty wait until end of stream,
-  even if the parser reports completion.
+<ParamField path="--direct" type="boolean" default="false">
+  Serve the engines listed with `--engine-url` instead of discovering Dynamo workers. Requires at
+  least one `--engine-url`. Direct mode applies only to the HTTP frontend, so it can't be combined
+  with `--interactive` or `--kserve-grpc-server`. The frontend uses in-process discovery, so
+  `--discovery-backend` is ignored.
 
-  Environment variable: `DYN_ENABLE_ANTHROPIC_API`
+  Environment variable: `DYN_DIRECT`
 </ParamField>
+
+<ParamField path="--direct-backend" type="string" default="sglang">
+  Engine family behind `--engine-url`. The default `sglang` connects to SGLang's Rust server
+  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
+  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
+  serve an engine that reports it.
+
+  ```bash
+  SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
+    --grpc-port 30001 --incremental-streaming-output
+  python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
+  ```
+
+  The experimental `policy-scheduler` backend serves OpenPI clients at
+  `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
+  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Set `--model-name` to the model
+  name each replica returns from its `Describe` RPC (default `robot-policy`). New WebSocket sessions
+  select the matching replica with the shortest estimated finish time among those that
+  answer `Describe` within 50 ms of the first.
+  Keep a stateful episode on one connection. Each connection allows four outstanding
+  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend supports only
+  `--router-mode round-robin` (the default) or `random`; any other router mode fails at startup.
+
+  ```bash
+  python -m dynamo.frontend --direct --direct-backend policy-scheduler \
+    --engine-url grpc://127.0.0.1:50051 --model-name robot-policy
+  ```
+
+  The server sends MessagePack metadata first. A stock client can send an observation map
+  and receive the policy's packed action. To supply scheduling fields, send a MessagePack
+  array containing `["predict/1", request_id, robot, episode, tick, remaining_ms, observation]`.
+  Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
+  budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
+  observation. A request with no budget, which includes every stock request, fails with
+  `deadline_exceeded` when the scheduler has not replied within 30 seconds.
+  The reply is `["result/1", request_id, status, action]`. Status is `ok`,
+  `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
+  error reply has an empty action. A stock client instead receives a text frame naming the
+  status, which the OpenPI client raises as a server error. The connection stays open after
+  either error. The robot decides
+  whether the episode and ticks are still current when it applies a chunk.
+
+  The frontend forwards the `robot`, `episode`, and `tick` of a tagged request to the
+  scheduler as the client sent them, and it does not authenticate clients. One client can
+  therefore use another robot's IDs, so serve this route only to clients you trust.
+
+  The frontend checks the replicas about once a second; a check waits up to 2 seconds for a
+  replica that does not answer. When none answers three checks in a row (3 to 9 seconds), it
+  stops serving the policy and closes every open session with WebSocket code 1012. It then
+  probes again after a delay of 1 to 30 seconds and serves the policy once a replica answers.
+
+  Environment variable: `DYN_DIRECT_BACKEND`
+</ParamField>
+
+<ParamField path="--engine-url" type="string" default="[]">
+  gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
+  option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
+  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
+  parsers, so aggregated and disaggregated deployments are listed the same way. For
+  `policy-scheduler`, list one URL per scheduler replica; together they serve one policy.
+  Requires `--direct`.
+
+  Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
+  command line replaces them.
+</ParamField>
+
+### Other experimental options
 
 The `dynamo` chat processor runs Rust parsing in the frontend; workers publish parser choices through `--dyn-tool-call-parser` and `--dyn-reasoning-parser`. See [Parser Generation Routing](../../use-cases/tool-calling-and-reasoning/troubleshooting-tool-calls.md#parser-generation-routing) for `DYN_PARSER_VERSION`, aliases, fallback, and migration settings.
 
@@ -893,6 +979,26 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
   Chat processor. See [Chat Processors](../../use-cases/tool-calling-and-reasoning/chat-processors.mdx) for how this combines with the parser flags.
   Any value other than `dynamo`, `vllm` or `sglang` loads a [custom chat processor](../../developer-guide/knowledge-base/modular-components/frontend/custom-chat-processors.md):
   a name registered in the `dynamo.frontend.chat_processors` entry-point group, or a `module:function` path.
+
+  The `sglang` processor can use SGLang's native recipe output parser for DeepSeek V4 and V4.1.
+  This requires the [DeepSeek recipe prompt encoder](../../developer-guide/knowledge-base/modular-components/backends/sglang/chat-processor.md#deepseek-prompt-encoding) and an SGLang build that provides `sglang.srt.parser.deepseek_recipe_output`.
+  If the request uses a different prompt encoder or the output parser module is absent, the processor uses its generic output parsers.
+  For V4, set `--reasoning-parser deepseek-v4` or `--tool-call-parser deepseekv4`.
+  For V4.1, set `--reasoning-parser deepseek-v41` or `--tool-call-parser deepseekv41`.
+  Set at least one of these flags. Each configured parser must match the checkpoint.
+
+  Recipe parsing preserves whitespace and numeric literals in tool arguments.
+  [Structural tags](../../use-cases/tool-calling-and-reasoning/structural-tag.md) are enabled by default.
+  On the native recipe path, `tool_choice: "required"` and named tool choices use the recipe parser
+  when Dynamo applies a structural tag to the request.
+  These tool choices use the JSON tool-call fallback when a tag is unavailable or when you set
+  `--dyn-structural-tag false` on the worker.
+
+  When JSON guided decoding does not require a reasoning phase first, the processor returns
+  the JSON in `content`, even when thinking is enabled.
+  Tool-call arguments stream incrementally. If the request is cancelled mid-call, fragments already
+  sent remain visible, and the response ends without completing the pending call or reporting
+  `tool_calls` as the finish reason.
 
   Environment variable: `DYN_CHAT_PROCESSOR`
 </ParamField>
@@ -903,6 +1009,19 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
   Environment variable: `DYN_ISOLATE_TOOL_CALL_MARKERS`
 </ParamField>
 
+These overrides apply to every token-input chat model the native Dynamo frontend discovers,
+including its LoRA views. The `vllm` chat processor uses its own parser options.
+
+| CLI option | Environment variable | Default when both are unset |
+| --- | --- | --- |
+| `--tool-call-parser` | `DYN_TOOL_CALL_PARSER` | Parser from the worker's model card |
+| `--reasoning-parser` | `DYN_REASONING_PARSER` | Parser from the worker's model card |
+
+Explicit CLI values take precedence over environment variables. The resolved frontend overrides
+appear in the `config` section of `--dump-config-to` output. Workers read the same
+environment variables for `--dyn-tool-call-parser` and `--dyn-reasoning-parser`, so
+a shared environment sets defaults for both the frontend and worker.
+
 <ParamField path="--dyn-chat-processor-config" type="string (JSON object)">
   Settings passed to a custom chat processor. Rejected with the built-in processors.
 
@@ -910,7 +1029,7 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
 </ParamField>
 
 <ParamField path="--dyn-debug-perf" type="boolean" default="false">
-  Log per-function timing for preprocessing (vllm processor only).
+  Log in-flight request count and preprocessing/post-processing timing (sglang processor only).
 
   Environment variable: `DYN_DEBUG_PERF`
 </ParamField>
@@ -996,6 +1115,10 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
 | `GET` | `/v1/models` | List available models |
 
+`POST /v1/responses` rejects duplicate JSON object fields in the request body
+with HTTP 400 before dispatching generation. Send each field once, including
+fields inside nested objects.
+
 ### Log-probability limits
 
 `top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on
@@ -1044,12 +1167,21 @@ accepted fields, limits, errors, and rolling upgrades, and
 [Create a Variation with Image Edits](../../use-cases/diffusion/workflows/text-to-image.md#create-a-variation-with-image-edits)
 for a reference-image-plus-prompt example.
 
-### Anthropic (Experimental)
+### Anthropic
+
+The Anthropic Messages API is available by default for chat models.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/v1/messages` | Anthropic Messages API (requires `--enable-anthropic-api`) |
+| `POST` | `/v1/messages` | Anthropic Messages API |
 | `POST` | `/v1/messages/count_tokens` | Token counting for the Anthropic API |
+
+With a V2 unified parser that provides per-call completion evidence, streaming responses release
+completed tool blocks in call order once the identity is available and the arguments form a valid
+JSON object. This lets clients receive a completed call while later calls are still generating.
+V1 parsers, including those selected with `DYN_PARSER_VERSION=1`, retain the finish-reason or
+end-of-stream fallback. Calls whose argument string remains empty wait until end of stream,
+even if the parser reports completion.
 
 Responses from the Messages handlers, including request parsing and validation errors, return
 the assigned request ID in the `request-id` response header. HTTP errors from these handlers
@@ -1185,8 +1317,47 @@ or `on`, case-insensitive.
 
 A frontend that serves text-only models can refuse media before routing. A refused request never reaches a worker, and a streaming client receives the HTTP status instead of a `200` followed by an error event. Readiness checks on the OpenAI endpoints still take precedence.
 
+When `--reject-media` is off, the frontend replaces each image with the text
+`[image omitted]` if the deployment handling the request doesn't accept images.
+A deployment doesn't accept images when its workers, and its prefill and encoder
+workers if it has them, all publish a `supported_input_modalities` list that is
+non-empty and contains only `text`, `audio`, or `video`. If any of them accepts
+images, or doesn't publish a valid list, the image is sent unchanged. Today, only
+TensorRT-LLM workers served through the Dynamo sidecar publish this list; built-in
+vLLM and SGLang workers always receive images.
+
+The decision is made per request, for the deployment the request is routed to.
+If the same model name is served by a text-only deployment and an image-capable
+one, requests routed to the text-only deployment have their images replaced and
+the others don't. Identical requests can therefore be answered with or without
+their images.
+
+<Warning>
+The frontend doesn't tell the client that an image was replaced: the response
+succeeds normally, with no header or response field indicating replacement.
+If clients need to know, enable `--reject-media` so image requests fail with an
+explicit status.
+</Warning>
+
+At debug log level, the frontend records the model name and number of replaced
+images. Image replacement doesn't emit a dedicated metric.
+
+Replacement applies to:
+
+- `/v1/chat/completions`: image URL parts in user and tool messages, including UUID-only references.
+- `/v1/responses`: `input_image` parts in user messages and function-call outputs, including `file_id` references.
+- `/v1/messages`: image blocks, including images inside `tool_result` content.
+
+Surrounding text and message order are unchanged. Replaced images are not downloaded
+or decoded, so an unreachable image URL doesn't cause an error.
+`/v1/messages/count_tokens` counts the original images, so it can report more tokens
+than a text-only deployment uses. Audio and video inputs are not replaced.
+Image-generation endpoints are unchanged.
+To reject images instead of replacing them, enable `--reject-media` below.
+
 <ParamField path="--reject-media" type="boolean" default="false">
-  Refuse media in any message, including earlier turns, before conversion or routing:
+  Refuse media in the original request, including earlier turns, before conversion or
+  deployment selection. Rejection takes precedence over image replacement:
 
   - `/v1/chat/completions`: image, video, and audio URL parts, plus inline `input_audio`.
   - `/v1/responses`: `input_image` parts, including `file_id` references, system/developer messages, assistant history, and function-call outputs. Audio and video input parts are not accepted by the Responses request schema.
@@ -1226,6 +1397,13 @@ All endpoint paths can be overridden via environment variables:
   and `DYN_ADMISSION_CONTROL` are accepted only so older launch commands continue to start.
 
   Environment variable: `DYN_ADMISSION_CONTROL`
+</ParamField>
+
+<ParamField path="--enable-anthropic-api" type="boolean" default="null" deprecated={true}>
+  **Deprecated and ignored.** The Anthropic Messages API is on by default for chat models.
+  Both flag forms and the environment variable have no effect and will be removed in v1.9.
+
+  Environment variable: `DYN_ENABLE_ANTHROPIC_API`
 </ParamField>
 
 ## Related pages

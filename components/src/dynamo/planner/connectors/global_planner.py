@@ -442,14 +442,7 @@ class GlobalPlannerConnector(PlannerConnector):
         sub_component_type: SubComponentType,
         backend: str = "vllm",
     ) -> WorkerInfo:
-        """Resolve per-worker capabilities from the pool's own MDC/DGD.
-
-        Without this, ``resolve_worker_info`` falls through to
-        ``build_worker_info_from_defaults`` which leaves ``context_length``
-        and ``max_kv_tokens`` unset, and load_scaling's easy-mode decisions
-        bail out every tick — so the pool Planner silently sends no
-        ScaleRequests.
-        """
+        """Resolve per-worker capabilities from the pool's own MDC/DGD."""
         local = self._get_local_k8s_connector()
         if local is not None:
             return local.get_worker_info(sub_component_type, backend)

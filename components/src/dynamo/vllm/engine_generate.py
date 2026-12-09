@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
     from vllm.sampling_params import SamplingParams
 
+from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dynamo.llm import HttpError, ModelInput, ModelRuntimeConfig, ModelType, WorkerType
 
@@ -200,6 +201,16 @@ def _image_features(
     )
 
 
+def explicit_generation_max_tokens(
+    model_config: Any, default_sampling_params: dict[str, Any]
+) -> int | None:
+    """vLLM's server ceiling: explicit generation configs, not automatic HF defaults."""
+    if getattr(model_config, "generation_config", "vllm") not in ("auto", "vllm"):
+        return default_sampling_params.get("max_tokens")
+    overrides = getattr(model_config, "override_generation_config", {}) or {}
+    return overrides.get("max_new_tokens")
+
+
 def adapt_engine_generate_request(
     request: dict[str, Any],
     *,
@@ -208,6 +219,7 @@ def adapt_engine_generate_request(
     vllm_config: Any,
     default_sampling_params: dict[str, Any],
     allow_multimodal_features: bool = True,
+    max_output_tokens: int | None = None,
 ) -> EngineGenerateInput | None:
     """Adapt one Rust-frontend TITO envelope at the Python engine boundary."""
     import msgspec
@@ -288,22 +300,19 @@ def adapt_engine_generate_request(
         from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 
         model_config = vllm_config.model_config
-        generation_config = getattr(model_config, "generation_config", "vllm")
-        override_generation_config = (
-            getattr(model_config, "override_generation_config", {}) or {}
-        )
-        override_max_tokens = (
-            default_sampling_params.get("max_tokens")
-            if generation_config not in ("auto", "vllm")
-            else override_generation_config.get("max_new_tokens")
-        )
         sampling_params.max_tokens = get_max_tokens(
             max_model_len=model_config.max_model_len,
             max_tokens=None,
             input_length=len(token_ids),
             default_sampling_params=default_sampling_params,
-            override_max_tokens=override_max_tokens,
+            override_max_tokens=cap_output_tokens(
+                explicit_generation_max_tokens(model_config, default_sampling_params),
+                max_output_tokens,
+            ),
         )
+    sampling_params.max_tokens = cap_output_tokens(
+        sampling_params.max_tokens, max_output_tokens, sampling_params.min_tokens
+    )
     sampling_params.output_kind = RequestOutputKind.DELTA
 
     cache_salt = envelope.get("cache_salt")
