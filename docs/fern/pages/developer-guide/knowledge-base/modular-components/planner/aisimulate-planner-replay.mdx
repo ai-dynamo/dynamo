@@ -6,8 +6,12 @@ sidebar-title: Simulate Planner Decisions (AISimulate)
 subtitle: Replay a trace through the Planner offline to compare topologies, scaling settings, startup delays, and experimental retune
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 `aisimulate predict --stack dynamo` replays a request trace through simulated engines with the
-Dynamo Planner in the loop. Use it to compare aggregated and disaggregated topologies, service-level
+Planner in the loop. Use it to compare aggregated and disaggregated topologies, service-level
 objective (SLO) targets, scaling settings, worker startup delays, and
 [retune](#simulate-retune-experimental) without a cluster. The `dynamo.replay` Python API runs the
 same simulation from a script.
@@ -24,6 +28,44 @@ For the general simulation workflow, see
 [replay CLI reference](../../../../reference/components/dynosim-replay-cli-reference.mdx). For how
 replay feeds the Planner its observations, see the
 [Planner simulation adapter](../../concepts/simulation/dynosim-architecture.md#planner-simulation-adapter).
+
+## Decide what to compare
+
+Use the same request arrivals, prompt and output lengths, model, hardware,
+latency requirements, initial replicas, and maximum GPU budget across each arm.
+Include worker startup delays so a scaling recommendation does not become
+instant capacity in the comparison.
+
+| Comparison arm | What it tells you |
+|---|---|
+| Fixed replicas, retune disabled | The cost and service quality of the static baseline |
+| Autoscaling, retune disabled | The effect of changing capacity as demand changes |
+| Autoscaling with retune | The additional effect of revisiting router and Planner settings |
+
+Use a fixed fleet large enough to be a meaningful service-quality baseline and
+report its size. Keep the autoscaling configuration identical between the last
+two arms except for retune. For the commands and output fields for a paired
+retune comparison, see [Measure the Gain](#measure-the-gain).
+
+Report these outcomes together:
+
+- **Service quality:** the fraction of requests meeting the stated latency
+  limits, observed TTFT and ITL, and request failures.
+- **Capacity cost:** GPU-hours, peak replicas, and time waiting for new workers.
+- **Useful work:** goodput, the work meeting the latency limits, and goodput per
+  GPU. State whether the numerator counts requests or tokens and how GPU use is
+  averaged.
+
+Advisory mode keeps the fleet fixed. Disable it for an arm intended to measure
+simulated scaling. Repeat runs with multiple seeds or traces before drawing a
+general conclusion, and validate selected policies on hardware. Simulation
+rankings compare the tested configurations; they do not establish distance from
+a global optimum or prove that one default works across all workloads.
+
+For a broader comparison against other controllers, use
+[Planner Gym](planner-examples.md#compare-autoscaling-policies-with-planner-gym).
+A policy selected separately for each case should be reported as such; evaluate
+an unchanged default separately when that is the claim.
 
 ## Prerequisites
 
@@ -45,7 +87,7 @@ planner: {policy: enabled}
 ```
 
 `policy` defaults to `disabled`, which replays the deployment with fixed replicas and writes
-`planner: null` to the report. With `enabled`, the Dynamo Planner adapter builds a `PlannerConfig`
+`planner: null` to the report. With `enabled`, the Planner adapter builds a `PlannerConfig`
 from the section and validates it as a live Planner would. Omitted keys take the defaults listed in
 the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx).
 
@@ -925,6 +967,6 @@ Scenario 2 at about 4.5 GB with `max_parallel: 8`.
   also set how the startup router counts cached tokens, which a runtime update does not change.
   A router started with `shared_cache_multiplier` at 0 builds no KV fetch inputs, and a runtime
   update cannot add them. Retune rejects all three and each error says why.
-- **Credit-0 candidates get no KV fetch hints.** A candidate with `overlap_score_credit: 0` is
-  replayed on a fresh router that builds no KV index and so attaches no hints, while the live
-  router keeps its startup index. This matters only for workers that use KVCR.
+- **Retune replays send no KV fetch hints.** Retune requires the builtin default router policy.
+  Neither a candidate replay nor the live router then sends
+  `kv.fetch` hints, so workers that use KVCR pull nothing from peers.

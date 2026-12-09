@@ -7,17 +7,28 @@ import functools
 import json
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
 from typing_extensions import Unpack
 
-from dynamo._core import KvRouterConfig
+from dynamo._core import AisPerfConfig, KvRouterConfig
+from dynamo._core import run_mocker_offline_replay as _run_mocker_offline_replay
 from dynamo._core import (
     run_mocker_synthetic_trace_replay as _run_mocker_synthetic_trace_replay,
 )
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
+from dynamo.common.ais_perf_model import (
+    AIS_OLD_INPUTS_REMOVE_IN,
+    engine_perf_config,
+    normalized_config,
+    router_perf_config,
+    set_timing_model,
+)
+from dynamo.common.configuration.utils import Deprecated
 from dynamo.replay.report import (
     PlannerReplayDetails,
     ReplayReport,
@@ -29,6 +40,9 @@ if TYPE_CHECKING:
     from dynamo.planner.core.types import RetuneInputs, TrafficObservation
 
 _AGENTIC_MODEL_PROJECTION_POLICY = "project_to_configured_target"
+# Set while a retune sweep replays its candidates: the replay or the Planner
+# that runs the sweep already warned about its deprecated inputs.
+_OLD_INPUTS_WARNED: ContextVar[bool] = ContextVar("old_inputs_warned", default=False)
 
 
 def _planner_replay_adapter():
@@ -64,6 +78,8 @@ class _CommonReplayOptions(TypedDict, total=False):
     decode_engine_args: Any
     router_config: Any
     ais_perf_config: Any
+    router_ais_perf_model: Any
+    ais_perf_model: Any
     num_workers: int
     num_prefill_workers: int
     num_decode_workers: int
@@ -88,9 +104,12 @@ class _TraceReplayOptions(_CommonReplayOptions, total=False):
     agentic_lanes: int | None
     agentic_snapshot: dict[str, Any] | None
     agentic_warmup: bool
+    agentic_warmup_policy: Literal["repeated_prefixes", "live_trajectory_v1"] | None
     agentic_profile: dict[str, Any] | None
     execution_model: str | None
     weka_nested_timestamp_basis: Literal["auto", "absolute", "relative"] | None
+    weka_client: Literal["recorded", "agentx"] | None
+    weka_chat_template: dict[str, int] | None
     trace_block_size: int | None
     trace_format: str
     trace_shared_prefix_ratio: float
@@ -117,6 +136,117 @@ def _normalize_trace_files(trace_files):
     if isinstance(trace_files, (str, os.PathLike)):
         return [trace_files]
     return list(trace_files)
+
+
+def _has_ais_load_model(router_config: KvRouterConfig) -> bool:
+    """Return whether the router config selects the AIS prefill load model."""
+    # The object has no attribute for it; its JSON form spells ais as "aic".
+    load_model = json.loads(router_config.to_json())["router_prefill_load_model"]
+    return load_model in ("ais", "aic")
+
+
+def _perf_model_inputs(
+    *,
+    ais_perf_config: Any,
+    router_ais_perf_model: Any,
+    ais_perf_model: Any,
+    router_mode: str,
+    router_config: Any,
+    extra_engine_args: Any,
+    prefill_engine_args: Any,
+    decode_engine_args: Any,
+) -> tuple[Any, Any, Any, Any]:
+    """Return the router perf config object and the three engine args to run with.
+
+    The caller's engine args are not changed. The warning for a deprecated
+    ``ais_perf_config`` names the line that called the caller.
+    """
+    for keyword, value in (
+        ("router_ais_perf_model", router_ais_perf_model),
+        ("ais_perf_model", ais_perf_model),
+    ):
+        if value is not None and not isinstance(
+            value, (str, os.PathLike, Mapping, list, tuple)
+        ):
+            raise ValueError(
+                f"{keyword}= takes a file path, inline JSON, a config or a list of "
+                f"configs, not {type(value).__name__}"
+            )
+    if ais_perf_config is not None and router_ais_perf_model is not None:
+        raise ValueError(
+            "ais_perf_config= cannot be combined with router_ais_perf_model="
+        )
+    disaggregated = prefill_engine_args is not None or decode_engine_args is not None
+    native_config = ais_perf_config
+    # A router config of another type is left to the native replay to reject.
+    ais_load_model = (
+        router_mode == "kv_router"
+        and isinstance(router_config, KvRouterConfig)
+        and _has_ais_load_model(router_config)
+    )
+    if router_ais_perf_model is not None:
+        if router_mode != "kv_router":
+            raise ValueError("router_ais_perf_model= requires router_mode='kv_router'")
+        if router_config is None or (
+            isinstance(router_config, KvRouterConfig) and not ais_load_model
+        ):
+            raise ValueError(
+                "router_ais_perf_model= requires router_config with "
+                "router_prefill_load_model='ais'"
+            )
+        try:
+            router_perf_model = router_perf_config(
+                router_ais_perf_model, "prefill" if disaggregated else "aggregated"
+            )
+        except ValueError as error:
+            # ais_perf_model= can raise the same text, so the error says
+            # which keyword it is about.
+            raise ValueError(f"router_ais_perf_model: {error}") from error
+        native_config = AisPerfConfig(config=router_perf_model)
+    elif ais_perf_config is None and ais_load_model:
+        raise ValueError(
+            "router_prefill_load_model='ais' requires router_ais_perf_model="
+        )
+    if ais_perf_model is not None:
+        engine_args = {
+            "extra_engine_args": extra_engine_args,
+            "prefill_engine_args": prefill_engine_args,
+            "decode_engine_args": decode_engine_args,
+        }
+        roles = (
+            {"prefill": "prefill_engine_args", "decode": "decode_engine_args"}
+            if disaggregated
+            else {"aggregated": "extra_engine_args"}
+        )
+        for role, name in roles.items():
+            # A disaggregated role needs engine.worker_type in its engine
+            # args, so they are not created here: the native check reports
+            # the missing ones.
+            if disaggregated and engine_args[name] is None:
+                continue
+            config = engine_perf_config(ais_perf_model, role)
+            # Only a check: the engine gets the config as resolved, without
+            # the defaults the normalized form adds.
+            normalized_config(config)
+            engine_args[name] = set_timing_model(
+                engine_args[name],
+                config,
+                engine_args_name=name,
+                perf_model_name="ais_perf_model",
+            )
+        extra_engine_args = engine_args["extra_engine_args"]
+        prefill_engine_args = engine_args["prefill_engine_args"]
+        decode_engine_args = engine_args["decode_engine_args"]
+    if ais_perf_config is not None and not _OLD_INPUTS_WARNED.get():
+        Deprecated("router_ais_perf_model=", remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
+            "ais_perf_config=", stacklevel=3
+        )
+    return (
+        native_config,
+        extra_engine_args,
+        prefill_engine_args,
+        decode_engine_args,
+    )
 
 
 def _retune_inputs(
@@ -264,12 +394,48 @@ def _retune_inputs(
     )
 
 
-def _planner_config_arg(planner_config):
-    """Normalize a planner config to the JSON form ``prepare_planner_replay``
-    expects: a dict is json-encoded; a str (path or inline JSON) passes through."""
+def _read_planner_config(planner_config) -> "PlannerConfig":
+    """Read a planner config given as a dict, a file path or inline JSON."""
+    # Imported on first use: ``dynamo.mocker`` imports this module, and the
+    # Planner package needs AISimulate.
+    from dynamo.planner.config.planner_config import PlannerConfig
+
     if isinstance(planner_config, dict):
-        return json.dumps(planner_config)
-    return planner_config
+        planner_config = json.dumps(planner_config)
+    return PlannerConfig.from_config_arg(planner_config)
+
+
+def _warn_old_planner_config(config: "PlannerConfig") -> None:
+    """Warn about a planner config with deprecated ``ais_perf_model`` keys.
+
+    Call it once the planner adapter is built, so no config error follows the
+    warning. The warning names the line that called the public replay function,
+    two frames above ``_run_with_planner``.
+    """
+    if _OLD_INPUTS_WARNED.get():
+        return
+    # Imported on first use: ``dynamo.mocker`` imports this module, and the
+    # Planner package needs AISimulate.
+    from dynamo.planner.config.planner_config import (
+        AIS_PERF_MODEL_NEW_FORM,
+        ais_perf_model_old_form_names,
+    )
+
+    old = ais_perf_model_old_form_names(config.ais_perf_model)
+    if old:
+        Deprecated(AIS_PERF_MODEL_NEW_FORM, remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
+            old, stacklevel=4
+        )
+
+
+@contextmanager
+def _old_inputs_already_warned() -> Iterator[None]:
+    """Replay without the warnings for a deprecated planner config or keyword."""
+    token = _OLD_INPUTS_WARNED.set(True)
+    try:
+        yield
+    finally:
+        _OLD_INPUTS_WARNED.reset(token)
 
 
 def _materialize_offline_report(
@@ -296,6 +462,46 @@ def _materialize_offline_report(
         planner=planner,
         telemetry=telemetry,
     )
+
+
+def _run_with_planner(
+    run: Callable[[Any], Any],
+    *,
+    planner_config,
+    extra_engine_args,
+    prefill_engine_args,
+    decode_engine_args,
+    performance_model_metadata,
+    benchmark_granularity,
+    capture_planner_details,
+    retune_inputs_factory=None,
+    warmup_observations=None,
+    execution_model=None,
+):
+    """Run an offline replay that a Planner scales and return its report.
+
+    ``run`` takes the scaling policy and returns the native report.
+    """
+    parsed_planner_config = _read_planner_config(planner_config)
+    adapter_scope = _planner_replay_adapter()(
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+        planner_config_arg=parsed_planner_config,
+        performance_model_metadata=performance_model_metadata,
+        benchmark_granularity=benchmark_granularity,
+        capture_details=capture_planner_details,
+        retune_inputs_factory=retune_inputs_factory,
+        warmup_observations=warmup_observations,
+    )
+    with adapter_scope as adapter:
+        _warn_old_planner_config(parsed_planner_config)
+        native = run(adapter)
+        return _materialize_offline_report(
+            native,
+            planner=adapter.finalize(native.lifecycle_operations),
+            execution_model=execution_model,
+        )
 
 
 def _normalize_execution_model(
@@ -357,6 +563,122 @@ def _telemetry_kwargs(options: TelemetryOptions | None) -> dict[str, Any]:
     }
 
 
+def run_traffic_replay(
+    traffic: Mapping[str, Any],
+    *,
+    extra_engine_args=None,
+    prefill_engine_args=None,
+    decode_engine_args=None,
+    router_config: KvRouterConfig | None = None,
+    ais_perf_config: AisPerfConfig | None = None,
+    num_workers: int = 1,
+    num_prefill_workers: int = 1,
+    num_decode_workers: int = 1,
+    router_mode: Literal["round_robin", "kv_router"] = "round_robin",
+    conversation_affinity: dict[str, Any] | None = None,
+    report_jsonl_path: str | os.PathLike[str] | None = None,
+    model_name: str | None = None,
+    sla_ttft_ms: float | None = None,
+    sla_itl_ms: float | None = None,
+    sla_e2e_ms: float | None = None,
+    planner_config=None,
+    performance_model_metadata: dict[str, Any] | None = None,
+    benchmark_granularity: int = 8,
+    capture_per_request: bool = False,
+    capture_planner_details: bool = True,
+    telemetry_options: TelemetryOptions | None = None,
+    kv_event_lag_ms: float | None = None,
+    planner_warmup_observations: "Sequence[TrafficObservation] | None" = None,
+    deterministic: bool = False,
+) -> ReplayReport:
+    """Replay offline the workload AISim's traffic builder makes from ``traffic``.
+
+    ``traffic`` is the payload AISim's engine stack sends to that builder
+    (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
+    same requests. The traffic carries its cap on the requests in flight and
+    its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
+    workers' KV capacity.
+
+    ``ais_perf_config`` is the router's resolved perf config, and the engine
+    args already carry their timing model: :func:`run_trace_replay` documents
+    the keywords that resolve to them, and the remaining arguments.
+    """
+    native_kwargs = {
+        "extra_engine_args": extra_engine_args,
+        "prefill_engine_args": prefill_engine_args,
+        "decode_engine_args": decode_engine_args,
+        "router_config": router_config,
+        "ais_perf_config": ais_perf_config,
+        "num_workers": num_workers,
+        "num_prefill_workers": num_prefill_workers,
+        "num_decode_workers": num_decode_workers,
+        "router_mode": router_mode,
+        "conversation_affinity": conversation_affinity,
+        "report_jsonl_path": report_jsonl_path,
+        "model_name": model_name,
+        "sla_ttft_ms": sla_ttft_ms,
+        "sla_itl_ms": sla_itl_ms,
+        "sla_e2e_ms": sla_e2e_ms,
+        "capture_per_request": capture_per_request,
+        "capture_planner_details": capture_planner_details,
+        "kv_event_lag_ms": kv_event_lag_ms,
+        "deterministic": deterministic,
+        **_telemetry_kwargs(telemetry_options),
+    }
+    execution_model = traffic.get("execution_model")
+    if planner_config is None:
+        if planner_warmup_observations:
+            raise ValueError("planner_warmup_observations requires a planner_config")
+        native = _run_mocker_offline_replay(traffic, **native_kwargs)
+        return _materialize_offline_report(
+            native, planner=None, execution_model=execution_model
+        )
+    if conversation_affinity is not None:
+        raise ValueError(
+            "conversation_affinity requires fixed workers, without a Planner"
+        )
+    retune_inputs_factory = None
+    if traffic.get("source_type") == "trace":
+        retune_inputs_factory = functools.partial(
+            _retune_inputs,
+            trace_files=traffic.get("trace_paths")
+            or ([traffic["trace_path"]] if "trace_path" in traffic else []),
+            trace_format=traffic.get("trace_format", "mooncake"),
+            replay_concurrency=traffic.get("replay_concurrency"),
+            agentic_lanes=traffic.get("agentic_lanes"),
+            agentic_snapshot=traffic.get("agentic_snapshot"),
+            agentic_warmup=traffic.get("agentic_warmup", False),
+            agentic_profile=traffic.get("agentic_profile"),
+            max_sim_time_ms=traffic.get("max_sim_time_ms"),
+            extra_engine_args=extra_engine_args,
+            prefill_engine_args=prefill_engine_args,
+            decode_engine_args=decode_engine_args,
+            router_mode=router_mode,
+            router_config=router_config,
+            ais_perf_config=ais_perf_config,
+            performance_model_metadata=performance_model_metadata,
+            model_name=model_name,
+            kv_event_lag_ms=kv_event_lag_ms,
+            benchmark_granularity=benchmark_granularity,
+            arrival_speedup_ratio=traffic.get("arrival_speedup_ratio", 1.0),
+        )
+    return _run_with_planner(
+        lambda adapter: _run_mocker_offline_replay(
+            traffic, **native_kwargs, scaling_policy=adapter
+        ),
+        planner_config=planner_config,
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+        performance_model_metadata=performance_model_metadata,
+        benchmark_granularity=benchmark_granularity,
+        capture_planner_details=capture_planner_details,
+        retune_inputs_factory=retune_inputs_factory,
+        warmup_observations=planner_warmup_observations,
+        execution_model=execution_model,
+    )
+
+
 @overload
 def run_trace_replay(
     trace_files,
@@ -395,6 +717,8 @@ def run_trace_replay(
     decode_engine_args=None,
     router_config=None,
     ais_perf_config=None,
+    router_ais_perf_model=None,
+    ais_perf_model=None,
     num_workers=1,
     num_prefill_workers=1,
     num_decode_workers=1,
@@ -402,6 +726,7 @@ def run_trace_replay(
     agentic_lanes=None,
     agentic_snapshot=None,
     agentic_warmup=False,
+    agentic_warmup_policy=None,
     agentic_profile=None,
     conversation_affinity=None,
     replay_mode="offline",
@@ -424,6 +749,8 @@ def run_trace_replay(
     capture_planner_details=True,
     execution_model=None,
     weka_nested_timestamp_basis=None,
+    weka_client=None,
+    weka_chat_template=None,
     telemetry_options=None,
     kv_event_lag_ms=None,
     # Internal: a retune sweep's inner planner is warmed with the history it
@@ -439,7 +766,10 @@ def run_trace_replay(
     ``wall_time_ms`` and derived throughput measure Rust runtime construction
     and execution. Planner creation and bootstrap happen before that boundary.
     ``weka_nested_timestamp_basis`` overrides Weka nested timestamp interpretation;
-    omitting it retains AISimulate's automatic selection.
+    omitting it retains AISimulate's automatic selection. ``weka_client`` and
+    ``weka_chat_template`` are AISimulate's Weka import options and need
+    ``trace_format='weka'``. Omitting them keeps the recorded client and the
+    trace's own token counts.
 
     ``kv_event_lag_ms`` delays the KV cache events (blocks stored and removed)
     the router's indexer observes by that much simulated time. Prefill and
@@ -447,9 +777,9 @@ def run_trace_replay(
     on the response path. ``None`` or ``0`` keeps synchronous updates. Offline
     KV-router replay only.
 
-    ``agentic_snapshot``, ``agentic_warmup`` and ``agentic_profile`` use AISimulate
-    workload controls on the existing offline trace path. Native validation owns
-    their schemas and lifecycle constraints.
+    ``agentic_snapshot``, ``agentic_warmup``, ``agentic_warmup_policy`` and
+    ``agentic_profile`` use AISimulate workload controls on the existing offline
+    trace path. Native validation owns their schemas and lifecycle constraints.
 
     ``conversation_affinity`` enables native hard binding for AgentX conversations:
     ``{"mode": "session" | "sibling_group", "ttl_seconds": 300}``. It requires
@@ -463,6 +793,25 @@ def run_trace_replay(
     persistence overhead. JSONL output is opened lazily on the first sample.
     If a later write fails, replay fails; completed prior lines remain, and the
     failing final line may be partial.
+
+    ``ais_perf_model`` gives the engines an AIS perf model and
+    ``router_ais_perf_model`` gives the KV router the one its ``ais`` prefill
+    load model reads. Each takes a file path, inline JSON, one config or a
+    list of configs with one ``worker_type`` each. ``ais_perf_model`` sets
+    ``engine.timing_model`` for every role the replay runs: ``prefill`` and
+    ``decode`` when prefill or decode engine args are given, ``aggregated``
+    otherwise. It creates aggregated engine args when none are given and is an
+    error with engine args that already write ``engine.timing_model``. For a
+    disaggregated replay pass both ``prefill_engine_args`` and
+    ``decode_engine_args``: neither is created.
+    ``router_ais_perf_model`` requires ``router_mode="kv_router"`` and a
+    ``router_config`` with ``router_prefill_load_model="ais"``, and a KV
+    router with that load model requires ``router_ais_perf_model``; it reads
+    the ``prefill`` entry of a disaggregated replay and the ``aggregated``
+    entry otherwise. ``ais_perf_config`` is deprecated: use
+    ``router_ais_perf_model``. A ``planner_config`` that writes
+    ``ais_perf_model`` with ``roles`` or ``dataset_profiles`` is deprecated
+    too and warns once.
     """
     if isinstance(agentic_lanes, bool) or (
         agentic_lanes is not None and not isinstance(agentic_lanes, int)
@@ -477,8 +826,29 @@ def run_trace_replay(
             )
         if trace_format != "weka":
             raise ValueError("weka_nested_timestamp_basis requires trace_format='weka'")
+    for name, value in (
+        ("weka_client", weka_client),
+        ("weka_chat_template", weka_chat_template),
+    ):
+        if value is not None and trace_format != "weka":
+            raise ValueError(f"{name} requires trace_format='weka'")
     execution_model = _normalize_execution_model(trace_format, execution_model)
     trace_files = _normalize_trace_files(trace_files)
+    (
+        ais_perf_config,
+        extra_engine_args,
+        prefill_engine_args,
+        decode_engine_args,
+    ) = _perf_model_inputs(
+        ais_perf_config=ais_perf_config,
+        router_ais_perf_model=router_ais_perf_model,
+        ais_perf_model=ais_perf_model,
+        router_mode=router_mode,
+        router_config=router_config,
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+    )
     replay_kwargs = {
         "extra_engine_args": extra_engine_args,
         "prefill_engine_args": prefill_engine_args,
@@ -492,6 +862,7 @@ def run_trace_replay(
         "agentic_lanes": agentic_lanes,
         "agentic_snapshot": agentic_snapshot,
         "agentic_warmup": agentic_warmup,
+        "agentic_warmup_policy": agentic_warmup_policy,
         "agentic_profile": agentic_profile,
         "conversation_affinity": conversation_affinity,
         "replay_mode": replay_mode,
@@ -506,6 +877,8 @@ def run_trace_replay(
         "model_name": model_name,
         "execution_model": execution_model,
         "weka_nested_timestamp_basis": weka_nested_timestamp_basis,
+        "weka_client": weka_client,
+        "weka_chat_template": weka_chat_template,
         "sla_ttft_ms": sla_ttft_ms,
         "sla_itl_ms": sla_itl_ms,
         "sla_e2e_ms": sla_e2e_ms,
@@ -564,28 +937,21 @@ def run_trace_replay(
             benchmark_granularity=benchmark_granularity,
             arrival_speedup_ratio=arrival_speedup_ratio,
         )
-        adapter_scope = _planner_replay_adapter()(
+        return _run_with_planner(
+            lambda adapter: _run_mocker_trace_replay(
+                trace_files, **replay_kwargs, scaling_policy=adapter
+            ),
+            planner_config=planner_config,
             extra_engine_args=extra_engine_args,
             prefill_engine_args=prefill_engine_args,
             decode_engine_args=decode_engine_args,
-            planner_config_arg=_planner_config_arg(planner_config),
             performance_model_metadata=performance_model_metadata,
             benchmark_granularity=benchmark_granularity,
-            capture_details=capture_planner_details,
+            capture_planner_details=capture_planner_details,
             retune_inputs_factory=retune_inputs_factory,
             warmup_observations=_planner_warmup_observations,
+            execution_model=execution_model,
         )
-        with adapter_scope as adapter:
-            native = _run_mocker_trace_replay(
-                trace_files,
-                **replay_kwargs,
-                scaling_policy=adapter,
-            )
-            return _materialize_offline_report(
-                native,
-                planner=adapter.finalize(native.lifecycle_operations),
-                execution_model=execution_model,
-            )
     result = _run_mocker_trace_replay(
         trace_files,
         **replay_kwargs,
@@ -648,6 +1014,8 @@ def run_synthetic_trace_replay(
     decode_engine_args=None,
     router_config=None,
     ais_perf_config=None,
+    router_ais_perf_model=None,
+    ais_perf_model=None,
     num_workers=1,
     num_prefill_workers=1,
     num_decode_workers=1,
@@ -687,7 +1055,26 @@ def run_synthetic_trace_replay(
     randomly even at router temperature zero. A fixed arrival seed therefore
     does not guarantee identical routing, prefix reuse, or latency across runs,
     including offline replay.
+
+    ``ais_perf_model``, ``router_ais_perf_model``, the deprecated
+    ``ais_perf_config`` and the warning for a deprecated ``planner_config``
+    work as in :func:`run_trace_replay`.
     """
+    (
+        ais_perf_config,
+        extra_engine_args,
+        prefill_engine_args,
+        decode_engine_args,
+    ) = _perf_model_inputs(
+        ais_perf_config=ais_perf_config,
+        router_ais_perf_model=router_ais_perf_model,
+        ais_perf_model=ais_perf_model,
+        router_mode=router_mode,
+        router_config=router_config,
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+    )
     replay_kwargs = {
         "extra_engine_args": extra_engine_args,
         "prefill_engine_args": prefill_engine_args,
@@ -725,27 +1112,22 @@ def run_synthetic_trace_replay(
             raise ValueError(
                 "planner_config replay only supports replay_mode='offline'"
             )
-        adapter_scope = _planner_replay_adapter()(
-            extra_engine_args=extra_engine_args,
-            prefill_engine_args=prefill_engine_args,
-            decode_engine_args=decode_engine_args,
-            planner_config_arg=_planner_config_arg(planner_config),
-            performance_model_metadata=performance_model_metadata,
-            benchmark_granularity=benchmark_granularity,
-            capture_details=capture_planner_details,
-        )
-        with adapter_scope as adapter:
-            native = _run_mocker_synthetic_trace_replay(
+        return _run_with_planner(
+            lambda adapter: _run_mocker_synthetic_trace_replay(
                 input_tokens,
                 output_tokens,
                 request_count,
                 **replay_kwargs,
                 scaling_policy=adapter,
-            )
-            return _materialize_offline_report(
-                native,
-                planner=adapter.finalize(native.lifecycle_operations),
-            )
+            ),
+            planner_config=planner_config,
+            extra_engine_args=extra_engine_args,
+            prefill_engine_args=prefill_engine_args,
+            decode_engine_args=decode_engine_args,
+            performance_model_metadata=performance_model_metadata,
+            benchmark_granularity=benchmark_granularity,
+            capture_planner_details=capture_planner_details,
+        )
     result = _run_mocker_synthetic_trace_replay(
         input_tokens,
         output_tokens,

@@ -102,7 +102,7 @@ storage/events plane 负责缓存状态可见性和移动：
 - Planner 计算 prefill/decode 目标。
 - Connector layer 将目标应用到运行时资源。
 
-Planner 支持基于吞吐量和基于负载的策略。请参阅 [Planner 设计](modular-components/planner/planner-design.md)。
+Planner 支持基于吞吐量和基于负载的策略。请参阅 [Planner 设计](../../../../../pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md)。
 
 ### Resilience Loop
 
@@ -165,7 +165,7 @@ NIXL 通过优化跨异构内存的 worker 间传输行为，降低分布式服�
 
 - [Architecture](../../../../../pages/developer-guide/knowledge-base/concepts/system-architecture/architecture.md)
 - [Router Design](../../../../../pages/developer-guide/knowledge-base/modular-components/router/router-design.md)
-- [Planner 设计](modular-components/planner/planner-design.md)
+- [Planner 设计](../../../../../pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md)
 - [Simulation](../../../../../pages/developer-guide/knowledge-base/concepts/simulation/dynosim-architecture.md)
 - [Fault Tolerance](../../../../../pages/kubernetes/fault-tolerance/introduction.md)
 - [多节点编排](../../../../../pages/kubernetes/installation/multinode-orchestration.md)

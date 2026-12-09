@@ -11,6 +11,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from dynamo.common.utils.output_modalities import RequestType, parse_request_type
 from dynamo.health_check import HEALTH_CHECK_KEY, load_health_check_from_env
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.vllm.omni.request_validation import output_modalities_for_request
 
 
 def build_omni_health_check_payload(output_modalities: list[str]) -> dict[str, Any]:
@@ -29,7 +30,9 @@ def build_omni_health_check_payload(output_modalities: list[str]) -> dict[str, A
     payload = {**(payload or {}), HEALTH_CHECK_KEY: True}
     if len(payload) > 1:
         try:
-            _, request_type = parse_request_type(payload, output_modalities)
+            _, request_type = parse_request_type(
+                payload, output_modalities_for_request(payload, output_modalities)
+            )
             if request_type == RequestType.CHAT_COMPLETION:
                 messages = ChatCompletionRequest.model_validate(payload).messages
                 content = next(

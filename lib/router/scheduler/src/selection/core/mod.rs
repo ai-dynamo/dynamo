@@ -52,7 +52,6 @@ use dynamo_slot_tracker::{
 };
 use dynamo_worker_selection::SharedCacheHits;
 use dynamo_worker_selection::WorkerInputs;
-use dynamo_worker_selection::{LoraWorkerFilter, narrow_allowed_worker_ids_by_lora};
 
 mod hint;
 mod operation;
@@ -76,10 +75,11 @@ use super::ingress::{KvEventIngress, LocalIndexIngress};
 use super::input::{PromptView, TrackingHashInput};
 use super::pending::{PendingKvCopy, PendingSelection, SelectionCache, SelectionCacheConfig};
 use super::types::{
-    ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse, PotentialLoadsRequest,
-    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
-    SelectResponse, SelectionWorkerConfig, SelectionWorkerLoad, WorkerCatalogRecord,
-    WorkerLifecycle, WorkerPatchRequest, WorkerRequest,
+    ModelLoadInspection, ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse,
+    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
+    SelectAndReserveRequest, SelectRequest, SelectResponse, SelectionWorkerConfig,
+    SelectionWorkerLoad, WorkerCatalogRecord, WorkerLifecycle, WorkerLoadInspection,
+    WorkerPatchRequest, WorkerRequest,
 };
 use crate::replication::AffinityBindingEvent;
 use crate::types::WorkerSelectionPolicyFactory;
@@ -181,7 +181,6 @@ impl SelectionEntry {
 pub struct SelectionHost {
     pub load: HostLoad,
     pub cache: HostCache,
-    pub eligibility: HostEligibility,
     pub telemetry: HostTelemetry,
     pub replication: HostReplication,
     pub hints: HostHints,
@@ -229,14 +228,6 @@ impl Default for KvIndexSource {
     fn default() -> Self {
         Self::Owned(Arc::new(LocalIndexIngress))
     }
-}
-
-/// Host-owned narrowing of the candidate set.
-#[derive(Clone, Default)]
-pub struct HostEligibility {
-    /// Narrows candidates to the workers that can serve the request's LoRA
-    /// adapter, strictly within the caller's `allowed_worker_ids`.
-    pub lora_worker_filter: Option<Arc<dyn LoraWorkerFilter>>,
 }
 
 /// Scheduler state the host consumes.

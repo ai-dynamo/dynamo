@@ -130,6 +130,14 @@ Each line uses the shared gzip JSONL envelope:
 the writer started. The nested `fpm` object is the canonical payload. A `counter_id` gap can result
 from sampling, local queue pressure, an upstream ZMQ drop, a crash, or node loss.
 
+A payload can also carry `iteration_id`, the engine's number for the iteration that the payload
+reports. A publisher sets it only when the data-parallel ranks of a worker step together: payloads
+with the same `iteration_id` from the ranks of one worker belong to the same iteration, and the id
+rises with each iteration and never repeats, so a counter that starts again cannot be used as it
+is. TensorRT-LLM workers set it on completed passes. Heartbeats omit it or set it to `null`. So do
+publishers whose ranks step on their own, even when each rank counts its steps, because a consumer
+reads equal ids as one iteration.
+
 ## Consuming the Raw FPM Stream
 
 `_FpmPublisherThread` publishes each `ForwardPassMetrics` message on a ZMQ `PUB` socket as a three-frame multipart (`self._pub.send_multipart((topic, seq_bytes, payload), flags=zmq.NOBLOCK)`) with an empty topic frame (`topic = b""`), an 8-byte big-endian sequence number (`seq_bytes = seq.to_bytes(8, "big")`), and the payload last. The payload is MessagePack, not the JSON used by the trace schema above: `msgspec.msgpack.Encoder().encode(...)` on the same `ForwardPassMetrics` struct from `dynamo.common.forward_pass_metrics`. Subscribe with an empty topic filter to receive every message: ZMQ `SUB` topic matching is a byte-prefix match against the first frame, and an empty filter matches unconditionally.

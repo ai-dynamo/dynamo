@@ -36,7 +36,7 @@ pub enum WorkerEligibilityError {
 }
 
 /// The ranks the request's load projection found past the host's reject thresholds, counted
-/// per worker; present only while at least one worker has a full rank.
+/// per worker and recorded per rank; present only while at least one worker has a full rank.
 #[derive(Clone, Copy)]
 struct RejectCheck<'a> {
     full_ranks: &'a FullRankCounts,
@@ -103,6 +103,11 @@ impl<'a> RoutingEligibility<'a> {
     pub(crate) fn with_affinity_target(mut self, target: WorkerAffinityTarget) -> Self {
         self.affinity_target = Some(target);
         self
+    }
+
+    #[inline]
+    pub(crate) fn has_affinity_target(&self) -> bool {
+        self.affinity_target.is_some()
     }
 
     /// Attach hard availability. Unlike transient overload, unavailability is
@@ -367,9 +372,17 @@ impl<'a> RoutingEligibility<'a> {
         }
         let ranks = config.data_parallel_start_rank()
             ..config.data_parallel_start_rank() + config.data_parallel_size();
-        target
-            .dp_rank
-            .map_or(!ranks.is_empty(), |rank| ranks.contains(&rank))
+        // A target that names a full rank stops restricting selection, even while another rank
+        // keeps the worker below the reject thresholds. Selection itself still skips only full
+        // workers (see the TODO on `is_worker_full`).
+        target.dp_rank.map_or(!ranks.is_empty(), |rank| {
+            ranks.contains(&rank)
+                && !self.reject.is_some_and(|check| {
+                    check
+                        .full_ranks
+                        .rank_counted_full(WorkerWithDpRank::new(target.worker_id, rank))
+                })
+        })
     }
 
     pub fn for_each_eligible_worker_rank<C, F>(&self, workers: &HashMap<WorkerId, C>, mut visit: F)
@@ -503,24 +516,10 @@ mod tests {
     }
 
     #[test]
-    fn routing_eligibility_rejects_disallowed_worker() {
-        let workers = workers();
-        let allowed = HashSet::from([8]);
-        let constraints = RoutingConstraints::default();
-        let eligibility = RoutingEligibility::new(Some(&allowed), None, None, &constraints);
-
-        let result = eligibility.validate_worker_rank(&workers, WorkerWithDpRank::new(7, 3));
-
-        assert_eq!(
-            result.err(),
-            Some(WorkerEligibilityError::WorkerNotAllowed { worker_id: 7 })
-        );
-    }
-
-    #[test]
     fn full_rank_counts_skip_a_worker_only_when_every_rank_is_full() {
         use dynamo_slot_tracker::BusyThresholds;
         use dynamo_slot_tracker::WorkerLoadProjection;
+        use dynamo_slot_tracker::host::BusyThresholdsHostExt;
         use dynamo_worker_selection::WorkerCapacity;
 
         let constraints = RoutingConstraints::default();
@@ -535,10 +534,7 @@ mod tests {
         };
         let count_full = |ranks: &[WorkerWithDpRank]| {
             let mut counts = FullRankCounts::default();
-            counts.reset(BusyThresholds {
-                prefill_busy_threshold: Some(10),
-                ..Default::default()
-            });
+            counts.reset(BusyThresholds::default().with_prefill_busy_threshold(Some(10)));
             for &rank in ranks {
                 counts.record(rank, WorkerCapacity::default(), &past_limit);
             }

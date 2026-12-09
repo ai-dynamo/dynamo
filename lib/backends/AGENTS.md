@@ -1,0 +1,24 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Backend crates: Agent Guide
+
+Each engine crate here holds what Dynamo knows about one engine: the engine that talks to it, and its `/generate` format when it has one. `common/` is the shared worker runtime every engine is hosted in, not an engine crate.
+
+| Path | Crate | Contents |
+|------|-------|----------|
+| `common/` | `dynamo-backend-common` | The `LLMEngine` contract, `Worker`, and the worker-side services (admission gate, first token, KV publisher). Its own rules are in [`common/AGENTS.md`](common/AGENTS.md); the rules below apply to the engine crates only. |
+| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, the factory a direct-mode frontend builds it with (`direct`), and SGLang's `/generate` format |
+| `vllm/` | `dynamo-vllm` | `VllmEngine` for vLLM's native gRPC server, and vLLM's `/generate` format |
+| `trtllm/` | `dynamo-trtllm` | `TrtllmEngine` for TensorRT-LLM's OpenEngine gRPC server, and `TrtllmNode` for a multi-node engine's leader and followers |
+| `lpx/` | `dynamo-lpx` | `LpxEngine` for the LPX engines' OpenEngine gRPC servers |
+| `robot-policy/` | `dynamo-robot-policy` | Experimental. `Policy`, an `ActionEngine` over a pool of gRPC policy schedulers (`robotics.scheduler.v1.PolicyScheduler`), the factory a direct-mode frontend builds it with (`direct_pool`), and its OpenPI frame translation |
+| `triton/` | `dynamo-triton` | Engines for NVIDIA Triton Inference Server's KServe v2 gRPC and HTTP APIs: `TritonModelEngine` for tensor models, and the classify and embeddings engines |
+
+In an engine crate, the engine is the code that translates between Dynamo and the engine's native API: discovery, transport, and request and response conversion. The sidecar crate in `lib/sidecar/<engine>` holds the command line and the launcher, and hosts the engine in a Dynamo worker.
+
+- **Engine changes go here, not in the sidecar crate.** A caller builds the engine with `connect(options)`. A new engine setting is a field of the crate's options type. Its sidecar flag goes in `lib/sidecar/<engine>/src/args.rs`, and `engine_options()` maps it.
+- **Follow the sidecar guide.** [`lib/sidecar/AGENTS.md`](../sidecar/AGENTS.md) has the rules for engine code and for unit, integration and end-to-end tests. Integration tests stay in `lib/sidecar/testkit/tests/`.
+- **Of the shared crates, depend on `dynamo-backend-common` only: no `clap`, no `dynamo-sidecar-common`, no engine's sidecar crate (`dynamo-<engine>-sidecar`).** The engine connection (endpoints, gRPC channel pool, gRPC status mapping, `Struct` <-> JSON) is `dynamo_backend_common::transport`. The options are typed so that a caller other than the sidecar, such as the frontend in direct mode, can build the engine.

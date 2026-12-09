@@ -389,25 +389,33 @@ async def test_tensor_registration_preserves_distinct_source_path(temp_file_stor
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_external_audio_registration_skips_model_assets(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("model_type", "card_type", "skip_assets"),
+    [(ModelType.Audios, "Audios", True), (ModelType.Actions, "Actions", False)],
+)
+async def test_external_registration_skips_model_assets(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_type: ModelType,
+    card_type: str,
+    skip_assets: bool,
 ):
     monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     rt = _runtime()
     try:
-        ep = rt.endpoint("test.audio.generate")
+        ep = rt.endpoint("test.external.generate")
         await ep.register_endpoint_instance()
 
-        model_name = "external/audio-proxy"
+        model_name = "external/proxy"
         await register_model(
             ModelInput.Text,
-            ModelType.Audios,
+            model_type,
             ep,
             model_name,
             worker_type=WorkerType.Aggregated,
-            model_aliases=["tts-alias"],
-            skip_model_assets=True,
+            model_aliases=["proxy-alias"],
+            skip_model_assets=skip_assets,
         )
 
         model_card_files = tmp_path.glob("v1/mdc/**/*")
@@ -417,9 +425,26 @@ async def test_external_audio_registration_skips_model_assets(
         assert len(cards) == 1
         card = cards[0]["card_json"]
         assert card["display_name"] == model_name
-        assert card["model_type"] == "Audios"
+        assert card["model_type"] == card_type
         assert card["model_info"] is None
-        assert card["aliases"] == ["tts-alias"]
+        assert card["aliases"] == ["proxy-alias"]
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_action_registration_rejects_token_input(temp_file_store):
+    rt = _runtime()
+    try:
+        with pytest.raises(ValueError, match=r"Actions requires ModelInput\.Text"):
+            await register_model(
+                ModelInput.Tokens,
+                ModelType.Chat | ModelType.Actions,
+                rt.endpoint("test.policy.generate"),
+                "policy",
+                worker_type=WorkerType.Aggregated,
+            )
     finally:
         rt.shutdown()
 

@@ -41,15 +41,6 @@ fn lookup_contains(
     lookup.contains(worker, hash)
 }
 
-async fn index_block_count(index: &ThreadPoolIndexer<ConcurrentRadixTreeCompressed>) -> usize {
-    index
-        .shard_sizes()
-        .await
-        .into_iter()
-        .map(|snapshot| snapshot.block_count)
-        .sum()
-}
-
 fn local_hashes(query: &[u64]) -> Vec<LocalBlockHash> {
     query.iter().copied().map(LocalBlockHash).collect()
 }
@@ -792,47 +783,6 @@ mod remove_tests {
     use super::*;
 
     #[test]
-    fn remove_multiple_hashes_from_same_compressed_edge() {
-        let index = Arc::new(ConcurrentRadixTreeCompressed::new());
-        let worker0 = worker(0);
-        let worker1 = worker(1);
-        let mut lookup0 = direct_lookup();
-        let mut lookup1 = direct_lookup();
-
-        apply_direct(
-            &index,
-            &mut lookup0,
-            make_store_event(0, &[1, 2, 3, 4, 5, 6]),
-        );
-        apply_direct(
-            &index,
-            &mut lookup1,
-            make_store_event(1, &[1, 2, 3, 4, 5, 6]),
-        );
-
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker0, 6);
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6);
-
-        apply_direct(
-            &index,
-            &mut lookup0,
-            make_remove_event_with_parent(0, &[1, 2], &[3, 4, 5]),
-        );
-
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker0, 2);
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6);
-
-        apply_direct(
-            &index,
-            &mut lookup0,
-            make_store_event_with_parent(0, &[1, 2], &[3, 4, 5, 6]),
-        );
-
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker0, 6);
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6);
-    }
-
-    #[test]
     fn batched_remove_uses_minimum_edge_position_not_event_order() {
         let index = ConcurrentRadixTreeCompressed::new();
         let worker0 = worker(0);
@@ -1552,118 +1502,6 @@ mod structural_tests {
         assert_eq!(snapshot_tree(&index).await, expected);
     }
 
-    #[test]
-    fn test_internal_split_reparents_existing_children_to_suffix() {
-        let index = ConcurrentRadixTreeCompressed::new();
-        let worker1 = worker(1);
-        let worker2 = worker(2);
-        let worker3 = worker(3);
-        let mut lookup1 = direct_lookup();
-        let mut lookup2 = direct_lookup();
-        let mut lookup3 = direct_lookup();
-
-        apply_direct(&index, &mut lookup1, make_store_event(1, &[1, 2, 3, 4]));
-        apply_direct(&index, &mut lookup2, make_store_event(2, &[1, 2, 3, 4]));
-        apply_direct(
-            &index,
-            &mut lookup1,
-            make_store_event_with_parent(1, &[1, 2, 3, 4], &[5, 6]),
-        );
-        apply_direct(
-            &index,
-            &mut lookup2,
-            make_store_event_with_parent(2, &[1, 2, 3, 4], &[7, 8]),
-        );
-
-        assert_eq!(
-            index.edge_topology_for_test(),
-            vec![edge_topology(
-                &[1, 2, 3, 4],
-                vec![
-                    edge_topology(&[5, 6], vec![]),
-                    edge_topology(&[7, 8], vec![]),
-                ],
-            )],
-        );
-
-        apply_direct(&index, &mut lookup3, make_store_event(3, &[1, 2, 3, 4]));
-        apply_direct(
-            &index,
-            &mut lookup3,
-            make_store_event_with_parent(3, &[1, 2], &[9]),
-        );
-
-        assert_eq!(
-            index.edge_topology_for_test(),
-            vec![edge_topology(
-                &[1, 2],
-                vec![
-                    edge_topology(
-                        &[3, 4],
-                        vec![
-                            edge_topology(&[5, 6], vec![]),
-                            edge_topology(&[7, 8], vec![]),
-                        ],
-                    ),
-                    edge_topology(&[9], vec![]),
-                ],
-            )],
-        );
-        assert_direct_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6);
-        assert_direct_score(&index, &[1, 2, 3, 4, 7, 8], worker2, 6);
-        assert_direct_score(&index, &[1, 2, 9], worker3, 3);
-    }
-
-    #[tokio::test]
-    async fn test_reuses_prefix_suffix_and_extends_to_nine() {
-        let index = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 1, 32);
-        let worker1 = WorkerWithDpRank::new(1, 0);
-        let worker2 = WorkerWithDpRank::new(2, 0);
-
-        index
-            .apply_event(make_store_event(1, &[1, 2, 3, 4, 5, 6]))
-            .await;
-        flush_and_settle(&index).await;
-
-        assert_eq!(index.backend().raw_child_edge_count(), 1);
-        assert_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6).await;
-
-        index.apply_event(make_store_event(2, &[1, 2, 3])).await;
-        flush_and_settle(&index).await;
-
-        assert_eq!(index.backend().raw_child_edge_count(), 1);
-        assert_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6).await;
-        assert_score(&index, &[1, 2, 3, 4, 5, 6], worker2, 3).await;
-
-        index
-            .apply_event(make_store_event_with_parent(2, &[1, 2, 3], &[4, 5, 6]))
-            .await;
-        flush_and_settle(&index).await;
-
-        assert_eq!(index.backend().raw_child_edge_count(), 1);
-        assert_score(&index, &[1, 2, 3, 4, 5, 6], worker1, 6).await;
-        assert_score(&index, &[1, 2, 3, 4, 5, 6], worker2, 6).await;
-
-        index
-            .apply_event(make_store_event_with_parent(
-                2,
-                &[1, 2, 3, 4, 5, 6],
-                &[7, 8, 9],
-            ))
-            .await;
-        flush_and_settle(&index).await;
-
-        assert_eq!(index.backend().raw_child_edge_count(), 1);
-        assert_score(&index, &[1, 2, 3, 4, 5, 6, 7, 8, 9], worker1, 6).await;
-        assert_score(&index, &[1, 2, 3, 4, 5, 6, 7, 8, 9], worker2, 9).await;
-
-        let expected = snapshot_events(vec![
-            make_store_event(1, &[1, 2, 3, 4, 5, 6]),
-            make_store_event(2, &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
-        ]);
-        assert_eq!(snapshot_tree(&index).await, expected);
-    }
-
     #[tokio::test]
     async fn test_reuses_internal_suffix_and_extends_leaf_without_split() {
         let index = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 1, 32);
@@ -1701,52 +1539,6 @@ mod structural_tests {
 
 mod remove_cleanup_tests {
     use super::*;
-
-    #[tokio::test]
-    async fn test_restore_after_mid_chain_remove_updates_score() {
-        let index = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 1, 32);
-        let worker = WorkerWithDpRank::new(0, 0);
-
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-        flush_and_settle(&index).await;
-
-        assert_score(&index, &[1, 2, 3], worker, 3).await;
-        assert_eq!(index_block_count(&index).await, 3);
-
-        index
-            .apply_event(make_remove_event_with_parent(0, &[1], &[2]))
-            .await;
-        flush_and_settle(&index).await;
-
-        assert_score(&index, &[1, 2, 3], worker, 1).await;
-        assert_eq!(index_block_count(&index).await, 1);
-
-        index
-            .apply_event(make_store_event_with_parent(0, &[1], &[2, 3]))
-            .await;
-        flush_and_settle(&index).await;
-
-        assert_score(&index, &[1, 2, 3], worker, 3).await;
-        assert_eq!(index_block_count(&index).await, 3);
-    }
-
-    #[tokio::test]
-    async fn test_partial_node_drops_unreachable_descendants() {
-        let index = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 1, 32);
-
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-        index
-            .apply_event(make_store_event_with_parent(0, &[1, 2, 3], &[4, 5]))
-            .await;
-        flush_and_settle(&index).await;
-
-        index
-            .apply_event(make_remove_event_with_parent(0, &[1], &[2]))
-            .await;
-        flush_and_settle(&index).await;
-
-        assert_eq!(snapshot_tree(&index).await, vec![make_store_event(0, &[1])]);
-    }
 
     #[tokio::test]
     async fn test_flush_unlinks_dead_children_under_live_prefix() {

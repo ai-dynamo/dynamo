@@ -22,7 +22,10 @@ from dynamo.common.model_taints import MODEL_TAINT_ROUTE, register_model_taint_r
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dynamo.common.utils.input_params import InputParamManager
-from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structural_tag import (
+    serialize_structural_tag,
+    validate_structural_tag_backend,
+)
 from dynamo.llm import (
     HttpError,
     KvEventPublisher,
@@ -561,6 +564,8 @@ class BaseWorkerHandler(
     - Disaggregated serving support
     """
 
+    max_output_tokens: int | None = None
+
     def __init__(
         self,
         engine: sgl.Engine,
@@ -584,6 +589,7 @@ class BaseWorkerHandler(
         # LLM-specific initialization
         self.engine = engine
         self.config = config
+        self.max_output_tokens = config.dynamo_args.max_output_tokens
         self.generate_endpoint = generate_endpoint
         self.publisher = publisher
         self.shutdown_event = shutdown_event
@@ -1196,13 +1202,33 @@ class BaseWorkerHandler(
 
         grammar = guided_decoding.get("grammar")
         if grammar is not None:
-            return {"ebnf": grammar}
+            sampling_params = {"ebnf": grammar}
+            if guided_decoding.get("ebnf_full_assistant") is True:
+                sampling_params["ebnf_full_assistant"] = True
+            return sampling_params
 
         structural_tag = guided_decoding.get("structural_tag")
         if structural_tag is not None:
             return {"structural_tag": serialize_structural_tag(structural_tag)}
 
         return {}
+
+    def _validate_structural_tag_backend(self, sampling_params: Dict[str, Any]) -> None:
+        structural_tag = sampling_params.get("structural_tag")
+        if structural_tag is None:
+            return
+
+        backend = self.config.server_args.grammar_backend
+        # SGLang can register custom grammar backends. Leave their capabilities
+        # to the engine and reject only known incompatibilities here.
+        if backend in ("llguidance", "outlines", "none"):
+            validate_structural_tag_backend(
+                structural_tag,
+                backend,
+                backend_label="SGLang grammar backend",
+                supported_backends=("xgrammar",),
+                legacy_backend="llguidance",
+            )
 
     @staticmethod
     def _generate_bootstrap_room() -> int:

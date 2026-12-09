@@ -20,26 +20,41 @@ futures = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# `tonic-v14`: the PD scenario reads vLLM's prost 0.14 handoff as JSON.
-dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
-dynamo-backend-common = { workspace = true, features = ["testing"] }
+# The SGLang, vLLM, TensorRT-LLM and LPX fixtures parse the sidecars' command lines.
+clap = { version = "4", features = ["derive", "env"] }
+# `tonic-v14`: the fixtures read the engines' prost 0.14 `Struct` payloads as JSON.
+dynamo-backend-common = { workspace = true, features = ["testing", "tonic-v14"] }
+dynamo-sidecar-common = { workspace = true }
 dynamo-mocker = { workspace = true }
 dynamo-vllm-mocker = { path = "../../mocker/servers/vllm" }
 dynamo-sglang-mocker = { path = "../../mocker/servers/sglang" }
+dynamo-vllm = { workspace = true }
 dynamo-vllm-sidecar = { path = "../vllm" }
+dynamo-sglang = { workspace = true }
 dynamo-sglang-sidecar = { path = "../sglang" }
+dynamo-trtllm = { workspace = true }
 dynamo-trtllm-sidecar = { path = "../trtllm" }
 # Also plays an LPX engine, which speaks the same OpenEngine contract.
 dynamo-trtllm-mocker = { path = "../../mocker/servers/trtllm" }
+dynamo-lpx = { workspace = true }
 dynamo-lpx-sidecar = { path = "../lpx" }
 tokio-stream = { workspace = true, features = ["net"] }
-tonic = { workspace = true }
-tonic-health = { workspace = true }
 tonic-v14 = { workspace = true }
 tonic-health-v14 = { workspace = true }
 serde_json = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-llm = { workspace = true }
+dynamo-discovery = { workspace = true }
+dynamo-router-host = { workspace = true }
+dynamo-preprocessor = { workspace = true }
+dynamo-state-sync = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
+# The SGLang KV-event test shares `lib/mocker/servers/tests/common/mod.rs` with the vLLM Mocker.
+dynamo-kv-events = { workspace = true }
+dynamo-kv-hashing = { workspace = true }
+dynamo-kv-indexer = { workspace = true }
+dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio-util = { workspace = true }
 libc = { workspace = true }

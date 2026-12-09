@@ -28,6 +28,10 @@ spec:
                         - /bin/sh
                         - -c
                       env:
+                        - name: DYNAMO_LEADER_ADDRESS
+                          value: $(LWS_LEADER_ADDRESS)
+                        - name: DYNAMO_RANK
+                          value: $(LWS_WORKER_INDEX)
                         - name: DYN_COMPONENT
                           value: decode
                         - name: DYN_DISCOVERY_BACKEND
@@ -136,6 +140,10 @@ spec:
                         - /bin/sh
                         - -c
                       env:
+                        - name: DYNAMO_LEADER_ADDRESS
+                          value: $(LWS_LEADER_ADDRESS)
+                        - name: DYNAMO_RANK
+                          value: $(LWS_WORKER_INDEX)
                         - name: DYN_COMPONENT
                           value: decode
                         - name: DYN_DISCOVERY_BACKEND

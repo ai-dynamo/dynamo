@@ -444,6 +444,12 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
+        // Streams that fail together on one instance each report it. Only the first report
+        // changes the routable set. The others would rebuild the snapshot and wake every
+        // watcher with the same set.
+        if !self.snapshot.load().routable_id_set.contains(&instance_id) {
+            return;
+        }
         self.update(|current| current.report_instance_down(instance_id), true);
     }
 
@@ -1540,7 +1546,7 @@ mod tests {
         let endpoint = component.endpoint("test_endpoint".to_string());
 
         // Use a short reconcile interval for faster tests
-        let client = Client::with_reconcile_interval(endpoint, TEST_RECONCILE_INTERVAL)
+        let client = Client::with_reconcile_interval(endpoint.clone(), TEST_RECONCILE_INTERVAL)
             .await
             .unwrap();
 
@@ -1567,6 +1573,29 @@ mod tests {
             client.instance_ids_avail().is_empty(),
             "After reconciliation, instance_avail should match instance_source"
         );
+
+        // An inhibited replica still present in discovery becomes selectable on the next
+        // tick without a fresh registration or a membership update. A direct-mode policy
+        // pool relies on this: it is one instance, registered once, and the router
+        // inhibits it after a session fails to open.
+        let worker_id = drt.connection_id();
+        let mut available = client.instance_avail_watcher();
+        endpoint.register_endpoint_instance().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            available
+                .wait_for(|ids| ids.contains(&worker_id))
+                .await
+                .unwrap();
+            client.report_instance_down(worker_id);
+            assert!(!client.instance_ids_free().contains(&worker_id));
+            available
+                .wait_for(|ids| ids.contains(&worker_id))
+                .await
+                .unwrap();
+            assert!(client.instance_ids_free().contains(&worker_id));
+        })
+        .await
+        .expect("a still-discovered worker should return to routing");
 
         rt.shutdown();
     }
@@ -1668,6 +1697,17 @@ mod tests {
 
         state.report_instance_down(2);
         assert!(Arc::ptr_eq(&before, &state.overloaded_ids().unwrap()));
+    }
+
+    #[test]
+    fn reporting_an_instance_that_is_already_down_publishes_nothing() {
+        let (state, mut available) = RoutingInstancesState::new(vec![1, 2, 3]);
+        state.report_instance_down(2);
+        assert_eq!(*available.borrow_and_update(), vec![1, 3]);
+
+        // As when the other streams on that instance fail together with the first.
+        state.report_instance_down(2);
+        assert!(!available.has_changed().unwrap());
     }
 
     #[test]
