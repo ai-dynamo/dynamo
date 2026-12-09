@@ -23,10 +23,12 @@ EXCLUDED_DIRS = (
     "deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade",
     "lib/runtime/examples",
 )
-# Paths that root-context images still need.
+# Files that root-context images still need. The profiler imports
+# deploy.utils.dynamo_deployment.
 KEPT = (
     "deploy/operator/Dockerfile",
-    "deploy/utils",
+    "deploy/utils/__init__.py",
+    "deploy/utils/dynamo_deployment.py",
     "lib/bindings/python/Cargo.lock",
 )
 
@@ -41,26 +43,29 @@ def _go_manifests_under_deploy() -> list[str]:
 
 
 def test_dockerignore_excludes_uncompiled_sources() -> None:
-    dockerignore = REPO_ROOT / ".dockerignore"
-    if dockerignore.exists():
-        # Source checkout: the rules exist, and no rule names a kept path.
+    if (REPO_ROOT / ".git").exists():
+        # Source checkout: the rules exist, and no rule names a kept file or
+        # one of its folders.
         rules = {
             line.strip()
-            for line in dockerignore.read_text().splitlines()
+            for line in (REPO_ROOT / ".dockerignore").read_text().splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         }
         expected = {"deploy/**/go.mod", "deploy/**/go.sum"}
         expected |= {f"{path}/" for path in EXCLUDED_DIRS}
         assert expected <= rules
         for path in KEPT:
-            assert path not in rules and f"{path}/" not in rules
+            names = [path, *(str(parent) for parent in Path(path).parents)]
+            for name in names:
+                if name != ".":
+                    assert name not in rules and f"{name}/" not in rules
         return
 
-    # Image built from the root context: .dockerignore excludes itself, so
-    # check the files that Docker copied. A later negation or a broader
-    # pattern changes this result.
-    missing = [path for path in KEPT if not (REPO_ROOT / path).exists()]
-    assert not missing, f"Kept paths are missing from the build context: {missing}"
+    # Copy of the root build context: the root .dockerignore excludes .git,
+    # so check the files that Docker copied. A later negation, a broader
+    # pattern, or a copied .dockerignore does not change this check.
+    missing = [path for path in KEPT if not (REPO_ROOT / path).is_file()]
+    assert not missing, f"Kept files are missing from the build context: {missing}"
     present = [path for path in EXCLUDED_DIRS if (REPO_ROOT / path).exists()]
     assert not present, f"Excluded folders reached the build context: {present}"
     manifests = _go_manifests_under_deploy()
