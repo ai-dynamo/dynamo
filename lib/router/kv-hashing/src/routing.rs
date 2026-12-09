@@ -132,6 +132,9 @@ fn for_each_block_hash_for_seq_with_seed(
 
     let stride = kv_block_size as usize;
     let window_size = stride + options.lookahead();
+    if tokens.len() < window_size {
+        return;
+    }
     let mut bytes = Vec::with_capacity(window_size * std::mem::size_of::<u32>());
     let mut mm_hashes = Vec::new();
     let mut block_idx = 0;

@@ -68,6 +68,7 @@ def test_spec_decode_runtime_data_uses_vllm_speculative_config():
     }
 
 
+@pytest.mark.router
 @pytest.mark.parametrize(
     ("vllm_config", "lookahead_tokens", "enable_eagle"),
     [
