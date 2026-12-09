@@ -646,6 +646,8 @@ pub(super) struct RequestGuard {
     observability: RequestObservability,
     output_blocks: OutputBlockTracker,
     approximate_lru: Option<ApproximateRequestLease>,
+    materialize_to_approximate_lru: bool,
+    wants_classifier_output_hashes: bool,
     output_hashes: Option<CanonicalOutputTracker>,
     record_itl_at_completion: bool,
     prefill_marked: bool,
@@ -693,13 +695,14 @@ impl RequestGuard {
             )),
         });
         let approximate_lru = cleanup.approximate_lru.clone();
+        let materialize_to_approximate_lru = approximate_lru.is_some();
         let wants_classifier_output_hashes =
             cleanup.request_lifecycle.as_ref().is_some_and(|lifecycle| {
                 lifecycle
                     .required_request_inputs()
                     .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
             });
-        let output_hashes = (approximate_lru.is_some() || wants_classifier_output_hashes)
+        let output_hashes = (materialize_to_approximate_lru || wants_classifier_output_hashes)
             .then(|| CanonicalOutputTracker::new(request, block_size as u32, chooser.is_eagle()));
         let mut output_blocks = OutputBlockTracker::new(
             track_output_blocks,
@@ -718,6 +721,8 @@ impl RequestGuard {
             observability: RequestObservability::new(request.tracker.clone(), request_metrics),
             output_blocks,
             approximate_lru,
+            materialize_to_approximate_lru,
+            wants_classifier_output_hashes,
             output_hashes,
             record_itl_at_completion: false,
             prefill_marked: false,
@@ -752,6 +757,8 @@ impl RequestGuard {
             // when the request completes rather than observing every streamed token.
             output_blocks: OutputBlockTracker::new(false, request.token_ids.len(), 1, None),
             approximate_lru: None,
+            materialize_to_approximate_lru: false,
+            wants_classifier_output_hashes: false,
             output_hashes: None,
             record_itl_at_completion: true,
             prefill_marked: false,
@@ -836,15 +843,8 @@ impl RequestGuard {
         };
         let mode = lease.acquire(hashes, private_blocks).await?;
         if mode != ApproximateAcquireMode::Lru {
-            let keep_for_classifier =
-                self.cleanup
-                    .request_lifecycle_mut()
-                    .is_some_and(|lifecycle| {
-                        lifecycle
-                            .required_request_inputs()
-                            .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
-                    });
-            if !keep_for_classifier {
+            self.materialize_to_approximate_lru = false;
+            if !self.wants_classifier_output_hashes {
                 self.output_hashes = None;
                 return Ok(());
             }
@@ -931,6 +931,14 @@ impl RequestGuard {
     }
 
     fn materialize_output_hashes(&mut self, item: &Annotated<LLMEngineOutput>) {
+        let should_materialize_lru = self.materialize_to_approximate_lru
+            && self
+                .cleanup
+                .lifecycle()
+                .is_some_and(RequestAttemptLease::is_active);
+        if !self.wants_classifier_output_hashes && !should_materialize_lru {
+            return;
+        }
         let Some(data) = item.data.as_ref() else {
             return;
         };
@@ -941,17 +949,15 @@ impl RequestGuard {
         let Some(materialized) = output_hashes.observe(branch_index, &data.token_ids) else {
             return;
         };
-        if branch_index == 0
+        if self.wants_classifier_output_hashes
+            && branch_index == 0
             && let Some(lifecycle) = self.cleanup.request_lifecycle_mut()
         {
             lifecycle.observe_output_sequence_hashes(
                 materialized.blocks.iter().map(|block| block.sequence_hash),
             );
         }
-        if self
-            .cleanup
-            .lifecycle()
-            .is_some_and(RequestAttemptLease::is_active)
+        if should_materialize_lru
             && let Some(lease) = self.approximate_lru.as_ref()
             && let Err(error) = lease.materialize(
                 materialized.parent_hash,

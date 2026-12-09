@@ -33,6 +33,7 @@ fn gate_allows(
             true
         }
         DispatchDecision::Hold { until } => {
+            queued.gate_backend_priority.set(None);
             // A deadline that already passed arms nothing: re-arming it would wake the actor
             // again at once while the gate still holds.
             if let Some(until) = until.filter(|until| *until > Instant::now()) {
