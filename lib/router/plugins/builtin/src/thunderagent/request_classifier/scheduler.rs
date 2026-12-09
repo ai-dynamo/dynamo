@@ -503,6 +503,25 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> bool {
+        self.on_event_with_options(event, capacities, now, true)
+    }
+
+    pub(crate) fn on_event_without_greedy_resume(
+        &mut self,
+        event: ClassifyEvent,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+    ) -> bool {
+        self.on_event_with_options(event, capacities, now, false)
+    }
+
+    fn on_event_with_options(
+        &mut self,
+        event: ClassifyEvent,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
+    ) -> bool {
         let changed = match event {
             ClassifyEvent::Sent { request_id, worker }
                 if self
@@ -528,7 +547,7 @@ impl State {
         if !changed {
             return false;
         }
-        self.reconcile(capacities, now);
+        self.reconcile_with_options(capacities, now, allow_greedy_resume);
         true
     }
 
@@ -549,11 +568,24 @@ impl State {
     /// whether any program changed. Per-rank charges are maintained by every program change,
     /// so this visits only the paused programs and the programs of ranks over their threshold.
     fn reconcile(&mut self, capacities: &WorkerCapacitySnapshot, now: Instant) -> bool {
+        self.reconcile_with_options(capacities, now, true)
+    }
+
+    fn reconcile_with_options(
+        &mut self,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
+    ) -> bool {
         debug_assert_eq!(self.normal_usage, self.recomputed_normal_usage());
         let expired = self.expire_retained_programs(now);
         let cleared = self.clear_removed_workers(capacities);
         let mut usage = self.normal_usage.clone();
-        let resumed = self.greedy_resume(capacities, &mut usage);
+        let resumed = if allow_greedy_resume {
+            self.greedy_resume(capacities, &mut usage)
+        } else {
+            false
+        };
         let paused = self.pause_until_safe(capacities, &mut usage);
         expired || cleared || resumed || paused
     }
@@ -1171,11 +1203,15 @@ impl State {
     }
 
     fn expire_retained_programs(&mut self, now: Instant) -> bool {
+        !self.expire_retained_programs_list(now).is_empty()
+    }
+
+    pub(crate) fn expire_retained_programs_list(&mut self, now: Instant) -> Vec<String> {
         if self
             .next_retention_expiry
             .is_none_or(|deadline| now < deadline)
         {
-            return false;
+            return Vec::new();
         }
 
         let mut expired = Vec::new();
@@ -1199,7 +1235,7 @@ impl State {
         for session_id in &expired {
             self.remove_program(session_id);
         }
-        !expired.is_empty()
+        expired
     }
 
     fn schedule_retention_expiry(&mut self, session_id: &str, now: Instant) {

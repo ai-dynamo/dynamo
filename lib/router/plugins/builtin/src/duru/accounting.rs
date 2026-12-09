@@ -124,6 +124,49 @@ impl LiveU {
         let u = e / lookahead;
         u.is_finite().then_some(u)
     }
+
+    /// Earliest instant at which `root`'s effective score will reach `alpha` if active counts
+    /// and capacity stay unchanged, or `None` if `root` is not accruing entitlement or already
+    /// meets `alpha`.
+    pub fn next_alpha_crossing(
+        &self,
+        root: &str,
+        lookahead_secs: Option<f64>,
+        alpha: f64,
+        now: Instant,
+    ) -> Option<Instant> {
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return None;
+        }
+        let count = self.root_active.get(root).copied().unwrap_or(0);
+        if count == 0 {
+            return None;
+        }
+        let active_roots = self.root_active.values().filter(|&&c| c > 0).count();
+        if active_roots == 0 {
+            return None;
+        }
+        let rate = (count as f64).min(self.capacity / active_roots as f64);
+        if !rate.is_finite() || rate <= 0.0 {
+            return None;
+        }
+        let denom = self
+            .work
+            .get(root)
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .or(lookahead_secs)?;
+        let e = self.entitlement.get(root).copied().unwrap_or(0.0);
+        let needed_e = alpha * denom;
+        if e >= needed_e {
+            return None;
+        }
+        let dt_secs = (needed_e - e) / rate;
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return None;
+        }
+        now.checked_add(std::time::Duration::from_secs_f64(dt_secs.min(86_400.0)))
+    }
 }
 
 /// Pure Duru ordering and alpha-exception helpers.

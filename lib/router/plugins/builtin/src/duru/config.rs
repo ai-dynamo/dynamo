@@ -35,9 +35,10 @@ pub struct DuruConfig {
     /// Fallback standalone decode cost in milliseconds per generated token when no
     /// calibration table is configured.
     pub fallback_decode_ms_per_step: f64,
-    /// Lowercase agent-header name carrying the multi-agent root identifier. Falls back to
+    /// Optional lowercase captured agent-header name (e.g. `x-codex-thread-id`) carrying the
+    /// multi-agent root identifier. When `None` (the default), falls back to
     /// `SessionContext::parent_session_id`, then `SessionContext::session_id`.
-    pub root_header: String,
+    pub root_header: Option<String>,
     /// Optional multiplier to project a root's `U` score onto `backend_priority`.
     pub backend_priority_scale: Option<f64>,
     /// Inclusive lower bound for quantized `backend_priority` values.
@@ -57,7 +58,7 @@ impl Default for DuruConfig {
             capacity_override: None,
             fallback_prefill_ms_per_token: 0.05,
             fallback_decode_ms_per_step: 15.0,
-            root_header: "x-duru-root-id".to_owned(),
+            root_header: None,
             backend_priority_scale: None,
             backend_priority_min: 0,
             backend_priority_max: 1_000_000,
