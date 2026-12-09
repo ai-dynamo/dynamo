@@ -1956,6 +1956,7 @@ class WorkerFactory:
                 default_chat_template_kwargs=apply_default_thinking_mode_to_template_kwargs(
                     {}, config.dyn_default_thinking_mode
                 ),
+                output_token_limit=config.max_output_tokens,
             )
         if "realtime" in supported_tasks:
             handlers["transcription"] = RealtimeTranscriptionHandler.from_engine(
@@ -2297,7 +2298,9 @@ class WorkerFactory:
         # applies here too: vLLM's default ``http`` connector fetches any URL.
         # Set it before the engine starts, since vLLM can cache env reads.
         os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
-        import dynamo.common.multimodal.media_connector  # noqa: F401
+        from dynamo.common.multimodal.media_connector import (
+            configure_vllm_media_connector,
+        )
 
         (
             engine_client,
@@ -2306,6 +2309,7 @@ class WorkerFactory:
             engine_cleanup_resource,
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
+        configure_vllm_media_connector(vllm_config.model_config)
 
         handler = EmbeddingWorkerHandler(
             runtime=runtime,

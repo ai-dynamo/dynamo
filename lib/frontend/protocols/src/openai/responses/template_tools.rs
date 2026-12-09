@@ -3,6 +3,7 @@
 
 //! Native template metadata and custom/client-search protocol adaptation.
 
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_protocols::types::responses::CustomToolParamFormat;
 
 use super::super::tools::custom_input_or_raw;
@@ -356,7 +357,7 @@ impl NvCreateChatCompletionRequest {
     /// caller-supplied namespace and leaf names independently so the ordinary
     /// Chat Completions name rules remain unchanged.
     pub(crate) fn validate_responses_tool_definitions(&self) -> anyhow::Result<()> {
-        use crate::openai::validate::validate_tools;
+        use crate::openai::validate::{validate_tool_definition_conflicts, validate_tools};
         let Some(context) = &self.responses_tools else {
             return validate_tools(&self.inner.tools.as_deref());
         };
@@ -388,7 +389,11 @@ impl NvCreateChatCompletionRequest {
             }
             definitions.extend(convert_template_tools(std::slice::from_ref(tool), false)?);
         }
-        validate_tools(&Some(definitions.as_slice()))
+        validate_tools(&Some(definitions.as_slice()))?;
+        validate_tool_definition_conflicts(
+            self.inner.tools.as_deref().unwrap_or_default(),
+            self.inner.tool_choice.as_ref(),
+        )
     }
 
     /// Phase replay is a model capability, independent of namespace rendering.
@@ -485,11 +490,11 @@ impl NvCreateChatCompletionRequest {
     /// configured parsers opt into phase replay; metadata stays off worker wires.
     pub fn python_chat_processor_request_json(
         &self,
-        runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        parsers: ConfiguredParsers<'_>,
     ) -> Result<serde_json::Value, serde_json::Error> {
         let mut value = serde_json::to_value(self)?;
         if let Some(history) = self
-            .python_positional_tool_history(runtime_config)
+            .python_positional_tool_history(parsers)
             .map_err(serde::ser::Error::custom)?
         {
             value["positional_tool_history"] = serde_json::to_value(history)?;
@@ -501,7 +506,7 @@ impl NvCreateChatCompletionRequest {
                 // switch engine names, selected choice and history as one view.
                 let mut native = self.clone();
                 native.normalize_responses_history_phases(
-                    runtime_config.preserves_response_message_phases(),
+                    parsers.preserves_response_message_phases(),
                 );
                 native
                     .normalize_responses_tools(true)
@@ -509,10 +514,7 @@ impl NvCreateChatCompletionRequest {
                 let native = serde_json::to_value(native)?;
                 // Match the production Rust preprocessor's Spark-only policy.
                 // Other families retain the full native catalog for named choices.
-                let render_named_tool_eagerly = dynamo_model_card::parser_family::configured_family(
-                    runtime_config.tool_call_parser.as_deref(),
-                    runtime_config.reasoning_parser.as_deref(),
-                ) == Some("muse_spark");
+                let render_named_tool_eagerly = parsers.family() == Some("muse_spark");
                 value["responses_native_tools"] = serde_json::json!({
                     "render_named_tool_eagerly": render_named_tool_eagerly,
                     "template_tools": template_tools,
@@ -521,7 +523,7 @@ impl NvCreateChatCompletionRequest {
                     "messages": native["messages"],
                 });
             }
-            let history = if runtime_config.preserves_response_message_phases() {
+            let history = if parsers.preserves_response_message_phases() {
                 context.phase_history.as_ref()
             } else {
                 None

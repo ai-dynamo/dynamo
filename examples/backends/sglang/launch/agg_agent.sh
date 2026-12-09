@@ -58,8 +58,7 @@ echo "Request trace segments: ${DYN_REQUEST_TRACE_FILE_PATH:-/tmp/dynamo-request
 
 # Frontend with KV routing
 python3 -m dynamo.frontend \
-  --router-mode kv \
-  --enable-anthropic-api &
+  --router-mode kv &
 
 # Use priority-based radix eviction for agent requests.
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \

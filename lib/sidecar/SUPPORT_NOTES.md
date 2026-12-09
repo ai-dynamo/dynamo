@@ -14,6 +14,8 @@ Check the versions in your deployment.
 
 The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
+The sidecar forwards the router's KV hint to aggregated and prefill requests. The vLLM gRPC API carries each hint action's payload as a `google.protobuf.Struct`, whose numbers are doubles. A 64-bit block hash in `kv.fetch` is an example of an integer above 2^53. If a payload holds such an integer, the sidecar drops that action with a warning. The request runs without the action.
+
 Runtime weight updates require the engine to report support for weight updates. Sleep and wake controls require engine support for sleep mode. Configure speculative decoding in the native engine. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
 
 If an output stream closes early without an error, the sidecar treats the closure as a protocol error. Request migration does not retry this error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
@@ -53,7 +55,7 @@ See the [shared operational limits](#operational-limits) for migration rules, ob
 
 ## Direct mode
 
-In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Direct mode supports SGLang's Rust server only, and adds these limits:
+In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Of the engines with a sidecar, direct mode supports SGLang's Rust server only, and adds the limits below. It also serves the experimental `policy-scheduler` backend, which has no sidecar; the [frontend configuration reference](../../docs/fern/pages/reference/components/frontend-configuration.mdx#direct-engine-mode) describes it.
 
 - The frontend subscribes to each engine's ZMQ KV-event publisher itself. When an engine reports a publisher on a loopback address and its `--engine-url` names a host that is neither a loopback nor an unspecified address (`0.0.0.0`, `[::]`), the frontend subscribes at the `--engine-url` host, on the publisher's port. So for an engine on another host, bind the publisher on an address that port is reachable at from the frontend, such as `tcp://*:PORT`. A publisher bound on `tcp://127.0.0.1:PORT` is reached only when its engine is listed by a loopback or unspecified address (`0.0.0.0`, `[::]`) or a Unix socket: an engine on the frontend's own host that is listed by its routable address has the publisher looked for at that address, where it does not listen. A publisher on `ipc://` is reached only when the frontend is on the engine's host.
 - The frontend subscribes to every topic on a publisher's socket, not only the engine's topic.

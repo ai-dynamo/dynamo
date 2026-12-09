@@ -2,10 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Planner Configuration (PlannerConfig)
-subtitle: Field reference for the PlannerConfig JSON/YAML object consumed by the Dynamo Planner service.
+subtitle: Field reference for the PlannerConfig JSON/YAML object consumed by the Planner service.
 ---
 
-`PlannerConfig` is the configuration object for the Dynamo Planner. The Planner service parses it with [Pydantic](https://docs.pydantic.dev/), so every field, type, default, and constraint on this page comes from the [`PlannerConfig` model](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/config/planner_config.py). For the deployment workflow and scaling-mode concepts, see the [Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md); for the autoscaler overview, see the [Planner overview](../../developer-guide/knowledge-base/modular-components/planner/overview.md).
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
+`PlannerConfig` is the configuration object for the Planner. The Planner service parses it with [Pydantic](https://docs.pydantic.dev/), so every field, type, default, and constraint on this page comes from the [`PlannerConfig` model](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/config/planner_config.py). For where each setting fits in the deployment workflow, see [Configure Planner](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md); for the autoscaler overview, see the [Planner overview](../../developer-guide/knowledge-base/modular-components/planner/overview.md).
 
 ## How the config is loaded
 
@@ -700,7 +704,7 @@ are reported by the operation's `state`, `error`, and `error_type` fields.
 
 ## Scheduling and plugin pipeline
 
-The Planner runs the builtin plugin pipeline by default. `scheduling` controls pipeline cadence; `plugin_registration` controls how plugins register, authenticate, and communicate. For the pipeline model, see the [Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#scheduling--plugin-pipeline).
+The Planner runs the builtin plugin pipeline by default. `scheduling` controls pipeline cadence; `plugin_registration` controls how plugins register, authenticate, and communicate. For the pipeline model, see [Runtime Pipeline](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#runtime-pipeline).
 
 <ParamField path="scheduling" type="SchedulingConfig">
   Plugin-pipeline scheduling. Rejects unknown fields.
@@ -758,7 +762,7 @@ The Planner runs the builtin plugin pipeline by default. `scheduling` controls p
       Allow plaintext `grpc://` plugin endpoints. Required to use any `grpc://` endpoint; mTLS support is not yet shipped.
     </ParamField>
     <ParamField path="request_timeout_seconds" type="number" default="5.0">
-      Per-RPC timeout applied to every plugin call. Replay does not apply it to in-process plugins: a replayed tick runs to completion, however long it takes on the host. Must be greater than 0.
+      Per-RPC timeout applied to every plugin call. A plugin that exceeds it raises `PluginTimeoutError`; the stage continues with the remaining plugins. Replay does not apply it to in-process plugins: a replayed tick runs to completion, however long it takes on the host. Must be greater than 0.
     </ParamField>
     <ParamField path="keepalive_time_ms" type="integer" default="30000">
       gRPC keepalive time, in milliseconds.
@@ -1216,11 +1220,11 @@ The Planner enforces these cross-field rules at startup and rejects a config tha
 ## Related pages
 
 <CardGroup cols={2}>
-  <Card title="Planner Guide" icon="book" href="../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md">
-    Deployment workflow, scaling modes, and profiler integration.
+  <Card title="Configure Planner" icon="book" href="../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md">
+    Scaling settings, performance models, and periodic retune.
   </Card>
   <Card title="Planner Overview" icon="circle-info" href="../../developer-guide/knowledge-base/modular-components/planner/overview.md">
-    Why LLM inference needs a different autoscaler.
+    What Planner changes, its capabilities, and current limitations.
   </Card>
   <Card title="Simulate Planner Decisions with AISimulate" icon="flask" href="../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx">
     Replay a trace through the Planner offline, including retune.

@@ -3,10 +3,11 @@
 
 use std::collections::HashSet;
 
+use crate::AdmittedBooking;
 use anyhow::Result;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
-use dynamo_scheduler::host::{BookingHandle, RoutingConstraints};
+use dynamo_scheduler::host::RoutingConstraints;
 
 use super::{PrefillError, PrefillRouter};
 
@@ -20,7 +21,7 @@ use super::{PrefillError, PrefillRouter};
 pub struct PrefillReservation {
     worker: WorkerWithDpRank,
     dp_rank: Option<u32>,
-    booking: Option<BookingHandle>,
+    booking: Option<AdmittedBooking>,
 }
 
 impl PrefillReservation {

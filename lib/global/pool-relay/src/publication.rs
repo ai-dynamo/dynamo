@@ -9,9 +9,9 @@ mod hub;
 mod source;
 mod stream;
 
-pub use codec::{PublicationFrame, PublicationFrameKind};
-pub use source::{PublicationError, PublicationErrorKind, RelayPublicationSource};
-pub use stream::PoolPublicationStream;
+pub(crate) use codec::{PublicationFrame, PublicationFrameKind};
+pub(crate) use source::{PublicationError, PublicationErrorKind, RelayPublicationSource};
+pub(crate) use stream::PoolPublicationStream;
 
 pub(super) use cbi1::MAX_BUCKET_COUNT;
 pub(super) use hub::{
