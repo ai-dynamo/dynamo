@@ -220,9 +220,11 @@ pub(super) fn convert_recurrent_event(
             session_id,
             ..
         } => {
-            // The join of the recurrent groups keeps the hashes whose
-            // checkpoint became complete, and leaves none in a store that
-            // repeated a hash: checked once there, not again here.
+            // The normalizer filters a store that repeats a hash, has no
+            // block geometry, or completes no checkpoint, so none of them
+            // reaches this point through it and a repeat is not checked
+            // again. A caller that converts a store with nothing to name
+            // gets a no-op that keeps its event id.
             if block_size == 0 || block_hashes.is_empty() {
                 return Some(PlacementEvent::new(
                     Placement::local_worker(worker.worker_id, worker.dp_rank, tier),
