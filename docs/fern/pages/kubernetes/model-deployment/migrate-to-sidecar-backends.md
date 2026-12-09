@@ -41,11 +41,11 @@ Engine commands, with gRPC on port 30001:
 
 | Engine | `main` command |
 |---|---|
-| vLLM | `"$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')" serve <model> --grpc-port 30001 --reasoning-parser none` |
+| vLLM | `vllm serve <model> --grpc-port 30001 --reasoning-parser none`, with `VLLM_USE_RUST_FRONTEND=1` set |
 | SGLang | `python3 -m sglang.launch_server --model-path <model> --grpc-port 30001 --incremental-streaming-output`, with `SGLANG_RUST_SERVER=1` set |
 | TensorRT-LLM | `python3 -m tensorrt_llm.commands.serve <model> --grpc --grpc-protocol openengine --port 30001` |
 
-The vLLM image does not put `vllm-rs` on `PATH`, so the command resolves it from the installed `vllm` package. The SGLang sidecar refuses to register an engine started without `--incremental-streaming-output`. If requests set `max_thinking_tokens`, also start SGLang with `--enable-strict-thinking`; without it, the engine rejects those requests.
+The SGLang sidecar refuses to register an engine started without `--incremental-streaming-output`. If requests set `max_thinking_tokens`, also start SGLang with `--enable-strict-thinking`; without it, the engine rejects those requests.
 
 ## Where Flags Go
 
