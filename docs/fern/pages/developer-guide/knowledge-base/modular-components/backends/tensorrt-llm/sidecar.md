@@ -17,8 +17,8 @@ for the architecture.
 > `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
 > The standalone sidecar examples and the deployment manifests are validated with
-> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which serves the
-> OpenEngine `Encoder` service. Use it as the TensorRT-LLM `<tag>` in the manifests.
+> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`. Use it as the
+> TensorRT-LLM `<tag>` in the manifests.
 
 ## Launch Locally
 
