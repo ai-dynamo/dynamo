@@ -117,6 +117,10 @@ impl TritonParameters {
 }
 
 /// Register the `triton` engine type for the sidecar host.
+///
+/// Nothing calls this yet. The Triton sidecar calls [`engine_factory`] itself, and the shipped
+/// registry (`dynamo-engine-plugins`) lists only the engine types a host resolves by name. Add
+/// this to it once Triton lists [`EngineHost::Direct`].
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     registry.register(
         ENGINE_TYPE,
