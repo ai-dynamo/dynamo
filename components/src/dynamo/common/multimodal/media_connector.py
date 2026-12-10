@@ -32,11 +32,16 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
+from dynamo.common.multimodal.codec_errors import (
+    INVALID_AUDIO_MESSAGE,
+    has_audio_signature,
+)
 from dynamo.common.multimodal.image_loader import (
     INKLING2_MODEL_TYPES,
     ImageLoader,
     inkling2_rgb,
 )
+from dynamo.common.multimodal.media_source import decode_data_uri
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +107,7 @@ def configure_vllm_media_connector(model_config: Any = None) -> None:
 try:
     from urllib3.util import parse_url
     from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
 
     from dynamo.common.multimodal.vllm_image import vllm_rgb
@@ -194,9 +200,19 @@ try:
             policy = UrlValidationPolicy.from_env()
             await validate_media_url(url, policy)
             if url[:5].lower() == "data:":
-                return await super().load_from_url_async(
-                    url, media_io, fetch_timeout=fetch_timeout
-                )
+                try:
+                    return await super().load_from_url_async(
+                        url, media_io, fetch_timeout=fetch_timeout
+                    )
+                except ImportError as exc:
+                    # No decoder: a client error only if the bytes are not
+                    # audio. vLLM decoded the base64 before failing, so the
+                    # payload decodes again here.
+                    if isinstance(media_io, AudioMediaIO) and not has_audio_signature(
+                        decode_data_uri(url)
+                    ):
+                        raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                    raise
             url_spec = parse_url(url)
             if not (url_spec.scheme and url_spec.scheme.lower() in ("http", "https")):
                 return await super().load_from_url_async(
@@ -215,7 +231,15 @@ try:
                 policy=policy,
                 max_bytes=min(limits) if limits else None,
             )
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            try:
+                return await asyncio.to_thread(media_io.load_bytes, content)
+            except ImportError as exc:
+                # No decoder: a client error only if the bytes are not audio.
+                if isinstance(media_io, AudioMediaIO) and not has_audio_signature(
+                    content
+                ):
+                    raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                raise
 
     logger.debug("Registered 'dynamo' MediaConnector with vLLM")
 

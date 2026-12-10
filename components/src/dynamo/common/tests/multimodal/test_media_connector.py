@@ -16,8 +16,10 @@ from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
 from dynamo.common.multimodal.image_loader import ImageLoader
 
 try:
+    from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
 except ImportError:  # vLLM is optional here; the vllm-marked tests skip without it
+    AudioMediaIO = None  # type: ignore[assignment,misc]
     ImageMediaIO = None  # type: ignore[assignment,misc]
 
 pytestmark = [
@@ -212,6 +214,62 @@ async def test_connector_downloads_remote_media_with_dynamo_fetcher(
     if vllm_max_bytes is not None:
         expected_cap = min(expected_cap, vllm_max_bytes)
     assert kwargs["max_bytes"] == expected_cap
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        # The ticket's corrupt.wav: not audio, so a client error (400).
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, ValueError, id="not-audio"
+        ),
+        # Audio this image may lack a decoder for stays a server error.
+        pytest.param(
+            b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32, ImportError, id="wav"
+        ),
+        pytest.param(b"\x00\x00\x00\x20ftypM4A " + b"\x00" * 32, ImportError, id="m4a"),
+    ],
+)
+async def test_connector_missing_audio_decoder_splits_on_signature(
+    scheme, content, expected, monkeypatch
+):
+    """Without PyAV, vLLM raises ImportError for anything soundfile cannot
+    read; only bytes that are not audio become a client error."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    missing = ImportError("Please install vllm[audio] for audio support")
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    monkeypatch.setattr(
+        connector_class.__mro__[1],
+        "load_from_url_async",
+        AsyncMock(side_effect=missing),
+    )
+    connector = object.__new__(connector_class)
+    connector.allowed_media_domains = None
+    media_io = MagicMock(spec=AudioMediaIO)
+    media_io.get_max_bytes.return_value = None
+    media_io.load_bytes.side_effect = missing
+    if scheme == "data":
+        url = "data:audio/wav;base64," + base64.b64encode(content).decode()
+    else:
+        url = "https://example.com/corrupt.wav"
+
+    with pytest.raises(expected) as exc_info:
+        await connector.load_from_url_async(url, media_io)
+
+    if expected is ValueError:
+        assert str(exc_info.value) == "Invalid or unsupported audio file."
+        assert exc_info.value.__cause__ is missing
+    else:
+        assert exc_info.value is missing
 
 
 @pytest.mark.vllm

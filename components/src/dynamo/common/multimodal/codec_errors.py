@@ -180,3 +180,43 @@ def audio_decoder_missing(
             cause,
         )
     )
+
+
+# vLLM raises this for input PyAV cannot read; a missing-decoder error on
+# input that is not audio reuses it, so the client sees the same 400 whether
+# or not the image ships PyAV.
+INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file."
+
+# ASF Header Object GUID, little-endian (WMA).
+_ASF_HEADER = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+
+
+def has_audio_signature(data: bytes) -> bool:
+    """Whether ``data`` starts like an audio container or stream.
+
+    vLLM falls back to PyAV for anything soundfile cannot read, so without
+    PyAV both valid audio in another container and bytes that are not audio
+    at all end in the same ``ImportError``. Only the leading bytes tell the
+    deployment gap from the bad request.
+    """
+    form_type = data[8:12]
+    if data[:4] in (b"RIFF", b"RF64", b"BW64") and form_type == b"WAVE":
+        return True
+    if data[:4] == b"FORM" and form_type in (b"AIFF", b"AIFC"):
+        return True
+    if data[4:8] == b"ftyp":  # MP4, M4A
+        return True
+    if len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0:
+        return True  # MPEG audio or ADTS frame sync
+    return data.startswith(
+        (
+            b"fLaC",
+            b"OggS",
+            b"ID3",
+            b"\x1a\x45\xdf\xa3",  # EBML: WebM, Matroska audio
+            _ASF_HEADER,
+            b"caff",
+            b".snd",
+            b"#!AMR",
+        )
+    )

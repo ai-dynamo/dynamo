@@ -23,9 +23,12 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
+    INVALID_AUDIO_MESSAGE,
     MissingMediaDecoderError,
     audio_decoder_missing,
+    has_audio_signature,
 )
+from dynamo.common.multimodal.media_source import decode_data_uri
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -147,12 +150,29 @@ class AudioLoader:
                 policy=self._url_policy,
                 max_bytes=max_media_bytes(),
             )
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            try:
+                return await asyncio.to_thread(media_io.load_bytes, content)
+            except ImportError as exc:
+                # No decoder: a client error only if the bytes are not audio.
+                # load_audio turns any other ImportError into
+                # MissingMediaDecoderError.
+                if not has_audio_signature(content):
+                    raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                raise
 
         connector = self._get_vllm_media_connector()
-        return await connector.load_from_url_async(
-            normalized_url, media_io, fetch_timeout=self._http_timeout
-        )
+        try:
+            return await connector.load_from_url_async(
+                normalized_url, media_io, fetch_timeout=self._http_timeout
+            )
+        except ImportError as exc:
+            # vLLM decoded the base64 before failing, so it decodes again here.
+            # Local files are operator-controlled and keep the server error.
+            if normalized_url[:5].lower() == "data:" and not has_audio_signature(
+                decode_data_uri(normalized_url)
+            ):
+                raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+            raise
 
     @_nvtx.annotate("mm:audio:load_audio", color="cyan")
     async def load_audio(self, audio_url: str) -> tuple[np.ndarray, float]:

@@ -9,6 +9,7 @@ from dynamo.common.multimodal import codec_errors
 from dynamo.common.multimodal.codec_errors import (
     MissingMediaDecoderError,
     audio_decoder_missing,
+    has_audio_signature,
     video_decoder_missing,
 )
 from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
@@ -165,3 +166,32 @@ def test_every_referenced_package_has_a_validated_spec():
     for package in ("opencv-python-headless", "decord2", "av"):
         spec = VALIDATED_SPECS[package]
         assert ">=" in spec and ",<" in spec
+
+
+@pytest.mark.parametrize(
+    "head, is_audio",
+    [
+        (b"RIFF\x24\x00\x00\x00WAVEfmt ", True),
+        (b"RF64\xff\xff\xff\xffWAVEds64", True),
+        (b"FORM\x00\x00\x00\x00AIFFCOMM", True),
+        (b"fLaC\x00\x00\x00\x22", True),
+        (b"OggS\x00\x02", True),
+        (b"ID3\x04\x00", True),
+        (b"\xff\xfb\x90\x00", True),  # MPEG-1 Layer III frame
+        (b"\xff\xf1\x50\x80", True),  # ADTS AAC frame
+        (b"\x00\x00\x00\x20ftypM4A ", True),
+        (b"\x1a\x45\xdf\xa3\x01\x00", True),
+        (codec_errors._ASF_HEADER, True),
+        (b"caff\x00\x01", True),
+        (b".snd\x00\x00\x00\x18", True),
+        (b"#!AMR\n", True),
+        # The ticket's corrupt.wav.
+        (b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, False),
+        (b"RIFF\x24\x00\x00\x00AVI LIST", False),
+        (b"\x89PNG\r\n\x1a\n", False),
+        (b"\xff\x00", False),
+        (b"", False),
+    ],
+)
+def test_has_audio_signature(head, is_audio):
+    assert has_audio_signature(head) is is_audio
