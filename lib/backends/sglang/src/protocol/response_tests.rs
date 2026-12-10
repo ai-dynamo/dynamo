@@ -308,30 +308,45 @@ fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
     }
 }
 
+fn with_sample_prompt_logprobs(mut meta: pb::GenerateMetaInfo) -> pb::GenerateMetaInfo {
+    meta.input_token_logprobs = Some(entries(vec![
+        entry(None, 1, None),
+        entry(Some(-0.1), 2, None),
+        entry(Some(-0.2), 3, None),
+    ]));
+    meta.input_top_logprobs = vec![
+        row(None),
+        row(Some(vec![entry(Some(-0.4), 9, None)])),
+        row(Some(vec![])),
+    ];
+    meta
+}
+
+fn expected_sample_prompt_logprobs() -> Option<Box<Value>> {
+    Some(Box::new(json!({"prompt_logprobs": [
+        null,
+        {"2": {"logprob": -0.1}, "9": {"logprob": -0.4}},
+        {"3": {"logprob": -0.2}},
+    ]})))
+}
+
 #[test]
-fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
+fn prompt_logprobs_attach_to_first_delta_and_not_repeated_on_terminal() {
     // Rust incremental streams send input logprobs once, on the first frame,
-    // and empty lists afterwards.
+    // and empty lists afterwards. Attach them on the first emitted delta so
+    // stop-string cancellation never loses them, and do not repeat on later frames.
     let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
-    let first = pb::GenerateMetaInfo {
+    let first = with_sample_prompt_logprobs(pb::GenerateMetaInfo {
         prompt_tokens: 3,
         output_token_logprobs: Some(entries(vec![entry(Some(-0.5), 101, None)])),
-        input_token_logprobs: Some(entries(vec![
-            entry(None, 1, None),
-            entry(Some(-0.1), 2, None),
-            entry(Some(-0.2), 3, None),
-        ])),
-        input_top_logprobs: vec![
-            row(None),
-            row(Some(vec![entry(Some(-0.4), 9, None)])),
-            row(Some(vec![])),
-        ],
         ..Default::default()
-    };
+    });
     let FrameOutput::Delta(delta) = converter.frame(frame(&[101], first)).unwrap() else {
         panic!("expected a delta");
     };
-    assert!(delta.engine_data.is_none());
+    assert_eq!(delta.token_ids, [101]);
+    assert_eq!(delta.log_probs, Some(vec![-0.5]));
+    assert_eq!(delta.engine_data, expected_sample_prompt_logprobs());
 
     let later = pb::GenerateMetaInfo {
         output_token_logprobs: Some(entries(vec![entry(Some(-0.6), 102, None)])),
@@ -353,16 +368,153 @@ fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     };
     assert_eq!(terminal.token_ids, [103]);
     assert_eq!(terminal.log_probs, Some(vec![-0.7]));
-    assert_eq!(
-        terminal.engine_data,
-        Some(Box::new(json!({"prompt_logprobs": [
-            null,
-            {"2": {"logprob": -0.1}, "9": {"logprob": -0.4}},
-            {"3": {"logprob": -0.2}},
-        ]})))
-    );
+    assert!(terminal.engine_data.is_none());
     let usage = terminal.completion_usage.unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 3));
+}
+
+#[test]
+fn prompt_logprobs_on_skipped_frame_emit_on_first_delta_not_terminal() {
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let skipped = with_sample_prompt_logprobs(pb::GenerateMetaInfo {
+        prompt_tokens: 3,
+        ..Default::default()
+    });
+    assert!(matches!(
+        converter.frame(frame(&[], skipped)).unwrap(),
+        FrameOutput::Skip
+    ));
+
+    let second = pb::GenerateMetaInfo {
+        input_token_logprobs: Some(entries(Vec::new())),
+        ..Default::default()
+    };
+    let FrameOutput::Delta(delta) = converter.frame(frame(&[101], second)).unwrap() else {
+        panic!("expected a delta");
+    };
+    assert_eq!(delta.token_ids, [101]);
+    assert_eq!(delta.engine_data, expected_sample_prompt_logprobs());
+
+    let FrameOutput::Terminal(terminal) = converter
+        .frame(frame(&[102], meta_with_finish(length())))
+        .unwrap()
+    else {
+        panic!("expected a terminal");
+    };
+    assert!(terminal.engine_data.is_none());
+}
+
+#[test]
+fn prompt_logprobs_attach_to_terminal_when_no_prior_delta_was_emitted() {
+    // Single-chunk terminal stream.
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let single = with_sample_prompt_logprobs(pb::GenerateMetaInfo {
+        prompt_tokens: 3,
+        ..meta_with_finish(length())
+    });
+    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[101], single)).unwrap() else {
+        panic!("expected a terminal");
+    };
+    assert_eq!(terminal.token_ids, [101]);
+    assert_eq!(terminal.engine_data, expected_sample_prompt_logprobs());
+
+    // Token-less skipped frame followed directly by terminal.
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let skipped = with_sample_prompt_logprobs(pb::GenerateMetaInfo {
+        prompt_tokens: 3,
+        ..Default::default()
+    });
+    assert!(matches!(
+        converter.frame(frame(&[], skipped)).unwrap(),
+        FrameOutput::Skip
+    ));
+    let FrameOutput::Terminal(terminal) = converter
+        .frame(frame(&[], meta_with_finish(length())))
+        .unwrap()
+    else {
+        panic!("expected a terminal");
+    };
+    assert_eq!(terminal.engine_data, expected_sample_prompt_logprobs());
+}
+
+#[test]
+fn repeated_prompt_logprobs_after_emission_are_not_reemitted() {
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let first = with_sample_prompt_logprobs(pb::GenerateMetaInfo {
+        prompt_tokens: 3,
+        ..Default::default()
+    });
+    let FrameOutput::Delta(delta) = converter.frame(frame(&[101], first)).unwrap() else {
+        panic!("expected a delta");
+    };
+    assert_eq!(delta.engine_data, expected_sample_prompt_logprobs());
+
+    let repeated_delta = pb::GenerateMetaInfo {
+        input_token_logprobs: Some(entries(vec![
+            entry(None, 1, None),
+            entry(Some(-0.9), 2, None),
+        ])),
+        input_top_logprobs: vec![row(None), row(Some(vec![]))],
+        ..Default::default()
+    };
+    let FrameOutput::Delta(delta) = converter.frame(frame(&[102], repeated_delta)).unwrap() else {
+        panic!("expected a delta");
+    };
+    assert!(delta.engine_data.is_none());
+
+    let repeated_terminal = with_sample_prompt_logprobs(meta_with_finish(length()));
+    let FrameOutput::Terminal(terminal) =
+        converter.frame(frame(&[103], repeated_terminal)).unwrap()
+    else {
+        panic!("expected a terminal");
+    };
+    assert!(terminal.engine_data.is_none());
+}
+
+#[test]
+fn malformed_prompt_logprobs_error_immediately_on_non_terminal_delta() {
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 2);
+    let malformed = pb::GenerateMetaInfo {
+        prompt_tokens: 2,
+        input_token_logprobs: Some(entries(vec![
+            entry(None, 1, None),
+            entry(Some(-0.1), 2, None),
+        ])),
+        input_top_logprobs: vec![row(None)],
+        ..Default::default()
+    };
+    assert_protocol_error(converter.frame(frame(&[101], malformed)).unwrap_err());
+    // Failed emission must not mark prompt logprobs emitted; a subsequent frame still fails.
+    assert_protocol_error(
+        converter
+            .frame(frame(&[102], meta_with_finish(length())))
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn late_arriving_prompt_logprobs_emit_once_when_received() {
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let FrameOutput::Delta(first) = converter
+        .frame(frame(&[101], pb::GenerateMetaInfo::default()))
+        .unwrap()
+    else {
+        panic!("expected a delta");
+    };
+    assert!(first.engine_data.is_none());
+
+    let second_meta = with_sample_prompt_logprobs(pb::GenerateMetaInfo::default());
+    let FrameOutput::Delta(second) = converter.frame(frame(&[102], second_meta)).unwrap() else {
+        panic!("expected a delta");
+    };
+    assert_eq!(second.engine_data, expected_sample_prompt_logprobs());
+
+    let terminal_meta = with_sample_prompt_logprobs(meta_with_finish(length()));
+    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[103], terminal_meta)).unwrap()
+    else {
+        panic!("expected a terminal");
+    };
+    assert!(terminal.engine_data.is_none());
 }
 
 #[test]
@@ -448,14 +600,17 @@ fn prefill_reports_only_its_terminal_without_tokens() {
     let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4);
     assert!(matches!(
         converter
-            .frame(frame(&[7], pb::GenerateMetaInfo::default()))
+            .frame(frame(
+                &[7],
+                with_sample_prompt_logprobs(pb::GenerateMetaInfo::default()),
+            ))
             .unwrap(),
         FrameOutput::Skip
     ));
-    let meta = pb::GenerateMetaInfo {
+    let meta = with_sample_prompt_logprobs(pb::GenerateMetaInfo {
         reasoning_tokens: 1,
         ..meta_with_finish(length())
-    };
+    });
     let FrameOutput::Terminal(terminal) = converter.frame(frame(&[8], meta)).unwrap() else {
         panic!("expected a terminal");
     };

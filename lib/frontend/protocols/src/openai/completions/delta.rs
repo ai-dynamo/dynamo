@@ -41,6 +41,10 @@ impl NvCreateCompletionRequest {
 pub struct DeltaGenerator {
     state: DeltaGeneratorState,
     echo: Option<EchoState>,
+    /// Prompt logprobs may arrive before the terminal backend delta.
+    prompt_logprobs: Option<PromptLogprobs>,
+    /// Ensures `nvext.prompt_logprobs` is emitted at most once across choices.
+    prompt_logprobs_emitted: bool,
 }
 
 /// What `echo: true` needs to rebuild the prompt side of a choice: the prompt the
@@ -168,6 +172,8 @@ impl DeltaGenerator {
                 options,
             ),
             echo: None,
+            prompt_logprobs: None,
+            prompt_logprobs_emitted: false,
         }
     }
 
@@ -175,7 +181,7 @@ impl DeltaGenerator {
     /// client's prompt when it was text; token prompts are decoded with `tokenizer`.
     /// The prompt text rides the first chunk of each choice, so a streaming client
     /// sees it before any generated text. When `logprobs` was requested, the prompt
-    /// logprobs ride the chunk that carries the engine's payload (vLLM and SGLang
+    /// logprobs ride the chunk that carries the engine's payload (some backends
     /// attach it to the final chunk), and the choice's generated text and logprobs
     /// are held back until then, so the wire order stays prompt, then completion.
     pub fn enable_echo(
@@ -418,12 +424,14 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
             ),
             None => (false, false),
         };
-        let prompt_logprobs =
-            if self.state.options().response_fields.prompt_logprobs || wants_echo_logprobs {
-                worker::llm_backend::prompt_logprobs_from_engine_data(delta.engine_data.as_deref())?
-            } else {
-                None
-            };
+        let needs_nvext_prompt_logprobs = self.state.options().response_fields.prompt_logprobs
+            && !self.prompt_logprobs_emitted
+            && self.prompt_logprobs.is_none();
+        let chunk_prompt_logprobs = if wants_echo_logprobs || needs_nvext_prompt_logprobs {
+            worker::llm_backend::prompt_logprobs_from_engine_data(delta.engine_data.as_deref())?
+        } else {
+            None
+        };
         if wants_echo_logprobs
             && let Some(echo) = self.echo.as_mut()
             && let Some(choice) = response
@@ -432,7 +440,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
                 .iter_mut()
                 .find(|choice| choice.index == index)
         {
-            if prompt_logprobs.is_none() && finish_reason.is_none() {
+            if chunk_prompt_logprobs.is_none() && finish_reason.is_none() {
                 // Hold this chunk's generated side until the prompt logprobs arrive.
                 let held = echo.held.entry(index).or_default();
                 held.0.push_str(&std::mem::take(&mut choice.text));
@@ -458,7 +466,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
             } else {
                 String::new()
             };
-            let logprobs = match &prompt_logprobs {
+            let logprobs = match &chunk_prompt_logprobs {
                 Some(payload) if wants_echo_logprobs => {
                     echo.logprobs_emitted.insert(index);
                     Some(echo.logprobs(payload, return_as_ids))
@@ -481,12 +489,20 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
             }
         }
 
+        if needs_nvext_prompt_logprobs {
+            self.prompt_logprobs = chunk_prompt_logprobs;
+        }
+
         // Build the nvext response payload via the shared gating helper on
         // `NvExtResponseFieldSelection` (see `nvext.rs`). Both chat and
         // completions delta generators go through the same helper so the gating
         // rules stay in one place.
-        let prompt_logprobs_payload = if self.state.options().response_fields.prompt_logprobs {
-            prompt_logprobs
+        let prompt_logprobs_payload = if finish_reason.is_some() {
+            let payload = self.prompt_logprobs.take();
+            if payload.is_some() {
+                self.prompt_logprobs_emitted = true;
+            }
+            payload
         } else {
             None
         };
@@ -729,24 +745,27 @@ mod tests {
 
     #[test]
     fn test_malformed_prompt_logprobs_errors_only_when_requested() {
-        let mut invalid_output = final_backend_output();
-        invalid_output.engine_data =
-            Some(Box::new(serde_json::json!({"prompt_logprobs": "invalid"})));
+        for finish_reason in [None, Some(worker::FinishReason::Stop)] {
+            let mut invalid_output = final_backend_output();
+            invalid_output.finish_reason = finish_reason;
+            invalid_output.engine_data =
+                Some(Box::new(serde_json::json!({"prompt_logprobs": "invalid"})));
 
-        create_test_request()
-            .response_generator("req-prompt-logprobs-unrequested".to_string())
-            .choice_from_postprocessor(invalid_output.clone())
-            .expect("unrequested prompt logprobs are ignored");
+            create_test_request()
+                .response_generator("req-prompt-logprobs-unrequested".to_string())
+                .choice_from_postprocessor(invalid_output.clone())
+                .expect("unrequested prompt logprobs are ignored");
 
-        let error = create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()])
-            .response_generator("req-prompt-logprobs-invalid".to_string())
-            .choice_from_postprocessor(invalid_output)
-            .expect_err("requested malformed prompt logprobs must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("invalid prompt_logprobs payload")
-        );
+            let error = create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()])
+                .response_generator("req-prompt-logprobs-invalid".to_string())
+                .choice_from_postprocessor(invalid_output)
+                .expect_err("requested malformed prompt logprobs must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid prompt_logprobs payload")
+            );
+        }
     }
 
     #[test]
@@ -1181,6 +1200,20 @@ mod tests {
         request
     }
 
+    fn expected_prompt_logprobs_json() -> serde_json::Value {
+        serde_json::json!([
+            null,
+            {"5": {"logprob": -0.25}, "9": {"logprob": -1.5, "decoded_token": " there"}},
+            {"7": {"logprob": -0.5}}
+        ])
+    }
+
+    fn nvext_prompt_logprobs(resp: &NvCreateCompletionResponse) -> Option<&serde_json::Value> {
+        resp.nvext
+            .as_ref()
+            .and_then(|nvext| nvext.get("prompt_logprobs"))
+    }
+
     /// A chunk with one generated token and the engine's prompt logprobs for the
     /// prompt `[1, 5, 7]`: nothing at position 0, two candidates at position 1.
     fn prompt_logprobs_output(finished: bool) -> BackendOutput {
@@ -1190,11 +1223,7 @@ mod tests {
         }
         output.log_probs = Some(vec![-0.1]);
         output.engine_data = Some(Box::new(serde_json::json!({
-            "prompt_logprobs": [
-                null,
-                {"5": {"logprob": -0.25}, "9": {"logprob": -1.5, "decoded_token": " there"}},
-                {"7": {"logprob": -0.5}}
-            ]
+            "prompt_logprobs": expected_prompt_logprobs_json()
         })));
         output
     }
@@ -1294,7 +1323,7 @@ mod tests {
         let mut generator = request.response_generator("req-echo-split".to_string());
         generator.enable_echo(Arc::new(vec![1, 5, 7]), None, Arc::new(MapTokenizer), false);
 
-        // First chunk: no prompt logprobs yet (vLLM and SGLang attach them to the
+        // First chunk: no prompt logprobs yet (some backends attach them to the
         // final chunk), so only the text goes out.
         let mut partial = final_backend_output();
         partial.finish_reason = None;
@@ -1342,5 +1371,227 @@ mod tests {
             .choice_from_postprocessor(prompt_logprobs_output(true))
             .expect("choice generation");
         assert!(response.echo.is_none());
+    }
+
+    #[test]
+    fn test_single_chunk_terminal_emits_nvext_prompt_logprobs_immediately() {
+        let request = create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()]);
+        let mut generator =
+            request.response_generator("req-single-chunk-prompt-logprobs".to_string());
+
+        let chunk = generator
+            .choice_from_postprocessor(prompt_logprobs_output(true))
+            .expect("single terminal chunk");
+        assert_eq!(
+            nvext_prompt_logprobs(&chunk),
+            Some(&expected_prompt_logprobs_json())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_early_prompt_logprobs_stashed_until_terminal_and_preserved_by_aggregator() {
+        use crate::{
+            Annotated,
+            openai::{ParsingOptions, completions::aggregator::DeltaAggregator},
+        };
+
+        let request = create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()]);
+        let mut generator = request.response_generator("req-early-prompt-logprobs".to_string());
+
+        let mut first_output = prompt_logprobs_output(false);
+        first_output.text = Some("hel".to_string());
+        first_output.tokens = vec![Some("hel".to_string())];
+        let first_chunk = generator
+            .choice_from_postprocessor(first_output)
+            .expect("first chunk");
+        assert!(
+            first_chunk.nvext.is_none(),
+            "non-terminal chunk must not emit nvext.prompt_logprobs"
+        );
+
+        let mut terminal_output = final_backend_output();
+        terminal_output.text = Some("lo".to_string());
+        terminal_output.tokens = vec![Some("lo".to_string())];
+        terminal_output.engine_data = None;
+        let terminal_chunk = generator
+            .choice_from_postprocessor(terminal_output)
+            .expect("terminal chunk");
+        assert_eq!(
+            nvext_prompt_logprobs(&terminal_chunk),
+            Some(&expected_prompt_logprobs_json())
+        );
+
+        let aggregated = DeltaAggregator::apply(
+            futures::stream::iter([
+                Annotated::from_data(first_chunk),
+                Annotated::from_data(terminal_chunk),
+            ]),
+            ParsingOptions::default(),
+        )
+        .await
+        .expect("aggregated response");
+        assert_eq!(aggregated.inner.choices[0].text, "hello");
+        assert_eq!(
+            nvext_prompt_logprobs(&aggregated),
+            Some(&expected_prompt_logprobs_json())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_echo_and_nvext_prompt_logprobs_both_emit_from_first_chunk() {
+        use crate::{
+            Annotated,
+            openai::{ParsingOptions, completions::aggregator::DeltaAggregator},
+        };
+
+        let mut request =
+            create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()]);
+        request.inner.echo = Some(true);
+        request.inner.logprobs = Some(2);
+        let mut generator = request.response_generator("req-echo-and-nvext".to_string());
+        generator.enable_echo(Arc::new(vec![1, 5, 7]), None, Arc::new(MapTokenizer), false);
+
+        let first_chunk = generator
+            .choice_from_postprocessor(prompt_logprobs_output(false))
+            .expect("first chunk");
+        let echo = first_chunk
+            .echo
+            .as_ref()
+            .expect("chunk 1 should emit echo immediately");
+        assert_eq!(echo.choice_index, 0);
+        assert_eq!(echo.text, "<s>Hello world");
+        let echo_logprobs = echo
+            .logprobs
+            .as_ref()
+            .expect("chunk 1 should emit echo.logprobs immediately");
+        assert_eq!(echo_logprobs.tokens, vec!["<s>", "Hello", " world"]);
+        assert_eq!(
+            echo_logprobs.token_logprobs,
+            vec![None, Some(-0.25), Some(-0.5)]
+        );
+        assert_eq!(
+            first_chunk.inner.choices[0].text, "hello",
+            "generated text is not held once prompt_logprobs arrived"
+        );
+        assert!(
+            first_chunk.nvext.is_none(),
+            "non-terminal chunk must not emit nvext.prompt_logprobs"
+        );
+
+        let mut terminal_output = final_backend_output();
+        terminal_output.token_ids = vec![2];
+        terminal_output.tokens = vec![Some("!".to_string())];
+        terminal_output.text = Some("!".to_string());
+        terminal_output.log_probs = Some(vec![-0.25]);
+        terminal_output.engine_data = None;
+        let terminal_chunk = generator
+            .choice_from_postprocessor(terminal_output)
+            .expect("terminal chunk");
+        assert!(terminal_chunk.echo.is_none());
+        assert_eq!(
+            nvext_prompt_logprobs(&terminal_chunk),
+            Some(&expected_prompt_logprobs_json())
+        );
+
+        let aggregated = DeltaAggregator::apply(
+            futures::stream::iter([
+                Annotated::from_data(first_chunk),
+                Annotated::from_data(terminal_chunk),
+            ]),
+            ParsingOptions::default(),
+        )
+        .await
+        .expect("aggregated response");
+        assert_eq!(aggregated.inner.choices[0].text, "<s>Hello worldhello!");
+        let folded = aggregated.inner.choices[0]
+            .logprobs
+            .as_ref()
+            .expect("aggregated logprobs");
+        assert_eq!(folded.tokens, vec!["<s>", "Hello", " world", "hello", "!"]);
+        assert_eq!(
+            folded.token_logprobs,
+            vec![None, Some(-0.25), Some(-0.5), Some(-0.1), Some(-0.25)]
+        );
+        assert_eq!(
+            nvext_prompt_logprobs(&aggregated),
+            Some(&expected_prompt_logprobs_json())
+        );
+    }
+
+    #[test]
+    fn test_multi_choice_prompt_logprobs_emitted_once() {
+        let make_choice_chunk = |index: u32, finished: bool, with_prompt_logprobs: bool| {
+            let mut output = prompt_logprobs_output(finished);
+            if !with_prompt_logprobs {
+                output.engine_data = None;
+            }
+            output.index = Some(index);
+            output
+        };
+
+        // Interleaved n = 2: both choices carry prompt_logprobs on chunk 1.
+        let mut request =
+            create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()]);
+        request.inner.n = Some(2);
+        let mut generator = request.response_generator("req-multi-interleaved".to_string());
+        assert!(
+            generator
+                .choice_from_postprocessor(make_choice_chunk(0, false, true))
+                .expect("choice 0 chunk 1")
+                .nvext
+                .is_none()
+        );
+        assert!(
+            generator
+                .choice_from_postprocessor(make_choice_chunk(1, false, true))
+                .expect("choice 1 chunk 1")
+                .nvext
+                .is_none()
+        );
+        let choice0_terminal = generator
+            .choice_from_postprocessor(make_choice_chunk(0, true, false))
+            .expect("choice 0 terminal");
+        assert_eq!(
+            nvext_prompt_logprobs(&choice0_terminal),
+            Some(&expected_prompt_logprobs_json())
+        );
+        let choice1_terminal = generator
+            .choice_from_postprocessor(make_choice_chunk(1, true, false))
+            .expect("choice 1 terminal");
+        assert!(
+            choice1_terminal.nvext.is_none(),
+            "second choice terminal must not duplicate nvext.prompt_logprobs"
+        );
+
+        // Sequential n = 2: choice 1 starts after choice 0 already emitted.
+        let mut generator = request.response_generator("req-multi-sequential".to_string());
+        assert!(
+            generator
+                .choice_from_postprocessor(make_choice_chunk(0, false, true))
+                .expect("choice 0 chunk 1")
+                .nvext
+                .is_none()
+        );
+        let choice0_terminal = generator
+            .choice_from_postprocessor(make_choice_chunk(0, true, false))
+            .expect("choice 0 terminal");
+        assert_eq!(
+            nvext_prompt_logprobs(&choice0_terminal),
+            Some(&expected_prompt_logprobs_json())
+        );
+        assert!(
+            generator
+                .choice_from_postprocessor(make_choice_chunk(1, false, true))
+                .expect("choice 1 chunk 1")
+                .nvext
+                .is_none()
+        );
+        let choice1_terminal = generator
+            .choice_from_postprocessor(make_choice_chunk(1, true, true))
+            .expect("choice 1 terminal");
+        assert!(
+            choice1_terminal.nvext.is_none(),
+            "already-emitted prompt_logprobs must not be re-stashed or duplicated on choice 1"
+        );
     }
 }
