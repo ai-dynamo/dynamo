@@ -24,8 +24,8 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{BlockHashOptions, TokensWithHashes, compute_block_hash_for_seq};
 use dynamo_kv_hints::KvHint;
 use dynamo_kv_indexer::host::{
-    ApproximateLruIncarnation, ApproximateLruStats, KvRouterError, RoutingDecisionHashes,
-    SessionPrefixIndexer, TieredMatchDetails,
+    ApproximateLruIncarnation, ApproximateLruStats, KvRouterError, LowerTierQueryOptions,
+    RoutingDecisionHashes, SessionPrefixIndexer, TieredMatchDetails, max_reusable_blocks,
 };
 use dynamo_kv_router::config::{KvRouterConfig, min_initial_workers_from_env};
 use dynamo_kv_router::plugins::experimental::resident_blocks::RESIDENT_BLOCKS;
@@ -373,6 +373,134 @@ async fn reconcile_approximate_lru_snapshot(
     Ok(())
 }
 
+/// What an earlier pass found for a worker: the ranks it declared when the
+/// worker is hybrid, `None` when the worker is dense.
+type RecurrentRanksSeen = HashMap<WorkerId, Option<std::ops::Range<u32>>>;
+
+/// What one pass over the runtime configs found for the indexer.
+#[derive(Debug, Default)]
+struct RecurrentRankChanges {
+    /// Hybrid ranks that no earlier pass declared.
+    undeclared: Vec<WorkerWithDpRank>,
+    /// Ranks an earlier pass declared that are gone: every rank of a worker
+    /// that left, and the ranks a worker no longer has.
+    departed: Vec<WorkerWithDpRank>,
+}
+
+/// The hybrid ranks in `workers` that no earlier pass declared, and the
+/// ranks an earlier pass declared that `workers` no longer has. `seen`
+/// matches `workers` afterwards.
+///
+/// A worker's layout is read once. It follows from the model the worker
+/// serves, which does not change under a worker id, so `seen` keeps dense
+/// workers too and a later pass skips them: a change to one worker's runtime
+/// config does not read the layout of the whole fleet again. A worker that
+/// left is forgotten, so it is read and declared again when it returns.
+///
+/// The caller holds the watch's borrow, which blocks the watch's sender, so
+/// this touches no indexer.
+fn recurrent_rank_changes(
+    workers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    seen: &mut RecurrentRanksSeen,
+) -> RecurrentRankChanges {
+    let mut changes = RecurrentRankChanges::default();
+    let seen_before = seen.len();
+    let mut still_here = 0;
+    for (&worker_id, config) in workers {
+        let earlier = seen.get(&worker_id);
+        still_here += usize::from(earlier.is_some());
+        // Dense, as an earlier pass found.
+        if matches!(earlier, Some(None)) {
+            continue;
+        }
+        let Ok(ranks) = config.data_parallel_rank_range() else {
+            continue;
+        };
+        // Declared with these ranks on an earlier pass.
+        let earlier = earlier.and_then(Option::as_ref);
+        if earlier == Some(&ranks) {
+            continue;
+        }
+        // The worker joins its recurrent groups and publishes one event per
+        // complete checkpoint, so the group list only says whether it has any.
+        let is_hybrid = config
+            .runtime_data
+            .get("kv_cache_group_layout_v1")
+            .and_then(|layout| layout.get("recurrent_groups"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|groups| !groups.is_empty());
+        if !is_hybrid {
+            // Hybrid on an earlier pass: the ranks it declared are gone.
+            changes.departed.extend(
+                earlier
+                    .cloned()
+                    .into_iter()
+                    .flatten()
+                    .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
+            );
+            seen.insert(worker_id, None);
+            continue;
+        }
+        // The worker's ranks changed: the ones it no longer has are gone.
+        if let Some(earlier) = earlier {
+            changes.departed.extend(
+                earlier
+                    .clone()
+                    .filter(|rank| !ranks.contains(rank))
+                    .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
+            );
+        }
+        changes.undeclared.extend(
+            ranks
+                .clone()
+                .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
+        );
+        seen.insert(worker_id, Some(ranks));
+    }
+    // A worker of an earlier pass has left: the ranks it declared are gone.
+    if still_here < seen_before {
+        seen.retain(|&worker_id, ranks| {
+            let stays = workers.contains_key(&worker_id);
+            if !stays {
+                changes.departed.extend(
+                    ranks
+                        .clone()
+                        .into_iter()
+                        .flatten()
+                        .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
+                );
+            }
+            stays
+        });
+    }
+    changes
+}
+
+fn start_recurrent_layout_reconciler(
+    indexer: Indexer,
+    mut workers: RuntimeConfigWatch,
+    cancellation: CancellationToken,
+) {
+    tokio::spawn(async move {
+        // What earlier passes found, so that a change to one worker's
+        // runtime config does not read or declare the whole fleet again.
+        let mut seen = RecurrentRanksSeen::new();
+        loop {
+            // The borrow ends with this statement, before the indexer is touched.
+            let changes = recurrent_rank_changes(&workers.borrow_and_update(), &mut seen);
+            // One call each: the first pass names the whole fleet, and the
+            // indexer copies its worker summaries once per call, or once per
+            // checkpoint lane on a local indexer, not once per rank.
+            indexer.retire_recurrent_layouts(&changes.departed);
+            indexer.declare_recurrent_layouts(&changes.undeclared);
+            tokio::select! {
+                _ = cancellation.cancelled() => break,
+                changed = workers.changed() => if changed.is_err() { break; },
+            }
+        }
+    });
+}
+
 fn start_approximate_lru_reconciler(
     indexer: Indexer,
     mut workers: RuntimeConfigWatch,
@@ -555,8 +683,8 @@ impl std::fmt::Display for UnknownPolicyClassRefusal {
 fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyhow::Error {
     // Keep the two overload cases apart. A single overloaded worker can be
     // retried elsewhere; a pool with no free worker cannot, and migrating it
-    // would just bounce the request around. A filter rejection is unavailable,
-    // not overload, and becomes HTTP 503.
+    // would just bounce the request around. A filter rejection or a pool with
+    // no eligible worker is unavailable, not overload, and becomes HTTP 503.
     let unknown_policy_class = matches!(
         error,
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_)
@@ -572,6 +700,11 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
             (ErrorType::DeadlineExceeded, false)
         }
         dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered => {
+            (ErrorType::Unavailable, false)
+        }
+        dynamo_scheduler::host::KvSchedulerError::NoEndpoints => {
+            // The frontend logs Unavailable errors only at debug level.
+            tracing::warn!("KV router cannot route request: {error}");
             (ErrorType::Unavailable, false)
         }
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_) => {
@@ -909,6 +1042,16 @@ impl KvRouter {
             let indexer = runtime_ingress.indexer().clone();
             (runtime_ingress.clone(), Some(runtime_ingress), indexer)
         };
+        // Without KV events no checkpoint can arrive, so declaring a worker
+        // hybrid would only take away the credit its recorded prefixes earn.
+        // An indexer that keeps no layouts has nothing to reconcile.
+        if kv_router_config.use_kv_events && indexer.keeps_recurrent_layouts() {
+            start_recurrent_layout_reconciler(
+                indexer.clone(),
+                workers_with_configs.clone(),
+                cancellation_token.clone(),
+            );
+        }
         let approximate_lru_metrics = metrics::ApproximateLruMetrics::from_component(component);
         let configured_policy = kv_router_config.router_approximate_cache_policy.to_string();
         let effective_policy = if matches!(indexer, Indexer::None) {
@@ -1894,6 +2037,23 @@ impl KvRouter {
             .rounded_overlap_blocks())
     }
 
+    /// Tiered matches for a prompt of `prompt_tokens`, with the limit worker
+    /// selection applies: an engine reuses nothing past the block before its
+    /// final prompt token.
+    async fn find_matches_by_tier_for_prompt(
+        &self,
+        block_hashes: Vec<dynamo_kv_hashing::LocalBlockHash>,
+        prompt_tokens: usize,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.indexer
+            .find_matches_by_tier_with_limit(
+                block_hashes,
+                LowerTierQueryOptions::default(),
+                Some(max_reusable_blocks(prompt_tokens, self.block_size)),
+            )
+            .await
+    }
+
     pub(crate) async fn get_cache_hit_estimate(
         &self,
         tokens: &[u32],
@@ -1912,7 +2072,9 @@ impl KvRouter {
                 is_eagle: Some(self.is_eagle),
             },
         );
-        let tiered_matches = self.indexer.find_matches_by_tier(block_hashes).await?;
+        let tiered_matches = self
+            .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
+            .await?;
         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
         Ok(self.cache_hit_for_worker(&cache_hit_estimates, worker))
     }
@@ -1948,7 +2110,9 @@ impl KvRouter {
         let track_prefill_tokens = self
             .kv_router_config
             .track_prefill_tokens(router_config_override);
-        let tiered_matches = self.indexer.find_matches_by_tier(block_hashes).await?;
+        let tiered_matches = self
+            .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
+            .await?;
         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
 
         Ok(self.selection.scheduler().get_potential_loads(
@@ -1982,7 +2146,9 @@ impl KvRouter {
         let block_hashes = compute_block_hash_for_seq(tokens, self.block_size, hash_options);
         let num_blocks = block_hashes.len();
 
-        let tiered_matches = self.indexer.find_matches_by_tier(block_hashes).await?;
+        let tiered_matches = self
+            .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
+            .await?;
 
         let (shared_hits, shared_error) = if include_shared && lora_name.is_none_or(str::is_empty) {
             if let Some(shared_cache) = self.shared_cache.as_ref() {
@@ -2066,6 +2232,19 @@ mod tests {
             .expect("filtered workers should produce a DynamoError");
 
         assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+
+        let error = map_scheduler_error(KvSchedulerError::NoEndpoints);
+        let dynamo_error = dynamo_error::http::find_canonical_error_in_chain(error.as_ref())
+            .expect("no eligible worker should produce a DynamoError");
+        assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+        assert_eq!(
+            dynamo_error.message(),
+            "no endpoints available to route work"
+        );
+        assert!(matches!(
+            dynamo_error::http::http_action_for_error(dynamo_error),
+            dynamo_error::http::ClientErrorAction::Respond { status, .. } if status.as_u16() == 503
+        ));
 
         let error = map_scheduler_error(KvSchedulerError::AllEligibleWorkersOverloaded);
         let dynamo_error = error
@@ -2470,6 +2649,249 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A worker advertising what `RecurrentKvLayout.runtime_metadata()` in
+    /// `components/src/dynamo/vllm/cache_info.py` publishes. The worker's unit
+    /// tests pin the same JSON, and the Python binding parses it the same way.
+    fn vllm_hybrid_worker(dp_size: u32) -> ModelRuntimeConfig {
+        let layout: serde_json::Value =
+            serde_json::from_str(r#"{"recurrent_groups": [0, 1]}"#).unwrap();
+        let mut config = ModelRuntimeConfig {
+            data_parallel_size: dp_size,
+            ..Default::default()
+        };
+        config
+            .set_engine_specific("kv_cache_group_layout_v1", layout)
+            .unwrap();
+        config
+    }
+
+    /// One reconciler pass with nothing declared before it, and applied: a
+    /// declaration is queued on the worker's checkpoint lane, and a dump
+    /// waits for the lanes.
+    async fn reconcile_recurrent_layouts(
+        indexer: &Indexer,
+        workers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    ) {
+        for worker in recurrent_rank_changes(workers, &mut HashMap::new()).undeclared {
+            indexer.declare_recurrent_layout(worker);
+        }
+        indexer
+            .dump_events()
+            .await
+            .expect("the dump waits for the checkpoint lanes");
+    }
+
+    /// A pass declares what earlier passes did not and names the ranks that
+    /// are gone, and a worker that left and returned is declared again.
+    #[test]
+    fn a_reconciler_pass_declares_what_is_new_and_names_what_left() {
+        let mut seen = RecurrentRanksSeen::new();
+        let mut workers = HashMap::from([
+            (7, vllm_hybrid_worker(2)),
+            (8, ModelRuntimeConfig::default()),
+        ]);
+        // (undeclared, departed)
+        let mut pass = |workers: &HashMap<WorkerId, ModelRuntimeConfig>| {
+            let mut changes = recurrent_rank_changes(workers, &mut seen);
+            changes.undeclared.sort();
+            changes.departed.sort();
+            (changes.undeclared, changes.departed)
+        };
+        let ranks = |worker_id, ranks: std::ops::Range<u32>| -> Vec<WorkerWithDpRank> {
+            ranks
+                .map(|rank| WorkerWithDpRank::new(worker_id, rank))
+                .collect()
+        };
+        assert_eq!(pass(&workers), (ranks(7, 0..2), vec![]));
+        assert_eq!(pass(&workers), (vec![], vec![]));
+
+        workers.insert(9, vllm_hybrid_worker(1));
+        assert_eq!(pass(&workers), (ranks(9, 0..1), vec![]));
+
+        // A worker that left: its ranks are gone, once.
+        workers.remove(&7);
+        assert_eq!(pass(&workers), (vec![], ranks(7, 0..2)));
+        assert_eq!(pass(&workers), (vec![], vec![]));
+        workers.insert(7, vllm_hybrid_worker(2));
+        assert_eq!(pass(&workers), (ranks(7, 0..2), vec![]));
+
+        // A worker with fewer ranks: the one it dropped is gone.
+        workers.insert(7, vllm_hybrid_worker(1));
+        assert_eq!(pass(&workers), (ranks(7, 0..1), ranks(7, 1..2)));
+
+        // A worker that comes back with other ranks and no recurrent group:
+        // the rank it declared is gone.
+        let dense = ModelRuntimeConfig {
+            data_parallel_size: 3,
+            ..Default::default()
+        };
+        workers.insert(7, dense);
+        assert_eq!(pass(&workers), (vec![], ranks(7, 0..1)));
+        assert_eq!(pass(&workers), (vec![], vec![]));
+
+        // A dense worker that leaves was never declared.
+        workers.remove(&8);
+        assert_eq!(pass(&workers), (vec![], vec![]));
+    }
+
+    /// A dense worker is remembered, so a later pass does not read its
+    /// layout again; it is forgotten when it leaves.
+    #[test]
+    fn a_reconciler_pass_reads_a_dense_worker_s_layout_once() {
+        let mut seen = RecurrentRanksSeen::new();
+        let mut workers = HashMap::from([(8, ModelRuntimeConfig::default())]);
+        let changes = recurrent_rank_changes(&workers, &mut seen);
+        assert!(changes.undeclared.is_empty() && changes.departed.is_empty());
+        assert_eq!(seen.get(&8), Some(&None));
+
+        // Under the same worker id the layout is not read a second time.
+        workers.insert(8, vllm_hybrid_worker(1));
+        let changes = recurrent_rank_changes(&workers, &mut seen);
+        assert!(changes.undeclared.is_empty() && changes.departed.is_empty());
+
+        workers.remove(&8);
+        workers.insert(9, ModelRuntimeConfig::default());
+        let changes = recurrent_rank_changes(&workers, &mut seen);
+        assert!(changes.undeclared.is_empty() && changes.departed.is_empty());
+        assert!(!seen.contains_key(&8));
+
+        workers.insert(8, vllm_hybrid_worker(1));
+        let changes = recurrent_rank_changes(&workers, &mut seen);
+        assert_eq!(changes.undeclared, vec![WorkerWithDpRank::new(8, 0)]);
+        assert!(changes.departed.is_empty());
+    }
+
+    /// The reconciler retires a departed rank on a remote primary's layout
+    /// table, which no worker removal reaches.
+    #[tokio::test]
+    async fn the_reconciler_retires_a_departed_rank_on_a_remote_primary() {
+        use dynamo_kv_hashing::LocalBlockHash;
+        use dynamo_kv_indexer::host::{RemotePrimary, TieredMatchDetails};
+
+        /// The reconciler asks the primary nothing.
+        struct IdlePrimary;
+        #[async_trait]
+        impl RemotePrimary for IdlePrimary {
+            async fn find_matches_by_tier(
+                &self,
+                _: Vec<LocalBlockHash>,
+                _: bool,
+            ) -> anyhow::Result<TieredMatchDetails> {
+                Ok(TieredMatchDetails::default())
+            }
+            async fn record_routing_decision(
+                &self,
+                _: WorkerWithDpRank,
+                _: RoutingDecisionHashes,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn use_kv_events(&self) -> bool {
+                true
+            }
+        }
+
+        async fn until(what: &str, holds: impl Fn() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !holds() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        }
+
+        let stays = WorkerWithDpRank::new(7, 0);
+        let leaves = WorkerWithDpRank::new(9, 0);
+        let (sender, workers) = watch::channel(HashMap::from([
+            (7, vllm_hybrid_worker(1)),
+            (9, vllm_hybrid_worker(1)),
+        ]));
+        let layouts = Arc::new(dynamo_kv_indexer::KvCacheGroupResidency::new());
+        let cancellation = CancellationToken::new();
+        start_recurrent_layout_reconciler(
+            Indexer::Remote {
+                recurrent_layouts: layouts.clone(),
+                primary: Arc::new(IdlePrimary),
+                approx: None,
+                primary_records_routing_decisions: false,
+            },
+            workers,
+            cancellation.clone(),
+        );
+        until("the first pass declares both workers", || {
+            layouts.is_hybrid(stays) && layouts.is_hybrid(leaves)
+        })
+        .await;
+
+        sender.send_modify(|workers| {
+            workers.remove(&leaves.worker_id);
+        });
+        until("the departed worker stops being hybrid", || {
+            !layouts.is_hybrid(leaves)
+        })
+        .await;
+        assert!(layouts.is_hybrid(stays));
+        cancellation.cancel();
+    }
+
+    fn is_hybrid(indexer: &Indexer, worker: WorkerWithDpRank) -> bool {
+        match indexer {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier.group_residency().is_hybrid(worker)
+            }
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_recurrent_layout_declares_every_rank_of_the_worker_hybrid() {
+        let indexer = dynamo_kv_indexer::create_indexer(16, 1);
+        let workers = HashMap::from([
+            (7, vllm_hybrid_worker(2)),
+            (8, ModelRuntimeConfig::default()),
+        ]);
+        reconcile_recurrent_layouts(&indexer, &workers).await;
+        for rank in 0..2 {
+            assert!(is_hybrid(&indexer, WorkerWithDpRank::new(7, rank)));
+        }
+        assert!(!is_hybrid(&indexer, WorkerWithDpRank::new(8, 0)));
+    }
+
+    #[tokio::test]
+    async fn approximate_router_leaves_an_advertised_hybrid_worker_dense() {
+        let worker = WorkerWithDpRank::from_worker_id(7);
+        let workers = HashMap::from([(7, vllm_hybrid_worker(1))]);
+        let router = make_router(
+            "recurrent-layout-approximate",
+            workers.clone(),
+            16,
+            fixed_policy(None, worker),
+            None,
+            Some(WorkerType::Decode),
+            "decode",
+            KvRouterConfig {
+                use_kv_events: false,
+                skip_initial_worker_wait: true,
+                router_event_threads: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Time for a reconciler's first pass, had one been started. No
+        // checkpoint event can arrive here, so a hybrid worker would lose the
+        // credit of every prefix the router records for it.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!is_hybrid(&router.indexer, worker));
+        // The declaration would have applied to this index.
+        reconcile_recurrent_layouts(&router.indexer, &workers).await;
+        assert!(is_hybrid(&router.indexer, worker));
+        router.cancellation_token.cancel();
     }
 
     #[tokio::test]
@@ -3460,6 +3882,7 @@ mod tests {
             release: tokio::sync::Notify::new(),
         });
         router.indexer = Indexer::Remote {
+            recurrent_layouts: Arc::new(dynamo_kv_indexer::KvCacheGroupResidency::new()),
             primary: record.clone(),
             approx: None,
             primary_records_routing_decisions: true,
@@ -3688,13 +4111,17 @@ mod tests {
                     );
                     router.free("queued").await.unwrap();
                 }
-                None => assert!(matches!(
+                None => assert_eq!(
                     result
                         .err()
                         .expect("no eligible worker")
-                        .downcast_ref::<KvSchedulerError>(),
-                    Some(KvSchedulerError::NoEndpoints)
-                )),
+                        .downcast_ref::<DynamoError>()
+                        .map(|error| (error.error_type(), error.message())),
+                    Some((
+                        ErrorType::Unavailable,
+                        "no endpoints available to route work"
+                    ))
+                ),
             }
             assert_eq!(router.pending_count(), 0);
             for id in ["busy-a", "busy-b"] {

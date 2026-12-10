@@ -23,12 +23,10 @@ pub use dynamo_protocols::validation::vllm::{
     validate_completion_logprobs as validate_logprobs, validate_min_p, validate_top_p,
 };
 
-use dynamo_runtime::config::{
-    env_is_truthy,
-    environment_names::llm::{
-        DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
-    },
+use dynamo_env_names::llm::{
+    DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
 };
+use dynamo_truthy::env_is_truthy;
 use serde_json::Value;
 
 /// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.
@@ -562,12 +560,26 @@ pub(crate) fn validate_tool_definition_conflicts(
     tools: &[ChatCompletionTool],
     choice: Option<&ChatCompletionToolChoiceOption>,
 ) -> anyhow::Result<()> {
+    if let Some((first_index, index)) = find_tool_definition_conflict(tools, choice) {
+        let name = &tools[index].function.name;
+        anyhow::bail!(
+            "Conflicting definitions for tool '{name}' in tools[{first_index}] and \
+             tools[{index}]: parameter schemas or strict settings differ"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn find_tool_definition_conflict(
+    tools: &[ChatCompletionTool],
+    choice: Option<&ChatCompletionToolChoiceOption>,
+) -> Option<(usize, usize)> {
     if tools.len() < 2 {
-        return Ok(());
+        return None;
     }
 
     let selected_name = match choice {
-        Some(ChatCompletionToolChoiceOption::None) => return Ok(()),
+        Some(ChatCompletionToolChoiceOption::None) => return None,
         Some(ChatCompletionToolChoiceOption::Named(named)) => Some(named.function.name.as_str()),
         _ => None,
     };
@@ -584,13 +596,10 @@ pub(crate) fn validate_tool_definition_conflicts(
         }
         let first = &tools[first_index].function;
         if first.parameters != tool.function.parameters || first.strict != tool.function.strict {
-            anyhow::bail!(
-                "Conflicting definitions for tool '{name}' in tools[{first_index}] and \
-                 tools[{index}]: parameter schemas or strict settings differ"
-            );
+            return Some((first_index, index));
         }
     }
-    Ok(())
+    None
 }
 
 fn normalize_dynamic_system_tool(
@@ -1641,11 +1650,7 @@ mod tests {
         let error = result.expect_err("value must be rejected").into();
         assert_eq!(error.to_string(), expected);
         assert_eq!(error.chain().count(), 1);
-        assert!(
-            error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
-                .is_none()
-        );
+        assert!(error.downcast_ref::<dynamo_error::DynamoError>().is_none());
     }
 
     #[test]

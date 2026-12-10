@@ -41,24 +41,25 @@ pub(super) enum LoadObservationOutcome {
 /// not part of this snapshot; [`SchedulerLoadState`] aggregates them from the
 /// scheduler-load subject, where each view carries its scheduler group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolLoadSnapshot {
-    pub producer: ProducerIdentity,
+pub(crate) struct PoolLoadSnapshot {
+    pub(crate) producer: ProducerIdentity,
     /// Aggregate authoritative KV usage, available only after every declared rank
     /// has reported at least once for the current capacity generation.
-    pub kv_used_blocks: Option<u64>,
+    pub(crate) kv_used_blocks: Option<u64>,
     /// Aggregate KV capacity, available only when every declared rank publishes a
     /// non-zero capacity.
-    pub total_kv_blocks: Option<u64>,
+    pub(crate) total_kv_blocks: Option<u64>,
     /// Declared ranks that have published authoritative KV usage.
-    pub kv_observed_ranks: usize,
+    pub(crate) kv_observed_ranks: usize,
     /// Declared ranks whose KV capacity is known and non-zero.
-    pub kv_capacity_ranks: usize,
+    pub(crate) kv_capacity_ranks: usize,
     /// Worker ranks declared by the current runtime configuration.
-    pub kv_expected_ranks: usize,
+    pub(crate) kv_expected_ranks: usize,
 }
 
+#[cfg(test)]
 impl PoolLoadSnapshot {
-    pub fn has_degraded_coverage(self) -> bool {
+    pub(crate) fn has_degraded_coverage(self) -> bool {
         self.kv_expected_ranks == 0
             || self.kv_observed_ranks < self.kv_expected_ranks
             || self.kv_capacity_ranks < self.kv_expected_ranks
