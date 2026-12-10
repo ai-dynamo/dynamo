@@ -8,6 +8,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -87,19 +88,19 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			}
 			require.NoError(t, env.Client().Create(ctx, modelConfig))
 
-			t.Log("Create the dependency Service with no endpoints and keep its Deployment at zero replicas")
+			t.Log("Create the dependency Service without a selector and start the dependency Pod")
 			dependencyLabels := map[string]string{"app": dependency.name}
-			require.NoError(t, env.Client().Create(ctx, &corev1.Service{
+			dependencyService := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: dependency.name, Namespace: env.Namespace()},
 				Spec: corev1.ServiceSpec{
-					Selector: dependencyLabels,
-					Ports:    []corev1.ServicePort{{Name: dependency.name, Port: dependency.port, TargetPort: intstr.FromInt32(dependency.port)}},
+					Ports: []corev1.ServicePort{{Name: dependency.name, Port: dependency.port, TargetPort: intstr.FromInt32(dependency.port)}},
 				},
-			}))
+			}
+			require.NoError(t, env.Client().Create(ctx, dependencyService))
 			dependencyDeployment := &appsv1.Deployment{
 				ObjectMeta: metav1.ObjectMeta{Name: dependency.name, Namespace: env.Namespace()},
 				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To(int32(0)),
+					Replicas: ptr.To(int32(1)),
 					Selector: &metav1.LabelSelector{MatchLabels: dependencyLabels},
 					Template: corev1.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{Labels: dependencyLabels},
@@ -125,6 +126,13 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				},
 			}
 			require.NoError(t, env.Client().Create(ctx, dependencyDeployment))
+
+			t.Log("Wait for the dependency Pod to become ready before starting the frontend and worker")
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				deployment := &appsv1.Deployment{}
+				require.NoError(c, env.Client().Get(ctx, client.ObjectKeyFromObject(dependencyDeployment), deployment))
+				require.Equal(c, int32(1), deployment.Status.AvailableReplicas)
+			}, 2*time.Minute, time.Second)
 
 			t.Log("Create a frontend with explicit startup protection and a runtime 1.6.0 mock worker")
 			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
@@ -222,16 +230,23 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			require.NotEmpty(t, frontendPod)
 
 			t.Log("Keep the dependency unavailable for 60 seconds from the first container start and observe a frontend retry")
-			const endpointReadyTimeout = 30 * time.Second
-			// Bound the default runtime connection timeout conservatively from the first container start.
-			startupDeadline := earliestStart.Add(2 * time.Minute)
-			restoreBy := startupDeadline.Add(-endpointReadyTimeout)
+			const (
+				startupConnectTimeout = 2 * time.Minute
+				maxRetryBackoff       = 30 * time.Second // etcd's startup retry cap
+				connectionMargin      = 5 * time.Second
+				endpointReadyTimeout  = 10 * time.Second
+			)
+			endpointReadyBy := earliestStart.Add(startupConnectTimeout - maxRetryBackoff - connectionMargin)
+			restoreBy := endpointReadyBy.Add(-endpointReadyTimeout)
 			outageUntil := earliestStart.Add(time.Minute)
+			restoreCtx, cancelRestore := context.WithDeadline(ctx, restoreBy)
+			defer cancelRestore()
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
 				pods := &corev1.PodList{}
-				require.NoError(t, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
+				require.NoError(t, env.Client().List(restoreCtx, pods, client.InNamespace(env.Namespace()), podSelector),
+					"observe the application Pods before restoring %s", dependency.name)
 				require.Len(t, pods.Items, 2)
 				for _, pod := range pods.Items {
 					require.Equal(t, podIDs[pod.Name], pod.UID)
@@ -248,29 +263,33 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 						}
 					}
 				}
-				require.True(t, time.Now().Before(restoreBy), "no time left to restore %s within the startup budget", dependency.name)
 				if !time.Now().Before(outageUntil) {
 					logs, err := kubeClient.CoreV1().Pods(env.Namespace()).GetLogs(frontendPod, &corev1.PodLogOptions{
 						Container: commonconsts.MainContainerName,
-					}).Timeout(2 * time.Second).DoRaw(ctx)
+					}).Timeout(2 * time.Second).DoRaw(restoreCtx)
 					if err == nil && strings.Contains(string(logs), dependency.retryLog) {
 						break
 					}
 				}
 				select {
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
+				case <-restoreCtx.Done():
+					t.Fatalf("wait for a frontend retry before restoring %s: %v", dependency.name, restoreCtx.Err())
 				case <-ticker.C:
 				}
 			}
 
-			t.Log("Start the dependency and wait for a ready Service endpoint inside the default startup deadline")
-			require.NoError(t, env.Client().Get(ctx, client.ObjectKeyFromObject(dependencyDeployment), dependencyDeployment))
-			dependencyDeployment.Spec.Replicas = ptr.To(int32(1))
-			require.NoError(t, env.Client().Update(ctx, dependencyDeployment))
+			t.Log("Expose the ready dependency Pod and wait for its Service endpoint before the last retry window")
+			serviceBeforeRestore := dependencyService.DeepCopy()
+			dependencyService.Spec.Selector = dependencyLabels
+			require.NoError(t, env.Client().Patch(restoreCtx, dependencyService, client.MergeFrom(serviceBeforeRestore)),
+				"restore %s before its endpoint publication window", dependency.name)
+			cancelRestore()
+
+			endpointCtx, cancelEndpoint := context.WithDeadline(ctx, endpointReadyBy)
+			defer cancelEndpoint()
 			require.Eventually(t, func() bool {
 				slices := &discoveryv1.EndpointSliceList{}
-				if err := env.Client().List(ctx, slices, client.InNamespace(env.Namespace()), client.MatchingLabels{discoveryv1.LabelServiceName: dependency.name}); err != nil {
+				if err := env.Client().List(endpointCtx, slices, client.InNamespace(env.Namespace()), client.MatchingLabels{discoveryv1.LabelServiceName: dependency.name}); err != nil {
 					return false
 				}
 				for _, slice := range slices.Items {
@@ -281,7 +300,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					}
 				}
 				return false
-			}, min(endpointReadyTimeout, time.Until(startupDeadline)), time.Second)
+			}, time.Until(endpointReadyBy), time.Second, "publish the %s endpoint with time left for a startup retry", dependency.name)
 
 			t.Log("Wait for both original pods to become ready with no restarts")
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
