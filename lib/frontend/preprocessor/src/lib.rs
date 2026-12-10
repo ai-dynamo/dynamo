@@ -128,9 +128,6 @@ use dynamo_frontend_protocols::worker::llm_backend::{
 };
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 
-/// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
-/// return `Encoding::Sp` with an exactly sized buffer, so a copy only adds a prompt-sized
-/// allocation per request; the Hugging Face encoding still needs one.
 /// Truncates `token_ids`, a text encoded with the tokenizer's special tokens, to `limit`
 /// tokens the way Hugging Face tokenizer truncation does: text tokens are dropped from the
 /// end and the special tokens before and after the text are kept. `content` is the same
@@ -154,6 +151,9 @@ fn truncate_keeping_special_tokens(
     Some(truncated)
 }
 
+/// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
+/// return `Encoding::Sp` with an exactly sized buffer, so a copy only adds a prompt-sized
+/// allocation per request; the Hugging Face encoding still needs one.
 fn into_token_ids(encoding: Encoding) -> Vec<TokenIdType> {
     match encoding {
         Encoding::Sp(token_ids) => token_ids,
@@ -5842,22 +5842,42 @@ impl OpenAIPreprocessor {
                 }
                 _ => Vec::new(),
             };
-            for (index, token_ids) in all_token_ids.iter_mut().enumerate() {
-                if token_ids.len() <= limit {
-                    continue;
-                }
-                // Right truncation keeps the first N tokens. Like the Hugging Face
-                // tokenizer truncation vLLM uses, it drops text tokens and keeps the
-                // special tokens added around the text ([CLS] ... [SEP], or a trailing
-                // EOS that last-token pooling reads).
-                if effective_add_special_tokens && let Some(text) = texts.get(index) {
-                    let content = embedding_tokenizers.tokenizer(false)?.encode(text)?;
-                    if let Some(truncated) =
+            let oversized: Vec<usize> = all_token_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, token_ids)| token_ids.len() > limit)
+                .map(|(index, _)| index)
+                .collect();
+            // Right truncation keeps the first N tokens. Like the Hugging Face tokenizer
+            // truncation vLLM uses, it drops text tokens and keeps the special tokens added
+            // around the text ([CLS] ... [SEP], or a trailing EOS that last-token pooling
+            // reads). That needs each text encoded without special tokens. A zero limit
+            // leaves no room for text, so it skips loading that tokenizer.
+            let contents = if effective_add_special_tokens
+                && limit > 0
+                && !oversized.is_empty()
+                && texts.len() == all_token_ids.len()
+            {
+                let tokenizer = embedding_tokenizers.tokenizer(false)?;
+                let strs: Vec<String> = oversized
+                    .iter()
+                    .map(|&index| texts[index].to_string())
+                    .collect();
+                tokio::task::spawn_blocking(move || {
+                    tokenizer.encode_batch(&strs.iter().map(String::as_str).collect::<Vec<_>>())
+                })
+                .await??
+            } else {
+                Vec::new()
+            };
+            for (position, &index) in oversized.iter().enumerate() {
+                let token_ids = &mut all_token_ids[index];
+                if let Some(content) = contents.get(position)
+                    && let Some(truncated) =
                         truncate_keeping_special_tokens(token_ids, content.token_ids(), limit)
-                    {
-                        *token_ids = truncated;
-                        continue;
-                    }
+                {
+                    *token_ids = truncated;
+                    continue;
                 }
                 token_ids.truncate(limit);
             }
@@ -10058,6 +10078,29 @@ mod token_data_tests {
             "{error:#}"
         );
         assert_eq!(*backend.0.lock().unwrap(), vec![vec![vec![0, 2]]]);
+    }
+
+    #[tokio::test]
+    async fn embedding_zero_truncation_skips_content_tokenizer() {
+        let mut mdc = ModelDeploymentCard::load_from_disk(LLAMA_DIR, None).unwrap();
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
+        mdc.prompt_formatter = None;
+        mdc.chat_template_file = None;
+        let preprocessor = OpenAIPreprocessor::new_for_embeddings(mdc).unwrap();
+        let request: NvCreateEmbeddingRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "input": ["Hello world", "from Dynamo"],
+            "add_special_tokens": true,
+            "truncate_prompt_tokens": 0
+        }))
+        .unwrap();
+        let (preprocessed, _) = preprocessor
+            .preprocess_embedding_request(&request)
+            .await
+            .unwrap();
+        assert_eq!(preprocessed.token_ids, vec![Vec::<u32>::new(); 2]);
+        let tokenizers = preprocessor.embedding_tokenizers.as_ref().unwrap();
+        assert!(tokenizers.without_special_tokens.get().is_none());
     }
 
     #[test]

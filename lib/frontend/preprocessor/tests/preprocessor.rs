@@ -1769,14 +1769,12 @@ mod embedding_without_chat_template {
             let expected = vec![bos, 15043, 3186, 515, eos];
             assert_eq!(truncated, vec![expected.clone(), expected]);
 
-            // A limit that does not cut the text leaves it unchanged.
             let untouched = preprocess_embedding(&preprocessor, json!(text), Some(7))
                 .await
                 .unwrap()
                 .token_ids;
             assert_eq!(untouched[0], full[0]);
 
-            // Without special tokens there is nothing to keep.
             let request = embedding_request_with_options(json!(text), Some(false), Some(3));
             let plain = preprocessor
                 .preprocess_embedding_request(&request)
