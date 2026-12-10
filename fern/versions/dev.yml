@@ -315,6 +315,8 @@ navigation:
             path: ../pages-dev/cli/operations/observability.mdx
           - page: Benchmarking with AIPerf
             path: ../pages-dev/cli/operations/benchmarking-with-aiperf.mdx
+          - page: NUMA Binding
+            path: ../pages-dev/cli/operations/numa-binding.md
           - page: LoRA Adapters
             path: ../pages-dev/cli/operations/lora-adapters.md
   - tab: developer-guide
