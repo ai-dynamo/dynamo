@@ -953,9 +953,11 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   therefore use another robot's IDs, so serve this route only to clients you trust.
 
   The frontend checks each replica about once a second; a check waits up to 2 seconds for a
-  replica that does not answer. When a replica fails three checks in a row (3 to 9 seconds), the
-  frontend withdraws that replica and closes its open sessions with WebSocket code 1012. It then
-  probes that replica again after a delay of 1 to 30 seconds and serves it again once it answers.
+  replica that does not answer. A replica that fails a check refuses new sessions until it passes
+  one, and the router passes it over. When a replica fails three checks in a row (3 to 9 seconds),
+  the frontend withdraws that replica and closes its open sessions with WebSocket code 1012. It
+  then probes that replica again after a delay of 1 to 30 seconds and serves it again once it
+  answers.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>

@@ -274,6 +274,44 @@ async fn health_check_tracks_estimated_finish_and_detects_down_or_model_change()
 }
 
 #[tokio::test]
+async fn a_replica_known_not_to_serve_refuses_new_sessions() {
+    use dynamo_backend_common::error::{BackendError, ErrorType};
+
+    let server = spawn_server(b"a", 1).await;
+    let replica = started_replica(&server).await;
+    let open = || {
+        replica.generate(Context::new(RequestStream::new(Box::pin(
+            futures::stream::iter([ActionFrame::binary(vec![0x80])]),
+        ))))
+    };
+    assert!(open().await.is_ok());
+
+    // One failed health round is enough: the replica is withdrawn only after three, and
+    // until then the router must pass it over, which it does for this error type.
+    for failing in ["down", "another model"] {
+        match failing {
+            "down" => server.estimate.store(DOWN, Ordering::Relaxed),
+            _ => *server.model.lock().unwrap() = "other-model".to_string(),
+        }
+        replica.check().await.unwrap_err();
+        let Err(refused) = open().await else {
+            panic!("a replica whose scheduler is {failing} must refuse a new session");
+        };
+        assert_eq!(
+            refused.error_type(),
+            ErrorType::Backend(BackendError::CannotConnect),
+            "{failing}"
+        );
+
+        // The next round that succeeds puts the replica back in service.
+        server.estimate.store(1, Ordering::Relaxed);
+        *server.model.lock().unwrap() = "test".to_string();
+        replica.check().await.unwrap();
+        assert!(open().await.is_ok(), "{failing}");
+    }
+}
+
+#[tokio::test]
 async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action() {
     let server = spawn_server(b"packed action", 0).await;
     // 7-element predict/1 (backward compatible).

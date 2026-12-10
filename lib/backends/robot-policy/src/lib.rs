@@ -250,6 +250,13 @@ impl ActionEngine for PolicyReplica {
         if self.closed.is_cancelled() {
             return Err(engine_shutdown("policy replica stopped"));
         }
+        // The last health round found the scheduler down, or serving another model. A session
+        // opened now would get the cached metadata and then fail every observation in a data
+        // frame, which the router does not read. Refuse it with the error type that makes the
+        // router pass this replica over until a round succeeds or the replica is withdrawn.
+        if self.state.load(Ordering::Relaxed) == NOT_SERVING {
+            return Err(cannot_connect(format!("{}: not serving", self.url)));
+        }
         let client = self.client.clone();
         let metadata = self.metadata.read().unwrap().clone();
         let closed = self.closed.clone();
