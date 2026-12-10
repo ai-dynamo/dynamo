@@ -28,4 +28,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 dashmap = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

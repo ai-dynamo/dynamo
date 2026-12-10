@@ -306,8 +306,12 @@ async fn run_batcher<T, E>(
         }
     }
 
-    if cancelled && let BatchPublisher::Async(async_pub) = &publisher {
-        async_pub.close();
+    if let BatchPublisher::Async(async_pub) = &publisher {
+        if cancelled {
+            async_pub.close();
+        } else {
+            async_pub.release_publisher();
+        }
     }
 }
 

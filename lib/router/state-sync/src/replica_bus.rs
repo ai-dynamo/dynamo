@@ -253,6 +253,10 @@ impl AsyncReplicaPublisher for AsyncEventPlanePublisher {
         self.tasks.cancel.clone()
     }
 
+    fn release_publisher(&self) {
+        self.tasks.publisher_slot.store(None);
+    }
+
     fn close(&self) {
         self.tasks.shutdown_now();
     }
@@ -296,6 +300,7 @@ fn record_inbound_drop(counter: &AtomicU64, subject: &'static str, kind: &'stati
 pub struct EventPlaneSubjectBus {
     replica_id: u64,
     subject: &'static str,
+    runtime: tokio::runtime::Handle,
     outbound_capacity: usize,
     inbound_capacity: usize,
     inbound: Arc<InlineDispatch>,
@@ -452,6 +457,7 @@ impl EventPlaneSubjectBus {
         Ok(Self {
             replica_id: publisher_id.unwrap_or_else(|| rand::random::<u64>() | 1),
             subject,
+            runtime: tokio::runtime::Handle::current(),
             outbound_capacity,
             inbound_capacity,
             inbound,
@@ -564,9 +570,8 @@ impl ReplicaBus for EventPlaneSubjectBus {
         if topic != self.subject {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
-        let rt = tokio::runtime::Handle::try_current().map_err(|_| ReplicaBusError::NoRuntime)?;
         self.inbound.attach(topic, on_item)?;
-        let publisher = match self.spawn_sync_publisher(&rt) {
+        let publisher = match self.spawn_sync_publisher(&self.runtime) {
             Ok(publisher) => publisher,
             Err(err) => {
                 self.tasks.shutdown_now();
@@ -605,7 +610,6 @@ impl ReplicaBus for EventPlaneSubjectBus {
         if topic != self.subject {
             return Err(ReplicaBusError::UnsupportedTopic(topic.to_string()));
         }
-        let rt = tokio::runtime::Handle::try_current().map_err(|_| ReplicaBusError::NoRuntime)?;
         let (tx, rx) = mpsc::channel(self.inbound_capacity);
         let drop_counter = self.inbound.dropped_counter();
         let subject = self.subject;
@@ -616,7 +620,7 @@ impl ReplicaBus for EventPlaneSubjectBus {
             }
         });
         self.inbound.attach(topic, handler)?;
-        let publisher = match self.spawn_sync_publisher(&rt) {
+        let publisher = match self.spawn_sync_publisher(&self.runtime) {
             Ok(publisher) => publisher,
             Err(err) => {
                 self.tasks.shutdown_now();

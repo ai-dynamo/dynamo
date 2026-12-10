@@ -348,7 +348,6 @@ async fn batched_inline_async_reports_decode_errors_and_closes_on_bus_cancel() {
     }));
     assert_eq!(decode_errors.load(Ordering::Relaxed), 1);
 
-    // Cancelling the bus token exits run_batcher and calls async_pub.close().
     bus.cancel.cancel();
     tokio::time::timeout(Duration::from_secs(1), async {
         while !bus.closed.load(Ordering::Acquire) {

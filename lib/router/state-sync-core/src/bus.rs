@@ -247,6 +247,11 @@ pub trait AsyncReplicaPublisher: Send + Sync {
     /// batcher tasks exit promptly on bus or runtime shutdown.
     fn cancellation_token(&self) -> CancellationToken;
 
+    /// Releases outbound publication resources (e.g. discovery publisher
+    /// registration) when the outbound stream reaches EOF while keeping inbound
+    /// delivery active.
+    fn release_publisher(&self) {}
+
     /// Closes the underlying channel registration at most once and releases
     /// transport resources synchronously.
     fn close(&self);
