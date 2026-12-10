@@ -516,6 +516,11 @@ where
         classifier: Box<dyn RequestClassifier>,
         shutdown: CancellationToken,
     ) -> bool {
+        // Building a runtime attaches the classifier's dispatch gate and spawns its delivery
+        // task, so refuse a second classifier before building one.
+        if self.request_classifier.get().is_some() {
+            return false;
+        }
         self.install_request_classifier_runtime(RequestClassifierRuntime::new(classifier, shutdown))
     }
 
@@ -1581,6 +1586,23 @@ mod tests {
             admitted.is_some(),
             "the gate's notify must recheck held lanes"
         );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_classifier_is_refused_before_its_gate_is_attached() {
+        // Both classifiers return the same gate, and `TestGate` accepts one handle only.
+        let gate = TestGate::holding(&[], None);
+        let (scheduler, _slots, _configs, cancel) =
+            make_scheduler(HashMap::new(), None, false, None);
+        assert!(scheduler.install_request_classifier(
+            Box::new(GateClassifier(Arc::clone(&gate))),
+            cancel.clone(),
+        ));
+        assert!(!scheduler.install_request_classifier(
+            Box::new(GateClassifier(Arc::clone(&gate))),
+            cancel.clone(),
+        ));
         cancel.cancel();
     }
 
