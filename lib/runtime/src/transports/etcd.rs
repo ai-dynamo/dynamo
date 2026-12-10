@@ -4,7 +4,6 @@
 use crate::runtime::Runtime;
 use anyhow::{Context, Result};
 
-use async_nats::jetstream::kv;
 use derive_builder::Builder;
 use derive_getters::Dissolve;
 use futures::StreamExt;
@@ -14,21 +13,19 @@ use tokio::sync::{RwLock, mpsc};
 use validator::Validate;
 
 use etcd_client::{
-    Certificate, Compare, CompareOp, DeleteOptions, GetOptions, Identity, LockClient, LockOptions,
+    Certificate, Compare, CompareOp, DeleteOptions, GetOptions, Identity, LockOptions,
     LockResponse, PutOptions, PutResponse, TlsOptions, Txn, TxnOp, TxnOpResponse, WatchOptions,
-    WatchStream, Watcher,
+    WatchStream,
 };
 pub use etcd_client::{ConnectOptions, KeyValue, LeaseClient};
-use tokio::time::{Duration, Instant, interval};
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 mod connector;
 mod lease;
-mod lock;
 
 use connector::Connector;
 use lease::*;
-pub use lock::*;
 
 use super::utils::build_in_runtime;
 use crate::config::env_config::positive_secs_or_default;
