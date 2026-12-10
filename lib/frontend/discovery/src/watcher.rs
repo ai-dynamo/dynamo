@@ -3606,7 +3606,7 @@ request_classifier:
                 Arc::new(Metrics::new()),
             );
             for (worker_mode, supported) in [
-                (None, frontend_mode.supports_actions()),
+                (None, frontend_mode != RouterMode::KV),
                 (Some(RouterMode::RoundRobin), true),
                 (Some(RouterMode::Random), true),
                 (Some(RouterMode::LeastLoaded), true),
