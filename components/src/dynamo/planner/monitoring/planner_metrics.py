@@ -30,6 +30,13 @@ LOAD_DECISION_STATES = [
     "gpu_budget_guard_hold",
     "gpu_budget_reconcile",
     "missing_engine_metadata",
+    # Load-scaling gates.
+    "scale_cooldown",
+    "scale_down_pending_consecutive",
+    "scale_down_refused_inflight_growing",
+    "scale_down_spacing",
+    # Throughput scaling next to load scaling.
+    "throughput_scale_down",
 ]
 
 THROUGHPUT_DECISION_STATES = [
@@ -50,6 +57,8 @@ THROUGHPUT_DECISION_STATES = [
     "no_change",
     "gpu_budget_reconcile",
     "missing_engine_metadata",
+    # throughput_require_eligible_capacity: the capacity estimate misses the SLA.
+    "capacity_misses_sla",
 ]
 
 

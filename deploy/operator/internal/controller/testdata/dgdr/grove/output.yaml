@@ -8,8 +8,7 @@ metadata:
   name: aic-profiler-dgd
 spec:
   components:
-    - minAvailable: 1
-      name: Frontend
+    - name: Frontend
       podTemplate:
         spec:
           containers:
@@ -23,8 +22,7 @@ spec:
       replicas: 1
       runtimeVersionOverride: 1.4.0
       type: frontend
-    - minAvailable: 1
-      name: decode
+    - name: decode
       podTemplate:
         spec:
           containers:
@@ -38,16 +36,7 @@ spec:
                 - --disaggregation-mode
                 - decode
                 - --ais-perf-model
-                - --ais-backend
-                - vllm
-                - --ais-backend-version
-                - 0.24.0
-                - --ais-system
-                - h100_sxm
-                - --ais-tp-size
-                - "1"
-                - --ais-attention-dp-size
-                - "1"
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -63,8 +52,7 @@ spec:
       replicas: 1
       runtimeVersionOverride: 1.4.0
       type: decode
-    - minAvailable: 1
-      name: prefill
+    - name: prefill
       podTemplate:
         spec:
           containers:
@@ -78,16 +66,7 @@ spec:
                 - --disaggregation-mode
                 - prefill
                 - --ais-perf-model
-                - --ais-backend
-                - vllm
-                - --ais-backend-version
-                - 0.24.0
-                - --ais-system
-                - h100_sxm
-                - --ais-tp-size
-                - "1"
-                - --ais-attention-dp-size
-                - "1"
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -118,7 +97,7 @@ spec:
     cliques:
       - annotations:
           nvidia.com/dynamo-discovery-backend: kubernetes
-          nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+          nvidia.com/dynamo-operator-origin-version: $var:operator-version
         labels:
           nvidia.com/dynamo-component: Frontend
           nvidia.com/dynamo-component-type: frontend
@@ -207,7 +186,7 @@ spec:
           roleName: frontend
       - annotations:
           nvidia.com/dynamo-discovery-backend: kubernetes
-          nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+          nvidia.com/dynamo-operator-origin-version: $var:operator-version
         labels:
           nvidia.com/dynamo-component: decode
           nvidia.com/dynamo-component-type: decode
@@ -234,16 +213,7 @@ spec:
                   - --disaggregation-mode
                   - decode
                   - --ais-perf-model
-                  - --ais-backend
-                  - vllm
-                  - --ais-backend-version
-                  - 0.24.0
-                  - --ais-system
-                  - h100_sxm
-                  - --ais-tp-size
-                  - "1"
-                  - --ais-attention-dp-size
-                  - "1"
+                  - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                   - --engine-type
                   - vllm
                 command:
@@ -343,7 +313,7 @@ spec:
           roleName: decode
       - annotations:
           nvidia.com/dynamo-discovery-backend: kubernetes
-          nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+          nvidia.com/dynamo-operator-origin-version: $var:operator-version
         labels:
           nvidia.com/dynamo-component: prefill
           nvidia.com/dynamo-component-type: prefill
@@ -370,16 +340,7 @@ spec:
                   - --disaggregation-mode
                   - prefill
                   - --ais-perf-model
-                  - --ais-backend
-                  - vllm
-                  - --ais-backend-version
-                  - 0.24.0
-                  - --ais-system
-                  - h100_sxm
-                  - --ais-tp-size
-                  - "1"
-                  - --ais-attention-dp-size
-                  - "1"
+                  - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                   - --engine-type
                   - vllm
                 command:

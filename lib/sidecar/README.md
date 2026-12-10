@@ -19,6 +19,8 @@ registers it with Dynamo and serves its requests.
 Engine-specific guides: [vLLM](vllm/README.md), [SGLang](sglang/README.md),
 [TensorRT-LLM](trtllm/README.md).
 
+See [support notes](SUPPORT_NOTES.md) for feature restrictions and operational limits.
+
 ## Installation
 
 ### pip
@@ -36,8 +38,8 @@ The CPU-only `dynamo-sidecar` image contains all three sidecars and is
 published to NGC:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
-docker run --rm nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version> vllm --help
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
+docker run --rm nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag> vllm --help
 ```
 
 To build it from the repository root instead:

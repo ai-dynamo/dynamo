@@ -5,26 +5,59 @@ title: Sidecar Backends
 subtitle: Run Dynamo beside a stock inference engine through its native gRPC API.
 ---
 
-> [!WARNING]
-> **Experimental.** Sidecar packaging, launchers, and API coverage are still
-> evolving. The sidecar path does not yet match every feature of the in-process
-> backends.
-
 A Dynamo sidecar runs beside the inference engine process. It registers the
 engine with Dynamo discovery, forwards engine events into the Dynamo event
 plane, and serves requests from the Dynamo frontend by calling the engine's
 native gRPC API.
 
-## Design Goals
+## Backend Support Matrix
 
-- Keep the upstream engine's native serve path and argument surface.
-- Move toward public, versioned gRPC contracts with explicit backward
-  compatibility instead of importing private engine APIs.
-- Isolate Dynamo and engine dependencies in separate processes.
-- Attribute failures through engine-specific and Dynamo-specific logs and health
-  checks.
-- Reuse Dynamo's frontend, routing, planning, and disaggregated-serving
-  orchestration.
+**Legend:** Supported = available through the sidecar; Limited = available with restrictions; Engine-configured = enabled in the native engine; No = unavailable. See the linked backend support notes for details.
+
+| Capability | [vLLM](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md#vllm) | [SGLang](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md#sglang) | [TensorRT-LLM](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md#tensorrt-llm) |
+|---|---|---|---|
+| Text generation, streaming, and cancellation | Supported | Supported | Supported |
+| Tool calling through the Dynamo frontend | Supported | Supported | Supported |
+| Disaggregated prefill/decode serving | Supported | Supported | Supported |
+| KV-aware routing | Supported | Supported | Supported |
+| Multimodal input | Supported: image, video, audio | Supported: image, video, audio | Images, video, and engine-advertised audio |
+| Separate multimodal encoder workers | Supported | No | Experimental: images, requires a compatible native encoder build |
+| LoRA adapters | Supported | No | No |
+| Structured output and logprobs | Supported | Supported | Supported: no prompt logprobs |
+| Embedding endpoints | No | No | No |
+| Runtime weight updates and sleep/wake controls | Limited | No | No |
+
+### Deployment
+
+| Capability | vLLM | SGLang | TensorRT-LLM |
+|---|---|---|---|
+| Kubernetes single-node deployment | Supported | Supported | Supported |
+| Kubernetes multinode deployment | Supported | Supported | Supported |
+
+### Operations and Recovery
+
+| Capability | vLLM | SGLang | TensorRT-LLM |
+|---|---|---|---|
+| Observability: metrics, logs, and tracing | Limited | Limited | Limited |
+| SLA-based planner and autoscaling | No | No | No |
+| Native engine cache offloading | Engine-configured | Engine-configured | Engine-configured |
+| GPU Memory Service (GMS) | Requires separate integration | Requires separate integration | Requires separate integration |
+| Checkpoint/restore | Requires separate integration | Requires separate integration | Requires separate integration |
+| Shadow-engine failover | Requires separate integration | Requires separate integration | Requires separate integration |
+| In-flight request migration | Supported: opt-in token replay | Supported: opt-in token replay | Supported: opt-in token replay |
+| Graceful shutdown and draining | Limited: bounded drain | Limited: bounded drain | Limited: bounded drain |
+| Speculative decoding | Engine-configured | Engine-configured | Engine-configured |
+
+For engine-version requirements and launch examples, see [vLLM](../../modular-components/backends/vllm/sidecar.md), [SGLang](../../modular-components/backends/sglang/sidecar.md), and [TensorRT-LLM](../../modular-components/backends/tensorrt-llm/sidecar.md).
+
+### Protocol Versions
+
+Each sidecar talks to its engine through a public, versioned gRPC contract:
+[`vllm-proto`](https://crates.io/crates/vllm-proto) for vLLM,
+[`sglang-api-types`](https://crates.io/crates/sglang-api-types) for SGLang, and
+[`openengine`](https://crates.io/crates/openengine) for TensorRT-LLM. For the
+version each Dynamo and engine release speaks, see
+[Sidecar Protocol Versions](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ## Architecture
 
@@ -67,7 +100,7 @@ enforce `runAsNonRoot`.
 The sidecar image is published to NGC for each release, starting with 1.6.0:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>  # 1.6.0 or later
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>  # 1.6.0 or later
 ```
 
 To build it from source instead, run from the repository root with the
@@ -78,9 +111,6 @@ docker build -f lib/sidecar/Dockerfile -t dynamo-sidecar:1.6.0-dev .
 ```
 
 ## Pod Layout
-
-> [!NOTE]
-> Kubernetes sidecar mode is a work in progress.
 
 The engine and sidecar share one worker pod. The engine is the `main`
 container; the sidecar is a
@@ -93,29 +123,24 @@ podTemplate:
   spec:
     initContainers:
     - name: runtime
-      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
+      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
       command: [dynamo-vllm-sidecar]
       args: [--grpc-endpoint, 127.0.0.1:30001]
       restartPolicy: Always
     containers:
     - name: main
-      image: vllm/vllm-openai:<version>
+      image: vllm/vllm-openai:<tag>
 ```
 
-Kubernetes starts the sidecar before the engine and keeps it running for the
-life of the pod. Declaring the `runtime` init container enables sidecar mode in
-the Dynamo operator, which gives the sidecar `/live` and `/health` probes on
-port `9090`; in host-network LPX Agent Pods the sidecar keeps only the probes its
-template declares. These probes do not track engine loading, so keep the engine's own
-probes on `main`. Sidecar mode supports worker, prefill, and decode components,
-and LPX components through their role templates.
-SGLang, vLLM, and TensorRT-LLM multinode deployments require explicit leader and
-worker role PodTemplates. Set `backendFramework` explicitly, as the examples do: the
-operator does not infer a backend from a native engine command. The leader declares
-`runtime`. Worker placement depends on the engine topology. See the
+For deployment examples, see the
 [SGLang guide](../../modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes),
 the [vLLM guide](../../modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
 and the [TensorRT-LLM guide](../../modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
+
+## Migrating from In-Process Backends
+
+To move an existing DynamoGraphDeployment from in-process workers to sidecars,
+see [Migrate to Sidecar Backends](../../../../kubernetes/model-deployment/migrate-to-sidecar-backends.md).
 
 ## Topologies
 

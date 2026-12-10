@@ -16,7 +16,6 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::component::{Endpoint, Instance};
 use crate::config::environment_names::runtime as env_runtime;
 use crate::discovery::{Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId};
-use crate::routing_policy::{RoutingOccupancyState, get_or_create_routing_occupancy_state};
 use crate::traits::DistributedRuntimeProvider;
 
 /// Default interval for periodic reconciliation of instance_avail with instance_source
@@ -63,27 +62,7 @@ fn inhibited_duration_from_env(mut lookup: impl FnMut(&str) -> Option<String>) -
 #[derive(Debug)]
 pub(crate) struct EndpointDiscoverySource {
     instance_source: tokio::sync::watch::Receiver<Vec<Instance>>,
-    event_subscribers: StdMutex<Vec<tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>>>,
     _watch_guard: DropGuard,
-}
-
-pub(crate) struct DiscoveryEventReceiver {
-    receiver: tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>,
-    _source: Arc<EndpointDiscoverySource>,
-}
-
-impl std::ops::Deref for DiscoveryEventReceiver {
-    type Target = tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.receiver
-    }
-}
-
-impl std::ops::DerefMut for DiscoveryEventReceiver {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.receiver
-    }
 }
 
 impl EndpointDiscoverySource {
@@ -93,24 +72,12 @@ impl EndpointDiscoverySource {
     ) -> Self {
         Self {
             instance_source,
-            event_subscribers: StdMutex::new(Vec::new()),
             _watch_guard: watch_guard,
         }
     }
 
     fn instance_receiver(&self) -> tokio::sync::watch::Receiver<Vec<Instance>> {
         self.instance_source.clone()
-    }
-
-    fn subscribe_events(&self) -> tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.event_subscribers.lock().unwrap().push(tx);
-        rx
-    }
-
-    fn broadcast_event(&self, event: &DiscoveryEvent) {
-        let subscribers = &mut *self.event_subscribers.lock().unwrap();
-        subscribers.retain(|tx| tx.send(event.clone()).is_ok());
     }
 }
 
@@ -134,6 +101,8 @@ pub(crate) struct RoutingInstances {
     /// can tell one overload snapshot from another by pointer.
     overloaded_ids: Arc<HashSet<u64>>,
     free_ids: Vec<u64>,
+    /// Shared with readers, and kept across rebuilds that leave the routable IDs
+    /// unchanged, so they can tell one availability snapshot from another by pointer.
     routable_id_set: Arc<HashSet<u64>>,
     /// True after this client has observed at least one discovered instance.
     /// Once set, a later empty snapshot is authoritative rather than startup
@@ -220,11 +189,14 @@ impl RoutingInstances {
         Some(Arc::clone(&self.overloaded_ids))
     }
 
-    /// This rebuild of `previous`, sharing its overloaded set when the rebuild left
-    /// the set unchanged.
-    fn sharing_overloaded_ids(mut self, previous: &Self) -> Self {
+    /// This rebuild of `previous`, sharing its overloaded and routable sets when the
+    /// rebuild left them unchanged.
+    fn sharing_unchanged_sets(mut self, previous: &Self) -> Self {
         if self.overloaded_ids == previous.overloaded_ids {
             self.overloaded_ids = Arc::clone(&previous.overloaded_ids);
+        }
+        if self.routable_ids == previous.routable_ids {
+            self.routable_id_set = Arc::clone(&previous.routable_id_set);
         }
         self
     }
@@ -392,7 +364,7 @@ impl RoutingInstancesState {
         let next = Arc::new(
             current
                 .clear_expired_request_overloads(now)
-                .sharing_overloaded_ids(&current),
+                .sharing_unchanged_sets(&current),
         );
         self.snapshot.store(next);
     }
@@ -404,7 +376,7 @@ impl RoutingInstancesState {
     ) -> Arc<RoutingInstances> {
         let _guard = self.update_lock.lock().unwrap();
         let current = self.snapshot.load();
-        let next = Arc::new(update(&current).sharing_overloaded_ids(&current));
+        let next = Arc::new(update(&current).sharing_unchanged_sets(&current));
         self.snapshot.store(next.clone());
         if publish_routable_ids {
             self.publish_routable_ids(&next);
@@ -439,6 +411,12 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
+        // Streams that fail together on one instance each report it. Only the first report
+        // changes the routable set. The others would rebuild the snapshot and wake every
+        // watcher with the same set.
+        if !self.snapshot.load().routable_id_set.contains(&instance_id) {
+            return;
+        }
         self.update(|current| current.report_instance_down(instance_id), true);
     }
 
@@ -452,7 +430,7 @@ impl RoutingInstancesState {
         let next = Arc::new(
             current
                 .set_overloaded(overloaded_ids)
-                .sharing_overloaded_ids(&current),
+                .sharing_unchanged_sets(&current),
         );
         let effective_changed = current.overloaded_ids != next.overloaded_ids;
         let source_changed = current.monitor_overloaded_ids != next.monitor_overloaded_ids
@@ -475,7 +453,7 @@ impl RoutingInstancesState {
         let next = Arc::new(
             current
                 .mark_overloaded_until(instance_id, deadline)
-                .sharing_overloaded_ids(&current),
+                .sharing_unchanged_sets(&current),
         );
         self.snapshot.store(next);
     }
@@ -750,17 +728,6 @@ impl Client {
             .collect()
     }
 
-    /// Subscribe to raw discovery events for this endpoint.
-    ///
-    /// Unlike `instance_source`, this feed does not coalesce remove→add pairs,
-    /// so consumers can react to every removal event exactly once.
-    pub(crate) fn subscribe_discovery_events(&self) -> DiscoveryEventReceiver {
-        DiscoveryEventReceiver {
-            receiver: self.endpoint_discovery_source.subscribe_events(),
-            _source: self.endpoint_discovery_source.clone(),
-        }
-    }
-
     /// Wait for at least one Instance to be available for this Endpoint
     pub async fn wait_for_instances(&self) -> Result<Vec<Instance>> {
         tracing::trace!(
@@ -963,6 +930,7 @@ impl Client {
         self.routing_instances.override_routable_ids(ids);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     fn reconcile_discovered_instances(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
         self.routing_instances.reconcile_discovered(discovered_ids)
     }
@@ -1022,7 +990,6 @@ impl Client {
         ));
 
         let secondary = endpoint.component.drt.runtime().secondary().clone();
-        let discovery_source_task = Arc::downgrade(&discovery_source);
 
         secondary.spawn(async move {
             tracing::trace!("endpoint_watcher: Starting for discovery query: {:?}", discovery_query);
@@ -1048,10 +1015,6 @@ impl Client {
                         }
                     }
                 };
-
-                if let Some(discovery_source) = discovery_source_task.upgrade() {
-                    discovery_source.broadcast_event(&discovery_event);
-                }
 
                 match discovery_event {
                     DiscoveryEvent::Added(DiscoveryInstance::Endpoint(instance)) => {
@@ -1096,6 +1059,7 @@ mod tests {
     use crate::discovery::{
         DiscoveryQuery, DiscoverySpec, DiscoveryStream, MockDiscovery, SharedMockRegistry,
     };
+    use crate::routing_policy::{RoutingOccupancyState, get_or_create_routing_occupancy_state};
     use crate::{DistributedRuntime, Runtime, distributed::DistributedConfig};
     use futures::future::try_join_all;
 
@@ -1195,22 +1159,6 @@ mod tests {
         assert_eq!(client.instance_by_id(1), Some(instances[0].clone()));
 
         rt.shutdown();
-    }
-
-    async fn wait_for_discovery_event(
-        receiver: &mut DiscoveryEventReceiver,
-        predicate: impl Fn(&DiscoveryEvent) -> bool,
-    ) {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let event = receiver.recv().await.expect("discovery event feed closed");
-                if predicate(&event) {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("expected discovery event was not received");
     }
 
     async fn wait_for_watch_state<T>(
@@ -1460,7 +1408,6 @@ mod tests {
         let discovery_source = Arc::downgrade(&client.endpoint_discovery_source);
         let mut raw_watcher = client.instance_source.as_ref().clone();
         let mut watcher = client.instance_avail_watcher();
-        let mut event_watcher = client.subscribe_discovery_events();
         raw_watcher.borrow_and_update();
         watcher.borrow_and_update();
 
@@ -1470,18 +1417,10 @@ mod tests {
 
         endpoint.register_endpoint_instance().await.unwrap();
         wait_for_watch_state(&mut watcher, |instances| instances.len() == 1).await;
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Added(DiscoveryInstance::Endpoint(_)))
-        })
-        .await;
 
         endpoint.unregister_endpoint_instance().await.unwrap();
         wait_for_watch_state(&mut watcher, |instances| instances.is_empty()).await;
         assert!(raw_watcher.borrow_and_update().is_empty());
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Removed(_))
-        })
-        .await;
 
         drop(watcher);
 
@@ -1492,22 +1431,7 @@ mod tests {
         })
         .await
         .expect("client monitor retained state after its last observer was dropped");
-        assert!(discovery_source.upgrade().is_some());
 
-        endpoint.register_endpoint_instance().await.unwrap();
-        wait_for_watch_state(&mut raw_watcher, |instances| instances.len() == 1).await;
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Added(DiscoveryInstance::Endpoint(_)))
-        })
-        .await;
-        endpoint.unregister_endpoint_instance().await.unwrap();
-        wait_for_watch_state(&mut raw_watcher, |instances| instances.is_empty()).await;
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Removed(_))
-        })
-        .await;
-
-        drop(event_watcher);
         tokio::time::timeout(Duration::from_secs(1), async {
             while discovery_source.strong_count() != 0 {
                 tokio::task::yield_now().await;
@@ -1535,7 +1459,7 @@ mod tests {
         let endpoint = component.endpoint("test_endpoint".to_string());
 
         // Use a short reconcile interval for faster tests
-        let client = Client::with_reconcile_interval(endpoint, TEST_RECONCILE_INTERVAL)
+        let client = Client::with_reconcile_interval(endpoint.clone(), TEST_RECONCILE_INTERVAL)
             .await
             .unwrap();
 
@@ -1562,6 +1486,29 @@ mod tests {
             client.instance_ids_avail().is_empty(),
             "After reconciliation, instance_avail should match instance_source"
         );
+
+        // An inhibited replica still present in discovery becomes selectable on the next
+        // tick without a fresh registration or a membership update. A direct-mode policy
+        // pool relies on this: it is one instance, registered once, and the router
+        // inhibits it after a session fails to open.
+        let worker_id = drt.connection_id();
+        let mut available = client.instance_avail_watcher();
+        endpoint.register_endpoint_instance().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            available
+                .wait_for(|ids| ids.contains(&worker_id))
+                .await
+                .unwrap();
+            client.report_instance_down(worker_id);
+            assert!(!client.instance_ids_free().contains(&worker_id));
+            available
+                .wait_for(|ids| ids.contains(&worker_id))
+                .await
+                .unwrap();
+            assert!(client.instance_ids_free().contains(&worker_id));
+        })
+        .await
+        .expect("a still-discovered worker should return to routing");
 
         rt.shutdown();
     }
@@ -1663,6 +1610,30 @@ mod tests {
 
         state.report_instance_down(2);
         assert!(Arc::ptr_eq(&before, &state.overloaded_ids().unwrap()));
+    }
+
+    #[test]
+    fn reporting_an_instance_that_is_already_down_publishes_nothing() {
+        let (state, mut available) = RoutingInstancesState::new(vec![1, 2, 3]);
+        state.report_instance_down(2);
+        assert_eq!(*available.borrow_and_update(), vec![1, 3]);
+
+        // As when the other streams on that instance fail together with the first.
+        state.report_instance_down(2);
+        assert!(!available.has_changed().unwrap());
+    }
+
+    #[test]
+    fn overload_updates_keep_the_available_snapshot() {
+        let (state, _rx) = RoutingInstancesState::new(vec![1, 2, 3]);
+        let before = state.available_ids().unwrap();
+
+        assert!(state.set_overloaded_instances(&[1]));
+        state.mark_overloaded_until(2, Instant::now() + Duration::from_secs(60));
+        assert!(Arc::ptr_eq(&before, &state.available_ids().unwrap()));
+
+        state.report_instance_down(3);
+        assert_eq!(*state.available_ids().unwrap(), HashSet::from([1, 2]));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2072,7 +2043,7 @@ mod tests {
         rt.shutdown();
     }
 
-    /// Test that concurrent select_and_increment distributes load correctly.
+    /// Test that concurrent least-loaded increments distribute load correctly.
     #[tokio::test]
     async fn test_concurrent_select_and_increment() {
         let state = Arc::new(RoutingOccupancyState::default());
@@ -2083,9 +2054,9 @@ mod tests {
         for _ in 0..num_requests {
             let state = state.clone();
             let ids = instance_ids.clone();
-            handles.push(tokio::spawn(async move {
-                state.select_exact_min_and_increment(&ids).await
-            }));
+            handles.push(tokio::spawn(
+                async move { state.increment_least_loaded(&ids) },
+            ));
         }
 
         for handle in handles {
@@ -2095,31 +2066,6 @@ mod tests {
         assert_eq!(state.load(100), 30);
         assert_eq!(state.load(200), 30);
         assert_eq!(state.load(300), 30);
-    }
-
-    #[tokio::test]
-    async fn test_select_exact_min_and_increment_randomizes_ties() {
-        let mut selected = [false; 3];
-
-        for _ in 0..120 {
-            let state = RoutingOccupancyState::default();
-            let picked = state
-                .select_exact_min_and_increment(&[10, 20, 30])
-                .await
-                .unwrap();
-            match picked {
-                10 => selected[0] = true,
-                20 => selected[1] = true,
-                30 => selected[2] = true,
-                _ => panic!("unexpected worker id: {picked}"),
-            }
-        }
-
-        let selected_count = selected.into_iter().filter(|seen| *seen).count();
-        assert!(
-            selected_count > 1,
-            "tie-breaking should not always select the first minimum-load worker"
-        );
     }
 
     #[tokio::test]
@@ -2135,16 +2081,10 @@ mod tests {
         let state1 = get_or_create_routing_occupancy_state(&endpoint).await;
         let state2 = get_or_create_routing_occupancy_state(&endpoint).await;
 
-        let picked1 = state1
-            .select_exact_min_and_increment(&[10, 20, 30])
-            .await
-            .unwrap();
+        let picked1 = state1.increment_least_loaded(&[10, 20, 30]).unwrap();
         assert_eq!(state1.load(picked1), 1);
 
-        let picked2 = state1
-            .select_exact_min_and_increment(&[10, 20, 30])
-            .await
-            .unwrap();
+        let picked2 = state1.increment_least_loaded(&[10, 20, 30]).unwrap();
         assert_ne!(picked1, picked2);
 
         // state2 should see the same counts (same underlying Arc)
@@ -2163,9 +2103,9 @@ mod tests {
         let state = RoutingOccupancyState::default();
 
         // Add some connections
-        state.select_exact_min_and_increment(&[1, 2, 3]).await;
-        state.select_exact_min_and_increment(&[1, 2, 3]).await;
-        state.select_exact_min_and_increment(&[1, 2, 3]).await;
+        state.increment_least_loaded(&[1, 2, 3]);
+        state.increment_least_loaded(&[1, 2, 3]);
+        state.increment_least_loaded(&[1, 2, 3]);
         // Each instance should have 1 connection
         assert_eq!(state.load(1), 1);
         assert_eq!(state.load(2), 1);

@@ -20,11 +20,11 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from enum import Enum
 from functools import lru_cache
-from pathlib import Path
-from typing import Annotated, Any, Dict, Literal, Optional, Protocol, cast
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, Dict, Literal, Optional, Protocol, Union, cast
 from urllib.parse import parse_qsl, urlsplit
 
 import yaml
@@ -43,6 +43,7 @@ from pydantic import (
     model_validator,
 )
 
+from dynamo.common.ais_perf_model import load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.defaults import SLAPlannerDefaults
@@ -143,6 +144,42 @@ class AISDatasetProfileSpec(BaseModel):
         return value
 
 
+def ais_perf_model_role_config(
+    worker_type: str, config: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return the perf model config of one worker type, checked, with every default.
+
+    ``config`` holds AISimulate ``ForwardPassPerfModelConfig`` keys and no
+    ``from``. A ``worker_type`` it writes must be ``worker_type``. AISimulate
+    checks the values and reads the paths the config names, so those must
+    exist where this is called. A wrong config is a ``ValueError``.
+    """
+    # Operator schema generation imports this module without the optional
+    # estimator runtime. Require AIS only when validating an AIS config.
+    # The package root loads native APIs lazily and types them as object;
+    # import the typed native module directly.
+    from aisim_core._native import RustForwardPassPerfModel
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
+    written = deepcopy(dict(config))
+    if written.get("worker_type", worker_type) != worker_type:
+        raise ValueError(f"AIS role {worker_type!r} conflicts with worker_type")
+    written["worker_type"] = worker_type
+    try:
+        # Use the installed SDK's fields/defaults; never duplicate its
+        # expanding schema or discard an unrecognized input field.
+        request = ForwardPassPerfModelConfig(**written)
+        # AISimulate exposes native APIs lazily through module __getattr__.
+        cast(Any, RustForwardPassPerfModel).normalize_config(
+            json.dumps(request.to_dict())
+        )
+        # Keep authored roots portable and controls explicit; to_dict()
+        # resolves package/env roots on the machine doing validation.
+        return asdict(request)
+    except TypeError as error:
+        raise ValueError(f"invalid AIS config for {worker_type}: {error}") from error
+
+
 class AISPerfModelSpec(BaseModel):
     """Role-indexed AISimulate canonical configurations.
 
@@ -170,33 +207,71 @@ class AISPerfModelSpec(BaseModel):
     def validate_role_identity(
         cls, roles: dict[str, dict[str, Any]]
     ) -> dict[str, dict[str, Any]]:
-        # Operator schema generation imports this module without the optional
-        # estimator runtime. Require AIS only when validating an AIS config.
-        # The package root loads native APIs lazily and types them as object;
-        # import the typed native module directly.
-        from aisimulate_core._native import RustForwardPassPerfModel
-        from aisimulate_core.sdk import ForwardPassPerfModelConfig
+        return {
+            role: ais_perf_model_role_config(role, config)
+            for role, config in roles.items()
+        }
 
-        result = {}
-        for role, config in roles.items():
-            config = deepcopy(config)
-            if config.get("worker_type", role) != role:
-                raise ValueError(f"AIS role {role!r} conflicts with worker_type")
-            config["worker_type"] = role
-            try:
-                # Use the installed SDK's fields/defaults; never duplicate its
-                # expanding schema or discard an unrecognized input field.
-                request = ForwardPassPerfModelConfig(**config)
-                # AISimulate exposes native APIs lazily through module __getattr__.
-                cast(Any, RustForwardPassPerfModel).normalize_config(
-                    json.dumps(request.to_dict())
-                )
-                # Keep authored roots portable and controls explicit; to_dict()
-                # resolves package/env roots on the machine doing validation.
-                result[role] = asdict(request)
-            except TypeError as error:
-                raise ValueError(f"invalid AIS config for {role}: {error}") from error
-        return result
+
+# What PlannerConfig.ais_perf_model holds: the deprecated mapping with roles
+# and dataset_profiles, one perf model config, or a list of configs.
+AISPerfModelValue = Union[AISPerfModelSpec, dict[str, Any], list[dict[str, Any]]]
+
+# How messages name the form of ais_perf_model that replaces roles and
+# dataset_profiles.
+AIS_PERF_MODEL_NEW_FORM = (
+    "ais_perf_model with one perf model config or a list of configs "
+    "(one per worker_type)"
+)
+_AIS_PERF_MODEL_OLD_KEYS = frozenset({"roles", "dataset_profiles"})
+
+
+def ais_perf_model_old_form_names(value: Any) -> list[str]:
+    """Return the deprecated keys an ``ais_perf_model`` value is written with.
+
+    The list is empty for ``None`` and for one config or a list of configs.
+    """
+    if not isinstance(value, AISPerfModelSpec):
+        return []
+    names = []
+    if value.roles:
+        names.append("ais_perf_model.roles")
+    if value.dataset_profiles:
+        names.append("ais_perf_model.dataset_profiles")
+    return names or ["ais_perf_model.roles"]
+
+
+def _ais_perf_model_config_keys() -> set[str]:
+    """Return the keys one perf model config can have."""
+    try:
+        # Operator schema generation imports this module without the optional
+        # estimator runtime; without it no key can be told apart.
+        from aisim_core.sdk import ForwardPassPerfModelConfig
+    except ImportError:
+        return set()
+    return {"from", *(field.name for field in fields(ForwardPassPerfModelConfig))}
+
+
+def _reject_unknown_config_keys(value: Any, config_keys: set[str]) -> None:
+    """Raise ``ValueError`` for keys that no perf model config has.
+
+    ``value`` is one config or a list of configs that the loader accepted; a
+    key written without a value is not looked at.
+    """
+    if not config_keys:
+        # Without the estimator runtime no key can be told apart.
+        return
+    bare = isinstance(value, Mapping)
+    for position, config in enumerate([value] if bare else value, start=1):
+        unknown = sorted(
+            key
+            for key, item in config.items()
+            if item is not None and key not in config_keys
+        )
+        if unknown:
+            # Entries are counted from 1, as in the loader's own errors.
+            where = "ais_perf_model" if bare else f"ais_perf_model: entry {position}"
+            raise ValueError(f"{where}: unknown keys: {', '.join(unknown)}")
 
 
 class ExternalPluginEntry(BaseModel):
@@ -808,7 +883,9 @@ class RetuneEngineSpec(BaseModel):
 
         ``router_config`` is ``KvRouterConfig.from_json`` of the startup
         snapshot merged with ``router_overrides``; ``ais_perf_config`` is
-        rebuilt as ``AisPerfConfig``. Called inside sweep worker processes,
+        returned as ``router_ais_perf_model``, or as the deprecated
+        ``ais_perf_config`` (the native object) when its worker type is not the
+        one the replay's router reads. Called inside sweep worker processes,
         because the native objects cannot be pickled.
         """
 
@@ -816,15 +893,29 @@ class RetuneEngineSpec(BaseModel):
         # native extension; only replay workers construct these objects.
         from dynamo.llm import AisPerfConfig, KvRouterConfig
 
-        # Every field is a run_trace_replay kwarg; model_dump deep-copies.
+        # Every field but the pinned perf config is a run_trace_replay kwarg
+        # under its own name; model_dump deep-copies.
         kwargs = self.model_dump()
+        perf_config = kwargs.pop("ais_perf_config")
+        disaggregated = (
+            self.prefill_engine_args is not None or self.decode_engine_args is not None
+        )
+        router_worker_type = "prefill" if disaggregated else "aggregated"
+        if (
+            perf_config is not None
+            and perf_config.get("worker_type") != router_worker_type
+        ):
+            # Only the deprecated ais_perf_config= of the outer replay pins such
+            # a config: it takes any worker type, and router_ais_perf_model=
+            # would refuse this one.
+            kwargs["ais_perf_config"] = AisPerfConfig(config=perf_config)
+        else:
+            kwargs["router_ais_perf_model"] = perf_config
         overrides = dict(router_overrides or {})
         if self.router_config is not None or overrides:
             kwargs["router_config"] = KvRouterConfig.from_json(
                 json.dumps({**(self.router_config or {}), **overrides})
             )
-        if self.ais_perf_config is not None:
-            kwargs["ais_perf_config"] = AisPerfConfig(config=kwargs["ais_perf_config"])
         return kwargs
 
 
@@ -845,6 +936,480 @@ RETUNE_PER_GPU_OBJECTIVES: tuple[RetuneObjective, ...] = (
     "GoodputPerGPU",
     "ThroughputPerGPU",
 )
+
+
+class DgdrRunConfig(BaseModel):
+    """How each DGDR v1beta2 Run of a live retune sweep evaluates its points."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    parallelism: int = Field(
+        default=8,
+        ge=1,
+        description=(
+            "AISimulate optimizer.parallelism of each Run. The Run Job's CPU "
+            "and memory may lower the effective value."
+        ),
+    )
+    candidate_timeout_seconds: float = Field(
+        default=1800.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="AISimulate optimizer.candidate_timeout_seconds of each Run.",
+    )
+    max_shards: int = Field(
+        default=3,
+        ge=1,
+        le=16,
+        description=(
+            "Most grid shards (Requests) per window. A shard is a Cartesian "
+            "sub-grid of at most 100 points; off-grid points and the CRN probe "
+            "are extra single-point Requests and do not count."
+        ),
+    )
+
+
+# Kubernetes request timeout of the live retune supervisor
+# (``SupervisorSettings``).
+LIVE_RETUNE_K8S_TIMEOUT_SECONDS = 5.0
+
+
+def live_retune_lease_margin_seconds(k8s_timeout_s: float) -> float:
+    """How long before the leadership Lease could expire local leadership
+    ends."""
+
+    return 3.0 * k8s_timeout_s
+
+
+def live_retune_io_timeout_seconds(k8s_timeout_s: float) -> float:
+    """I/O budget of one blocking Kubernetes call, such as a whole renewal
+    (a GET and a replace): a backstop, the client applies the request
+    timeout too."""
+
+    return 2.0 * k8s_timeout_s + 1.0
+
+
+def live_retune_min_lease_seconds(k8s_timeout_s: float) -> float:
+    """Shortest leadership Lease the live supervisor can keep renewing.
+
+    Local leadership ends the lease margin before the Lease could expire,
+    counted from the send of the renewal that granted it. That renewal may
+    use a whole I/O budget, and the next one starts at least one I/O budget
+    before local leadership ends, so two budgets must fit. Lease rounds are
+    single renewals: an initialization renews concurrently instead of
+    delaying the next one.
+    """
+
+    margin_s = live_retune_lease_margin_seconds(k8s_timeout_s)
+    return margin_s + 2.0 * live_retune_io_timeout_seconds(k8s_timeout_s)
+
+
+class DgdrExecutorConfig(BaseModel):
+    """Live retune through DGDR v1beta2 (``retune.executor: dgdr``).
+
+    The planner cuts each window from the frontend request traces on a shared
+    RWX claim, creates DGDR v1beta2 Requests that replay it, scores their
+    Candidates and applies the winner to the frontends' routers.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    phase_seconds: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "Window phase: windows are [phase + k*interval, phase + (k+1)*interval) "
+            "in epoch seconds, so they survive planner restarts."
+        ),
+    )
+    claim_name: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional legacy claim name; when supplied it must match the Planner component's retune.traceStorage.claimName.",
+    )
+    mount_path: str = Field(
+        default="/trace",
+        min_length=1,
+        description="Where the planner container mounts claim_name.",
+    )
+    segments_dir: str = Field(
+        default="segments",
+        min_length=1,
+        description="Claim-relative directory of frontend trace segments: <segments_dir>/<dgd>/<pod>/.",
+    )
+    windows_dir: str = Field(
+        default="windows",
+        min_length=1,
+        description=(
+            "Claim-relative directory of window files: "
+            "<windows_dir>/<dgd>/<window_end_ms>-<selection>.jsonl.gz, where "
+            "<selection> is a digest of the window's start, end and cutoff."
+        ),
+    )
+    model: str = Field(
+        min_length=1,
+        description="HF repo id the workers serve (worker --model); AISimulate resolves it.",
+    )
+    sku: str = Field(min_length=1, description="spec.hardware.gpu.sku of each Request.")
+    engine: dict[str, Any] = Field(
+        description=(
+            "AISimulate public engine section with every leaf a scalar "
+            "(mode, backend, backend_version, context_length, "
+            "workers.<role>.parallelism.preset, scheduler, kv_cache). Replicas "
+            "come from the DGD spec at each launch and must not be set here."
+        ),
+    )
+    cut_budget_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Deadline of the subprocess that cuts a window file.",
+    )
+    job_startup_seconds: float = Field(
+        default=300.0,
+        ge=0,
+        allow_inf_nan=False,
+        description="Run Job start-up time reserved when deciding whether a shard can still finish.",
+    )
+    run: DgdrRunConfig = Field(default_factory=DgdrRunConfig)
+    keep_requests: int = Field(
+        default=5,
+        ge=0,
+        description="Windows whose terminal Requests are kept for audit.",
+    )
+    max_window_rows: int = Field(
+        default=5_000_000,
+        ge=1,
+        description="A window with more requests fails (window_too_large).",
+    )
+    promote_last_advisory: bool = Field(
+        default=False,
+        description=(
+            "When switching from advisory to active, apply the last advisory "
+            "recommendation if it is recent and its fingerprint still matches."
+        ),
+    )
+    lease_duration_seconds: float = Field(
+        default=60.0,
+        allow_inf_nan=False,
+        # Not ge=: it would reject before _lease_fits_two_renewals explains.
+        json_schema_extra={
+            "minimum": live_retune_min_lease_seconds(LIVE_RETUNE_K8S_TIMEOUT_SECONDS)
+        },
+        description=(
+            "Leadership Lease duration. Renewed every third of it, or sooner "
+            "so that a renewal that uses its whole I/O budget ends before "
+            "local leadership does (the duration minus the lease margin). "
+            "At least 37 s: the 15 s lease margin plus two 11 s renewal I/O "
+            "budgets, with the 5 s Kubernetes request timeout."
+        ),
+    )
+    actuator_interval_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Period of the router actuator and reconciler rounds.",
+    )
+
+    @field_validator("lease_duration_seconds")
+    @classmethod
+    def _lease_fits_two_renewals(cls, value: float) -> float:
+        timeout_s = LIVE_RETUNE_K8S_TIMEOUT_SECONDS
+        minimum_s = live_retune_min_lease_seconds(timeout_s)
+        if value < minimum_s:
+            raise ValueError(
+                "retune.dgdr.lease_duration_seconds must be at least the lease "
+                "margin + 2 x the I/O budget of one renewal "
+                f"({live_retune_lease_margin_seconds(timeout_s):g}s + 2 x "
+                f"{live_retune_io_timeout_seconds(timeout_s):g}s = {minimum_s:g}s "
+                f"with the {timeout_s:g}s Kubernetes request timeout)"
+            )
+        return value
+
+
+# Live retune (``retune.executor: dgdr``) limits. A sweep must end this long
+# before the next window's launch: harvest, the decision write and clean-up
+# run in that margin.
+DGDR_TIMEOUT_MARGIN_SECONDS = 600.0
+# DGDR v1beta2 ``spec.recommendation.maxCandidates`` maximum: one Request (a
+# grid shard) carries at most this many router points.
+DGDR_MAX_SHARD_POINTS = 100
+# History buckets per throughput interval one DGDR Request carries as its
+# inner planners' load-predictor warmup (Scenario 2), and each Candidate
+# again as its replayable config: it bounds the objects' size.
+DGDR_MAX_WARMUP_BUCKETS = 1024
+# Router knobs a DGDR v1beta2 Request can search, by public name
+# (``contracts.DGDR_ROUTER_KNOBS``); the Request's router section has no
+# place for the retune extension knobs.
+_DGDR_ROUTER_SECTION_KEYS = frozenset(
+    {
+        "overlap_score_credit",
+        "prefill_load_scale",
+        "temperature",
+        "policy",
+        "prefill_load_model",
+    }
+)
+_DGDR_ENGINE_MODES = {"agg": "aggregated", "disagg": "disaggregated"}
+_DGDR_ENGINE_ROLES = {"agg": ("aggregated",), "disagg": ("prefill", "decode")}
+# ``parallelism.preset`` entry keys: AISimulate requires all of these plus
+# ``replicas``, which the executor sets from the DGD spec at each launch.
+_DGDR_PRESET_KEYS = ("tensor", "pipeline", "attention_data", "moe_tensor", "moe_expert")
+# The pinned AISimulate recommend runs prefill_context only at 1, and its
+# preset entry schema has no decode_context. When the pin moves, update this
+# tuple together with _validate_dgdr_parallelism (its decode_context branch,
+# the "optionally prefill_context: 1" message and the prefill_context == 1
+# check), test_pinned_aisimulate_rejects_decode_context and the preset rules
+# in docs/fern/pages/kubernetes/auto-deployment/planner-live-retune.md.
+_DGDR_PRESET_OPTIONAL_KEYS = ("prefill_context",)
+# Scheduler knobs AISimulate searches over a default domain when omitted.
+_DGDR_SCHEDULER_KNOBS = ("max_batched_tokens", "max_sequences")
+
+
+def dgdr_rounds(points: int, parallelism: int) -> int:
+    """Evaluation rounds of a DGDR Run that scores ``points`` candidates.
+
+    The AISimulate optimizer evaluates the first candidate alone, then
+    ``parallelism`` candidates at a time.
+    """
+
+    if points < 1:
+        raise ValueError(f"a DGDR shard has at least one point, got {points}")
+    if parallelism < 1:
+        raise ValueError(f"parallelism must be at least 1, got {parallelism}")
+    return 1 + math.ceil((points - 1) / parallelism)
+
+
+def dgdr_need_seconds(
+    points: int,
+    dgdr: DgdrExecutorConfig,
+    *,
+    needs_cut: bool,
+    needs_history: bool = False,
+) -> float:
+    """Wall-clock seconds one DGDR shard of ``points`` candidate points needs.
+
+    ``cut_budget`` (when the window file must still be cut) + another
+    ``cut_budget`` (when the history must still be read and the predictor
+    pre-sweep run, Scenario 2) + Run Job start-up +
+    ``dgdr_rounds(points, run.parallelism)`` rounds of
+    ``candidate_timeout``. ``parallelism`` is the configured value; Job
+    resources may lower it, so this is optimistic.
+    """
+
+    rounds = dgdr_rounds(points, dgdr.run.parallelism)
+    cut = dgdr.cut_budget_seconds if needs_cut else 0.0
+    history = dgdr.cut_budget_seconds if needs_history else 0.0
+    return (
+        cut
+        + history
+        + dgdr.job_startup_seconds
+        + rounds * dgdr.run.candidate_timeout_seconds
+    )
+
+
+def balanced_shard_parts(
+    sizes: Sequence[int], max_shards: int, *, parallelism: int
+) -> tuple[int, ...]:
+    """How many chunks to cut each router grid dimension into for DGDR sharding.
+
+    ``sizes`` are the value counts of the grid dimensions. Cutting dimension
+    ``i`` into ``parts[i]`` contiguous chunks whose sizes differ by at most
+    one gives ``prod(parts)`` Cartesian shards, the largest with
+    ``largest_shard_points(sizes, parts)`` points. Of the parts with
+    ``prod(parts) <= max_shards``, returns the one that minimizes, in order:
+
+    1. whether the largest shard exceeds ``DGDR_MAX_SHARD_POINTS``, and when
+       every split does, its points (so the caller reports the smallest);
+    2. the largest shard's wall time, its ``dgdr_rounds`` with
+       ``parallelism``;
+    3. the shard count, the largest shard's points, then the parts.
+
+    P13 calls it with ``parallelism=run.parallelism``; the live executor
+    must plan each window's shards with the same call, so that both see the
+    same largest shard. The default 3 x 9 x 4 grid with ``max_shards=3`` and
+    ``parallelism=8`` gives ``(1, 3, 1)``, three shards of 36 points.
+    """
+
+    if max_shards < 1:
+        raise ValueError(f"max_shards must be at least 1, got {max_shards}")
+    if any(size < 1 for size in sizes):
+        raise ValueError(f"every grid dimension needs a value, got sizes {sizes}")
+    if parallelism < 1:
+        raise ValueError(f"parallelism must be at least 1, got {parallelism}")
+
+    def splits(index: int, budget: int):
+        if index == len(sizes):
+            yield ()
+            return
+        for part in range(1, min(sizes[index], budget) + 1):
+            for rest in splits(index + 1, budget // part):
+                yield (part, *rest)
+
+    def rank(parts: tuple[int, ...]) -> tuple[Any, ...]:
+        largest = largest_shard_points(sizes, parts)
+        if largest > DGDR_MAX_SHARD_POINTS:
+            return (True, largest, math.prod(parts), parts)
+        rounds = dgdr_rounds(largest, parallelism)
+        return (False, rounds, math.prod(parts), largest, parts)
+
+    return min(splits(0, max_shards), key=rank)
+
+
+def largest_shard_points(sizes: Sequence[int], parts: Sequence[int]) -> int:
+    """Points in the largest shard of ``balanced_shard_parts``' split."""
+
+    return math.prod(
+        math.ceil(size / part) for size, part in zip(sizes, parts, strict=True)
+    )
+
+
+def _validate_dgdr_engine(
+    engine: Mapping[str, Any], planner_mode: str, backend: str
+) -> None:
+    """P5: ``retune.dgdr.engine`` pins one engine with scalars only.
+
+    The section is the Request's ``inputOverrides.engine`` merge patch, so
+    any AISimulate search domain left in it (a ``choices`` or ``range``
+    mapping, a parallelism preset list or a default domain) would make the
+    Run search engine settings next to the router knobs. A written
+    ``backend`` must be the deployed one (``PlannerConfig.backend``), which
+    every Request names and which fills an omitted ``backend``.
+    """
+
+    name = "retune.dgdr.engine"
+    _check_dgdr_engine_scalars(engine, (name,))
+    written = engine.get("backend")
+    if written is not None and written != backend:
+        raise ValueError(
+            f"{name}.backend {written!r} differs from the deployed backend "
+            f"{backend!r} (P5); remove it or set it to {backend!r}"
+        )
+    expected_mode = _DGDR_ENGINE_MODES[planner_mode]
+    if engine.get("mode") != expected_mode:
+        raise ValueError(
+            f"{name}.mode must be {expected_mode!r} for planner mode "
+            f"{planner_mode!r} (P5), got {engine.get('mode')!r}; an omitted mode "
+            "searches both aggregated and disaggregated engines"
+        )
+    for key, owner in (("model", "model"), ("hardware", "sku")):
+        if key in engine:
+            raise ValueError(
+                f"{name}.{key} would override the Request's typed field (P5); "
+                f"set retune.dgdr.{owner} instead"
+            )
+    workers = engine.get("workers")
+    if not isinstance(workers, Mapping):
+        raise ValueError(
+            f"{name}.workers must be a mapping that pins every worker role of "
+            f"planner mode {planner_mode!r} (P5)"
+        )
+    used = _DGDR_ENGINE_ROLES[planner_mode]
+    for role, worker in workers.items():
+        if role not in used and worker is not None:
+            raise ValueError(
+                f"{name}.workers.{role} is not a worker role of planner mode "
+                f"{planner_mode!r}; write it as null or remove it (P5)"
+            )
+    for role in used:
+        path = f"{name}.workers.{role}"
+        worker = workers.get(role)
+        if not isinstance(worker, Mapping):
+            raise ValueError(
+                f"{path} is required for planner mode {planner_mode!r} (P5)"
+            )
+        _validate_dgdr_parallelism(worker.get("parallelism"), f"{path}.parallelism")
+        scheduler = worker.get("scheduler")
+        scheduler = scheduler if isinstance(scheduler, Mapping) else {}
+        for knob in _DGDR_SCHEDULER_KNOBS:
+            if not _is_positive_int(scheduler.get(knob)):
+                raise ValueError(
+                    f"{path}.scheduler.{knob} must be a positive integer (P5); "
+                    "omitted, AISimulate searches its default domain"
+                )
+
+
+def _validate_dgdr_parallelism(parallelism: Any, path: str) -> None:
+    preset = parallelism.get("preset") if isinstance(parallelism, Mapping) else None
+    if not (
+        isinstance(preset, list) and len(preset) == 1 and isinstance(preset[0], Mapping)
+    ):
+        raise ValueError(
+            f"{path}.preset must be a list of exactly one mapping with "
+            f"{', '.join(_DGDR_PRESET_KEYS)} (P5); got {preset!r}"
+        )
+    others = sorted(set(parallelism) - {"preset"})
+    if others:
+        raise ValueError(
+            f"{path} sets {others} next to preset; pin the parallelism in the "
+            "single preset entry (P5)"
+        )
+    entry = preset[0]
+    if "decode_context" in entry:
+        raise ValueError(
+            f"{path}.preset[0].decode_context is not accepted (P5); the pinned "
+            "AISimulate preset schema has no decode_context"
+        )
+    missing = [key for key in _DGDR_PRESET_KEYS if key not in entry]
+    unknown = sorted(
+        set(entry) - set(_DGDR_PRESET_KEYS) - set(_DGDR_PRESET_OPTIONAL_KEYS)
+    )
+    if missing or unknown:
+        raise ValueError(
+            f"{path}.preset[0] must set exactly {', '.join(_DGDR_PRESET_KEYS)} "
+            "and optionally prefill_context: 1 "
+            f"(P5); missing={missing}, unknown={unknown}"
+        )
+    for key, value in entry.items():
+        if not _is_positive_int(value):
+            raise ValueError(
+                f"{path}.preset[0].{key} must be a positive integer (P5), got {value!r}"
+            )
+    if entry.get("prefill_context", 1) != 1:
+        raise ValueError(
+            f"{path}.preset[0].prefill_context must be 1 or omitted (P5); "
+            "AISimulate recommend rejects context parallelism above 1, "
+            f"got {entry['prefill_context']!r}"
+        )
+
+
+def _check_dgdr_engine_scalars(value: Any, path: tuple[str, ...]) -> None:
+    dotted = ".".join(path)
+    if isinstance(value, Mapping):
+        domain = sorted({"choices", "range"} & set(value))
+        if domain:
+            raise ValueError(
+                f"{dotted} is a search domain ({domain[0]}); every "
+                "retune.dgdr.engine value must be a scalar (P5)"
+            )
+        for key, item in value.items():
+            if key == "replicas":
+                raise ValueError(
+                    f"{dotted}.replicas must not be set: the DGD spec provides "
+                    "replicas at each launch (P5)"
+                )
+            _check_dgdr_engine_scalars(item, (*path, str(key)))
+    elif isinstance(value, list):
+        # Only workers.<role>.parallelism.preset is a list; its shape is
+        # checked per used role.
+        if not (
+            len(path) == 5
+            and path[1] == "workers"
+            and path[3:] == ("parallelism", "preset")
+        ):
+            raise ValueError(
+                f"{dotted} is a list; every retune.dgdr.engine value except "
+                "workers.<role>.parallelism.preset must be a scalar (P5)"
+            )
+        for index, item in enumerate(value):
+            _check_dgdr_engine_scalars(item, (*path[:-1], f"{path[-1]}[{index}]"))
+    elif value is not None and not isinstance(value, (str, int, float)):
+        raise ValueError(f"{dotted} must be a scalar, got {type(value).__name__} (P5)")
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 class RetuneConfig(BaseModel):
@@ -981,6 +1546,17 @@ class RetuneConfig(BaseModel):
             "AISimulate default domain; null does not search the router."
         ),
     )
+    executor: Literal["local", "dgdr"] = Field(
+        default="local",
+        description=(
+            "Where sweeps run: local worker processes (replay) or DGDR v1beta2 "
+            "Requests (live; requires dgdr)."
+        ),
+    )
+    dgdr: DgdrExecutorConfig | None = Field(
+        default=None,
+        description="Live DGDR executor settings; required iff executor is dgdr.",
+    )
     planner: Literal["default"] | dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -1018,6 +1594,12 @@ class RetuneConfig(BaseModel):
 
         parse_retune_section(section, value)  # type: ignore[call-overload]
         return value
+
+    @model_validator(mode="after")
+    def _validate_executor(self) -> "RetuneConfig":
+        if (self.executor == "dgdr") != (self.dgdr is not None):
+            raise ValueError("retune.dgdr is required iff retune.executor is 'dgdr'")
+        return self
 
     @model_validator(mode="after")
     def _validate_timing(self) -> "RetuneConfig":
@@ -1071,6 +1653,394 @@ class RetuneConfig(BaseModel):
             ttft_ms if self.sla_ttft_ms is None else self.sla_ttft_ms,
             itl_ms if self.sla_itl_ms is None else self.sla_itl_ms,
         )
+
+
+class BurstSignalsConfig(BaseModel):
+    """How the burst-scaling options read the frontend's Prometheus series.
+
+    The options under ``burst_scaling`` use the request counters and the TTFT,
+    ITL, input-length and output-length histograms of the frontend, sampled
+    once per scrape. Every window they use is a whole number of scrapes.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    scrape_interval_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description=(
+            "Scrape interval of the frontend metrics in Prometheus. Every "
+            "burst-scaling window must be a multiple of it."
+        ),
+    )
+    lag_scrapes: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "The newest sample used is this many scrape intervals old, so "
+            "that a sample is read only once Prometheus has ingested it. "
+            "Replay delays the emulated series by the same amount."
+        ),
+    )
+    max_staleness_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description=(
+            "Live only. When Prometheus has returned nothing newer than "
+            "this, the burst-scaling options stand down (the planner "
+            "decides as it does without them) until samples arrive again."
+        ),
+    )
+    backfill_seconds: float = Field(
+        default=600.0,
+        ge=0.0,
+        description=(
+            "Live only. History read from Prometheus when the planner "
+            "starts, so that the rolling windows are filled from the "
+            "first tick."
+        ),
+    )
+    replay_telemetry_interval_ms: float = Field(
+        default=100.0,
+        gt=0.0,
+        description=(
+            "Replay only. Sampling interval of the replay telemetry that "
+            "emulates the frontend histograms. Requests completed in one "
+            "interval enter the input-length histogram at their mean "
+            "length, so use a small value for traces with mixed lengths."
+        ),
+    )
+
+
+class BurstThroughputConfig(BaseModel):
+    """Burst-scaling options of the throughput loop. All off by default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    peak_demand: bool = Field(
+        default=False,
+        description=(
+            "Size the throughput loop for the peak of the recent arrival "
+            "rate instead of the predicted mean alone: demand = "
+            "max(predicted demand, the peak_demand_quantile of the rolling "
+            "peak_demand_window_seconds arrival rate over the last "
+            "peak_demand_history_seconds)."
+        ),
+    )
+    peak_demand_window_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        description=(
+            "Window of the rolling arrival rate of peak_demand. Shorter "
+            "windows follow bursts more closely and provision more."
+        ),
+    )
+    peak_demand_history_seconds: float = Field(
+        default=180.0,
+        gt=0.0,
+        description="How far back peak_demand looks for the peak.",
+    )
+    peak_demand_quantile: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Quantile of the rolling rate peak_demand uses (1.0 = max).",
+    )
+
+    sla_feedback: bool = Field(
+        default=False,
+        description=(
+            "Calibrate the throughput loop's target utilization from the "
+            "SLA misses the frontend observed. Each throughput interval: "
+            "lower the utilization by sla_feedback_decrease when the TTFT "
+            "miss share is above sla_feedback_miss_high or the mean ITL is "
+            "above the SLA; raise it by sla_feedback_increase after "
+            "sla_feedback_good_intervals intervals below "
+            "sla_feedback_miss_low. Starts from "
+            "throughput_target_utilization."
+        ),
+    )
+    sla_feedback_min_utilization: float = Field(default=0.5, gt=0.0, le=1.0)
+    sla_feedback_max_utilization: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.5,
+        description=(
+            "Upper bound of the calibrated utilization. None = "
+            "throughput_target_utilization, so the feedback only ever adds "
+            "capacity to the configured sizing."
+        ),
+    )
+    sla_feedback_miss_high: float = Field(default=0.05, ge=0.0, le=1.0)
+    sla_feedback_miss_low: float = Field(default=0.01, ge=0.0, le=1.0)
+    sla_feedback_decrease: float = Field(
+        default=0.07,
+        ge=0.0,
+        lt=1.0,
+        description="Relative decrease of the utilization on an SLA miss.",
+    )
+    sla_feedback_increase: float = Field(
+        default=0.02,
+        ge=0.0,
+        le=1.0,
+        description="Absolute increase of the utilization once the SLA holds.",
+    )
+    sla_feedback_good_intervals: int = Field(default=2, ge=1)
+    sla_feedback_min_requests: int = Field(
+        default=50,
+        ge=1,
+        description="Requests the window must hold for its miss share to count.",
+    )
+    sla_feedback_itl: bool = Field(
+        default=True,
+        description=(
+            "Also treat a window mean ITL above "
+            "sla_feedback_itl_threshold * itl_ms as a miss."
+        ),
+    )
+    sla_feedback_itl_threshold: float = Field(default=1.0, gt=0.0)
+    sla_feedback_itl_margin: float = Field(
+        default=0.9,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "The utilization is raised only while the mean ITL is below "
+            "this fraction of the ITL threshold."
+        ),
+    )
+    sla_feedback_guard_scale_up: bool = Field(
+        default=True,
+        description=(
+            "Do not lower the utilization for misses of an interval in "
+            "which replicas were still starting."
+        ),
+    )
+    sla_feedback_window_seconds: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Window of the miss share. None = the throughput interval.",
+    )
+    sla_feedback_hold_seconds: float = Field(
+        default=1800.0,
+        ge=0.0,
+        description="After a decrease the utilization is not raised for this long.",
+    )
+    sla_feedback_feasibility: bool = Field(
+        default=True,
+        description=(
+            "Do not count TTFT misses that no fleet size can fix: see "
+            "burst_scaling.load.observed_latency_feasibility."
+        ),
+    )
+    sla_feedback_feasibility_threshold: float = Field(default=1.0, gt=0.0)
+
+    @property
+    def enabled(self) -> bool:
+        return self.peak_demand or self.sla_feedback
+
+    @model_validator(mode="after")
+    def _validate(self) -> "BurstThroughputConfig":
+        if self.sla_feedback_miss_low > self.sla_feedback_miss_high:
+            raise ValueError("sla_feedback_miss_low must be <= sla_feedback_miss_high")
+        if (
+            self.sla_feedback_max_utilization is not None
+            and self.sla_feedback_max_utilization < self.sla_feedback_min_utilization
+        ):
+            raise ValueError(
+                "sla_feedback_max_utilization must be >= sla_feedback_min_utilization"
+            )
+        return self
+
+
+class BurstLoadConfig(BaseModel):
+    """Burst-scaling options of the load loop (``optimization_target: sla``).
+    All off by default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scale_down_floor: bool = Field(
+        default=False,
+        description=(
+            "Refuse a scale-down from n to n-1 replicas unless n-1 replicas "
+            "still serve the peak of the recent arrival rate: the "
+            "scale_down_floor_quantile of the rolling "
+            "scale_down_floor_window_seconds rate over the last "
+            "scale_down_floor_history_seconds."
+        ),
+    )
+    scale_down_floor_window_seconds: float = Field(default=10.0, gt=0.0)
+    scale_down_floor_history_seconds: float = Field(default=300.0, gt=0.0)
+    scale_down_floor_quantile: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    sizing_utilization: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.5,
+        description=(
+            "Share of the perf model's per-replica capacity that "
+            "scale_down_floor counts on. None = "
+            "throughput_target_utilization (or the value sla_feedback "
+            "calibrated)."
+        ),
+    )
+    request_shape_window_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        description=(
+            "Window of the mean input and output length used for the "
+            "perf-model capacity queries of the load-loop options."
+        ),
+    )
+
+    observed_latency: bool = Field(
+        default=False,
+        description=(
+            "Also scale up when the latency the frontend observed breaks "
+            "the SLA, whatever the engines' own estimates say: the share "
+            "of requests with a TTFT above the SLA over "
+            "observed_latency_window_seconds exceeds "
+            "observed_latency_ttft_miss_share, or the mean ITL exceeds "
+            "observed_latency_itl_threshold * itl_ms."
+        ),
+    )
+    observed_latency_window_seconds: float = Field(default=20.0, gt=0.0)
+    observed_latency_min_requests: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Requests the window must hold for the TTFT trigger to fire. "
+            "The ITL trigger has no request minimum."
+        ),
+    )
+    observed_latency_ttft_miss_share: float = Field(default=0.10, ge=0.0, le=1.0)
+    observed_latency_itl_threshold: float = Field(default=1.1, gt=0.0)
+    observed_latency_settle: bool = Field(
+        default=True,
+        description=(
+            "Ignore the observed latency until the window it reads starts "
+            "after the pool's ready replica count last changed."
+        ),
+    )
+    observed_latency_feasibility: bool = Field(
+        default=True,
+        description=(
+            "Do not scale for TTFT misses that no fleet size can fix. The "
+            "perf model gives the prefill time of a request on an idle "
+            "engine, the lowest TTFT it can get. Requests long enough for "
+            "that to reach observed_latency_feasibility_threshold * "
+            "ttft_ms are not counted as misses; when the mean input length "
+            "is that long, misses are counted against idle prefill time + "
+            "ttft_ms instead, so a growing queue still scales the pool."
+        ),
+    )
+    observed_latency_feasibility_threshold: float = Field(default=1.0, gt=0.0)
+    observed_latency_min_utilization: Optional[float] = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.5,
+        description=(
+            "Upper bound of an observed-latency scale-up: the pool is not "
+            "taken above ceil(peak arrival rate / (per-replica capacity * "
+            "this)). None = no bound."
+        ),
+    )
+
+    learned_capacity: bool = Field(
+        default=True,
+        description=(
+            "With observed_latency. When the observed latency triggers a "
+            "scale-up at n ready replicas, remember learned_capacity_margin "
+            "* (peak arrival rate of the last "
+            "learned_capacity_window_seconds) / n as a per-replica rate "
+            "the pool could not serve within the SLA. For "
+            "learned_capacity_hold_seconds, scale_down_floor counts on "
+            "no more than that per replica, so "
+            "the pool is not shrunk back to the size that broke the SLA. "
+            "A lower rate learnt earlier stands until its own hold ends."
+        ),
+    )
+    learned_capacity_margin: float = Field(default=0.95, gt=0.0, le=1.0)
+    learned_capacity_window_seconds: float = Field(default=60.0, gt=0.0)
+    learned_capacity_hold_seconds: float = Field(default=1800.0, ge=0.0)
+
+    effect_check: bool = Field(
+        default=True,
+        description=(
+            "With observed_latency. Once the replicas of an emitted "
+            "observed-latency scale-up serve, the excess over the trigger "
+            "threshold must have dropped by effect_check_gain (relative), "
+            "unless the arrival rate rose by more than "
+            "effect_check_rate_tolerance. After effect_check_strikes "
+            "scale-ups in a row without effect the trigger is disabled "
+            "for effect_check_hold_seconds and a warning is logged."
+        ),
+    )
+    effect_check_gain: float = Field(default=0.25, ge=0.0, le=1.0)
+    effect_check_rate_tolerance: float = Field(default=0.10, ge=0.0)
+    effect_check_strikes: int = Field(default=2, ge=1)
+    effect_check_hold_seconds: float = Field(default=1800.0, ge=0.0)
+
+    @property
+    def enabled(self) -> bool:
+        return self.scale_down_floor or self.observed_latency
+
+
+class BurstScalingConfig(BaseModel):
+    """Opt-in scaling options for bursty arrivals. Everything is off by
+    default, and with everything off the planner decides exactly as before.
+
+    The throughput loop sizes for the mean arrival rate of its interval and
+    the load loop reacts to the latest engine snapshot; neither sees a burst
+    shorter than its interval. These options add the request counters and
+    latency histograms of the frontend (as scraped by Prometheus) as a
+    second source of evidence for both loops.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    signals: BurstSignalsConfig = Field(default_factory=BurstSignalsConfig)
+    throughput: BurstThroughputConfig = Field(default_factory=BurstThroughputConfig)
+    load: BurstLoadConfig = Field(default_factory=BurstLoadConfig)
+
+    @property
+    def enabled(self) -> bool:
+        """False when the planner must decide exactly as without this
+        block; nothing then reads the frontend series."""
+        return self.throughput.enabled or self.load.enabled
+
+    @model_validator(mode="after")
+    def _validate_windows(self) -> "BurstScalingConfig":
+        """A window is evaluated over whole scrapes: a rate needs two
+        samples, a histogram share three."""
+        if not self.enabled:
+            return self
+        step = self.signals.scrape_interval_seconds
+        thpt, load = self.throughput, self.load
+
+        def need(section: str, name: str, min_scrapes: int) -> None:
+            value = getattr(getattr(self, section), name)
+            ratio = value / step
+            if abs(ratio - round(ratio)) > 1e-9 or ratio < min_scrapes - 1e-9:
+                raise ValueError(
+                    f"burst_scaling.{section}.{name}={value!r} must be a "
+                    f"multiple of the {step:g} s scrape interval and at least "
+                    f"{min_scrapes} scrape(s)"
+                )
+
+        if thpt.peak_demand:
+            need("throughput", "peak_demand_window_seconds", 2)
+            need("throughput", "peak_demand_history_seconds", 1)
+        if thpt.sla_feedback and thpt.sla_feedback_window_seconds is not None:
+            need("throughput", "sla_feedback_window_seconds", 3)
+        if load.scale_down_floor or load.observed_latency:
+            need("load", "scale_down_floor_window_seconds", 2)
+            need("load", "scale_down_floor_history_seconds", 1)
+        if load.observed_latency:
+            need("load", "observed_latency_window_seconds", 3)
+            need("load", "learned_capacity_window_seconds", 1)
+        if load.enabled:
+            need("load", "request_shape_window_seconds", 3)
+        return self
 
 
 @lru_cache(maxsize=None)
@@ -1138,6 +2108,42 @@ class PlannerConfig(BaseModel):
             "throughput-scaling observation. The same limit applies to scale-up "
             "and scale-down. Hard endpoint, GPU-budget, and power-budget recovery "
             "may override this limit."
+        ),
+    )
+    throughput_require_eligible_capacity: bool = Field(
+        default=SLAPlannerDefaults.throughput_require_eligible_capacity,
+        description=(
+            "Do not size a pool from a capacity estimate that misses the "
+            "SLA (reason capacity_misses_sla). While it misses, the pool has "
+            "no throughput lower bound, so load scaling may scale it down, "
+            "and the other pool of a disaggregated deployment is still "
+            "sized. An estimate at the SLA boundary can flip between ticks. "
+            "When false (default) the estimate is used and a warning is "
+            "logged."
+        ),
+    )
+    throughput_target_utilization: float = Field(
+        default=SLAPlannerDefaults.throughput_target_utilization,
+        gt=0,
+        le=2,
+        description=(
+            "Share of the per-worker capacity throughput sizing plans for: "
+            "replicas = ceil(demand / (utilization * capacity)). Below 1 "
+            "leaves headroom. Above 1 plans fewer replicas than the perf "
+            "model asks for, for a model that underestimates the capacity. "
+            "1.0 (default) sizes at the capacity."
+        ),
+    )
+    throughput_mode: Literal["floor", "feedforward"] = Field(
+        default=SLAPlannerDefaults.throughput_mode,
+        description=(
+            "How throughput scaling acts next to load scaling. 'floor' "
+            "(default): the replica count sized on a throughput tick is a "
+            "lower bound for load scaling. 'feedforward': that count is "
+            "applied only when load scaling scales a pool up or the demand "
+            "has risen, and an idle deployment steps down to it. Requires "
+            "mode 'disagg' or 'agg', optimization_target 'sla', "
+            "enable_throughput_scaling and enable_load_scaling."
         ),
     )
     max_gpu_budget: int = Field(default=SLAPlannerDefaults.max_gpu_budget, ge=-1)
@@ -1222,22 +2228,67 @@ class PlannerConfig(BaseModel):
             "the legacy profile_results_dir file loader)."
         ),
     )
-    ais_perf_model: Optional[AISPerfModelSpec] = Field(
+    ais_perf_model: Optional[AISPerfModelValue] = Field(
         default=None,
         description=(
-            "Role-indexed AISimulate ForwardPassPerfModelConfig mappings. "
-            "The SDK owns estimator selection, tuning, and validation; "
-            "new configs default to auto selection with fallback denied."
+            "AISimulate perf model of the workers the Planner scales: one perf "
+            "model config (a mapping), or a list of configs with one "
+            "worker_type each (prefill, decode or aggregated). A config holds "
+            "AISimulate ForwardPassPerfModelConfig keys, or `from` to take "
+            "them from a template file, a dataset or a state snapshot. The "
+            "value is stored as written. A config without `from` is checked "
+            "when the Planner config is loaded; a config with `from` is read "
+            "and checked when the Planner first needs the model. The SDK owns "
+            "estimator selection, tuning, and validation; new configs default "
+            "to auto selection with fallback denied. The older mapping with "
+            "`roles` and `dataset_profiles` is deprecated."
         ),
     )
+
+    @field_validator("ais_perf_model", mode="before")
+    @classmethod
+    def read_ais_perf_model_form(cls, value: Any) -> Any:
+        if value is None or isinstance(value, AISPerfModelSpec):
+            return value
+        if isinstance(value, str):
+            raise ValueError(
+                "ais_perf_model must be a perf model config (a mapping) or a list "
+                "of configs, not a string; a file path is not read here"
+            )
+        if isinstance(value, Mapping):
+            other_keys = value.keys() - _AIS_PERF_MODEL_OLD_KEYS
+            if not other_keys:
+                return AISPerfModelSpec.model_validate(value)
+            config_keys = _ais_perf_model_config_keys()
+            if _AIS_PERF_MODEL_OLD_KEYS & value.keys():
+                if other_keys & config_keys:
+                    raise ValueError(
+                        "ais_perf_model mixes the old form (roles, dataset_profiles) "
+                        f"with other keys ({', '.join(sorted(map(str, other_keys)))}); "
+                        "write one form"
+                    )
+                # A misspelled key of the old form keeps that form's error.
+                return AISPerfModelSpec.model_validate(value)
+            if config_keys and not other_keys & config_keys:
+                # No key of either form: the old form's error names each key.
+                return AISPerfModelSpec.model_validate(value)
+        elif isinstance(value, list):
+            config_keys = _ais_perf_model_config_keys()
+        else:
+            return AISPerfModelSpec.model_validate(value)
+        # Only the syntax and the names of the keys are checked here: no file
+        # the value names is opened. The values of the configs the mode uses
+        # are checked with the mode, in _validate_config.
+        load_document(value)
+        _reject_unknown_config_keys(value, config_keys)
+        return deepcopy(value)
 
     @model_validator(mode="before")
     @classmethod
     def reject_retired_perf_model_config(cls, values):
         if isinstance(values, dict) and "aic_perf_model" in values:
             raise ValueError(
-                "aic_perf_model is no longer supported; use ais_perf_model.roles "
-                "with canonical AISimulate configurations"
+                f"aic_perf_model is no longer supported; use {AIS_PERF_MODEL_NEW_FORM}"
             )
         return values
 
@@ -1380,6 +2431,14 @@ class PlannerConfig(BaseModel):
 
     # Global planner environment
     global_planner_namespace: Optional[str] = None
+    global_planner_managed_allocation: bool = Field(
+        default=False,
+        description=(
+            "Set when the Global Planner runs managed_allocation. Stable "
+            "same-count recommendations are then published as demand, so a "
+            "hold can cancel older retained demand."
+        ),
+    )
 
     # Scaling mode flags
     enable_throughput_scaling: bool = SLAPlannerDefaults.enable_throughput_scaling
@@ -1445,6 +2504,69 @@ class PlannerConfig(BaseModel):
         ),
     )
     load_min_observations: int = SLAPlannerDefaults.load_min_observations
+
+    # --- Load-scaling gates (0 / None = off) and the aggregated ITL estimate ---
+    load_agg_itl_estimate: Literal["worst_case", "expected"] = Field(
+        default=SLAPlannerDefaults.load_agg_itl_estimate,
+        description=(
+            "Aggregated ITL estimate used by SLA load scaling. 'worst_case' "
+            "(default) is the duration of a forward pass that carries a typical "
+            "prefill. 'expected' estimates the mean inter-token latency as "
+            "1 / ((1 - s) / T_decode_only + s / T_mixed), where s is the share "
+            "of the decode passes sampled on recent load ticks (the last "
+            "completed pass of each engine) that carried prefill. On average "
+            "the estimate is at or below the mean inter-token latency, and "
+            "closer to it as runs of passes with prefill get longer."
+        ),
+    )
+    load_scale_cooldown_seconds: float = Field(
+        default=SLAPlannerDefaults.load_scale_cooldown_seconds,
+        ge=0,
+        description=(
+            "After a load-scaling change of a pool, hold further "
+            "load-scaling changes of that pool (scale-ups included) for this "
+            "many seconds. Each pool of a disaggregated deployment has its "
+            "own cooldown. A raise to the throughput lower bound is not held "
+            "by the cooldown and restarts it. 0 disables."
+        ),
+    )
+    load_scale_down_min_completion_ratio: Optional[float] = Field(
+        default=SLAPlannerDefaults.load_scale_down_min_completion_ratio,
+        gt=0,
+        le=1,
+        description=(
+            "Hold load-driven scale-downs while in-flight work is growing: "
+            "over the last traffic window (one throughput adjustment "
+            "interval, at least a minute) fewer requests completed than this "
+            "fraction of the requests that arrived, with at least 20 "
+            "arrivals. Idle pools are exempt. Needs request arrival and "
+            "completion counts; without them the check never applies. None "
+            "disables."
+        ),
+    )
+    load_scale_down_spacing_request_factor: float = Field(
+        default=SLAPlannerDefaults.load_scale_down_spacing_request_factor,
+        ge=0,
+        description=(
+            "Minimum time between two load-driven scale-downs of the same "
+            "pool, as a multiple of the observed mean request duration (at "
+            "most 600 s). Idle pools are exempt. No spacing until a request "
+            "duration has been observed. 0 disables."
+        ),
+    )
+    load_scale_down_hold_share_ticks: float = Field(
+        default=SLAPlannerDefaults.load_scale_down_hold_share_ticks,
+        ge=0,
+        le=100,
+        description=(
+            "A load-driven scale-down of a pool must be asked for on "
+            "floor(k * G / g) consecutive load ticks, with k this value, G "
+            "the GPUs of the ready fleet and g the GPUs of one replica of the "
+            "pool: the smaller a replica's share of the fleet, the longer "
+            "the hold. Idle pools are exempt. 0 disables."
+        ),
+    )
+
     speculative_nextn: int = Field(
         default=SLAPlannerDefaults.speculative_nextn,
         ge=0,
@@ -1456,8 +2578,8 @@ class PlannerConfig(BaseModel):
     )
 
     # Advisory mode: compute, log and report scaling decisions without
-    # executing them, live and in planner-in-the-loop replay; replay records
-    # retune decisions (replay-only) the same way.
+    # executing them, live and in planner-in-the-loop replay; retune records
+    # a decision that would apply as advisory and applies nothing.
     advisory: bool = SLAPlannerDefaults.advisory
 
     # --- Power-aware budget (read-only caps; DGD-owned) ---
@@ -1561,13 +2683,24 @@ class PlannerConfig(BaseModel):
         ),
     )
 
+    burst_scaling: BurstScalingConfig = Field(
+        default_factory=BurstScalingConfig,
+        description=(
+            "Opt-in scaling options for bursty arrivals, driven by the "
+            "frontend's request counters and latency histograms in "
+            "Prometheus. All off by default — see ``BurstScalingConfig``."
+        ),
+    )
+
     retune: RetuneConfig | None = Field(
         default=None,
         description=(
             "Opt-in periodic replay-based retune of router and planner runtime "
-            "parameters. Replay-only in this release. Setting both "
-            "enable_load_scaling and enable_throughput_scaling explicitly to "
-            "false with retune set runs retune-only with fixed replicas."
+            "parameters. executor 'local' runs in planner-in-the-loop replay; "
+            "a live Kubernetes planner requires executor 'dgdr' "
+            "(experimental). Setting both enable_load_scaling and "
+            "enable_throughput_scaling explicitly to false with retune set "
+            "runs retune-only with fixed replicas."
         ),
     )
 
@@ -1580,6 +2713,9 @@ class PlannerConfig(BaseModel):
         data = handler(self)
         if self.retune is None:
             data.pop("retune", None)
+        # Same for burst_scaling while it is left at its all-off default.
+        if not self.burst_scaling.model_fields_set:
+            data.pop("burst_scaling", None)
         return data
 
     @model_validator(mode="before")
@@ -1656,6 +2792,40 @@ class PlannerConfig(BaseModel):
                 "prefill_min_endpoint and decode_min_endpoint are not supported "
                 "when mode='agg'; use min_endpoint"
             )
+
+        if self.burst_scaling.enabled:
+            if self.optimization_target != "sla":
+                # Any other target scales on static thresholds and never
+                # reaches the options.
+                raise ValueError("burst_scaling requires optimization_target='sla'")
+            if self.throughput_metrics_source != "frontend":
+                raise ValueError(
+                    "burst_scaling reads the frontend's request counters and "
+                    "latency histograms; it requires "
+                    "throughput_metrics_source='frontend'"
+                )
+            feedback = self.burst_scaling.throughput
+            if (
+                feedback.sla_feedback
+                and feedback.sla_feedback_max_utilization is None
+                and feedback.sla_feedback_min_utilization
+                > self.throughput_target_utilization
+            ):
+                # The upper bound defaults to throughput_target_utilization;
+                # a lower bound above it would raise the utilization on a miss.
+                raise ValueError(
+                    "burst_scaling.throughput.sla_feedback_min_utilization="
+                    f"{feedback.sla_feedback_min_utilization} must be <= "
+                    "throughput_target_utilization="
+                    f"{self.throughput_target_utilization} (or set "
+                    "sla_feedback_max_utilization)"
+                )
+
+        if self.burst_scaling.enabled and self.retune is not None:
+            # A retune sweep scores its candidates on replays of the planner;
+            # the options have not been validated inside those replays, and
+            # a live sweep's Runs do not receive them.
+            raise ValueError("burst_scaling is not supported together with retune")
 
         if self.batch_scheduling.enabled:
             if self.environment != "kubernetes":
@@ -1773,6 +2943,13 @@ class PlannerConfig(BaseModel):
                 "global_planner_namespace is required when environment='global-planner'. "
                 "Please specify the namespace where GlobalPlanner is running."
             )
+        if (
+            self.global_planner_managed_allocation
+            and self.environment != "global-planner"
+        ):
+            raise ValueError(
+                "global_planner_managed_allocation requires environment='global-planner'"
+            )
 
         # Retune-only mode needs both flags explicitly false, so a config that
         # relies on easy-mode forcing keeps autoscaling when retune is added.
@@ -1887,15 +3064,42 @@ class PlannerConfig(BaseModel):
                 "decode": ("decode",),
                 "agg": ("aggregated",),
             }[self.mode]
-            for role in required_roles:
-                if (
-                    role not in self.ais_perf_model.roles
-                    and role not in self.ais_perf_model.dataset_profiles
-                ):
-                    raise ValueError(
-                        f"ais_perf_model.roles.{role} or dataset_profiles.{role} "
-                        f"is required for mode={self.mode!r}"
-                    )
+            if isinstance(self.ais_perf_model, AISPerfModelSpec):
+                for role in required_roles:
+                    if (
+                        role not in self.ais_perf_model.roles
+                        and role not in self.ais_perf_model.dataset_profiles
+                    ):
+                        raise ValueError(
+                            f"ais_perf_model.roles.{role} or dataset_profiles.{role} "
+                            f"is required for mode={self.mode!r}"
+                        )
+            else:
+                document = load_document(self.ais_perf_model)
+                entries = {}
+                for role in required_roles:
+                    try:
+                        entries[role] = document.select(role)
+                    except ValueError as error:
+                        written = ", ".join(document.worker_types)
+                        raise ValueError(
+                            f"ais_perf_model: mode={self.mode!r} needs an entry for "
+                            f"worker type {role!r}; it has: "
+                            f"{written or 'one config without worker_type'}"
+                        ) from error
+                for role, entry in entries.items():
+                    if "from" in entry:
+                        # Its source is read when the Planner first needs the
+                        # model: the file need not exist where this runs.
+                        continue
+                    try:
+                        ais_perf_model_role_config(role, entry)
+                    # AISimulate reports perf data it cannot find as a
+                    # RuntimeError.
+                    except (ValueError, OSError, RuntimeError) as error:
+                        raise ValueError(
+                            f"ais_perf_model entry for {role}: {error}"
+                        ) from error
 
         intervals = [float(self.load_adjustment_interval_seconds)]
         if self.enable_throughput_scaling:
@@ -1926,6 +3130,35 @@ class PlannerConfig(BaseModel):
                         "slow predictive loop."
                     )
 
+        # Load gates and throughput options, checked against the enable
+        # flags the planner runs with (the easy-mode rewrite has run).
+        for name, value in (
+            ("load_scale_cooldown_seconds", self.load_scale_cooldown_seconds),
+            (
+                "load_scale_down_spacing_request_factor",
+                self.load_scale_down_spacing_request_factor,
+            ),
+        ):
+            # A lower bound alone lets inf through.
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if self.throughput_mode == "feedforward":
+            if self.optimization_target != "sla":
+                # Any other target runs load scaling alone.
+                raise ValueError(
+                    "throughput_mode='feedforward' requires optimization_target='sla'"
+                )
+            if not (self.enable_throughput_scaling and self.enable_load_scaling):
+                # The model sizes what the load loop triggers.
+                raise ValueError(
+                    "throughput_mode='feedforward' requires "
+                    "enable_throughput_scaling and enable_load_scaling"
+                )
+            if self.mode not in ("disagg", "agg"):
+                raise ValueError(
+                    "throughput_mode='feedforward' requires mode 'disagg' or 'agg'"
+                )
+
         if self.retune is not None:
             self._validate_retune(self.retune)
 
@@ -1952,6 +3185,9 @@ class PlannerConfig(BaseModel):
             raise ValueError(
                 f"retune requires mode='agg' or mode='disagg', got {self.mode!r}"
             )
+        if retune.executor == "dgdr":
+            # Before the domain expansion, whose errors assume replay.
+            self._validate_live_retune(retune)
         if self.scaling_enabled() and retune.objective not in RETUNE_PER_GPU_OBJECTIVES:
             raise ValueError(
                 f"retune.objective {retune.objective!r} does not divide by "
@@ -1972,12 +3208,12 @@ class PlannerConfig(BaseModel):
         planner_domain = expand_planner_domain(self)
         router_domain = expand_router_domain(retune)
 
-        if self.enable_throughput_scaling and retune.history_seconds is not None:
+        if retune.history_seconds is not None:
             required = required_history_seconds(self, planner_domain)
             if retune.history_seconds < required:
                 raise ValueError(
                     f"retune.history_seconds must be >= {required:g}s "
-                    "(throughput_adjustment_interval_seconds x "
+                    "(the largest throughput_adjustment_interval_seconds x "
                     "max(prophet_window_size, kalman_min_points) over the "
                     "current predictor and the load_predictor candidates) to "
                     "warm throughput predictors"
@@ -1987,50 +3223,248 @@ class PlannerConfig(BaseModel):
             raise ValueError(
                 "retune requires a non-empty router or planner search domain"
             )
-        size = grid_size(router_domain, planner_domain.grid)
+        size = grid_size(router_domain) * len(planner_domain.points)
         if size > retune.max_candidates:
+            description = describe_grid(
+                router_domain, planner_domain.grid, len(planner_domain.points)
+            )
             raise ValueError(
                 f"retune grid has {size} candidates, exceeding "
                 f"retune.max_candidates={retune.max_candidates} "
-                f"({describe_grid(router_domain, planner_domain.grid)}); an "
-                "omitted AISimulate knob searches its default domain, so pin "
-                "knobs with a scalar to shrink the grid"
+                f"({description}); an omitted AISimulate knob searches its "
+                "default domain, so pin knobs with a scalar to shrink the grid"
+            )
+        if retune.executor == "dgdr":
+            self._validate_live_retune_budget(retune, router_domain, planner_domain)
+
+    def _validate_live_retune(self, retune: RetuneConfig) -> None:
+        """Configuration premises P1, P2, P3 and P5 of live retune.
+
+        A live planner sweeps through DGDR v1beta2 Requests in the Kubernetes
+        namespace of its DGD, retunes the frontend router only (Scenario 1),
+        and decides when a sweep returns; the frontend-side premises are
+        checked at runtime against the DGD.
+        """
+
+        dgdr = retune.dgdr
+        if dgdr is None:  # RetuneConfig requires it with executor dgdr
+            raise ValueError("retune.dgdr is required iff retune.executor is 'dgdr'")
+        if self.environment != "kubernetes":
+            raise ValueError(
+                "retune.executor 'dgdr' requires environment='kubernetes' (P1), "
+                f"got {self.environment!r}"
+            )
+        latency = retune.decision_latency_seconds
+        if latency == "measured":
+            if retune.decision_latency_scale != 1.0:
+                raise ValueError(
+                    "retune.executor 'dgdr' decides when the sweep returns, so "
+                    "decision_latency_seconds: measured requires "
+                    "decision_latency_scale 1 (P1), got "
+                    f"{retune.decision_latency_scale}"
+                )
+        elif latency != 0:
+            raise ValueError(
+                "retune.executor 'dgdr' decides when the sweep returns, so "
+                "retune.decision_latency_seconds must be 0 or 'measured' (P1), "
+                f"got {latency}"
+            )
+        if retune.timeout_seconds is None:
+            raise ValueError(
+                "retune.executor 'dgdr' requires an explicit "
+                "retune.timeout_seconds (P1): the sweep deadline, window cut "
+                "included"
+            )
+        limit = retune.interval_seconds - DGDR_TIMEOUT_MARGIN_SECONDS
+        if retune.timeout_seconds > limit:
+            raise ValueError(
+                f"retune.timeout_seconds must be <= interval_seconds - "
+                f"{DGDR_TIMEOUT_MARGIN_SECONDS:g} = {limit:g} with executor "
+                f"'dgdr' (P1), got {retune.timeout_seconds:g}"
+            )
+        if retune.router is None:
+            raise ValueError(
+                "retune.executor 'dgdr' requires retune.router (P2): every DGDR "
+                "Request sets the three router knobs; to retune the Planner "
+                "alone, pin overlap_score_credit, prefill_load_scale and "
+                "temperature to the frontend's startup values with scalars"
+            )
+        self._validate_live_retune_router(retune)
+        _validate_dgdr_engine(dgdr.engine, self.mode, self.backend)
+        # Claim paths: the planner, the frontends and the Run Jobs mount the
+        # same claim, and clean-up deletes under these directories. A DGDR
+        # trace path rejects empty, '.' and '..' segments.
+        dirs: dict[str, list[str]] = {}
+        for name in ("segments_dir", "windows_dir"):
+            value = getattr(dgdr, name)
+            dirs[name] = value.split("/")
+            if any(segment in ("", ".", "..") for segment in dirs[name]):
+                raise ValueError(
+                    f"retune.dgdr.{name} must be a relative directory inside "
+                    "the claim: '/'-separated names without empty, '.' or "
+                    f"'..' segments, got {value!r}"
+                )
+        if not PurePosixPath(dgdr.mount_path).is_absolute():
+            raise ValueError(
+                f"retune.dgdr.mount_path must be absolute, got {dgdr.mount_path!r}"
+            )
+        segments, windows = dirs["segments_dir"], dirs["windows_dir"]
+        shorter = min(len(segments), len(windows))
+        if segments[:shorter] == windows[:shorter]:
+            raise ValueError(
+                "retune.dgdr.segments_dir and retune.dgdr.windows_dir must not "
+                f"contain one another, got {dgdr.segments_dir!r} and "
+                f"{dgdr.windows_dir!r}"
+            )
+
+    @staticmethod
+    def _validate_live_retune_router(retune: RetuneConfig) -> None:
+        """P3: the router domain fits the DGDR v1beta2 router section.
+
+        A Request searches ``overlap_score_credit``, ``prefill_load_scale``
+        and ``temperature`` of a ``kv_router`` with ``prefill_load_model:
+        none``; ``RouterRetuneConfig`` already pins the policy.
+        """
+
+        spec = retune.router
+        if not isinstance(spec, Mapping):
+            return
+        extra = sorted(set(spec) - _DGDR_ROUTER_SECTION_KEYS)
+        if extra:
+            raise ValueError(
+                f"retune.router {extra} cannot be searched with executor 'dgdr' "
+                "(P3): a DGDR Request searches only overlap_score_credit, "
+                "prefill_load_scale and temperature"
+            )
+        if "prefill_load_model" not in spec:
+            return
+        # Imported on use: the adapter schema imports this module.
+        from aisim.config.common import Choices
+
+        from dynamo.planner.retune.domains import parse_retune_section
+
+        model = parse_retune_section("router", spec).prefill_load_model
+        if "type" not in model.model_fields_set:
+            return
+        written = (
+            list(model.type.choices)
+            if isinstance(model.type, Choices)
+            else [model.type]
+        )
+        if written != ["none"]:
+            raise ValueError(
+                "retune.router.prefill_load_model.type must be 'none' with "
+                f"executor 'dgdr' (P3), got {written}"
+            )
+
+    def _validate_live_retune_budget(
+        self,
+        retune: RetuneConfig,
+        router_domain: Mapping[str, Sequence[float]],
+        planner_domain: Any,
+    ) -> None:
+        """P13: the largest grid shard can finish within the sweep deadline.
+
+        The baseline can fall in any grid shard, and a window whose baseline
+        shard cannot finish fails with ``launch_too_late``, so the largest
+        shard must fit. The domain is the widest one: a zero startup credit
+        only narrows it at runtime, and folding inactive fields to the
+        baseline's values only merges planner points. With scaling, the
+        planner points are one more shard dimension, the history read and
+        the predictor pre-sweep take another ``cut_budget_seconds``, and the
+        warmup a Request carries is bounded by ``DGDR_MAX_WARMUP_BUCKETS``
+        buckets per throughput interval.
+        """
+
+        dgdr = retune.dgdr
+        if dgdr is None or retune.timeout_seconds is None:
+            # _validate_live_retune rejects both first.
+            raise ValueError("retune.executor 'dgdr' requires dgdr and timeout_seconds")
+        scaling = self.scaling_enabled()
+        if scaling:
+            # Imported on use: the module imports this one at module scope.
+            from dynamo.planner.retune.domains import (
+                required_history_seconds,
+                throughput_intervals,
+            )
+
+            intervals = throughput_intervals(self, planner_domain.points)
+            history_s = retune.history_seconds
+            if history_s is None:
+                history_s = required_history_seconds(self, planner_domain)
+            if intervals and history_s / min(intervals) > DGDR_MAX_WARMUP_BUCKETS:
+                raise ValueError(
+                    f"retune history of {history_s:g}s at the shortest throughput "
+                    f"interval {min(intervals)}s is "
+                    f"{math.ceil(history_s / min(intervals))} warmup buckets, more "
+                    f"than the {DGDR_MAX_WARMUP_BUCKETS} a DGDR Request carries "
+                    "(P13); lower retune.history_seconds or the predictor window"
+                )
+        sizes = [len(values) for values in router_domain.values()]
+        if scaling:
+            sizes.append(len(planner_domain.points))
+        parts = balanced_shard_parts(
+            sizes, dgdr.run.max_shards, parallelism=dgdr.run.parallelism
+        )
+        points = largest_shard_points(sizes, parts)
+        if points > DGDR_MAX_SHARD_POINTS:
+            raise ValueError(
+                f"the retune grid of {math.prod(sizes)} points cannot be "
+                f"split into at most retune.dgdr.run.max_shards="
+                f"{dgdr.run.max_shards} Cartesian shards of at most "
+                f"{DGDR_MAX_SHARD_POINTS} points (P13); the largest would have "
+                f"{points}. Raise max_shards or pin router knobs with a scalar"
+            )
+        need = dgdr_need_seconds(points, dgdr, needs_cut=True, needs_history=scaling)
+        if need > retune.timeout_seconds:
+            rounds = dgdr_rounds(points, dgdr.run.parallelism)
+            history = (
+                f"cut_budget_seconds {dgdr.cut_budget_seconds:g} for the history + "
+                if scaling
+                else ""
+            )
+            raise ValueError(
+                f"the largest retune grid shard ({points} points) needs "
+                f"{need:g}s: {history}cut_budget_seconds {dgdr.cut_budget_seconds:g} + "
+                f"job_startup_seconds {dgdr.job_startup_seconds:g} + {rounds} "
+                f"rounds x candidate_timeout_seconds "
+                f"{dgdr.run.candidate_timeout_seconds:g}, more than "
+                f"retune.timeout_seconds={retune.timeout_seconds:g} (P13), so "
+                "every window would fail launch_too_late. Raise timeout_seconds "
+                "or run.parallelism, add run.max_shards, or shrink the grid"
             )
 
     def _validate_retune_planner_grid(
         self,
         grid: Mapping[str, Sequence[Any]],
         public_names: Mapping[str, str],
+        *,
+        load_scaling: Optional[bool] = None,
+        throughput_scaling: Optional[bool] = None,
     ) -> dict[str, list[Any]]:
         """Reject planner grid fields that are inert in this configuration.
 
         ``grid`` is keyed by ``PlannerConfig`` field; ``public_names`` gives
-        the ``retune.planner`` name to report. Each value must pass the
-        field's strict validation, as a runtime reconfiguration would.
-        Returns the grid with validated values (``80`` becomes ``80.0`` for a
-        float field), so candidates compare equal to the live config by key.
+        the ``retune.planner`` name to report. ``load_scaling`` and
+        ``throughput_scaling`` say whether some grid point scales that way
+        (default: this config does). Each value must pass the field's strict
+        validation, as a runtime reconfiguration would. Returns the grid with
+        validated values (``80`` becomes ``80.0`` for a float field), so
+        candidates compare equal to the live config by key.
         """
 
-        active_endpoints = (
-            {"min_endpoint"}
-            if self.mode == "agg"
-            else {"prefill_min_endpoint", "decode_min_endpoint"}
-        )
+        if load_scaling is None:
+            load_scaling = self.enable_load_scaling
+        if throughput_scaling is None:
+            throughput_scaling = self.enable_throughput_scaling
         validated: dict[str, list[Any]] = {}
         for key, values in grid.items():
             name = f"retune.planner.{public_names.get(key, key)}"
-            if key in ("min_endpoint", "prefill_min_endpoint", "decode_min_endpoint"):
-                relevant = key in active_endpoints
-                requirement = (
-                    "mode='agg' (use prefill_min_workers/decode_min_workers in disagg)"
-                    if key == "min_endpoint"
-                    else "mode='disagg' (use min_workers in agg)"
-                )
-            elif key == "max_throughput_scaling_replicas":
-                relevant = self.enable_throughput_scaling
+            if key == "max_throughput_scaling_replicas":
+                relevant = throughput_scaling
                 requirement = "enable_throughput_scaling"
             elif key == "load_scaling_down_sensitivity":
-                relevant = self.enable_load_scaling
+                relevant = load_scaling
                 requirement = "enable_load_scaling"
             elif key in (
                 "prefill_scale_up_queue_tokens",
@@ -2042,7 +3476,8 @@ class PlannerConfig(BaseModel):
                 relevant = self.optimization_target == "load"
                 requirement = "optimization_target='load'"
             else:
-                # min_gpu_budget / max_gpu_budget apply to any scaling mode.
+                # The scaling-policy fields: expand_planner_domain keeps only
+                # the policies that apply.
                 relevant = True
                 requirement = ""
             if not relevant:
@@ -2088,6 +3523,11 @@ class PlannerConfig(BaseModel):
             ) from e
 
         return cls.model_validate(data)
+
+    @property
+    def fpm_max_age_seconds(self) -> float:
+        """Freshness window of live FPM samples: three load intervals."""
+        return 3.0 * self.load_adjustment_interval_seconds
 
     @classmethod
     def _load_from_file(cls, path: Path) -> "PlannerConfig":

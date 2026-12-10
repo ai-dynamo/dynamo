@@ -28,11 +28,12 @@ supported, even when `--context-length` is supplied.
 > which carries the latest gRPC server updates. Nightly builds are the
 > `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-> The standalone launch and deployment examples use
-> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3.dev202610290007`, which includes
-> image URL passthrough, native KVCM2 event streaming, and OpenEngine routing load support.
-> The nightly CI job tests image passthrough against the latest regular upstream nightly;
-> it also supports manual dispatch. The examples below stay pinned to the validated version.
+> The standalone launch examples and the deployment manifests are validated with
+> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which includes
+> [disaggregated image encoder support](https://github.com/NVIDIA/TensorRT-LLM/pull/21639).
+> Use it as the TensorRT-LLM `<tag>` in the manifests.
+> For image encoder disaggregation (E+PD and E+P+D), see the
+> [EPD launch guide](launch/epd.md).
 
 ## Support matrix
 
@@ -41,9 +42,11 @@ supported, even when `--context-length` is supplied.
 | Aggregated | Yes |
 | Disaggregated | Yes |
 | KV routing | Yes |
-| Kubernetes multinode tensor parallelism (TP) and attention data parallelism (DP) | Experimental |
+| Kubernetes multinode tensor parallelism (TP) and attention data parallelism (DP) | Yes |
 
 For child-agent context affinity, enable frontend session affinity and TensorRT-LLM conversation affinity. Set `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY` on the prefill sidecar and set `internal_request_auth_key` to the same private value in the OpenEngine server YAML configuration. The sidecar requires the server to advertise signed affinity support. It sends the child's own conversation ID and a signed parent hint for context requests; decode requests retain the child's identity. The gateway must authorize client parent-session headers before they reach the router.
+
+See [support notes](../SUPPORT_NOTES.md#tensorrt-llm) for feature restrictions and operational limits.
 
 ## Run locally
 
@@ -65,13 +68,45 @@ curl -s localhost:8000/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
 ```
 
+### Audio (Whisper)
+
+Audio requires a runtime containing upstream audio support, such as the example
+pin above.
+
+Whisper-tiny has no chat template and accepts text task prefixes rather than
+token-ID input. Supply `--custom-jinja-template` to the sidecar. An empty template
+selects the checkpoint's default transcription task; a template may instead emit
+a complete language/task prefix, for example
+`<|startoftranscript|><|fr|><|translate|><|notimestamps|>`.
+
+Run these processes in separate terminals with the appropriate Dynamo and
+TensorRT-LLM environments, using `DYN_DISCOVERY_BACKEND=file` on a single host:
+
+```bash
+python3 -m dynamo.frontend --migration-limit 0
+
+# In the audio-capable TensorRT-LLM environment, from the repository root:
+python3 -m tensorrt_llm.commands.serve openai/whisper-tiny \
+  --grpc --grpc-protocol openengine --host 127.0.0.1 --port 30001 \
+  --max_seq_len 1500 --extra_llm_api_options lib/sidecar/trtllm/launch/whisper.yaml
+
+# In the Dynamo environment:
+WHISPER_TEMPLATE=$(mktemp --suffix=.jinja)
+dynamo-trtllm-sidecar --grpc-endpoint 127.0.0.1:30001 \
+  --model-path openai/whisper-tiny --custom-jinja-template "$WHISPER_TEMPLATE"
+```
+
+Send audio using a chat content item with `"type":"audio_url"` and
+`"audio_url":{"url":"https://.../speech.wav"}` (or a data URI).
+For text-input models, **keep frontend `--migration-limit 0`**: retry migration
+currently extends token IDs, while these engines receive the original formatted
+text, which can restart a partially delivered transcript. Worker-advertised
+migration restrictions need separate frontend support. The aggregated launcher
+preserves explicit engine settings, including `guided_decoding_backend: null`.
+
 ## Deploy on Kubernetes
 
-The manifests pin compatible Dynamo frontend and TensorRT-LLM runtime nightlies
-with `runtimeVersionOverride: "1.6.0"`. Use an operator that supports the
-engine-primary native-sidecar layout. If you change the images, keep the
-frontend, runtime, and operator versions compatible. Create the
-`hf-token-secret` Secret that the manifests read before applying them.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). Keep the frontend, runtime, and operator versions compatible, and use an operator that supports the engine-primary native-sidecar layout. If you use nightly Dynamo images, whose tags are not plain versions, set `runtimeVersionOverride` on each component to the matching Dynamo version. Create the `hf-token-secret` Secret that the manifests read before applying them.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 
@@ -82,7 +117,7 @@ kubectl apply -f lib/sidecar/trtllm/deploy/agg.yaml -n <namespace>
 kubectl port-forward -n <namespace> svc/trtllm-sidecar-agg-frontend 8000:8000
 ```
 
-For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml`. These examples pin matching Dynamo frontend and sidecar nightlies (`20261023-75d0686`) and `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3.dev202610290007` for the engine.
+For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml`. They need TensorRT-LLM `1.4.0a0.dev202610180820` or later for native KVCM2 event streaming and OpenEngine routing load.
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),

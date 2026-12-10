@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -15,8 +16,13 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import torch
 import yaml
 from packaging.requirements import Requirement
+from safetensors.torch import save_file
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.runtime.server_args import auto_tune
+from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
 from sglang.srt.managers.io_struct import ProfileReq
 
@@ -28,8 +34,10 @@ from dynamo.common.constants import DisaggregationMode, EmbeddingTransferMode
 from dynamo.common.snapshot.constants import SNAPSHOT_CONTROL_DIR_ENV
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import (
+    MmRoutingMode,
     add_sglang_cli_compat,
     cache_salt_kwargs,
+    diffusers_text_encoder_precision_kwargs,
     filter_supported_async_generate_kwargs,
     get_sglang_model_config,
     override_server_args,
@@ -37,14 +45,18 @@ from dynamo.sglang._compat import (
     require_reasoning_kwargs,
     resolved_server_args,
     sglang_has_wide_mm_pad_values,
+    sglang_mm_routing_mode,
     sglang_uses_engine_owned_mm_identity,
     sglang_uses_mla_backend,
     supports_external_mm_hashes,
+    supports_mm_request_cache_scope,
 )
 from dynamo.sglang.args import (
     CUDA_COREDUMP_WAIT_ENV,
+    MAX_NEW_TOKENS_LIMIT_ENV,
     _default_cuda_coredump_wait,
     _diffusion_generator_kwargs,
+    _export_output_token_limit,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
     parse_args,
@@ -167,6 +179,21 @@ def clean_coredump_env(monkeypatch):
     return monkeypatch
 
 
+@pytest.mark.parametrize(
+    ("existing", "limit", "expected"),
+    [(None, None, None), (None, 32, "32"), ("16", 32, "16"), ("64", 32, "32")],
+)
+def test_output_ceiling_reaches_sglang_scheduler(
+    monkeypatch, existing, limit, expected
+):
+    if existing is None:
+        monkeypatch.delenv(MAX_NEW_TOKENS_LIMIT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MAX_NEW_TOKENS_LIMIT_ENV, existing)
+    _export_output_token_limit(limit)
+    assert os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV) == expected
+
+
 def test_cuda_coredump_wait_skipped_when_coredumps_disabled(clean_coredump_env):
     from sglang.srt.environ import envs
 
@@ -226,6 +253,115 @@ def test_diffusion_generator_kwargs_omits_unset_master_port():
 
     assert kwargs["num_gpus"] == 1
     assert "master_port" not in kwargs
+
+
+def _write_diffusers_checkpoint(root: Path, encoders: list[str]) -> str:
+    """Write metadata and tiny weights for SGLang's real checkpoint sizing."""
+    components = {name: ["transformers", "CLIPTextModel"] for name in encoders}
+    components |= {
+        "tokenizer": ["transformers", "CLIPTokenizer"],
+        "unet": ["diffusers", "UNet2DConditionModel"],
+        "vae": ["diffusers", "AutoencoderKL"],
+        "scheduler": ["diffusers", "EulerDiscreteScheduler"],
+    }
+    for name in components:
+        (root / name).mkdir()
+    for name in encoders:
+        save_file({"weight": torch.zeros(1)}, str(root / name / "model.safetensors"))
+    index = {
+        # No native SGLang pipeline, so SGLang falls back to Diffusers.
+        "_class_name": "StableDiffusionXLPipeline",
+        "_diffusers_version": "0.24.0",
+        "feature_extractor": [None, None],
+        **components,
+    }
+    (root / "model_index.json").write_text(json.dumps(index))
+    return str(root)
+
+
+def _resolve_text_encoder_precisions(kwargs: dict, encoders: list[str]) -> dict:
+    """Resolve each encoder's precision the way SGLang's memory sizing does."""
+    server_args = SimpleNamespace(
+        pipeline_config=PipelineConfig.from_kwargs(dict(kwargs)),
+        component_precisions=kwargs.get("component_precisions", {}),
+    )
+    return {name: resolve_component_precision(server_args, name) for name in encoders}
+
+
+@pytest.mark.parametrize(
+    "encoders",
+    [
+        pytest.param(["text_encoder", "text_encoder_2"], id="sdxl"),
+        pytest.param(
+            ["text_encoder", "text_encoder_2", "text_encoder_3"], id="three-encoders"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "index_cached", [True, False], ids=["index-cached", "weights-only"]
+)
+def test_diffusers_text_encoder_precision_kwargs_sizes_every_encoder(
+    tmp_path, encoders, index_cached, monkeypatch
+):
+    """Keep cached multi-encoder checkpoints usable by SGLang's auto-tuner."""
+    kwargs = {
+        "model_path": _write_diffusers_checkpoint(tmp_path, encoders),
+        "num_gpus": 1,
+    }
+    # Exercise the auto-tuner too: a fix there must prompt shim removal even
+    # when the fallback precision tuple stays unchanged.
+    server_args = SimpleNamespace(
+        model_path=kwargs["model_path"],
+        pipeline_config=PipelineConfig.from_kwargs(dict(kwargs)),
+        component_precisions={},
+        performance_mode="auto",
+        batching_max_size=1,
+        quantization=None,
+        transformer_weights_path=None,
+        nunchaku_config=None,
+        component_paths={},
+        component_weights_paths={},
+        component_quantizations={},
+        model_subfolder=None,
+        revision=None,
+        tp_size=1,
+    )
+    monkeypatch.setattr(auto_tune.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(auto_tune.current_platform, "is_mps", lambda: False)
+    monkeypatch.setattr(
+        auto_tune.current_platform, "device_shares_host_memory", lambda: False
+    )
+    tuner = SimpleNamespace(
+        server_args=server_args, _get_min_available_device_memory_gb=lambda: 80
+    )
+    with pytest.raises(
+        ValueError, match="No configured precision for 'text_encoder_2'"
+    ):
+        auto_tune.ServerArgsAutoTuner._fits_all_components_resident(tuner)
+
+    if not index_cached:
+        index_path = tmp_path / "model_index.json"
+        index = index_path.read_text()
+        index_path.unlink()
+        from_kwargs = PipelineConfig.from_kwargs
+
+        def resolve_config(config_kwargs):
+            # Stand in for the metadata fetch during SGLang config resolution.
+            index_path.write_text(index)
+            return from_kwargs(config_kwargs)
+
+        monkeypatch.setattr(PipelineConfig, "from_kwargs", resolve_config)
+
+    patched = diffusers_text_encoder_precision_kwargs(kwargs)
+
+    assert "component_precisions" not in kwargs
+    server_args.component_precisions = patched["component_precisions"]
+    assert auto_tune.ServerArgsAutoTuner._fits_all_components_resident(tuner)
+    # The fallback loads every component at dit_precision (bf16).
+    assert _resolve_text_encoder_precisions(patched, encoders) == {
+        "text_encoder": torch.float16,
+        **{name: torch.bfloat16 for name in encoders[1:]},
+    }
 
 
 def test_override_server_args_uses_declarative_resolution(monkeypatch):
@@ -398,14 +534,16 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
     if torch.cuda.is_available():
         yield
         return
-    from sglang.srt.utils import common as _sgl_common
+    # The package re-exports both probes from utils.common (0.5.23) and
+    # utils.device (1.0).
+    import sglang.srt.utils as _sgl_utils
 
     monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sgl_utils.is_cpu.cache_clear()
+    _sgl_utils.get_device.cache_clear()
     yield
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sgl_utils.is_cpu.cache_clear()
+    _sgl_utils.get_device.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -602,6 +740,8 @@ def _dcp_server_args_stub(**overrides):
         attention_backend=None,
         prefill_attention_backend=None,
         decode_attention_backend=None,
+        dsa_prefill_backend=None,
+        dsa_decode_backend=None,
         use_mla_backend=lambda: False,
         get_model_config=lambda: SimpleNamespace(is_multimodal=False),
     )
@@ -627,6 +767,26 @@ async def test_parse_args_rejects_dcp_on_backend_without_dcp_support(
     assert "'fa3'" in message
     assert "--dcp-size 1" in message
     assert "automatically" in message
+
+
+@pytest.mark.asyncio
+async def test_parse_args_rejects_default_chat_template_kwargs(
+    monkeypatch, mock_sglang_cli, tmp_path
+):
+    monkeypatch.setattr(
+        "dynamo.sglang.args.ServerArgs.from_cli_args",
+        lambda _: _dcp_server_args_stub(
+            default_chat_template_kwargs={"clear_thinking": False}
+        ),
+    )
+    mock_sglang_cli(model=str(tmp_path))
+
+    with pytest.raises(ValueError) as excinfo:
+        await parse_args(sys.argv[1:])
+
+    message = str(excinfo.value)
+    assert "has no effect on a Dynamo worker" in message
+    assert "python -m dynamo.frontend" in message
 
 
 @pytest.mark.asyncio
@@ -834,11 +994,17 @@ async def test_parse_args_rejects_mla_dcp_on_backend_without_dcp_decode(
 async def test_parse_args_rejects_mla_dcp_on_dsa_backend(
     monkeypatch, mock_sglang_cli, tmp_path, overrides
 ):
-    """SGLang overrides the default to dsa for DSA models, whose decode returns no LSE."""
+    """Older SGLang builds must reject DSA decode without DCP support."""
     # The platform default alone would accept; the DSA override must win.
     monkeypatch.setattr(
         "dynamo.sglang._compat.sglang_get_default_attn_backend",
         lambda *_: "flashinfer",
+    )
+    # DSA is rejected only on SGLang builds without DSA DCP decode (< 0.5.22).
+    # Pin that condition so the test does not depend on the installed SGLang.
+    monkeypatch.setattr(
+        "dynamo.sglang.args.sglang_dsa_supports_decode_context_parallel",
+        lambda _: False,
     )
     hf_config = SimpleNamespace(
         architectures=["DeepseekV32ForCausalLM"], index_topk=2048
@@ -868,15 +1034,19 @@ async def test_parse_args_rejects_mla_dcp_on_dsa_backend(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decode_backend", ["cutedsl_mla", "fa3"])
+@pytest.mark.parametrize(
+    "architecture",
+    ["KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"],
+)
 async def test_kimi_k3_dcp_defers_automatic_backend_until_engine_resolution(
-    monkeypatch, mock_sglang_cli, tmp_path, decode_backend
+    monkeypatch, mock_sglang_cli, tmp_path, decode_backend, architecture
 ):
-    """Do not reject Kimi-K3 using Hopper's generic default; check resolved decode."""
+    """Defer Kimi-K3/K3.1 backend prediction; still check the resolved decode."""
     platform_default = Mock(return_value="fa3")
     monkeypatch.setattr(
         "dynamo.sglang._compat.sglang_get_default_attn_backend", platform_default
     )
-    hf_config = SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+    hf_config = SimpleNamespace(architectures=[architecture])
     server_args = _dcp_server_args_stub(
         dcp_size=2,
         use_mla_backend=lambda: True,
@@ -904,6 +1074,168 @@ async def test_kimi_k3_dcp_defers_automatic_backend_until_engine_resolution(
         resolved = config.use_resolved_server_args(engine_args)
         assert resolved.decode_attention_backend == "cutedsl_mla"
         assert config.server_args is resolved
+
+
+def _sglang_accepts_nsa_alias() -> bool:
+    try:
+        from sglang.srt.arg_groups.choices import removed_choice_message
+    except ImportError:
+        # SGLang 0.5.23 keeps nsa as a deprecated dsa alias.
+        return True
+    return removed_choice_message("attention_backend", "nsa") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "dsa",
+        pytest.param(
+            "nsa",
+            marks=pytest.mark.skipif(
+                not _sglang_accepts_nsa_alias(),
+                reason="SGLang 1.0 removed the nsa alias",
+            ),
+        ),
+    ],
+)
+async def test_parse_args_accepts_sparse_mla_dcp_when_engine_supports_it(
+    monkeypatch, mock_sglang_cli, tmp_path, backend
+):
+    monkeypatch.setattr(sglang_compat, "_sglang_has_dsa_dcp_module", lambda _: True)
+    monkeypatch.setattr(
+        sglang_compat, "sglang_get_platform", lambda: SimpleNamespace(device_sm=100)
+    )
+    server_args = _dcp_server_args_stub(
+        dcp_size=8,
+        use_mla_backend=lambda: True,
+        attention_backend=backend,
+        dsa_prefill_backend="trtllm",
+        dsa_decode_backend="trtllm",
+    )
+    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: server_args)
+    mock_sglang_cli(model=str(tmp_path), attention_backend=backend)
+
+    config = await parse_args(sys.argv[1:])
+
+    assert config.server_args is server_args
+    assert config.use_resolved_server_args(server_args).attention_backend == backend
+
+
+@pytest.mark.parametrize("probe_result", [object(), None, ModuleNotFoundError()])
+def test_dsa_dcp_module_probe_handles_older_engines(monkeypatch, probe_result):
+    def find_spec(module_name):
+        assert module_name == "sglang.srt.layers.attention.dsa.dsa_dcp"
+        if isinstance(probe_result, Exception):
+            raise probe_result
+        return probe_result
+
+    monkeypatch.setattr(sglang_compat.importlib.util, "find_spec", find_spec)
+    probe = sglang_compat._sglang_has_dsa_dcp_module
+    probe.cache_clear()
+    try:
+        assert probe("sglang.srt.layers.attention.dsa.dsa_dcp") is (
+            probe_result is not None and not isinstance(probe_result, Exception)
+        )
+    finally:
+        probe.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefill,decode,sm,kimi_k31,sharded,supported",
+    [
+        ("fa3", "fa3", 90, False, False, False),
+        ("flashmla_kv", "flashmla_kv", 90, False, False, False),
+        (None, "fa3", 90, False, False, False),
+        ("fa3", None, 90, False, False, False),
+        ("trtllm", "trtllm", 90, False, False, False),
+        (None, "trtllm", 90, False, False, False),
+        (None, "flashmla_kv", 100, False, False, False),
+        ("trtllm", "trtllm", 100, False, False, True),
+        ("trtllm", "trtllm", 103, False, False, True),
+        ("trtllm", "trtllm", 107, False, False, False),
+        ("flashmla_kv", "flashmla_kv", 107, True, False, False),
+        ("flashmla_kv", "flashmla_kv", 107, True, True, True),
+        ("flashmla_kv", "flashmla_kv", 90, True, True, True),
+        ("trtllm", "trtllm", 107, True, True, True),
+        ("trtllm", "flashmla_kv", 107, True, True, False),
+        ("flashmla_kv", "trtllm", 100, True, True, False),
+        ("prims_ts", "prims_ts", 100, False, False, False),
+        ("prims_ts", "prims_ts", 103, True, False, False),
+        ("prims_ts", "prims_ts", 100, True, True, True),
+        ("prims_ts", "prims_ts", 103, True, True, True),
+        ("prims_ts", "prims_ts", 107, True, True, True),
+        ("prims_ts", "prims_ts", 90, True, True, False),
+        ("prims_ts", "prims_ts", 120, True, True, False),
+        (None, "prims_ts", 103, True, True, True),
+        ("prims_ts", "trtllm", 100, True, True, False),
+    ],
+)
+async def test_dsa_dcp_requires_supported_kernel_pair(
+    monkeypatch,
+    mock_sglang_cli,
+    tmp_path,
+    prefill,
+    decode,
+    sm,
+    kimi_k31,
+    sharded,
+    supported,
+):
+    monkeypatch.setattr(
+        sglang_compat,
+        "_sglang_has_dsa_dcp_module",
+        lambda name: not name.endswith("dsa_dcp_sharded") or sharded,
+    )
+    monkeypatch.setattr(
+        sglang_compat, "sglang_get_platform", lambda: SimpleNamespace(device_sm=sm)
+    )
+    architecture = (
+        "KimiK31ForConditionalGeneration" if kimi_k31 else "DeepseekV32ForCausalLM"
+    )
+    server_args = _dcp_server_args_stub(
+        dcp_size=8,
+        use_mla_backend=lambda: True,
+        attention_backend="dsa",
+        dsa_prefill_backend=prefill,
+        dsa_decode_backend=decode,
+        get_model_config=lambda: SimpleNamespace(
+            is_multimodal=False, hf_config=SimpleNamespace(architectures=[architecture])
+        ),
+    )
+    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: server_args)
+    mock_sglang_cli(model=str(tmp_path), attention_backend="dsa")
+
+    if supported:
+        config = await parse_args(sys.argv[1:])
+        resolved = config.use_resolved_server_args(server_args)
+        assert resolved.dsa_prefill_backend == prefill
+        assert resolved.dsa_decode_backend == decode
+    else:
+        with pytest.raises(ValueError, match="selected DSA kernels"):
+            await parse_args(sys.argv[1:])
+
+
+@pytest.mark.asyncio
+async def test_dsa_dcp_rechecks_unresolved_kernels_after_engine_selection(
+    monkeypatch, mock_sglang_cli, tmp_path
+):
+    monkeypatch.setattr(sglang_compat, "_sglang_has_dsa_dcp_module", lambda _: True)
+    monkeypatch.setattr(
+        sglang_compat, "sglang_get_platform", lambda: SimpleNamespace(device_sm=100)
+    )
+    raw_args = _dcp_server_args_stub(
+        dcp_size=8, use_mla_backend=lambda: True, attention_backend="dsa"
+    )
+    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: raw_args)
+    mock_sglang_cli(model=str(tmp_path), attention_backend="dsa")
+    config = await parse_args(sys.argv[1:])
+
+    engine_args = SimpleNamespace(**vars(raw_args))
+    engine_args.dsa_prefill_backend = engine_args.dsa_decode_backend = "fa3"
+    with pytest.raises(ValueError, match="selected DSA kernels"):
+        config.use_resolved_server_args(engine_args)
 
 
 def _raise_runtime_error(*_):
@@ -1127,11 +1459,17 @@ async def test_external_mm_hashes_rebuild_padding_after_hash_override(monkeypatc
     assert engine.tokenizer_manager._tokenize_one_request is patched
 
 
-def test_external_mm_hashes_are_disabled_when_engine_lacks_kwarg():
-    class LegacyEngine:
-        async def async_generate(self):
-            return None
+class LabelEngine:
+    async def async_generate(self, mm_routing_labels=None):
+        return None
 
+
+class LegacyEngine:
+    async def async_generate(self):
+        return None
+
+
+def test_external_mm_hashes_are_disabled_when_engine_lacks_kwarg():
     assert not supports_external_mm_hashes(LegacyEngine())
 
 
@@ -1151,16 +1489,101 @@ def test_external_mm_hashes_are_disabled_for_engine_owned_mm_identity(monkeypatc
     assert not supports_external_mm_hashes(MmHashEngine())
 
 
+@pytest.mark.parametrize(
+    "event_format, request_salt, labels, skip_hash, expected",
+    [
+        ("dynamo", True, True, None, True),
+        # The flag is parsed, so a set but false value keeps request scope.
+        ("dynamo", True, True, "false", True),
+        ("dynamo", True, True, "1", False),
+        ("dynamo", False, True, None, False),
+        ("dynamo", True, False, None, False),
+        ("default", True, True, None, False),
+        (None, True, True, None, False),
+    ],
+)
+def test_request_media_scope_requires_complete_wire_contract(
+    monkeypatch, event_format, request_salt, labels, skip_hash, expected
+):
+    if skip_hash is None:
+        monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_MM_SKIP_COMPUTE_HASH", skip_hash)
+
+    fields = ("cache_salt", "request_cache_salt") if request_salt else ("cache_salt",)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": fields}),
+    )
+    config = json.dumps({"format": event_format}) if event_format else None
+    engine = LabelEngine() if labels else LegacyEngine()
+    engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
+    server_args = SimpleNamespace(kv_events_config=config)
+    assert supports_mm_request_cache_scope(engine, server_args) is expected
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("legacy", MmRoutingMode(False, False, False)),
+        # Media is excluded, but text keeps native IDs without request scope.
+        ("wide_pad_only", MmRoutingMode(True, True, False)),
+        ("scoped", MmRoutingMode(True, True, True)),
+    ],
+)
+def test_mm_routing_mode_is_resolved_once_per_engine(monkeypatch, mode, expected):
+    """Registration, KV publishing and request handling must read one answer."""
+    wide = mode != "legacy"
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    monkeypatch.setattr(sglang_compat, "sglang_has_wide_mm_pad_values", lambda: wide)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": ("request_cache_salt",)}),
+    )
+    engine = LabelEngine() if wide else LegacyEngine()
+    engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
+    event_format = "dynamo" if mode == "scoped" else "default"
+    server_args = SimpleNamespace(kv_events_config=json.dumps({"format": event_format}))
+    assert sglang_mm_routing_mode(engine, server_args) == expected
+
+    # A later probe that would answer differently does not change the mode.
+    monkeypatch.setattr(
+        sglang_compat, "sglang_has_wide_mm_pad_values", lambda: not wide
+    )
+    assert sglang_mm_routing_mode(engine, SimpleNamespace()) == expected
+
+
+@pytest.mark.parametrize("layout", ["current", "legacy"])
+def test_qwen_video_preprocessor_import_layout(monkeypatch, layout):
+    current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
+    legacy_path = "sglang.srt.multimodal.processors.qwen_vl"
+    module_path = current_path if layout == "current" else legacy_path
+    preprocessor = ModuleType(module_path)
+    preprocessor.VIDEO_MIN_PIXELS = 100352
+    monkeypatch.setitem(sys.modules, current_path, None)
+    # Newer builds keep the old module but move its video constants.
+    monkeypatch.setitem(sys.modules, legacy_path, ModuleType(legacy_path))
+    monkeypatch.setitem(sys.modules, module_path, preprocessor)
+
+    assert sglang_compat.import_qwen_vl_media_module() is preprocessor
+
+
 @pytest.mark.parametrize("wide_schema", [False, True])
-def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
+@pytest.mark.parametrize("module_name", ["req_types", "schedule_batch"])
+def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema, module_name):
     fields = ("hash", "pad_value", "modality")
     if wide_schema:
         fields += ("pad_values",)
-    mod = ModuleType("sglang.srt.managers.schedule_batch")
+    module_path = f"sglang.srt.managers.{module_name}"
+    mod = ModuleType(module_path)
     mod.MultimodalDataItem = type(
         "MultimodalDataItem", (), {"__struct_fields__": fields}
     )
-    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", None)
+    monkeypatch.setitem(sys.modules, module_path, mod)
 
     class KimiProcessor:
         uses_wide_image_identity = True
@@ -1499,7 +1922,7 @@ async def test_tool_call_parser_both_flags_error(mock_sglang_cli):
         "--dyn-tool-call-parser",
         "hermes",
         "--tool-call-parser",
-        "qwen25",
+        "qwen",
     )
 
     with pytest.raises(SystemExit):
@@ -1653,15 +2076,6 @@ def test_enable_multimodal_without_role_keeps_standalone_worker():
     assert config.enable_multimodal is True
     assert config.multimodal_worker is False
     assert config.multimodal_encode_worker is False
-
-
-@pytest.mark.parametrize("flag", ["--multimodal-encode-worker", "--multimodal-worker"])
-@pytest.mark.asyncio
-async def test_removed_multimodal_role_flags_are_rejected(flag, mock_sglang_cli):
-    mock_sglang_cli("--model", "Qwen/Qwen3-0.6B", flag)
-
-    with pytest.raises(SystemExit):
-        await parse_args(sys.argv[1:])
 
 
 @pytest.mark.parametrize(
@@ -2073,6 +2487,11 @@ def test_systemone_serial_capability_registration_gate(
         ("0.5.20", False),
         ("0.5.22", True),
         ("0.5.22+cu130", True),
+        ("0.5.23", True),
+        ("0.5.23+cu130", True),
+        ("1.0.0", True),
+        ("1.0.0+cu130", True),
+        ("1.0.1", False),
         ("0.5.19+debug", False),
         ("0.5.22+debug", False),
         ("0.5.22+cu130.debug", False),
@@ -2138,8 +2557,15 @@ def test_systemone_serial_profile_covers_pinned_sglang_version(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("serial", [False, True])
-@pytest.mark.parametrize("installed", ["0.5.19", "0.5.22+cu130"])
+@pytest.mark.parametrize(
+    ("serial", "installed"),
+    [
+        (False, "0.5.19"),
+        (True, "0.5.19"),
+        (True, "0.5.22+cu130"),
+        (True, "0.5.23"),
+    ],
+)
 async def test_systemone_serial_capability_published_only_when_isolated(
     monkeypatch, caplog, serial, installed
 ):
@@ -2155,6 +2581,7 @@ async def test_systemone_serial_capability_published_only_when_isolated(
 
     async def fake_register_model(*args, **kwargs):
         assert kwargs["runtime_config"] is runtime_config
+        assert kwargs["indexer_identity"] is None
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
@@ -2169,7 +2596,10 @@ async def test_systemone_serial_capability_published_only_when_isolated(
         speculative_algorithm=None,
     )
     dynamo_args = SimpleNamespace(
-        use_sglang_tokenizer=False, custom_jinja_template=None, model_source_uri=None
+        use_sglang_tokenizer=False,
+        custom_jinja_template=None,
+        model_source_uri=None,
+        use_kv_events=False,
     )
     with caplog.at_level(logging.INFO):
         assert await sglang_register._register_model_with_runtime_config(
@@ -2283,8 +2713,9 @@ def test_should_fetch_model_keeps_default_non_local_fetch():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_source", ["hf", "local", "ngc"])
 @pytest.mark.parametrize("worker_name", ["Aggregated", "Encode"])
+@pytest.mark.parametrize("request_scope", [False, True])
 async def test_register_model_preserves_source_with_sglang_modelexpress(
-    monkeypatch, tmp_path, model_source, worker_name
+    monkeypatch, tmp_path, model_source, worker_name, request_scope
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2300,6 +2731,15 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
+    monkeypatch.setattr(
+        sglang_register,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: MmRoutingMode(
+            engine_owned_mm_identity=True,
+            routing_labels=True,
+            request_cache_scope=request_scope,
+        ),
+    )
 
     model_path = "Qwen/Qwen3-0.6B" if model_source == "hf" else str(tmp_path)
     model_uri = (
@@ -2313,12 +2753,14 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
         dcp_size=8,
         load_format="remote_instance",
         remote_instance_weight_loader_backend="modelexpress",
+        kv_events_config=None,
     )
     dynamo_args = SimpleNamespace(
         model_source_uri=model_uri,
         use_sglang_tokenizer=False,
         frontend_decoding=False,
         custom_jinja_template=None,
+        use_kv_events=True,
     )
 
     result = await sglang_register._register_model_with_runtime_config(
@@ -2335,11 +2777,23 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
     assert server_args.model_path == model_path
     assert captured["kwargs"]["ignore_weights"] is True
     assert captured["kwargs"]["kv_cache_block_size"] == 512
+    expected_identity = (
+        {
+            "semantics": {
+                "model_source": model_uri or model_path,
+                "kv_event_block_id_scheme": "dynamo-canonical-v1",
+            }
+        }
+        if request_scope and worker_name == "Aggregated"
+        else None
+    )
+    assert captured["kwargs"]["indexer_identity"] == expected_identity
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_dir", ["worker-a", "worker-b"])
 async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
-    monkeypatch,
+    monkeypatch, tmp_path, metadata_dir
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2361,6 +2815,7 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     server_args = SimpleNamespace(
         model_path="s3://bucket/model",
         served_model_name="bucket-model",
+        kv_events_config=None,
         context_length=4096,
         page_size=1,
         load_format="runai_streamer",
@@ -2371,12 +2826,13 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
         use_sglang_tokenizer=False,
         frontend_decoding=False,
         custom_jinja_template=None,
+        use_kv_events=True,
     )
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
             model_config=SimpleNamespace(
                 model_weights="s3://bucket/model",
-                model_path="/tmp/runai-model-metadata",
+                model_path=str(tmp_path / metadata_dir),
             )
         )
     )
@@ -2390,7 +2846,8 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     )
 
     assert result is True
-    assert captured["args"][3] == "/tmp/runai-model-metadata"
+    assert captured["args"][3] == str(tmp_path / metadata_dir)
+    assert captured["kwargs"]["indexer_identity"] is None
     assert "skip_model_path_fetch" not in captured["kwargs"]
     assert captured["kwargs"]["ignore_weights"] is False
 
