@@ -694,11 +694,8 @@ const MAX_CAUSE_DEPTH: usize = 8;
 /// Most characters kept from the innermost cause's text.
 const MAX_CAUSE_CHARS: usize = 512;
 
-/// The exception's text followed by its `raise ... from` chain. vLLM raises
-/// `EngineGenerateError()` with no message and the real failure as its cause.
-/// Intermediate causes contribute only their type name: wrappers such as
-/// vLLM's HF-processor `ValueError("Failed to apply ... on data=...")` embed
-/// the prompt and media in their text, which a diagnostic must not carry.
+/// The exception's text then its `raise ... from` chain. Intermediate causes
+/// give only their type name, since wrapper text can embed the prompt and media.
 fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
     let mut message = error.to_string();
     let mut cause = error.cause(py);

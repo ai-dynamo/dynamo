@@ -344,10 +344,9 @@ pub fn _raise_routed_http_error(code: u16, message: String, routed_engine: bool)
 }
 
 /// Read `(code, message)` off a Python exception carrying an HTTP-style
-/// status. Accepts `.code` (matches [`HttpError`] in `http.rs`), `.status`
-/// (matches `dynamo.common.http.HttpStatusError`) or `.http_status` (matches
-/// vLLM's `GracefulHTTPError`, such as its 503 `QueueOverflowError`) plus
-/// `.message`.
+/// status. Accepts `.code` (matches [`HttpError`] in `http.rs`) or `.status`
+/// (matches `dynamo.common.http.HttpStatusError`) plus `.message`.
+/// Also accepts `.http_status` (matches vLLM's `GracefulHTTPError`, such as its 503).
 ///
 /// SECURITY: `.message` is diagnostic-only unless its exact value is listed in
 /// `PUBLIC_HTTP_MESSAGES`. HTTP-like exceptions can wrap remote fetch failures
