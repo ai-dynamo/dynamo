@@ -26,7 +26,6 @@ use futures::Future;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::{signal, task::JoinHandle};
 
 /// The one Tokio runtime for this process.
@@ -67,7 +66,6 @@ pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_RELEASE: u64 = 30;
 #[derive(Debug, Clone)]
 pub struct Worker {
     runtime: Runtime,
-    config: RuntimeConfig,
 }
 
 impl Worker {
@@ -92,7 +90,7 @@ impl Worker {
         })?;
 
         let runtime = Runtime::from_handle(rt.handle().clone())?;
-        Ok(Worker { runtime, config })
+        Ok(Worker { runtime })
     }
 
     /// Share the process-wide runtime, creating it on first use.
@@ -269,8 +267,7 @@ impl Worker {
             return Err(anyhow::anyhow!("Worker already initialized"));
         }
         let runtime = Runtime::from_current()?;
-        let config = RuntimeConfig::from_settings()?;
-        Ok(Worker { runtime, config })
+        Ok(Worker { runtime })
     }
 }
 

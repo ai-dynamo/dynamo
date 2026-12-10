@@ -33,11 +33,21 @@ Positive values above a default log a warning. Values above the maximum are clam
 
 Decision capacity rejections carry `Retry-After: 1` and the `rate_limit_exceeded` error code regardless of the configured HTTP status. OpenAI responses expose this code at `error.code`; Jev responses expose it at `code`. An unavailable worker returns `server_error`, not a capacity rejection. A native worker-abort HTTP 503 can also carry `Retry-After`, so the status and header alone do not identify capacity exhaustion.
 
-Raising the input-token limit does not raise every execution limit. Model context capacity, input bytes, tokenization work, and the fixed **16 MiB cumulative encoded-text budget** remain independent. Each question charges its rendered prompt bytes once for initial encoding, once for round-trip validation, and once per candidate label. For 26 labels, this budget permits approximately `16 MiB / 28` rendered bytes summed across questions, regardless of the configured token limit. Higher-byte-per-token text reaches this budget sooner. Rejections identify the encoded-text budget; they use HTTP 422 for Jev and HTTP 400 for OpenAI.
+For causal scoring in the frontend, raising the input-token limit keeps the other execution limits in place. Model context capacity, input bytes, tokenization work, and the fixed **16 MiB cumulative encoded-text budget** remain independent. Each question charges its rendered prompt bytes once for initial encoding, once for round-trip validation, and once per candidate label. For 26 labels, this budget permits approximately `16 MiB / 28` rendered bytes summed across questions, regardless of the configured token limit. Higher-byte-per-token text reaches this budget sooner. Rejections identify the encoded-text budget; they use HTTP 422 for Jev and HTTP 400 for OpenAI.
 
 The protocol ceiling of 255 candidates is not a guarantee that every backend or tokenizer supports that many choices. The vLLM causal profile is limited to 26 candidates using single-letter A–Z labels. Scoring requires distinct single-token labels at the answer position; the effective limit also depends on the tokenizer and rendered prompt. Reduce the candidate count or select another model if label validation fails. Request shape and context checks run before scoring inference.
 
 Question branches in one request share a cache namespace and are pinned to the first branch's worker. Separate API calls receive different random cache namespaces, so repeated inputs do not reuse another request's cached prefixes. Trusted tenant-scoped cross-request reuse is not supported by this profile.
+
+### Canonical decision workers
+
+After initializing its executor, an aggregated worker without required peers can advertise canonical decision support by setting the `worker_canonical_decision_v1` entry in its model runtime configuration. In a Python adapter, import `DECISION_WORKER_V1` and `DecisionWorkerCapabilities` from `dynamo.common.decision`, then call `runtime_config.set_engine_specific(DECISION_WORKER_V1, json.dumps(capabilities))` before registering the model. The capabilities object requires positive integers for `max_questions` and `max_candidates`, a nonempty list of supported `question_types` (`Predicate`, `Choice`, or `Score`) without duplicates, a boolean `measured_cache_reads`, and `prompt_format_version` set to `1`. A worker that supports `Predicate` must allow at least two candidates. When decision APIs are enabled, the frontend rejects a model card with an invalid capability entry.
+
+Dynamo sends the complete validated request with the resolved model name and the input-token budget. The adapter must enforce that limit and the model context limit before starting inference, bound its own preparation work, and cancel and settle engine requests before releasing worker capacity. Use a fresh worker-controlled cache scope per request or disable caching. Caller metadata cannot establish a cache scope. Report measured usage for the complete request.
+
+Canonical decision routing uses round robin when the worker set is configured for KV routing, because the worker, not the frontend, tokenizes the prompt. Other router modes keep their configured policy. In Direct mode, canonical decisions are unavailable, but the model's other serving surfaces still work.
+
+The advertised decision profile participates in the discovery checksum for the entire worker set, including other serving surfaces. To introduce canonical decisions or change a profile while serving traffic, register the new replicas under a different endpoint or namespace, verify readiness, then drain the old replicas. Replicas that advertise different profiles on the same endpoint and serving group cannot join the incumbent group, even with the decision API disabled.
 
 ## HTTP and networking
 
@@ -212,7 +222,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
   Environment variable: `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`
 </ParamField>
 
-<ParamField path="--router-session-affinity-max-entries" type="integer" default="65536">
+<ParamField path="--router-session-affinity-max-entries" type="integer" default="131072">
   Maximum number of sessions each affinity table holds at once; must be at least `1`. A frontend
   keeps one table per worker set it routes to. A request that would start a new session past the
   limit fails as resource exhausted (HTTP 529 by default) until an idle session expires. Replica
@@ -907,10 +917,13 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The default `sglang` connects to SGLang's Rust server
-  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
-  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
-  serve an engine that reports it.
+  Engine type behind `--engine-url`: `sglang`, an engine type that a custom image adds through the
+  engine catalog, or the experimental `policy-scheduler` described below. The default `sglang`
+  connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with
+  `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the
+  frontend does not serve an engine that reports it. Direct mode does not accept the other engines
+  that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An unknown type fails startup with the
+  list of accepted ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
@@ -1059,9 +1072,9 @@ allocator. `DYN_FRONTEND_JEMALLOC` is no longer read.
 
 jemalloc cannot be turned off at runtime. To use the system allocator, for example to heap-profile
 Rust allocations with a preloaded jemalloc, build without the default `jemalloc` feature and
-re-enable the other defaults (currently `custom-policy`):
-`maturin build --no-default-features --features custom-policy`. musl and Windows (MSVC) builds
-always use the system allocator.
+re-enable the other defaults (currently `custom-policy` and `custom-engine`):
+`maturin build --no-default-features --features custom-policy,custom-engine`. musl and Windows
+(MSVC) builds always use the system allocator.
 
 | Option | Value | Effect |
 |---|---|---|
@@ -1309,9 +1322,17 @@ or `on`, case-insensitive.
   Set the variable to `0`, `false`, `off`, or `no` to opt out for non-Harmony templates. Harmony
   templates, such as the gpt-oss template, always apply their control-token protection. An unset
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
-  builds its first prompt formatter. Restart the process after changing the setting. Dynamo
-  rejects rendered chat prompts containing NUL bytes before tokenization.
+  builds its first prompt formatter. Restart the process after changing the setting.
 </ParamField>
+
+### NUL characters in tool output
+
+If rendering a tool result would leave a NUL in the chat prompt, the Rust chat preprocessor
+shows that character to the model as the six printable characters `\u0000`. It doubles existing backslashes in
+the affected text string. Other text and image blocks retain their original contents.
+This behavior applies with either control-token setting. The frontend rejects a NUL
+that remains in the rendered chat prompt before tokenization.
+
 
 ### Media refusal for text-only models
 

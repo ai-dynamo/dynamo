@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::PushRouter;
 use crate::{
-    component::{Endpoint, Instance},
+    component::Instance,
     discovery::EndpointInstanceId,
     engine::{AsyncEngine, Data},
     error::{DynamoError, ErrorType},
@@ -23,12 +23,6 @@ pub(super) enum TransportFallback<'a> {
     Allow,
     Deny,
     Within(&'a HashSet<u64>),
-}
-
-pub(super) async fn addressed_router(
-    endpoint: &Endpoint,
-) -> anyhow::Result<Arc<AddressedPushRouter>> {
-    AddressedPushRouter::from_runtime_provider(endpoint).await
 }
 
 /// The default final hop: the request plane, except for instances that
@@ -235,6 +229,7 @@ mod tests {
 
     use crate::{
         DistributedRuntime, Runtime,
+        component::Endpoint,
         distributed::DistributedConfig,
         error::match_error_chain,
         pipeline::{
@@ -346,50 +341,6 @@ mod tests {
         rt.shutdown();
     }
 
-    /// When the router selects an instance that has deregistered between selection
-    /// and transport resolution, it should fall back to another available instance
-    /// rather than returning a 500 error.
-    #[tokio::test]
-    async fn transport_resolution_falls_back_when_selected_instance_disappears() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt
-            .namespace("test_transport_fallback".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-
-        // Register one real instance so it appears in instance_source.
-        endpoint.register_endpoint_instance().await.unwrap();
-        client.wait_for_instances().await.unwrap();
-
-        let real_id = client.instance_ids()[0];
-
-        // Inject a stale ID into instance_avail that does NOT exist in
-        // instance_source. This simulates the race window where an instance
-        // deregistered after selection but before transport resolution.
-        let stale_id = real_id + 1000;
-        client.override_instance_avail(vec![stale_id, real_id]);
-
-        let router =
-            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
-                .await
-                .unwrap();
-
-        // Exercise transport resolution directly. Sending a request to this
-        // registration would wait forever because the test intentionally has
-        // no worker handler.
-        let (resolved_id, _, _, _) = router
-            .resolve_transport(stale_id, TransportFallback::Allow)
-            .expect("normal routing should fall back from a stale worker");
-        assert_eq!(resolved_id, real_id);
-
-        rt.shutdown();
-    }
-
     /// When no instances are available at all (both primary and fallback),
     /// the router should return a clear error.
     #[tokio::test]
@@ -481,12 +432,10 @@ mod tests {
         let stale_id = real_id.wrapping_add(1);
         client.override_instance_avail(vec![stale_id, real_id]);
 
-        assert!(
-            router
-                .resolve_transport(stale_id, TransportFallback::Allow)
-                .is_ok(),
-            "normal dispatch should preserve transport fallback"
-        );
+        let (resolved_id, _, _, _) = router
+            .resolve_transport(stale_id, TransportFallback::Allow)
+            .expect("normal dispatch should preserve transport fallback");
+        assert_eq!(resolved_id, real_id);
         let allowed = HashSet::from([real_id]);
         assert!(
             router

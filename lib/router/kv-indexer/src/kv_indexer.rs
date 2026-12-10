@@ -4,6 +4,7 @@
 #[cfg(feature = "bench")]
 use std::time::Instant;
 
+use std::time::Duration;
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -16,13 +17,18 @@ use super::{
     ApproximateLruClient, ApproximateLruIncarnation, ApproximateLruLease, ApproximateLruStats,
     ApproximateLruTask, ApproximateRetentionConfig, ContainsWorkerBlockRequest, DumpRequest,
     EventKind, FlushRequest, GetWorkersRequest, KvIndexerInterface, KvIndexerMetrics,
-    KvRouterError, MatchDetails, MatchDetailsRequest, MatchRequest, PreBoundEventCounters,
-    RadixTree, ResidentBlockCountsHandle, panic_payload_message,
+    KvRouterError, MatchDetails, MatchDetailsRequest, MatchObserver, MatchRequest,
+    PreBoundEventCounters, RadixTree, ResidentBlockCountsHandle, panic_payload_message,
 };
 use crate::prelude::*;
 use crate::pruning::{BlockEntry, PruneConfig, WorkerPruneManager};
 use dynamo_router_protocol::attempt::AttemptId;
 use dynamo_tokens::SequenceHash;
+
+enum MatchDetailsTask {
+    Request(MatchDetailsRequest),
+    Observed(Box<dyn FnOnce(&RadixTree) + Send>),
+}
 
 fn apply_event_with_counters(
     trie: &mut RadixTree,
@@ -187,11 +193,15 @@ enum MutationRequest {
         event: RouterEvent,
         resp: oneshot::Sender<bool>,
     },
+    /// Remove every rank of a worker. `resp` is `Some` for a removal that is
+    /// waited for (`remove_worker_and_wait`).
     RemoveWorker {
         worker_id: WorkerId,
+        resp: Option<oneshot::Sender<()>>,
     },
-    /// Remove one rank. `resp` is `Some` for acknowledged resets
-    /// (`reset_worker_dp_rank_and_wait`) and `None` for fire-and-forget removal.
+    /// Remove one rank. `resp` is `Some` for acknowledged resets and removals
+    /// (`reset_worker_dp_rank_and_wait`, `remove_worker_dp_rank_and_wait`) and
+    /// `None` for fire-and-forget removal.
     RemoveWorkerDpRank {
         worker_id: WorkerId,
         dp_rank: DpRank,
@@ -311,12 +321,15 @@ fn apply_mutation(
         MutationRequest::EventWithAck { event, resp } => {
             let _ = resp.send(apply_event_with_counters(trie, event, counters));
         }
-        MutationRequest::RemoveWorker { worker_id } => {
+        MutationRequest::RemoveWorker { worker_id, resp } => {
             apply_queued_routing_decisions(trie, routing_rx, prune_manager, event_id_counter);
             approximate_lru_lane.forget_worker(worker_id);
             trie.remove_worker(worker_id);
             if let Some(pm) = prune_manager {
                 pm.remove_worker(worker_id);
+            }
+            if let Some(resp) = resp {
+                let _ = resp.send(());
             }
         }
         MutationRequest::RemoveWorkerDpRank {
@@ -376,6 +389,7 @@ fn drain_pending_mutations(
 /// The KV Indexer, managing the KV store and handling events and match requests.
 #[derive(Clone)]
 pub struct KvIndexer {
+    pub(crate) native_block_ids: Arc<crate::native_block_ids::NativeBlockIds>,
     /// A `CancellationToken` for managing shutdown.
     cancel: CancellationToken,
     /// The FIFO sender shared by KV events and worker/rank removals.
@@ -383,7 +397,7 @@ pub struct KvIndexer {
     /// A sender for `MatchRequest`s.
     match_tx: mpsc::Sender<MatchRequest>,
     /// A sender for `MatchDetailsRequest`s.
-    match_details_tx: mpsc::Sender<MatchDetailsRequest>,
+    match_details_tx: mpsc::Sender<MatchDetailsTask>,
     /// A sender for exact worker/block residency checks.
     contains_worker_block_tx: mpsc::Sender<ContainsWorkerBlockRequest>,
     /// A sender for get workers requests.
@@ -402,6 +416,8 @@ pub struct KvIndexer {
     approximate_lru: Option<ApproximateLruClient>,
     /// The size of the KV block this indexer can handle.
     kv_block_size: u32,
+    /// How long an approximate entry lives. None in event-driven mode.
+    approximate_ttl: Option<Duration>,
     /// Reference counter for Clone-aware Drop.
     /// Only the last clone should cancel the token on drop.
     _ref_count: Arc<()>,
@@ -410,6 +426,12 @@ pub struct KvIndexer {
 impl KvIndexer {
     pub fn approximate_lru_enabled(&self) -> bool {
         self.approximate_lru.is_some()
+    }
+
+    /// How long a recorded routing decision stays in this index: the TTL of
+    /// approximate mode, or the fallback TTL under LRU retention.
+    pub fn approximate_ttl(&self) -> Option<Duration> {
+        self.approximate_ttl
     }
 
     /// Create a new `KvIndexer`.
@@ -457,7 +479,7 @@ impl KvIndexer {
     /// afterwards in FIFO order from a real backlog. Only enqueue-only calls are safe while
     /// parked; `flush` or `find_matches` would deadlock.
     #[cfg(test)]
-    fn new_parked(
+    pub(crate) fn new_parked(
         token: CancellationToken,
         kv_block_size: u32,
         metrics: Arc<KvIndexerMetrics>,
@@ -480,11 +502,12 @@ impl KvIndexer {
             Some(ApproximateRetentionConfig::Lru { fallback_ttl }) => (Some(fallback_ttl), true),
             None => (None, false),
         };
+        let approximate_ttl = prune_config.as_ref().map(|config| config.ttl);
         super::warn_on_unit_block_size("single", kv_block_size);
 
         let (mutation_tx, mutation_rx) = mpsc::channel::<MutationRequest>(16384);
         let (match_tx, match_rx) = mpsc::channel::<MatchRequest>(128);
-        let (match_details_tx, match_details_rx) = mpsc::channel::<MatchDetailsRequest>(128);
+        let (match_details_tx, match_details_rx) = mpsc::channel::<MatchDetailsTask>(128);
         let (contains_worker_block_tx, contains_worker_block_rx) =
             mpsc::channel::<ContainsWorkerBlockRequest>(128);
         let (get_workers_tx, get_workers_rx) = mpsc::channel::<GetWorkersRequest>(16);
@@ -505,6 +528,8 @@ impl KvIndexer {
         });
 
         let cancel_clone = token.clone();
+        let native_block_ids = Arc::new(crate::native_block_ids::NativeBlockIds::default());
+        let lane_native_block_ids = Arc::clone(&native_block_ids);
 
         std::thread::spawn(move || {
             let _exited = thread_exited.drop_guard();
@@ -525,6 +550,7 @@ impl KvIndexer {
                     let mut dump_rx = dump_rx;
                     let mut flush_rx = flush_rx;
                     let mut trie = RadixTree::new();
+                    trie.native_block_ids = lane_native_block_ids;
                     let mut approximate_lru_lane = ApproximateLruLane::default();
                     let approximate_lru_rx = approximate_lru_rx;
 
@@ -585,13 +611,18 @@ impl KvIndexer {
                                 let _ = req.resp.send(matches);
                             }
 
-                            Some(req) = match_details_rx.recv() => {
-                                let matches = trie.find_match_details_with_options(
-                                    req.sequence,
-                                    req.early_exit,
-                                    req.retain_kv_transfer_chain,
-                                );
-                                let _ = req.resp.send(matches);
+                            Some(task) = match_details_rx.recv() => {
+                                match task {
+                                    MatchDetailsTask::Request(req) => {
+                                        let matches = trie.find_match_details_with_options(
+                                            req.sequence,
+                                            req.early_exit,
+                                            req.retain_kv_transfer_chain,
+                                        );
+                                        let _ = req.resp.send(matches);
+                                    }
+                                    MatchDetailsTask::Observed(query) => query(&trie),
+                                }
                             }
 
                             Some(req) = contains_worker_block_rx.recv() => {
@@ -708,6 +739,7 @@ impl KvIndexer {
 
         Self {
             cancel: token,
+            native_block_ids,
             mutation_tx,
             match_tx,
             match_details_tx,
@@ -720,6 +752,7 @@ impl KvIndexer {
             routing_tx,
             approximate_lru,
             kv_block_size,
+            approximate_ttl,
             _ref_count: Arc::new(()),
         }
     }
@@ -766,6 +799,53 @@ impl KvIndexer {
         }
     }
 
+    /// Remove every rank of a worker and return once the removal is applied.
+    /// It takes the queue that [`KvIndexerInterface::remove_worker`] takes,
+    /// behind the events accepted before it.
+    pub(crate) async fn remove_worker_and_wait(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<(), KvRouterError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let removal = MutationRequest::RemoveWorker {
+            worker_id,
+            resp: Some(resp_tx),
+        };
+        self.removal_applied(removal, resp_rx).await
+    }
+
+    /// [`Self::remove_worker_and_wait`] for one rank of a worker. It takes
+    /// the queue that [`KvIndexerInterface::remove_worker_dp_rank`] takes,
+    /// with every retention policy.
+    pub(crate) async fn remove_worker_dp_rank_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let removal = MutationRequest::RemoveWorkerDpRank {
+            worker_id,
+            dp_rank,
+            resp: Some(resp_tx),
+        };
+        self.removal_applied(removal, resp_rx).await
+    }
+
+    /// Queue a removal and wait for the index's thread to apply it.
+    async fn removal_applied(
+        &self,
+        removal: MutationRequest,
+        applied: oneshot::Receiver<()>,
+    ) -> Result<(), KvRouterError> {
+        self.mutation_tx
+            .send(removal)
+            .await
+            .map_err(|_| KvRouterError::IndexerOffline)?;
+        applied
+            .await
+            .map_err(|_| KvRouterError::IndexerDroppedRequest)
+    }
+
     /// Wait until all mutations accepted before this call have been applied.
     pub async fn flush_and_wait(&self) -> Result<usize, KvRouterError> {
         if let Some(approximate_lru) = &self.approximate_lru {
@@ -797,15 +877,41 @@ impl KvIndexer {
     ) -> Result<MatchDetails, KvRouterError> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.match_details_tx
-            .send(MatchDetailsRequest::new(
+            .send(MatchDetailsTask::Request(MatchDetailsRequest::new(
                 sequence,
                 false,
                 retain_kv_transfer_chain,
                 resp_tx,
-            ))
+            )))
             .await
             .map_err(|_| KvRouterError::IndexerOffline)?;
 
+        resp_rx
+            .await
+            .map_err(|_| KvRouterError::IndexerDroppedRequest)
+    }
+
+    /// Run an owned evidence collector on the indexer thread and return it with the matches.
+    /// The collector is boxed, so that this future and the reply carry a pointer to it.
+    pub(crate) async fn find_match_details_with_observer<O: MatchObserver + 'static>(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        retain_kv_transfer_chain: bool,
+        mut observer: Box<O>,
+    ) -> Result<(MatchDetails, Box<O>), KvRouterError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.match_details_tx
+            .send(MatchDetailsTask::Observed(Box::new(move |trie| {
+                let details = trie.find_match_details_with_observer(
+                    sequence,
+                    false,
+                    retain_kv_transfer_chain,
+                    &mut *observer,
+                );
+                let _ = resp_tx.send((details, observer));
+            })))
+            .await
+            .map_err(|_| KvRouterError::IndexerOffline)?;
         resp_rx
             .await
             .map_err(|_| KvRouterError::IndexerDroppedRequest)
@@ -919,7 +1025,10 @@ impl KvIndexerInterface for KvIndexer {
 
     async fn remove_worker(&self, worker: WorkerId) {
         self.mutation_tx
-            .send(MutationRequest::RemoveWorker { worker_id: worker })
+            .send(MutationRequest::RemoveWorker {
+                worker_id: worker,
+                resp: None,
+            })
             .await
             .unwrap();
     }
@@ -1312,6 +1421,50 @@ mod fifo_reset_tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn worker_retirement_waits_for_predicted_ttl_side_index() {
+        let (primary, release_primary) = parked_indexer();
+        let (side, release_side) = parked_ttl_indexer();
+        let index = crate::Indexer::Single {
+            primary: primary.clone(),
+            lower_tier: crate::LowerTierIndexers::new(1, 32),
+            approx: Some(crate::SideIndexer::KvIndexer(side.clone())),
+            primary_records_routing_decisions: false,
+            session_updates: None,
+        };
+        let worker = WorkerWithDpRank::new(7, 0);
+        record_routing_decision(&side, worker, &[11, 12]).await;
+        let mut retirement = std::pin::pin!(index.remove_worker_and_wait(worker.worker_id));
+        let mut poll_retirement = || {
+            retirement
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        };
+        assert!(poll_retirement().is_pending());
+        release_primary.send(()).unwrap();
+        primary.flush_and_wait().await.unwrap();
+        assert!(
+            poll_retirement().is_pending(),
+            "serial side index is still parked"
+        );
+
+        release_side.send(()).unwrap();
+        retirement.await.unwrap();
+        record_routing_decision(&side, worker, &[21, 22]).await;
+        side.flush_and_wait().await.unwrap();
+        assert!(
+            !query_scores(&side, &[11, 12])
+                .await
+                .scores
+                .contains_key(&worker)
+        );
+        assert_eq!(
+            query_scores(&side, &[21, 22]).await.scores.get(&worker),
+            Some(&2)
+        );
+    }
+
     #[tokio::test]
     async fn routing_decision_queued_before_remove_worker_does_not_resurrect_it() {
         let hashes = [11, 12, 13, 14];

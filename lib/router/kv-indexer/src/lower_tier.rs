@@ -28,8 +28,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use super::WorkerObservationState;
 use super::concurrent_radix_tree_compressed::mix_worker;
 use super::{
-    EventKind, KvIndexerMetrics, KvRouterError, SyncIndexer, WireLowerTierMatchDetails,
-    WorkerLookupStats, WorkerTask,
+    EventKind, KvIndexerMetrics, KvRouterError, MatchObserver, SyncIndexer,
+    WireLowerTierMatchDetails, WorkerLookupStats, WorkerTask,
 };
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates, KvTransferSourceInterval};
 use crate::prelude::{
@@ -121,6 +121,7 @@ impl FetchSources {
         local_frontier: bool,
         covered_by_root: impl Fn(KvTransferCandidateSource) -> bool,
         extensions: &mut KvTransferExtensions,
+        observer: &mut Option<&mut dyn MatchObserver>,
         view: OwnerView<'_>,
         snapshot: &ResidencyRoutingSnapshot,
     ) {
@@ -160,7 +161,19 @@ impl FetchSources {
                 // The original root walk already credits these sources and
                 // carries the hash chain as far as they can serve.
                 if !covered_by_root(source) {
-                    self.active.entry(source).or_insert(pos);
+                    self.active.entry(source).or_insert_with(|| {
+                        if let Some(observer) = observer.as_mut() {
+                            match source {
+                                KvTransferCandidateSource::Worker(worker) => {
+                                    observer.observe_worker(worker)
+                                }
+                                KvTransferCandidateSource::CacheOwner(key) => {
+                                    observer.observe_cache_owner(key)
+                                }
+                            }
+                        }
+                        pos
+                    });
                 }
             });
         }
@@ -860,6 +873,7 @@ impl From<WireLowerTierMatchDetails> for LowerTierMatchDetails {
 
 /// Standalone lower-tier continuation index.
 pub struct LowerTierIndexer {
+    pub(crate) native_block_ids: crate::native_block_ids::NativeBlockIds,
     edges: DashMap<TransitionKey, EdgeOwnersEntry, FxBuildHasher>,
     owners: OwnerTable,
 }
@@ -868,6 +882,7 @@ impl LowerTierIndexer {
     pub fn new() -> Self {
         Self {
             edges: DashMap::with_hasher(FxBuildHasher),
+            native_block_ids: crate::native_block_ids::NativeBlockIds::default(),
             owners: OwnerTable::default(),
         }
     }
@@ -877,6 +892,7 @@ impl LowerTierIndexer {
         worker_blocks: &mut WorkerBlockIndex,
         event: RouterEvent,
     ) -> Result<(), KvCacheEventError> {
+        self.native_block_ids.observe(&event);
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
 
         if matches!(&event.event.data, KvCacheEventData::Cleared) {
@@ -1081,6 +1097,7 @@ impl LowerTierIndexer {
     }
 
     fn remove_worker(&self, worker_blocks: &mut WorkerBlockIndex, worker_id: u64) {
+        self.native_block_ids.remove_worker(worker_id);
         self.clear_worker_impl(worker_blocks, worker_id);
     }
 
@@ -1090,6 +1107,8 @@ impl LowerTierIndexer {
         worker_id: u64,
         dp_rank: u32,
     ) {
+        self.native_block_ids
+            .remove_rank(WorkerWithDpRank::new(worker_id, dp_rank));
         self.remove_worker_dp_rank_impl(worker_blocks, WorkerWithDpRank::new(worker_id, dp_rank));
     }
 
@@ -1271,6 +1290,31 @@ impl LowerTierIndexer {
     where
         S: BuildHasher,
     {
+        self.query_match_details_observed(
+            local_hashes,
+            continuations,
+            retain_kv_transfer_extensions,
+            snapshot,
+            None,
+        )
+    }
+
+    pub(crate) fn query_match_details_observed<S>(
+        &self,
+        local_hashes: &[LocalBlockHash],
+        continuations: &std::collections::HashMap<WorkerWithDpRank, LowerTierContinuation, S>,
+        retain_kv_transfer_extensions: bool,
+        snapshot: &ResidencyRoutingSnapshot,
+        mut observer: Option<&mut dyn MatchObserver>,
+    ) -> LowerTierMatchDetails
+    where
+        S: BuildHasher,
+    {
+        if let Some(observer) = observer.as_mut() {
+            for worker in continuations.keys() {
+                observer.observe_worker(*worker);
+            }
+        }
         let owners = self.owners.snapshot.load();
         let view = OwnerView::new(&owners, snapshot.projection());
         let mut kv_transfer_extensions =
@@ -1304,6 +1348,11 @@ impl LowerTierIndexer {
 
             if retain_kv_transfer_extensions && let Some(&first_hash) = local_hashes.first() {
                 let sources = self.root_router_hint_sources(first_hash, snapshot);
+                if let Some(observer) = observer.as_mut() {
+                    for source in &sources {
+                        observer.observe_cache_owner(*source);
+                    }
+                }
                 if !sources.is_empty() {
                     let idx = match pos_index.get(&0) {
                         Some(&idx) => idx,
@@ -1353,6 +1402,7 @@ impl LowerTierIndexer {
                     &mut overflow,
                     &mut final_states,
                     kv_transfer_extensions.as_mut(),
+                    &mut observer,
                     view,
                     snapshot,
                 );
@@ -1491,7 +1541,9 @@ impl SyncIndexer for LowerTierIndexer {
                     self.remove_worker_dp_rank(&mut worker_blocks, worker_id, dp_rank);
                 }
                 WorkerTask::DumpEvents(sender) => {
-                    let _ = sender.send(Ok(Self::dump_events(&worker_blocks)));
+                    let mut events = Self::dump_events(&worker_blocks);
+                    self.native_block_ids.attach_to_dump(&mut events);
+                    let _ = sender.send(Ok(events));
                 }
                 WorkerTask::Stats(sender) => {
                     let stats = WorkerLookupStats::from_worker_block_counts(
@@ -1563,6 +1615,7 @@ fn advance_state_to_breakpoint(
     overflow: &mut FrontierBuckets,
     final_states: &mut FinalStates,
     mut kv_transfer_extensions: Option<&mut KvTransferExtensions>,
+    observer: &mut Option<&mut dyn MatchObserver>,
     view: OwnerView<'_>,
     snapshot: &ResidencyRoutingSnapshot,
 ) {
@@ -1599,6 +1652,7 @@ fn advance_state_to_breakpoint(
                 overflow,
                 final_states,
                 kv_transfer_extensions,
+                observer,
                 view,
                 snapshot,
             );
@@ -1693,6 +1747,7 @@ fn advance_state_to_breakpoint(
                     }
                 },
                 extensions,
+                observer,
                 view,
                 snapshot,
             );
@@ -1705,6 +1760,9 @@ fn advance_state_to_breakpoint(
         }
 
         let child_hash = edge.child_hash();
+        if let Some(observer) = observer.as_mut() {
+            observer.observe_block(cur_pos + 1, child_hash);
+        }
         if let Some(extensions) = kv_transfer_extensions.as_deref_mut()
             && !extensions.record_block(cur_pos, child_hash)
         {
@@ -1755,6 +1813,7 @@ fn advance_scalar(
     overflow: &mut FrontierBuckets,
     final_states: &mut FinalStates,
     mut kv_transfer_extensions: Option<&mut KvTransferExtensions>,
+    observer: &mut Option<&mut dyn MatchObserver>,
     view: OwnerView<'_>,
     snapshot: &ResidencyRoutingSnapshot,
 ) {
@@ -1797,6 +1856,7 @@ fn advance_scalar(
                     KvTransferCandidateSource::CacheOwner(owner) => hint_source == Some(owner),
                 },
                 extensions,
+                observer,
                 view,
                 snapshot,
             );
@@ -1806,6 +1866,9 @@ fn advance_scalar(
         }
 
         let child_hash = owners.child_hash();
+        if let Some(observer) = observer.as_mut() {
+            observer.observe_block(cur_pos + 1, child_hash);
+        }
         if let Some(extensions) = kv_transfer_extensions.as_deref_mut()
             && !extensions.record_block(cur_pos, child_hash)
         {
@@ -2134,6 +2197,7 @@ mod tests {
                 worker_id: 7,
                 state_source: None,
                 session_id: None,
+                block_id_mapping: None,
                 kv_cache_group: None,
                 storage_tier: StorageTier::Device,
                 residency_domain: WireResidencyDomain::default(),
