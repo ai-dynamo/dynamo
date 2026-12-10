@@ -367,6 +367,7 @@ The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total`
 | Reason | Meaning |
 |--------|---------|
 | `ignored_event` | An event type the publisher does not use. |
+| `unscoped_multimodal_request` | A store from an engine-owned or request-scoped source whose internal `sglang-mm-v1:` cache namespace differs from its explicit `request_cache_salt`, including `null`. Omitted request metadata does not trigger this filter. |
 | `non_local_locality` | The event's `locality` is not local to the worker. |
 | `unknown_medium` | The event names a storage medium the publisher does not recognize. |
 | `unsupported_ownership` | The event's `ownership` is `kvcr`. The KV state agent publishes those events, not the worker's own publisher. |
