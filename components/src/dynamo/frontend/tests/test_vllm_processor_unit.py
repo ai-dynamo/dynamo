@@ -2892,6 +2892,17 @@ def _make_processor(module, routed_engine):
     return processor
 
 
+def _make_real_output_processor(module, tokenizer, **kwargs):
+    output_processor = module.OutputProcessor
+    # vLLM 0.33 and 0.34 use log_stats. Newer versions use collect_stats.
+    stats_kwarg = (
+        "collect_stats"
+        if "collect_stats" in inspect.signature(output_processor.__init__).parameters
+        else "log_stats"
+    )
+    return output_processor(tokenizer, **{stats_kwarg: False}, **kwargs)
+
+
 def _base_preproc():
     return {
         "model": MODEL,
@@ -3323,16 +3334,7 @@ class TestRoutedEnginePath:
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
-        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
-        stats_kwarg = (
-            "collect_stats"
-            if "collect_stats"
-            in inspect.signature(module.OutputProcessor.__init__).parameters
-            else "log_stats"
-        )
-        processor.output_processor = module.OutputProcessor(
-            tokenizer, **{stats_kwarg: False}
-        )
+        processor.output_processor = _make_real_output_processor(module, tokenizer)
         response_stream = processor._generate_and_stream(
             "external", request, _base_preproc(), vllm_preproc, posts
         )
@@ -3463,6 +3465,119 @@ class TestRoutedEnginePath:
         assert len(steps) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "finish_reason, error_message",
+        [
+            ("length", None),
+            ("cancelled", None),
+            ("error: worker failed", "worker failed"),
+            ("stop", "vLLM worker did not provide terminal weight versions"),
+        ],
+    )
+    async def test_worker_stop_preserves_terminal_weight_spans(
+        self, real_vllm_processor_module, finish_reason, error_message
+    ):
+        module = real_vllm_processor_module
+        spans = {
+            "0": [{"version": "v1", "start": 0, "end": 1}],
+            "1": [
+                {"version": "v1", "start": 0, "end": 1},
+                {"version": "v2", "start": 1, "end": 3},
+            ],
+        }
+        routed_engine = _FakeRoutedEngine(
+            [
+                {"index": 0, "token_ids": [11], "text": "left"},
+                {"index": 1, "token_ids": [12], "text": "right"},
+                {"index": 1, "token_ids": [13], "text": " side"},
+                {
+                    "index": 0,
+                    "token_ids": [],
+                    "text": "",
+                    "finish_reason": "stop",
+                    "stop_reason": "STOP",
+                    "weight_versions": spans["0"],
+                },
+                {
+                    "index": 1,
+                    "token_ids": [14],
+                    "finish_reason": finish_reason,
+                    **(
+                        {"text": " here"} if finish_reason in ("length", "stop") else {}
+                    ),
+                    **(
+                        {"weight_versions": spans["1"]}
+                        if finish_reason == "length"
+                        else {}
+                    ),
+                },
+            ]
+        )
+
+        class TextPostProcessor(_FakePostProcessor):
+            def process_output(self, output):
+                return {
+                    "index": output.index,
+                    "delta": {"content": output.text},
+                    "finish_reason": output.finish_reason,
+                }
+
+        processor = _make_processor(module, routed_engine)
+        processor.output_processor = _make_real_output_processor(
+            module, None, stream_interval=3
+        )
+        vllm_request = module.EngineCoreRequest(
+            request_id="engine-stop",
+            external_req_id="engine-stop",
+            prompt_token_ids=[1],
+            mm_features=None,
+            sampling_params=SamplingParams(
+                n=2, stop=["STOP"], output_kind=module.RequestOutputKind.DELTA
+            ),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        preproc = _base_preproc()
+        preproc["return_weight_versions"] = True
+        preproc["stop_conditions"]["stop"] = ["STOP"]
+        items = [
+            item
+            async for item in processor._generate_and_stream(
+                "engine-stop",
+                {"model": MODEL},
+                preproc,
+                vllm_request,
+                {0: TextPostProcessor(), 1: TextPostProcessor()},
+            )
+        ]
+
+        assert routed_engine.yielded == 5
+        assert routed_engine.requests[0]["stop_conditions"]["stop"] == ["STOP"]
+        steps = _parsed_steps(items)
+        assert _step_text(steps, index=0) == "left"
+        first_terminal = next(step for step in steps if step.get("finish_reason"))
+        assert first_terminal["index"] == 0
+        assert first_terminal["finish_reason"] == "stop"
+        assert first_terminal["stop_reason"] == "STOP"
+        assert first_terminal["weight_versions"] == spans["0"]
+        assert [step["index"] for step in steps if "weight_versions" in step] == (
+            [0, 1] if finish_reason == "length" else [0]
+        )
+        if finish_reason == "length":
+            assert _step_text(steps, index=1) == "right side here"
+            assert steps[-1]["finish_reason"] == "length"
+            assert steps[-1]["weight_versions"] == spans["1"]
+        elif finish_reason == "cancelled":
+            assert steps[-1]["finish_reason"] == "cancelled"
+            assert all(not item.get("_dynamo_annotated") for item in items)
+        else:
+            assert items[-1]["_dynamo_annotated"] is True
+            assert error_message in str(items[-1])
+
+    @pytest.mark.asyncio
     async def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(
         self, tokenizer
     ):
@@ -3506,14 +3621,7 @@ class TestRoutedEnginePath:
             [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
         )
         processor = _make_processor(module, engine)
-        stats_kwarg = (
-            "collect_stats"
-            if "collect_stats" in inspect.signature(module.OutputProcessor).parameters
-            else "log_stats"
-        )
-        processor.output_processor = module.OutputProcessor(
-            tokenizer, **{stats_kwarg: False}
-        )
+        processor.output_processor = _make_real_output_processor(module, tokenizer)
 
         steps = [
             step
@@ -3619,16 +3727,7 @@ class TestRoutedEnginePath:
         items.append({"token_ids": [42], "index": 0})
         routed_engine = _FakeRoutedEngine(items)
         processor = _make_processor(module, routed_engine)
-        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
-        stats_kwarg = (
-            "collect_stats"
-            if "collect_stats"
-            in inspect.signature(module.OutputProcessor.__init__).parameters
-            else "log_stats"
-        )
-        processor.output_processor = module.OutputProcessor(
-            tokenizer, **{stats_kwarg: False}
-        )
+        processor.output_processor = _make_real_output_processor(module, tokenizer)
         if other_request:
             processor.output_processor.add_request(
                 module.msgspec_replace(
@@ -6811,8 +6910,9 @@ def test_prepare_request_preserves_responses_native_tools(native, choice, exclud
     default = "DEFAULT {{ tools | tojson }}"
     tokenizer = SimpleNamespace(
         chat_template=template,
-        get_chat_template=lambda chat_template=None, tools=None: chat_template
-        or (template if tools else default),
+        get_chat_template=lambda chat_template=None, tools=None: (
+            chat_template or (template if tools else default)
+        ),
     )
     function = {"name": "read", "parameters": {"type": "object"}}
     flat = [{"type": "function", "function": function}]

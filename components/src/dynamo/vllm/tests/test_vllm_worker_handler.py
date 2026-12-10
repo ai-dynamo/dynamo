@@ -12,6 +12,7 @@ import base64
 import json
 import sqlite3
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import field, make_dataclass
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -45,6 +46,19 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.multimodal,
 ]
+
+
+def test_supports_weight_version_spans_accepts_dataclass_default_factory(monkeypatch):
+    output = make_dataclass(
+        "CompletionOutput", [("weight_versions", list, field(default_factory=list))]
+    )
+    async_update = SimpleNamespace(update_weight_version=AsyncMock())
+    sync_update = SimpleNamespace(update_weight_version=MagicMock())
+
+    monkeypatch.setattr(mod, "CompletionOutput", output)
+
+    assert mod.supports_weight_version_spans(async_update)
+    assert not mod.supports_weight_version_spans(sync_update)
 
 
 def test_rl_weight_world_size_accepts_tensor_parallel_topology():
@@ -428,6 +442,124 @@ class TestReasoningParserForwarding:
             base64.b64decode(routed["data"]), dtype=np.dtype(routed["dtype"])
         )
         np.testing.assert_array_equal(decoded, routed_experts.reshape(-1))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("return_weight_versions", [False, True])
+    async def test_generate_tokens_emits_weight_versions_per_terminal_choice(
+        self, return_weight_versions
+    ):
+        handler = _make_handler()
+        handler._extract_logprobs = MagicMock(return_value=(None, None))
+        spans = {
+            0: [SimpleNamespace(version="before", start=0, end=1)],
+            1: [
+                SimpleNamespace(version="before", start=0, end=1),
+                SimpleNamespace(version="after", start=1, end=2),
+            ],
+        }
+
+        async def fake_generate(*args, **kwargs):
+            for index, tokens, text, finish_reason in [
+                (0, [11], "left", None),
+                (1, [12], "right", None),
+                (0, [], "", "stop"),
+                (1, [13], " side", "length"),
+            ]:
+                yield SimpleNamespace(
+                    outputs=[
+                        SimpleNamespace(
+                            index=index,
+                            token_ids=tokens,
+                            text=text,
+                            finish_reason=finish_reason,
+                            weight_versions=spans[index] if finish_reason else None,
+                        )
+                    ],
+                    prompt_token_ids=[1, 2],
+                    prompt_logprobs=None,
+                    num_cached_tokens=None,
+                )
+
+        handler.engine_client = MagicMock()
+        handler.engine_client.generate = fake_generate
+        sampling_params = mod.build_sampling_params(
+            {
+                "sampling_options": {"n": 2},
+                "stop_conditions": {"stop": ["HALT"]},
+                "return_weight_versions": return_weight_versions,
+            },
+            {},
+        )
+        chunks = [
+            chunk
+            async for chunk in handler.generate_tokens(
+                PatchedTokensPrompt(prompt_token_ids=[1]),
+                sampling_params,
+                "req-versions",
+                return_weight_versions=return_weight_versions,
+            )
+        ]
+
+        assert sampling_params.detokenize is return_weight_versions
+        assert sampling_params.stop == (["HALT"] if return_weight_versions else [])
+        assert all("weight_versions" not in chunk for chunk in chunks[:2])
+        assert chunks[2]["token_ids"] == []
+        if return_weight_versions:
+            assert [chunk["text"] for chunk in chunks] == ["left", "right", "", " side"]
+            assert chunks[2]["weight_versions"] == [
+                {"version": "before", "start": 0, "end": 1}
+            ]
+            assert chunks[3]["weight_versions"] == [
+                {"version": "before", "start": 0, "end": 1},
+                {"version": "after", "start": 1, "end": 2},
+            ]
+        else:
+            assert all("text" not in chunk for chunk in chunks)
+            assert all("weight_versions" not in chunk for chunk in chunks)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "worker_finish_reason, finish_reason",
+        [("abort", "cancelled"), ("error: worker failed", "error: worker failed")],
+    )
+    async def test_generate_tokens_keeps_failed_terminal_without_weight_versions(
+        self, worker_finish_reason, finish_reason
+    ):
+        handler = _make_handler()
+        handler._extract_logprobs = MagicMock(return_value=(None, None))
+
+        async def fake_generate(*args, **kwargs):
+            yield SimpleNamespace(
+                outputs=[
+                    SimpleNamespace(
+                        index=0,
+                        token_ids=[],
+                        finish_reason=worker_finish_reason,
+                    )
+                ],
+                prompt_token_ids=[1],
+                prompt_logprobs=None,
+                num_cached_tokens=None,
+            )
+
+        handler.engine_client = MagicMock()
+        handler.engine_client.generate = fake_generate
+        sampling_params = mod.build_sampling_params(
+            {"stop_conditions": {"stop": ["HALT"]}, "return_weight_versions": True},
+            {},
+        )
+        [terminal] = [
+            chunk
+            async for chunk in handler.generate_tokens(
+                PatchedTokensPrompt(prompt_token_ids=[1]),
+                sampling_params,
+                "req-failed-versions",
+                return_weight_versions=True,
+            )
+        ]
+
+        assert terminal["finish_reason"] == finish_reason
+        assert "weight_versions" not in terminal
 
     @pytest.mark.asyncio
     async def test_generate_tokens_emits_sampling_mask_only_on_final_chunk(self):
@@ -3499,6 +3631,32 @@ class TestRLAdminRouteHardening:
         assert resp["status"] == "ok"
         assert resp["version_declared"] is False
         assert resp["version"] is None
+        assert "engine_weight_version" not in resp
+
+    @pytest.mark.asyncio
+    async def test_get_weight_version_refreshes_engine_label(self):
+        handler = self._make_rl_handler()
+        handler.engine_client.update_weight_version = AsyncMock()
+        handler.engine_client.get_weight_version = AsyncMock(side_effect=["41", "42"])
+        await handler.set_weight_version({"weight_version": "41"})
+
+        assert (await handler.get_weight_version({}))["engine_weight_version"] == "41"
+        assert await handler.get_weight_version({}) == {
+            "status": "ok",
+            "version": "41",
+            "version_declared": True,
+            "engine_weight_version": "42",
+        }
+
+    @pytest.mark.asyncio
+    async def test_get_weight_version_propagates_engine_read_failure(self):
+        handler = self._make_rl_handler()
+        handler.engine_client.get_weight_version = AsyncMock(
+            side_effect=TimeoutError("version read timed out")
+        )
+
+        with pytest.raises(TimeoutError, match="version read timed out"):
+            await handler.get_weight_version({})
 
     @staticmethod
     def _constructed_handler(load_format):
@@ -3646,11 +3804,12 @@ class TestRLAdminRouteHardening:
         assert resp["version"] is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("version", [None, 7, "policy-43"])
-    async def test_set_weight_version_declares_without_touching_the_engine(
-        self, version
-    ):
+    @pytest.mark.parametrize(
+        "version,label", [(None, "null"), (7, "7"), ("policy-43", "policy-43")]
+    )
+    async def test_set_weight_version_publishes_the_label(self, version, label):
         handler = self._make_rl_handler()
+        handler.engine_client.update_weight_version = AsyncMock()
 
         resp = await handler.set_weight_version({"weight_version": version})
 
@@ -3660,6 +3819,7 @@ class TestRLAdminRouteHardening:
             "version": version,
             "version_declared": True,
         }
+        handler.engine_client.update_weight_version.assert_awaited_once_with(label)
         handler.engine_client.collective_rpc.assert_not_awaited()
         handler.engine_client.reset_prefix_cache.assert_not_awaited()
 
@@ -3684,8 +3844,28 @@ class TestRLAdminRouteHardening:
     async def test_explicit_version_is_declared(self, route, body, version):
         handler = self._make_rl_handler()
         handler._paused = True
+        events = []
+        handler.engine_client.collective_rpc.side_effect = lambda *args, **kw: (
+            events.append("install")
+        )
+        handler.engine_client.reset_prefix_cache.side_effect = lambda: events.append(
+            "reset"
+        )
+        handler.engine_client.update_weight_version = AsyncMock(
+            side_effect=lambda label: events.append(("label", label))
+        )
+        handler.engine_client.resume_generation = AsyncMock(
+            side_effect=lambda: events.append("resume")
+        )
 
         response = await getattr(handler, route)({**body, "weight_version": version})
+        await handler.resume_generation({})
+        assert events == [
+            "install",
+            "reset",
+            ("label", "null" if version is None else version),
+            "resume",
+        ]
 
         assert response == {
             "status": "ok",

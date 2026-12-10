@@ -1609,7 +1609,7 @@ async def _enter_restore_path(
 
 
 @pytest.fixture
-def restore_path_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+def restore_path_stubs(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Stub what each path calls between the sync and registration."""
     monkeypatch.setenv(ENV_FPM_WORKER_ID, "")
 
@@ -1623,15 +1623,19 @@ def restore_path_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
         "dynamo.vllm.worker_factory.get_dp_range_for_worker", lambda _config: (0, 1)
     )
     monkeypatch.setattr("dynamo.vllm.worker_factory.StatLoggerFactory", Mock())
+    initialize_weight_version = AsyncMock()
     for handler_cls in (
         "PrefillWorkerHandler",
         "DecodeWorkerHandler",
         "RealtimeHandler",
         "RealtimeTranscriptionHandler",
     ):
+        handler = Mock(embedding_cache_manager=None)
+        if handler_cls == "DecodeWorkerHandler":
+            handler.initialize_weight_version = initialize_weight_version
         monkeypatch.setattr(
             f"dynamo.vllm.worker_factory.{handler_cls}",
-            Mock(return_value=Mock(embedding_cache_manager=None)),
+            Mock(return_value=handler),
         )
     for payload_cls in ("VllmHealthCheckPayload", "VllmPrefillHealthCheckPayload"):
         monkeypatch.setattr(
@@ -1642,6 +1646,7 @@ def restore_path_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
         WorkerFactory, "_maybe_get_encode_worker_client", AsyncMock(return_value=None)
     )
     monkeypatch.setattr(WorkerFactory, "register_engine_routes", Mock())
+    return initialize_weight_version
 
 
 def _restored_endpoint() -> Mock:
@@ -1676,6 +1681,7 @@ async def test_fpm_relay_starts_only_after_shadow_election(
     handler = Mock(
         embedding_cache_manager=None,
         _pause_controller=SimpleNamespace(pause=AsyncMock()),
+        initialize_weight_version=AsyncMock(),
     )
     handler_cls = "DecodeWorkerHandler" if path == "decode" else "PrefillWorkerHandler"
     monkeypatch.setattr(
@@ -1790,6 +1796,7 @@ async def test_realtime_serves_endpoint_types_on_a_sibling_endpoint(
     if endpoint_types == "none":
         assert "dyn.backend.generate_chat" not in endpoints
         assert [call.args[2] for call in register.await_args_list] == [realtime]
+        restore_path_stubs.assert_not_awaited()
         return
     chat = endpoints["dyn.backend.generate_chat"]
     assert [str(call.args[1]) for call in register.await_args_list] == [
@@ -1798,6 +1805,7 @@ async def test_realtime_serves_endpoint_types_on_a_sibling_endpoint(
     ]
     assert [call.args[2] for call in register.await_args_list] == [realtime, chat]
     assert shutdown_endpoints == [realtime, chat]
+    restore_path_stubs.assert_awaited_once_with()
     chat.serve_endpoint.assert_awaited_once()
 
 
@@ -1808,6 +1816,7 @@ async def test_every_restore_path_syncs_the_endpoint_id_before_registration(
 ):
     """Each restore path syncs the endpoint id, and does so before registering."""
     order: list[str] = []
+    restore_path_stubs.side_effect = lambda: order.append("initialize")
     call_utility_async = AsyncMock(side_effect=lambda *_: order.append("sync"))
     snapshot, _engine_client = _restore_snapshot_engine(
         call_utility_async=call_utility_async
@@ -1828,7 +1837,10 @@ async def test_every_restore_path_syncs_the_endpoint_id_before_registration(
     call_utility_async.assert_awaited_once_with(
         FPM_SET_WORKER_ID_METHOD_NAME, _RESTORED_ENDPOINT_ID
     )
-    assert order == ["sync", "register"]
+    expected_order = (
+        ["sync", "initialize", "register"] if path == "decode" else ["sync", "register"]
+    )
+    assert order == expected_order
 
 
 @pytest.mark.asyncio
