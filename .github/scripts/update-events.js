@@ -67,7 +67,6 @@ async function main() {
   const events = await ical.async.fromURL(ICS_URL);
   const now = new Date();
 
-  // Expand recurring series into dated instances (see events/expand-events.js).
   const DAY_MS = 24 * 60 * 60 * 1000;
   const all = expandEvents(events, {
     from: new Date(now.getTime() - 180 * DAY_MS),

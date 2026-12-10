@@ -25,6 +25,13 @@
 // touches a host timezone, and each occurrence's wall time is then converted to
 // a real instant in the event's own timezone. That also keeps a 5pm meeting at
 // 5pm across a DST change.
+//
+// All-day (VALUE=DATE) events have the same problem in another form: node-ical
+// gives date-only values at the host's local midnight, except a recurring
+// series' own start, which comes back at UTC midnight on hosts east of UTC.
+// Every date-only value is therefore reduced to its calendar day before it is
+// compared or subtracted, and instances are emitted at UTC midnight, which is
+// what the generators format all-day events with.
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -44,8 +51,7 @@ function partsIn(tz, ms) {
     });
     formatters.set(tz, f);
   }
-  const p = Object.fromEntries(f.formatToParts(new Date(ms)).map(({ type, value }) => [type, Number(value)]));
-  return p;
+  return Object.fromEntries(f.formatToParts(new Date(ms)).map(({ type, value }) => [type, Number(value)]));
 }
 
 // Wall-clock offset (local minus UTC) of `tz` at the given instant, in ms.
@@ -56,14 +62,38 @@ function offsetAt(tz, ms) {
 }
 
 // The instant at which the clock in `tz` reads the given wall time.
+//
+// Around a DST change a wall time can occur twice (clocks go back) or not at
+// all (clocks go forward). RFC 5545 section 3.3.5 says to use the first
+// occurrence in the first case and the UTC offset from before the gap in the
+// second, so 02:30 on a spring-forward day becomes 03:30 local.
 function wallToInstant(tz, y, mo, d, h, mi, s) {
   const guess = Date.UTC(y, mo - 1, d, h, mi, s);
-  let t = guess - offsetAt(tz, guess);
-  // Re-check across a DST boundary, where the offset at the guess and at the
-  // answer differ.
-  const second = guess - offsetAt(tz, t);
-  if (second !== t) t = second;
-  return t;
+  const before = offsetAt(tz, guess - DAY_MS);
+  const after = offsetAt(tz, guess + DAY_MS);
+  if (before === after) return guess - before;
+
+  const offsets = [before, after];
+  const candidates = offsets.map((off) => guess - off).filter((t, i) => offsetAt(tz, t) === offsets[i]);
+  if (candidates.length === 0) return guess - before; // inside a gap
+  return Math.min(...candidates); // ambiguous: first occurrence
+}
+
+// UTC-midnight timestamp of a date-only value's calendar day.
+function calendarDay(d) {
+  return d.dateOnly
+    ? Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())
+    : Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+function validZone(tz) {
+  if (!tz) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch (_) {
+    return 'UTC'; // unknown zone name: treat the wall time as UTC
+  }
 }
 
 function instance(base, startMs, endMs, overrides) {
@@ -79,56 +109,47 @@ function instance(base, startMs, endMs, overrides) {
   };
 }
 
-function validZone(tz) {
-  if (!tz) return 'UTC';
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return tz;
-  } catch (_) {
-    return 'UTC'; // unknown zone name: treat the wall time as UTC
-  }
-}
-
 function expandSeries(master, from, to) {
   const tz = validZone(master.start.tz);
   const allDay = master.datetype === 'date';
-  const durationMs = (master.end || master.start) - master.start;
+  const startOf = (d) => (allDay ? calendarDay(d) : d.getTime());
+  const endOf = (e) => startOf(e.end || e.start);
 
-  // The series' wall-clock start (all-day events carry their date in UTC).
-  const wall = allDay
-    ? {
-        year: master.start.getUTCFullYear(),
-        month: master.start.getUTCMonth() + 1,
-        day: master.start.getUTCDate(),
-        hour: 0,
-        minute: 0,
-        second: 0,
-      }
-    : partsIn(tz, master.start.getTime());
+  const masterStart = startOf(master.start);
+  const durationMs = allDay ? Math.max(DAY_MS, endOf(master) - masterStart) : (master.end || master.start) - master.start;
 
-  // Floating copy of the series: wall-clock fields stored as UTC fields.
+  // The series' wall-clock start (an all-day event's date is its calendar day).
+  const wall = partsIn(allDay ? 'UTC' : tz, masterStart);
+
+  // Floating copy of the series: wall-clock fields stored as UTC fields. UNTIL
+  // stays as a padded upper bound so a series that ended long ago (or a very
+  // frequent one) does not generate candidates all the way to `to`; the exact
+  // check happens below, on real instants.
   const RRule = master.rrule.constructor;
   const until = master.rrule.origOptions.until;
   const floating = new RRule({
     ...master.rrule.origOptions,
     tzid: undefined,
-    until: undefined,
+    until: until ? new Date(until.getTime() + 2 * DAY_MS) : undefined,
     dtstart: new Date(Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second)),
   });
-  // Pad the window: a floating wall time is up to ~14h away from its instant.
-  const raw = floating.between(new Date(from.getTime() - 2 * DAY_MS), new Date(to.getTime() + 2 * DAY_MS), true);
+  // Pad the window: a floating wall time is up to ~14h away from its instant,
+  // and an occurrence starting before `from` can still run into the window.
+  const raw = floating.between(new Date(from.getTime() - 2 * DAY_MS - durationMs), new Date(to.getTime() + 2 * DAY_MS), true);
 
   const excluded = new Set(
     Object.values(master.exdate || {})
       .filter((d) => d instanceof Date)
-      .map((d) => d.getTime()),
+      .map(startOf),
   );
   const overrides = new Map(
     Object.values(master.recurrences || {})
       .filter((o) => o && o.recurrenceid instanceof Date)
-      .map((o) => [o.recurrenceid.getTime(), o]),
+      .map((o) => [startOf(o.recurrenceid), o]),
   );
+  const overrideInstance = (o) => instance(master, startOf(o.start), endOf(o), { ...o });
 
+  const used = new Set();
   const out = [];
   for (const f of raw) {
     const startMs = allDay
@@ -141,14 +162,19 @@ function expandSeries(master, from, to) {
 
     const override = overrides.get(startMs);
     if (override) {
-      const oStart = override.start.getTime();
-      out.push(instance(master, oStart, (override.end || override.start).getTime(), { ...override }));
+      used.add(startMs);
+      out.push(overrideInstance(override));
     } else {
       out.push(instance(master, startMs, startMs + durationMs));
     }
   }
 
-  // Keep only instances that overlap the requested window.
+  // An edited occurrence can sit in the window even though the slot it
+  // replaced does not (an old slot moved forward, or a new one moved back).
+  for (const [key, o] of overrides) {
+    if (!used.has(key) && !excluded.has(key)) out.push(overrideInstance(o));
+  }
+
   return out.filter((e) => e.end >= from && e.start <= to);
 }
 
@@ -166,6 +192,8 @@ function expandEvents(events, { from, to }) {
     if (e.type !== 'VEVENT' || !e.start || !e.summary) continue;
     if (e.rrule) {
       out.push(...expandSeries(e, from, to));
+    } else if (e.datetype === 'date') {
+      out.push({ ...e, start: new Date(calendarDay(e.start)), end: e.end ? new Date(calendarDay(e.end)) : e.end });
     } else {
       out.push(e);
     }
