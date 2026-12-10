@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use dynamo_backend_common::transport::media_error::{EngineFlavor, MediaErrorContext};
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, LLMEngineOutputExt,
     PreprocessedRequest, usage,
@@ -93,6 +94,7 @@ impl TrtllmEngine {
                 })
             })));
         }
+        let media_error_context = MediaErrorContext::from_request(&request);
         if self.mode.is_encode() {
             let client = client.clone();
             let model = self.model.source.clone();
@@ -125,7 +127,10 @@ impl TrtllmEngine {
                         yield Ok(LLMEngineOutput::cancelled());
                         return;
                     }
-                    Err(error) => { yield Err(error); return; }
+                    Err(error) => {
+                        yield Err(media_error_context.tag(EngineFlavor::Trtllm, error));
+                        return;
+                    }
                 };
                 if response.request_id != request_id {
                     yield Err(client::protocol_error("Encode returned a different request_id"));
@@ -245,7 +250,7 @@ impl TrtllmEngine {
                     target_dp_rank,
                     parent_affinity.as_deref().zip(self.subagent_affinity_auth_key.as_deref()),
                 ).await
-            } => Some(result?),
+            } => Some(result.map_err(|error| media_error_context.tag(EngineFlavor::Trtllm, error))?),
         };
         let Some(mut stream) = stream else {
             let output = cancelled(&state);
@@ -272,7 +277,7 @@ impl TrtllmEngine {
                                     Ok(Some(output)) => output,
                                     Ok(None) => continue,
                                     Err(error) => {
-                                        yield Err(error);
+                                        yield Err(media_error_context.tag(EngineFlavor::Trtllm, error));
                                         break;
                                     }
                                 };
@@ -290,7 +295,10 @@ impl TrtllmEngine {
                                 break;
                             }
                             Err(status) => {
-                                yield Err(client::stream_status_to_dynamo("Generate", status));
+                                yield Err(media_error_context.tag(
+                                    EngineFlavor::Trtllm,
+                                    client::stream_status_to_dynamo("Generate", status),
+                                ));
                                 break;
                             }
                         }

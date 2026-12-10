@@ -68,7 +68,9 @@ use super::openai::{get_or_create_request_id, warn_nvext_disabled};
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
 };
-use dynamo_error::http::{Protocol, anthropic_context_length_message, public_message_for};
+use dynamo_error::http::{
+    Protocol, anthropic_context_length_message, public_error_body, public_message_for,
+};
 use dynamo_http_server::request::get_body_limit;
 
 mod validation;
@@ -333,6 +335,22 @@ impl AnthropicHandlerError {
             err.to_string(),
             metric_error_type,
         )
+    }
+
+    /// Apply disclosure from the outer chain without changing status or metrics.
+    fn with_error_message(mut self, error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut current = Some(error);
+        while let Some(error) = current {
+            if let Some(error) = error.downcast_ref::<DynamoError>() {
+                let body = public_error_body(error, Protocol::Anthropic);
+                if let Some(message) = body.message.filter(|_| !body.blocked) {
+                    self.message = message;
+                }
+                break;
+            }
+            current = error.source();
+        }
+        self
     }
 
     fn into_response(self) -> Response {
@@ -807,6 +825,7 @@ async fn anthropic_messages(
                 format!("{e:#}"),
                 ErrorType::Overload,
             )
+            .with_error_message(e.as_ref())
             .into_marked_response(&mut inflight_guard);
         }
         if dynamo_error::request_was_cancelled(e.as_ref()) {
@@ -815,10 +834,14 @@ async fn anthropic_messages(
                 format!("{e:#}"),
                 ErrorType::Cancelled,
             )
+            .with_error_message(e.as_ref())
             .into_marked_response(&mut inflight_guard);
         }
         if let Some(error) = find_canonical_error_in_chain(e.as_ref())
-            && let Some(response) = anthropic_semantic_error(error)
+            && let Some(response) = anthropic_semantic_error_with_body(
+                error,
+                dynamo_error::http::first_dynamo_error(e.as_ref()).unwrap_or(error),
+            )
         {
             inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
@@ -829,6 +852,7 @@ async fn anthropic_messages(
                 format!("{e:#}"),
                 ErrorType::Unavailable,
             )
+            .with_error_message(e.as_ref())
             .into_marked_response(&mut inflight_guard);
         }
         AnthropicHandlerError::sanitized(
@@ -836,6 +860,7 @@ async fn anthropic_messages(
             format!("Failed to generate Anthropic completions: {e}"),
             ErrorType::Internal,
         )
+        .with_error_message(e.as_ref())
         .into_marked_response(&mut inflight_guard)
     })?;
 
@@ -1493,6 +1518,14 @@ fn anthropic_non_streaming_aggregation_error(error: DynamoError) -> Response {
 }
 
 fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Option<Response> {
+    anthropic_semantic_error_with_body(error, error)
+}
+
+/// Select status and metrics from the canonical error, but disclosure from the full chain.
+fn anthropic_semantic_error_with_body(
+    error: &dynamo_runtime::error::DynamoError,
+    body_error: &dynamo_runtime::error::DynamoError,
+) -> Option<Response> {
     let ClientErrorAction::Respond {
         status,
         public_message,
@@ -1511,7 +1544,10 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
     } else {
         tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), "Semantic request failure");
     }
-    let rendered_message = public_message_for(error, Protocol::Anthropic)
+    let body = public_error_body(body_error, Protocol::Anthropic);
+    let rendered_message = body
+        .message
+        .filter(|_| !body.blocked)
         .unwrap_or_else(|| public_message.to_string());
     Some(anthropic_error_unrecorded(
         status,
@@ -2123,6 +2159,73 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn anthropic_unary_and_stream_use_frontend_error_policy() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, UpstreamError};
+        for blocked in [false, true] {
+            let mut upstream = UpstreamError::new("received engine explanation");
+            if blocked {
+                upstream = upstream.family("media_fetch");
+            }
+            let error = DynamoError::builder()
+                .error_type(ErrorType::InvalidArgument)
+                .upstream_error(upstream)
+                .build();
+            let expected = if blocked {
+                "Invalid request"
+            } else {
+                "received engine explanation"
+            };
+            let response = anthropic_semantic_error(&error).unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), get_body_limit())
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["message"], expected);
+            assert_eq!(anthropic_stream_error_body(&error).message, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn masked_anthropic_messages_keep_the_selected_response_fallback() {
+        let blocked = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .upstream_error(
+                dynamo_runtime::error::UpstreamError::new("PRIVATE_MEDIA_SOURCE")
+                    .family("media_fetch"),
+            )
+            .build();
+        let absent = DynamoError::builder()
+            .class(ErrorClass::BackendProtocol)
+            .diagnostic("private response protocol detail")
+            .build();
+        for source in [&blocked, &absent] {
+            let selected = AnthropicHandlerError::sanitized(
+                SanitizedError::Internal,
+                "private handler detail",
+                ErrorType::Internal,
+            )
+            .with_error_message(source);
+            assert_eq!(selected.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(selected.message, "Internal server error");
+            assert_eq!(selected.metric_error_type, ErrorType::Internal);
+        }
+
+        let selected = DynamoError::builder().class(ErrorClass::Internal).build();
+        let response = anthropic_semantic_error_with_body(&selected, &blocked).unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], "Internal server error");
+        assert_eq!(body["error"]["type"], "api_error");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn anthropic_semantic_error_hides_private_diagnostic() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -2142,6 +2245,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn anthropic_semantic_error_renders_context_length_details() {
         use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
 
@@ -2180,6 +2284,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn anthropic_semantic_conflict_uses_invalid_request_type() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::Conflict)
@@ -2196,6 +2301,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn anthropic_semantic_deadline_uses_timeout_type() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::DeadlineExceeded)

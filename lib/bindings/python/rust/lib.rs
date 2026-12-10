@@ -483,6 +483,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(errors::_raise_routed_http_error, m)?)?;
+    m.add_function(wrap_pyfunction!(errors::_raise_dispatch_error, m)?)?;
     #[cfg(feature = "select-service")]
     m.add_class::<llm::kv::SelectionService>()?;
     #[cfg(feature = "select-service")]
@@ -2539,7 +2540,7 @@ impl Client {
                 }
                 None => route.dispatch(&client, request_ctx).await,
             }
-            .map_err(to_pyerr)?;
+            .map_err(errors::dispatch_error_to_pyerr)?;
             let (tx, rx) = tokio::sync::mpsc::channel(32);
             tokio::spawn(process_stream(stream, tx));
             Ok(AsyncResponseStream::new(rx, annotated))

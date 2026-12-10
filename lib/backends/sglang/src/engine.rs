@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::transport::media_error::{EngineFlavor, MediaErrorContext};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
@@ -443,6 +444,7 @@ impl LLMEngine for SglangEngine {
         mut request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+        let media = MediaErrorContext::from_request(&request);
         let state = self
             .state
             .get()
@@ -525,7 +527,10 @@ impl LLMEngine for SglangEngine {
             let mut stream = match opened {
                 Ok(response) => response.into_inner(),
                 Err(status) => {
-                    yield Err(client::stream_status_to_dynamo("Generate", status));
+                    yield Err(media.tag(
+                        EngineFlavor::Sglang,
+                        client::stream_status_to_dynamo("Generate", status),
+                    ));
                     return;
                 }
             };
@@ -565,7 +570,10 @@ impl LLMEngine for SglangEngine {
                                 break;
                             }
                             Err(status) => {
-                                yield Err(client::stream_status_to_dynamo("Generate", status));
+                                yield Err(media.tag(
+                                    EngineFlavor::Sglang,
+                                    client::stream_status_to_dynamo("Generate", status),
+                                ));
                                 break;
                             }
                         };
@@ -579,7 +587,7 @@ impl LLMEngine for SglangEngine {
                                         break;
                                     }
                                     Err(error) => {
-                                        yield Err(error);
+                                        yield Err(media.tag(EngineFlavor::Sglang, error));
                                         break;
                                     }
                                 }
@@ -587,7 +595,9 @@ impl LLMEngine for SglangEngine {
                             // SGLang ends a request's stream after its error item.
                             Some(pb::generate_stream_item::Item::Error(error)) => {
                                 let is_cancelled = ctx.is_stopped() || shutdown.is_cancelled();
-                                yield converter.stream_error(&error, is_cancelled);
+                                yield converter
+                                    .stream_error(&error, is_cancelled)
+                                    .map_err(|error| media.tag(EngineFlavor::Sglang, error));
                                 break;
                             }
                             None => {

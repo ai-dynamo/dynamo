@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Display,
     sync::{Arc, LazyLock},
@@ -150,8 +151,8 @@ static LEGACY_REASONING_REPLAY: LazyLock<bool> =
 
 use dynamo_error::http::{
     BackendStatusAction, ClientErrorAction, ContextLengthDetails, HttpError, Protocol,
-    SanitizedError, error_class_for_http_status, find_canonical_error_in_chain,
-    http_action_for_error, overload_status_code, public_message_for,
+    SanitizedError, error_class_for_http_status, find_canonical_error_in_chain, first_dynamo_error,
+    http_action_for_error, overload_status_code, public_error_body,
 };
 
 pub type ErrorResponse = (StatusCode, Json<ErrorMessage>);
@@ -987,26 +988,18 @@ impl ErrorMessage {
             );
         }
 
+        let body = public_error_body(error, Protocol::OpenAi);
         Some((
             status,
             Json(ErrorMessage {
-                message: public_message_for(error, Protocol::OpenAi)
-                    .unwrap_or_else(|| public_message.to_string()),
+                message: body.message.unwrap_or_else(|| public_message.to_string()),
                 error_type: semantic_error_type(error.class(), status),
                 code: status.as_u16(),
-                details: error
-                    .public_details()
-                    .filter(|details| {
-                        !matches!(
-                            details,
-                            dynamo_runtime::error::PublicDetails::Message { .. }
-                        )
-                    })
+                details: body
+                    .details
                     .and_then(|details| serde_json::to_value(details).ok())
                     .map(Box::new),
-                context_length: error
-                    .public_details()
-                    .and_then(ContextLengthDetails::from_public_details),
+                context_length: body.context_length,
                 metric_error_type: Some(semantic_error_metric(error)),
             }),
         ))
@@ -1050,9 +1043,9 @@ impl ErrorMessage {
         }
 
         if dynamo_error::request_was_cancelled(err.as_ref()) {
-            return ErrorMessage::sanitized_with_details(
-                SanitizedError::Cancelled,
-                format!("{err:#}"),
+            return with_source_body(
+                ErrorMessage::sanitized_with_details(SanitizedError::Cancelled, format!("{err:#}")),
+                err.as_ref(),
             );
         }
 
@@ -1061,34 +1054,47 @@ impl ErrorMessage {
             && error.reason().as_str() != "runtime.unclassified"
             && let Some(response) = Self::from_semantic_error(error)
         {
-            return response;
+            return with_source_body(response, err.as_ref());
         }
 
         // Check for ResourceExhausted anywhere in the error chain → HTTP 529
         if dynamo_error::request_was_rejected(err.as_ref()) {
-            return ErrorMessage::sanitized_with_details(
-                SanitizedError::Overloaded,
-                format!("{err:#}"),
+            return with_source_body(
+                ErrorMessage::sanitized_with_details(
+                    SanitizedError::Overloaded,
+                    format!("{err:#}"),
+                ),
+                err.as_ref(),
             );
         }
 
         // No backend workers are currently routable → HTTP 503.
         if dynamo_error::request_was_unavailable(err.as_ref()) {
-            return ErrorMessage::sanitized_with_details(
-                SanitizedError::Unavailable,
-                format!("{err:#}"),
+            return with_source_body(
+                ErrorMessage::sanitized_with_details(
+                    SanitizedError::Unavailable,
+                    format!("{err:#}"),
+                ),
+                err.as_ref(),
             );
         }
 
         if let Some(error) = canonical_error
             && let Some(response) = Self::from_semantic_error(error)
         {
-            return response;
+            return with_source_body(response, err.as_ref());
         }
 
         // Then check for HttpError
+        // Python's raw HTTP adapter retains disclosure context outside the
+        // typed source chain, so that context cannot select a semantic status.
+        let body_source = err
+            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .cloned();
         match err.downcast::<HttpError>() {
-            Ok(http_error) => ErrorMessage::from_backend_http_error(http_error),
+            Ok(http_error) => {
+                ErrorMessage::from_backend_http_error_with_source(http_error, body_source.as_ref())
+            }
             Err(err) => {
                 ErrorMessage::internal_server_error_with_details(alt_msg, format!("{err:#}"))
             }
@@ -1131,14 +1137,36 @@ impl ErrorMessage {
         }
     }
 
-    /// The status remains useful protocol information, but backend message text
-    /// is diagnostic-only and must not become public merely because it used a
-    /// 4xx status.
-    fn from_backend_http_error(mut err: HttpError) -> ErrorResponse {
+    /// Keep legacy status triage while applying shared disclosure to received text.
+    fn from_backend_http_error(err: HttpError) -> ErrorResponse {
+        Self::from_backend_http_error_with_source(err, None)
+    }
+
+    fn from_backend_http_error_with_source(
+        mut err: HttpError,
+        captured_source: Option<&DynamoError>,
+    ) -> ErrorResponse {
         let Ok(status) = StatusCode::from_u16(err.code) else {
             return ErrorMessage::sanitized_with_details(SanitizedError::Internal, err.message);
         };
         let class = backend_http_error_class(status, Some(&err.message));
+        let source = match captured_source {
+            Some(source) => Cow::Borrowed(source),
+            None => {
+                let mut source = DynamoError::builder().class(class).upstream_error(
+                    dynamo_runtime::error::UpstreamError::new(err.message.clone())
+                        .error_type("dynamo.http.HttpError")
+                        .code(err.code.to_string())
+                        .http_status(err.code),
+                );
+                if let Some(public) =
+                    dynamo_lora::runtime::public_error_code(err.code, &err.message)
+                {
+                    source = source.public_message(public);
+                }
+                Cow::Owned(source.build())
+            }
+        };
         if status.is_client_error()
             && status.as_u16() != 499
             && class != ErrorClass::CapacityExhausted
@@ -1149,7 +1177,10 @@ impl ErrorMessage {
                 .unwrap_or("Client error")
                 .to_string();
         }
-        Self::from_http_error(class, err)
+        let mut response = Self::from_http_error(class, err);
+        // Status triage above has already replaced received text with a trusted fallback.
+        apply_semantic_body(&mut response, &source, BlockedFallback::KeepTrustedMessage);
+        response
     }
 }
 
@@ -3452,6 +3483,8 @@ pub(super) struct BackendErrorInfo {
     status: StatusCode,
     has_explicit_status: bool,
     semantic: Option<dynamo_runtime::error::DynamoError>,
+    /// Disclosure provenance cannot promote a legacy payload into semantic status selection.
+    body_source: Option<dynamo_runtime::error::DynamoError>,
     /// Classification already established from the error chain, when the
     /// status alone is not enough to recover it. `None` means "derive it from
     /// `status`" — the ordinary case for a status the worker supplied.
@@ -3469,6 +3502,7 @@ impl BackendErrorInfo {
             status,
             has_explicit_status: false,
             semantic: None,
+            body_source: None,
             sanitized: None,
             metric_error_type: None,
         }
@@ -3476,6 +3510,7 @@ impl BackendErrorInfo {
 
     fn with_semantic(mut self, error: Option<&dynamo_runtime::error::DynamoError>) -> Self {
         self.semantic = error.cloned();
+        self.body_source = error.cloned();
         self
     }
 
@@ -3496,6 +3531,296 @@ impl BackendErrorInfo {
 struct ErrorPayload {
     message: Option<String>,
     code: Option<u16>,
+}
+
+#[cfg(test)]
+mod status_policy_tests {
+    use super::*;
+    use dynamo_runtime::error::{DynamoError, ErrorClass, UpstreamError};
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn received_http_facts_do_not_override_semantic_status() {
+        for status in [408, 418, 422, 431, 501, 502, 503, 504, 529, 599] {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic("private wrapper")
+                .upstream_error(UpstreamError::new("source explanation").http_status(status))
+                .build();
+            let unary = ErrorMessage::from_anyhow(error.clone().into(), "fallback");
+            assert_eq!(unary.0, StatusCode::BAD_REQUEST);
+            assert_eq!(unary.1.code, 400);
+            assert_eq!(unary.1.message, "source explanation");
+            let mut event = Annotated::<String>::from_error(String::new());
+            event.error = Some(error);
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0, StatusCode::BAD_REQUEST);
+            assert_eq!(response.1.code, 400);
+            assert_eq!(response.1.message, "source explanation");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn http_body_context_preserves_main_raw_status_ownership() {
+        for (status, expected) in [(422, 422), (502, 500), (503, 503), (504, 504)] {
+            for (family, error_type) in [
+                (None, None),
+                (Some("media_fetch"), None),
+                (None, Some("builtins.TypeError")),
+            ] {
+                let mut upstream = UpstreamError::new("received HTTP explanation").http_status(418);
+                if let Some(family) = family {
+                    upstream = upstream.family(family);
+                }
+                if let Some(error_type) = error_type {
+                    upstream = upstream.error_type(error_type);
+                }
+                let captured = DynamoError::builder()
+                    .class(ErrorClass::InvalidRequest)
+                    .upstream_error(upstream)
+                    .build();
+                let error = anyhow::Error::new(HttpError {
+                    code: status,
+                    message: "received HTTP explanation".into(),
+                })
+                .context(captured);
+                assert!(find_canonical_error_in_chain(error.as_ref()).is_none());
+                let response = ErrorMessage::from_anyhow(error, "fallback");
+                assert_eq!(response.0.as_u16(), expected);
+                assert_eq!(response.1.code, expected);
+                if family.is_some() || error_type.is_some() {
+                    assert_eq!(
+                        response.1.message,
+                        match status {
+                            422 => "Unprocessable Entity",
+                            _ => "Internal server error",
+                        }
+                    );
+                } else {
+                    assert_eq!(response.1.message, "received HTTP explanation");
+                }
+                if status == 502 {
+                    assert_eq!(
+                        response.1.details.as_ref().unwrap()["backend_status"],
+                        status
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generator_http_errors_preserve_trusted_status_fallbacks() {
+        for (status, received, expected) in [
+            (400, "lora_not_found", "Bad Request"),
+            (
+                422,
+                "invalid_lora_adapter token=PRIVATE_GENERATOR",
+                "Unprocessable Entity",
+            ),
+            (
+                422,
+                "received validation explanation",
+                "received validation explanation",
+            ),
+        ] {
+            let error = DynamoError::builder()
+                .class(error_class_for_http_status(status))
+                .diagnostic(serde_json::json!({"code": status, "message": received}).to_string())
+                .upstream_error(
+                    UpstreamError::new(received)
+                        .family("http")
+                        .http_status(status),
+                )
+                .build();
+            let mut event = Annotated::<String>::from_error(String::new());
+            event.error = Some(error);
+            let info = extract_backend_error_if_present(&event).unwrap();
+            assert!(info.has_explicit_status);
+            let response = backend_error_response(info, false);
+            assert_eq!(response.0.as_u16(), status);
+            assert_eq!(response.1.code, status);
+            assert_eq!(response.1.message, expected);
+            assert!(response.1.details.is_none());
+            assert!(
+                !serde_json::to_string(&response.1.0)
+                    .unwrap()
+                    .contains("PRIVATE_")
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn source_body_wrappers_do_not_trust_received_response_messages() {
+        let source = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .upstream_error(UpstreamError::new("PRIVATE_SOURCE").family("media_fetch"))
+            .build();
+        let response = || {
+            ErrorMessage::from_http_error(
+                ErrorClass::InvalidRequest,
+                HttpError {
+                    code: 422,
+                    message: "PRIVATE_RECEIVED_RESPONSE".into(),
+                },
+            )
+        };
+        for projected in [
+            with_backend_body(response(), Some(&source)),
+            with_source_body(response(), &source),
+        ] {
+            assert_eq!(projected.0.as_u16(), 422);
+            assert_eq!(projected.1.message, "Invalid request");
+            assert!(projected.1.details.is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn backend_http_errors_keep_main_triage_and_numeric_details() {
+        for status in [501, 502, 504, 507] {
+            for received in [
+                "received engine explanation",
+                "[12:34:56] /PRIVATE/compiler.cc:83: private diagnostic",
+            ] {
+                let response = ErrorMessage::from_backend_http_error(HttpError {
+                    code: status,
+                    message: received.into(),
+                });
+                let expected = if status == 504 { 504 } else { 500 };
+                assert_eq!(response.0.as_u16(), expected);
+                assert_eq!(response.1.code, expected);
+                if status == 504 {
+                    assert!(response.1.details.is_none());
+                } else {
+                    assert_eq!(
+                        response.1.details.as_ref().unwrap()["backend_status"],
+                        status
+                    );
+                }
+                assert_eq!(
+                    response.1.message,
+                    if received.starts_with('[') {
+                        "Internal server error"
+                    } else {
+                        received
+                    },
+                );
+            }
+        }
+        for status in [502, 504] {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic(
+                    serde_json::json!({"message": "PRIVATE_MEDIA_SOURCE", "code": status})
+                        .to_string(),
+                )
+                .upstream_error(
+                    UpstreamError::new("PRIVATE_MEDIA_SOURCE")
+                        .family("media_fetch")
+                        .http_status(status),
+                )
+                .public_details(dynamo_runtime::error::PublicDetails::ContextLength {
+                    limit: 8,
+                    actual: Some(10),
+                    prompt_tokens: None,
+                })
+                .build();
+            let mut event = Annotated::<String>::from_error(String::new());
+            event.error = Some(error);
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0, StatusCode::BAD_REQUEST);
+            assert_eq!(response.1.message, "Invalid request");
+            assert!(response.1.details.is_none());
+            assert!(response.1.context_length.is_none());
+        }
+    }
+}
+
+enum BlockedFallback {
+    ClassCatalog,
+    // Only for fixed, canonical or registered text selected by status rendering.
+    KeepTrustedMessage,
+}
+
+/// Apply shared message/detail projection without changing status or metrics.
+fn apply_semantic_body(
+    response: &mut ErrorResponse,
+    error: &dynamo_runtime::error::DynamoError,
+    fallback: BlockedFallback,
+) {
+    let body = public_error_body(error, Protocol::OpenAi);
+    // This validated field is generated by main's 5xx normalization, not a worker.
+    let backend_status = response
+        .1
+        .details
+        .as_ref()
+        .and_then(|details| details.as_object())
+        .filter(|details| details.len() == 1)
+        .and_then(|details| details.get("backend_status"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|status| (500..=599).contains(status));
+    match (body.blocked, fallback) {
+        (true, BlockedFallback::KeepTrustedMessage) => {}
+        (true, BlockedFallback::ClassCatalog) => {
+            let class = if response.1.metric_error_type == Some(ErrorType::Overload) {
+                ErrorClass::CapacityExhausted
+            } else if response.0 == StatusCode::INTERNAL_SERVER_ERROR {
+                ErrorClass::Internal
+            } else {
+                backend_http_error_class(response.0, None)
+            };
+            response.1.message = match dynamo_error::http::http_action_for_class(class) {
+                ClientErrorAction::Respond { public_message, .. } => public_message.to_string(),
+                ClientErrorAction::NoDelivery => "Request cancelled".to_string(),
+            };
+        }
+        (false, _) => {
+            if let Some(message) = body.message {
+                response.1.message = message;
+            }
+        }
+    }
+    response.1.details = body
+        .details
+        .and_then(|details| serde_json::to_value(details).ok())
+        .map(Box::new);
+    if let Some(status) = backend_status {
+        let details = response
+            .1
+            .details
+            .get_or_insert_with(|| Box::new(serde_json::json!({})));
+        if let Some(details) = details.as_object_mut() {
+            details.insert("backend_status".into(), status.into());
+        }
+    }
+    response.1.context_length = body.context_length;
+}
+
+/// Project received content after the existing backend status decision is complete.
+fn with_backend_body(
+    mut response: ErrorResponse,
+    source: Option<&dynamo_runtime::error::DynamoError>,
+) -> ErrorResponse {
+    if let Some(error) = source {
+        apply_semantic_body(&mut response, error, BlockedFallback::ClassCatalog);
+    }
+    response
+}
+
+/// Use the outermost typed source for disclosure while retaining response status.
+fn with_source_body(
+    mut response: ErrorResponse,
+    source: &(dyn std::error::Error + 'static),
+) -> ErrorResponse {
+    if let Some(error) = first_dynamo_error(source) {
+        apply_semantic_body(&mut response, error, BlockedFallback::ClassCatalog);
+    }
+    response
 }
 
 /// Checks if an Annotated event represents a backend error and extracts error information.
@@ -3586,6 +3911,7 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
                 status: code,
                 has_explicit_status: explicit_status
                     .is_some_and(|status| status.is_client_error() || status.is_server_error()),
+                body_source: semantic.cloned(),
                 semantic: semantic.cloned(),
                 sanitized: overloaded.then_some(SanitizedError::Overloaded),
                 metric_error_type,
@@ -3609,6 +3935,7 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
                 status: overload_status_code(),
                 has_explicit_status: false,
                 semantic: semantic.cloned(),
+                body_source: semantic.cloned(),
                 sanitized: Some(SanitizedError::Overloaded),
                 metric_error_type,
             });
@@ -3922,6 +4249,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
         status,
         has_explicit_status,
         semantic,
+        body_source,
         sanitized,
         metric_error_type,
     } = backend_error;
@@ -3934,11 +4262,9 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             dynamo_metrics::request::record_failure(error);
             render_record_failure = false;
         }
-        return ErrorMessage::sanitized_with_details_recording(
-            variant,
-            message,
-            render_record_failure,
-        );
+        let response =
+            ErrorMessage::sanitized_with_details_recording(variant, message, render_record_failure);
+        return with_backend_body(response, body_source.as_ref());
     }
 
     if let Some(error) = &semantic {
@@ -3965,14 +4291,15 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             && let Some(response) =
                 ErrorMessage::from_semantic_error_with_recording(error, record_failure)
         {
-            return response;
+            return with_backend_body(response, body_source.as_ref());
         }
         if matches!(http_action_for_error(error), ClientErrorAction::NoDelivery) {
-            return ErrorMessage::sanitized_with_details_recording(
+            let response = ErrorMessage::sanitized_with_details_recording(
                 SanitizedError::Cancelled,
                 message,
                 false,
             );
+            return with_backend_body(response, body_source.as_ref());
         }
     }
 
@@ -4019,6 +4346,10 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
     };
     if let Some(error_type) = metric_error_type {
         response.1.metric_error_type = Some(error_type);
+    }
+    // Every branch above chose sanitized, canonical or exactly registered text.
+    if let Some(source) = body_source.as_ref() {
+        apply_semantic_body(&mut response, source, BlockedFallback::KeepTrustedMessage);
     }
     response
 }
@@ -8526,15 +8857,23 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_http_error_response_from_anyhow() {
         let err = http_error_from_engine(400).unwrap_err();
         let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.message, "Bad Request");
-        assert!(!response.1.message.contains("custom error message"));
+        assert_eq!(response.1.message, "custom error message");
+        let error = HttpError {
+            code: 400,
+            message: "[12:34:56] /private/compiler.cc:83: compiler diagnostic".to_string(),
+        };
+        let response = ErrorMessage::from_anyhow(error.into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert!(!response.1.message.contains("/private/"));
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn guided_decoding_conflict_maps_to_bounded_bad_request() {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test-model",
@@ -8602,7 +8941,7 @@ mod tests {
                 axum::routing::get(|| async {
                     ErrorMessage::from_backend_http_error(HttpError {
                         code: 422,
-                        message: "private token=secret".to_string(),
+                        message: "lora_resolver_unavailable token=secret".to_string(),
                     })
                 }),
             )
@@ -8758,32 +9097,27 @@ mod tests {
     }
 
     #[test]
-    fn test_error_response_from_anyhow_out_of_range() {
-        // Backend-supplied messages outside the 4xx range must NOT be
-        // forwarded to the client — they may include internal paths. 503 keeps
-        // its status, matching the streaming path
-        // (`test_check_for_backend_error_with_503_preserves_status`); the rest
-        // answer 500.
-        for (code, expected_status) in [
-            (399u16, 500u16),
-            (500, 500),
-            (501, 500),
-            (503, 503),
-            (507, 500),
+    #[serial_test::serial(failure_metrics)]
+    fn test_backend_http_error_status_validation_and_forwarding() {
+        // Main normalizes unexpected 5xx to 500 while disclosure independently
+        // forwards received explanations that do not match the blocklist.
+        for (code, expected_status, expected_message) in [
+            (399u16, 500u16, "Internal server error"),
+            (500, 500, "custom error message"),
+            (501, 500, "custom error message"),
+            (503, 503, "custom error message"),
+            (507, 500, "custom error message"),
         ] {
             let err = http_error_from_engine(code).unwrap_err();
             let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
             assert_eq!(response.0.as_u16(), expected_status, "status for {code}");
             assert_eq!(response.1.code, expected_status, "body code for {code}");
-            assert_eq!(response.1.message, "Internal server error");
-            assert!(
-                !response.1.message.contains("custom error message"),
-                "client response must not include the backend-supplied HttpError message"
-            );
+            assert_eq!(response.1.message, expected_message, "message for {code}");
         }
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unclassified_backend_error_hides_unmarked_message() {
         let backend_payload = std::io::Error::other("backend payload");
         let response = backend_error_response(
@@ -8794,6 +9128,7 @@ mod tests {
                 semantic: Some(dynamo_runtime::error::DynamoError::from(
                     &backend_payload as &(dyn std::error::Error + 'static),
                 )),
+                body_source: None,
                 sanitized: None,
                 metric_error_type: None,
             },
@@ -8806,6 +9141,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn classified_internal_error_ignores_backend_http_status() {
         let response = backend_error_response(
             BackendErrorInfo {
@@ -8817,6 +9153,7 @@ mod tests {
                         .class(dynamo_runtime::error::ErrorClass::Internal)
                         .build(),
                 ),
+                body_source: None,
                 sanitized: None,
                 metric_error_type: None,
             },
@@ -8828,6 +9165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_sanitizes_499_message() {
         // Backend may construct HttpError { code: 499, message: "..." }; that
         // message can carry context IDs / queue paths and must not leak.
@@ -8844,6 +9182,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_preserves_529_overload_status() {
         // A deliberate load shed must stay distinguishable from an internal
         // error. The body is still sanitized: it may carry internal paths.
@@ -8866,6 +9205,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_529_classifies_as_overload_for_metrics() {
         // Observability half of the same bug: the metric recorded Internal
         // while the status was squashed, hiding load shedding.
@@ -8883,6 +9223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_rejects_out_of_range_code() {
         // Codes outside the HTTP status space fall back to a sanitized 500.
         let err = HttpError {
@@ -8902,6 +9243,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_coerces_unlisted_5xx_and_tunnels_status() {
         // The client sees a generic 500 while the asserted status survives in
         // `details`. 507 is a WebDAV code no Dynamo component emits; 501 is
@@ -8940,6 +9282,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_preserves_retryable_5xx_without_tunnel() {
         // These two survive on the status line, so nothing lands in `details`.
         for status in [StatusCode::SERVICE_UNAVAILABLE, overload_status_code()] {
@@ -8962,6 +9305,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_forwards_4xx_verbatim() {
         // The 5xx allowlist leaves 4xx alone: the backend's own description is
         // what the caller needs (e.g. the in-tree 415 from image loading).
@@ -8979,6 +9323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_other_error_response_from_anyhow() {
         // Non-HttpError anyhow chains must NOT be exposed to the client; only
         // the static backup message should appear in the response.
@@ -8994,6 +9339,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn overload_errors_preserve_the_http_529_contract() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
         use dynamo_runtime::pipeline::error::PipelineError;
@@ -9183,6 +9529,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn backend_overload_is_sanitized_at_a_non_5xx_overload_status() {
         // DYN_HTTP_OVERLOAD_STATUS_CODE accepts 200-999. Deriving the category
         // from the status alone sends a 4xx overload down the forward-verbatim
@@ -9196,6 +9543,7 @@ mod tests {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 has_explicit_status: false,
                 semantic: None,
+                body_source: None,
                 sanitized: Some(SanitizedError::Overloaded),
                 metric_error_type: Some(ErrorType::Overload),
             },
@@ -9209,6 +9557,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn canonical_backend_cancellation_is_not_coerced_to_internal() {
         let cancelled = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::Cancelled)
@@ -9220,6 +9569,7 @@ mod tests {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 has_explicit_status: false,
                 semantic: Some(cancelled),
+                body_source: None,
                 sanitized: None,
                 metric_error_type: None,
             },
@@ -9231,6 +9581,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn legacy_backend_cancellation_is_not_coerced_to_internal() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 
@@ -9243,6 +9594,7 @@ mod tests {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 has_explicit_status: false,
                 semantic: Some(cancelled),
+                body_source: None,
                 sanitized: None,
                 metric_error_type: None,
             },
@@ -9258,7 +9610,7 @@ mod tests {
     fn explicit_backend_status_survives_semantic_wire_and_legacy_rendering() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
 
-        let message = "private backend detail token=secret";
+        let message = "lora_resolver_unavailable token=secret";
         for (code, class) in [
             (400, ErrorClass::InvalidRequest),
             (404, ErrorClass::NotFound),
@@ -9499,7 +9851,7 @@ mod tests {
         };
         let generic = engine_error_response(timeout().into(), false, "Failed");
         assert_eq!(generic.0, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(generic.1.message, "Internal server error");
+        assert_eq!(generic.1.message, "runtime_lora_resolve_timeout");
         let unary = engine_error_response(timeout().into(), true, "Failed");
         assert_eq!(unary.0, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(unary.1.message, "runtime_lora_resolve_timeout");
@@ -9582,12 +9934,21 @@ mod tests {
 
         for (status, message, expected) in [
             (422, "invalid_lora_adapter", "invalid_lora_adapter"),
+            (400, "invalid_lora_model_id", "invalid_lora_model_id"),
+            (400, "unsupported_lora_scheme", "unsupported_lora_scheme"),
             (
                 422,
                 "invalid_lora_adapter token=secret",
                 "Unprocessable Entity",
             ),
             (400, "invalid_lora_adapter", "Bad Request"),
+            (
+                422,
+                "invalid_lora_model_id token=secret",
+                "Unprocessable Entity",
+            ),
+            (404, "unsupported_lora_scheme", "Not Found"),
+            (400, "unsupported_lora_scheme token=secret", "Bad Request"),
         ] {
             let direct = ErrorMessage::from_backend_http_error(HttpError {
                 code: status,
@@ -9625,7 +9986,7 @@ mod tests {
     fn backend_resolver_timeout_keeps_sanitized_gateway_status() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 
-        let message = "private timeout at /srv/provider.py token=secret";
+        let message = "runtime_lora_resolve_timeout at /srv/provider.py token=secret";
         let unary = ErrorMessage::from_backend_http_error(HttpError {
             code: 504,
             message: message.to_string(),
@@ -9699,6 +10060,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn legacy_python_worker_client_status_envelopes_are_supported() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 
@@ -9735,6 +10097,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unavailable_error_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -9764,6 +10127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn response_timeout_from_anyhow_preserves_terminal_outcome() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 
@@ -9934,6 +10298,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn lifecycle_detached_task_classifies_its_error() {
         use futures::FutureExt;
         use tracing::instrument::WithSubscriber;
@@ -9980,6 +10345,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn lifecycle_handler_disconnect_precedes_detached_timeout() {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::prelude::*;
@@ -10125,6 +10491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn caller_deadline_maps_to_http_429_without_overload_accounting() {
         use dynamo_runtime::error::{DynamoError, ErrorType as DynamoErrorType};
 
@@ -10145,6 +10512,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn queue_rejection_maps_to_structured_http_529() {
         use dynamo_admission::host::{QueueLimitKind, QueueRejection};
 
@@ -10265,6 +10633,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_nested_invalid_argument_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -10303,6 +10672,102 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn received_backend_messages_preserve_legacy_http_status_selection() {
+        use dynamo_runtime::error::{DynamoError, UpstreamError};
+        for code in [400, 415, 418, 422] {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic(
+                    serde_json::json!({"message": "engine explanation", "code": code}).to_string(),
+                )
+                .upstream_error(
+                    UpstreamError::new("engine explanation")
+                        .error_type("dynamo.http.HttpError")
+                        .http_status(code),
+                )
+                .build();
+            let response = ErrorMessage::from_anyhow(error.clone().into(), BACKUP_ERROR_MESSAGE);
+            assert_eq!(response.0, StatusCode::BAD_REQUEST);
+            assert_eq!(response.1.message, "engine explanation");
+            let mut event = Annotated::<String>::from_error(String::new());
+            event.error = Some(error);
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0.as_u16(), code);
+            assert_eq!(response.1.message, "engine explanation");
+        }
+        let error = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .diagnostic(serde_json::json!({"message": "x".repeat(8192), "code": 422}).to_string())
+            .upstream_error(
+                UpstreamError::new("x".repeat(8192))
+                    .family("http")
+                    .code("422")
+                    .http_status(422),
+            )
+            .build();
+        let response = ErrorMessage::from_anyhow(error.clone().into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert_eq!(response.1.message.len(), 4096);
+        let mut event = Annotated::<String>::from_error(String::new());
+        event.error = Some(error);
+        let response =
+            backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert_eq!(response.1.message.len(), 4096);
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn backend_masking_strips_details_and_malformed_causes() {
+        use dynamo_runtime::error::{DynamoError, PublicDetails, UpstreamError};
+        let error = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .upstream_error(UpstreamError::new("PRIVATE_FETCH_HOST").family("media_fetch"))
+            .public_details(PublicDetails::ContextLength {
+                limit: 10,
+                actual: Some(20),
+                prompt_tokens: None,
+            })
+            .build();
+        let response = ErrorMessage::from_anyhow(error.clone().into(), BACKUP_ERROR_MESSAGE);
+        let body = serde_json::to_value(&response.1.0).unwrap();
+        assert_eq!(body["message"], "Invalid request");
+        assert!(body.get("details").is_none());
+        assert!(response.1.context_length_details().is_none());
+        assert!(!body.to_string().contains("PRIVATE_FETCH_HOST"));
+        let invalid: DynamoError = serde_json::from_value(serde_json::json!({
+            "class": "InvalidRequest", "reason": "request.rate_limited", "caused_by": error,
+        }))
+        .unwrap();
+        let response = ErrorMessage::from_anyhow(invalid.into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.1.message, "Internal server error");
+        assert!(response.1.details.is_none());
+
+        let error = DynamoError::builder()
+            .error_type(dynamo_runtime::error::ErrorType::CannotConnect)
+            .cause(
+                DynamoError::builder()
+                    .class(ErrorClass::InvalidRequest)
+                    .upstream_error(UpstreamError::new("PRIVATE_INNER_EXPLANATION"))
+                    .build(),
+            )
+            .build();
+        let response = ErrorMessage::from_anyhow(error.into(), BACKUP_ERROR_MESSAGE);
+        // Canonical status still comes from the inner request rejection, but
+        // disclosure must see the outer transport failure too.
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert!(
+            !serde_json::to_string(&response.1.0)
+                .unwrap()
+                .contains("PRIVATE_INNER_EXPLANATION")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_invalid_argument_exposes_client_safe_details() {
         const DIAGNOSTIC: &str = "request.messages must not be empty";
         let response =
@@ -10316,6 +10781,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_public_message_hides_private_diagnostic() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(ErrorClass::InvalidRequest)
@@ -10332,6 +10798,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_rejection_renders_limit_and_actual() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -10416,6 +10883,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_prompt_at_limit_reports_no_room_for_output() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -10439,6 +10907,7 @@ mod tests {
     /// For a combined budget, `actual` includes the requested output, so the
     /// count attributed to the messages must be the prompt count.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_prompt_overflow_reports_prompt_tokens() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -10463,6 +10932,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_without_actual_falls_back_to_class_message() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -10480,6 +10950,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unsupported_video_public_message_reaches_the_http_body() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::UnsupportedMedia)
@@ -10494,6 +10965,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unsupported_media_without_public_message_uses_catalog_text() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::UnsupportedMedia)
@@ -10527,6 +10999,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_backend_invalid_argument_surfaces_as_400() {
         // `Backend(InvalidArgument)` is what `py_err_to_dynamo` produces
         // for Python `ValueError` / `TypeError` raised inside an engine's
@@ -10629,6 +11102,7 @@ mod tests {
     /// A worker that refuses a request before the response stream opens must
     /// reach the client as 400, not 500.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_surfaces_as_400() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -10654,6 +11128,7 @@ mod tests {
     /// The semantic class remains authoritative: the renderer does not parse that text
     /// for either the client message or status.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_does_not_parse_python_error_envelope() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -10695,6 +11170,7 @@ mod tests {
     /// A cancellation-looking code in diagnostic text cannot override an InvalidRequest
     /// class or expose the diagnostic payload.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_ignores_envelope_cancellation_status() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -10734,6 +11210,7 @@ mod tests {
     /// Failure metrics follow the semantic class, not a status-like value embedded in
     /// diagnostic text.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_classifies_metrics_from_the_semantic_class() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -10772,6 +11249,7 @@ mod tests {
     /// A transport wrapper and its typed backend cause both use semantic classes.
     /// EngineShutdown and the untyped CannotConnect wrapper normalize to Unavailable.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_connect_failure_uses_semantic_class() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -10817,6 +11295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_cancelled_error_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -11676,6 +12155,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn non_streaming_aggregation_late_unavailable_surfaces_as_503() {
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use dynamo_runtime::error::DynamoError;
@@ -11741,6 +12221,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_error_event() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11773,6 +12254,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_typed_invalid_argument() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
@@ -11829,6 +12311,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn wire_roundtripped_transport_subtypes_keep_semantic_status() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
@@ -11891,6 +12374,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_preserves_timeout_outcome() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
@@ -11987,6 +12471,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_completion_backend_invalid_argument_surfaces_as_400() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
@@ -12021,6 +12506,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_batch_completion_checks_every_stream_for_backend_errors() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
@@ -12066,6 +12552,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_json_error_and_code() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12097,6 +12584,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_non_client_error_code() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12128,6 +12616,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_503_preserves_status() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12166,6 +12655,7 @@ mod tests {
     /// The status codes here mirror `test_from_http_error_*` above, which is the
     /// point: the two lists must not drift apart again.
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_matches_unary_triage() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12208,6 +12698,7 @@ mod tests {
     /// The configured overload status keeps its meaning on the streaming path,
     /// and reports as an overload rather than by its registered reason.
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_preserves_overload_status() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12259,6 +12750,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_499_sanitizes_cancellation() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12289,6 +12781,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_skips_leading_annotation_frames() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12549,6 +13042,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
@@ -12608,6 +13102,7 @@ mod tests {
     /// loses the request-id frame silently, behind an HTTP 200 that still
     /// looks healthy.
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::StreamExt;
@@ -12794,6 +13289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_normal_event() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
@@ -12840,6 +13336,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_empty_stream() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
@@ -12859,6 +13356,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_comment_but_no_event_type() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -13137,6 +13635,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_extract_error_type_from_response_validation() {
         let response = ErrorMessage::from_http_error(
             ErrorClass::InvalidRequest,
@@ -13241,6 +13740,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_extract_error_type_from_response_internal() {
         let response = ErrorMessage::internal_server_error("Something went wrong");
         assert_eq!(
@@ -13257,6 +13757,7 @@ mod tests {
     /// genuine internal error reported and counted as "Overloaded", though it
     /// has nothing to do with load shedding.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_internal_server_error_ignores_configured_overload() {
         let plain = ErrorMessage::internal_server_error("boom");
         assert_eq!(plain.1.error_type, "Internal Server Error");

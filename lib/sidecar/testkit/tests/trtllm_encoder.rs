@@ -210,6 +210,43 @@ async fn encode_uses_unary_rpc_and_consumer_forwards_opaque_reference() {
     encoder_fixture.shutdown().await;
 }
 
+#[tokio::test]
+async fn encoder_fetch_error_keeps_private_media_provenance() {
+    for (message, family) in [
+        (
+            "media[0].url could not be loaded: Could not resolve hostname 'PRIVATE_MEDIA_HOST'",
+            Some("media_fetch"),
+        ),
+        ("unsupported media dimensions", None),
+    ] {
+        let (mut fixture, generate) = fixture(DisaggregationMode::Encode).await;
+        *fixture.encoder.encode_error.lock().unwrap() =
+            Some(tonic_v14::Status::invalid_argument(message));
+        let encoder = fixture.engine().await;
+        encoder.start(0).await.unwrap();
+        let outputs = collect(
+            &encoder,
+            image_request(),
+            GenerateContext::new(mock_context(), None),
+        )
+        .await;
+        assert_eq!(outputs.len(), 1);
+        let error = outputs[0].as_ref().unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        let upstream = error.upstream_error().unwrap();
+        assert_eq!(upstream.message(), message);
+        assert_eq!(upstream.family_name(), family);
+        assert_eq!(fixture.encoder.encode.received_count(), 1);
+        assert_eq!(fixture.encoder.release.received_count(), 0);
+        assert_eq!(generate.received_count(), 0);
+        encoder.cleanup().await.unwrap();
+        fixture.shutdown().await;
+    }
+}
+
 /// The EPD launcher cannot read `lib/backends`, so its preflight repeats the
 /// tested releases. A release the launcher accepts and the sidecar rejects
 /// would fail only after the engines have loaded the model.

@@ -21,7 +21,7 @@ use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream};
 use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
 };
-use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+use dynamo_backend_common::{BackendError, DynamoError, ErrorType, UpstreamError};
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
@@ -494,10 +494,18 @@ impl TrtllmClient {
         // unspecified status is protocol drift.
         match pb::AbortStatus::try_from(response.status) {
             Ok(pb::AbortStatus::Aborted) | Ok(pb::AbortStatus::AlreadyFinished) => Ok(()),
-            _ => Err(protocol_error(format!(
-                "TensorRT-LLM returned an unexpected abort status: {}",
-                response.message
-            ))),
+            _ => {
+                let mut error = protocol_error(format!(
+                    "TensorRT-LLM returned an unexpected abort status: {}",
+                    response.message
+                ));
+                error.upstream_error = Some(Box::new(
+                    UpstreamError::new(response.message)
+                        .error_type("openengine.v1.AbortResponse")
+                        .code(response.status.to_string()),
+                ));
+                Err(error)
+            }
         }
     }
 }
@@ -506,9 +514,16 @@ impl TrtllmClient {
 // window. Keep this classification local: inference RPC retry policy is separate.
 fn metadata_status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
     if status.code() == tonic::Code::ResourceExhausted {
+        let mut upstream = UpstreamError::new(status.message())
+            .error_type("grpc.Status")
+            .code(format!("{:?}", status.code()));
+        if std::error::Error::source(&status).is_some() {
+            upstream = upstream.family("transport");
+        }
         DynamoError::builder()
             .error_type(ErrorType::WorkerOverloaded)
             .message(format!("{rpc}: {} ({:?})", status.message(), status.code()))
+            .upstream_error(upstream)
             .build()
     } else {
         status_to_dynamo(rpc, status)

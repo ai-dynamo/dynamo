@@ -514,7 +514,9 @@ def test_vllm_chat_processor_keeps_worker_error_raised_at_handler_entry(
 
     overloaded = post(ENTRY_OVERLOAD_MARKER)
     assert overloaded.status_code == 529, overloaded.text
-    assert "overloaded at handler entry" not in overloaded.text
+    assert (
+        overloaded.json()["error"]["message"] == "overloaded at handler entry"
+    ), overloaded.text
 
 
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)

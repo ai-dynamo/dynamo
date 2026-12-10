@@ -12,6 +12,7 @@ use crate::error::invalid_argument;
 
 mod endpoint;
 mod json;
+pub mod media_error;
 mod packed_ids;
 mod pool;
 mod prompt_codec;

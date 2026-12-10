@@ -16,7 +16,7 @@
 //! return Err(backend_error(BackendError::Unknown, "engine returned no output"));
 //! ```
 
-pub use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
+pub use dynamo_runtime::error::{BackendError, DynamoError, ErrorType, UpstreamError};
 
 /// A [`DynamoError`] for an engine-originated failure of `kind`.
 pub fn backend_error(kind: BackendError, message: impl Into<String>) -> DynamoError {

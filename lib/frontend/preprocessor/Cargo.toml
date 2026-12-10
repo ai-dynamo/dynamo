@@ -46,6 +46,7 @@ harness = false
 required-features = ["media-ffmpeg"]
 
 [dependencies]
+dynamo-error = { workspace = true, features = ["http"] }
 # repo
 dynamo-frontend-protocols = { workspace = true }
 dynamo-kv-events = { workspace = true }
@@ -119,7 +120,6 @@ dynamo-multimodal = { version = "=0.2.36", default-features = false, optional = 
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }
-dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-kv-indexer = { workspace = true }
 dynamo-router-protocol = { workspace = true }
