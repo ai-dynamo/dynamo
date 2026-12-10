@@ -25,7 +25,7 @@ A third trait is experimental and has no compatibility guarantee:
   of its own, so the frontend's router mode applies, and discovery rejects an
   action card under any mode except round-robin, random, and least-loaded: a
   frontend that hosts one must refuse the other modes at startup. `dynamo.frontend`
-  does so by name, for `policy-scheduler` only; it does not check an engine
+  does so by name, for `policy-scheduler` only; it does not check another engine
   plugin's action engine (step 2 of
   [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
 
