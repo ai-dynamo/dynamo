@@ -1337,7 +1337,7 @@ or `on`, case-insensitive.
 </ParamField>
 
 <ParamField path="DYN_KIMI_K3_TOOL_CALL_STREAMING" type="boolean" default="false">
-  Streams native Kimi K3 tool-call fragments as they arrive, before the parser confirms the call is complete. This can expose a partial call that is later abandoned. Because emitted fragments cannot be retracted, a retry may appear beside the abandoned call and the final `finish_reason` can vary with chunk boundaries. With `parallel_tool_calls: false`, the retry can be dropped; requests using `allowed_tools` can reject the provisional call. Leave unset for the default behavior, which buffers each call until completion and drops abandoned calls. Accepts `1`, `true`, `on`, or `yes` to enable; values are trimmed and case-insensitive.
+  Streams native Kimi K3 tool-call fragments as they arrive, before the parser confirms the call is complete. This can expose a partial call that is later abandoned. Because emitted fragments cannot be retracted, a retry may appear beside the abandoned call and the final `finish_reason` can vary with chunk boundaries. With `parallel_tool_calls: false`, the retry can be dropped; requests using `allowed_tools` can reject the provisional call. Leave unset for the default behavior: with parser v2, each call is buffered until it's complete and abandoned calls are dropped. While this option is off, Kimi K3 streams get a 15-second SSE heartbeat even when `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` is unset, so a long buffered call doesn't hit a proxy idle timeout. Accepts `1`, `true`, `on`, or `yes` to enable; values are trimmed and case-insensitive.
 </ParamField>
 
 ### NUL characters in tool output
