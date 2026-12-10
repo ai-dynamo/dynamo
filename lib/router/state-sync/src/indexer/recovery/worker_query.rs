@@ -2805,6 +2805,10 @@ mod tests {
     #[tokio::test]
     async fn retained_gap_replays_without_reset() {
         assert_gap_recovery(16, false).await;
+    }
+
+    #[tokio::test]
+    async fn expired_gap_uses_server_selected_snapshot() {
         assert_gap_recovery(2, true).await;
     }
 

@@ -1322,8 +1322,6 @@ mod tests {
         assert!(!read.on_trust);
     }
 
-    /// A failed read or write is recorded, so lists stay `Estimated` for a
-    /// lease after reads recover.
     #[tokio::test]
     async fn an_unreachable_table_is_unavailable() {
         let store = unreachable_store();
