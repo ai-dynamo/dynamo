@@ -22,7 +22,7 @@ AIConfigurator was renamed AISimulate (AISim) in Dynamo v1.5.0. It now ships as 
 | **What you get** | Simulated runs of a whole Dynamo deployment, including the router and Planner, and a DGD for the configuration you pick | Configuration search and engine timing models for any serving stack |
 | **Interface** | DynoSim runs, sweeps, and the mocker engine; output as worker flags or a `DynamoGraphDeployment` | The `aisim` Python package: the `aisimulate` command, and `aiconfigurator` for sizing |
 | **What else you need** | A Dynamo install; no GPUs for simulation | Python |
-| **Start here** | [DynoSim Overview](../../../../cli/operations/simulation-with-dynosim/overview.md) | [AISim](../../modular-components/ai-simulate-experimental/overview.md) |
+| **Start here** | [DynoSim Overview](../../../../local/operations/simulation-with-dynosim/overview.md) | [AISim](../../modular-components/ai-simulate-experimental/overview.md) |
 
 For how simulation fits with the other components, see [How Components Connect](../system-architecture/how-components-connect.md).
 
@@ -37,12 +37,12 @@ For how simulation fits with the other components, see [How Components Connect](
 
 ## In This Section
 
-- [DynoSim Overview](../../../../cli/operations/simulation-with-dynosim/overview.md): simulate Dynamo deployment choices before spending GPU time.
-- [Run a DynoSim Simulation](../../../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx): replay a trace against a simulated deployment.
+- [DynoSim Overview](../../../../local/operations/simulation-with-dynosim/overview.md): simulate Dynamo deployment choices before spending GPU time.
+- [Run a DynoSim Simulation](../../../../local/operations/simulation-with-dynosim/dynosim-replay.mdx): replay a trace against a simulated deployment.
 - [DynoSim Architecture](dynosim-architecture.md): how the replay harness composes simulated engines, routing, and Planner behavior.
-- [Simulation Model](../../../../cli/operations/simulation-with-dynosim/simulation-model.md): what DynoSim models and how.
-- [Sweep DynoSim Configurations](../../../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx): compare many configurations in one run.
-- [Simulate a Local Deployment](../../../../cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx) and [Simulate a Kubernetes Deployment](../../../../kubernetes/operations/simulation-with-dynosim/mocker-live-simulation.mdx): run Dynamo's real components against Mocker engines.
+- [Simulation Model](../../../../local/operations/simulation-with-dynosim/simulation-model.md): what DynoSim models and how.
+- [Sweep DynoSim Configurations](../../../../local/operations/simulation-with-dynosim/dynosim-sweeps.mdx): compare many configurations in one run.
+- [Simulate a Local Deployment](../../../../local/operations/simulation-with-dynosim/mocker-live-simulation.mdx) and [Simulate a Kubernetes Deployment](../../../../kubernetes/operations/simulation-with-dynosim/mocker-live-simulation.mdx): run Dynamo's real components against Mocker engines.
 - [AISim](../../modular-components/ai-simulate-experimental/overview.md): backend-neutral simulation and configuration search.
 
 ## Related Topics

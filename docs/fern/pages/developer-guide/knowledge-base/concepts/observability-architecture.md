@@ -112,8 +112,8 @@ required.
 ## Related Documentation
 
 - [Observability Overview](observability/overview.mdx)
-- [Observe a Local Deployment](../../../cli/operations/observability.mdx)
-- [Observe a Local Deployment](../../../cli/operations/observability.mdx#check-deployment-health)
+- [Observe a Local Deployment](../../../local/operations/observability.mdx)
+- [Observe a Local Deployment](../../../local/operations/observability.mdx#check-deployment-health)
 - [Local Observability Stack Reference](../../../reference/observability/local-stack.mdx)
 - [Health Check Reference](../../../reference/observability/health-checks.mdx)
 - [Logging Reference](../../../reference/observability/logging.mdx)

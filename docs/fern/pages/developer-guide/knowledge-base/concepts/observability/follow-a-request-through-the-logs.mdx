@@ -5,7 +5,7 @@ title: Follow a Request Through the Logs
 subtitle: Find one request in the frontend's log, learn which worker served it, and find it in that worker's log
 ---
 
-Every request leaves a line in the frontend's log when it arrives and another when it completes, and a matching pair in the log of the worker that served it. This page shows how to find those lines for one request, with `grep` or `kubectl logs` and no log backend. If you export traces and logs to Tempo and Loki, search by the same request ID there instead; see [Inspect Traces and Exported Logs](../../../../cli/operations/observability.mdx#inspect-traces-and-exported-logs).
+Every request leaves a line in the frontend's log when it arrives and another when it completes, and a matching pair in the log of the worker that served it. This page shows how to find those lines for one request, with `grep` or `kubectl logs` and no log backend. If you export traces and logs to Tempo and Loki, search by the same request ID there instead; see [Inspect Traces and Exported Logs](../../../../local/operations/observability.mdx#inspect-traces-and-exported-logs).
 
 ## Where Each Component Writes Its Log
 

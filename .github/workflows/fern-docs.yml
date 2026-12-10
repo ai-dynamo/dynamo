@@ -474,7 +474,7 @@ jobs:
 
       - name: Transform paths in dev.yml for docs-website layout
         run: |
-          # In the source repo, index.yml uses paths under pages/ (for example, pages/cli/getting-started/quickstart.mdx).
+          # In the source repo, index.yml uses paths under pages/ (for example, pages/local/getting-started/quickstart.mdx).
           # On docs-website, fern/versions/dev.yml needs ../pages-dev/ prefix for content
           # and ../ prefix for the legacy Digest compatibility tree.
           #
@@ -977,9 +977,15 @@ jobs:
         # pinned, so this substitutes version-pinned commands and strips the
         # <InstallSelector /> import from the tagged page. The script no-ops if
         # the marker is absent (older snapshots). Runs before callout conversion.
+        # Tags cut before the Local guide moved from pages/cli/ to pages/local/
+        # keep the Quickstart under cli/; the script no-ops on a missing file, so
+        # pick whichever path the snapshot has.
         run: |
+          SNAPSHOT="docs-checkout/fern/pages-${{ steps.version.outputs.tag }}"
+          QUICKSTART="$SNAPSHOT/local/getting-started/quickstart.mdx"
+          [ -f "$QUICKSTART" ] || QUICKSTART="$SNAPSHOT/cli/getting-started/quickstart.mdx"
           python3 source-checkout/.github/scripts/freeze_install_selector.py \
-            "docs-checkout/fern/pages-${{ steps.version.outputs.tag }}/cli/getting-started/quickstart.mdx" \
+            "$QUICKSTART" \
             "${{ steps.version.outputs.version }}"
 
       - name: Update GitHub links to version tag

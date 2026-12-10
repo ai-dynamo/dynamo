@@ -367,16 +367,16 @@ can list pages from several directories. Pick the directory for a new page from 
 | Tab (nav key) | Holds | Directories for new pages |
 |---|---|---|
 | Home (`home`) | The landing page. Don't add pages here | `pages/home/` |
-| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature; a **Kubernetes** section and a **Local** section, with a toggle between them, plus Compatibility and Agent Skills | `pages/kubernetes/`, `pages/cli/` |
+| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature; a **Kubernetes** section and a **Local** section, with a toggle between them, plus Compatibility and Agent Skills | `pages/kubernetes/`, `pages/local/` |
 | Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `pages/recipes/` |
 | Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `pages/use-cases/` |
 | Architecture (`architecture`) | How each part works, and how to configure, verify, troubleshoot, and extend it | `pages/developer-guide/` |
-| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure; also building and testing Dynamo | `pages/kubernetes/operations/`, `pages/kubernetes/fault-tolerance/`, `pages/cli/operations/`, `pages/operations/` |
+| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure; also building and testing Dynamo | `pages/kubernetes/operations/`, `pages/kubernetes/fault-tolerance/`, `pages/local/operations/`, `pages/operations/` |
 | Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `pages/reference/` |
 | Blog (`blog`) | Dated posts under a year directory | `pages/blog/` |
 | Community (`community`) | Contributing, governance, community process | `pages/community/` |
 
-**`kubernetes/` and `cli/` are parallel guides for two different readers, not a topic hierarchy.**
+**`kubernetes/` and `local/` are parallel guides for two different readers, not a topic hierarchy.**
 They are the Kubernetes and Local sections of the Deployment tab and share most section names
 (Getting Started, Installation, Model Deployment, and Performance Optimization with KV-Aware Routing,
 Disaggregated Serving and KV Cache Offloading; Kubernetes adds Cloud Platforms, Auto Deployment and
@@ -386,7 +386,7 @@ frontmatter (see that file's header comment); add the import to any new Deployme
 Compatibility and Agent Skills sit in Kubernetes' Getting Started, with `link` entries for them in
 Local's. Their `operations/` and `fault-tolerance/` pages are listed in the Operations tab. Place a feature page by the surface its instructions target: manifests, Helm, CRDs,
 operator behavior, or `kubectl` → `kubernetes/`; `dynamo` / `python3 -m dynamo.*` commands, local
-processes, env vars → `cli/`. If it genuinely covers both, write **two pages**, one per tab, each
+processes, env vars → `local/`. If it genuinely covers both, write **two pages**, one per tab, each
 complete for its reader — never one page that branches on deployment surface halfway through. If it's
 the contract itself, independent of how it's launched, it belongs in `reference/`.
 
@@ -403,7 +403,7 @@ reasoning from section names. Fuller placement guidance lives in
   English. Links to translated siblings stay relative within the locale mirror; links to untranslated
   pages point back into the base tree — count `../` as **3** (`pages` → `zh-CN` → `translations`,
   landing at `docs/fern/`) plus one per directory level of the page under `pages/`, then append
-  `pages/<path>`. So `cli/getting-started/quickstart.mdx` uses five:
+  `pages/<path>`. So `local/getting-started/quickstart.mdx` uses five:
   `../../../../../pages/reference/general/release-artifacts.mdx`. That keeps the repo link checker
   and GitHub browsing valid; the sync workflow rewrites them to site URLs at publish via
   `docs/fern/scripts/resolve_translation_links.py`. Image refs are **not** copied into the mirror —
@@ -480,7 +480,7 @@ git commit -s -m "docs: <add|update|move|remove> <page-title>"
 | `fern check` YAML error | Check 2-space indent; `- page:` must sit under a section's `contents:` |
 | Missing/orphaned file | `path:` in `index.yml` must match the actual file location, and is relative to `docs/fern/` (starts with `pages/`) |
 | Broken links in CI | `grep -rn "<filename>" docs/` and fix stale references |
-| Page landed in the wrong guide | Kubernetes-surface instructions belong in `pages/kubernetes/`, CLI-surface in `pages/cli/`; `git mv` and add a dev-scoped redirect |
+| Page landed in the wrong guide | Kubernetes-surface instructions belong in `pages/kubernetes/`, CLI-surface in `pages/local/`; `git mv` and add a dev-scoped redirect |
 | `sync_site_css.py` pre-commit failure | Ran after a `main.css` edit — `python3 docs/fern/scripts/sync_site_css.py` and stage the result |
 | 404 after a move/rename | Add a **dev-scoped** `docs/fern/docs.yml` redirect (`/dynamo/dev/<old>` → `/dynamo/dev/<new>`); don't redirect `latest`/unversioned (those serve the frozen newest release) |
 | MDX parse error | Replace `<https://...>` with `[text](https://...)`; escape stray `<`/`>`; blank line after `<div ...>` and before `</div>`, code fences at column 0 |

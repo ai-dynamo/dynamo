@@ -22,11 +22,11 @@ directory for a new page, then add it to the tab's section in `docs/fern/index.y
 | Tab (nav key) | Holds | Directories for new pages |
 |---|---|---|
 | Home (`home`) | The landing page. Do not add pages here. | `home/` |
-| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature. Two variants: **Kubernetes** and **Local**. | `kubernetes/` (Kubernetes variant), `cli/` (Local variant) |
+| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature. Two variants: **Kubernetes** and **Local**. | `kubernetes/` (Kubernetes variant), `local/` (Local variant) |
 | Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `recipes/` |
 | Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `use-cases/` |
 | Architecture (`architecture`) | How each part of Dynamo works, how to configure, verify, troubleshoot, and extend it, and design documents | `developer-guide/` (mostly `developer-guide/knowledge-base/`) |
-| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `kubernetes/operations/`, `kubernetes/fault-tolerance/`, `cli/operations/`, `operations/` |
+| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `kubernetes/operations/`, `kubernetes/fault-tolerance/`, `local/operations/`, `operations/` |
 | Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `reference/`, `enterprise/` |
 | Blog (`blog`) | Dated posts under a year directory | `blog/` |
 | Community & Contributing (`community`) | Contributing, governance, community process, agent skills | `community/`, `agent-skills/` |
@@ -37,7 +37,7 @@ pages appear in Operations). Leave them where they are; their URLs come from the
 
 ## The Kubernetes / Local split
 
-`kubernetes/` and `cli/` are **parallel guides for two different readers**, not a topic hierarchy.
+`kubernetes/` and `local/` are **parallel guides for two different readers**, not a topic hierarchy.
 They are the Kubernetes and Local variants of the Deployment tab.
 They share most section names:
 
@@ -53,7 +53,7 @@ cli/         getting-started  installation  model-deployment  kv-aware-routing
 A feature page belongs to the surface its instructions target:
 
 - Manifests, Helm, CRDs, operator behavior, or `kubectl` → `kubernetes/`.
-- `dynamo` / `python3 -m dynamo.*` commands, local processes, env vars → `cli/`.
+- `dynamo` / `python3 -m dynamo.*` commands, local processes, env vars → `local/`.
 - Both, in substance → **two pages**, one per tab, each complete for its reader. Do not write one
   page that branches on deployment surface halfway through, and do not cross-link a CLI reader into
   the Kubernetes tab for a step they need.
@@ -74,9 +74,9 @@ Work down this list and stop at the first match:
    how it works, or how to configure, verify, troubleshoot, or extend it? → `developer-guide/`,
    listed in that part's section of the Architecture tab.
 7. Does it run against a deployment that already exists (observe, recover, tune, secure)? →
-   `kubernetes/operations/`, `kubernetes/fault-tolerance/`, or `cli/operations/`, listed in
+   `kubernetes/operations/`, `kubernetes/fault-tolerance/`, or `local/operations/`, listed in
    Operations.
-8. Otherwise it installs Dynamo or deploys a model or feature → `kubernetes/` or `cli/` per the
+8. Otherwise it installs Dynamo or deploys a model or feature → `kubernetes/` or `local/` per the
    split above, listed in the matching Deployment variant.
 
 Then place the file next to the **nearest existing page on the same topic** within that tab, and

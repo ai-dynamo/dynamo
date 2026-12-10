@@ -7,7 +7,7 @@ subtitle: Load Prometheus alerting rules that catch an unservable model, failing
 
 Load a set of Prometheus alerting rules that fire when a Dynamo deployment stops serving a model, fails requests, sheds load, or misses a latency target. The rules use only Dynamo's own metrics, so they work with every engine. This page loads them into the Prometheus that the Kubernetes or local observability stack installs, then tests one.
 
-Prerequisites: Prometheus already scrapes the frontend and the workers. On Kubernetes, install the stack from [Observability](../../../../kubernetes/installation/observability.md); locally, from [Install Observability](../../../../cli/installation/observability.mdx).
+Prerequisites: Prometheus already scrapes the frontend and the workers. On Kubernetes, install the stack from [Observability](../../../../kubernetes/installation/observability.md); locally, from [Install Observability](../../../../local/installation/observability.mdx).
 
 ## What the Rules Cover
 

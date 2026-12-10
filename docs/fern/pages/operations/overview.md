@@ -12,8 +12,8 @@ This tab is for a deployment that already serves traffic: watch it, keep it serv
 | Page | Use it to |
 | --- | --- |
 | [Observability on Kubernetes](../kubernetes/operations/observability.mdx) | View metrics, configure logs and traces, and check health on a Kubernetes deployment. |
-| [Observability on a Local Deployment](../cli/operations/observability.mdx) | Inspect metrics, traces, logs, and process health on one machine. |
-| [Set Up a Local Observability Stack](../cli/installation/observability.mdx) | Run Prometheus, Grafana, Tempo, and Loki locally with Docker Compose. |
+| [Observability on a Local Deployment](../local/operations/observability.mdx) | Inspect metrics, traces, logs, and process health on one machine. |
+| [Set Up a Local Observability Stack](../local/installation/observability.mdx) | Run Prometheus, Grafana, Tempo, and Loki locally with Docker Compose. |
 | [Local Stack](../reference/observability/local-stack.mdx) | Look up the services, ports, and configuration files of the local stack. |
 | [Health Checks](../reference/observability/health-checks.mdx) | Look up health endpoints, status codes, and active checks. |
 | [Logging](../reference/observability/logging.mdx) | Look up log formats, levels, and correlation fields. |
@@ -34,7 +34,7 @@ To install the Kubernetes monitoring stack, see [Install the Observability Stack
 | --- | --- |
 | [Performance Tuning](../kubernetes/operations/performance-tuning.md) | Measure a deployed configuration and tune what is left for your workload. |
 | [Benchmark on Kubernetes with AIPerf](../kubernetes/operations/benchmarking-with-aiperf.mdx) | Measure latency and throughput through a DynamoGraphDeployment frontend. |
-| [Benchmark a Local Deployment with AIPerf](../cli/operations/benchmarking-with-aiperf.mdx) | Measure latency and throughput through a local frontend. |
+| [Benchmark a Local Deployment with AIPerf](../local/operations/benchmarking-with-aiperf.mdx) | Measure latency and throughput through a local frontend. |
 | [Planner Live Retune](../kubernetes/auto-deployment/planner-live-retune.md) | Let the Planner retune the router and its own scaling from recorded traffic. |
 
 ## Security

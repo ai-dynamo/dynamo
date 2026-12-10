@@ -428,10 +428,10 @@ For development and testing purposes, Dynamo provides DynoSim and the [mocker ba
 - **Benchmarking framework validation** to ensure your setup works before using real backends
 
 The Mocker engine models backend behavior without running inference. Use
-[DynoSim Runs](../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx) for one offline
+[DynoSim Runs](../../local/operations/simulation-with-dynosim/dynosim-replay.mdx) for one offline
 workload/configuration trial and
-[DynoSim Sweeps](../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx) to search candidate
-configurations. Use [Mocker Live Simulation](../../cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx)
+[DynoSim Sweeps](../../local/operations/simulation-with-dynosim/dynosim-sweeps.mdx) to search candidate
+configurations. Use [Mocker Live Simulation](../../local/operations/simulation-with-dynosim/mocker-live-simulation.mdx)
 to launch live simulated workers through the Dynamo runtime. The former public Replay online CLI
 remains unavailable, although the Python replay SDK retains online mode.
 

@@ -12,7 +12,7 @@ cores. See [DynoSim Architecture](../../../concepts/simulation/dynosim-architect
 component-level design.
 
 For offline usage, see
-[Run a DynoSim Simulation](../../../../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx).
+[Run a DynoSim Simulation](../../../../../local/operations/simulation-with-dynosim/dynosim-replay.mdx).
 For live workers, see the
 [Mocker CLI Reference](../../../../../reference/components/mocker-cli-reference.mdx).
 
@@ -144,6 +144,6 @@ The following features are not yet supported by the mocker:
 | Document | Description |
 |----------|-------------|
 | [Simulate a Kubernetes Deployment](../../../../../kubernetes/operations/simulation-with-dynosim/mocker-live-simulation.mdx) | Deploy live Mocker workers on Kubernetes |
-| [Simulate a Local Deployment](../../../../../cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx) | Run live Mocker workers from the command line |
+| [Simulate a Local Deployment](../../../../../local/operations/simulation-with-dynosim/mocker-live-simulation.mdx) | Run live Mocker workers from the command line |
 | [Mocker CLI Reference](../../../../../reference/components/mocker-cli-reference.mdx) | Configure and launch live Mocker workers |
-| [Run a DynoSim Simulation](../../../../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx) | Predict one workload against a simulated configuration with `aisimulate predict --stack dynamo` |
+| [Run a DynoSim Simulation](../../../../../local/operations/simulation-with-dynosim/dynosim-replay.mdx) | Predict one workload against a simulated configuration with `aisimulate predict --stack dynamo` |

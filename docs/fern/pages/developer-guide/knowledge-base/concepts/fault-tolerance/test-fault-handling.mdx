@@ -5,7 +5,7 @@ title: Test Fault Handling
 subtitle: Kill a worker under load, stop one gracefully, and disconnect a client, then confirm what Dynamo did each time
 ---
 
-This page walks through the three failures a deployment sees most often: a worker that dies, a worker that is told to stop, and a client that goes away. For each one, you cause the failure on purpose and read the frontend and worker metrics that show how Dynamo handled it. Everything runs on one machine with CPU-only [Mocker](../../../../cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx) workers, so you can check the frontend's behavior before you spend GPU time.
+This page walks through the three failures a deployment sees most often: a worker that dies, a worker that is told to stop, and a client that goes away. For each one, you cause the failure on purpose and read the frontend and worker metrics that show how Dynamo handled it. Everything runs on one machine with CPU-only [Mocker](../../../../local/operations/simulation-with-dynosim/mocker-live-simulation.mdx) workers, so you can check the frontend's behavior before you spend GPU time.
 
 | Failure | Mechanism under test | Expected result |
 |---|---|---|
@@ -17,7 +17,7 @@ To configure these mechanisms in a Kubernetes deployment, see [Request Migration
 
 ## Prerequisites
 
-- Dynamo installed in a Python environment on Linux. See [Install Dynamo](../../../../cli/installation/install-dynamo.mdx).
+- Dynamo installed in a Python environment on Linux. See [Install Dynamo](../../../../local/installation/install-dynamo.mdx).
 - `curl`, and access to Hugging Face to download the `Qwen/Qwen3-0.6B` tokenizer.
 
 The commands use file-based discovery, so etcd and NATS are not needed. Run them from one shell in an empty directory; each process writes its log to a file there.

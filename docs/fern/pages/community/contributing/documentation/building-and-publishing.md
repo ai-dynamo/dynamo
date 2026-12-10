@@ -186,7 +186,7 @@ navigation:
   - section: Getting Started
     contents:
       - page: Quickstart
-        path: pages/cli/getting-started/quickstart.mdx
+        path: pages/local/getting-started/quickstart.mdx
       - page: Compatibility
         path: pages/reference/general/compatibility.mdx
 ```
@@ -196,8 +196,8 @@ be marked as `hidden: true` to make them accessible by URL but invisible in the
 sidebar.
 
 During sync to `docs-website`, the workflow copies `index.yml` to
-`fern/versions/dev.yml` and transforms paths (for example, `pages/cli/getting-started/X` →
-`../pages-dev/cli/getting-started/X`) to match the docs-website directory layout.
+`fern/versions/dev.yml` and transforms paths (for example, `pages/local/getting-started/X` →
+`../pages-dev/local/getting-started/X`) to match the docs-website directory layout.
 
 ---
 

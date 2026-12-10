@@ -7,7 +7,7 @@
  * The Deployment sidebar holds a Kubernetes section and a Local section. This
  * component adds a two-option toggle above them and shows only the chosen
  * section, so readers see both paths but follow one. The choice comes from the
- * URL (/kubernetes/ or /cli/); on pages shared by both paths (Compatibility,
+ * URL (/kubernetes/ or /local/); on pages shared by both paths (Compatibility,
  * Agent Skills) it is the last path the reader visited, defaulting to
  * Kubernetes. Those shared pages sit in Kubernetes' Getting Started (their
  * frontmatter slugs keep their URLs) and Local's Getting Started links to them. Clicking the other option opens the matching page in that path
@@ -34,7 +34,7 @@
  * readers who arrive from search. Hrefs are relative to the page, so they work
  * for every version and locale:
  *
- *   <DeploymentPathSwitch current="kubernetes" kubernetes="quickstart" local="../../cli/getting-started/quickstart" />
+ *   <DeploymentPathSwitch current="kubernetes" kubernetes="quickstart" local="../../local/getting-started/quickstart" />
  */
 "use client";
 
@@ -44,7 +44,7 @@ type Path = "kubernetes" | "local";
 
 const OPTIONS: { key: Path; slug: string; label: string; note: string }[] = [
   { key: "kubernetes", slug: "kubernetes", label: "Kubernetes", note: "Recommended" },
-  { key: "local", slug: "cli", label: "Local", note: "No Kubernetes" },
+  { key: "local", slug: "local", label: "Local", note: "No Kubernetes" },
 ];
 
 // Pages that exist under both paths at the same slug.
@@ -161,13 +161,15 @@ function sectionItem(root: Element, label: string, slug: string): HTMLElement | 
 }
 
 function renderSidebar(root: Element, items: Record<string, HTMLElement>) {
-  const m = window.location.pathname.match(/^(.*?\/)(kubernetes|cli)\/(.*?)\/?$/);
+  const m = window.location.pathname.match(/^(.*?\/)(kubernetes|local)\/(.*?)\/?$/);
   let active: string;
   if (m != null) {
     active = m[2];
     remember(active);
   } else {
-    active = recalled() === "cli" ? "cli" : "kubernetes";
+    // "cli" is the value stored before the Local section moved to /local/.
+    const last = recalled();
+    active = last === "local" || last === "cli" ? "local" : "kubernetes";
   }
   // Base URL (version and locale included) from the section's own links.
   const link = items.kubernetes.querySelector('a[href*="/kubernetes/"]');
@@ -215,7 +217,7 @@ function renderSidebar(root: Element, items: Record<string, HTMLElement>) {
   // Local's Getting Started lists Compatibility and Agent Skills as plain
   // links (the pages live under Kubernetes). index.yml can only give them a
   // fixed /dynamo/dev/ href, so point them at this version and language.
-  for (const a of Array.from(items.cli.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
+  for (const a of Array.from(items.local.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
     const href = a.getAttribute("href") ?? "";
     const shared = SHARED.find((p) => href.endsWith(`/${p}`));
     if (shared == null) continue;
@@ -229,11 +231,11 @@ function renderSidebar(root: Element, items: Record<string, HTMLElement>) {
   }
   // On a shared page Fern's breadcrumb names the section the page lives in
   // (Kubernetes); follow the reader's path instead.
-  if (m == null && active === "cli") {
+  if (m == null && active === "local") {
     for (const a of Array.from(document.querySelectorAll<HTMLAnchorElement>("a.fern-breadcrumb-item"))) {
       const href = a.getAttribute("href") ?? "";
       if (!href.includes("/kubernetes/")) continue;
-      a.setAttribute("href", href.replace("/kubernetes/", "/cli/"));
+      a.setAttribute("href", href.replace("/kubernetes/", "/local/"));
       if (a.textContent === "Kubernetes") a.textContent = "Local";
     }
   }
@@ -250,8 +252,8 @@ function sync() {
   }
   document.querySelectorAll("ul.fern-sidebar-group").forEach((root) => {
     const kubernetes = sectionItem(root, "Kubernetes", "kubernetes");
-    const cli = sectionItem(root, "Local", "cli");
-    if (kubernetes != null && cli != null) renderSidebar(root, { kubernetes, cli });
+    const local = sectionItem(root, "Local", "local");
+    if (kubernetes != null && local != null) renderSidebar(root, { kubernetes, local });
   });
 }
 

@@ -11,8 +11,8 @@ simulation offline. The former public Replay online CLI is unavailable, although
 SDK retains online mode. The separate `python3 -m dynamo.mocker` command launches live Mocker
 workers without replay orchestration.
 
-For task-oriented instructions, see [Run a DynoSim Simulation](../../../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx),
-[Sweep DynoSim Configurations](../../../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx), and
+For task-oriented instructions, see [Run a DynoSim Simulation](../../../../local/operations/simulation-with-dynosim/dynosim-replay.mdx),
+[Sweep DynoSim Configurations](../../../../local/operations/simulation-with-dynosim/dynosim-sweeps.mdx), and
 [Simulate Planner Decisions with AISimulate](../../modular-components/planner/aisimulate-planner-replay.mdx). For engine-core details, see
 [Mocker Engine Architecture](../../modular-components/backends/mocker/mocker-engine-architecture.md).
 

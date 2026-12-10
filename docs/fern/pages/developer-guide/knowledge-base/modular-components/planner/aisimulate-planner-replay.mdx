@@ -23,7 +23,7 @@ for the deployment described by its YAML input.
 </Note>
 
 For the general simulation workflow, see
-[Run a Simulation](../../../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx). For every
+[Run a Simulation](../../../../local/operations/simulation-with-dynosim/dynosim-replay.mdx). For every
 `aisimulate predict` option and configuration section, see the
 [replay CLI reference](../../../../reference/components/dynosim-replay-cli-reference.mdx). For how
 replay feeds the Planner its observations, see the
@@ -558,7 +558,7 @@ With `dynamo.replay.run_trace_replay`:
 ### Prepare a Dynamo Request Trace
 
 Retune replays windows of a Dynamo request trace (`dynamo.request.trace.v1`). Record one from a
-deployment with [request tracing](../../../../cli/operations/observability.mdx#capture-and-replay-requests);
+deployment with [request tracing](../../../../local/operations/observability.mdx#capture-and-replay-requests);
 the [record schema](../../../../reference/observability/request-traces.mdx#record-schema) describes
 its rows. To try retune without a deployment, convert the Mooncake trace that
 [Run the aggregated baseline](#run-the-aggregated-baseline) downloads. This script writes the first 20 minutes to `traces/toolagent-history.jsonl`, the predictor history in

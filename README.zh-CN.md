@@ -135,9 +135,9 @@ curl -s localhost:8000/v1/chat/completions -H "Content-Type: application/json" -
 uv pip install --prerelease=allow "ai-dynamo[sglang]"   # 或 [vllm]
 ```
 
-> **注意：** TensorRT-LLM 需要配合 `--extra-index-url https://pypi.nvidia.com` 使用 `pip`。TRT-LLM 专用说明请参阅[安装指南](docs/fern/pages/cli/installation/install-dynamo.mdx)。
+> **注意：** TensorRT-LLM 需要配合 `--extra-index-url https://pypi.nvidia.com` 使用 `pip`。TRT-LLM 专用说明请参阅[安装指南](docs/fern/pages/local/installation/install-dynamo.mdx)。
 
-然后按上面的方式启动 frontend 和一个 worker。系统依赖和后端专用说明请参阅[完整安装指南](docs/fern/pages/cli/installation/install-dynamo.mdx)。
+然后按上面的方式启动 frontend 和一个 worker。系统依赖和后端专用说明请参阅[完整安装指南](docs/fern/pages/local/installation/install-dynamo.mdx)。
 
 ### 选项 C：Kubernetes（推荐）
 

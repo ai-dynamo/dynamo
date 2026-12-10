@@ -291,17 +291,17 @@ navigation:
               - page: Install Substrate
                 path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
       - section: Local
-        slug: cli
+        slug: local
         icon: fa-solid fa-laptop
         contents:
           - section: Getting Started
             slug: getting-started
-            path: pages/cli/getting-started/introduction.mdx
+            path: pages/local/getting-started/introduction.mdx
             icon: rocket
             collapsed: open-by-default
             contents:
               - page: Quickstart
-                path: pages/cli/getting-started/quickstart.mdx
+                path: pages/local/getting-started/quickstart.mdx
                 icon: bolt
               # Compatibility and Agent Skills live under Kubernetes; these links show
               # them under Local too. DeploymentPathSwitch.tsx rewrites the hrefs for
@@ -314,28 +314,28 @@ navigation:
                 icon: robot
           - section: Installation
             slug: installation
-            path: pages/cli/installation/overview.md
+            path: pages/local/installation/overview.md
             icon: download
             collapsed: true
             contents:
               - page: Install Dynamo
-                path: pages/cli/installation/install-dynamo.mdx
+                path: pages/local/installation/install-dynamo.mdx
               - page: Minikube Setup
-                path: pages/cli/installation/minikube-setup.mdx
+                path: pages/local/installation/minikube-setup.mdx
           - section: Model Deployment
             slug: model-deployment
-            path: pages/cli/model-deployment/introduction.mdx
+            path: pages/local/model-deployment/introduction.mdx
             icon: cube
             collapsed: true
             contents:
               - page: Deploy with a Sidecar Engine
-                path: pages/cli/model-deployment/deploy-with-a-sidecar-engine.mdx
+                path: pages/local/model-deployment/deploy-with-a-sidecar-engine.mdx
                 slug: deploy-with-a-sidecar-engine
               - page: Run Model Express
                 path: pages/developer-guide/knowledge-base/modular-components/model-express/run-model-express-locally.mdx
                 slug: run-model-express
               - page: LoRA Adapters
-                path: pages/cli/operations/lora-adapters.md
+                path: pages/local/operations/lora-adapters.md
                 slug: lo-ra-adapters
           - section: Performance Optimization
             skip-slug: true
@@ -344,28 +344,28 @@ navigation:
             contents:
               - section: KV-Aware Routing
                 slug: kv-aware-routing
-                path: pages/cli/kv-aware-routing/overview.mdx
+                path: pages/local/kv-aware-routing/overview.mdx
                 icon: route
                 collapsed: true
                 contents:
                   - page: Standalone Router
-                    path: pages/cli/kv-aware-routing/standalone-router.md
+                    path: pages/local/kv-aware-routing/standalone-router.md
               - section: Disaggregated Serving
                 slug: disaggregated-serving
-                path: pages/cli/disaggregated-serving/overview.mdx
+                path: pages/local/disaggregated-serving/overview.mdx
                 icon: code-branch
                 collapsed: true
                 contents:
                   - page: Sizing with AIConfigurator
-                    path: pages/cli/disaggregated-serving/sizing-with-aiconfigurator.mdx
+                    path: pages/local/disaggregated-serving/sizing-with-aiconfigurator.mdx
               - section: KV Cache Offloading
                 slug: kv-cache-offloading
-                path: pages/cli/kv-cache-offloading/overview.mdx
+                path: pages/local/kv-cache-offloading/overview.mdx
                 icon: memory
                 collapsed: true
                 contents:
                   - page: LMCache, HiCache, or FlexKV
-                    path: pages/cli/kv-cache-offloading/other-integrations.mdx
+                    path: pages/local/kv-cache-offloading/other-integrations.mdx
                     slug: other-integrations
 
   - tab: recipes
@@ -1391,10 +1391,10 @@ navigation:
             collapsed: open-by-default
             contents:
               - page: DynoSim Overview
-                path: pages/cli/operations/simulation-with-dynosim/overview.md
+                path: pages/local/operations/simulation-with-dynosim/overview.md
                 slug: overview
               - page: Run a DynoSim Simulation
-                path: pages/cli/operations/simulation-with-dynosim/dynosim-replay.mdx
+                path: pages/local/operations/simulation-with-dynosim/dynosim-replay.mdx
                 slug: simulation-runs
           - section: Understand Simulation
             skip-slug: true
@@ -1404,17 +1404,17 @@ navigation:
                 path: pages/developer-guide/knowledge-base/concepts/simulation/dynosim-architecture.md
                 slug: dyno-sim-architecture
               - page: Simulation Model
-                path: pages/cli/operations/simulation-with-dynosim/simulation-model.md
+                path: pages/local/operations/simulation-with-dynosim/simulation-model.md
                 slug: simulation-model
           - section: Configure and Operate
             skip-slug: true
             collapsed: true
             contents:
               - page: Sweep DynoSim Configurations
-                path: pages/cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx
+                path: pages/local/operations/simulation-with-dynosim/dynosim-sweeps.mdx
                 slug: simulation-sweeps
               - page: Simulate a Local Deployment
-                path: pages/cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx
+                path: pages/local/operations/simulation-with-dynosim/mocker-live-simulation.mdx
                 slug: local-mocker
               - page: Simulate a Kubernetes Deployment
                 path: pages/kubernetes/operations/simulation-with-dynosim/mocker-live-simulation.mdx
@@ -1541,11 +1541,11 @@ navigation:
             path: pages/kubernetes/operations/observability.mdx
             slug: kubernetes/operations/observability
           - page: Observability on a Local Deployment
-            path: pages/cli/operations/observability.mdx
-            slug: cli/operations/observability
+            path: pages/local/operations/observability.mdx
+            slug: local/operations/observability
           - page: Set Up a Local Observability Stack
-            path: pages/cli/installation/observability.mdx
-            slug: cli/installation/observability
+            path: pages/local/installation/observability.mdx
+            slug: local/installation/observability
           - page: Local Stack
             path: pages/reference/observability/local-stack.mdx
             slug: reference/observability/local-stack
@@ -1593,8 +1593,8 @@ navigation:
             path: pages/kubernetes/operations/benchmarking-with-aiperf.mdx
             slug: kubernetes/operations/benchmarking-with-ai-perf
           - page: Benchmark a Local Deployment with AIPerf
-            path: pages/cli/operations/benchmarking-with-aiperf.mdx
-            slug: cli/operations/benchmarking-with-ai-perf
+            path: pages/local/operations/benchmarking-with-aiperf.mdx
+            slug: local/operations/benchmarking-with-ai-perf
           - page: Planner Live Retune
             path: pages/kubernetes/auto-deployment/planner-live-retune.md
             slug: kubernetes/auto-deployment/planner-live-retune

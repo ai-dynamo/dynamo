@@ -43,7 +43,7 @@ keeps SGLang's argument surface while separating Dynamo and engine dependencies.
 
 ## Prerequisites
 
-- **CUDA toolkit headers** for bare-metal builds (e.g. `nvcc`, `cuda_runtime.h`). See [CUDA Requirements](../../../../../cli/installation/install-dynamo.mdx#system-requirements). Not required when running the pre-built `sglang-runtime` container.
+- **CUDA toolkit headers** for bare-metal builds (e.g. `nvcc`, `cuda_runtime.h`). See [CUDA Requirements](../../../../../local/installation/install-dynamo.mdx#system-requirements). Not required when running the pre-built `sglang-runtime` container.
 - **`HF_TOKEN`** for gated models. Export it on every node that pulls the model weights, and accept the model license on the Hugging Face model page before launch:
 
   ```bash
@@ -157,7 +157,7 @@ pip install -e .
 | [**Multimodal Support**](../multimodal.mdx) | ✅ | Image and video via EPD, EP/D, E/PD, and E/P/D patterns |
 | [**Diffusion Models**](../../../../../use-cases/diffusion/workflows/text-to-image.md) | ✅ | LLM diffusion, image, and video generation |
 | [**Request Cancellation**](../../../concepts/fault-tolerance/request-cancellation-architecture.md) | ✅ | Aggregated full; disaggregated decode-only |
-| [**LoRA**](../../../../../cli/operations/lora-adapters.md) | 🚧 | **Experimental.** Dynamic loading and aggregated serving are validated; unloading is implemented but not end-to-end tested; disaggregated serving is not end-to-end validated |
+| [**LoRA**](../../../../../local/operations/lora-adapters.md) | 🚧 | **Experimental.** Dynamic loading and aggregated serving are validated; unloading is implemented but not end-to-end tested; disaggregated serving is not end-to-end validated |
 | [**Graceful Shutdown**](../../../../../kubernetes/fault-tolerance/graceful-shutdown.md) | ✅ | Discovery unregister + grace period |
 | [**Observability**](../observability.mdx) | ✅ | Metrics, tracing, and Grafana dashboards |
 
@@ -183,7 +183,7 @@ SGLang is optimized for high-throughput serving with fast primitives, providing 
 > 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires compatible SGLang cache identities. Builds without hash-forwarding support and [wide-token SGLang builds](../multimodal.mdx#wide-token-sglang-builds) use text-prefix routing. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](../multimodal.mdx#multimodal-kv-routing) for build requirements and supported models.
 > 2. **Multimodal Patterns**: Supports aggregated **EPD**, native disaggregated **EP/D** (prefill encodes, decode reprocesses the media metadata), and encode-worker **E/PD** and **E/P/D** patterns. ([Source](../multimodal.mdx))
 > 3. **Request Cancellation**: Cancellation during the remote prefill phase is not supported in disaggregated mode. ([Source](../../../concepts/fault-tolerance/request-cancellation-architecture.md))
-> 4. **LoRA**: Dynamic adapter loading, discovery, and aggregated inference have pre-merge end-to-end coverage. Unloading is implemented but not exercised by an end-to-end test. Prefill/decode registration has unit coverage, but disaggregated LoRA and feature pairings such as KV-aware routing have not been validated end to end. ([Source](../../../../../cli/operations/lora-adapters.md))
+> 4. **LoRA**: Dynamic adapter loading, discovery, and aggregated inference have pre-merge end-to-end coverage. Unloading is implemented but not exercised by an end-to-end test. Prefill/decode registration has unit coverage, but disaggregated LoRA and feature pairings such as KV-aware routing have not been validated end to end. ([Source](../../../../../local/operations/lora-adapters.md))
 > 5. **Speculative Decoding**: EAGLE3 support documented. ([Source](../../../../additional-resources/speculative-decoding/overview.mdx))
 
 ## Quick Start

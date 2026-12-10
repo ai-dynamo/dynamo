@@ -192,9 +192,9 @@ uv pip install --prerelease=allow "ai-dynamo[vllm]"
 uv pip install --prerelease=allow "ai-dynamo[sglang]"
 ```
 
-> **Note:** TensorRT-LLM requires `pip` with `--extra-index-url https://pypi.nvidia.com`. See the [install guide](docs/fern/pages/cli/installation/install-dynamo.mdx) for TRT-LLM-specific instructions.
+> **Note:** TensorRT-LLM requires `pip` with `--extra-index-url https://pypi.nvidia.com`. See the [install guide](docs/fern/pages/local/installation/install-dynamo.mdx) for TRT-LLM-specific instructions.
 
-Then start the frontend and the matching worker as shown above. See the [full installation guide](docs/fern/pages/cli/installation/install-dynamo.mdx) for system dependencies and backend-specific notes.
+Then start the frontend and the matching worker as shown above. See the [full installation guide](docs/fern/pages/local/installation/install-dynamo.mdx) for system dependencies and backend-specific notes.
 
 ### Option C: Kubernetes (recommended)
 

@@ -9,7 +9,7 @@ This page covers the router settings you change most often, one task per section
 
 ## Before You Begin
 
-- A frontend and at least one worker, from the [CLI quickstart](../../../../cli/getting-started/quickstart.mdx) or the [Kubernetes quickstart](../../../../kubernetes/getting-started/quickstart.mdx).
+- A frontend and at least one worker, from the [CLI quickstart](../../../../local/getting-started/quickstart.mdx) or the [Kubernetes quickstart](../../../../kubernetes/getting-started/quickstart.mdx).
 - For cache-aware routing, `--router-mode kv` on the frontend, and workers that publish KV events.
 
 Most settings go in one YAML file, the router policy file, passed with `--router-policy-config` (`DYN_ROUTER_POLICY_CONFIG`) and read once at startup. Its keys are listed in [Router Policy File](../../../../reference/components/frontend-configuration.mdx#router-policy-file).

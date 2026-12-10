@@ -23,11 +23,11 @@ When running vLLM through Dynamo, vLLM engine metrics are automatically passed t
 **For the complete and authoritative list of all vLLM metrics**, always refer to the [official vLLM Metrics Design documentation](https://docs.vllm.ai/en/stable/design/metrics.html).
 
 For LMCache setup and its separate metrics endpoint, see
-[KV Cache Offloading](../../../../cli/kv-cache-offloading/overview.mdx).
+[KV Cache Offloading](../../../../local/kv-cache-offloading/overview.mdx).
 
 For Dynamo runtime metrics, see the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx).
 
-For a visualization walkthrough, see [Metrics and Dashboards](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
+For a visualization walkthrough, see [Metrics and Dashboards](../../../../local/operations/observability.mdx#view-metrics-and-dashboards).
 
 </Tab>
 <Tab title="SGLang">
@@ -49,7 +49,7 @@ TensorRT-LLM exposes a small set of basic Prometheus metrics. The `trtllm_` pref
 
 For Dynamo runtime metrics, see the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx).
 
-For a visualization walkthrough, see [Metrics and Dashboards](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
+For a visualization walkthrough, see [Metrics and Dashboards](../../../../local/operations/observability.mdx#view-metrics-and-dashboards).
 
 </Tab>
 </Tabs>
@@ -111,7 +111,7 @@ This is a single machine example.
 #### Start Observability Stack
 
 To visualize metrics with Prometheus and Grafana, start the stack as described in
-[Install Observability](../../../../cli/installation/observability.mdx).
+[Install Observability](../../../../local/installation/observability.mdx).
 
 #### Launch Dynamo Components
 
@@ -194,10 +194,10 @@ curl -s localhost:8080/metrics | grep '^lmcache_mp_'
 
 Troubleshooting LMCache-related metrics and logs is documented in:
 
-- [KV Cache Offloading](../../../../cli/kv-cache-offloading/overview.mdx)
+- [KV Cache Offloading](../../../../local/kv-cache-offloading/overview.mdx)
 
 **For complete LMCache configuration and metric details**, see:
-- [KV Cache Offloading](../../../../cli/kv-cache-offloading/overview.mdx) - Local setup and verification
+- [KV Cache Offloading](../../../../local/kv-cache-offloading/overview.mdx) - Local setup and verification
 - [LMCache Observability Documentation](https://docs.lmcache.ai/mp/observability.html) - Complete metrics reference
 
 ### Implementation Details
@@ -219,7 +219,7 @@ When running SGLang through Dynamo, SGLang engine metrics are automatically pass
 
 For Dynamo runtime metrics, see the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx).
 
-For a visualization walkthrough, see [Metrics and Dashboards](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
+For a visualization walkthrough, see [Metrics and Dashboards](../../../../local/operations/observability.mdx#view-metrics-and-dashboards).
 
 ### Environment Variables
 
@@ -235,7 +235,7 @@ This is a single machine example.
 #### Start Observability Stack
 
 To visualize metrics with Prometheus and Grafana, start the stack as described in
-[Install Observability](../../../../cli/installation/observability.mdx).
+[Install Observability](../../../../local/installation/observability.mdx).
 
 #### Launch Dynamo Components
 
@@ -335,7 +335,7 @@ This is a single machine example.
 #### Start Observability Stack
 
 To visualize metrics with Prometheus and Grafana, start the stack as described in
-[Install Observability](../../../../cli/installation/observability.mdx).
+[Install Observability](../../../../local/installation/observability.mdx).
 
 #### Launch Dynamo Components
 
@@ -821,7 +821,7 @@ curl -H 'Content-Type: application/json' \
   http://localhost:8000/v1/chat/completions
 ```
 
-For more details on the Tempo/Grafana tracing infrastructure, see the [Local Observability Guide](../../../../cli/operations/observability.mdx#inspect-traces-and-exported-logs).
+For more details on the Tempo/Grafana tracing infrastructure, see the [Local Observability Guide](../../../../local/operations/observability.mdx#inspect-traces-and-exported-logs).
 
 ---
 
@@ -945,7 +945,7 @@ This is useful for automated benchmarking pipelines where you want to capture me
 ## Related
 
 - [Observability Architecture](../../concepts/observability-architecture.md): how metrics, logs, and traces flow through a Dynamo deployment.
-- Set it up: [Observability on Kubernetes](../../../../kubernetes/operations/observability.mdx) or [on a local deployment](../../../../cli/operations/observability.mdx).
+- Set it up: [Observability on Kubernetes](../../../../kubernetes/operations/observability.mdx) or [on a local deployment](../../../../local/operations/observability.mdx).
 - [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx): every Dynamo metric, with its labels and stability.
 - KV transfer metrics: [Monitor NIXL Transfers](../nixl/monitor-nixl-transfers.mdx).
 
@@ -961,7 +961,7 @@ Engine documentation:
 
 ### Dynamo Metrics
 - [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx) - Dynamo runtime metric definitions
-- [Metrics and Dashboards](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
+- [Metrics and Dashboards](../../../../local/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
 - Dynamo runtime metrics (prefixed with `dynamo_*`) are available at the same `/metrics` endpoint alongside vLLM metrics
   - Implementation: `lib/metrics/src/lib.rs` (Rust runtime metrics)
   - Metric names: `lib/metrics/src/prometheus_names.rs` (metric name constants)
@@ -976,8 +976,8 @@ Engine documentation:
 
 ### Dynamo Observability
 - [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx) - Dynamo runtime metric definitions
-- [Local Observability Guide](../../../../cli/operations/observability.mdx#inspect-traces-and-exported-logs) - Distributed tracing with OpenTelemetry and Tempo
-- [Metrics and Dashboards](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
+- [Local Observability Guide](../../../../local/operations/observability.mdx#inspect-traces-and-exported-logs) - Distributed tracing with OpenTelemetry and Tempo
+- [Metrics and Dashboards](../../../../local/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
 - Dynamo runtime metrics (prefixed with `dynamo_*`) are available at the same `/metrics` endpoint alongside SGLang metrics
   - Implementation: `lib/metrics/src/lib.rs` (Rust runtime metrics)
   - Metric names: `lib/metrics/src/prometheus_names.rs` (metric name constants)
@@ -992,7 +992,7 @@ Engine documentation:
 
 ### Dynamo Metrics
 - [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx) - Dynamo runtime metric definitions
-- [Metrics and Dashboards](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
+- [Metrics and Dashboards](../../../../local/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
 - Dynamo runtime metrics (prefixed with `dynamo_*`) are available at the same `/metrics` endpoint alongside TensorRT-LLM metrics
   - Implementation: `lib/metrics/src/lib.rs` (Rust runtime metrics)
   - Metric names: `lib/metrics/src/prometheus_names.rs` (metric name constants)

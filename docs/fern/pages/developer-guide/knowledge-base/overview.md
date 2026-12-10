@@ -78,7 +78,7 @@ Each card opens a section of this tab, in sidebar order.
   </Card>
 </CardGroup>
 
-To run observability and fault handling on a deployment, see [Observability](../../kubernetes/operations/observability.mdx) and [Fault Tolerance](../../kubernetes/fault-tolerance/introduction.md) in Operations. To simulate with DynoSim directly, see [DynoSim](../../cli/operations/simulation-with-dynosim/overview.md).
+To run observability and fault handling on a deployment, see [Observability](../../kubernetes/operations/observability.mdx) and [Fault Tolerance](../../kubernetes/fault-tolerance/introduction.md) in Operations. To simulate with DynoSim directly, see [DynoSim](../../local/operations/simulation-with-dynosim/overview.md).
 
 ## Deploy It
 
@@ -88,7 +88,7 @@ To run the whole system, start in the Deployment tab. It takes you from an empty
   <Card title="Deploy on Kubernetes" icon="rocket" href="../../kubernetes/getting-started/quickstart.mdx">
     Install the platform and serve a model on a Kubernetes cluster.
   </Card>
-  <Card title="Run locally" icon="laptop" href="../../cli/getting-started/quickstart.mdx">
+  <Card title="Run locally" icon="laptop" href="../../local/getting-started/quickstart.mdx">
     Run Dynamo on one machine, with or without containers.
   </Card>
 </CardGroup>

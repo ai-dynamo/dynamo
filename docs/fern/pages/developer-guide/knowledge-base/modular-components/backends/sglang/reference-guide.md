@@ -129,7 +129,7 @@ standalone recipe to an operator-managed worker, keep `--gateway-workers` and
 `--tokenizer-worker-num` at `1` (the default).
 
 For metric details, see the SGLang tab of [Engine Observability](../observability.mdx). For a visualization
-walkthrough, see [Metrics and Dashboards](../../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
+walkthrough, see [Metrics and Dashboards](../../../../../local/operations/observability.mdx#view-metrics-and-dashboards).
 
 ### KV Events
 

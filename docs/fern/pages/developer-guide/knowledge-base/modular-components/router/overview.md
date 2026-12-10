@@ -13,10 +13,10 @@ Choose the page that matches where requests enter Dynamo:
 
 | Request path | Start here |
 | --- | --- |
-| Local Dynamo Frontend | [KV-Aware Routing for the CLI](../../../../cli/kv-aware-routing/overview.mdx) |
+| Local Dynamo Frontend | [KV-Aware Routing for the CLI](../../../../local/kv-aware-routing/overview.mdx) |
 | Dynamo Frontend on Kubernetes | [Dynamo Frontend Routing](../../../../kubernetes/kv-aware-routing/dynamo-frontend.md) |
 | Kubernetes Gateway API | [KV-Aware Routing on Kubernetes](../../../../kubernetes/kv-aware-routing/overview.md) |
-| Custom or multi-tier request path | [Standalone Router](../../../../cli/kv-aware-routing/standalone-router.md) |
+| Custom or multi-tier request path | [Standalone Router](../../../../local/kv-aware-routing/standalone-router.md) |
 
 For a topology comparison and the configuration boundary between the Frontend and workers, see the [Router Guide](router-guide.md).
 
@@ -62,7 +62,7 @@ Most deployments run the router inside the Dynamo Frontend, as above. If you hav
 
 | Part | What you get | Page |
 | --- | --- | --- |
-| Router service (`python -m dynamo.router`) | KV-aware routing as its own Dynamo service, behind your own entry point | [Standalone Router](../../../../cli/kv-aware-routing/standalone-router.md) |
+| Router service (`python -m dynamo.router`) | KV-aware routing as its own Dynamo service, behind your own entry point | [Standalone Router](../../../../local/kv-aware-routing/standalone-router.md) |
 | KV indexer (`python -m dynamo.indexer`) | An HTTP service you query for which workers hold which KV blocks | [Standalone KV Indexer](standalone-indexer.md) |
 | Slot tracker (`python -m dynamo.slot_tracker`) | Active-request load accounting over HTTP | [Standalone Slot Tracker](standalone-slot-tracker.md) |
 | Selection service (`python -m dynamo.select_service`) | Worker selection and reservation accounting, without forwarding inference requests | [Standalone Selection Service](standalone-selection.md) |

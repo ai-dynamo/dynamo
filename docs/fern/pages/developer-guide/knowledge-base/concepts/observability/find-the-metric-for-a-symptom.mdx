@@ -7,7 +7,7 @@ subtitle: Start from what you see, such as failing requests or a slow first toke
 
 Start from the symptom a client or a dashboard shows you. Each section below names the metric to check first, a PromQL query to run, what the result means, and where to look next. The queries use only Dynamo's own metrics, so they work with every engine and in sidecar mode. For the full definition of a metric, look it up in the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx); for its labels, see [Metric Labels](../../../../reference/observability/metric-labels.mdx).
 
-The queries assume Prometheus scrapes the frontend and the workers: [on Kubernetes](../../../../kubernetes/operations/observability.mdx#view-metrics-and-dashboards) the operator sets this up, and [locally](../../../../cli/operations/observability.mdx#view-metrics-and-dashboards) the supplied Prometheus configuration does. Run them in the Prometheus or Grafana query editor.
+The queries assume Prometheus scrapes the frontend and the workers: [on Kubernetes](../../../../kubernetes/operations/observability.mdx#view-metrics-and-dashboards) the operator sets this up, and [locally](../../../../local/operations/observability.mdx#view-metrics-and-dashboards) the supplied Prometheus configuration does. Run them in the Prometheus or Grafana query editor.
 
 | Symptom | Check first |
 |---|---|

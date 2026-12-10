@@ -363,11 +363,11 @@ Author source pages under `docs/fern/pages/`. Use the lightest format that suppo
   `path:` entry. `path:` is relative to `docs/fern/`, so it starts with `pages/`. A page that isn't in
   the nav is unreachable.
 - The site is tab-based, and each tab is rooted at one directory under `docs/fern/pages/`:
-  `kubernetes/` and `cli/` (parallel deployment guides), `use-cases/`, `recipes/`,
+  `kubernetes/` and `local/` (parallel deployment guides), `use-cases/`, `recipes/`,
   `developer-guide/`, `reference/`, `blog/`, `community/`, and `home/`.
-- Choose the tab before the directory. `kubernetes/` and `cli/` cover the same features for two
+- Choose the tab before the directory. `kubernetes/` and `local/` cover the same features for two
   different readers, so place a page by the surface its instructions target — manifests, Helm, CRDs,
-  or `kubectl` in `kubernetes/`; `dynamo` commands, local processes, and env vars in `cli/`. Content
+  or `kubectl` in `kubernetes/`; `dynamo` commands, local processes, and env vars in `local/`. Content
   that genuinely serves both gets two pages, each complete for its reader; a contract that's
   independent of how Dynamo is launched belongs in `reference/`.
 - Within the tab, place the file beside the nearest existing page on the same topic and reuse that

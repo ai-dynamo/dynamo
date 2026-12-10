@@ -25,7 +25,7 @@ Work through the section in this order:
 3. **Open your engine's page** for installation, a quick start, and its feature support: [vLLM](vllm/overview.md), [SGLang](sglang/overview.md), or [TensorRT-LLM](tensorrt-llm/overview.md).
 4. **Add the features you need.** Each feature has one page with a tab per engine (below).
 
-To run a sidecar, see [Deploy with a Sidecar Engine](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) on Kubernetes or [locally](../../../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx).
+To run a sidecar, see [Deploy with a Sidecar Engine](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) on Kubernetes or [locally](../../../../local/model-deployment/deploy-with-a-sidecar-engine.mdx).
 
 ## Run an Engine
 
@@ -42,7 +42,7 @@ A sidecar engine is a stock vLLM, SGLang, or TensorRT-LLM server running beside 
 | --- | --- |
 | Compare in-process and sidecar engines | [In-Process and Sidecar Engines](../../concepts/system-architecture/sidecar-backends.mdx) |
 | Replace an in-process worker with a sidecar | [Move an Engine to a Sidecar](move-to-a-sidecar.mdx) |
-| Deploy a sidecar engine | [On Kubernetes](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) or [locally](../../../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx) |
+| Deploy a sidecar engine | [On Kubernetes](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) or [locally](../../../../local/model-deployment/deploy-with-a-sidecar-engine.mdx) |
 
 ## Engine Guides
 

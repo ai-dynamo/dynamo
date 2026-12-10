@@ -78,7 +78,7 @@ Dynamo 是一个开源项目，用于在帕累托前沿上大规模提供推理�
   </Card>
 </CardGroup>
 
-要在部署上运行可观测性和故障处理，请参阅 Operations 中的 [Observability](../../../../../pages/kubernetes/operations/observability.mdx) 和 [Fault Tolerance](../../../../../pages/kubernetes/fault-tolerance/introduction.md)。要直接使用 DynoSim 进行模拟，请参阅 [DynoSim](../../../../../pages/cli/operations/simulation-with-dynosim/overview.md)。
+要在部署上运行可观测性和故障处理，请参阅 Operations 中的 [Observability](../../../../../pages/kubernetes/operations/observability.mdx) 和 [Fault Tolerance](../../../../../pages/kubernetes/fault-tolerance/introduction.md)。要直接使用 DynoSim 进行模拟，请参阅 [DynoSim](../../../../../pages/local/operations/simulation-with-dynosim/overview.md)。
 
 ## 部署
 
@@ -88,7 +88,7 @@ Dynamo 是一个开源项目，用于在帕累托前沿上大规模提供推理�
   <Card title="在 Kubernetes 上部署" icon="rocket" href="../../../../../pages/kubernetes/getting-started/quickstart.mdx">
     安装平台并在 Kubernetes 集群上运行模型服务。
   </Card>
-  <Card title="本地运行" icon="laptop" href="../../cli/getting-started/quickstart.mdx">
+  <Card title="本地运行" icon="laptop" href="../../local/getting-started/quickstart.mdx">
     在一台机器上运行 Dynamo，可以使用容器，也可以不使用容器。
   </Card>
 </CardGroup>

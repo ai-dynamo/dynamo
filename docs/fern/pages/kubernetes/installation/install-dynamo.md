@@ -21,7 +21,7 @@ cluster:
 
 - A Kubernetes 1.30 or later cluster with NVIDIA GPU nodes. See the cloud provider guides if you need to create one:
   - [Amazon EKS](managed-kubernetes/eks/eks-setup.mdx) | [Azure AKS](managed-kubernetes/azure/aks-setup.mdx) | [Google GKE](managed-kubernetes/gcp/gke-setup.mdx)
-  - For local development: [Minikube Setup](../../cli/installation/minikube-setup.mdx)
+  - For local development: [Minikube Setup](../../local/installation/minikube-setup.mdx)
 - `kubectl` 1.30 or later.
 
 > [!IMPORTANT]

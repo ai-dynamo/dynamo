@@ -43,7 +43,7 @@ engine with Dynamo discovery, forwards engine events into the Dynamo event
 plane, and serves requests from the Dynamo frontend by calling the engine's
 native gRPC API.
 
-To run one, see [Deploy with a Sidecar Engine on Kubernetes](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) or [locally](../../../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx). To move an existing in-process deployment, see [Move an Engine to a Sidecar](../../modular-components/backends/move-to-a-sidecar.mdx).
+To run one, see [Deploy with a Sidecar Engine on Kubernetes](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) or [locally](../../../../local/model-deployment/deploy-with-a-sidecar-engine.mdx). To move an existing in-process deployment, see [Move an Engine to a Sidecar](../../modular-components/backends/move-to-a-sidecar.mdx).
 
 ## Engine Support Matrix
 
@@ -259,7 +259,7 @@ curl -s localhost:8000/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
 ```
 
-The full procedure, with KV routing and disaggregated serving, is in [Deploy with a Sidecar Engine locally](../../../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx).
+The full procedure, with KV routing and disaggregated serving, is in [Deploy with a Sidecar Engine locally](../../../../local/model-deployment/deploy-with-a-sidecar-engine.mdx).
 
 ## Deploy on Kubernetes
 

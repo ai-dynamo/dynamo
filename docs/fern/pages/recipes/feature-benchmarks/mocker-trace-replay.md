@@ -5,7 +5,7 @@ title: Mocker Trace Replay
 subtitle: Replay Mooncake-style traces through the mocker in offline mode
 ---
 
-This page has moved to [Run a DynoSim Simulation](../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx).
+This page has moved to [Run a DynoSim Simulation](../../local/operations/simulation-with-dynosim/dynosim-replay.mdx).
 
 > [!NOTE]
 > The former `online` replay mode has no replacement in the unified AISimulate CLI yet. It will

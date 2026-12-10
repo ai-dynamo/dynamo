@@ -148,7 +148,7 @@ aisimulate predict \
   --output-dir /tmp/rl-run/dynosim-output
 ```
 
-Change one serving factor at a time. Use [DynoSim](../../cli/operations/simulation-with-dynosim/overview.md) for the complete workflow and [Agent Trace Replay](../agents/agent-simulation.mdx) for the live synthetic replay path.
+Change one serving factor at a time. Use [DynoSim](../../local/operations/simulation-with-dynosim/overview.md) for the complete workflow and [Agent Trace Replay](../agents/agent-simulation.mdx) for the live synthetic replay path.
 
 ## Understand Fidelity
 

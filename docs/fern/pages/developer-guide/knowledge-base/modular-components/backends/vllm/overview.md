@@ -82,13 +82,13 @@ For development, use the [devcontainer](https://github.com/ai-dynamo/dynamo/tree
 | [**Disaggregated Serving**](../../../concepts/system-architecture/disaggregated-serving.md) | ✅ | Prefill/decode separation with NIXL KV transfer |
 | [**KV-Aware Routing**](../../router/overview.md) | ✅ | |
 | [**SLA-Based Planner**](../../planner/planner-guide.md) | ✅ | |
-| [**LMCache**](../../../../../cli/kv-cache-offloading/overview.mdx) | ✅ | CUDA 12.9 and arm64/aarch64 containers may require building LMCache from source |
-| [**FlexKV**](../../../../../cli/kv-cache-offloading/overview.mdx) | ✅ | Requires a separate FlexKV build |
+| [**LMCache**](../../../../../local/kv-cache-offloading/overview.mdx) | ✅ | CUDA 12.9 and arm64/aarch64 containers may require building LMCache from source |
+| [**FlexKV**](../../../../../local/kv-cache-offloading/overview.mdx) | ✅ | Requires a separate FlexKV build |
 | [**Multimodal Support**](../multimodal.mdx) | ✅ | Image, video, and audio input; generation via vLLM-Omni |
 | [**Observability**](../observability.mdx) | ✅ | Metrics and monitoring |
 | **WideEP** | ✅ | Support for DeepEP |
 | **DP Rank Routing** | ✅ | [Hybrid load balancing](https://docs.vllm.ai/en/stable/serving/data_parallel_deployment/?h=external+dp#hybrid-load-balancing) via external DP rank control |
-| [**LoRA**](../../../../../cli/operations/lora-adapters.md) | ✅ | Dynamic loading/unloading from `file://`, `s3://`, and `hf://` sources; adapter-aware KV routing |
+| [**LoRA**](../../../../../local/operations/lora-adapters.md) | ✅ | Dynamic loading/unloading from `file://`, `s3://`, and `hf://` sources; adapter-aware KV routing |
 | **GB200 Support** | ✅ | Container functional on main |
 
 > [!NOTE]
