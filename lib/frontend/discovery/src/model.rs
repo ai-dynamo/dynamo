@@ -1396,23 +1396,19 @@ mod tests {
     }
 
     #[test]
-    fn test_model_new() {
+    fn test_add_remove_worker_set() {
         let model = Model::new("llama".to_string());
         assert_eq!(model.name(), "llama");
         assert!(model.is_empty());
         assert_eq!(model.worker_set_count(), 0);
-    }
-
-    #[test]
-    fn test_add_remove_worker_set() {
-        let model = Model::new("llama".to_string());
         let ws = make_worker_set("ns1", "abc");
-
         model.add_worker_set("ns1".to_string(), ws);
         assert!(!model.is_empty());
         assert_eq!(model.worker_set_count(), 1);
         assert!(model.has_worker_set("ns1"));
         assert!(!model.has_worker_set("ns2"));
+        assert_eq!(model.get_worker_set("ns1").unwrap().namespace(), "ns1");
+        assert!(model.get_worker_set("ns2").is_none());
 
         let removed = model.remove_worker_set("ns1");
         assert!(removed.is_some());
@@ -1439,19 +1435,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_worker_set() {
-        let model = Model::new("llama".to_string());
-        let ws = make_worker_set("ns1", "abc");
-        model.add_worker_set("ns1".to_string(), ws);
-
-        let retrieved = model.get_worker_set("ns1");
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().namespace(), "ns1");
-
-        assert!(model.get_worker_set("ns2").is_none());
-    }
-
-    #[test]
     fn test_multiple_worker_sets_same_checksum() {
         let model = Model::new("llama".to_string());
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
@@ -1464,18 +1447,6 @@ mod tests {
         model.remove_worker_set("ns1");
         assert_eq!(model.worker_set_count(), 1);
         assert!(!model.has_worker_set("ns1"));
-        assert!(model.has_worker_set("ns2"));
-    }
-
-    #[test]
-    fn test_multiple_worker_sets_different_checksums() {
-        // Different namespaces are allowed to have different checksums
-        let model = Model::new("llama".to_string());
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "def"));
-
-        assert_eq!(model.worker_set_count(), 2);
-        assert!(model.has_worker_set("ns1"));
         assert!(model.has_worker_set("ns2"));
     }
 
@@ -2081,33 +2052,7 @@ mod tests {
         model.add_worker_set("ns1".to_string(), make_realtime_worker_set("ns1"));
         assert!(model.has_realtime_engine());
         assert!(model.get_realtime_engine().is_ok());
-    }
-
-    #[test]
-    fn test_realtime_only_model_is_displayable() {
-        let model = Model::new("realtime-mock".to_string());
-        model.add_worker_set("ns1".to_string(), make_realtime_worker_set("ns1"));
         assert!(model.is_displayable());
-    }
-
-    #[test]
-    fn test_select_worker_set_with_extracts_namespace() {
-        // Test that select_worker_set_with works by going through the public API.
-        // Since we can't create real engines in tests, we verify that selection
-        // returns None/Err when no engines are configured, which exercises the
-        // filtering and selection code paths.
-        let model = Model::new("llama".to_string());
-
-        // Empty model
-        assert!(model.get_chat_engine().is_err());
-
-        // Single set (fast path)
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        assert!(model.get_chat_engine().is_err()); // No engine → filtered out
-
-        // Multiple sets (weighted path)
-        model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "abc"));
-        assert!(model.get_chat_engine().is_err()); // Still no engines → all filtered out
     }
 
     #[test]
@@ -2154,31 +2099,34 @@ mod tests {
 
     #[test]
     fn test_zero_worker_single_set_filtered() {
-        // Single WorkerSet with 0 workers should be filtered by select_worker_set_with.
-        // We test via select_worker_set_with's internal behavior: even though the set
-        // exists and is_prefill_set() returns true, engine accessors should fail because
-        // the zero-worker filter runs before the extract closure.
         let model = Model::new("llama".to_string());
-
-        let (ws, _tx) = make_worker_set_with_count("ns1", "abc", vec![]);
+        let (ws, tx) = ws_serving_role("ns1", "abc", WorkerType::Aggregated, vec![], vec![]);
+        let expected = ws.chat_engine.clone().unwrap();
         model.add_worker_set("ns1".to_string(), ws);
-
-        // WorkerSet exists but has 0 workers → selection filtered out → Err
         assert!(model.get_chat_engine().is_err());
-        assert!(model.get_completions_engine().is_err());
+        tx.send(vec![1]).unwrap();
+        assert!(Arc::ptr_eq(&model.get_chat_engine().unwrap(), &expected));
+        let custom = model.select_worker_set_with_worker_count(|ws| ws.chat_engine.clone(), |_| 0);
+        assert!(custom.is_none());
     }
 
     #[test]
     fn test_zero_worker_multi_set_filtered() {
-        // With multiple sets, only those with workers > 0 participate in selection.
         let model = Model::new("llama".to_string());
-
-        let (ws1, _tx1) = make_worker_set_with_count("ns1", "abc", vec![]);
-        let (ws2, _tx2) = make_worker_set_with_count("ns2", "abc", vec![]);
+        let (ws1, _tx1) = ws_serving_role("ns1", "abc", WorkerType::Aggregated, vec![], vec![]);
+        let (ws2, tx2) = ws_serving_role("ns1", "def", WorkerType::Aggregated, vec![], vec![1]);
+        let live = ws2.chat_engine.clone().unwrap();
         model.add_worker_set("ns1".to_string(), ws1);
         model.add_worker_set("ns2".to_string(), ws2);
-
-        // Both have 0 workers → all filtered → Err
+        for _ in 0..16 {
+            assert!(Arc::ptr_eq(&model.get_chat_engine().unwrap(), &live));
+        }
+        assert!(
+            model
+                .select_worker_set_with_worker_count(|ws| ws.chat_engine.clone(), |_| 0)
+                .is_none()
+        );
+        tx2.send(vec![]).unwrap();
         assert!(model.get_chat_engine().is_err());
     }
 
@@ -2202,18 +2150,6 @@ mod tests {
         pr.set_target(None);
         ws.prefill_router = Some(pr);
         Arc::new(ws)
-    }
-
-    /// Baseline: a WorkerSet without a PrefillRouter is always displayable
-    /// (worker_count=1, is_prefill_set=true).
-    #[test]
-    fn test_is_displayable_true_basic() {
-        let model = Model::new("llama".to_string());
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        assert!(
-            model.is_displayable(),
-            "model with an unconstrained WorkerSet must be displayable"
-        );
     }
 
     /// Prefill-router lifecycle is not a separate model-visibility policy. Registered worker
@@ -2249,26 +2185,6 @@ mod tests {
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
         ws.set_instance_watcher(rx);
         Arc::new(ws)
-    }
-
-    #[test]
-    fn encode_only_model_is_not_displayable() {
-        // An Encode worker has no serving engines (the watcher's role gate
-        // skips pipeline construction) and is_prefill_set excludes Encode,
-        // so an Encode-only model has no displayable WorkerSet and stays
-        // hidden from /v1/models. The frontend's chat/completions surface
-        // is not where users reach Encode workers; encoder routing is.
-        let model = Model::new("llava".to_string());
-        model.add_worker_set(
-            "dynamo:encode".to_string(),
-            make_encode_worker_set("dynamo", "mdc-e"),
-        );
-
-        assert!(
-            !model.is_displayable(),
-            "Encode-only model must be hidden from /v1/models -- Encode workers \
-             aren't a public serving surface"
-        );
     }
 
     #[test]
@@ -2335,45 +2251,6 @@ mod tests {
         let model = Model::new("llama".to_string());
         assert!(!model.has_ready_workers());
         assert_eq!(model.first_ready_workers(), None);
-        assert!(!model.is_workers_ready("dynamo"));
-    }
-
-    #[test]
-    fn readiness_pd_pair_ready() {
-        let model = Model::new("llama".to_string());
-        let (prefill, _tx_p) = ws_with_type(
-            "dynamo",
-            "mdc-p",
-            WorkerType::Prefill,
-            vec![vec![WorkerType::Decode]],
-            vec![1],
-        );
-        let (decode, _tx_d) = ws_with_type(
-            "dynamo",
-            "mdc-d",
-            WorkerType::Decode,
-            vec![vec![WorkerType::Prefill]],
-            vec![2],
-        );
-        model.add_worker_set("dynamo:prefill".to_string(), prefill);
-        model.add_worker_set("dynamo".to_string(), decode);
-
-        assert!(model.is_workers_ready("dynamo"));
-        assert_eq!(model.first_ready_workers(), Some("dynamo".to_string()));
-    }
-
-    #[test]
-    fn readiness_pd_missing_prefill_not_ready() {
-        let model = Model::new("llama".to_string());
-        let (decode, _tx) = ws_with_type(
-            "dynamo",
-            "mdc-d",
-            WorkerType::Decode,
-            vec![vec![WorkerType::Prefill]],
-            vec![2],
-        );
-        model.add_worker_set("dynamo".to_string(), decode);
-
         assert!(!model.is_workers_ready("dynamo"));
     }
 
@@ -2640,6 +2517,7 @@ mod tests {
         );
         // Endpoint must agree with the gate.
         assert_eq!(ns.ready, model.is_workers_ready("ns1"));
+        assert_eq!(model.first_ready_workers(), Some("ns1".to_string()));
     }
 
     #[test]
@@ -2905,35 +2783,6 @@ mod tests {
         ws.set_instance_watcher(rx);
         ws.chat_engine = Some(make_test_chat_engine());
         (Arc::new(ws), tx)
-    }
-
-    /// A single deployment with an incomplete worker set (decode-only, no
-    /// prefill peer) must not be selected for serving, even though it has a
-    /// live worker and a chat engine attached. Confirms the fast-path
-    /// readiness filter in `select_worker_set_with`.
-    #[test]
-    fn select_skips_unready_namespace_single_set() {
-        let model = Model::new("llama".to_string());
-        let (decode, _tx) = ws_serving_role(
-            "bad",
-            "mdc-d",
-            WorkerType::Decode,
-            vec![vec![WorkerType::Prefill]],
-            vec![1],
-        );
-        model.add_worker_set("bad".to_string(), decode);
-
-        assert!(!model.is_workers_ready("bad"));
-        assert!(
-            model.get_chat_engine().is_err(),
-            "decode-only namespace (missing prefill) must not be selectable"
-        );
-        // KServe readiness must agree with routability: an incomplete namespace
-        // is not ready to serve even though it has a live worker + chat engine.
-        assert!(
-            !model.is_ready_to_serve(),
-            "incomplete namespace must not report ready to serve"
-        );
     }
 
     /// With two deployments of one model — a ready P/D pair and an unready

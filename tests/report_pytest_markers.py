@@ -146,6 +146,7 @@ STUB_MODULES = [
     "aisim_core",
     "aisim_core.data",
     "aisim_core.data.default_systems",
+    "aisim_core.data.fetch",
     "aisim_core.datasets",
     "pyarrow",
     "pyarrow.parquet",
