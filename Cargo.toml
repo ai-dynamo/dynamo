@@ -196,8 +196,8 @@ fs4 = { version = "0.13.1" }
 hf-hub = { version = "0.4.2", default-features = false }
 
 # ModelExpress for model downloading
-modelexpress-client = { version = "0.8.0" }
-modelexpress-common = { version = "0.8.0" }
+modelexpress-client = { version = "0.9.0" }
+modelexpress-common = { version = "0.9.0" }
 
 humantime = { version = "2.2.0" }
 indexmap = { version = "2" }
@@ -311,9 +311,22 @@ strip = false
 # Release-only AISim source pin for Dynamo 1.8.0.
 [patch.crates-io]
 aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "0a87348f575a7751b7e79d99d3547c68c8a9f467" }
+# Release-only ModelExpress 0.9.0-rc.1 source pin for Dynamo 1.8.0.
+modelexpress-client = { git = "https://github.com/ai-dynamo/modelexpress.git", rev = "212c721679c51461232911a36d75679080a4f540" }
+modelexpress-common = { git = "https://github.com/ai-dynamo/modelexpress.git", rev = "212c721679c51461232911a36d75679080a4f540" }
 
 # Private crate staging uses the Artifactory RC built from the same source.
 [workspace.metadata.artifactory.dependencies.aisim-core]
 version = "=0.15.0-rc.2"
 registry = "aisim"
 git-rev = "0a87348f575a7751b7e79d99d3547c68c8a9f467"
+
+[workspace.metadata.artifactory.dependencies.modelexpress-client]
+version = "=0.9.0-rc.1"
+registry = "modelexpress"
+git-rev = "212c721679c51461232911a36d75679080a4f540"
+
+[workspace.metadata.artifactory.dependencies.modelexpress-common]
+version = "=0.9.0-rc.1"
+registry = "modelexpress"
+git-rev = "212c721679c51461232911a36d75679080a4f540"

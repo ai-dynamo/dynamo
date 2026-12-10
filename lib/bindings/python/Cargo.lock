@@ -5925,9 +5925,8 @@ dependencies = [
 
 [[package]]
 name = "modelexpress-client"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "308b80a5b7794a4d79d46ecd5255450e63e250bcdd982156b5551ba4e2dec279"
+version = "0.9.0"
+source = "git+https://github.com/ai-dynamo/modelexpress.git?rev=212c721679c51461232911a36d75679080a4f540#212c721679c51461232911a36d75679080a4f540"
 dependencies = [
  "anyhow",
  "clap",
@@ -5946,9 +5945,8 @@ dependencies = [
 
 [[package]]
 name = "modelexpress-common"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6789ce0386972f806b2e51ff821236b45ef5686df533a1dacdf870b345a24d7"
+version = "0.9.0"
+source = "git+https://github.com/ai-dynamo/modelexpress.git?rev=212c721679c51461232911a36d75679080a4f540#212c721679c51461232911a36d75679080a4f540"
 dependencies = [
  "anyhow",
  "async-trait",

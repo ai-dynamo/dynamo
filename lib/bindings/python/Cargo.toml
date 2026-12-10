@@ -182,3 +182,5 @@ strip = false
 # Release-only AISim source pin for Dynamo 1.8.0.
 [patch.crates-io]
 aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "0a87348f575a7751b7e79d99d3547c68c8a9f467" }
+modelexpress-client = { git = "https://github.com/ai-dynamo/modelexpress.git", rev = "212c721679c51461232911a36d75679080a4f540" }
+modelexpress-common = { git = "https://github.com/ai-dynamo/modelexpress.git", rev = "212c721679c51461232911a36d75679080a4f540" }
