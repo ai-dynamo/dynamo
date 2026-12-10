@@ -1291,12 +1291,20 @@ class VllmProcessor:
         # vLLM's `return_token_ids` reports the prompt the engine ran. Dynamo does
         # not tokenize on this path, so it has no sequence of its own and would
         # otherwise omit the field. `vllm_preproc.prompt_token_ids` is what the
-        # engine core receives, placeholders already expanded, so it lines up with
-        # the generated ids. Sent on the first step only: Dynamo keeps the first
-        # and the prompt would otherwise ride every chunk.
+        # engine core receives, so it lines up with the generated ids. Sent on the
+        # first step only: Dynamo keeps the first and the prompt would otherwise
+        # ride every chunk.
+        #
+        # UUID-only media is the exception. `_build_engine_inputs` drops it before
+        # `process_inputs`, deliberately, so the worker's processor cache owns it
+        # -- which leaves ONE placeholder per medium here while the worker runs the
+        # expanded prompt. Omitting the field is the same degradation as a worker
+        # that cannot report its own, and better than a sequence that does not line
+        # up with the ids beside it.
         pending_prompt_token_ids: list[int] | None = (
             list(vllm_preproc.prompt_token_ids)
             if request.get("return_token_ids")
+            and not dynamo_preproc.get("multi_modal_uuids")
             else None
         )
 

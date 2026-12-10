@@ -2918,7 +2918,10 @@ async def _run_generate(
         sampling_params=SimpleNamespace(n=1),
         request_id="vllm-request",
         external_req_id=None,
-        prompt_token_ids=[1, 2, 3],
+        # Deliberately NOT the routed `_base_preproc()["token_ids"]`: this is
+        # what the engine core runs, and a test that used the same sequence for
+        # both would pass whichever one the processor attached.
+        prompt_token_ids=[1, 7, 7, 2, 3],
     )
     if post_processors is None:
         post_processors = {0: _FakePostProcessor()}
@@ -3075,8 +3078,42 @@ class TestRoutedEnginePath:
             )
         )
         assert steps, "the processor yielded no parsed step"
-        assert steps[0]["prompt_token_ids"] == [1, 2, 3]
+        assert steps[0]["prompt_token_ids"] == [
+            1,
+            7,
+            7,
+            2,
+            3,
+        ], "the engine's prompt, not the routed one"
         assert all("prompt_token_ids" not in step for step in steps[1:])
+
+    @pytest.mark.asyncio
+    async def test_no_prompt_token_ids_for_deferred_uuid_media(
+        self, vllm_processor_module
+    ):
+        """UUID-only media leaves nothing here that lines up with the ids.
+
+        `_build_engine_inputs` drops that media before `process_inputs` so the
+        worker's processor cache owns it, which leaves ONE placeholder per
+        medium in the prompt this path would otherwise report as the engine's.
+        Omitting it is the same degradation as a worker that cannot report its
+        own.
+        """
+        processor = _make_processor(
+            vllm_processor_module,
+            _FakeRoutedEngine([{"token_ids": [101], "finish_reason": "stop"}]),
+        )
+        preproc = _base_preproc()
+        preproc["multi_modal_uuids"] = {"image": ["uuid-1"]}
+        steps = _parsed_steps(
+            await _run_generate(
+                processor,
+                preproc,
+                request={"model": MODEL, "return_token_ids": True},
+            )
+        )
+        assert steps, "the processor yielded no parsed step"
+        assert all("prompt_token_ids" not in step for step in steps)
 
     @pytest.mark.asyncio
     async def test_no_prompt_token_ids_without_opt_in(self, vllm_processor_module):

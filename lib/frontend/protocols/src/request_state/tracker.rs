@@ -200,35 +200,17 @@ pub struct RequestTracker {
     /// `nvext.extra_fields=["prompt_token_ids"]` or vLLM `return_token_ids`
     /// response request.
     /// First-write-wins because one response generator owns one prompt.
-    prompt_token_ids: OnceLock<CapturedPromptTokenIds>,
+    prompt_token_ids: OnceLock<Vec<u32>>,
+
+    /// The same prompt, retained separately when the writing stage could prove
+    /// it is the sequence the ENGINE receives. See the module note below.
+    engine_exact_prompt_token_ids: OnceLock<Vec<u32>>,
 
     /// The request classifier's write handle for this request, left here by the router at
     /// each dispatch so the frontend can record how the reply ended: tool-call parsing
     /// decides that, sometimes after the router's response stream is finished. The latest
     /// dispatch wins because a retry can begin a new classifier lifecycle.
     classifier_progress: Mutex<Option<RequestProgressUpdater>>,
-}
-
-/// A retained prompt sequence together with whether it is the sequence the
-/// ENGINE receives.
-///
-/// A multimodal prompt is rendered here with ONE placeholder token per medium;
-/// the engine's input processor expands each into its full feature span. The
-/// captured sequence is then shorter than the engine's and its positions do not
-/// line up with the generated ids.
-///
-/// The two readers ask different questions of the same capture, so the answer
-/// cannot live in the caller. `nvext.extra_fields=["prompt_token_ids"]` has
-/// always reported the unexpanded form and keeps doing so, because clients
-/// asking by that name rely on the shipped behaviour. vLLM's `return_token_ids`
-/// root field cannot: its contract is the engine's prompt, and a token-level
-/// consumer cannot detect a sequence that silently does not line up. Carrying
-/// the flag beside the ids is what keeps a request that asks for BOTH from
-/// serving the legacy value under the new name.
-#[derive(Debug, Clone)]
-struct CapturedPromptTokenIds {
-    token_ids: Vec<u32>,
-    engine_exact: bool,
 }
 
 impl RequestTracker {
@@ -277,6 +259,7 @@ impl RequestTracker {
             external_timing: OnceLock::new(),
             external_query_token_ids: OnceLock::new(),
             prompt_token_ids: OnceLock::new(),
+            engine_exact_prompt_token_ids: OnceLock::new(),
             classifier_progress: Mutex::new(None),
         }
     }
@@ -654,16 +637,23 @@ impl RequestTracker {
     }
 
     /// Retain the frontend's authoritative rendered prompt token sequence for
-    /// opt-in response emission. First-write-wins.
+    /// opt-in response emission. First-write-wins, per slot.
     ///
     /// `engine_exact` is false when this stage could not produce the engine's
-    /// own sequence -- today, a multimodal prompt whose media placeholders the
-    /// worker has yet to expand. See [`CapturedPromptTokenIds`].
+    /// own sequence -- a multimodal prompt whose media placeholders the worker
+    /// has yet to expand, or a prompt a backend will truncate for itself.
+    ///
+    /// The two slots are independent on purpose. The readers ask different
+    /// questions and more than one stage may write: on a chat-processor path the
+    /// routed prompt is recorded before the processor reports the one it
+    /// tokenized. Sharing one slot would let whichever ran first decide both
+    /// answers, and a non-exact capture would silently block the exact one that
+    /// `return_token_ids` needs.
     pub fn set_prompt_token_ids(&self, token_ids: Vec<u32>, engine_exact: bool) {
-        let _ = self.prompt_token_ids.set(CapturedPromptTokenIds {
-            token_ids,
-            engine_exact,
-        });
+        if engine_exact {
+            let _ = self.engine_exact_prompt_token_ids.set(token_ids.clone());
+        }
+        let _ = self.prompt_token_ids.set(token_ids);
     }
 
     /// Overlay worker attribution forwarded by a standalone router (on the first chunk's
@@ -699,19 +689,23 @@ impl RequestTracker {
     /// expanded or not. The reader for the legacy `nvext` spelling, which has
     /// always reported this stage's view of the prompt.
     pub fn prompt_token_ids(&self) -> Option<&[u32]> {
-        self.prompt_token_ids
-            .get()
-            .map(|captured| captured.token_ids.as_slice())
+        self.prompt_token_ids.get().map(Vec::as_slice)
     }
 
-    /// The retained sequence only when it matches the engine's prompt. The
-    /// reader for vLLM's `return_token_ids` root field, whose contract is the
-    /// engine's prompt and nothing else. See [`CapturedPromptTokenIds`].
+    /// The retained sequence only when the stage that wrote it could prove it is
+    /// the engine's prompt. The reader for vLLM's `return_token_ids` root field,
+    /// whose contract is that sequence and nothing else.
+    ///
+    /// A multimodal prompt is rendered here with ONE placeholder token per
+    /// medium and expanded by the engine, so what this stage holds is shorter
+    /// than what ran and its positions do not line up with the generated ids.
+    /// `nvext.extra_fields=["prompt_token_ids"]` has always reported that
+    /// unexpanded form and keeps doing so; this reader must not, and a
+    /// token-level consumer could not tell the difference. Keeping them apart is
+    /// what stops a request that asks for BOTH from being served the legacy
+    /// value under the new name.
     pub fn engine_exact_prompt_token_ids(&self) -> Option<&[u32]> {
-        self.prompt_token_ids
-            .get()
-            .filter(|captured| captured.engine_exact)
-            .map(|captured| captured.token_ids.as_slice())
+        self.engine_exact_prompt_token_ids.get().map(Vec::as_slice)
     }
 
     /// Per-request timing. Starts from this process's own measurements; in the split-router
@@ -954,6 +948,38 @@ mod tests {
 
         assert_eq!(tracker.prompt_token_ids(), Some(&[101u32, 102, 103][..]));
         assert_eq!(tracker.engine_exact_prompt_token_ids(), None);
+    }
+
+    /// On a chat-processor path the routed prompt is recorded before the
+    /// processor reports the one it tokenized, so the exact write arrives
+    /// second. It must still win its own reader, or `return_token_ids` would
+    /// serve nothing whenever the capture happened to be recorded first.
+    #[test]
+    fn test_an_exact_capture_is_not_blocked_by_an_earlier_inexact_one() {
+        let tracker = RequestTracker::new();
+        tracker.set_prompt_token_ids(vec![101, 102], false);
+        tracker.set_prompt_token_ids(vec![101, 55, 55, 102], true);
+
+        // The legacy spelling keeps first-write-wins, as it always has.
+        assert_eq!(tracker.prompt_token_ids(), Some(&[101u32, 102][..]));
+        assert_eq!(
+            tracker.engine_exact_prompt_token_ids(),
+            Some(&[101u32, 55, 55, 102][..])
+        );
+    }
+
+    /// And the reverse: a later inexact write must not displace an exact one.
+    #[test]
+    fn test_an_inexact_capture_cannot_displace_an_exact_one() {
+        let tracker = RequestTracker::new();
+        tracker.set_prompt_token_ids(vec![101, 55, 55, 102], true);
+        tracker.set_prompt_token_ids(vec![101, 102], false);
+
+        assert_eq!(tracker.prompt_token_ids(), Some(&[101u32, 55, 55, 102][..]));
+        assert_eq!(
+            tracker.engine_exact_prompt_token_ids(),
+            Some(&[101u32, 55, 55, 102][..])
+        );
     }
 
     #[test]

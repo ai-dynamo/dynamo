@@ -110,6 +110,7 @@ yield {
     "index": 0,                      # the choice
     "delta": {"content": "Hello"},   # content, reasoning_content, refusal, tool_calls
     "token_ids": [9906],             # the generated tokens this step accounts for
+    "prompt_token_ids": [1, 2, 3],   # the engine's prompt; first step only
     "finish_reason": "stop",         # only on the step that ends the choice
 }
 ```
@@ -122,6 +123,7 @@ yield {
 | `finish_reason` | The engine's `finish_reason` for the choice, or `"stop"` when the processor matched a stop itself. Dynamo reports `tool_calls` for a choice that called a tool and then stopped. |
 | `stop_reason` | The stop string or token ID that ended the choice. |
 | `logprobs` | The OpenAI `logprobs` object for the tokens behind `delta`. |
+| `prompt_token_ids` | The prompt the processor tokenized, as the engine will run it: placeholders expanded, lining up with the `token_ids` beside it. Dynamo does not tokenize on this path, so it reports this as the response's `prompt_token_ids` for a `return_token_ids` request and omits the field entirely when no step carries one. Send it on the first step; Dynamo keeps the first value. Omit it rather than send a sequence the engine will change — a prompt the worker still has to expand, or one a backend will truncate for itself. |
 | `completion_usage`, `engine_data` | The engine's own values from the item the step was parsed from. Dynamo reads the prompt token count, cached tokens and prompt logprobs from them. |
 | `reasoning_tokens` | The choice's running count of reasoning tokens, when the processor's parser counts them. Sending it with the step that ends the choice is enough. |
 | `completion_token_ids` | The IDs to return as `nvext.completion_token_ids` with this step, when they differ from `token_ids`. |

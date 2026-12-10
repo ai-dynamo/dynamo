@@ -95,10 +95,16 @@ impl RequestEnvelope {
                 })
                 .filter(|args| !args.is_empty()),
             sampling_args: sampling_passthrough_args(chat),
-            wants_prompt_token_ids: chat
-                .nvext()
-                .and_then(|nvext| nvext.extra_fields.as_ref())
-                .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids")),
+            // Either spelling. `return_token_ids` counts here so a text request
+            // gets its root prompt on EVERY chat-processor path, not only the
+            // one whose processor reports a prompt of its own. A processor that
+            // does report one writes it engine-exact, and that write cannot be
+            // blocked by this capture: the tracker keeps the two apart.
+            wants_prompt_token_ids: chat.wants_prompt_token_ids()
+                || chat
+                    .nvext()
+                    .and_then(|nvext| nvext.extra_fields.as_ref())
+                    .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids")),
             prompt_has_media: crate::OpenAIPreprocessor::request_has_media(chat),
         }));
         scope
@@ -766,5 +772,60 @@ mod tests {
         scope.record_prompt(&[42]);
         assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 1);
         assert_eq!(tracker.prompt_token_ids(), Some(&[42][..]));
+    }
+
+    /// `return_token_ids` is the other spelling and reaches the same capture, so
+    /// a text request gets its root prompt on every chat-processor path, not
+    /// only the one whose processor reports a prompt of its own.
+    #[test]
+    fn return_token_ids_records_the_routed_prompt_for_any_processor() {
+        let envelope = envelope(None);
+        let request = chat_request(serde_json::json!({"return_token_ids": true}));
+        let mut scope = envelope.begin_chat(&request);
+        let tracker = Arc::new(RequestTracker::new());
+        scope.share_tracker(tracker.clone());
+
+        scope.record_prompt(&[1, 2, 3]);
+
+        assert_eq!(tracker.prompt_token_ids(), Some(&[1u32, 2, 3][..]));
+        assert_eq!(
+            tracker.engine_exact_prompt_token_ids(),
+            Some(&[1u32, 2, 3][..]),
+            "a text prompt has no placeholders for the engine to expand"
+        );
+    }
+
+    /// The same request with media: the routed ids hold ONE placeholder per
+    /// medium, so they are recorded for the legacy spelling only. A processor
+    /// that reports the expanded prompt still wins the engine-exact reader.
+    #[test]
+    fn media_keeps_the_routed_prompt_out_of_the_engine_exact_reader() {
+        let envelope = envelope(None);
+        // Not `chat_request`: that helper always overwrites `messages` with text.
+        let request: Context<NvCreateChatCompletionRequest> = Context::new(
+            serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "return_token_ids": true,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/i.png"}}
+                ]}]
+            }))
+            .unwrap(),
+        );
+        let mut scope = envelope.begin_chat(&request);
+        let tracker = Arc::new(RequestTracker::new());
+        scope.share_tracker(tracker.clone());
+
+        scope.record_prompt(&[1, 9, 3]);
+        assert_eq!(tracker.prompt_token_ids(), Some(&[1u32, 9, 3][..]));
+        assert_eq!(tracker.engine_exact_prompt_token_ids(), None);
+
+        // What the processor tokenized, arriving second, is the engine's.
+        tracker.set_prompt_token_ids(vec![1, 9, 9, 9, 3], true);
+        assert_eq!(
+            tracker.engine_exact_prompt_token_ids(),
+            Some(&[1u32, 9, 9, 9, 3][..])
+        );
     }
 }
