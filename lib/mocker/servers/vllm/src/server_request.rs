@@ -389,6 +389,8 @@ impl PreparedRequest {
                 ),
                 ("remote_host".to_string(), string_value("127.0.0.1")),
                 ("remote_port".to_string(), number_value(0.0)),
+                ("remote_blocks_expiry_time".to_string(), number_value(0.0)),
+                ("remote_lease_extension".to_string(), number_value(0.0)),
                 (
                     "remote_block_ids".to_string(),
                     Value {
