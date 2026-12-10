@@ -41,7 +41,7 @@ Engine commands, with gRPC on port 30001:
 
 | Engine | `main` command |
 |---|---|
-| vLLM | `vllm serve <model> --grpc-port 30001 --reasoning-parser none`, with `VLLM_USE_RUST_FRONTEND=1` set |
+| vLLM | `vllm serve <model> --grpc-port 30001`, with `VLLM_USE_RUST_FRONTEND=1` set; for `--reasoning-parser`, see [Where Flags Go](#where-flags-go) |
 | SGLang | `python3 -m sglang.launch_server --model-path <model> --grpc-port 30001 --incremental-streaming-output`, with `SGLANG_RUST_SERVER=1` set |
 | TensorRT-LLM | `python3 -m tensorrt_llm.commands.serve <model> --grpc --grpc-protocol openengine --port 30001` |
 
@@ -61,7 +61,13 @@ In-process workers take engine and Dynamo flags on one command line. With a side
 | Tool-call and reasoning parsers, namespace, endpoint types | Sidecar, as flags or `DYN_*` variables | `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--endpoint-types` |
 | Routing and request migration | Frontend | `DYN_ROUTER_MODE=kv`, `--migration-limit` |
 
-Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engine's parser off (`--reasoning-parser none`) and set the Dynamo parser on the sidecar.
+Dynamo parses tool calls and reasoning in the frontend, so set the Dynamo parsers on the sidecar. With vLLM, choose the engine's `--reasoning-parser` by model and engine version:
+
+- **Reasoning model, engine on `vllm-proto` 0.6.0 or later:** keep vLLM's reasoning parser on. Leave `--reasoning-parser` unset so vLLM uses its default, `auto`, or pass `--reasoning-parser <name>`. Also set `--dyn-reasoning-parser` on the sidecar. vLLM's parser decides when tool-call and structured-output grammars start, and Dynamo's parser fills `reasoning_content` and sends each request's thinking settings to vLLM. With `--reasoning-parser none`, grammars apply from the first generated token, and the sidecar rejects requests that set `max_thinking_tokens`. Parser names can differ between vLLM and Dynamo; see [Reasoning Parsing](../../use-cases/tool-calling-and-reasoning/reasoning-parsing.mdx).
+- **Engine older than `vllm-proto` 0.6.0:** start vLLM with `--reasoning-parser none`. If a Dynamo parser is set, the sidecar refuses to register an older engine that runs a reasoning parser. On these engines, grammars apply from the first generated token and thinking budgets are not available.
+- **Model that does not reason:** start vLLM with `--reasoning-parser none`.
+
+For the `vllm-proto` version of each vLLM release, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ## Examples
 
