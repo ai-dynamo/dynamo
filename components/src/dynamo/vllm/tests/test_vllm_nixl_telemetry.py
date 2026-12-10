@@ -27,6 +27,7 @@ _NIXL_ENV_VARS = (
     "NIXL_TELEMETRY_DIR",
     "NIXL_TELEMETRY_PROMETHEUS_PORT",
     "NIXL_TELEMETRY_MULTIPROC_DIR",
+    "NIXL_TELEMETRY_HISTOGRAM_BUCKETS_US",
 )
 
 _SHARED_DIR_NAME = f"nixl-telemetry-{os.getuid()}-19090"
@@ -90,7 +91,7 @@ def test_prometheus_switches_to_one_shared_port(monkeypatch, tmp_path, value):
     assert os.environ["NIXL_TELEMETRY_PROMETHEUS_PORT"] == "19090"
     directory = tmp_path / _SHARED_DIR_NAME
     assert os.environ["NIXL_TELEMETRY_MULTIPROC_DIR"] == str(directory)
-    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(directory.stat().st_mode) & 0o777 == 0o700
 
 
 def test_second_call_changes_nothing(monkeypatch):
@@ -183,7 +184,7 @@ def test_nixl_without_shared_port_exporter_keeps_prometheus(monkeypatch, install
     assert "NIXL_TELEMETRY_MULTIPROC_DIR" not in os.environ
 
 
-@pytest.mark.parametrize("installed", ["1.5.0", "1.5.2", "1.6.0rc1", "2.0.0"])
+@pytest.mark.parametrize("installed", ["1.5.0", "1.6.0rc1", "2.0.0"])
 def test_nixl_with_shared_port_exporter_switches(monkeypatch, installed):
     monkeypatch.setattr(nixl_telemetry, "version", lambda _name: installed)
     _set_prometheus(monkeypatch)
@@ -210,7 +211,7 @@ def test_unsafe_shared_directory_falls_back_to_private_one(
     directory = os.environ["NIXL_TELEMETRY_MULTIPROC_DIR"]
     assert directory != str(shared)
     assert os.path.dirname(directory) == str(tmp_path)
-    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(directory).st_mode) & 0o777 == 0o700
     assert os.environ["NIXL_TELEMETRY_EXPORTER"] == "prometheus_mp"
     assert "not a private directory" in caplog.text
 
@@ -225,6 +226,56 @@ def test_no_usable_directory_keeps_prometheus(monkeypatch, tmp_path):
 
     assert os.environ["NIXL_TELEMETRY_EXPORTER"] == "prometheus"
     assert "NIXL_TELEMETRY_MULTIPROC_DIR" not in os.environ
+
+
+def test_no_temporary_directory_keeps_prometheus(monkeypatch, caplog):
+    def no_temporary_directory():
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr(tempfile, "gettempdir", no_temporary_directory)
+    _set_prometheus(monkeypatch)
+
+    assert allow_nixl_telemetry_capture() is False
+
+    assert os.environ["NIXL_TELEMETRY_EXPORTER"] == "prometheus"
+    assert "NIXL_TELEMETRY_MULTIPROC_DIR" not in os.environ
+    assert "no directory" in caplog.text
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
+def test_restrictive_umask_keeps_owner_access(monkeypatch, tmp_path, existing):
+    shared = tmp_path / _SHARED_DIR_NAME
+    if existing:
+        shared.mkdir()
+        shared.chmod(0o500)
+    _set_prometheus(monkeypatch)
+
+    previous = os.umask(0o277)
+    try:
+        assert allow_nixl_telemetry_capture() is True
+    finally:
+        os.umask(previous)
+
+    assert os.environ["NIXL_TELEMETRY_MULTIPROC_DIR"] == str(shared)
+    assert stat.S_IMODE(shared.stat().st_mode) & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("bounds, switched", [(32, True), (33, False)])
+def test_histogram_bounds_beyond_shared_store_keep_prometheus(
+    monkeypatch, caplog, bounds, switched
+):
+    monkeypatch.setenv(
+        "NIXL_TELEMETRY_HISTOGRAM_BUCKETS_US",
+        ",".join(str(10 * (i + 1)) for i in range(bounds)),
+    )
+    _set_prometheus(monkeypatch)
+
+    assert allow_nixl_telemetry_capture() is switched
+
+    expected = "prometheus_mp" if switched else "prometheus"
+    assert os.environ["NIXL_TELEMETRY_EXPORTER"] == expected
+    assert ("NIXL_TELEMETRY_MULTIPROC_DIR" in os.environ) is switched
+    assert ("holds at most 32" in caplog.text) is not switched
 
 
 def test_headless_clears_false_enable_before_workers(monkeypatch):

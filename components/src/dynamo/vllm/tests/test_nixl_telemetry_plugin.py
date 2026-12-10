@@ -35,8 +35,6 @@ def test_installed_general_plugin_resolves_to_telemetry_helper():
     assert plugin.load() is allow_nixl_telemetry_capture
 
 
-# "shared": prometheus_mp when the installed NIXL ships it (1.5.0 or later);
-# otherwise the plugin keeps prometheus.
 @pytest.mark.parametrize(
     "enable, expected_enable, expected_exporter",
     [("n", None, "NOP"), ("y", "y", "shared"), (None, None, "shared")],

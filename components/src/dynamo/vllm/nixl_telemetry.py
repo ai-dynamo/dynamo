@@ -40,6 +40,11 @@ _NOP_EXPORTER = "NOP"
 # First NIXL release that ships the prometheus_mp exporter.
 _MIN_PROMETHEUS_MP_NIXL = (1, 5)
 
+_HISTOGRAM_BUCKETS_ENV = "NIXL_TELEMETRY_HISTOGRAM_BUCKETS_US"
+
+# Most histogram bounds a prometheus_mp store holds (NIXL's MP_STORE_MAX_BUCKETS).
+_PROMETHEUS_MP_MAX_BUCKETS = 32
+
 
 def allow_nixl_telemetry_capture() -> bool:
     """Make the NIXL environment give every vLLM agent a telemetry sink.
@@ -102,7 +107,9 @@ def _share_prometheus_port() -> bool:
         return False
 
     switching = os.environ[NIXL_TELEMETRY_EXPORTER_ENV] == PROMETHEUS_EXPORTER
-    if switching and not _nixl_ships_prometheus_mp():
+    if switching and not (
+        _nixl_ships_prometheus_mp() and _buckets_fit_prometheus_mp(port)
+    ):
         return False
 
     changed = False
@@ -135,6 +142,34 @@ def _nixl_ships_prometheus_mp() -> bool:
     )
 
 
+def _buckets_fit_prometheus_mp(port: int) -> bool:
+    """Whether prometheus_mp can hold the configured histogram bounds.
+
+    NIXL fails agent construction when the list is longer than a
+    prometheus_mp store holds; prometheus has no limit. Both exporters reject
+    a malformed list, so counting its entries is enough.
+    """
+    spec = os.environ.get(_HISTOGRAM_BUCKETS_ENV)
+    if not spec:
+        return True
+    bounds = spec.count(",") + 1
+    if bounds <= _PROMETHEUS_MP_MAX_BUCKETS:
+        return True
+    logger.warning(
+        "Kept the NIXL %s exporter: %s has %d bounds and %s holds at most %d. "
+        "Ranks that cannot bind port %d run without telemetry and vLLM fails "
+        "their KV transfers; use at most %d bounds to share the port.",
+        PROMETHEUS_EXPORTER,
+        _HISTOGRAM_BUCKETS_ENV,
+        bounds,
+        PROMETHEUS_MP_EXPORTER,
+        _PROMETHEUS_MP_MAX_BUCKETS,
+        port,
+        _PROMETHEUS_MP_MAX_BUCKETS,
+    )
+    return False
+
+
 def _shared_multiproc_dir(port: int) -> str | None:
     """Return a private directory that every rank on this host derives alike.
 
@@ -144,30 +179,22 @@ def _shared_multiproc_dir(port: int) -> str | None:
     then go unserved, but its transfers do not fail.
     """
     uid = os.getuid()
-    path = os.path.join(tempfile.gettempdir(), f"nixl-telemetry-{uid}-{port}")
+    try:
+        path = os.path.join(tempfile.gettempdir(), f"nixl-telemetry-{uid}-{port}")
+    except OSError as exc:
+        return _no_usable_directory(exc)
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)
-        info = os.lstat(path)
+        if _private_directory(path, uid):
+            return path
     except OSError:
-        info = None
-    if (
-        info is not None
-        and stat.S_ISDIR(info.st_mode)
-        and info.st_uid == uid
-        and not info.st_mode & 0o077
-    ):
-        return path
+        pass
 
     try:
         fallback = tempfile.mkdtemp(prefix="nixl-telemetry-")
+        os.chmod(fallback, 0o700)
     except OSError as exc:
-        logger.warning(
-            "Kept the NIXL %s exporter: no directory for %s is usable (%s)",
-            PROMETHEUS_EXPORTER,
-            NIXL_TELEMETRY_MULTIPROC_DIR_ENV,
-            exc,
-        )
-        return None
+        return _no_usable_directory(exc)
     logger.warning(
         "%s is not a private directory owned by this user. Using %s, so this "
         "process's NIXL metrics are not served with the other ranks'.",
@@ -175,3 +202,28 @@ def _shared_multiproc_dir(port: int) -> str | None:
         fallback,
     )
     return fallback
+
+
+def _private_directory(path: str, uid: int) -> bool:
+    """Whether path is a directory that only uid can access, with full owner access.
+
+    A restrictive umask can leave the owner without write or search access,
+    and NIXL fails agent construction when it cannot create its store file,
+    so missing owner bits are restored.
+    """
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        return False
+    if info.st_mode & 0o700 != 0o700:
+        os.chmod(path, stat.S_IMODE(info.st_mode) | 0o700)
+    return True
+
+
+def _no_usable_directory(exc: OSError) -> None:
+    logger.warning(
+        "Kept the NIXL %s exporter: no directory for %s is usable (%s)",
+        PROMETHEUS_EXPORTER,
+        NIXL_TELEMETRY_MULTIPROC_DIR_ENV,
+        exc,
+    )
+    return None

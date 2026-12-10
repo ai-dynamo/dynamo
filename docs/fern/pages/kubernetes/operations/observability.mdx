@@ -159,9 +159,10 @@ three variables explicitly anywhere else.
 A worker that runs several ranks in one container builds one NIXL agent per rank. For SGLang, the
 configured port is the base of a range: SGLang gives node-local rank *i* the port `base + i` and the
 operator declares each one as a separate container port (`nixl`, `nixl-1`, …) when
-`NIXL_TELEMETRY_ENABLE=y` (case-insensitive). vLLM ranks share the one port instead: Dynamo switches
-vLLM workers to NIXL's `prometheus_mp` exporter, where one rank serves the metrics of every rank and
-each series carries a `pid` label. See `NIXL_TELEMETRY_EXPORTER` in
+`NIXL_TELEMETRY_ENABLE=y` (case-insensitive). With NIXL 1.5.0 or later, vLLM ranks share the one port
+instead: Dynamo switches vLLM workers to NIXL's `prometheus_mp` exporter, where one rank on each node
+serves the metrics of every rank on that node and each series carries a `pid` label. See
+`NIXL_TELEMETRY_EXPORTER` in
 [Environment Variables](../../reference/observability/environment-variables.mdx#system-and-metrics).
 
 For upgrade compatibility, literal enable values `1`, `yes`, `on`, `true`, and `enable`
