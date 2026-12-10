@@ -217,6 +217,7 @@ async def test_connector_downloads_remote_media_with_dynamo_fetcher(
 
 
 @pytest.mark.vllm
+@pytest.mark.multimodal
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheme", ["https", "data"])
 @pytest.mark.parametrize(
