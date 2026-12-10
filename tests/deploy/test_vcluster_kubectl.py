@@ -995,6 +995,40 @@ def test_helm_h1b_pending_install_created_during_the_call_is_not_own(
     ]
 
 
+# The tunnel is down when the call starts, so the history read fails too: with
+# no baseline, a pending revision that the retry meets counts as another job's.
+@pytest.mark.parametrize(
+    "error,advance",
+    [
+        (HELM_UNREACHABLE_EOF, None),
+        (
+            "wait.go:48: [debug] beginning wait for 2 resources with timeout of 30s",
+            "200",
+        ),
+    ],
+    ids=["unreachable", "stopped-at-limit"],
+)
+def test_helm_pending_revision_after_an_unreadable_history_is_not_own(
+    stubs, monkeypatch, error, advance
+):
+    monkeypatch.setenv("HISTORY_ERROR", HELM_UNREACHABLE_EOF)
+    monkeypatch.setenv("ERROR", error)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    if advance:
+        monkeypatch.setenv("UPGRADE_ADVANCE", advance)
+
+    result = run_helm_retry(stubs, *HELM_ARGS, "--timeout", "30s")
+
+    assert result.returncode == 1
+    assert OWN_PENDING not in result.stderr
+    assert "Cannot read the history of release dynamo-platform" in result.stderr
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
+    assert (
+        "another operation (install/upgrade/rollback) is in progress" in result.stderr
+    )
+
+
 # A new pending revision counts as this call's only after a retried attempt
 # that may have got past the release write. helm 3 runs the reachability
 # check, the server version read, the build of the release manifest (with its
@@ -1493,23 +1527,31 @@ def test_platform_step_does_not_wait_for_its_own_pending_revision(stubs, monkeyp
 
 
 @pytest.mark.parametrize(
-    "revisions",
+    "revisions,history_error",
     [
         # H1: another job's install was pending before this step started.
-        [{"revision": 1, "status": "pending-install"}],
+        ([{"revision": 1, "status": "pending-install"}], None),
         # H1b: another job's install started while this step waited to retry.
-        [],
+        ([], None),
+        # H1b with the tunnel down from the start: no history to compare.
+        ([], HELM_UNREACHABLE_EOF),
     ],
-    ids=["h1-pending-before-the-call", "h1b-pending-during-the-call"],
+    ids=[
+        "h1-pending-before-the-call",
+        "h1b-pending-during-the-call",
+        "h1b-unreadable-history",
+    ],
 )
 def test_platform_step_adopts_another_jobs_pending_install_after_a_failed_attempt(
-    stubs, monkeypatch, revisions
+    stubs, monkeypatch, revisions, history_error
 ):
     # The first attempt failed at helm's reachability check, before it could
     # read or write the release.
     monkeypatch.setenv("REVISIONS", json.dumps(revisions))
     if not revisions:
         monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    if history_error:
+        monkeypatch.setenv("HISTORY_ERROR", history_error)
     monkeypatch.setenv("ERROR", HELM_UNREACHABLE_EOF)
     monkeypatch.setenv("FAILURES", "1")
     monkeypatch.setenv("STATUS_DEPLOYED_AFTER", "2")
