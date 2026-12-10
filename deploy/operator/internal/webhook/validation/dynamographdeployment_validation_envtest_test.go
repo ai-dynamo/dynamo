@@ -82,6 +82,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	const customSidecarImage = "runtime:custom"
 	const trtllmBackendFramework = "trtllm"
 	const roleTemplateSecret = "role-template-secret-canary"
+	const nativeGroveTopologyRemoval = "Forbidden: cannot remove a native Grove topology constraint after creation. Delete and recreate the DynamoGraphDeployment to remove it"
 
 	longDGDName := "test-graph-" + strings.Repeat("x", 50)
 	boundaryComponentName := "w" + strings.Repeat("x", 36)
@@ -3556,14 +3557,57 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 		},
 		{
-			name: "provider override can be removed without lifecycle status",
+			name: "cannot remove the native Grove root topology override",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.ProviderOverride = groveProviderOverride(
 					provideroverride.TargetPodCliqueSet,
 					`{"spec":{"template":{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}}}}}`,
 				)
 			}),
-			deployment: betaDGDForAdmission(nil),
+			deployment:      betaDGDForAdmission(nil),
+			wantWebhookErrs: []string{"spec.providerOverride: " + nativeGroveTopologyRemoval},
+		},
+		{
+			name: "cannot remove native Grove component topology while retaining its rolling update budget",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.Replicas = new(int32(4))
+				worker.ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}},"rollingUpdate":{"maxUnavailable":1}}`)
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.Replicas = new(int32(4))
+				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":1}}`)
+			}),
+			wantWebhookErrs: []string{"spec.components[1].providerOverride: " + nativeGroveTopologyRemoval},
+		},
+		{
+			name: "can update the rolling update budget while retaining native Grove component topology",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.Replicas = new(int32(4))
+				worker.ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}},"rollingUpdate":{"maxUnavailable":1}}`)
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.Replicas = new(int32(4))
+				worker.ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"rack"}},"rollingUpdate":{"maxUnavailable":2}}`)
+			}),
+		},
+		{
+			name: "cannot remove native Grove role topology while another role retains it",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				setBetaExplicitMultinodeRoles(worker, 2)
+				worker.Roles[0].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
+				worker.Roles[1].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				setBetaExplicitMultinodeRoles(worker, 2)
+				worker.Roles[1].ProviderOverride = groveProviderOverride("", `{"topologyConstraint":{"topologyName":"grove-topology","pack":{"required":"host"}}}`)
+			}),
+			wantWebhookErrs: []string{"spec.components[1].roles[0].providerOverride: " + nativeGroveTopologyRemoval},
 		},
 		{
 			name: "valid Grove component and multinode role overrides are admitted and defaulted",

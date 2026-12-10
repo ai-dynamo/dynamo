@@ -52,14 +52,11 @@ func (r *dgdGroveTopologyConditionReconciler) Reconcile(
 	req groveReconcileRequest,
 	result *workloadProgramResult,
 ) {
-	if result == nil {
+	// Project status only when typed or provider-native topology is configured.
+	if result == nil || (!req.DGD.HasAnyTopologyConstraint() && !provideroverride.HasGroveTopologyOverrides(req.DGD)) {
 		return
 	}
 	status := &result.Status
-	if !req.DGD.HasAnyTopologyConstraint() && !provideroverride.HasGroveTopologyOverrides(req.DGD) {
-		meta.RemoveStatusCondition(&status.Conditions, nvidiacomv1beta1.ConditionTypeTopologyLevelsAvailable)
-		return
-	}
 	logger := log.FromContext(ctx)
 
 	pcs := &grovev1alpha1.PodCliqueSet{}

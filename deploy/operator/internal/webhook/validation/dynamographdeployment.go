@@ -20,6 +20,7 @@ package validation
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -990,6 +991,11 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 		)...)
 	}
 
+	allErrs = append(allErrs, validateGroveTopologyOverrideRemoval(
+		newSpec.ProviderOverride, oldSpec.ProviderOverride, provideroverride.ScopeRoot,
+		nil, nil, fldPath.Child("providerOverride"),
+	)...)
+
 	newComponents := componentsByName(newSpec.Components)
 	oldComponents := componentsByName(oldSpec.Components)
 
@@ -1034,6 +1040,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 			canModifyReplicas,
 			nvidiacomv1beta1.DynamoGraphDeploymentGVK.GroupKind(),
 		)...)
+		allErrs = append(allErrs, validateGroveComponentTopologyOverrideRemovals(newComponent, oldComponent, sourcePath)...)
 		allErrs = append(allErrs, v.validateDynamoGraphDeploymentSharedSpecUpdate(
 			newComponent,
 			oldComponent,
@@ -1095,6 +1102,53 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 	}
 
 	return allErrs
+}
+
+// validateGroveComponentTopologyOverrideRemovals checks each existing Grove topology owner.
+func validateGroveComponentTopologyOverrideRemovals(
+	newComponent, oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	fldPath *field.Path,
+) field.ErrorList {
+	allErrs := validateGroveTopologyOverrideRemoval(
+		newComponent.ProviderOverride, oldComponent.ProviderOverride, provideroverride.ScopeComponent,
+		newComponent, oldComponent, fldPath.Child("providerOverride"),
+	)
+
+	rolesPath := fldPath.Child("roles")
+	for i := range oldComponent.Roles {
+		oldRole := &oldComponent.Roles[i]
+		scope, ok := provideroverride.ScopeForComponentRole(oldRole.Name)
+		if !ok {
+			continue
+		}
+		newIndex := slices.IndexFunc(newComponent.Roles, func(role nvidiacomv1beta1.ComponentRoleSpec) bool {
+			return role.Name == oldRole.Name
+		})
+		var newOverride *nvidiacomv1beta1.ProviderOverride
+		overridePath := rolesPath
+		if newIndex >= 0 {
+			newOverride = newComponent.Roles[newIndex].ProviderOverride
+			overridePath = rolesPath.Index(newIndex).Child("providerOverride")
+		}
+		allErrs = append(allErrs, validateGroveTopologyOverrideRemoval(
+			newOverride, oldRole.ProviderOverride, scope, newComponent, oldComponent, overridePath,
+		)...)
+	}
+	return allErrs
+}
+
+func validateGroveTopologyOverrideRemoval(
+	newOverride, oldOverride *nvidiacomv1beta1.ProviderOverride,
+	scope provideroverride.Scope,
+	newComponent, oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	fldPath *field.Path,
+) field.ErrorList {
+	if providerOverrideWritesGroveTopology(oldOverride, consts.WorkloadProviderGrove, scope, oldComponent) &&
+		!providerOverrideWritesGroveTopology(newOverride, consts.WorkloadProviderGrove, scope, newComponent) {
+		return field.ErrorList{field.Forbidden(fldPath,
+			"cannot remove a native Grove topology constraint after creation. Delete and recreate the DynamoGraphDeployment to remove it")}
+	}
+	return nil
 }
 
 // validateDynamoGraphDeploymentSharedSpecUpdate validates DGD-specific component fields on update.
