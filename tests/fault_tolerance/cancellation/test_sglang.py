@@ -198,6 +198,16 @@ class DynamoWorkerProcess(ManagedProcess):
         return super().__exit__(exc_type, exc_val, exc_tb)
 
 
+def _wait_for_frontend_model_ready(frontend: DynamoFrontendProcess) -> None:
+    # Worker health can pass before the frontend discovers both workers.
+    frontend._check_url(
+        f"http://localhost:{frontend.frontend_port}/v1/models/"
+        f"{FAULT_TOLERANCE_MODEL_NAME}/ready",
+        timeout=30,
+        sleep=0.2,
+    )
+
+
 @pytest.mark.timeout(160)  # 3x average
 @pytest.mark.gpu_1
 @pytest.mark.skip(reason="DYN-2265")
@@ -368,8 +378,7 @@ def test_request_cancellation_sglang_decode_cancel(
             ) as prefill_worker:
                 logger.info(f"Prefill Worker PID: {prefill_worker.get_pid()}")
 
-                # TODO: Why wait after worker ready fixes frontend 404 / 500 flakiness?
-                time.sleep(2)
+                _wait_for_frontend_model_ready(frontend)
 
                 # Step 4: Test request cancellation during decode phase
                 logger.info(
@@ -480,7 +489,7 @@ def test_request_cancellation_sglang_prefill_cancel(
                 mode="prefill",
                 serialize_requests=True,
             ) as prefill_worker:
-                time.sleep(2)
+                _wait_for_frontend_model_ready(frontend)
                 decode_log_offset = len(read_log_content(decode_worker.log_path))
                 max_tokens = (
                     PREFILL_CANCELLATION_MAX_TOKENS
