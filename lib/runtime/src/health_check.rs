@@ -3,7 +3,6 @@
 
 use crate::DistributedRuntime;
 use crate::config::HealthStatus;
-use crate::engine::AsyncEngine;
 use crate::pipeline::SingleIn;
 use crate::protocols::maybe_error::MaybeError;
 use futures::StreamExt;

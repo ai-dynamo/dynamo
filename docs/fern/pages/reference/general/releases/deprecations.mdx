@@ -365,6 +365,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Delete the import. If the code depended on one of these for behavior, the `Reason` column names what owns it now; otherwise there is nothing to port.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **`IndexerQueryRequest` has a new public field, `max_reusable_blocks`** ([#16875](https://github.com/ai-dynamo/dynamo/pull/16875)). The Router sets it on every query whose prompt token length it knows, and the indexer applies it only to the workers of a hybrid model (attention plus recurrent state). Rust code that builds the request with a struct literal that lists every field no longer compiles, including through the `dynamo_kv_router` alias. The wire format is unchanged for existing clients: the field is optional, and a sender omits it when it is unset.
+
+  > **Migrate:** End the struct literal with `..Default::default()`, or set `max_reusable_blocks: None`.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Control-token spellings in chat request text tokenize as text by default** ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159)). With `--dyn-chat-processor dynamo`, Jinja chat templates treat recognized control-token spellings in messages, tool definitions, and `response_format` values as ordinary text. Templates can still interpret markers they read from assistant history. Dynamo rejects rendered chat prompts containing NUL bytes before tokenization.
 
   > **Migrate:** For non-Harmony Jinja templates that rely on clients sending control tokens in message text, set `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0`.

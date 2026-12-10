@@ -19,14 +19,7 @@ use crate::{
     config::{self, RuntimeConfig},
 };
 
-use futures::Future;
-use once_cell::sync::OnceCell;
-use std::{
-    mem::ManuallyDrop,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
-use tokio::{signal, sync::Mutex, task::JoinHandle};
+use std::{mem::ManuallyDrop, sync::Arc, time::Duration};
 
 pub use tokio_util::sync::CancellationToken;
 

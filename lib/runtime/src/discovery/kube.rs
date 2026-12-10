@@ -5,7 +5,7 @@ mod crd;
 mod daemon;
 mod utils;
 
-pub use crd::{DynamoWorkerMetadata, DynamoWorkerMetadataSpec};
+pub use crd::DynamoWorkerMetadata;
 // hash_pod_name/hash_container_name are used by C bindings and the Rust EPP
 // for pod- and container-level worker ID mapping.
 pub use utils::{hash_container_name, hash_pod_name};
@@ -18,7 +18,7 @@ use crate::CancellationToken;
 use crate::discovery::{
     Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryMetadata,
     DiscoveryQuery, DiscoverySpec, DiscoveryStream, MAX_JSON_SAFE_PUBLISHER_ID,
-    ModelCardInstanceId, reconcile_discovery_snapshot, resync_discovery_events,
+    ModelCardInstanceId, resync_discovery_events,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -651,7 +651,9 @@ mod tests {
     use super::*;
     use crate::component::TransportType;
     use crate::discovery::startup_contract as contract;
-    use crate::discovery::{EventScope, EventTransport, ModelTaintsUpdate};
+    use crate::discovery::{
+        EventScope, EventTransport, ModelTaintsUpdate, reconcile_discovery_snapshot,
+    };
 
     // Regression: suppressing NotFound reports healthy for a missing discovery
     // API, even though discovery cannot list or watch any workers.
@@ -719,7 +721,6 @@ mod tests {
                 pod_name: "worker".into(),
                 pod_namespace: "default".into(),
                 pod_uid: "uid".into(),
-                system_port: 0,
                 mode: KubeDiscoveryMode::Pod,
                 target: utils::KubeDiscoveryTarget::Pod("worker".into()),
             },
@@ -846,7 +847,6 @@ mod tests {
                 pod_name: "worker-a".to_string(),
                 pod_namespace: "ns".to_string(),
                 pod_uid: "pod-uid".to_string(),
-                system_port: 0,
                 mode: KubeDiscoveryMode::Pod,
                 target: utils::KubeDiscoveryTarget::Pod("worker-a".to_string()),
             },
