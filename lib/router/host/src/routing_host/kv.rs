@@ -617,7 +617,7 @@ impl RoutingHost {
                     if dp_rank == worker.dp_rank {
                         self.kv_router().mark_rank_overloaded(worker);
                         tracing::debug!(
-                            worker_id = worker.worker_id,
+                            instance_id = worker.worker_id,
                             dp_rank,
                             routing_event = "worker_rank_overloaded",
                             "marking worker rank overloaded with a bounded backpressure lease"
