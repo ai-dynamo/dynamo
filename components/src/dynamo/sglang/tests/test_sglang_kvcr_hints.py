@@ -11,6 +11,7 @@ import pytest
 
 from dynamo.common.constants import (
     KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
     KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
 )
@@ -24,7 +25,7 @@ from dynamo.sglang.kv_hints import (
 # Marker-only collection may provide only partial SGLang stubs.
 _register_import_error = None
 try:
-    from dynamo.sglang import register
+    from dynamo.sglang import _compat, register
 except ImportError as exc:
     register = None
     _register_import_error = exc
@@ -40,8 +41,14 @@ pytestmark = [
 
 
 class _HintEngine:
-    async def async_generate(self, *, kv_hints=None):
+    tokenizer_manager = SimpleNamespace(mm_processor=None)
+
+    async def async_generate(self, *, kv_hints=None, mm_routing_labels=None):
         return kv_hints
+
+
+class _CanonicalHintEngine(_HintEngine):
+    tokenizer_manager = SimpleNamespace(mm_processor=object())
 
 
 class _OldEngine:
@@ -63,7 +70,12 @@ def test_router_hint_forwarding_is_private_and_lossless():
     assert kv_hint_kwargs(_HintEngine(), {"nvext": {"kv_hint": hint}}) == {}
 
 
-def test_linker_hint_advertisement_requires_real_inventory_and_supported_engine():
+@pytest.mark.parametrize(
+    "canonical,expected", [(False, True), (True, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1)]
+)
+def test_linker_hint_advertisement_requires_real_inventory_and_supported_engine(
+    canonical, expected
+):
     worker_type = WorkerType.Prefill
     args = SimpleNamespace(
         enable_hierarchical_cache=False,
@@ -90,9 +102,11 @@ def test_linker_hint_advertisement_requires_real_inventory_and_supported_engine(
     runtime = SimpleNamespace(
         set_engine_specific=lambda k, v: values.update({k: json.loads(v)})
     )
-    publish_kvcr_hint_capabilities(runtime, engine, args, worker_type)
+    publish_kvcr_hint_capabilities(
+        runtime, engine, args, worker_type, canonical_block_ids=canonical
+    )
     assert values == {
-        KV_HINT_TRANSFER_CAPABILITY_KEY: True,
+        KV_HINT_TRANSFER_CAPABILITY_KEY: expected,
         KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY: str(worker_type),
         KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY: {
             "0": "tcp://worker:24100"
@@ -177,6 +191,7 @@ def test_hicache_endpoint_layout_comes_from_scheduler_metadata(change):
     [
         ({}, False, _HintEngine),
         ({}, True, _HintEngine),
+        ({}, True, _CanonicalHintEngine),
         ({}, True, _OldEngine),
         ({"nnodes": 2}, True, _HintEngine),
         ({"pp_size": 2}, True, _HintEngine),
@@ -209,6 +224,7 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
             "page_size": 64,
             "model_path": "test-model",
             "served_model_name": "test-model",
+            "kv_events_config": '{"format": "dynamo"}',
             # Publication must not parse config or derive ports from it.
             "hicache_storage_backend_extra_config": "not JSON",
             **change,
@@ -223,8 +239,18 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
     monkeypatch.setattr(register, "get_runtime_config", AsyncMock(return_value=runtime))
     register_model = AsyncMock()
     monkeypatch.setattr(register, "register_model", register_model)
+    canonical = engine_type is _CanonicalHintEngine
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    monkeypatch.setattr(
+        _compat,
+        "BlockStored",
+        SimpleNamespace(__struct_fields__=("request_cache_salt",)),
+    )
     dynamo_args = SimpleNamespace(
-        use_sglang_tokenizer=False, model_source_uri=None, custom_jinja_template=None
+        use_sglang_tokenizer=False,
+        model_source_uri=None,
+        custom_jinja_template=None,
+        use_kv_events=True,
     )
     kwargs = {"forwards_kv_hints": True} if forwards_kv_hints else {}
     engine = engine_type()
@@ -256,6 +282,13 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
         )
     )
     register_model.assert_awaited_once()
+    identity = register_model.await_args.kwargs["indexer_identity"]
+    if canonical:
+        assert (
+            identity["semantics"]["kv_event_block_id_scheme"] == "dynamo-canonical-v1"
+        )
+    else:
+        assert identity is None
     metadata = {
         key: value
         for key, value in metadata.items()
@@ -266,9 +299,11 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
             KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
         )
     }
-    if not change and forwards_kv_hints and engine_type is _HintEngine:
+    if not change and forwards_kv_hints and engine_type is not _OldEngine:
         assert metadata == {
-            KV_HINT_TRANSFER_CAPABILITY_KEY: True,
+            KV_HINT_TRANSFER_CAPABILITY_KEY: (
+                KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1 if canonical else True
+            ),
             KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY: "aggregated",
             KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY: {
                 "0": "tcp://worker-a:28071",
