@@ -538,7 +538,8 @@ where
         };
 
         let selected = self.select_by(mode)?;
-        tracing::info!(
+        // The route span that `bidirectional_dispatch` opens records the worker and the mode.
+        tracing::debug!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
             candidate_count = selected.candidate_count,
