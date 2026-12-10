@@ -388,6 +388,19 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ));
     }
 
+    // The engine plugins `--direct` frontends dial: the shipped ones first, so a catalog that
+    // reuses one of their names fails here instead of replacing it.
+    #[cfg(feature = "custom-engine")]
+    let engines = llm::entrypoint::linked_engine_plugins(dynamo_engine_catalog::register);
+    #[cfg(not(feature = "custom-engine"))]
+    let engines = llm::entrypoint::linked_engine_plugins(|_| Ok(()));
+    let engines = engines.map_err(PyRuntimeError::new_err)?;
+    if !dynamo_engine_plugins::install_engine_plugin_registry(engines) {
+        return Err(PyRuntimeError::new_err(
+            "engine plugin registry already installed",
+        ));
+    }
+
     // Size the runtime the bridge may build for itself.
     //
     // `DistributedRuntime::new` gives the bridge a configured runtime, but only when it gets
@@ -435,6 +448,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_slot_tracker, m)?)?;
     m.add_function(wrap_pyfunction!(run_select_service, m)?)?;
     m.add_function(wrap_pyfunction!(llm::entrypoint::make_engine, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::replay::run_mocker_offline_replay, m)?)?;
     m.add_function(wrap_pyfunction!(llm::replay::run_mocker_trace_replay, m)?)?;
     m.add_function(wrap_pyfunction!(
         llm::replay::run_mocker_synthetic_trace_replay,
@@ -451,6 +465,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TransportType>()?;
     m.add_class::<AsyncResponseStream>()?;
     m.add_class::<PyAsyncRequestStream>()?;
+    m.add_class::<RuntimeConfigWatch>()?;
     m.add_class::<llm::entrypoint::EntrypointArgs>()?;
     m.add_class::<llm::frontend_routes::PyFrontendRoute>()?;
     m.add_class::<llm::frontend_routes::PyFrontendResponse>()?;
@@ -877,6 +892,13 @@ fn register_model<'p>(
         }
     }
 
+    let is_actions = model_type.inner.supports_actions();
+    if is_actions && !matches!(model_input, ModelInput::Text) {
+        return Err(PyValueError::new_err(
+            "register_model: ModelType.Actions requires ModelInput.Text (frames pass through opaque)",
+        ));
+    }
+
     let model_input = match model_input {
         ModelInput::Text => dynamo_model_card::model_type::ModelInput::Text,
         ModelInput::Tokens => dynamo_model_card::model_type::ModelInput::Tokens,
@@ -1005,7 +1027,13 @@ fn register_model<'p>(
         // These model types handle model loading internally. External adapters can
         // opt into the same minimal card without resolving local or HF assets.
         // Ordinary audio registrations retain the builder's metadata and checksum.
-        if is_tensor_based || is_images || is_videos || is_realtime || skip_model_assets {
+        if is_tensor_based
+            || is_images
+            || is_videos
+            || is_realtime
+            || is_actions
+            || skip_model_assets
+        {
             let model_name = model_name.unwrap_or_else(|| source_path.clone());
             let mut card =
                 dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(&model_name);
@@ -1027,15 +1055,13 @@ fn register_model<'p>(
             card.worker_type = worker_type_value;
             card.needs = needs_value.clone();
             card.user_data = user_data_json;
-            // The audio handler resolves aliases to the primary model name.
-            // Preserve the existing alias behavior for other minimal-card types.
-            if is_audios {
+            if is_audios || is_actions {
                 card.set_aliases(model_aliases);
             } else if !model_aliases.is_empty() {
                 tracing::warn!(
                     model_name = %model_name,
                     "Ignoring served-model-name aliases: not supported for \
-                     non-audio minimal model cards"
+                     this minimal model card"
                 );
             }
 
@@ -1443,6 +1469,10 @@ impl ModelType {
     #[classattr]
     const Realtime: Self = ModelType {
         inner: dynamo_model_card::model_type::ModelType::Realtime,
+    };
+    #[classattr]
+    const Actions: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Actions,
     };
     #[classattr]
     const Classify: Self = ModelType {
@@ -2253,6 +2283,18 @@ impl Client {
         })
     }
 
+    /// Watch the runtime config of each instance of this endpoint: an async
+    /// iterator of `{instance_id: ModelRuntimeConfig}` maps, one per change.
+    fn watch_runtime_configs(&self) -> RuntimeConfigWatch {
+        RuntimeConfigWatch {
+            state: Arc::new(RuntimeConfigWatchState {
+                endpoint: self.endpoint.clone(),
+                lifecycle: self.endpoint.drt().primary_token().child_token(),
+                watch: tokio::sync::OnceCell::new(),
+            }),
+        }
+    }
+
     /// Issue a request to the endpoint using the default routing strategy.
     #[pyo3(signature = (request, annotated=DEFAULT_ANNOTATED_SETTING, context=None))]
     fn generate<'p>(
@@ -2689,6 +2731,78 @@ impl PyAsyncRequestStream {
                 Some(pyobj) => Ok(pyobj),
                 None => Err(PyStopAsyncIteration::new_err("Request stream exhausted")),
             }
+        })
+    }
+}
+
+/// The async iterator `Client.watch_runtime_configs()` returns. It reads
+/// `runtime_config_watch`, the watch the router reads, and yields its map each
+/// time the map changes. The watch starts on the first `__anext__` and stops
+/// when the runtime shuts down, or once this object and every pending
+/// `__anext__` are gone.
+#[pyclass]
+pub(crate) struct RuntimeConfigWatch {
+    state: Arc<RuntimeConfigWatchState>,
+}
+
+struct RuntimeConfigWatchState {
+    endpoint: rs::component::Endpoint,
+    /// Bounds the watch's background tasks; cancelled on drop.
+    lifecycle: rs::CancellationToken,
+    watch: tokio::sync::OnceCell<Mutex<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>,
+}
+
+impl Drop for RuntimeConfigWatchState {
+    fn drop(&mut self) {
+        self.lifecycle.cancel();
+    }
+}
+
+#[pymethods]
+impl RuntimeConfigWatch {
+    /// Required by the `AsyncIterator` protocol.
+    #[pyo3(name = "__aiter__")]
+    fn aiter(slf: PyRef<Self>, py: Python) -> PyResult<Py<PyAny>> {
+        slf.into_py_any(py)
+    }
+
+    /// Required by the `AsyncIterator` protocol. Resolves to the next map once
+    /// it differs from the last one returned, or raises `StopAsyncIteration`
+    /// when the watch has stopped.
+    #[pyo3(name = "__anext__")]
+    fn next<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let state = self.state.clone();
+        crate::future_into_py(py, async move {
+            let watch = state
+                .watch
+                .get_or_try_init(|| async {
+                    dynamo_state_sync::runtime_configs::runtime_config_watch(
+                        &state.endpoint,
+                        state.lifecycle.clone(),
+                    )
+                    .await
+                    .map(Mutex::new)
+                })
+                .await
+                .map_err(to_pyerr)?;
+            let mut watch = watch.lock().await;
+            if watch.changed().await.is_err() {
+                return Err(PyStopAsyncIteration::new_err(
+                    "Runtime config watch stopped",
+                ));
+            }
+            Ok(watch
+                .borrow_and_update()
+                .iter()
+                .map(|(instance_id, config)| {
+                    (
+                        *instance_id,
+                        ModelRuntimeConfig {
+                            inner: config.clone(),
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>())
         })
     }
 }

@@ -1633,6 +1633,10 @@ def test_build_sampling_params_maps_guided_decoding_to_json_schema():
         ({"regex": "a+"}, {"regex": "a+"}),
         ({"choice": ["yes", "no"]}, {"regex": "(yes|no)"}),
         ({"grammar": 'root ::= "a"'}, {"ebnf": 'root ::= "a"'}),
+        (
+            {"grammar": 'root ::= "a"', "ebnf_full_assistant": True},
+            {"ebnf": 'root ::= "a"', "ebnf_full_assistant": True},
+        ),
     ],
 )
 def test_build_sampling_params_maps_non_json_guided_decoding(guided_decoding, expected):
@@ -1717,6 +1721,7 @@ def test_build_sampling_params_degenerate_choice_does_not_hide_later_constraint(
         {"regex": "a+"},
         {"choice": ["yes", "no"]},
         {"grammar": 'root ::= "a"'},
+        {"grammar": 'root ::= "a"', "ebnf_full_assistant": True},
         # Modifiers ride along with a constraint on the wire. SGLang has no
         # SamplingParams field for either, so they must not be forwarded.
         {"json": {"type": "object"}, "whitespace_pattern": "[\n ]?"},
@@ -2462,7 +2467,8 @@ async def test_process_token_stream_waits_for_complete_usage_metadata(missing_fi
 
 
 @pytest.mark.asyncio
-async def test_process_token_stream_reports_metadata_changes_per_choice():
+@pytest.mark.parametrize("has_reasoning", [True, False])
+async def test_process_token_stream_reports_metadata_changes_per_choice(has_reasoning):
     handler = _new_decode_handler()
     responses = [
         {
@@ -2474,6 +2480,9 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "cached_tokens": cached_tokens,
+                "reasoning_tokens": (
+                    ({0: 4, 1: 8}[index] if reason else 1) if has_reasoning else 0
+                ),
             },
         }
         for index, prompt_tokens, completion_tokens, cached_tokens, reason in [
@@ -2490,7 +2499,7 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
     ]
 
     chunks = await _collect(
-        handler._process_token_stream(_stream(responses), _Context())
+        handler._process_token_stream(_stream(responses), _Context(), num_choices=2)
     )
 
     assert ["completion_usage" in chunk for chunk in chunks] == [
@@ -2513,7 +2522,18 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
     }
     assert "prompt_tokens_details" not in chunks[0]["completion_usage"]
     assert chunks[-2]["completion_usage"]["completion_tokens"] == 2
-    assert chunks[-1]["completion_usage"]["completion_tokens"] == 5
+    assert all(
+        "completion_tokens_details" not in chunk.get("completion_usage", {})
+        for chunk in chunks[:-1]
+    )
+    assert chunks[-1]["completion_usage"]["completion_tokens"] == 7
+    assert chunks[-1]["completion_usage"]["total_tokens"] == 11
+    if has_reasoning:
+        assert chunks[-1]["completion_usage"]["completion_tokens_details"] == {
+            "reasoning_tokens": 6
+        }
+    else:
+        assert "completion_tokens_details" not in chunks[-1]["completion_usage"]
 
 
 @pytest.mark.asyncio

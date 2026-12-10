@@ -168,9 +168,9 @@ jobs:
             --build-arg DOCKER_PROXY=${ECR_HOSTNAME}/dockerhub/ \
             -f deploy/power-agent/Dockerfile deploy/power-agent
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Lint and test Helm chart
         run: make -C deploy/helm/charts/power-agent lint test
 
@@ -428,6 +428,8 @@ jobs:
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
       build_timeout_minutes: 45
+      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      aisim_data_image: true
       # OSRB CSV diff baseline: post-merge context. main -> previous commit;
       # release/* -> prior release tag (see resolve_diff_base.py).
       diff_event_context: push
@@ -920,7 +922,9 @@ jobs:
       needs.planner-build.result == 'success'
     uses: $/.github/workflows/shared-copy.yml
     with:
-      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}
+      # Only the DGDR deploy tests use this copy. The CI-only -aisim-data image
+      # holds the AISim tables, so their pods do not download them.
+      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       target_image: ai-dynamo/dynamo-planner
       cuda_version: '[""]'
       override_arch: amd64 # Deploy tests only use AMD64 images.

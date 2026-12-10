@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use arc_swap::ArcSwap;
@@ -36,6 +36,7 @@ use dynamo_runtime::{
     protocols::EndpointId,
 };
 
+use crate::types::experimental::actions::ActionBidirectionalEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -79,6 +80,14 @@ pub enum ModelManagerError {
 
     #[error("Model already exists: {0}")]
     ModelAlreadyExists(String),
+
+    /// The request names no model, and none is registered that could serve it.
+    #[error("No model is registered that can serve the request")]
+    NoModelRegistered,
+
+    /// The request names no model, and more than one could serve it.
+    #[error("Model name required: several models can serve the request")]
+    ModelNameRequired,
 }
 
 /// Sentinel label value used in frontend Prometheus metrics for requests
@@ -94,11 +103,31 @@ pub struct CommittedCatalog {
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
+    /// See [`Self::action_policies`].
+    action_policies: OnceLock<Vec<Arc<Model>>>,
 }
 
 impl CommittedCatalog {
     pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
+    }
+
+    /// The primary models with an action engine: what a session that names no policy
+    /// chooses among. Finding them walks the whole catalog, so the first such session
+    /// does it and the catalog keeps the result; a committed catalog does not change. A
+    /// frontend with no such session never pays for it.
+    fn action_policies(&self) -> &[Arc<Model>] {
+        self.action_policies.get_or_init(|| {
+            // The engine test first: it is false for nearly every entry, and the
+            // alias lookup hashes the name.
+            self.models
+                .iter()
+                .filter(|(name, model)| {
+                    model.has_action_engine() && !self.aliases.contains_key(*name)
+                })
+                .map(|(_, model)| model.clone())
+                .collect()
+        })
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -283,6 +312,7 @@ impl ModelManager {
             cards: Arc::new(cards),
             aliases: Arc::new(aliases),
             runtime_lora_groups,
+            action_policies: OnceLock::new(),
         }));
     }
 
@@ -1385,6 +1415,35 @@ impl ModelManager {
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
             .get_transcriptions_engine()
+    }
+
+    /// Select the action policy a session is for: the one `name` names, as a model or as
+    /// an alias, or with no name the only policy registered.
+    ///
+    /// - `ModelNotFound`: `name` is unknown or is not an action policy.
+    /// - `NoModelRegistered`: no name was given and no policy is registered.
+    /// - `ModelNameRequired`: no name was given and several policies are registered.
+    /// - `ModelUnavailable`: the policy has no worker set that can serve now.
+    ///
+    /// Without a name, every registered policy counts, also one that cannot serve now: a
+    /// session must not go to another policy because the one it was meant for is down.
+    pub fn select_action_engine(
+        &self,
+        name: Option<&str>,
+    ) -> Result<ActionBidirectionalEngine, ModelManagerError> {
+        let catalog = self.catalog.load();
+        let model = match name {
+            Some(name) => catalog
+                .models
+                .get(name)
+                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?,
+            None => match catalog.action_policies() {
+                [] => return Err(ModelManagerError::NoModelRegistered),
+                [only] => only,
+                _ => return Err(ModelManagerError::ModelNameRequired),
+            },
+        };
+        model.get_action_engine()
     }
 
     pub fn get_realtime_engine(
@@ -5211,6 +5270,103 @@ mod tests {
         ));
     }
 
+    fn commit_action_policy(manager: &ModelManager, name: &str, aliases: &[&str]) {
+        commit_action_policy_with(manager, name, aliases, |_| {});
+    }
+
+    fn commit_action_policy_with(
+        manager: &ModelManager,
+        name: &str,
+        aliases: &[&str],
+        configure: impl FnOnce(&mut WorkerSet),
+    ) {
+        let mut card = ModelDeploymentCard::with_name_only(name);
+        card.model_type = ModelType::Actions;
+        card.model_input = dynamo_model_card::model_type::ModelInput::Text;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.aliases = aliases.iter().map(|name| name.to_string()).collect();
+        let mut workers =
+            WorkerSet::new("deployment".into(), card.mdcsum().to_string(), card.clone());
+        workers.action_engine = Some(Arc::new(UncalledEngine));
+        configure(&mut workers);
+        manager
+            .commit_discovery_group(name, name, workers, vec![(name.to_string(), card)], vec![])
+            .unwrap();
+    }
+
+    #[test]
+    fn action_policy_selection_counts_primary_models_and_accepts_explicit_aliases() {
+        fn not_found(manager: &ModelManager, name: &str) -> bool {
+            matches!(
+                manager.select_action_engine(Some(name)),
+                Err(ModelManagerError::ModelNotFound(_))
+            )
+        }
+
+        let manager = ModelManager::new();
+        manager
+            .add_completions_model("text", "ck", Arc::new(UncalledEngine))
+            .unwrap();
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::NoModelRegistered)
+        ));
+        assert!(not_found(&manager, "text"));
+
+        commit_action_policy(&manager, "first", &["first-alias", "another-alias"]);
+        let first = manager.select_action_engine(Some("first")).unwrap();
+        for name in [None, Some("first-alias"), Some("another-alias")] {
+            assert!(Arc::ptr_eq(
+                &first,
+                &manager.select_action_engine(name).unwrap()
+            ));
+        }
+        assert!(not_found(&manager, "missing"));
+
+        commit_action_policy(&manager, "second", &[]);
+        let second = manager.select_action_engine(Some("second")).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::ModelNameRequired)
+        ));
+        assert!(Arc::ptr_eq(
+            &first,
+            &manager.select_action_engine(Some("first-alias")).unwrap()
+        ));
+
+        manager.remove_discovery_group("first").unwrap();
+        assert!(not_found(&manager, "first-alias"));
+        assert!(Arc::ptr_eq(
+            &second,
+            &manager.select_action_engine(None).unwrap()
+        ));
+    }
+
+    /// A policy with no worker left is unavailable, not unknown, and still counts as a
+    /// registered policy: a session that names none does not go to the other one.
+    #[test]
+    fn action_policy_without_workers_is_unavailable_and_still_counted() {
+        let manager = ModelManager::new();
+        let (_workers, no_workers) = tokio::sync::watch::channel(Vec::new());
+        commit_action_policy_with(&manager, "down", &[], |workers| {
+            workers.set_instance_watcher(no_workers)
+        });
+        for name in [None, Some("down")] {
+            assert!(matches!(
+                manager.select_action_engine(name),
+                Err(ModelManagerError::ModelUnavailable(model)) if model == "down"
+            ));
+        }
+
+        commit_action_policy(&manager, "up", &[]);
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::ModelNameRequired)
+        ));
+        manager.select_action_engine(Some("up")).unwrap();
+    }
+
     /// Registers one model that occupies `model_type`. Returns false when this test has no
     /// way to occupy that unit, which is the signal the caller turns into a failure.
     fn register_model_occupying(manager: &ModelManager, model_type: ModelType) -> bool {
@@ -5237,6 +5393,9 @@ mod tests {
                 "ck",
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
+        } else if model_type == ModelType::Actions {
+            commit_action_policy(manager, name, &[]);
+            return true;
         } else if model_type == ModelType::Classify {
             manager.add_classify_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Pooling {

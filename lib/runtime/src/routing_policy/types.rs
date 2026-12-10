@@ -34,16 +34,6 @@ pub(crate) struct RouteCandidate {
     pub(crate) cache_hits: usize,
 }
 
-impl RouteCandidate {
-    pub(crate) const fn worker(worker_id: u64) -> Self {
-        Self {
-            target: RouteTarget::worker(worker_id),
-            device: RouteDevice::Accelerator,
-            cache_hits: 0,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RouteContext {
     pub(crate) required_cache_hits: usize,

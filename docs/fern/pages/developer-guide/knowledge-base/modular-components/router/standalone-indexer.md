@@ -423,6 +423,8 @@ All counts are in **matched tokens** (block overlap count × block size).
 | `lora_name` | no | — | LoRA adapter (overrides indexer-level lora_name for this query) |
 | `cache_salt` | no | — | Per-request cache salt (Mooncake RFC #1403). The indexer mixes it into hashes computed from `token_ids`; equal tokens with different salts do not match. |
 
+For a worker that serves a hybrid model (attention plus recurrent state), the indexer credits a match only up to a recurrent-state checkpoint that the worker holds. `/query` also leaves out the block that holds the final token of `token_ids`: the engine always computes that token, so a prompt that ends exactly at a block boundary scores one block less on such a worker. Other workers keep their full match.
+
 ### `POST /query_by_hash` — Query overlap for pre-computed hashes
 
 ```bash
@@ -431,7 +433,7 @@ curl -X POST http://localhost:8090/query_by_hash \
   -d '{"block_hashes": [123456, 789012], "model_name": "llama-3-8b"}'
 ```
 
-Same response format as `/query`, including the per-instance `instances` map. Scores are in matched tokens.
+Same response format as `/query`, including the per-instance `instances` map. Scores are in matched tokens. Block hashes do not give the prompt's length, so this endpoint does not leave out the final token's block for a hybrid worker as `/query` does.
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|

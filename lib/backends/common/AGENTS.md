@@ -15,6 +15,20 @@ drives one of two engine traits, selected by request modality:
   contract is modality-neutral: a new media modality is a new
   `RawEngine`, not a new framework path.
 
+A third trait is experimental and has no compatibility guarantee:
+
+- `ActionEngine` (`experimental::actions`) — robot action policies.
+  `generate` takes one bidirectional stream of opaque `ActionFrame`s per
+  client session and yields `ActionResponse`s; the engine owns the session
+  protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
+  sessions in-process, with no adapter. The policy's card carries no routing
+  of its own, so the frontend's router mode applies, and discovery rejects an
+  action card under any mode but round-robin and random: a frontend that
+  hosts one must refuse the other modes at startup. `dynamo.frontend` does
+  so by name, for `policy-scheduler` only; it does not check an engine
+  plugin's action engine (step 2 of
+  [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
+
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
 `endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
@@ -91,7 +105,8 @@ opt-out and lets `run.rs` stay non-generic.
 - `engine_lost(&self) -> DynamoError` — optional, default never resolves.
   Resolves once the engine can no longer serve. The `Worker` then shuts down
   as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
-  error, so the process exits and its supervisor restarts it.
+  error, so the process exits and its supervisor restarts it. `RawEngine`
+  has the same method, and the `Worker` watches it the same way.
 - `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
   Runs after `start()` returns Ok on shutdown (even if registration /
   serve fails), **and** after `start()` raises — so implementations
@@ -220,11 +235,31 @@ aggregates it when present. `usage(prompt, completion)` computes
   modality is a new `RawEngine`, not a new trait or a new `EngineKind`
   variant.
 
+  `EngineKind` is public and `#[non_exhaustive]`: a `DirectEngineFactory`
+  returns an `EngineBuild` carrying one, so it is how an engine of any kind
+  reaches the direct-mode host. The two hosts share the enum and each serves a subset: `Worker`
+  serves `Llm` and `Raw` (it is built with `new`, `new_raw` or `from_kind`,
+  and `run` and `run_with_drt` reject a kind it does not serve), and the
+  direct-mode host serves `Llm` and `Action`.
+  A host rejects a kind it does not serve as a configuration error
+  (`validate_model_input`, `validate_direct_engine`), and the forwarders
+  carry an arm for every kind. That is deliberate: one enum is the one
+  place a kind is added, and a host starts serving another kind without a
+  second type.
+
+  An experimental engine kind is the exception to "not a new trait or
+  variant": its trait has its own file under `experimental/`, declared in
+  `experimental.rs` and imported by name, with no compatibility guarantee,
+  and it has its own `EngineKind` variant until it is ready to join
+  `engine.rs`. This follows the router's
+  `plugins::experimental` convention
+  ([`lib/router/kv-router/AGENTS.md`](../../router/kv-router/AGENTS.md)).
+
   **Why the two traits repeat the lifecycle signatures (no shared
   `LifecycleEngine` supertrait):** Python expresses "shared lifecycle,
   divergent `generate`" via inheritance (`BaseEngine`); Rust uses two sibling
-  traits + a closed `EngineKind` enum — idiomatic for a fixed variant set. A
-  supertrait would dedupe the six lifecycle signatures but split every engine
+  traits + the `EngineKind` enum — idiomatic for a small variant set. A
+  supertrait would dedupe the seven lifecycle signatures but split every engine
   `impl` (PyO3 bridge, mocker, conformance kit, test mocks) in two, and the
   lifecycle set is closed/stable so that edit cost is paid ~never. The
   asymmetry (Python inheritance ↔ Rust enum) is intentional. Mapping: Python
@@ -245,7 +280,17 @@ aggregates it when present. `usage(prompt, completion)` computes
   (`dynamo_runtime::error`), the workspace-wide standardized error.
   Engine-originated failures use `ErrorType::Backend(BackendError::X)`
   where `BackendError` is the runtime's nested category enum. No custom
-  error types inside backend-common.
+  error types on a path that reaches a request. The error types this crate
+  does define stay off that path:
+  - The engine plugin API (`plugins.rs`) returns `EnginePluginRegistryError`
+    and `EngineProviderError` when an engine type is registered or resolved
+    at startup, as the router plugin registry does, so that a host can tell
+    an unknown engine type from one that does not support it. Each host
+    turns them into its own startup error. A plugin's factory and its
+    engine return `DynamoError` like any other engine.
+  - The conformance kit reports `testing::ConformanceFailure`.
+  - Private enums classify a failure inside one module: `RecoveryError`
+    in `kv_publisher/zmq_recovery.rs` and `ProbeError` in `direct.rs`.
 
 ## Disaggregated Serving
 
@@ -299,6 +344,7 @@ dep just to read these fields off `PreprocessedRequest`.
        ))
    }
    ```
+   The sidecars Dynamo ships do not call `connect` themselves: each builds through its engine plugin's factory and calls `dynamo_sidecar_common::run_engine(engine_bootstrap(factory, url, worker))`. To serve the engine from a `--direct` frontend, or to build its sidecar through the same factory, register it as an engine plugin: see [`../plugins/AGENTS.md`](../plugins/AGENTS.md).
 5. Use `engine.rs` from `lib/backends/common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
 6. Run the conformance test kit (see Testing below) against your engine.
 
@@ -560,14 +606,17 @@ Also available: `testing::mock_context()` and
 | `metrics.rs` | `EngineMetrics` (capability handle passed to `setup_metrics` — `add_expfmt_callback` for foreign registries + precomputed `auto_labels` for FFI). `LifecycleGauges` (framework-owned `cleanup_time` / `drain_time` / `model_load_time`). `ComponentGauges` (per-rank `total_blocks` / `gpu_cache_usage_percent` / `kv_cache_hit_rate`; seeded at construction). |
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
-| `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
+| `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
+| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineBuild`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
+| `plugins.rs`, `plugins/host.rs` | The engine plugin API: `EnginePluginRegistry` and the provider, factory and target types a plugin registers; `plugins::host` resolves an engine type and adapts its factory to the direct host. Layout and rules: [`../plugins/AGENTS.md`](../plugins/AGENTS.md). |
+| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` holds the `ActionEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
-| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
+| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value, which an engine plugin's parameters also deserialize by the flag's rules), its parser, and `resolve_structural_tag`. |
 | `args.rs` | `CommonArgs`, the worker command-line flags a backend binary flattens; `dynamo-sidecar-common`'s `SidecarArgs` flattens it for gRPC sidecars. |
 | `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
 | `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`, and the constructors `backend_error`, `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout`, `stream_incomplete`. No custom error types. |
-| `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig`, `GrpcChannelPool`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |
+| `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig` (an engine plugin's parameters deserialize it too, with durations in whole seconds), `GrpcChannelPool`, `lazy_channel`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |
 | `validate.rs` | Debug-build stream validator. Compiled out in release. |
 | `testing.rs` | Conformance test kit. Gated behind the `testing` feature. |
 

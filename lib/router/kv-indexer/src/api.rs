@@ -172,7 +172,7 @@ pub const KV_INDEXER_QUERY_ENDPOINT: &str = "kv_indexer_query";
 pub const KV_INDEXER_RECORD_ROUTING_DECISION_ENDPOINT: &str = "kv_indexer_record_routing_decision";
 
 /// Request to query a served KV indexer for overlap scores.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct IndexerQueryRequest {
     /// Model name to query the indexer for.
     pub model_name: String,
@@ -183,6 +183,11 @@ pub struct IndexerQueryRequest {
     /// `false`, preserving the full tiered response.
     #[serde(default)]
     pub device_only: bool,
+    /// The most blocks the request's engine can reuse: its prefix lookup
+    /// excludes the final prompt token. The limit caps hybrid workers only.
+    /// Older clients omit it, which leaves the match unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reusable_blocks: Option<usize>,
 }
 
 /// Response from a served KV indexer query.
