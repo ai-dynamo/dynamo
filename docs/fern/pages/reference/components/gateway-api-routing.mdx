@@ -273,6 +273,11 @@ For supported body-bearing OpenAI requests, the EPP can inject precomputed token
 
 ## Service Mesh Configuration
 
+These paths are values of the `dynamo-operator` chart. When you install the operator through the
+`dynamo-platform` chart, add the `dynamo-operator.` prefix, for example
+`--set dynamo-operator.dynamo.serviceMesh.enabled=true`. Helm ignores the unprefixed paths on the
+platform chart, so the operator keeps its defaults.
+
 <ParamField path="dynamo.serviceMesh.enabled" type="boolean" default="false">
   Generates service-mesh resources for EPP Services when the provider CRDs are installed.
 </ParamField>
