@@ -9,9 +9,11 @@ from contextlib import AsyncExitStack
 
 import pytest
 
+from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.llm import (
     FpmDirectPublisher,
     ModelInput,
+    ModelRuntimeConfig,
     ModelType,
     WorkerType,
     register_model,
@@ -65,6 +67,7 @@ class _DecodePlanner(NativePlannerBase):
     require_decode = True
 
 
+@pytest.mark.timeout(45)
 def test_endpoint_fpm_reaches_planner_and_drives_scale_up(tmp_path):
     # Keep binding runtimes out of pytest's process without pytest-forked, whose parent setup
     # stack is not advanced when a forked item is the last test in its module.
@@ -169,6 +172,7 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
             runtime=planner_runtime,
             state_source=sources,
             namespace_source=sources,
+            max_fpm_age_seconds=3.0,
         )
         await provider.async_init()
         stack.push_async_callback(provider.shutdown)
@@ -208,7 +212,9 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         assert tick_input is not None
         observations = tick_input.fpm_observations
         assert observations.decode is not None
+        assert observations.has_discovery_worker_ids
         assert (worker_id, 0) in observations.decode
+        assert observations.decode[(worker_id, 0)].iteration_id is None
 
         scaling = PlannerScalingState(
             config,
@@ -225,6 +231,144 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         assert decision is not None
         assert decision.num_decode is not None
         assert decision.num_decode > 1
+
+        missing_endpoint = decoy_runtime.endpoint(endpoint_path)
+        missing_worker_id = str(missing_endpoint.connection_id())
+        runtime_config = ModelRuntimeConfig()
+        runtime_config.data_parallel_size = 2
+        await register_model(
+            ModelInput.Tensor,
+            ModelType.TensorBased,
+            missing_endpoint,
+            "test-model",
+            worker_type=WorkerType.Aggregated,
+            runtime_config=runtime_config,
+        )
+        partial = FpmDirectPublisher(missing_endpoint, missing_worker_id, dp_size=1)
+        stack.callback(partial.shutdown)
+        for _ in range(100):
+            _publish_idle_fpm(partial, 0)
+            await asyncio.sleep(0.01)
+            health = provider._decode_fpm_sub.get_recent_stats_with_health()
+            if (
+                missing_worker_id,
+                0,
+            ) in health.snapshot and health.missing_rank_count == 1:
+                break
+        assert health.missing_rank_count == 1
+        assert (missing_worker_id, 0) in health.snapshot
+        assert provider.collect_fpm().unavailable_reasons == {"decode": "missing_fpm"}
+        assert provider.collect_fpm().decode is None
+        partial.shutdown()
+
+        complete = FpmDirectPublisher(missing_endpoint, missing_worker_id, dp_size=2)
+        stack.callback(complete.shutdown)
+        for _ in range(100):
+            for rank in (0, 1):
+                _publish_idle_fpm(complete, rank)
+            await asyncio.sleep(0.01)
+            recovered = provider.collect_fpm()
+            if recovered.decode:
+                break
+        assert set(recovered.decode) == {
+            (worker_id, 0),
+            (missing_worker_id, 0),
+            (missing_worker_id, 1),
+        }
+        assert recovered.unavailable_reasons == {}
+
+        publisher.shutdown()
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            stale = provider.collect_fpm()
+            if stale.unavailable_reasons.get("decode") == "stale_fpm":
+                break
+        assert stale.decode is None
+        assert stale.unavailable_reasons == {"decode": "stale_fpm"}
+
+        # An engine that reports its own idle state takes over the heartbeat.
+        # Rank 0 gets none: past the 1 s heartbeat interval its latest frame is
+        # still the forward pass. Rank 1, which gets no frame while rank 0
+        # does, keeps the publisher's heartbeat.
+        complete.disable_idle_heartbeat()
+        _publish_pass(complete, 0, iteration_id=7)
+        subscriber = provider._decode_fpm_sub
+
+        def latest_frame(rank):
+            snapshot = subscriber.get_recent_stats_with_health().snapshot
+            return decode_fpm(snapshot[(missing_worker_id, rank)])
+
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if latest_frame(0).iteration_id == 7:
+                break
+        assert latest_frame(0).iteration_id == 7
+        rank1_frames = latest_frame(1).counter_id
+        await asyncio.sleep(1.2)
+        assert latest_frame(0).iteration_id == 7
+        assert not latest_frame(0).is_idle()
+        assert latest_frame(1).is_idle()
+        assert latest_frame(1).counter_id > rank1_frames
+
+        # Rank 0 reports iteration 9 before rank 1 does, so the latest frames
+        # of the two ranks mix two iterations. The health snapshot, which is
+        # what the planner reads, stays on iteration 8 until rank 1 reports
+        # iteration 9 as well.
+        def iterations(snapshot):
+            return [
+                decode_fpm(snapshot[(missing_worker_id, rank)]).iteration_id
+                for rank in (0, 1)
+            ]
+
+        for rank in (0, 1):
+            _publish_pass(complete, rank, iteration_id=8)
+        _publish_pass(complete, 0, iteration_id=9)
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if iterations(subscriber.get_recent_stats()) == [9, 8]:
+                break
+        assert iterations(subscriber.get_recent_stats()) == [9, 8]
+        assert iterations(subscriber.get_recent_stats_with_health().snapshot) == [8, 8]
+        _publish_pass(complete, 1, iteration_id=9)
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            aligned = iterations(subscriber.get_recent_stats_with_health().snapshot)
+            if aligned == [9, 9]:
+                break
+        assert aligned == [9, 9]
+
+
+def _publish_pass(publisher, rank, *, iteration_id):
+    publisher.publish(
+        dp_rank=rank,
+        scheduled_num_prefill_requests=0,
+        scheduled_sum_prefill_tokens=0,
+        scheduled_sum_prefill_kv_tokens=0,
+        scheduled_num_decode_requests=1,
+        scheduled_sum_decode_kv_tokens=200,
+        queued_num_prefill_requests=0,
+        queued_sum_prefill_tokens=0,
+        queued_num_decode_requests=0,
+        queued_sum_decode_kv_tokens=0,
+        wall_time_secs=0.01,
+        iteration_id=iteration_id,
+    )
+
+
+def _publish_idle_fpm(publisher, rank):
+    publisher.publish(
+        dp_rank=rank,
+        scheduled_num_prefill_requests=0,
+        scheduled_sum_prefill_tokens=0,
+        scheduled_sum_prefill_kv_tokens=0,
+        scheduled_num_decode_requests=0,
+        scheduled_sum_decode_kv_tokens=0,
+        queued_num_prefill_requests=0,
+        queued_sum_prefill_tokens=0,
+        queued_num_decode_requests=0,
+        queued_sum_decode_kv_tokens=0,
+        wall_time_secs=0.0,
+    )
 
 
 if __name__ == "__main__":

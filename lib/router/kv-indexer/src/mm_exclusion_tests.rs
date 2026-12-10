@@ -1,0 +1,440 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SGLang sources with engine-owned multimodal identity: wide-token decoding
+//! and exclusion of multimodal blocks, driven into this crate's indexers.
+//!
+//! Events are encoded the way SGLang publishes them (tagged msgpack maps) and
+//! decoded with the production decoder, so these tests cover decoding,
+//! normalization and indexing together.
+
+use serde_json::{Value, json};
+
+use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
+use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+use crate::mm_test_utils::*;
+use crate::positional::PositionalIndexer;
+use crate::prelude::*;
+use crate::{LowerTierIndexer, ThreadPoolIndexer};
+
+const A: u64 = 1;
+const LABEL_U: u64 = 0x9e37_79b9_7f4a_7c15;
+const IMAGE_X: [u64; 4] = [1 << 40, 2 << 40, 3 << 40, 4 << 40];
+const E_T: u64 = 1;
+const E_IX: u64 = 2;
+const E_KX: u64 = 3;
+
+fn stored_eagle(ids: &[u64], tokens: &[u64]) -> Value {
+    json!({
+        "type": "BlockStored",
+        "block_hashes": ids,
+        "parent_block_hash": null,
+        "token_ids": tokens.windows(2).collect::<Vec<_>>(),
+        "block_size": BLOCK,
+    })
+}
+
+#[tokio::test]
+async fn image_is_excluded_with_its_descendants() {
+    for (engine_owned, scoped, pads, with_labels) in [
+        (true, true, IMAGE_X, false),
+        (false, false, IMAGE_X, false),
+        (false, false, IMAGE_X, true),
+        (
+            true,
+            true,
+            [1_000_000, 1_000_001, 1_000_002, 1_000_003],
+            false,
+        ),
+        (true, false, IMAGE_X, false),
+        (
+            true,
+            false,
+            [1_000_000, 1_000_001, 1_000_002, 1_000_003],
+            true,
+        ),
+    ] {
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(engine_owned)
+            .with_mm_request_cache_scope(scoped);
+        if !scoped {
+            normalizer = normalizer.with_engine_mm_id_capacity(0);
+        }
+        let mut indexes = Indexes::new();
+
+        let mut wire = stored(
+            None,
+            &[
+                block(E_T, text(100)),
+                block(E_IX, image(pads, BLOCK)),
+                block(E_KX, text(300)),
+            ],
+        );
+        if with_labels {
+            wire["mm_routing_spans"] = json!([[], [[0, BLOCK, format!("{LABEL_U:016x}")]], []]);
+        }
+        let event = run(&mut normalizer, A, 1, wire);
+        let store = store_data(&event).expect("text prefix still published");
+        assert_eq!(store.blocks.len(), 1);
+        let text_id = store.blocks[0].block_hash.0;
+        assert_eq!(event.block_id_mapping.is_some(), scoped);
+        if scoped {
+            assert_ne!(text_id, E_T);
+        } else {
+            assert_eq!(text_id, E_T);
+        }
+        indexes.apply(A, &event).await;
+
+        // A later store chained under the excluded block is dropped too.
+        let child = run(
+            &mut normalizer,
+            A,
+            2,
+            stored(Some(E_KX), &[block(0xc0de, text(500))]),
+        );
+        assert!(is_noop(&child));
+
+        // Removals of excluded blocks never reach the index.
+        let evict = run(&mut normalizer, A, 3, removed(&[E_IX, E_KX, 0xc0de, E_T]));
+        assert_eq!(removed_ids(&evict), vec![text_id]);
+        assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![1]);
+        indexes.apply(A, &evict).await;
+
+        assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![0]);
+    }
+}
+
+/// A store dropped entirely becomes an empty removal so the event id sequence
+/// has no gap. Every index must take it as a no-op, including for a worker it
+/// has not seen yet (an image-first request right after startup).
+#[tokio::test]
+async fn fully_excluded_store_is_a_noop_for_an_unseen_worker() {
+    let mut normalizer = sglang_mm_normalizer();
+    let mut indexes = Indexes::new();
+    let event = run(
+        &mut normalizer,
+        A,
+        1,
+        stored(None, &[block(E_IX, image(IMAGE_X, BLOCK))]),
+    );
+    assert!(is_noop(&event));
+    indexes.apply(A, &event).await;
+
+    let positional = ThreadPoolIndexer::new(PositionalIndexer::new(8), 2, BLOCK as u32);
+    positional
+        .apply_event_and_wait(router_event(A, &event))
+        .await
+        .expect("positional index accepts an empty removal");
+
+    let lower = ThreadPoolIndexer::new(LowerTierIndexer::new(), 2, BLOCK as u32);
+    let host_store = on(
+        stored(None, &[block(E_IX, image(IMAGE_X, BLOCK))]),
+        "CPU_PINNED",
+    );
+    let host = run(&mut normalizer, A, 2, host_store);
+    assert!(is_noop(&host));
+    lower
+        .apply_event_and_wait(RouterEvent::with_storage_tier(
+            A,
+            host.event.clone(),
+            StorageTier::HostPinned,
+        ))
+        .await
+        .expect("lower tier accepts an empty removal");
+    assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![0]);
+}
+
+/// Overflow must preserve the relay source, existing text evictions and root
+/// stores. A cache clear reopens continuations only for the cleared rank.
+#[tokio::test]
+async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
+    use crate::cuckoo::{CkfConfig, DcCkfState};
+
+    for capacity in [0, 1] {
+        let mut normalizer = sglang_mm_normalizer().with_engine_mm_excluded_capacity(capacity);
+        let mut indexes = Indexes::new();
+        let mut relay = DcCkfState::new(CkfConfig::new(64)).unwrap();
+        let continuation = || stored(Some(E_T), &[block(E_KX, text(300))]);
+        let wires = [
+            stored(None, &[block(E_T, text(100))]),
+            continuation(),
+            stored(
+                None,
+                &[
+                    block(7, text(800)),
+                    block(E_IX, image(IMAGE_X, BLOCK)),
+                    block(4, text(500)),
+                ],
+            ),
+            stored(Some(4), &[block(5, text(600))]),
+            continuation(),
+            stored(None, &[block(6, text(700))]),
+        ];
+        let mut text_ids = Vec::new();
+        for (i, wire) in wires.into_iter().enumerate() {
+            let event = run(&mut normalizer, A, i as u64 + 1, wire);
+            assert_eq!(is_noop(&event), (3..=4).contains(&i));
+            if let Some(store) = store_data(&event) {
+                text_ids.extend(store.blocks.iter().map(|block| block.block_hash.0));
+            }
+            indexes.apply(A, &event).await;
+            assert_eq!(
+                relay.apply_event(router_event(A, &event)).first_error(),
+                None
+            );
+        }
+        let query = request_hashes(&[text(100), text(300)]);
+        assert_eq!(indexes.scores(&query, &[A]).await, vec![2]);
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
+            vec![1]
+        );
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(800)]), &[A]).await,
+            vec![1]
+        );
+
+        // Unknown image removals must not hide evictions of text indexed before
+        // overflow, including the continuation whose replay was suppressed.
+        let evict = run(
+            &mut normalizer,
+            A,
+            7,
+            removed(&[E_IX, 4, 5, E_KX, E_T, 7, 6]),
+        );
+        let expected = vec![text_ids[1], text_ids[0], text_ids[2], text_ids[3]];
+        assert_eq!(removed_ids(&evict), expected);
+        let event = router_event(A, &evict);
+        assert_eq!(relay.apply_event(event.clone()).first_error(), None);
+        indexes.apply(A, &evict).await;
+        assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
+            vec![0]
+        );
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(800)]), &[A]).await,
+            vec![0]
+        );
+
+        let scopes = [worker(A), WorkerWithDpRank::new(A, 1), worker(A + 1)];
+        for &scope in &scopes[1..] {
+            run_on(
+                &mut normalizer,
+                scope,
+                1,
+                stored(
+                    None,
+                    &[block(E_IX, image(IMAGE_X, BLOCK)), block(4, text(500))],
+                ),
+            );
+        }
+        let clear = run(&mut normalizer, A, 8, cleared());
+        indexes.apply(A, &clear).await;
+        assert_eq!(
+            relay.apply_event(router_event(A, &clear)).first_error(),
+            None
+        );
+        for scope in scopes {
+            run_on(
+                &mut normalizer,
+                scope,
+                9,
+                stored(None, &[block(E_T, text(100))]),
+            );
+            let event = run_on(&mut normalizer, scope, 10, continuation());
+            assert_eq!(store_data(&event).is_some(), scope == worker(A));
+        }
+    }
+}
+
+/// An unscoped source indexes engine ids, so a full exclusion table lets an
+/// excluded image's removal through; with room, the removal is swallowed.
+#[test]
+fn exclusion_overflow_passes_unknown_removals_on_unscoped_sources() {
+    for capacity in [0, 1] {
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(true)
+            .with_engine_mm_excluded_capacity(capacity);
+        let image_store = stored(
+            None,
+            &[block(E_T, text(100)), block(E_IX, image(IMAGE_X, BLOCK))],
+        );
+        run(&mut normalizer, A, 1, image_store);
+        let evict = run(&mut normalizer, A, 2, removed(&[E_IX, E_T]));
+        let mut expected = vec![E_T];
+        if capacity == 0 {
+            expected.insert(0, E_IX);
+        }
+        assert_eq!(removed_ids(&evict), expected);
+    }
+}
+
+#[tokio::test]
+async fn malformed_multimodal_stores_do_not_suppress_text_eviction() {
+    for excluded_parent in [false, true] {
+        let mut normalizer = sglang_mm_normalizer();
+        let mut indexes = Indexes::new();
+        let text_store = run(
+            &mut normalizer,
+            A,
+            1,
+            stored(None, &[block(E_T, text(100))]),
+        );
+        let text_id = store_data(&text_store).unwrap().blocks[0].block_hash.0;
+        indexes.apply(A, &text_store).await;
+        let malformed = if excluded_parent {
+            run(
+                &mut normalizer,
+                A,
+                2,
+                stored(None, &[block(E_IX, image(IMAGE_X, BLOCK))]),
+            );
+            stored(Some(E_IX), &[block(E_T, text(100)), block(E_T, text(300))])
+        } else {
+            stored(
+                None,
+                &[
+                    block(E_T, text(100)),
+                    block(E_IX, image(IMAGE_X, BLOCK)),
+                    block(E_T, text(300)),
+                ],
+            )
+        };
+        let raw = decode_one(malformed);
+        // Exclusion leaves malformed stores for convert_event to reject and log, so the
+        // convert-only path and the full path agree.
+        let rejected = normalizer
+            .normalize_preprocessed(raw.clone(), 3, worker(A))
+            .unwrap();
+        assert!(is_noop(&rejected));
+        let rejected = normalizer.normalize(raw, 3, worker(A)).unwrap();
+        assert!(is_noop(&rejected));
+        indexes.apply(A, &rejected).await;
+        assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![1]);
+        let evict = run(&mut normalizer, A, 4, removed(&[E_T]));
+        assert_eq!(removed_ids(&evict), vec![text_id]);
+        indexes.apply(A, &evict).await;
+        assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![0]);
+    }
+}
+
+/// Legacy sources use Dynamo's own pads, which sit above `MM_PAD_SHIFT_VALUE`
+/// but fit in `u32`; only the engine-owned flag excludes those.
+#[test]
+fn unflagged_source_keeps_legacy_pads() {
+    let mut legacy_pad = text(100);
+    legacy_pad[BLOCK - 1] = u64::from(pad_value_for_mm_hash(LABEL_U));
+    let wire = || {
+        stored(
+            None,
+            &[block(E_T, text(50)), block(E_IX, legacy_pad.clone())],
+        )
+    };
+
+    let mut unflagged = ZmqEventNormalizer::new(BLOCK as u32);
+    let kept = run(&mut unflagged, A, 1, wire());
+    assert_eq!(store_data(&kept).unwrap().blocks.len(), 2);
+
+    let mut flagged = sglang_mm_normalizer();
+    let cut = run(&mut flagged, A, 1, wire());
+    assert_eq!(store_data(&cut).unwrap().blocks.len(), 1);
+}
+
+/// Eagle hashes each block together with the next block's first token, so a
+/// multimodal value there belongs to the preceding block. Both flag states
+/// classify exactly the hashed windows and keep the overlap token the last
+/// surviving block needs.
+#[test]
+fn eagle_overlap_token_is_classified_with_the_preceding_block() {
+    for (engine_owned, scoped) in [(false, false), (true, false), (true, true)] {
+        let normalizer = || {
+            ZmqEventNormalizer::new(BLOCK as u32)
+                .with_engine_owned_mm_identity(engine_owned)
+                .with_mm_request_cache_scope(scoped)
+        };
+
+        // The image starts at the overlap token of block 0.
+        let mut at_overlap: Vec<u64> = (100..100 + BLOCK as u64).collect();
+        at_overlap.extend(image(IMAGE_X, BLOCK + 1));
+        let event = run(
+            &mut normalizer(),
+            A,
+            1,
+            stored_eagle(&[E_T, E_IX], &at_overlap),
+        );
+        assert!(is_noop(&event), "engine_owned={engine_owned}");
+
+        // The image starts one token later: block 0 is text, overlap included.
+        let mut after_overlap: Vec<u64> = (100..101 + BLOCK as u64).collect();
+        after_overlap.extend(image(IMAGE_X, BLOCK));
+        let event = run(
+            &mut normalizer(),
+            A,
+            1,
+            stored_eagle(&[E_T, E_IX], &after_overlap),
+        );
+        let store = store_data(&event).expect("text block published");
+        assert_eq!(store.blocks.len(), 1, "engine_owned={engine_owned}");
+        if scoped {
+            assert_ne!(store.blocks[0].block_hash.0, E_T);
+        } else {
+            assert_eq!(store.blocks[0].block_hash.0, E_T);
+        }
+        assert_eq!(
+            store.blocks[0].tokens_hash,
+            hashes(
+                &after_overlap[..=BLOCK],
+                BlockHashOptions {
+                    is_eagle: Some(true),
+                    ..Default::default()
+                }
+            )[0],
+            "block 0 hashes its tokens plus the overlap token"
+        );
+    }
+}
+
+/// Exclusions belong to one worker, DP rank and storage tier. A clear forgets
+/// only that rank's exclusions; another tier never held the excluded blocks.
+#[test]
+fn exclusions_are_scoped_to_worker_rank_and_tier() {
+    for scoped in [false, true] {
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(scoped);
+        let rank0 = WorkerWithDpRank::new(A, 0);
+        let rank1 = WorkerWithDpRank::new(A, 1);
+        let image_store = || {
+            stored(
+                None,
+                &[
+                    block(E_T, text(100)),
+                    block(E_IX, image(IMAGE_X, BLOCK)),
+                    block(E_KX, text(300)),
+                ],
+            )
+        };
+        run_on(&mut normalizer, rank0, 1, image_store());
+        run_on(&mut normalizer, rank1, 1, image_store());
+
+        let host = run_on(
+            &mut normalizer,
+            rank0,
+            2,
+            on(removed(&[E_IX]), "CPU_PINNED"),
+        );
+        assert_eq!(removed_ids(&host), if scoped { vec![] } else { vec![E_IX] });
+
+        let clear = run_on(&mut normalizer, rank0, 3, cleared());
+        assert!(matches!(clear.event.data, KvCacheEventData::Cleared));
+        let rank0_evict = run_on(&mut normalizer, rank0, 4, removed(&[E_IX, E_KX]));
+        assert_eq!(
+            removed_ids(&rank0_evict),
+            if scoped { vec![] } else { vec![E_IX, E_KX] }
+        );
+        let rank1_evict = run_on(&mut normalizer, rank1, 2, removed(&[E_IX, E_KX]));
+        assert!(removed_ids(&rank1_evict).is_empty());
+    }
+}

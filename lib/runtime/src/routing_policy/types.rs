@@ -20,15 +20,6 @@ impl RouteTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RoutePolicy {
-    RoundRobin,
-    Random,
-    PowerOfTwoChoices,
-    LeastLoaded,
-    DeviceAwareWeighted,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RouteDevice {
     Cpu,
@@ -41,45 +32,6 @@ pub(crate) struct RouteCandidate {
     pub(crate) target: RouteTarget,
     pub(crate) device: RouteDevice,
     pub(crate) cache_hits: usize,
-}
-
-impl RouteCandidate {
-    pub(crate) const fn worker(worker_id: u64) -> Self {
-        Self {
-            target: RouteTarget::worker(worker_id),
-            device: RouteDevice::Accelerator,
-            cache_hits: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CandidateView<'a> {
-    Workers(&'a [u64]),
-    DeviceAware(&'a [RouteCandidate]),
-}
-
-impl CandidateView<'_> {
-    #[inline(always)]
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Workers(workers) => workers.len(),
-            Self::DeviceAware(candidates) => candidates.len(),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline(always)]
-    pub(super) fn target(&self, index: usize) -> RouteTarget {
-        match self {
-            Self::Workers(workers) => RouteTarget::worker(workers[index]),
-            Self::DeviceAware(candidates) => candidates[index].target,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

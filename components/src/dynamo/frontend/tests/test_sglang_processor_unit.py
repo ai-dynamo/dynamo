@@ -12,15 +12,19 @@ Parallels test_vllm_unit.py for the vLLM backend.
 import asyncio
 import copy
 import json
+import shutil
 import sys
 import types
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from enum import IntEnum
+from pathlib import Path
 
+import mistral_common
 import pytest
 import xgrammar as xgr
 from _routed_engine_fakes import FakeRoutedEngine, FakeRoutedItem
+from _routed_engine_fakes import reported_tokens as _reported_tokens
 from _thinking_parity import RESOLVED_DISABLED, RESOLVED_ENABLED, THINKING_PARITY_CASES
 from _tool_guidance_parity import (
     TOOL_GUIDANCE_PARITY_CASES,
@@ -35,19 +39,26 @@ from sglang.srt.constrained.xgrammar_backend import (
     XGrammarGrammar,
     XGrammarGrammarBackend,
 )
+from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 
 import dynamo.frontend.sglang_prepost as sglang_prepost_module
 import dynamo.frontend.sglang_processor as sglang_processor_module
+import dynamo.frontend.sglang_prompt_renderer as sglang_prompt_renderer_module
+from dynamo._core import _raise_routed_http_error
+from dynamo.common.backend.logprobs import (
+    build_sglang_logprob_kwargs,
+    extract_from_sglang_meta,
+    extract_prompt_logprobs_from_sglang_meta,
+)
+from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES
+from dynamo.frontend.sglang_glm import GlmOutputParser
 from dynamo.frontend.sglang_prepost import (
     SglangPreprocessResult,
     SglangStreamingPostProcessor,
-    _flatten_message_content,
     _guided_output_requires_reasoning,
     _normalize_assistant_tool_call_arguments,
-    _normalize_prompt_token_ids,
     _normalize_sglang_parser_name,
     _parse_json_array_buffer,
     build_response_format_guided_decoding,
@@ -63,23 +74,38 @@ from dynamo.frontend.sglang_processor import (
     _build_dynamo_preproc,
     _init_worker,
     _load_chat_template,
+    _load_tokenizer,
     _map_finish_reason,
     _model_eos_token_ids,
     _normalize_eos_token_ids,
     _preprocess_worker,
     _runtime_config_parser_name,
     _tokenizer_eos_token_ids,
+    get_tokenizer,
 )
+from dynamo.frontend.sglang_prompt_renderer import (
+    _flatten_message_content,
+    _normalize_prompt_token_ids,
+    build_prompt_renderer,
+)
+from dynamo.frontend.sglang_prompt_types import RenderedPrompt
 from dynamo.frontend.utils import (
     PreprocessError,
     nvext_extra_field_requested,
     random_call_id,
     random_uuid,
 )
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import (
+    InvalidArgument,
+    RoutedEngineError,
+    Unknown,
+    WorkerUnavailable,
+)
 from dynamo.sglang.thinking_budget import apply_thinking_budget
 
 # Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
+pytest_plugins = ["_deepseek_recipe_fixtures"]
+
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
@@ -93,6 +119,19 @@ pytestmark = [
 
 MODEL = "Qwen/Qwen3-0.6B"
 BYTE_FALLBACK_MODEL = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+
+
+def _delta_steps(items, *, keep_events=False):
+    """The parsed steps that carry a delta, as the processor yielded them.
+
+    Dynamo builds the response chunks: it names the finish reason for the
+    client (``tool_calls`` after a tool call) and adds IDs, usage and metrics.
+    """
+    return [
+        item
+        for item in items
+        if "delta" in item or (keep_events and not item.get("_dynamo_parsed"))
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -127,6 +166,42 @@ def byte_fallback_tokenizer():
 class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc construction
     """Test sampling parameter projection from request to Dynamo format."""
 
+    @pytest.mark.parametrize(
+        "request_data,expected",
+        [
+            ({}, None),
+            ({"prompt_logprobs": None}, None),
+            ({"stream": True}, None),
+            ({"stream": True, "prompt_logprobs": None}, None),
+            ({"prompt_logprobs": 0}, 0),
+            ({"stream": False, "prompt_logprobs": 3}, 3),
+            ({"stream": True, "prompt_logprobs": 0}, None),
+            ({"stream": True, "prompt_logprobs": 3}, None),
+            (
+                {
+                    "stream": True,
+                    "prompt_logprobs": 0,
+                    "nvext": {"extra_fields": ["prompt_logprobs"]},
+                },
+                0,
+            ),
+            (
+                {
+                    "stream": True,
+                    "prompt_logprobs": 3,
+                    "nvext": {"extra_fields": ["prompt_logprobs"]},
+                },
+                3,
+            ),
+        ],
+    )
+    def test_prompt_logprobs_projection(self, request_data, expected):
+        request = {"model": "test", "messages": [], **request_data}
+        result = _build_dynamo_preproc(request, [1, 2], "test", None)
+        assert result["output_options"]["prompt_logprobs"] == expected
+        if expected is None:
+            assert build_sglang_logprob_kwargs(result["output_options"]) == {}
+
     def test_defaults(self):
         """Default sampling options when request has minimal fields."""
         result = _build_dynamo_preproc(
@@ -145,6 +220,27 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["frequency_penalty"] == 0.0
         assert sampling["repetition_penalty"] == 1.0
         assert sampling["seed"] is None
+        assert sampling["logit_bias"] is None
+
+    @pytest.mark.core
+    @pytest.mark.parametrize(
+        ("request_data", "expected"),
+        [
+            pytest.param({"logit_bias": {"151667": 2}}, {151667: 2.0}, id="positive"),
+            pytest.param({}, None, id="omitted"),
+            pytest.param({"logit_bias": None}, None, id="null"),
+            pytest.param({"logit_bias": {}}, None, id="empty"),
+        ],
+    )
+    def test_logit_bias_projection(self, request_data, expected):
+        request = {"model": "test", "messages": [], **request_data}
+        result = _build_dynamo_preproc(request, [1, 2], "test", None)
+        assert result["sampling_options"]["logit_bias"] == expected
+        if expected is not None:
+            # The preproc holds its own copy, so the request map stays isolated.
+            assert result["sampling_options"]["logit_bias"] is not (
+                request["logit_bias"]
+            )
 
     @pytest.mark.parametrize(
         ("request_data", "expected"),
@@ -349,183 +445,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             "json": {"type": "object"}
         }
 
-    @pytest.mark.router
-    @pytest.mark.parametrize(
-        "field",
-        [
-            "backend_instance_id",
-            "decode_worker_id",
-            "prefill_worker_id",
-            "dp_rank",
-            "prefill_dp_rank",
-        ],
-    )
-    def test_worker_routing_hints_are_projected(self, field):
-        result = _build_dynamo_preproc({"nvext": {field: 7}}, [1], "test", None)
-        assert result["routing"] == {field: 7}
-
-    @pytest.mark.router
-    def test_worker_routing_preserves_rank_zero(self):
-        """Rank zero is an explicit value, not an omitted rank."""
-        result = _build_dynamo_preproc({"nvext": {"dp_rank": 0}}, [1], "test", None)
-        assert result["routing"] == {"dp_rank": 0}
-
-    @pytest.mark.router
-    def test_worker_routing_omits_null(self):
-        result = _build_dynamo_preproc(
-            {"nvext": {"backend_instance_id": None}}, [1], "test", None
-        )
-        assert result["routing"] is None
-
-    @pytest.mark.router
-    def test_worker_routing_preserves_priority_and_explicit_overrides(self):
-        request = {
-            "nvext": {
-                "backend_instance_id": 2**64 - 1,
-                "decode_worker_id": 7,
-                "dp_rank": 0,
-                "agent_hints": {"priority": 10},
-            },
-            "routing": {"decode_worker_id": 9, "priority": 3},
-        }
-        original = copy.deepcopy(request)
-        result = _build_dynamo_preproc(request, [1], "test", None)
-        assert result["routing"] == {
-            "backend_instance_id": 2**64 - 1,
-            "decode_worker_id": 9,
-            "dp_rank": 0,
-            "priority": 3,
-            "priority_jump": 10.0,
-        }
-        assert request == original
-
-    def test_agent_hints_are_projected_to_routing(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {
-                    "agent_hints": {
-                        "priority": 10,
-                        "strict_priority": 3,
-                        "osl": 128,
-                    }
-                },
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {
-            "priority": 10,
-            "priority_jump": 10.0,
-            "strict_priority": 3,
-            "expected_output_tokens": 128,
-        }
-
-    def test_negative_priority_hint_preserves_backend_priority(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"priority": -5}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {"priority": -5, "priority_jump": 0.0}
-
-    def test_existing_routing_overrides_agent_hint_projection(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "routing": {"priority_jump": 1.0, "strict_priority": 2},
-                "nvext": {
-                    "agent_hints": {
-                        "priority": 10,
-                        "strict_priority": 3,
-                        "osl": 128,
-                    }
-                },
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {
-            "priority": 10,
-            "priority_jump": 1.0,
-            "strict_priority": 2,
-            "expected_output_tokens": 128,
-        }
-
-    def test_latency_sensitivity_projects_to_priority_jump_without_priority(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"latency_sensitivity": 2.5}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {"priority_jump": 2.5}
-
-    @pytest.mark.parametrize(
-        "latency_sensitivity", [10**400, float("inf"), float("nan")]
-    )
-    def test_invalid_latency_sensitivity_hint_is_ignored(self, latency_sensitivity):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"latency_sensitivity": latency_sensitivity}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] is None
-
-    @pytest.mark.parametrize("priority", [2**40, 10**400])
-    def test_out_of_range_priority_hint_is_ignored(self, priority):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"priority": priority}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] is None
-
-    @pytest.mark.parametrize(
-        ("field", "value"),
-        [
-            ("strict_priority", -1),
-            ("strict_priority", 2**32),
-            ("osl", -1),
-            ("osl", 2**32),
-        ],
-    )
-    def test_out_of_range_u32_agent_hints_are_ignored(self, field, value):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"priority": 1, field: value}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {"priority": 1, "priority_jump": 1.0}
-
     @pytest.mark.parametrize("require_reasoning", [False, True])
     def test_require_reasoning_passthrough(self, require_reasoning):
         """The Python chat processor preserves SGLang's reasoning gate."""
@@ -648,14 +567,44 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert result["output_options"]["logprobs"] == 0
 
     def test_logprobs_true_without_top_logprobs(self):
-        """logprobs=True without top_logprobs yields 1."""
+        """logprobs=True without top_logprobs asks for the sampled token only."""
         result = _build_dynamo_preproc(
             {"model": "test", "logprobs": True},
             [1],
             "test",
             None,
         )
-        assert result["output_options"]["logprobs"] == 1
+        assert result["output_options"]["logprobs"] == 0
+
+    @pytest.mark.parametrize("logprobs", [None, False, 3])
+    def test_top_logprobs_without_logprobs_true_is_rejected(self, logprobs):
+        with pytest.raises(PreprocessError, match="`logprobs` must be set to true"):
+            _build_dynamo_preproc(
+                {"model": "test", "logprobs": logprobs, "top_logprobs": 5},
+                [1],
+                "test",
+                None,
+            )
+
+    @pytest.mark.parametrize("logprobs", [False, None])
+    def test_zero_top_logprobs_without_logprobs_disables_logprobs(self, logprobs):
+        result = _build_dynamo_preproc(
+            {"model": "test", "logprobs": logprobs, "top_logprobs": 0},
+            [1],
+            "test",
+            None,
+        )
+        assert result["output_options"]["logprobs"] is None
+
+    @pytest.mark.parametrize("top_logprobs", [-1, True, "2"])
+    def test_invalid_top_logprobs_is_rejected(self, top_logprobs):
+        with pytest.raises(PreprocessError, match="must be an integer >= 0"):
+            _build_dynamo_preproc(
+                {"model": "test", "logprobs": True, "top_logprobs": top_logprobs},
+                [1],
+                "test",
+                None,
+            )
 
     def test_logprobs_integer(self):
         """Integer logprobs pass through."""
@@ -667,34 +616,20 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["output_options"]["logprobs"] == 3
 
-    def test_logprobs_disabled(self):
-        """No logprobs yields None."""
+    @pytest.mark.parametrize(
+        "request_options",
+        [{}, {"logprobs": None}, {"logprobs": False, "top_logprobs": 0}],
+    )
+    def test_logprobs_disabled(self, request_options):
+        """Disabled logprobs must not enable backend computation."""
         result = _build_dynamo_preproc(
-            {"model": "test"},
+            {"model": "test", **request_options},
             [1],
             "test",
             None,
         )
         assert result["output_options"]["logprobs"] is None
-
-    def test_metadata_upload_nvext_is_forwarded_to_backend(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {
-                    "metadata_upload": {
-                        "url": "s3://bucket/root/rollouts",
-                    },
-                },
-            },
-            [1],
-            "test",
-            None,
-        )
-
-        assert result["extra_args"]["nvext"]["metadata_upload"] == {
-            "url": "s3://bucket/root/rollouts",
-        }
+        assert build_sglang_logprob_kwargs(result["output_options"]) == {}
 
     def test_model_name_and_token_ids(self):
         """Model name and token_ids are set correctly."""
@@ -808,6 +743,10 @@ class TestMapFinishReason:  # FRONTEND.5 — finish_reason remap (frontend layer
         """Unknown reasons pass through unchanged."""
         assert _map_finish_reason("tool_calls") == "tool_calls"
 
+    def test_structured_error_returns_none(self):
+        """A non-string finish_reason is not used as a map key."""
+        assert _map_finish_reason({"error": "kv transfer failed"}) is None
+
 
 # ---------------------------------------------------------------------------
 # convert_tools
@@ -816,6 +755,70 @@ class TestMapFinishReason:  # FRONTEND.5 — finish_reason remap (frontend layer
 
 class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Function
     """Test OpenAI tool dict to SGLang Tool conversion."""
+
+    @pytest.mark.parametrize(
+        "function_flag, tool_flag, expected",
+        [
+            (None, None, None),
+            (True, None, True),
+            (False, None, False),
+            (None, True, True),
+            (None, False, False),
+            (False, True, False),
+            (True, False, True),
+        ],
+    )
+    def test_defer_loading_reaches_template(self, function_flag, tool_flag, expected):
+        tool = {"type": "function", "function": {"name": "lookup"}}
+        if function_flag is not None:
+            tool["function"]["defer_loading"] = function_flag
+        if tool_flag is not None:
+            tool["defer_loading"] = tool_flag
+        original = copy.deepcopy(tool)
+        dumped = convert_tools([tool])[0].model_dump()
+        assert dumped["function"].get("defer_loading") is expected
+        assert ("defer_loading" in dumped["function"]) == (expected is not None)
+        assert tool == original
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_named_choice_renders_deferred_tool_eagerly(self, nested):
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            },
+        }
+        if nested:
+            tool["function"]["defer_loading"] = True
+        else:
+            tool["defer_loading"] = True
+        sglang_tools = convert_tools(
+            [tool, {"type": "function", "function": {"name": "other"}}]
+        )
+        original = [value.model_dump() for value in sglang_tools]
+        selected = sglang_prepost_module._filter_template_tools(
+            {"tool_choice": {"type": "function", "function": {"name": "lookup"}}},
+            sglang_tools=sglang_tools,
+            exclude_tools_when_tool_choice_none=True,
+        )
+        assert len(selected) == 1
+        assert selected[0]["function"]["name"] == "lookup"
+        assert "defer_loading" not in selected[0]
+        assert "defer_loading" not in selected[0]["function"]
+        assert selected[0]["function"]["parameters"] == tool["function"]["parameters"]
+        assert [value.model_dump() for value in sglang_tools] == original
+        for choice in ("auto", "required"):
+            visible = sglang_prepost_module._filter_template_tools(
+                {"tool_choice": choice},
+                sglang_tools=sglang_tools,
+                exclude_tools_when_tool_choice_none=True,
+            )
+            assert len(visible) == 2
+            assert visible[0]["function"]["defer_loading"] is True
 
     def test_none_returns_none(self):
         assert convert_tools(None) is None
@@ -877,6 +880,30 @@ class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Fun
         dumped = result[0].model_dump()
         assert dumped["function"]["name"] == "search"
         assert "properties" in dumped["function"]["parameters"]
+
+    def test_guidance_copy_leaves_out_patterns_the_backend_cannot_compile(self):
+        parameters = {
+            "type": "object",
+            "properties": {"value": {"type": "string", "pattern": r"^(?!\s*$).+"}},
+            "required": ["value"],
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "record_value", "parameters": parameters},
+            }
+        ]
+
+        guided = convert_tools(tools, structural_tag_schema="auto")
+
+        assert guided[0].function.parameters == {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        assert guided[0].function.strict is True
+        # Prompt and parser copies keep the client's schema.
+        assert convert_tools(tools)[0].function.parameters == parameters
 
 
 # ---------------------------------------------------------------------------
@@ -1067,6 +1094,36 @@ def test_mistral_force_reasoning_uses_reasoning_effort(request_data, expected):
     )
 
 
+@pytest.mark.parametrize("template_default", [False, True])
+@pytest.mark.parametrize(
+    ("request_data", "expected"),
+    [
+        ({}, True),
+        ({"reasoning_effort": "high"}, True),
+        ({"reasoning_effort": "none"}, False),
+        ({"reasoning_effort": "no_think"}, False),
+        ({"chat_template_kwargs": {"reasoning_effort": "none"}}, False),
+        ({"chat_template_args": {"reasoning_effort": "no_think"}}, False),
+        (
+            {
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"reasoning_effort": "none"},
+            },
+            True,
+        ),
+    ],
+)
+def test_hunyuan_force_reasoning_uses_reasoning_effort(
+    request_data, expected, template_default
+):
+    assert (
+        resolve_request_force_reasoning(
+            request_data, "hunyuan", template_default=template_default
+        )
+        is expected
+    )
+
+
 def _mistral_guided_request(tool_choice):
     return {
         "model": MODEL,
@@ -1095,6 +1152,67 @@ def _qwen_guided_request_without_separation(tool_choice):
     request.pop("reasoning_effort")
     request["separate_reasoning"] = False
     return request
+
+
+@pytest.mark.parametrize(
+    "failure,from_stream",
+    [
+        ("unavailable", False),
+        ("capacity", False),
+        ("internal", False),
+        (403, False),
+        (404, True),
+    ],
+)
+def test_routed_engine_rejection_keeps_its_semantic_error(
+    tokenizer, failure, from_stream
+):
+    if failure == "unavailable":
+        routed_error = WorkerUnavailable("prefill routing is still activating")
+        expected = WorkerUnavailable
+    elif failure == "capacity":
+        routed_error = RoutedEngineError("worker pool at capacity")
+        expected = RoutedEngineError
+    elif failure == "internal":
+        routed_error = RuntimeError("worker crashed")
+        expected = Unknown
+    else:
+        with pytest.raises(RoutedEngineError) as backend:
+            _raise_routed_http_error(failure, IMAGE_FETCH_ERROR_MESSAGES[failure])
+        routed_error = backend.value
+        expected = RoutedEngineError
+
+    class RejectingRoutedEngine(FakeRoutedEngine):
+        async def generate(self, preprocessed, **kwargs):
+            if not from_stream:
+                raise routed_error
+
+            async def stream():
+                raise routed_error
+                yield  # pragma: no cover
+
+            return stream()
+
+    processor = SglangProcessor(
+        tokenizer=tokenizer,
+        routed_engine=RejectingRoutedEngine(),
+        tool_call_parser_name="qwen25",
+        reasoning_parser_name="qwen3",
+        eos_token_ids=[tokenizer.eos_token_id],
+    )
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Say hello."}],
+        "max_tokens": 4,
+    }
+
+    async def collect():
+        return [item async for item in processor.generator(request)]
+
+    with pytest.raises(expected) as caught:
+        asyncio.run(collect())
+    if expected is not Unknown:
+        assert caught.value is routed_error
 
 
 @pytest.mark.parametrize(
@@ -1169,7 +1287,7 @@ def test_qwen_separate_reasoning_false_keeps_generation_gate(tokenizer, tool_cho
     )
 
     assert result.force_reasoning is True
-    assert result.reasoning_parser is None
+    assert result.reasoning_parser is not None
     assert _guided_output_requires_reasoning(request, result.force_reasoning)
 
 
@@ -1181,7 +1299,7 @@ def test_qwen_separate_reasoning_false_keeps_generation_gate(tokenizer, tool_cho
     ],
 )
 def test_qwen_separate_reasoning_false_sets_gate_inline(tokenizer, tool_choice):
-    """Inline preprocessing forwards the generation gate without a reasoner."""
+    """Inline preprocessing preserves the gate when reasoning is displayed as content."""
     routed_engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
     processor = SglangProcessor(
         tokenizer=tokenizer,
@@ -1213,7 +1331,7 @@ def test_qwen_separate_reasoning_false_sets_gate_inline(tokenizer, tool_choice):
 def test_qwen_separate_reasoning_false_sets_gate_pool(
     tokenizer, tool_choice, monkeypatch
 ):
-    """Pool preprocessing forwards the gate while omitting response parsing."""
+    """Pool preprocessing keeps the boundary when reasoning is displayed as content."""
     monkeypatch.setattr(sglang_processor_module, "_w_tokenizer", tokenizer)
     monkeypatch.setattr(sglang_processor_module, "_w_tool_call_parser_name", "qwen25")
     monkeypatch.setattr(sglang_processor_module, "_w_reasoning_parser_name", "qwen3")
@@ -1229,7 +1347,7 @@ def test_qwen_separate_reasoning_false_sets_gate_pool(
     )
     assert result.force_reasoning is True
     assert result.dynamo_preproc["require_reasoning"] is True
-    assert result.effective_reasoning_parser_name is None
+    assert result.effective_reasoning_parser_name == "qwen3"
 
 
 @pytest.mark.parametrize(
@@ -1331,6 +1449,272 @@ def test_kimi_k3_auto_tool_sets_reasoning_gate_pool(thinking, monkeypatch):
     guided_decoding = result.dynamo_preproc["sampling_options"]["guided_decoding"]
     assert "structural_tag" in guided_decoding
     assert result.dynamo_preproc["require_reasoning"] is thinking
+
+
+# A GLM-style template that ignores the thinking flags, so the prompt decides
+# the reasoning state. Qwen3's tokenizer has GLM's <think>/</think> markers.
+_GLM_PROMPT_TEMPLATE = (
+    "{% for message in messages %}<|im_start|>{{ message.role }}\n"
+    "{{ message.content }}<|im_end|>\n{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n{{ GENERATION }}"
+    "{% endif %}"
+)
+_GLM_OPEN_GENERATION = "<think>\n"
+_GLM_CLOSED_GENERATION = "<think>\n\n</think>\n\n"
+
+
+def _glm_tokenizer(tokenizer, generation):
+    """Use a template that ignores flags so the prompt decides reasoning state."""
+    glm = copy.copy(tokenizer)
+    glm.chat_template = _GLM_PROMPT_TEMPLATE.replace("{{ GENERATION }}", generation)
+    return glm
+
+
+def _glm_request(request_fields, chat_template_kwargs):
+    """Build a guided request whose thinking flags may disagree with its prompt."""
+    return {
+        **_mistral_guided_request("auto"),
+        "reasoning_effort": None,
+        "chat_template_kwargs": chat_template_kwargs,
+        **request_fields,
+    }
+
+
+_GLM_GUIDED_REQUESTS = [
+    pytest.param({"response_format": {"type": "json_object"}}, id="json-object"),
+    pytest.param({"tool_choice": "required"}, id="required-tool"),
+]
+
+
+# Mirrors glm_generation_reasoning_follows_rendered_prompt in preprocessor.rs.
+@pytest.mark.parametrize(
+    "trailing_whitespace",
+    ["", "\n " * 64, "\u2003" * 64],
+    ids=["short-tail", "long-tail", "multibyte-whitespace"],
+)
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("prompt_open", [True, False], ids=["open", "closed"])
+@pytest.mark.parametrize("request_fields", _GLM_GUIDED_REQUESTS)
+def test_glm_reasoning_gate_follows_rendered_prompt(
+    tokenizer, request_fields, prompt_open, requested, trailing_whitespace
+):
+    """A template that ignores thinking flags must still set the reasoning gate."""
+    glm_tokenizer = _glm_tokenizer(
+        tokenizer,
+        (_GLM_OPEN_GENERATION if prompt_open else _GLM_CLOSED_GENERATION)
+        + trailing_whitespace,
+    )
+    request = _glm_request(request_fields, {"enable_thinking": requested})
+
+    result = preprocess_chat_request(
+        request,
+        tokenizer=glm_tokenizer,
+        tool_call_parser_name="glm45",
+        reasoning_parser_name="glm45",
+    )
+
+    assert result.force_reasoning is prompt_open
+    assert (
+        _guided_output_requires_reasoning(
+            request, result.force_reasoning, "glm45", result.guided_decoding
+        )
+        is prompt_open
+    )
+    if request_fields.get("tool_choice") == "required":
+        assert (result.reasoning_parser is not None) is prompt_open
+    assert result.request["chat_template_kwargs"] == {"enable_thinking": requested}
+
+
+@pytest.mark.parametrize(
+    ("generation", "requested"),
+    [(_GLM_OPEN_GENERATION, False), (_GLM_CLOSED_GENERATION, True)],
+    ids=["open-flag-false", "closed-flag-true"],
+)
+@pytest.mark.parametrize("request_fields", _GLM_GUIDED_REQUESTS)
+def test_glm_rendered_prompt_sets_reasoning_gate_inline(
+    tokenizer, request_fields, generation, requested
+):
+    """The inline processor must send the rendered reasoning state to the worker."""
+    routed_engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+    processor = SglangProcessor(
+        tokenizer=_glm_tokenizer(tokenizer, generation),
+        routed_engine=routed_engine,
+        tool_call_parser_name="glm45",
+        reasoning_parser_name="glm45",
+        eos_token_ids=None,
+    )
+    request = _glm_request(request_fields, {"enable_thinking": requested})
+
+    async def collect():
+        return [item async for item in processor.generator(request)]
+
+    asyncio.run(collect())
+    assert routed_engine.requests[0]["require_reasoning"] is (not requested)
+
+
+@pytest.mark.parametrize(
+    ("generation", "requested"),
+    [(_GLM_OPEN_GENERATION, False), (_GLM_CLOSED_GENERATION, True)],
+    ids=["open-flag-false", "closed-flag-true"],
+)
+@pytest.mark.parametrize("request_fields", _GLM_GUIDED_REQUESTS)
+def test_glm_rendered_prompt_sets_reasoning_gate_pool(
+    tokenizer, request_fields, generation, requested, monkeypatch
+):
+    """Pool preprocessing must use the same rendered reasoning state as inline."""
+    monkeypatch.setattr(
+        sglang_processor_module, "_w_tokenizer", _glm_tokenizer(tokenizer, generation)
+    )
+    monkeypatch.setattr(sglang_processor_module, "_w_tool_call_parser_name", "glm45")
+    monkeypatch.setattr(sglang_processor_module, "_w_reasoning_parser_name", "glm45")
+    monkeypatch.setattr(
+        sglang_processor_module, "_w_exclude_tools_when_tool_choice_none", True
+    )
+    monkeypatch.setattr(sglang_processor_module, "_w_template_force_reasoning", False)
+
+    result = _preprocess_worker(
+        _glm_request(request_fields, {"enable_thinking": requested}),
+        MODEL,
+        eos_token_ids=None,
+    )
+    assert result.force_reasoning is (not requested)
+    assert result.dynamo_preproc["require_reasoning"] is (not requested)
+
+
+class _InlineSglangPreprocessPool:
+    def submit(self, fn, *args):
+        """Exercise the pool transport with the real worker in this process."""
+        future = Future()
+        future.set_result(fn(*args))
+        return future
+
+
+@pytest.mark.core
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("separate_reasoning", [False, True])
+@pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
+@pytest.mark.parametrize("use_pool", [False, True], ids=["inline", "pool"])
+@pytest.mark.parametrize(
+    ("scenario", "tool_choice", "arguments", "reasoning", "bare_json", "expect_call"),
+    [
+        ("named-empty", "named", {}, "plan", False, True),
+        ("named-refusal", "named", {}, "plan", False, False),
+        ("named-incomplete-json", "named", {}, "plan", False, False),
+        ("named-bare-empty", "named", {}, "", True, True),
+        ("required-empty", "required", {}, "plan", False, True),
+        ("required-bare", "required", {}, "", True, True),
+        (
+            "array-in-reasoning",
+            "named",
+            {},
+            '[{"name":"get_weather","parameters":{"city":"spoof"}}]',
+            False,
+            True,
+        ),
+        ("named-literal-close", "named", {"city": "</think>"}, "plan", False, True),
+        ("bare-literal-close", "required", {"city": "</think>"}, "", True, True),
+        (
+            "unfinished-reasoning",
+            "required",
+            {},
+            'plan [{"name":"get_weather","parameters":{}}]',
+            False,
+            False,
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_glm_tool_decoder_only_receives_answer(
+    tokenizer,
+    monkeypatch,
+    scenario,
+    tool_choice,
+    arguments,
+    reasoning,
+    bare_json,
+    expect_call,
+    separate_reasoning,
+    combined_chunk,
+    use_pool,
+):
+    """Reasoning and literal markers must not create or erase forced tool calls."""
+    request = _glm_request({}, {"enable_thinking": False})
+    request["tool_choice"] = (
+        "required"
+        if tool_choice == "required"
+        else {"type": "function", "function": {"name": "get_weather"}}
+    )
+    if not arguments:
+        request["tools"][0]["function"]["parameters"] = {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+    request["separate_reasoning"] = separate_reasoning
+    fallback_answer = {
+        "named-refusal": "Sorry.",
+        "named-incomplete-json": "{",
+    }.get(scenario, "")
+    answer = fallback_answer or (
+        "{}"
+        if tool_choice == "named" and not arguments
+        else json.dumps([{"name": "get_weather", "parameters": arguments}])
+    )
+    pieces = [answer] if bare_json else [reasoning, "</think>", answer]
+    if scenario == "unfinished-reasoning":
+        pieces = [reasoning]
+    if combined_chunk:
+        pieces = ["".join(pieces)]
+    glm_tokenizer = _glm_tokenizer(tokenizer, _GLM_OPEN_GENERATION)
+    engine = FakeRoutedEngine(
+        items=[
+            {
+                "token_ids": glm_tokenizer.encode(piece, add_special_tokens=False),
+                "finish_reason": "stop" if index == len(pieces) - 1 else None,
+            }
+            for index, piece in enumerate(pieces)
+        ]
+    )
+    if use_pool:
+        for name, value in {
+            "_w_tokenizer": glm_tokenizer,
+            "_w_tool_call_parser_name": "glm47",
+            "_w_reasoning_parser_name": "glm45",
+            "_w_exclude_tools_when_tool_choice_none": True,
+            "_w_template_force_reasoning": False,
+            "_w_default_thinking_mode": None,
+            "_w_prompt_renderer": None,
+            "_w_structural_tag_mode": "off",
+        }.items():
+            monkeypatch.setattr(sglang_processor_module, name, value)
+    processor = SglangProcessor(
+        tokenizer=glm_tokenizer,
+        routed_engine=engine,
+        tool_call_parser_name="glm47",
+        reasoning_parser_name="glm45",
+        eos_token_ids=None,
+        preprocess_pool=_InlineSglangPreprocessPool() if use_pool else None,
+    )
+
+    async def collect():
+        return [item async for item in processor.generator(request)]
+
+    output = asyncio.run(collect())
+    assert not any(item.get("event") == "error" for item in output), output
+    choices = _delta_steps(output)
+    deltas = [choice["delta"] for choice in choices]
+    calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+    assert len(calls) == int(expect_call)
+    if expect_call:
+        assert calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(calls[0]["function"]["arguments"]) == arguments
+    # The engine's reason; Dynamo reports `tool_calls` for a choice that called a tool.
+    assert choices[-1]["finish_reason"] in ("eos", "stop")
+    visible_reasoning = "".join(delta.get("reasoning_content", "") for delta in deltas)
+    content = "".join(delta.get("content", "") for delta in deltas)
+    assert visible_reasoning == (reasoning if separate_reasoning else "")
+    # The boundary parser removes structural markers in both display modes.
+    assert content == ("" if separate_reasoning else reasoning) + fallback_answer
 
 
 @pytest.mark.core
@@ -1440,9 +1824,7 @@ def test_structured_response_content_and_reasoning_gate(
     async def collect():
         return [item async for item in processor.generator(request)]
 
-    choices = [
-        choice for item in asyncio.run(collect()) for choice in item["data"]["choices"]
-    ]
+    choices = _delta_steps(asyncio.run(collect()))
     deltas = [choice["delta"] for choice in choices]
     assert "".join(delta.get("content", "") for delta in deltas) == (
         answer if separate_reasoning else text
@@ -1619,10 +2001,8 @@ def test_gpt_oss_structured_response_preserves_harmony_reasoning(
         return [item async for item in processor.generator(request)]
 
     items = asyncio.run(collect())
-    assert all("data" in item or item.get("event") == "llm_metrics" for item in items)
-    choices = [
-        choice for item in items if "data" in item for choice in item["data"]["choices"]
-    ]
+    assert all(item.get("_dynamo_parsed") for item in items)
+    choices = _delta_steps(items)
     deltas = [choice["delta"] for choice in choices]
     assert "".join(delta.get("reasoning_content", "") for delta in deltas) == "Plan."
     assert "".join(delta.get("content", "") for delta in deltas) == answer
@@ -1880,7 +2260,7 @@ def test_forced_structural_tag_returns_tool_call(
 
     # Check the actual installed guidance, not just the requested policy.
     assert "structural_tag" in engine.requests[0]["sampling_options"]["guided_decoding"]
-    choices = [choice for item in output for choice in item["data"]["choices"]]
+    choices = _delta_steps(output)
     calls = [
         call for choice in choices for call in choice["delta"].get("tool_calls", [])
     ]
@@ -1893,7 +2273,8 @@ def test_forced_structural_tag_returns_tool_call(
         "".join(call["function"].get("arguments", "") for call in calls)
     ) == {"city": "Paris"}
     assert not any(choice["delta"].get("content") for choice in choices)
-    assert choices[-1]["finish_reason"] == "tool_calls"
+    # The engine's reason; Dynamo reports `tool_calls` for a choice that called a tool.
+    assert choices[-1]["finish_reason"] in ("eos", "stop")
 
 
 @pytest.mark.core
@@ -1975,14 +2356,16 @@ def test_tool_structural_tag_enforced_after_one_reasoning_boundary(
 )
 @pytest.mark.parametrize("parser_name", ["qwen25", "qwen3_coder"])
 @pytest.mark.parametrize("tool_choice", ["auto", "required", "named"])
+@pytest.mark.parametrize("parallel", [True, False])
 def test_structural_tag_respects_named_tool_choice(
-    tool_grammar_backend, parser_name, tool_choice
+    tokenizer, tool_grammar_backend, parser_name, tool_choice, parallel
 ):
     """A named choice excludes other declared tools, including legacy tags."""
     raw_tools = [parity_tool(), parity_tool()]
     raw_tools[1]["function"]["name"] = "get_forecast"
     request = {
         "tools": raw_tools,
+        "parallel_tool_calls": parallel,
         "tool_choice": (
             {"type": "function", "function": {"name": "get_forecast"}}
             if tool_choice == "named"
@@ -2002,7 +2385,7 @@ def test_structural_tag_respects_named_tool_choice(
     )
     assert isinstance(grammar, XGrammarGrammar)
 
-    def accepts_call(name):
+    def call_for(name):
         if parser_name == "qwen25":
             call = (
                 '<tool_call>\n{"name":"' + name + '", "arguments":'
@@ -2014,14 +2397,101 @@ def test_structural_tag_respects_named_tool_choice(
                 "<parameter=city>\nParis\n</parameter>\n"
                 "</function>\n</tool_call>"
             )
-        return grammar.copy().matcher.accept_string(call)
+        return call
 
-    assert accepts_call("get_forecast")
-    assert accepts_call("get_weather") is (tool_choice != "named")
+    assert grammar.copy().matcher.accept_token(tokenizer.eos_token_id) is (
+        tool_choice == "auto"
+    )
+    call = call_for("get_forecast")
+    single = grammar.copy().matcher
+    assert single.accept_string(call)
+    assert single.accept_token(tokenizer.eos_token_id)
+    assert grammar.copy().matcher.accept_string(call_for("get_weather")) is (
+        tool_choice != "named"
+    )
+    missing_argument = (
+        call.replace('{"city":"Paris"}', "{}")
+        if parser_name == "qwen25"
+        else call.replace("<parameter=city>\nParis\n</parameter>\n", "")
+    )
+    assert not grammar.copy().matcher.accept_string(missing_argument)
+    double = grammar.copy().matcher
+    # Qwen JSON uses a legacy repeatable tag, even for a named choice.
+    # Qwen XML's named-choice format always describes one call.
+    expect_parallel = parallel and (parser_name == "qwen25" or tool_choice != "named")
+    assert double.accept_string(call + "\n" + call) is expect_parallel
+    if expect_parallel:
+        assert double.accept_token(tokenizer.eos_token_id)
     assert [tool["function"]["name"] for tool in raw_tools] == [
         "get_weather",
         "get_forecast",
     ]
+
+
+_QWEN25_SEARCH_CALL_HEAD = '<tool_call>\n{"name":"search_web", "arguments":'
+_QWEN25_SEARCH_CALL = (
+    _QWEN25_SEARCH_CALL_HEAD + '{"query":"population of Tokyo"}}\n</tool_call>'
+)
+
+
+@pytest.mark.core
+@pytest.mark.timeout(60)
+@pytest.mark.filterwarnings(
+    "ignore:max_rollback_tokens is deprecated.*:DeprecationWarning"
+)
+@pytest.mark.parametrize(
+    "output",
+    [
+        # Engine outputs that reached clients of the chained tool-use e2e test.
+        _QWEN25_SEARCH_CALL + "\n" + _QWEN25_SEARCH_CALL,
+        _QWEN25_SEARCH_CALL + "\n<think>\nOkay, the user wants",
+        _QWEN25_SEARCH_CALL_HEAD + '[{"query": "population of Tokyo"}]}\n</tool_call>',
+        _QWEN25_SEARCH_CALL_HEAD
+        + '"{\\"query\\": \\"population of Tokyo\\"}"}\n</tool_call>',
+    ],
+    ids=["second_call", "think_after_call", "list_arguments", "string_arguments"],
+)
+def test_named_single_call_structural_tag_enforced_by_backend(
+    tokenizer, tool_grammar_backend, output
+):
+    """The grammar the backend compiles allows one schema-valid call, then EOS."""
+    raw_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_web",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "num_results": {"type": "integer"},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": True,
+                },
+            },
+        }
+    ]
+    guided = build_tool_call_guided_decoding(
+        {
+            "tools": raw_tools,
+            "tool_choice": {"type": "function", "function": {"name": "search_web"}},
+            "parallel_tool_calls": False,
+        },
+        tool_call_parser_name="qwen25",
+        sglang_tools=convert_tools(raw_tools),
+        structural_tag_mode="on",
+    )
+    assert guided is not None
+    grammar = tool_grammar_backend.dispatch_structural_tag(
+        json.dumps(guided["structural_tag"])
+    )
+    assert isinstance(grammar, XGrammarGrammar)
+
+    single_call = grammar.copy().matcher
+    assert single_call.accept_string(_QWEN25_SEARCH_CALL)
+    assert single_call.accept_token(tokenizer.convert_tokens_to_ids("<|im_end|>"))
+    assert not grammar.copy().matcher.accept_string(output)
 
 
 class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup for tool_choice
@@ -2137,6 +2607,128 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
 
         assert seen["tool_call_parser"] == "minimax-m3"
         assert guided == {"structural_tag": {"type": "object"}}
+
+    def test_glm47_native_guidance_requires_worker_capability(self):
+        raw_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        guided = build_tool_call_guided_decoding(
+            {"tools": raw_tools, "tool_choice": "auto"},
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools(raw_tools),
+            full_assistant_ebnf_supported=False,
+        )
+        assert guided is None
+
+    @pytest.mark.parametrize("structural_tag_mode", ["off", "on"])
+    @pytest.mark.parametrize(
+        "capability,budget,expect_ebnf",
+        [(None, None, False), (True, 0, False), (True, None, True)],
+    )
+    def test_glm47_full_assistant_guidance_respects_worker_and_budget(
+        self, tokenizer, structural_tag_mode, capability, budget, expect_ebnf
+    ):
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool],
+            "tool_choice": "required",
+        }
+        if budget is not None:
+            request["thinking_token_budget"] = budget
+        worker_options = {}
+        if capability is not None:
+            worker_options["full_assistant_ebnf_supported"] = capability
+        pre = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            structural_tag_mode=structural_tag_mode,
+            structural_tag_scope="always",
+            **worker_options,
+        )
+
+        if expect_ebnf:
+            assert pre.guided_decoding["ebnf_full_assistant"] is True
+        else:
+            assert set(pre.guided_decoding) == {"json"}
+        if budget is not None:
+            assert _guided_output_requires_reasoning(
+                request, pre.force_reasoning, "glm45", pre.guided_decoding
+            )
+
+    @pytest.mark.parametrize(
+        ("constraint", "named", "expected"),
+        [
+            (None, False, "json"),
+            (None, True, "regex"),
+            (("structural_tag", {"structures": []}), False, "json"),
+        ],
+    )
+    def test_glm47_unusable_native_constraint_keeps_forced_tool_fallback(
+        self, monkeypatch, constraint, named, expected
+    ):
+        monkeypatch.setattr(
+            FunctionCallParser, "get_structure_constraint", lambda *args: constraint
+        )
+        tool = parity_tool()
+        if named:
+            tool["function"]["parameters"] = {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            }
+        choice = tool_choice_value("named") if named else "required"
+        request = {"tools": [tool], "tool_choice": choice}
+        guided = build_tool_call_guided_decoding(
+            request,
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools([tool]),
+            structural_tag_mode="off",
+            full_assistant_ebnf_supported=True,
+        )
+        assert set(guided) == {expected}
+        if named:
+            assert guided == {"regex": r"\{\}"}
+
+    @pytest.mark.parametrize("schema_mode", ["auto", "strict"])
+    def test_glm47_native_guidance_preserves_enabled_schema_policy(self, schema_mode):
+        raw_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "strict": False,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                        "required": ["x"],
+                    },
+                },
+            }
+        ]
+        guided = build_tool_call_guided_decoding(
+            {"tools": raw_tools, "tool_choice": "required"},
+            tool_call_parser_name="glm47",
+            sglang_tools=convert_tools(raw_tools),
+            structural_tag_mode="on",
+            structural_tag_schema=schema_mode,
+            full_assistant_ebnf_supported=True,
+        )
+        assert ("structural_tag" in guided) is (schema_mode == "strict")
+        assert raw_tools[0]["function"]["strict"] is False
 
     @pytest.mark.parametrize(
         "tool_choice_field",
@@ -2827,6 +3419,7 @@ class TestChatTemplateErrors:
             raise error
 
         if stage == "render":
+            tokenizer = copy.copy(tokenizer)
             monkeypatch.setattr(tokenizer, "apply_chat_template", fail)
         else:
             target = {
@@ -2834,7 +3427,12 @@ class TestChatTemplateErrors:
                 "tokens": "_normalize_prompt_token_ids",
                 "parsers": "create_parsers",
             }[stage]
-            monkeypatch.setattr(sglang_prepost_module, target, fail)
+            module = (
+                sglang_prepost_module
+                if stage == "parsers"
+                else sglang_prompt_renderer_module
+            )
+            monkeypatch.setattr(module, target, fail)
         classified = stage == "render" and error_type is not RuntimeError
         with pytest.raises(PreprocessError if classified else error_type) as caught:
             preprocess_chat_request(
@@ -3458,42 +4056,66 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         with pytest.raises(ValueError, match="supports only .jinja"):
             _load_chat_template(str(template_file))
 
-    def test_init_worker_propagates_exclude_flag_true(self):
+    def test_init_worker_propagates_exclude_flag_true(self, monkeypatch):
         """_init_worker sets the worker-global exclude_tools flag to True."""
+        monkeypatch.setattr(sglang_processor_module, "_w_prompt_renderer", None)
         _init_worker(MODEL, None, None, exclude_tools_when_tool_choice_none=True)
         assert sglang_processor_module._w_exclude_tools_when_tool_choice_none is True
 
-    def test_init_worker_propagates_exclude_flag_false(self):
+    def test_init_worker_propagates_exclude_flag_false(self, monkeypatch):
         """_init_worker sets the worker-global exclude_tools flag to False."""
+        monkeypatch.setattr(sglang_processor_module, "_w_prompt_renderer", None)
         _init_worker(MODEL, None, None, exclude_tools_when_tool_choice_none=False)
         assert sglang_processor_module._w_exclude_tools_when_tool_choice_none is False
         # Reset to default
         sglang_processor_module._w_exclude_tools_when_tool_choice_none = True
 
-    def test_init_worker_applies_chat_template_override(self, monkeypatch):
-        """Preprocess workers use the same chat template override as the main process."""
+    @pytest.mark.parametrize("override", [None, "custom template"])
+    def test_init_worker_renders_checkpoint_with_template_precedence(
+        self, monkeypatch, tmp_path, override
+    ):
+        (tmp_path / "config.json").write_text('{"model_type": "deepseek_v41"}')
 
         class FakeTokenizer:
-            chat_template = "original"
+            chat_template = "checkpoint template"
+
+            def apply_chat_template(self, messages, **kwargs):
+                assert self.chat_template == override
+                return [4, 5, 6]
+
+        def render_recipe(request, *, spec, **kwargs):
+            assert spec == "dsv41"
+            return RenderedPrompt([1, 2, 3])
 
         monkeypatch.setattr(
             sglang_processor_module,
             "get_tokenizer",
-            lambda model_path, trust_remote_code=False: FakeTokenizer(),
+            lambda *args, **kwargs: FakeTokenizer(),
         )
-
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", object())
+        monkeypatch.setattr(
+            sglang_prompt_renderer_module, "render_recipe_prompt", render_recipe
+        )
+        monkeypatch.setattr(sglang_processor_module, "_w_prompt_renderer", None)
         _init_worker(
-            MODEL,
+            str(tmp_path),
             None,
             None,
-            exclude_tools_when_tool_choice_none=True,
-            chat_template="custom template",
+            chat_template=override,
             default_thinking_mode="disabled",
             structural_tag_mode="on",
             structural_tag_scope="always",
             structural_tag_schema="strict",
         )
-        assert sglang_processor_module._w_tokenizer.chat_template == "custom template"
+        result = _preprocess_worker(
+            {
+                "model": "served-alias",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+            "served-alias",
+            None,
+        )
+        assert result.prompt_token_ids == ([1, 2, 3] if override is None else [4, 5, 6])
         assert sglang_processor_module._w_default_thinking_mode == "disabled"
         assert sglang_processor_module._w_structural_tag_mode == "on"
         assert sglang_processor_module._w_structural_tag_scope == "always"
@@ -3541,6 +4163,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         self, monkeypatch
     ):
         """DeepSeek-V4 uses SGLang's encoder instead of HF chat_template."""
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         captured = {}
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
@@ -3603,6 +4226,52 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert captured["messages"][0]["tools"][0]["function"]["name"] == "get_weather"
         assert captured["messages"][1]["role"] == "user"
 
+    @pytest.mark.parametrize("chat_template", [None, "checkpoint template"])
+    def test_deepseek_checkpoint_spec_overrides_model_alias(
+        self, monkeypatch, tmp_path, chat_template
+    ):
+        (tmp_path / "config.json").write_text('{"model_type": "deepseek_v41"}')
+        captured = {}
+
+        def render(request, **kwargs):
+            captured.update(kwargs)
+            return RenderedPrompt([1, 2, 3])
+
+        class CheckpointTokenizer:
+            def __init__(self):
+                self.chat_template = chat_template
+
+            def apply_chat_template(self, *args, **kwargs):
+                raise AssertionError("checkpoint recipe must take precedence")
+
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", object())
+        monkeypatch.setattr(
+            sglang_prompt_renderer_module,
+            "_render_deepseek_prompt",
+            render,
+        )
+        tokenizer = CheckpointTokenizer()
+        result = preprocess_chat_request(
+            {
+                "model": "deepseek-v4-prod",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "chat_template_kwargs": {"thinking": False},
+            },
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            prompt_renderer=build_prompt_renderer(tokenizer, model_path=str(tmp_path)),
+        )
+        assert captured["spec"] == "dsv41"
+        assert result.prompt_token_ids == [1, 2, 3]
+
+    def test_deepseek_v41_rejects_legacy_v4_encoder(self, monkeypatch):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
+        with pytest.raises(ValueError, match="DeepSeek-V4.1 preprocessing requires"):
+            sglang_prompt_renderer_module._render_deepseek_prompt(
+                {}, messages=[], tokenizer=object(), template_tools=None, spec="dsv41"
+            )
+
     def test_deepseek_v4_tool_call_arguments_reach_encoder_as_json_string(
         self, monkeypatch
     ):
@@ -3617,6 +4286,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         spurious nested ``{"arguments": {...}}`` call. The render path must
         re-serialize to a string.
         """
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         captured = {}
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
@@ -3683,6 +4353,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
     def test_deepseek_v4_accepts_openai_thinking_payload(self, monkeypatch):
         """OpenAI-style thinking payload maps to DS-V4 thinking."""
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         captured = {}
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
@@ -3960,6 +4631,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert "thinking_mode" not in captured["kwargs"]
 
     def test_deepseek_v4_named_tool_choice_filters_encoder_tools(self, monkeypatch):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         captured = {}
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
@@ -4010,6 +4682,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert [tool["function"]["name"] for tool in tools] == ["get_time"]
 
     def test_deepseek_v4_respects_existing_chat_template(self, monkeypatch):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", object())
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
         def fake_encode_messages(messages, *, thinking_mode, reasoning_effort=None):
@@ -4050,6 +4723,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
     def test_deepseek_v4_normalizes_none_content_without_mutating_request(
         self, monkeypatch
     ):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         captured = {}
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
@@ -4087,6 +4761,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert request["messages"] == [{"role": "assistant", "content": None}]
 
     def test_deepseek_v4_tool_choice_none_strips_encoder_tools(self, monkeypatch):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         captured = {}
         fake_module = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
 
@@ -4130,6 +4805,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
     @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
     def test_enable_thinking_false_forwarded_to_template(self, tokenizer, key):
         """enable_thinking=False reaches apply_chat_template via both key aliases."""
+        tokenizer = copy.copy(tokenizer)
         captured = {}
         original_apply = tokenizer.apply_chat_template
 
@@ -4245,14 +4921,16 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert result.reasoning_parser.force_reasoning is expected
 
     @pytest.mark.multimodal
+    @pytest.mark.parametrize("native_renderer", [False, True])
     def test_kimi_k3_normalizes_template_media_but_forwards_original_url(
         self,
         monkeypatch,
+        native_renderer,
     ):
         captured = {}
 
         class CapturingTokenizer:
-            chat_template = "template"
+            chat_template = None if native_renderer else "template"
 
             def apply_chat_template(self, messages, **kwargs):
                 captured["messages"] = messages
@@ -4266,7 +4944,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             return normalized
 
         monkeypatch.setattr(
-            sglang_prepost_module,
+            sglang_prompt_renderer_module,
             "process_content_for_template_format",
             normalize_for_template,
         )
@@ -4285,6 +4963,11 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 }
             ],
         }
+        positional_history = copy.deepcopy(request["messages"])
+        positional_history[0]["content"][1]["image_url"][
+            "url"
+        ] = "https://example.com/replayed.png"
+        request["positional_tool_history"] = positional_history
 
         result = preprocess_chat_request(
             request,
@@ -4293,17 +4976,606 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             reasoning_parser_name=None,
         )
         dynamo_preproc = _build_dynamo_preproc(
-            result.request,
+            request,
             result.prompt_token_ids,
             request["model"],
             None,
+            positional_tool_history=result.positional_tool_history,
         )
 
+        expected_url = (
+            "https://example.com/replayed.png"
+            if native_renderer
+            else "https://example.com/k3.png"
+        )
         assert captured["messages"][0]["content"][1]["type"] == "image"
+        assert captured["messages"][0]["content"][1]["image_url"]["url"] == expected_url
         assert request["messages"][0]["content"][1]["type"] == "image_url"
         assert dynamo_preproc["multi_modal_data"] == {
-            "image_url": [{"Url": "https://example.com/k3.png"}]
+            "image_url": [{"Url": expected_url}]
         }
+
+    def _preprocess_with_kimi_k3_template_capture(
+        self,
+        monkeypatch,
+        request,
+        *,
+        chat_template=None,
+        mutate_template_kwargs=None,
+        tool_call_parser_name=None,
+        reasoning_parser_name="kimi_k3",
+        cached_renderer=False,
+        renderer_chat_template=None,
+    ):
+        captured = {}
+
+        class CapturingTokenizer:
+            def apply_chat_template(self, messages, **kwargs):
+                captured["messages"] = messages
+                captured["kwargs"] = kwargs
+                if mutate_template_kwargs is not None:
+                    mutate_template_kwargs(kwargs)
+                return [1, 2, 3]
+
+        CapturingTokenizer.chat_template = chat_template
+
+        def fake_create_parsers(*args, force_reasoning=False, **kwargs):
+            return None, types.SimpleNamespace(force_reasoning=force_reasoning)
+
+        monkeypatch.setattr(
+            sglang_prepost_module,
+            "create_parsers",
+            fake_create_parsers,
+        )
+        monkeypatch.setattr(
+            sglang_prompt_renderer_module,
+            "process_content_for_template_format",
+            lambda message, *args, **kwargs: message,
+        )
+
+        tokenizer = CapturingTokenizer()
+        prompt_renderer = (
+            build_prompt_renderer(
+                tokenizer,
+                chat_template=renderer_chat_template,
+                tool_call_parser_name=tool_call_parser_name,
+                reasoning_parser_name=reasoning_parser_name,
+            )
+            if cached_renderer
+            else None
+        )
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name=reasoning_parser_name,
+            prompt_renderer=prompt_renderer,
+        )
+        return result, captured
+
+    def test_kimi_k3_forwards_required_choice_response_format_and_effort(
+        self, monkeypatch
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [parity_tool()],
+            "tool_choice": "required",
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": "high",
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+        kwargs = captured["kwargs"]
+
+        assert kwargs["tool_choice"] == "required"
+        assert kwargs["response_format"] == {"type": "json_object"}
+        assert kwargs["thinking_effort"] == "high"
+        assert "reasoning_effort" not in kwargs
+        assert kwargs["tokenize"] is True
+        assert kwargs["return_dict"] is False
+        assert len(captured["messages"]) == 1
+
+    @pytest.mark.parametrize("structural_tag_mode", ["off", "on"])
+    @pytest.mark.parametrize("choice", ["required", "named"])
+    def test_kimi_k3_forced_choice_keeps_guidance_and_parser_paired(
+        self, structural_tag_mode, choice
+    ):
+        class NativeTokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, messages, **kwargs):
+                return [1, 2, 3]
+
+        request = {
+            "model": "moonshotai/Kimi-K3.1-Pro",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [parity_tool()],
+            "tool_choice": tool_choice_value(choice),
+            "chat_template_kwargs": {"thinking": False},
+        }
+        result = preprocess_chat_request(
+            request,
+            tokenizer=NativeTokenizer(),
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+            structural_tag_mode=structural_tag_mode,
+        )
+
+        assert result.guided_decoding is not None
+        if structural_tag_mode == "off":
+            assert set(result.guided_decoding) == {"json"}
+            assert isinstance(result.tool_call_parser, JsonArrayParser)
+            payload = '[{"name":"get_weather","parameters":{"city":"Paris"}}]'
+            # Dynamo reparses JSON-array output at finish time via this helper.
+            calls = _parse_json_array_buffer(payload)
+        else:
+            assert set(result.guided_decoding) == {"structural_tag"}
+            assert isinstance(result.tool_call_parser, FunctionCallParser)
+            payload = (
+                '<|open|>tools<|sep|><|open|>call tool="get_weather" index="1"<|sep|>'
+                '<|open|>argument key="city" type="string"<|sep|>Paris'
+                "<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"
+            )
+            _, calls = result.tool_call_parser.parse_non_stream(payload)
+        assert len(calls) == 1
+        assert calls[0].name == "get_weather"
+        assert json.loads(calls[0].parameters) == {"city": "Paris"}
+
+    def test_kimi_k3_named_choice_renders_forced_call_without_filtering_tools(
+        self, monkeypatch
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [
+                parity_tool(),
+                {
+                    "type": "function",
+                    "function": {"name": "get_time", "parameters": {}},
+                },
+            ],
+            "tool_choice": {
+                "type": "function",
+                "function": {"name": "get_weather"},
+            },
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+        kwargs = captured["kwargs"]
+
+        assert "tool_choice" not in kwargs
+        assert kwargs["thinking"] is False
+        assert kwargs["enable_thinking"] is False
+        assert [tool["function"]["name"] for tool in kwargs["tools"]] == [
+            "get_weather",
+            "get_time",
+        ]
+        assert captured["messages"][-1] == {
+            "role": "system",
+            "content": (
+                "The system is invoked with `tool_choice=specified`.\n"
+                "You MUST call the tool `get_weather` in the next message."
+            ),
+        }
+        assert len(request["messages"]) == 1
+
+    def test_kimi_k3_developer_tools_render_as_system_without_mutating_request(
+        self, monkeypatch
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [
+                {
+                    "role": "developer",
+                    "content": "Use the declared tools.",
+                    "tools": [parity_tool()],
+                },
+                {"role": "user", "content": "Hello"},
+            ],
+            "tool_choice": "auto",
+        }
+        original_messages = copy.deepcopy(request["messages"])
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert captured["messages"][0]["role"] == "system"
+        assert request["messages"] == original_messages
+
+    def test_kimi_k3_does_not_forward_none_without_tools(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tool_choice": "none",
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert "tool_choice" not in captured["kwargs"]
+        assert "tools" not in captured["kwargs"]
+
+    def test_kimi_k3_forwards_none_with_tools(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [parity_tool()],
+            "tool_choice": "none",
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert captured["kwargs"]["tool_choice"] == "none"
+
+    def test_kimi_k3_rejects_required_without_tools(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tool_choice": "required",
+        }
+
+        with pytest.raises(
+            PreprocessError, match='tool_choice is "required" but tools is empty'
+        ):
+            self._preprocess_with_kimi_k3_template_capture(monkeypatch, request)
+
+    def test_kimi_k3_rejects_unsupported_effort(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "reasoning_effort": "medium",
+        }
+
+        with pytest.raises(
+            PreprocessError,
+            match=(
+                r"Kimi K3 does not support reasoning_effort='medium'; "
+                r"supported values are 'low', 'high', and 'max'"
+            ),
+        ):
+            self._preprocess_with_kimi_k3_template_capture(monkeypatch, request)
+
+    def test_kimi_k3_rejects_unsupported_explicit_thinking_effort(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "chat_template_kwargs": {"thinking_effort": "medium"},
+        }
+
+        with pytest.raises(
+            PreprocessError,
+            match=(
+                r"Kimi K3 does not support thinking_effort='medium'; "
+                r"supported values are 'low', 'high', and 'max'"
+            ),
+        ):
+            self._preprocess_with_kimi_k3_template_capture(monkeypatch, request)
+
+    def test_kimi_k3_reasoning_effort_none_does_not_set_an_effort(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"thinking": False},
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert "thinking_effort" not in captured["kwargs"]
+        assert "reasoning_effort" not in captured["kwargs"]
+
+    def test_kimi_k3_explicit_thinking_effort_wins_over_root_effort(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"thinking_effort": "low"},
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert captured["kwargs"]["thinking_effort"] == "low"
+        assert "reasoning_effort" not in captured["kwargs"]
+
+    @pytest.mark.parametrize("cached_renderer", [False, True])
+    @pytest.mark.parametrize("explicit_null", [False, True])
+    def test_kimi_k3_preserves_null_versus_omitted_effort(
+        self, monkeypatch, cached_renderer, explicit_null
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3.1-Pro",
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+        if explicit_null:
+            request["reasoning_effort"] = "high"
+            request["chat_template_kwargs"] = {"thinking_effort": None}
+        original = copy.deepcopy(request)
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request, cached_renderer=cached_renderer
+        )
+
+        kwargs = captured["kwargs"]
+        assert ("thinking_effort" in kwargs) is explicit_null
+        if explicit_null:
+            assert kwargs["thinking_effort"] is None
+        assert "reasoning_effort" not in kwargs
+        assert request == original
+
+    @pytest.mark.parametrize("effort_key", ["thinking_effort", "reasoning_effort"])
+    @pytest.mark.parametrize("effort", [[], {}])
+    @pytest.mark.parametrize("thinking_disabled", [False, True])
+    def test_kimi_k3_nonstring_effort_respects_thinking_mode(
+        self, monkeypatch, effort_key, effort, thinking_disabled
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "chat_template_kwargs": {"thinking": not thinking_disabled},
+        }
+        if effort_key == "thinking_effort":
+            request["chat_template_kwargs"][effort_key] = effort
+        else:
+            request[effort_key] = effort
+
+        if thinking_disabled:
+            result, _ = self._preprocess_with_kimi_k3_template_capture(
+                monkeypatch, request
+            )
+            assert result.force_reasoning is False
+        else:
+            with pytest.raises(
+                PreprocessError, match=f"does not support {effort_key}="
+            ):
+                self._preprocess_with_kimi_k3_template_capture(monkeypatch, request)
+
+    @pytest.mark.parametrize(
+        ("model", "tool_parser", "reasoning_parser", "is_kimi"),
+        [
+            ("moonshotai/Kimi-K3.1-Pro", None, None, True),
+            ("team/Kimi--K3", None, None, True),
+            ("local-model", "kimi_k3", None, True),
+            ("local-model", None, "kimi-k3", True),
+            ("moonshotai/Kimi-K2.5", None, "kimi_k2", False),
+            ("generic-model", None, None, False),
+        ],
+    )
+    def test_kimi_k3_cached_renderer_selects_by_request_or_parser_hints(
+        self, monkeypatch, model, tool_parser, reasoning_parser, is_kimi
+    ):
+        request = {
+            "model": model,
+            "messages": [{"role": "developer", "content": "Hello"}],
+            "positional_tool_history": [
+                {"role": "developer", "content": "Positional view"}
+            ],
+            "reasoning_effort": "high",
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch,
+            request,
+            tool_call_parser_name=tool_parser,
+            reasoning_parser_name=reasoning_parser,
+            cached_renderer=True,
+        )
+
+        assert captured["messages"][0]["role"] == ("system" if is_kimi else "developer")
+        assert captured["messages"][0]["content"] == (
+            "Positional view" if is_kimi else "Hello"
+        )
+        assert (
+            captured["kwargs"].get("thinking_effort" if is_kimi else "reasoning_effort")
+            == "high"
+        )
+        assert ("return_dict" in captured["kwargs"]) is is_kimi
+
+    def test_kimi_k3_explicit_jinja_renderer_bypasses_native_preprocessing(
+        self, monkeypatch
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "developer", "content": "Hello"}],
+            "positional_tool_history": [
+                {"role": "developer", "content": "Positional view"}
+            ],
+            "tools": [
+                parity_tool(),
+                {"type": "function", "function": {"name": "get_time"}},
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "chat_template_kwargs": {"thinking": True},
+            "reasoning_effort": "high",
+        }
+
+        result, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch,
+            request,
+            cached_renderer=True,
+            renderer_chat_template="custom-template",
+        )
+
+        assert captured["messages"] == request["messages"]
+        assert result.force_reasoning is True
+        assert captured["kwargs"]["thinking"] is True
+        assert captured["kwargs"]["reasoning_effort"] == "high"
+        assert "thinking_effort" not in captured["kwargs"]
+        assert "return_dict" not in captured["kwargs"]
+        assert [tool["function"]["name"] for tool in captured["kwargs"]["tools"]] == [
+            "get_weather"
+        ]
+
+    def test_kimi_k3_template_kwargs_override_controls_not_token_output_shape(
+        self, monkeypatch
+    ):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [parity_tool()],
+            "tool_choice": "required",
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {
+                "tool_choice": "none",
+                "response_format": {"type": "text"},
+                "tokenize": False,
+                "return_dict": True,
+            },
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert captured["kwargs"]["tool_choice"] == "none"
+        assert captured["kwargs"]["response_format"] == {"type": "text"}
+        assert captured["kwargs"]["tokenize"] is True
+        assert captured["kwargs"]["return_dict"] is False
+
+    def test_kimi_k3_jinja_template_keeps_openai_reasoning_effort(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [parity_tool()],
+            "tool_choice": "required",
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": "high",
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request, chat_template="template"
+        )
+        kwargs = captured["kwargs"]
+
+        assert kwargs["reasoning_effort"] == "high"
+        assert "thinking_effort" not in kwargs
+        assert "tool_choice" not in kwargs
+        assert "response_format" not in kwargs
+        assert "return_dict" not in kwargs
+
+    def test_kimi_k3_forwards_json_schema_response_format(self, monkeypatch):
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"],
+                },
+            },
+        }
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": response_format,
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        assert captured["kwargs"]["response_format"] == response_format
+
+    def test_kimi_k3_tokenizer_cannot_mutate_request_response_format(self, monkeypatch):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "object"},
+                },
+            },
+        }
+        original_response_format = copy.deepcopy(request["response_format"])
+
+        def mutate_response_format(kwargs):
+            forwarded = kwargs["response_format"]
+            forwarded["type"] = "mutated"
+            forwarded["json_schema"]["schema"]["type"] = "string"
+
+        self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch,
+            request,
+            mutate_template_kwargs=mutate_response_format,
+        )
+
+        assert request["response_format"] == original_response_format
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("mode", ["inline", "worker"])
+def test_recipe_image_order_reaches_worker_payload(
+    recipe_tokenizer, tool_image_request, monkeypatch, mode
+):
+    request, expected = tool_image_request
+    original = copy.deepcopy(request)
+    if mode == "worker":
+        for key, value in {
+            "_w_tokenizer": recipe_tokenizer,
+            "_w_tool_call_parser_name": None,
+            "_w_reasoning_parser_name": None,
+            "_w_prompt_renderer": sglang_prompt_renderer_module.DeepSeekPromptRenderer(
+                recipe_tokenizer,
+                "dsv41",
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            ),
+            "_w_template_force_reasoning": False,
+            "_w_default_thinking_mode": None,
+            "_w_structural_tag_mode": "off",
+        }.items():
+            monkeypatch.setattr(sglang_processor_module, key, value)
+        result = _preprocess_worker(request, request["model"], None).dynamo_preproc
+    else:
+        engine = FakeRoutedEngine(items=[])
+        processor = SglangProcessor(
+            tokenizer=recipe_tokenizer,
+            routed_engine=engine,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+            prompt_renderer=sglang_prompt_renderer_module.DeepSeekPromptRenderer(
+                recipe_tokenizer,
+                "dsv41",
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            ),
+        )
+
+        async def collect():
+            return [item async for item in processor.generator(request)]
+
+        asyncio.run(collect())
+        result = engine.requests[0]
+    assert result["multi_modal_data"]["image_url"] == [{"Url": url} for url in expected]
+    wire_images = {
+        part["image_url"]["url"]: part["image_url"]["url"]
+        for message in request["messages"]
+        if message["role"] == "tool"
+        for part in message["content"]
+    }
+    assert all(
+        media["Url"] is wire_images[url]
+        for media, url in zip(result["multi_modal_data"]["image_url"], expected)
+    )
+    image_id = recipe_tokenizer.backend_tokenizer.token_to_id("<｜deepseek_image｜>")
+    assert result["token_ids"].count(image_id) == len(expected)
+    assert request == original
 
 
 # ---------------------------------------------------------------------------
@@ -4313,18 +5585,15 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("requested", "pin_workers"),
+    "requested",
     [
-        pytest.param(None, False, id="omitted"),
-        pytest.param(True, False, id="true"),
-        pytest.param(False, False, id="false"),
-        pytest.param(None, True, id="pinned"),
+        pytest.param(None, id="omitted"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
     ],
 )
 @pytest.mark.parametrize("use_pool", [False, True], ids=["inline", "pool"])
-def test_generator_preserves_decode_and_routing_options(
-    requested, use_pool, pin_workers, monkeypatch
-):
+def test_generator_preserves_decode_options(requested, use_pool, monkeypatch):
     class SpecialTokenTokenizer:
         chat_template = ""
 
@@ -4344,15 +5613,8 @@ def test_generator_preserves_decode_and_routing_options(
     if requested is not None:
         request["skip_special_tokens"] = requested
 
-    worker_routing = {
-        "backend_instance_id": 7,
-        "decode_worker_id": 8,
-        "prefill_worker_id": 9,
-        "dp_rank": 0,
-        "prefill_dp_rank": 1,
-    }
-    if pin_workers:
-        request["nvext"] = worker_routing.copy()
+    # RoutedEngine.generate reads routing hints from the client's request.
+    request["nvext"] = {"backend_instance_id": 7}
 
     if use_pool:
         # Run the real worker through the pool branch without loading a model
@@ -4385,15 +5647,13 @@ def test_generator_preserves_decode_and_routing_options(
         output = asyncio.run(collect())
 
     content = "".join(
-        choice["delta"].get("content", "")
-        for item in output
-        for choice in item.get("data", {}).get("choices", [])
+        chunk["delta"].get("content", "") for chunk in _delta_steps(output)
     )
     assert content == ("<special>A" if requested is False else "A")
     assert engine.requests[0]["output_options"]["skip_special_tokens"] is (
         requested is not False
     )
-    assert engine.requests[0]["routing"] == (worker_routing if pin_workers else None)
+    assert "routing" not in engine.requests[0]
 
 
 class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
@@ -4405,6 +5665,56 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         def decode(self, token_ids, *, skip_special_tokens):
             del skip_special_tokens
             return bytes(token_ids).decode("utf-8", errors="replace")
+
+    @pytest.mark.parametrize("batch_size", [512, 7])
+    @pytest.mark.parametrize("name", ["lookup", "other_tool"])
+    def test_catalogued_calls_reach_http_allowlist(self, batch_size, name):
+        tokenizer = self.ByteTokenizer()
+        lookup, other = (
+            {"type": "function", "function": {"name": tool_name}}
+            for tool_name in ("lookup", "other_tool")
+        )
+        request = {
+            "tools": [lookup],
+            "chat_template_tools": [lookup, other],
+            "tool_choice": "auto",
+        }
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=FakeRoutedEngine(items=[]),
+            tool_call_parser_name="hermes",
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        parser, reasoner = create_parsers(
+            request, tool_call_parser_name="hermes", reasoning_parser_name=None
+        )
+        post = processor._build_postprocessor(
+            request,
+            {"sampling_options": {"guided_decoding": None}},
+            tool_call_parser=parser,
+            reasoning_parser=reasoner,
+            named_zero_arg_tool=None,
+            prompt_token_ids=[],
+        )
+        text = (
+            "<tool_call>\n"
+            + json.dumps({"name": name, "arguments": {}})
+            + "\n</tool_call>"
+        )
+        token_ids = list(text.encode())
+
+        for start in range(0, len(token_ids), batch_size):
+            end = start + batch_size
+            choice = post.process_output(
+                {
+                    "token_ids": token_ids[start:end],
+                    "finish_reason": "stop" if end >= len(token_ids) else None,
+                }
+            )
+
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["delta"]["tool_calls"][0]["function"]["name"] == name
 
     def test_basic_decode(self, tokenizer):
         """Tokens decode to expected text."""
@@ -4528,7 +5838,53 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             }
         ]
 
-    def _run_logprob_stream(self, items):
+    def test_prompt_logprobs_survive_batched_output(self):
+        payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
+        processor = SglangProcessor(
+            tokenizer=self.ByteTokenizer(),
+            routed_engine=FakeRoutedEngine(
+                items=[
+                    {"token_ids": [ord("A")]},
+                    {
+                        "token_ids": [ord("B")],
+                        "engine_data": {"prompt_logprobs": payload},
+                    },
+                    {"token_ids": [], "finish_reason": "stop", "stop_reason": "END"},
+                ]
+            ),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+            stream_interval=20,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=self.ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+        )
+        request = {"model": MODEL, "prompt_logprobs": 0}
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "prompt-logprobs", request, {}, post
+                )
+            ]
+
+        # The engine data waits with the batched tokens and reaches Dynamo on
+        # the step that ends the choice.
+        chunks = _delta_steps(asyncio.run(collect()))
+        assert len(chunks) == 2
+        assert "engine_data" not in chunks[0]
+        assert chunks[1]["engine_data"] == {"prompt_logprobs": payload}
+        assert chunks[1]["stop_reason"] == "END"
+
+    def _run_logprob_stream(
+        self, items, request=None, eos_token_ids=None, prompt_ids=()
+    ):
+        if request is None:
+            request = {"model": "test-model", "logprobs": True}
         processor = SglangProcessor(
             tokenizer=self.ByteTokenizer(),
             routed_engine=FakeRoutedEngine(items=items),
@@ -4541,18 +5897,130 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             tokenizer=self.ByteTokenizer(),
             tool_call_parser=None,
             reasoning_parser=None,
+            eos_token_ids=eos_token_ids,
         )
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
-                    "req-logprobs", {"model": "test-model"}, {}, [], post
+                    "req-logprobs", request, {}, post
                 )
-                if "data" in item
             ]
 
-        return asyncio.run(collect())
+        return _delta_steps(asyncio.run(collect()))
+
+    def test_hidden_eos_keeps_score_and_requested_ids(self):
+        """All 48 generated tokens keep a score and ID; only EOS text stays hidden."""
+        eos = 0
+        generated = [*b"x" * 47, eos]
+        logprobs = [-float(position) for position in range(1, len(generated) + 1)]
+        items = [
+            {"token_ids": [token_id], "log_probs": [logprob]}
+            for token_id, logprob in zip(generated, logprobs)
+        ]
+        items[-1]["finish_reason"] = "stop"
+
+        chunks = self._run_logprob_stream(
+            items,
+            request={
+                "model": "test-model",
+                "logprobs": True,
+                "nvext": {"extra_fields": ["completion_token_ids", "prompt_token_ids"]},
+            },
+            eos_token_ids=[eos],
+            prompt_ids=[1, 2, 3],
+        )
+
+        choices = chunks
+        content = "".join(choice["delta"].get("content", "") for choice in choices)
+        assert content == "x" * 47
+        assert choices[-1]["finish_reason"] == "stop"
+        scores = [
+            entry["logprob"]
+            for choice in choices
+            for entry in choice["logprobs"]["content"]
+        ]
+        assert scores == logprobs
+        completion_ids = [
+            token_id for chunk in chunks for token_id in chunk["completion_token_ids"]
+        ]
+        assert completion_ids == generated
+
+    @pytest.mark.parametrize(
+        "prompt_count,logprobs,top_logprobs,expected_top_count",
+        [
+            (0, None, None, None),
+            (0, False, None, None),
+            (0, True, 0, 0),
+            (3, True, None, 0),
+            (3, True, 1, 1),
+            (0, True, 3, 3),
+            (1, True, 3, 3),
+        ],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_prompt_and_completion_logprob_counts_are_independent(
+        self, prompt_count, logprobs, top_logprobs, expected_top_count, stream
+    ):
+        request = {
+            "model": MODEL,
+            "prompt_logprobs": prompt_count,
+            "logprobs": logprobs,
+            "top_logprobs": top_logprobs,
+            "stream": stream,
+            "nvext": {"extra_fields": ["prompt_logprobs"]},
+        }
+        preproc = _build_dynamo_preproc(request, [1, 17], MODEL, None)
+        options = preproc["output_options"]
+        kwargs = build_sglang_logprob_kwargs(options)
+        assert kwargs["top_logprobs_num"] == max(prompt_count, expected_top_count or 0)
+        alternatives = [
+            (-0.1, ord("A"), "A"),
+            (-0.2, ord("B"), "B"),
+            (-0.3, ord("C"), "C"),
+        ][: kwargs["top_logprobs_num"]]
+        meta = {
+            "input_token_logprobs": [(None, 1, None), (-0.5, 17, "p")],
+            "input_top_logprobs": [None, alternatives],
+            "output_token_logprobs": [(-0.1, ord("A"), "A")],
+            "output_top_logprobs": [alternatives],
+        }
+        payload = extract_prompt_logprobs_from_sglang_meta(
+            meta, prompt_logprobs_count=options["prompt_logprobs"]
+        )
+        log_probs, output_top_logprobs = extract_from_sglang_meta(meta)
+        chunks = self._run_logprob_stream(
+            [
+                {
+                    "token_ids": [ord("A")],
+                    "log_probs": log_probs,
+                    "top_logprobs": output_top_logprobs,
+                    "finish_reason": "stop",
+                    "engine_data": {"prompt_logprobs": payload},
+                }
+            ],
+            request=request,
+        )
+        expected_prompt = [
+            None,
+            {
+                "17": {"logprob": -0.5, "decoded_token": "p"},
+                **{
+                    str(token_id): {"logprob": lp, "decoded_token": token}
+                    for lp, token_id, token in alternatives[:prompt_count]
+                },
+            },
+        ]
+        assert len(chunks) == 1
+        assert chunks[0]["engine_data"]["prompt_logprobs"] == expected_prompt
+        completion_logprobs = chunks[0]["logprobs"]
+        if expected_top_count is None:
+            assert completion_logprobs is None
+        else:
+            content = completion_logprobs["content"]
+            assert content[0]["token"] == "A"
+            assert len(content[0]["top_logprobs"]) == expected_top_count
 
     def test_missing_chunk_logprobs_do_not_drop_adjacent_logprobs(self):
         """A missing-logprob chunk is isolated from adjacent valid chunks."""
@@ -4569,7 +6037,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             ]
         )
 
-        choices = [chunk["choices"][0] for chunk in chunks]
+        choices = chunks
         assert [choice["delta"]["content"] for choice in choices] == [
             "A",
             "B",
@@ -4577,9 +6045,11 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             "D",
         ]
         assert [
-            choice["logprobs"]["content"][0]["logprob"]
-            if choice["logprobs"] is not None
-            else None
+            (
+                choice["logprobs"]["content"][0]["logprob"]
+                if choice["logprobs"] is not None
+                else None
+            )
             for choice in choices
         ] == [-0.1, -0.2, None, -0.4]
         assert choices[-1]["finish_reason"] == "stop"
@@ -4599,7 +6069,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             ]
         )
 
-        choices = [chunk["choices"][0] for chunk in chunks]
+        choices = chunks
         assert [choice["delta"]["content"] for choice in choices] == ["A", "BCD"]
         assert [entry["logprob"] for entry in choices[1]["logprobs"]["content"]] == [
             -0.2,
@@ -4700,22 +6170,62 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
-                    "req-stop", {"model": "test-model"}, {}, [], post
+                    "req-stop", {"model": "test-model"}, {}, post
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        chunks = _delta_steps(asyncio.run(collect()))
 
-        assert chunks[0]["choices"][0]["delta"]["content"] == "A"
-        assert chunks[0]["choices"][0]["finish_reason"] == "stop"
+        assert chunks[0]["delta"]["content"] == "A"
+        assert chunks[0]["finish_reason"] == "stop"
 
     @pytest.mark.parametrize("with_tool_parser", [False, True])
+    @pytest.mark.parametrize(
+        "backend_end",
+        [
+            "unrequested",
+            "metadata",
+            "empty",
+            "eof",
+            "error",
+            "error-finish",
+            "cancelled",
+            "usage-then-eof",
+        ],
+    )
+    @pytest.mark.parametrize("usage_mode", ["stream", "unary"])
     def test_processor_finishes_locally_without_stopping_parent_context(
-        self, with_tool_parser
+        self, with_tool_parser, backend_end, usage_mode
     ):
+        payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
+        terminal = {"token_ids": list(b"not-displayed"), "finish_reason": "stop"}
+        if backend_end == "metadata":
+            terminal["engine_data"] = {"prompt_logprobs": payload}
+            terminal["completion_usage"] = {
+                "prompt_tokens": 7,
+                "completion_tokens": 999,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            }
+        elif backend_end == "error":
+            terminal = FakeRoutedItem(
+                None, is_error=True, comments=["backend disconnected"]
+            )
+        elif backend_end == "error-finish":
+            terminal = {
+                "token_ids": [],
+                "finish_reason": "error: backend disconnected",
+                "engine_data": {"prompt_logprobs": payload},
+            }
+        elif backend_end == "cancelled":
+            terminal["finish_reason"] = "cancelled"
+        elif backend_end == "usage-then-eof":
+            # A usage report without the prompt logprobs, then the stream ends.
+            terminal = {
+                "token_ids": list(b"late"),
+                "completion_usage": {"prompt_tokens": 7, "completion_tokens": 11},
+            }
         routed_engine = FakeRoutedEngine(
             items=[
                 {
@@ -4728,8 +6238,8 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                     "finish_reason": None,
                     "log_probs": [-0.4] * len(b"Dignored"),
                 },
-                {"token_ids": list(b"not-consumed"), "finish_reason": None},
             ]
+            + ([] if backend_end == "eof" else [terminal])
         )
         processor = SglangProcessor(
             tokenizer=self.ByteTokenizer(),
@@ -4762,43 +6272,65 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
                     "req-stop",
                     {
                         "model": "test-model",
-                        "stream_options": {"include_usage": True},
+                        "stream": usage_mode == "stream",
+                        "nvext": (
+                            {"extra_fields": ["prompt_logprobs"]}
+                            if usage_mode == "stream" and backend_end != "unrequested"
+                            else {}
+                        ),
+                        "logprobs": True,
+                        "prompt_logprobs": None if backend_end == "unrequested" else 0,
+                        "stream_options": (
+                            {"include_usage": True} if usage_mode == "stream" else None
+                        ),
                     },
                     {},
-                    [1, 2],
                     post,
                     context,
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        items = asyncio.run(collect())
+        chunks = _delta_steps(items, keep_events=True)
 
-        assert chunks[0]["choices"][0]["delta"]["content"] == "A"
-        assert chunks[0]["choices"][0]["finish_reason"] is None
-        assert [
-            entry["token"] for entry in chunks[0]["choices"][0]["logprobs"]["content"]
-        ] == ["A"]
-        assert "usage" not in chunks[0]
-        assert chunks[1]["choices"][0]["delta"] == {}
-        assert chunks[1]["choices"][0]["finish_reason"] == "stop"
-        assert chunks[1]["choices"][0]["logprobs"] is None
-        assert chunks[1]["usage"] == {
-            "prompt_tokens": 2,
-            "completion_tokens": 11,
-            "total_tokens": 13,
-        }
+        assert chunks[0]["delta"]["content"] == "A"
+        assert chunks[0].get("finish_reason") is None
+        assert [entry["token"] for entry in chunks[0]["logprobs"]["content"]] == ["A"]
         assert not context.stopped
-        assert routed_engine.yielded == 2
+        assert routed_engine.yielded == (
+            2 if backend_end in {"unrequested", "eof"} else 3
+        )
         assert routed_engine.stream_released
         assert len(chunks) == 2
+        if backend_end in {"error", "error-finish"}:
+            assert chunks[1]["event"] == "error"
+            assert "backend disconnected" in chunks[1]["comment"][0]
+            return
+        assert chunks[1]["delta"] == {}
+        assert chunks[1]["finish_reason"] == "stop"
+        assert chunks[1]["logprobs"] is None
+        # Only the tokens through the stop (`AEND`) are reported, and the worker's
+        # late report reaches Dynamo as it sent it.
+        assert _reported_tokens(items) == 4
+        assert chunks[1].get("completion_usage") == (
+            terminal["completion_usage"]
+            if backend_end in {"metadata", "usage-then-eof"}
+            else None
+        )
+        assert chunks[1].get("engine_data") == (
+            {"prompt_logprobs": payload} if backend_end == "metadata" else None
+        )
 
-    def test_logprob_shape_flush_finishes_without_stopping_parent_context(self):
+    @pytest.mark.parametrize("include_prompt_logprobs", [False, True])
+    def test_logprob_shape_flush_finishes_without_stopping_parent_context(
+        self, include_prompt_logprobs
+    ):
+        payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
         routed_engine = FakeRoutedEngine(
             items=[
                 {"token_ids": list(b"A"), "finish_reason": None},
@@ -4808,7 +6340,11 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                     "finish_reason": None,
                     "log_probs": [-0.1],
                 },
-                {"token_ids": list(b"not-consumed"), "finish_reason": None},
+                {
+                    "token_ids": list(b"not-displayed"),
+                    "finish_reason": "stop",
+                    "engine_data": {"prompt_logprobs": payload},
+                },
             ]
         )
         processor = SglangProcessor(
@@ -4836,35 +6372,40 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
                     "req-stop",
                     {
                         "model": "test-model",
+                        "logprobs": True,
+                        "stream": True,
+                        "nvext": {
+                            "extra_fields": (
+                                ["prompt_logprobs"] if include_prompt_logprobs else []
+                            )
+                        },
                         "stream_options": {"include_usage": True},
                     },
                     {},
-                    [1, 2],
                     post,
                     context,
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        items = asyncio.run(collect())
+        chunks = _delta_steps(items)
 
-        assert chunks[0]["choices"][0]["delta"]["content"] == "A"
-        assert chunks[1]["choices"][0]["delta"] == {}
-        assert chunks[1]["choices"][0]["finish_reason"] == "stop"
-        assert chunks[1]["usage"] == {
-            "prompt_tokens": 2,
-            "completion_tokens": 4,
-            "total_tokens": 6,
-        }
+        assert chunks[0]["delta"]["content"] == "A"
+        assert chunks[1]["delta"] == {}
+        assert chunks[1]["finish_reason"] == "stop"
+        assert _reported_tokens(items) == 4
         assert not context.stopped
-        assert routed_engine.yielded == 3
+        assert routed_engine.yielded == (4 if include_prompt_logprobs else 3)
         assert routed_engine.stream_released
         assert len(chunks) == 2
+        assert chunks[1].get("engine_data") == (
+            {"prompt_logprobs": payload} if include_prompt_logprobs else None
+        )
 
     def test_split_stop_string_suffix_is_not_emitted(self, tokenizer):
         post = SglangStreamingPostProcessor(
@@ -5035,21 +6576,137 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             return [
                 item
                 async for item in processor._generate_and_stream(
-                    "req-stop", request, {}, [], post
+                    "req-stop", request, {}, post
                 )
             ]
 
         items = asyncio.run(collect())
 
         assert len(items) == 1
-        chunk = items[0]["data"]
-        assert chunk["nvext"]["stop_reason"] == "END"
-        assert "stop_reason" not in chunk["choices"][0]
+        assert items[0]["stop_reason"] == "END"
+        assert "stop_reason" not in items[0]["delta"]
 
-    def _run_stream(self, tokenizer, items):
+    @pytest.mark.parametrize("want_ids", [False, True])
+    def test_local_stop_in_the_workers_last_frame_is_the_reported_stop(self, want_ids):
+        """A stop string matched in the frame that also ends the worker's stream
+        is the reported stop, and the tokens after it are not reported."""
+        tokenizer = self.ByteTokenizer()
         processor = SglangProcessor(
             tokenizer=tokenizer,
-            routed_engine=FakeRoutedEngine(items=items),
+            routed_engine=FakeRoutedEngine(
+                items=[
+                    {
+                        "token_ids": list(b"hello END after"),
+                        "finish_reason": "eos",
+                        "stop_reason": 2,
+                    }
+                ]
+            ),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"END"},
+        )
+        request = {"model": "test-model"}
+        if want_ids:
+            request["nvext"] = {"extra_fields": ["completion_token_ids"]}
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-stop", request, {}, post
+                )
+            ]
+
+        (step,) = asyncio.run(collect())
+        assert step["delta"]["content"] == "hello "
+        assert step["token_ids"] == list(b"hello END")
+        assert step["finish_reason"] == "stop"
+        assert step["stop_reason"] == "END"
+        if want_ids:
+            assert step["completion_token_ids"] == list(b"hello END")
+
+    def _split_character_steps(self, frames, stop_strings, request):
+        tokenizer = self.ByteTokenizer()
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=FakeRoutedEngine(items=frames),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings=stop_strings,
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-split", request, {}, post
+                )
+            ]
+
+        return asyncio.run(collect())
+
+    @pytest.mark.parametrize("want_ids", [False, True])
+    def test_stop_found_after_a_split_character_drops_earlier_ids(self, want_ids):
+        """A frame that ends inside a multi-byte character has no text yet. A stop
+        string found once the character completes drops the tokens after it,
+        the ones from that earlier frame included."""
+        first_byte, second_byte = "\u00e9".encode()
+        request = {"model": "test-model"}
+        if want_ids:
+            request["nvext"] = {"extra_fields": ["completion_token_ids"]}
+
+        steps = self._split_character_steps(
+            [
+                {"token_ids": [*b"hello END after ", first_byte]},
+                {"token_ids": [second_byte]},
+            ],
+            {"END"},
+            request,
+        )
+
+        reported = [token_id for step in steps for token_id in step["token_ids"]]
+        assert reported == list(b"hello END")
+        assert steps[-1]["delta"]["content"] == "hello "
+        assert steps[-1]["finish_reason"] == "stop"
+        assert steps[-1]["stop_reason"] == "END"
+        if want_ids:
+            assert steps[-1]["completion_token_ids"] == list(b"hello END")
+
+    @pytest.mark.parametrize("stop_strings", [None, {"END"}])
+    def test_ids_of_a_split_character_are_all_reported(self, stop_strings):
+        """IDs that wait for their text are reported once it is decoded. Without
+        stop strings nothing can drop them, so they do not wait."""
+        first_byte, second_byte = "\u00e9".encode()
+        steps = self._split_character_steps(
+            [
+                {"token_ids": [*b"hi ", first_byte]},
+                {"token_ids": [second_byte], "finish_reason": "length"},
+            ],
+            stop_strings,
+            {"model": "test-model"},
+        )
+
+        reported = [token_id for step in steps for token_id in step["token_ids"]]
+        assert reported == [*b"hi ", first_byte, second_byte]
+        assert bool(steps[0]["token_ids"]) == (stop_strings is None)
+
+    def _run_stream(self, tokenizer, items, engine=None):
+        processor = SglangProcessor(
+            tokenizer=tokenizer,
+            routed_engine=engine or FakeRoutedEngine(items=items),
             tool_call_parser_name=None,
             reasoning_parser_name=None,
             eos_token_ids=None,
@@ -5062,15 +6719,10 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             raw_items = [
                 item
                 async for item in processor._generate_and_stream(
-                    "req-err", {"model": "test-model"}, {}, [], post
+                    "req-err", {"model": "test-model"}, {}, post
                 )
             ]
-            return [
-                item["data"]
-                if item.get("_dynamo_annotated") and "data" in item
-                else item
-                for item in raw_items
-            ]
+            return _delta_steps(raw_items, keep_events=True)
 
         return asyncio.run(collect())
 
@@ -5088,13 +6740,43 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         )
         assert len(items) == len(prefix) + 1
         if after_output:
-            assert items[0]["choices"][0]["delta"]["content"] == "A"
-            assert items[0]["choices"][0]["finish_reason"] is None
+            assert items[0]["delta"]["content"] == "A"
+            assert items[0].get("finish_reason") is None
         assert items[-1] == {
             "_dynamo_annotated": True,
             "event": "error",
             "comment": ["backend disconnected"],
         }
+
+    @pytest.mark.parametrize(
+        "finish_reason",
+        [{"error": "kv transfer failed"}, "error: kv transfer failed"],
+    )
+    @pytest.mark.parametrize("after_output", [False, True])
+    def test_finish_reason_error_ends_stream_with_error_envelope(
+        self, after_output, finish_reason
+    ):
+        """An error finish_reason ends the stream with one error frame."""
+        prefix = [{"token_ids": [ord("A")]}] if after_output else []
+        engine = FakeRoutedEngine(
+            items=[
+                *prefix,
+                {"token_ids": [], "finish_reason": finish_reason},
+                {"token_ids": [ord("B")], "finish_reason": None},
+            ]
+        )
+        items = self._run_stream(self.ByteTokenizer(), [], engine=engine)
+        assert len(items) == len(prefix) + 1
+        if after_output:
+            assert items[0]["delta"]["content"] == "A"
+            assert items[0].get("finish_reason") is None
+        assert items[-1] == {
+            "_dynamo_annotated": True,
+            "event": "error",
+            "comment": ["kv transfer failed"],
+        }
+        # The chunk after the error was never read from the routed stream.
+        assert engine.yielded == len(prefix) + 1
 
     @pytest.mark.parametrize("after_output", [False, True])
     def test_routed_validation_exception_preserves_type_and_message(self, after_output):
@@ -5125,12 +6807,12 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 tokenizer=tokenizer, tool_call_parser=None, reasoning_parser=None
             )
             stream = processor._generate_and_stream(
-                "req-invalid", {"model": "test-model"}, {}, [], post
+                "req-invalid", {"model": "test-model"}, {}, post
             )
             if after_output:
                 first = await anext(stream)
-                assert first["data"]["choices"][0]["delta"]["content"] == "A"
-                assert first["data"]["choices"][0]["finish_reason"] is None
+                assert first["delta"]["content"] == "A"
+                assert "finish_reason" not in first
             with pytest.raises(InvalidArgument) as error:
                 await anext(stream)
             assert str(error.value) == message
@@ -5150,7 +6832,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         )
         # Only the real chunk is yielded; the None-data item is dropped silently.
         assert len(items) == 1
-        assert items[0]["choices"][0]["finish_reason"] == "stop"
+        assert items[0]["finish_reason"] == "stop"
 
     def test_malformed_engine_response_yields_engine_error(self, tokenizer):
         """A response dict missing token_ids goes through handle_engine_error."""
@@ -5370,17 +7052,19 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         async def collect():
             return [
-                item["data"]
+                item
                 async for item in processor._generate_and_stream(
-                    "req-length", {"model": "test-model"}, {}, [], post
+                    "req-length",
+                    {"model": "test-model", "logprobs": True},
+                    {},
+                    post,
                 )
-                if "data" in item
             ]
 
-        chunks = asyncio.run(collect())
+        chunks = _delta_steps(asyncio.run(collect()))
 
         assert len(chunks) == 1
-        choice = chunks[0]["choices"][0]
+        choice = chunks[0]
         assert choice["delta"]["content"] == "A"
         assert choice["finish_reason"] == "length"
         assert choice["logprobs"]["content"] == [
@@ -5469,9 +7153,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         items = asyncio.run(collect())
         content = "".join(
-            item["data"]["choices"][0]["delta"].get("content", "")
-            for item in items
-            if "data" in item
+            chunk["delta"].get("content", "") for chunk in _delta_steps(items)
         )
 
         assert routed_engine.requests[0]["stop_conditions"]["stop_token_ids"] == [
@@ -5960,3 +7642,777 @@ class TestThinkingControlParity:  # FRONTEND.10
             reasoning_parser_name=None,
         )
         assert result.request.get("chat_template_kwargs", {}) == case.expected
+
+
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "native,choice,exclude",
+    [
+        (False, "auto", True),
+        (True, "auto", True),
+        (True, "none", True),
+        (True, "none", False),
+    ],
+    ids=["legacy", "native", "excluded", "retained"],
+)
+def test_preprocess_preserves_responses_native_tools(native, choice, exclude):
+    seen = []
+    template = (
+        "{% set deferred_render_mode = deferred_render_mode | default('tool_name_only') %}"
+        if native
+        else ""
+    ) + "TOOL_USE {{ tools | tojson }}"
+    default = "DEFAULT {{ tools | tojson }}"
+
+    class CapturingTokenizer:
+        chat_template = template
+
+        def get_chat_template(self, chat_template=None, tools=None):
+            return chat_template or (template if tools else default)
+
+        def apply_chat_template(self, messages, **kwargs):
+            seen.append(
+                (
+                    kwargs.get("tools"),
+                    kwargs.get("chat_template")
+                    or self.get_chat_template(tools=kwargs.get("tools")),
+                )
+            )
+            return [1]
+
+    function = {"name": "read", "parameters": {"type": "object"}}
+    catalog = [
+        {
+            "type": "namespace",
+            "name": "fs",
+            "description": "Files",
+            "defer_loading": True,
+            "tools": [function],
+        }
+    ]
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Read a file"}],
+        "tool_choice": choice,
+        "tools": [{"type": "function", "function": function}],
+    }
+    request["responses_native_tools"] = {
+        "tools": [{"type": "function", "function": {**function, "name": "fs.read"}}],
+        "template_tools": catalog,
+        "messages": request["messages"],
+        "tool_choice": choice,
+    }
+    result = preprocess_chat_request(
+        request,
+        tokenizer=CapturingTokenizer(),
+        tool_call_parser_name=None,
+        reasoning_parser_name=None,
+        exclude_tools_when_tool_choice_none=exclude,
+    )
+    excluded = choice == "none" and exclude
+    assert result.request["tools"][0]["function"]["name"] == (
+        "fs.read" if native and not excluded else "read"
+    )
+    rendered_tools, selected_template = seen[0]
+    assert selected_template == (default if excluded else template)
+    if excluded:
+        assert rendered_tools is None
+    elif native:
+        assert rendered_tools == catalog
+    else:
+        assert rendered_tools[0]["type"] == "function"
+        assert rendered_tools[0]["function"]["name"] == "read"
+    assert request["tools"][0]["function"]["name"] == "read"
+
+
+@pytest.fixture(scope="module")
+def tekken_only_tokenizer(tmp_path_factory):
+    """A checkpoint with tekken.json and no tokenizer.json, loaded as the frontend does."""
+    model_dir = tmp_path_factory.mktemp("tekken_only")
+    shutil.copy(
+        Path(mistral_common.__file__).parent / "data" / "tekken_240911.json",
+        model_dir / "tekken.json",
+    )
+    # SGLang warns for every tokenizer that is not a PreTrainedTokenizerFast.
+    with pytest.warns(UserWarning, match="Using a slow tokenizer"):
+        return _load_tokenizer(str(model_dir), trust_remote_code=False)
+
+
+@pytest.mark.core
+def test_tekken_only_tokenizer_renders_responses_native_tools(tekken_only_tokenizer):
+    """Native-tools Responses requests render through a mistral-common tokenizer (#20466)."""
+    assert "MistralCommon" in type(tekken_only_tokenizer).__name__
+    function = {"name": "read", "parameters": {"type": "object"}}
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Read a file"}],
+        "tools": [{"type": "function", "function": function}],
+    }
+    native_request = {
+        **request,
+        "responses_native_tools": {
+            "tools": [
+                {"type": "function", "function": {**function, "name": "fs.read"}}
+            ],
+            "template_tools": [
+                {
+                    "type": "namespace",
+                    "name": "fs",
+                    "description": "Files",
+                    "tools": [function],
+                }
+            ],
+            "messages": request["messages"],
+            "tool_choice": "auto",
+        },
+    }
+    engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+    processor = SglangProcessor(
+        tokenizer=tekken_only_tokenizer,
+        routed_engine=engine,
+        tool_call_parser_name="mistral",
+        reasoning_parser_name=None,
+        eos_token_ids=None,
+    )
+
+    async def collect(chat_request):
+        return [item async for item in processor.generator(chat_request)]
+
+    asyncio.run(collect(native_request))
+    asyncio.run(collect(request))
+    # No native-tools template exists, so the prompt is the function-tools prompt.
+    assert engine.requests[0]["token_ids"] == engine.requests[1]["token_ids"]
+
+
+class TestGlmNativeOutput:
+    @staticmethod
+    def _assembled(delta):
+        calls = {}
+        deltas = delta if isinstance(delta, list) else [delta]
+        for call in (call for delta in deltas for call in delta.get("tool_calls", [])):
+            target = calls.setdefault(call["index"], {"name": "", "arguments": ""})
+            target["name"] += call["function"].get("name") or ""
+            target["arguments"] += call["function"].get("arguments") or ""
+        return calls
+
+    _MALFORMED_CALL = '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
+
+    @staticmethod
+    def _malformed_call_tools():
+        return convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "bad",
+                        "parameters": {"properties": {"value": {"type": "object"}}},
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {"properties": {"x": {"type": "string"}}},
+                    },
+                },
+            ]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        "tool_choice",
+        ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}],
+    )
+    async def test_reasoning_and_tool_output_follow_request_mode(
+        self, tokenizer, stream, tool_choice
+    ):
+        text = (
+            "done</think><tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value><think>Paris</think></arg_value></tool_call>"
+        )
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+        engine = FakeRoutedEngine(
+            items=[{"token_ids": token_ids, "finish_reason": "stop"}]
+        )
+        processor = SglangProcessor(
+            tokenizer,
+            engine,
+            "glm47",
+            "glm45",
+            [tokenizer.eos_token_id],
+            full_assistant_ebnf_supported=True,
+        )
+        request = {
+            "model": "test",
+            "messages": [{"role": "user", "content": "weather"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            "stream": stream,
+            "tool_choice": tool_choice,
+        }
+        choices = []
+        async for step in processor._generator_inner(request):
+            if "delta" in step:
+                choices.append(step)
+        calls = self._assembled(
+            {
+                "tool_calls": [
+                    call
+                    for choice in choices
+                    for call in choice["delta"].get("tool_calls", [])
+                ]
+            }
+        )
+        city = json.loads(calls[0]["arguments"])["city"]
+        assert city == ("Paris</think>" if stream else "<think>Paris</think>")
+        assert choices[-1]["finish_reason"] == "stop"
+        assert engine.requests[0]["sampling_options"]["guided_decoding"][
+            "ebnf_full_assistant"
+        ]
+        assert engine.requests[0]["require_reasoning"] is False
+
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_native_reasoning_is_emitted_as_content_when_requested(
+        self, tokenizer, stream
+    ):
+        _, reasoning_parser = create_parsers(
+            {},
+            tool_call_parser_name=None,
+            reasoning_parser_name="glm45",
+            force_reasoning=True,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=reasoning_parser,
+            native_glm_stream=stream,
+            separate_reasoning=False,
+        )
+        token_ids = tokenizer.encode("plan</think>answer", add_special_tokens=False)
+        choice = post.process_output({"token_ids": token_ids, "finish_reason": "stop"})
+        assert choice["delta"]["content"] == "plananswer"
+        assert "reasoning_content" not in choice["delta"]
+
+    def test_native_guidance_survives_worker_preprocessing(
+        self, tokenizer, monkeypatch
+    ):
+        for name, value in {
+            "_w_tokenizer": tokenizer,
+            "_w_tool_call_parser_name": "glm47",
+            "_w_reasoning_parser_name": "glm45",
+            "_w_full_assistant_ebnf_supported": True,
+            "_w_structural_tag_mode": "off",
+            "_w_prompt_renderer": build_prompt_renderer(
+                tokenizer, tool_call_parser_name="glm47", reasoning_parser_name="glm45"
+            ),
+        }.items():
+            monkeypatch.setattr(sglang_processor_module, name, value)
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "test"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            "tool_choice": "required",
+        }
+        result = _preprocess_worker(request, MODEL, [tokenizer.eos_token_id])
+        guided = result.dynamo_preproc["sampling_options"]["guided_decoding"]
+        assert guided["ebnf_full_assistant"] is True
+        assert result.dynamo_preproc["require_reasoning"] is False
+        parser, _ = create_parsers(
+            result.request,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            force_reasoning=result.force_reasoning,
+            guided_decoding=guided,
+            tokenizer=tokenizer,
+        )
+        assert isinstance(parser, FunctionCallParser)
+
+    def test_always_thinking_template_overrides_enable_thinking_false(self):
+        template = (
+            "[gMASK]<sop>Reasoning Effort: Max <tool_call><arg_key><arg_value>"
+            "<|assistant|><think>"
+        )
+        force = sglang_prepost_module.detect_force_reasoning_from_template(template)
+        assert force
+        assert resolve_request_force_reasoning(
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            "glm45",
+            force,
+            template=template,
+        )
+
+    @pytest.mark.parametrize("field", ["thinking_token_budget", "nvext"])
+    @pytest.mark.parametrize("budget", [0, 16])
+    def test_explicit_budget_keeps_legacy_guidance(self, tokenizer, field, budget):
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool],
+            "tool_choice": "required",
+            field: {"max_thinking_tokens": budget} if field == "nvext" else budget,
+        }
+        pre = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            full_assistant_ebnf_supported=True,
+        )
+        assert pre.guided_decoding
+        assert not pre.guided_decoding.get("ebnf_full_assistant")
+        assert _guided_output_requires_reasoning(
+            request, pre.force_reasoning, "glm45", pre.guided_decoding
+        )
+        wire = _build_dynamo_preproc(
+            pre.request,
+            pre.prompt_token_ids,
+            MODEL,
+            None,
+            force_reasoning=pre.force_reasoning,
+            guided_decoding=pre.guided_decoding,
+        )
+        assert wire["stop_conditions"]["max_thinking_tokens"] == budget
+        assert wire["require_reasoning"] is True
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize(
+        ("field", "prompt_open"),
+        [
+            ("chat_template_kwargs", True),
+            ("chat_template_args", True),
+            ("chat_template_kwargs", False),
+        ],
+    )
+    def test_glm47_grammar_follows_rendered_reasoning_boundary(
+        self, tokenizer, tool_grammar_compiler, field, prompt_open
+    ):
+        generation = _GLM_OPEN_GENERATION if prompt_open else _GLM_CLOSED_GENERATION
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        result = preprocess_chat_request(
+            {
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "Check the weather."}],
+                "tools": [tool],
+                "tool_choice": "required",
+                field: {"enable_thinking": not prompt_open},
+            },
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            tokenizer=_glm_tokenizer(tokenizer, generation),
+            full_assistant_ebnf_supported=True,
+        )
+        assert result.force_reasoning is prompt_open
+        assert (result.reasoning_parser is not None) is prompt_open
+        assert result.guided_decoding["ebnf_full_assistant"] is True
+
+        compiled = tool_grammar_compiler.compile_grammar(
+            result.guided_decoding["grammar"]
+        )
+        call = (
+            "<tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value>Paris</arg_value></tool_call>"
+        )
+        assert (
+            xgr.GrammarMatcher(compiled).accept_string("Checking.</think>" + call)
+            is prompt_open
+        )
+        assert xgr.GrammarMatcher(compiled).accept_string(call) is not prompt_open
+
+    @pytest.mark.parametrize("field", ["chat_template_kwargs", "chat_template_args"])
+    @pytest.mark.parametrize("legacy_detector", [False, True])
+    def test_force_nonempty_content_reaches_native_parser(
+        self, field, legacy_detector, monkeypatch
+    ):
+        if legacy_detector:
+            detector = sglang_prepost_module.ReasoningParser.DetectorMap["glm45"]
+
+            class LegacyGlm45Detector(detector):
+                # SGLang 0.5.11's constructor does not accept parser options.
+                def __init__(self, stream_reasoning=True, force_reasoning=False):
+                    super().__init__(
+                        stream_reasoning=stream_reasoning,
+                        force_reasoning=force_reasoning,
+                    )
+
+            monkeypatch.setitem(
+                sglang_prepost_module.ReasoningParser.DetectorMap,
+                "glm45",
+                LegacyGlm45Detector,
+            )
+        request = {field: {"force_nonempty_content": True}}
+        _, reasoning = create_parsers(
+            request,
+            tool_call_parser_name=None,
+            reasoning_parser_name="glm45",
+            force_reasoning=True,
+        )
+        # Older detectors keep their existing reasoning-only behavior.
+        expected = ("Hello", "") if legacy_detector else ("", "Hello")
+        assert reasoning.parse_non_stream("Hello") == expected
+        assert request[field] == {"force_nonempty_content": True}
+
+    @pytest.mark.parametrize("call_count", [2, 3])
+    @pytest.mark.parametrize("batch_size", [1, 20, 10000])
+    def test_finish_drains_buffered_tool_calls(self, tokenizer, call_count, batch_size):
+        tools = convert_tools([parity_tool()])
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        token_ids = tokenizer.encode(
+            "".join(
+                "<tool_call>get_weather<arg_key>city</arg_key>"
+                f"<arg_value>City{index}</arg_value></tool_call>"
+                for index in range(call_count)
+            ),
+            add_special_tokens=False,
+        )
+        deltas = [
+            delta
+            for start in range(0, len(token_ids), batch_size)
+            for delta in output.parse(
+                tokenizer.decode(token_ids[start : start + batch_size]),
+                "stop" if start + batch_size >= len(token_ids) else None,
+            )
+        ]
+        calls = self._assembled(
+            {
+                "tool_calls": [
+                    call for delta in deltas for call in delta.get("tool_calls", [])
+                ]
+            }
+        )
+        assert [call["name"] for call in calls.values()] == ["get_weather"] * call_count
+        assert [json.loads(call["arguments"]) for call in calls.values()] == [
+            {"city": f"City{index}"} for index in range(call_count)
+        ]
+
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("calls", [(), ("Paris",), ("Tokyo",)])
+    def test_only_dedicated_token_ids_open_glm_tools(self, tokenizer, stream, calls):
+        raw_tools = [parity_tool()]
+        tool_parser, _ = create_parsers(
+            {"tools": raw_tools},
+            tool_call_parser_name="glm47",
+            reasoning_parser_name=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=tool_parser,
+            reasoning_parser=None,
+            sglang_tools=convert_tools(raw_tools),
+            tool_call_parser_name="glm47",
+            native_glm_stream=stream,
+        )
+        marker_ids = sglang_prepost_module.tool_call_marker_token_ids(
+            tokenizer, "glm47"
+        )
+        assert len(marker_ids) == 2
+        pieces = ["Here is an XML example: "]
+        token_ids = tokenizer.encode(pieces[0], add_special_tokens=False)
+        for city in ("Paris", "Tokyo"):
+            body = f"get_weather<arg_key>city</arg_key><arg_value>{city}</arg_value>"
+            frame = f"<tool_call>{body}</tool_call>"
+            native_ids = tokenizer.encode(frame, add_special_tokens=False)
+            assert set(marker_ids) <= set(native_ids)
+            literal_ids = [
+                token
+                for piece in ("<", "tool_call", ">", body, "</", "tool_call", ">")
+                for token in tokenizer.encode(piece, add_special_tokens=False)
+            ]
+            assert not set(marker_ids).intersection(literal_ids)
+            assert (
+                tokenizer.decode(native_ids) == tokenizer.decode(literal_ids) == frame
+            )
+            token_ids.extend(native_ids if city in calls else literal_ids)
+            if city not in calls:
+                pieces.append(frame)
+
+        # Spread ordinary and dedicated markers across engine chunks as well.
+        choices = []
+        for index in range(0, len(token_ids), 3):
+            end = index + 3
+            result = post.process_output(
+                {
+                    "token_ids": token_ids[index:end],
+                    "finish_reason": "stop" if end >= len(token_ids) else None,
+                }
+            )
+            choices.extend(
+                result if isinstance(result, list) else [result] if result else []
+            )
+        assert "".join(
+            choice["delta"].get("content", "") for choice in choices
+        ) == "".join(pieces)
+        assembled = self._assembled(
+            {
+                "tool_calls": [
+                    call
+                    for choice in choices
+                    for call in choice["delta"].get("tool_calls", [])
+                ]
+            }
+        )
+        assert [
+            json.loads(call["arguments"])["city"] for call in assembled.values()
+        ] == list(calls)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if calls else "stop")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delimiter_gate", [True, False])
+    async def test_terminal_drain_preserves_event_order_and_metadata(
+        self, tokenizer, monkeypatch, delimiter_gate
+    ):
+        assert sglang_prepost_module.tool_call_marker_token_ids(tokenizer, "glm47")
+        if not delimiter_gate:
+            monkeypatch.setattr(
+                sglang_prepost_module, "tool_call_marker_token_ids", lambda *_: ()
+            )
+        text = (
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+            " then "
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>"
+            " done."
+        )
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+        earlier_ids = tokenizer.encode("Checking. ", add_special_tokens=False)
+        engine = FakeRoutedEngine(
+            items=[
+                {"token_ids": earlier_ids, "finish_reason": None},
+                {
+                    "token_ids": token_ids,
+                    "finish_reason": "stop",
+                    "completion_usage": {"prompt_tokens": 1},
+                },
+            ]
+        )
+        processor = SglangProcessor(
+            tokenizer,
+            engine,
+            "glm47",
+            None,
+            [tokenizer.eos_token_id],
+            full_assistant_ebnf_supported=True,
+        )
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Check both cities."}],
+            "tools": [parity_tool()],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "nvext": {"extra_fields": ["completion_token_ids"]},
+        }
+        frames = _delta_steps(
+            [step async for step in processor._generator_inner(request)]
+        )
+        events = []
+        for frame in frames:
+            delta = frame["delta"]
+            if content := delta.get("content"):
+                events.append(("content", content))
+            for call in delta.get("tool_calls", []):
+                if name := call["function"].get("name"):
+                    events.append(("tool", name))
+        assert events == [
+            ("content", "Checking. "),
+            ("tool", "get_weather"),
+            ("content", " then "),
+            ("tool", "get_weather"),
+            ("content", " done."),
+        ]
+        assert all("finish_reason" not in frame for frame in frames[:-1])
+        assert frames[-1]["finish_reason"] == "stop"
+        assert frames[0]["completion_token_ids"] == earlier_ids
+        assert all(not frame.get("token_ids") for frame in frames[1:-1])
+        assert all(not frame.get("completion_token_ids") for frame in frames[1:-1])
+        assert all("completion_usage" not in frame for frame in frames[:-1])
+        assert frames[-1]["completion_usage"] == {"prompt_tokens": 1}
+        assert frames[-1]["completion_token_ids"] == token_ids
+        assert _reported_tokens(frames) == len(earlier_ids) + len(token_ids)
+
+    @pytest.mark.skipif(
+        sys.get_int_max_str_digits() == 0,
+        reason="Python integer conversion limit disabled",
+    )
+    def test_oversized_integer_does_not_fail_finalization(self):
+        tools = convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"value": {"type": "object"}},
+                        },
+                    },
+                }
+            ]
+        )
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        value = '{"n":' + "1" * (sys.get_int_max_str_digits() + 1) + "}"
+        deltas = output.parse(
+            f"<tool_call>f<arg_key>value</arg_key><arg_value>{value}</arg_value></tool_call>",
+            None,
+        )
+        emitted = self._assembled(deltas)
+        assert emitted[0]["arguments"] == '{"value": ' + value + "}"
+        assert self._assembled(deltas + output.parse("", "stop")) == emitted
+
+    def test_native_later_call_needs_no_second_parse(self, monkeypatch):
+        tools = self._malformed_call_tools()
+        native = FunctionCallParser(tools, "glm47")
+        if not hasattr(native, "parse_stream_segments"):
+            pytest.skip("Requires the SGLang 1.0 streaming detector")
+
+        def unexpected_batch_parse(*args):
+            pytest.fail("Native streaming should never reparse the output")
+
+        monkeypatch.setattr(
+            FunctionCallParser, "parse_non_stream", unexpected_batch_parse
+        )
+        output = GlmOutputParser(
+            reasoning_parser=None, tool_parser=native, tools=tools, stream=True
+        )
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+        calls = self._assembled(output.parse(text, "stop"))
+        assert [call["name"] for call in calls.values()] == ["bad", "f"]
+        assert calls[0]["arguments"] == '{"value": {"bad":"unfinished}'
+        assert json.loads(calls[1]["arguments"]) == {"x": "Paris"}
+
+    def test_legacy_detector_keeps_its_malformed_call_without_reparsing(self):
+        def parse_chunk(text):
+            assert text, "The legacy drain stops at malformed arguments"
+            return "", [
+                ToolCallItem(
+                    tool_index=0, name="bad", parameters='{"value": {"bad":"unfinished}'
+                )
+            ]
+
+        tools = self._malformed_call_tools()
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=types.SimpleNamespace(parse_stream_chunk=parse_chunk),
+            tools=tools,
+            stream=True,
+        )
+        text = (
+            self._MALFORMED_CALL
+            + "<tool_call>f<arg_key>x</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+        assert self._assembled(output.parse(text, "stop")) == {
+            0: {"name": "bad", "arguments": '{"value": {"bad":"unfinished}'}
+        }
+
+    def test_glm45_template_keeps_thinking_opt_out(self):
+        template = (
+            "[gMASK]<sop><tool_call><arg_key><arg_value>"
+            "{% if enable_thinking %}<|assistant|><think>{% endif %}"
+        )
+        force = sglang_prepost_module.detect_force_reasoning_from_template(template)
+        assert not resolve_request_force_reasoning(
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            "glm45",
+            force,
+            template=template,
+        )
+
+    @pytest.mark.parametrize("batch_size", [1, 10000])
+    def test_tool_fragments_arrive_before_finish(self, tokenizer, batch_size):
+        tools = convert_tools(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                    },
+                }
+            ]
+        )
+        parser = create_parsers(
+            {"tools": [tool.model_dump() for tool in tools]},
+            tool_call_parser_name="glm47",
+            reasoning_parser_name=None,
+        )[0]
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=parser,
+            reasoning_parser=None,
+            sglang_tools=tools,
+            tool_call_parser_name="glm47",
+            native_glm_stream=True,
+        )
+        ids = tokenizer.encode(
+            "<tool_call>f<arg_key>x</arg_key><arg_value>one</arg_value></tool_call>After.",
+            add_special_tokens=False,
+        )
+        choices = [
+            choice
+            for i in range(0, len(ids), batch_size)
+            for result in [post.process_output({"token_ids": ids[i : i + batch_size]})]
+            for choice in (result if isinstance(result, list) else [result])
+        ]
+        tool_positions = [
+            i for i, c in enumerate(choices) if c and c["delta"].get("tool_calls")
+        ]
+        assert tool_positions
+        if batch_size == 1:
+            text_positions = [
+                i for i, c in enumerate(choices) if c and c["delta"].get("content")
+            ]
+            assert text_positions and tool_positions[0] < text_positions[0]
+        terminal = post.process_output({"token_ids": [], "finish_reason": "stop"})
+        if isinstance(terminal, list):
+            terminal = terminal[-1]
+        assert terminal["finish_reason"] == "tool_calls"
+
+    def test_unoffered_tool_names_are_not_exposed(self):
+        tools = convert_tools([{"type": "function", "function": {"name": "f"}}])
+        output = GlmOutputParser(
+            reasoning_parser=None,
+            tool_parser=FunctionCallParser(tools, "glm47"),
+            tools=tools,
+            stream=True,
+        )
+        delta = output.parse("<tool_call>unoffered</tool_call>", "stop")
+        assert not any(item.get("tool_calls") for item in delta)
+        assert not output.has_calls

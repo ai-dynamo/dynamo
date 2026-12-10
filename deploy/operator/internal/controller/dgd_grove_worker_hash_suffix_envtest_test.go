@@ -68,17 +68,23 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Start reconciliation and verify the legacy workers remain unsuffixed")
 	startGroveWorkerHashSuffixTestController(t, env)
-	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
-	key := types.NamespacedName{Name: dgd.Name, Namespace: dgd.Namespace}
-	require.NoError(t, env.Client().Get(ctx, key, current))
-	if current.Annotations == nil {
-		current.Annotations = make(map[string]string)
-	}
-	current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
-	require.NoError(t, env.Client().Update(ctx, current))
+	key := client.ObjectKeyFromObject(dgd)
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, key, current); err != nil {
+			return err
+		}
+
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
+		return env.Client().Update(ctx, current)
+	}))
 	waitForGroveWorkerHashSuffixes(t, ctx, env, dgd, "")
 
 	t.Log("Read the baseline DGD and wait for its worker hash commit")
+	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 	require.NoError(t, env.Client().Get(ctx, key, current))
 	initialWorkerHash, err := dynamo.ComputeDGDWorkersSpecHash(current)
 	require.NoError(t, err)
@@ -86,10 +92,11 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Apply a frontend-only update")
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current = &nvidiacomv1beta1.DynamoGraphDeployment{}
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 		if err := env.Client().Get(ctx, key, current); err != nil {
 			return err
 		}
+
 		frontend := current.GetComponentByName("frontend")
 		frontend.PodTemplate.Spec.Containers[0].Env = append(frontend.PodTemplate.Spec.Containers[0].Env,
 			corev1.EnvVar{Name: "FRONTEND_CONFIG_REVISION", Value: "2"})
@@ -104,10 +111,11 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Apply a worker update and verify it starts the suffix migration")
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current = &nvidiacomv1beta1.DynamoGraphDeployment{}
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 		if err := env.Client().Get(ctx, key, current); err != nil {
 			return err
 		}
+
 		prefill := current.GetComponentByName("prefill")
 		prefill.PodTemplate.Spec.Containers[0].Env[0].Value = "8192"
 		return env.Client().Update(ctx, current)
@@ -153,12 +161,10 @@ func createLegacyGroveWorkerHashSuffixTestDGD(
 	require.NoError(t, legacyClient.Create(ctx, dgd))
 
 	legacyPCS := &grovev1alpha1.PodCliqueSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      dynamo.PCSNameForDGD(dgd, nil),
-			Namespace: dgd.Namespace,
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(dgd, nvidiacomv1beta1.GroupVersion.WithKind("DynamoGraphDeployment")),
-			},
+		Name:      dynamo.PCSNameForDGD(dgd, nil),
+		Namespace: dgd.Namespace,
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(dgd, nvidiacomv1beta1.GroupVersion.WithKind("DynamoGraphDeployment")),
 		},
 		Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
 			Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{
@@ -179,10 +185,8 @@ func startGroveWorkerHashSuffixTestController(t *testing.T, env *operatorenv.Tes
 	runtimeConfig := &commoncontroller.RuntimeConfig{Gate: features.Gates{Grove: true}}
 	env.StartManager(func(mgr ctrl.Manager) error {
 		return SetupDynamoGraphDeployment(mgr, DynamoGraphDeploymentSetupOptions{
-			SetupOptions: SetupOptions{
-				Config:        config,
-				RuntimeConfig: runtimeConfig,
-			},
+			Config:        config,
+			RuntimeConfig: runtimeConfig,
 		})
 	})
 }
@@ -194,7 +198,7 @@ func newGroveWorkerHashSuffixTestDGD(namespace, name string) *nvidiacomv1beta1.D
 	frontend := groveWorkerHashSuffixTestComponent("frontend", nvidiacomv1beta1.ComponentTypeFrontend, "registry.example/dynamo-frontend:1.4.0")
 
 	return &nvidiacomv1beta1.DynamoGraphDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Name: name, Namespace: namespace,
 		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
 			BackendFramework: "vllm",
 			Components:       []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{prefill, decode, frontend},

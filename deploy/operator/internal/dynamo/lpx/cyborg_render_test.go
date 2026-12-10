@@ -6,91 +6,31 @@
 package lpx
 
 import (
-	"strings"
+	"slices"
 	"testing"
 
-	manifestcapnp "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/v2"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 )
-
-func TestRenderHybridBoundsActualGPUHostnames(t *testing.T) {
-	t.Parallel()
-
-	t.Log("Project a hybrid workload at the combined name limit and maximum scheduling replica count")
-	fixture := newV3CompilerFixture()
-	fixture.compilationMode = manifestcapnp.CompilationMode_lpx
-	projection := projectRenderFixture(t, PipelineLPX, acquireTestSnapshot(t, writeCompilerFixture(t, fixture)))
-	projection.stage = testRenderComponentName
-	projection.configuredBuild.IOFPGACount = 1
-	projection.configuredBuild.IOFanoutFactor = 1
-	workload := &Workload{
-		modelProjections:     []*ModelProjection{projection},
-		scalingGroupReplicas: 2496,
-	}
-	pcsName := strings.Repeat("a", 28) // target + target-cond consume the remaining Grove budget.
-	plan, err := workload.PlanNodeLocalMaterialization(pcsName)
-	require.NoError(t, err)
-	plan, err = plan.WithGroup("target")
-	require.NoError(t, err)
-
-	t.Log("Validate actual GPU widths rather than assuming the largest int32 pod index")
-	for _, test := range []struct {
-		name      string
-		replicas  int32
-		wantError bool
-	}{
-		{name: "one GPU per engine", replicas: 1},
-		{name: "hostname at DNS limit", replicas: 100_000_000},
-		{name: "hostname over DNS limit", replicas: 100_000_001, wantError: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Log("Render the GPU width beneath the same readable PCS name")
-			pcs := renderTestPCS(true)
-			pcs.Name = pcsName
-			cyborg := namedClique(t, pcs, "cond")
-			cyborg.Name, cyborg.Spec.RoleName = plan.CyborgTemplate, plan.CyborgTemplate
-			cyborg.Spec.Replicas = test.replicas
-			cyborg.Spec.MinAvailable = ptr.To(test.replicas)
-			_, err := RenderNodeLocal(workload, plan, RenderInput{
-				Cyborg: cyborg,
-				Stages: map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: renderTestPodSpec()}},
-			})
-			if test.wantError {
-				require.ErrorContains(t, err, "materialized Cyborg Pod hostname")
-				require.ErrorContains(t, err, "must be no more than 63 characters")
-				return
-			}
-			require.NoError(t, err)
-			hostname := materializedPodHostname(plan.ForReplica(plan.Replicas-1).CyborgClique, int(test.replicas)-1)
-			require.Empty(t, validation.IsDNS1123Label(hostname))
-			if test.replicas > 1 {
-				require.Len(t, hostname, validation.DNS1123LabelMaxLength)
-			}
-		})
-	}
-}
 
 func TestRenderHybridPreservesRuntimeEnvironment(t *testing.T) {
 	t.Parallel()
 
 	t.Log("Project a split-I/O selected workload")
 	fixture := newV3CompilerFixture()
-	fixture.compilationMode = manifestcapnp.CompilationMode_lpx
-	fixture.partitions[0].topology = registryTestTopology
-	fixture.partitions[0].numChips = 8
+
 	fixture.partitions[0].devicesPerNode = 8
-	fixture.architecture = "polaris"
-	normalized := normalizeTestSnapshot(t, acquireTestSnapshot(t, writeCompilerFixture(t, fixture)))
-	build := normalized.build
-	build.IOFPGACount = 2
-	build.IOFanoutFactor = 2
-	projectionBatch, err := appendModelProjections(nil, ModelProjectionInput{
-		Pipeline: PipelineLPX, Models: []string{"default"},
-		BuildSnapshot:   normalized,
+	fixture.architecture = lp20
+	fixture.units = testSingleUnits(testNodesReservation(1, 1))
+	normalized := acquireTestSnapshot(t, writeCompilerFixture(t, fixture))
+	build := normalized
+	build.ioFPGACount = 2
+	build.ioFanoutFactor = 2
+	projectionBatch, err := projectModels(ModelProjectionInput{
+		Pipeline: PipelineHybrid, Models: []string{"default"},
+		Build:           normalized,
 		RuntimeBuildRef: "model-build",
 	})
 	require.NoError(t, err)
@@ -122,20 +62,23 @@ func TestRenderHybridPreservesRuntimeEnvironment(t *testing.T) {
 	t.Log("Use independently provisioned Cyborg model storage at the shared runtime path")
 	decode.Spec.PodSpec.Volumes[0].PersistentVolumeClaim.ClaimName = "cyborg-models"
 	decode.Spec.PodSpec.Volumes[0].PersistentVolumeClaim.ReadOnly = true
-	decode.Spec.PodSpec.Containers[0].VolumeMounts[1].SubPath = "cyborg"
-	decode.Spec.PodSpec.Containers[0].VolumeMounts[1].ReadOnly = true
+	decode.Spec.PodSpec.Containers[0].VolumeMounts[0].SubPath = "cyborg"
+	decode.Spec.PodSpec.Containers[0].VolumeMounts[0].ReadOnly = true
 	input := RenderInput{
-		Stages: map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: renderTestPodSpec()}},
+		Stages: map[string]PodTemplate{testRenderComponentName: {Template: corev1.PodTemplateSpec{Spec: renderTestPodSpec()}}},
 	}
 	rendered, err := renderSelectedForTest(pcs, []*ModelProjection{projection}, input)
 	require.NoError(t, err)
 	cyborg := namedClique(t, rendered, "cond")
 
 	t.Log("Keep runtime environment opaque while supplying its manifest before authored references")
-	manifestEnv := corev1.EnvVar{
-		Name: "GBUILD_MANIFEST_PATH", Value: "/models/model-build/manifest.v2.capnp.bin",
+	modelEnv := []corev1.EnvVar{
+		{Name: "LPX_ALLOCATION", Value: "agt"},
+		{Name: "LPX_LOCAL_PARTITION_IDS", Value: ""},
+		{Name: "GBUILD_MANIFEST_PATH", Value: "/models/model-build/deployment.v1.capnp.bin"},
+		{Name: "LPX_MODEL_PATH", Value: "/models/model-build"},
 	}
-	require.Equal(t, append([]corev1.EnvVar{manifestEnv}, authoredEnv...), cyborg.Spec.PodSpec.Containers[0].Env)
+	require.Equal(t, append(modelEnv, authoredEnv...), cyborg.Spec.PodSpec.Containers[0].Env)
 	require.Equal(t, &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "cyborg-models", ReadOnly: true}, cyborg.Spec.PodSpec.Volumes[0].PersistentVolumeClaim)
 	require.Contains(t, cyborg.Spec.PodSpec.Containers[0].VolumeMounts, corev1.VolumeMount{
 		Name: "model-storage", MountPath: "/models", SubPath: "cyborg", ReadOnly: true,
@@ -149,10 +92,10 @@ func TestRenderHybridPreservesRuntimeEnvironment(t *testing.T) {
 	imageEntrypointCyborg.Spec.Replicas = 4
 	imageEntrypointCyborg.Spec.MinAvailable = ptr.To[int32](4)
 	imageEntrypointCyborg.Spec.PodSpec.Containers[0].Args = []string{"serve"}
-	imageEntrypointEnv := append([]corev1.EnvVar{manifestEnv}, imageEntrypointCyborg.Spec.PodSpec.Containers[0].Env...)
+	imageEntrypointEnv := append(modelEnv, imageEntrypointCyborg.Spec.PodSpec.Containers[0].Env...)
 
 	t.Log("Leave the image ENTRYPOINT selected when command is omitted")
-	input.Stages = map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: renderTestPodSpec()}}
+	input.Stages = map[string]PodTemplate{testRenderComponentName: {Template: corev1.PodTemplateSpec{Spec: renderTestPodSpec()}}}
 	_, err = renderSelectedForTest(imageEntrypointPCS, []*ModelProjection{projection}, input)
 	require.NoError(t, err)
 	require.Nil(t, imageEntrypointCyborg.Spec.PodSpec.Containers[0].Command)
@@ -177,13 +120,81 @@ func TestRenderHybridPreservesRuntimeEnvironment(t *testing.T) {
 			pcs := renderTestPCS(true)
 			cyborg := namedClique(t, pcs, "cond")
 			cyborg.Spec.Replicas = test.replicas
-			cyborg.Spec.MinAvailable = ptr.To(test.replicas)
+			cyborg.Spec.MinAvailable = new(test.replicas)
 			cyborg.Spec.PodSpec.Containers[0].Command = []string{"/usr/local/bin/dynamo_main"}
-			cyborg.Spec.PodSpec.Containers[0].VolumeMounts[1].MountPath = test.mountPath
+			cyborg.Spec.PodSpec.Containers[0].VolumeMounts[0].MountPath = test.mountPath
 			_, err := renderSelectedForTest(pcs, []*ModelProjection{projection}, RenderInput{
-				Stages: map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: renderTestPodSpec()}},
+				Stages: map[string]PodTemplate{testRenderComponentName: {Template: corev1.PodTemplateSpec{Spec: renderTestPodSpec()}}},
 			})
 			require.ErrorContains(t, err, test.wantError)
+		})
+	}
+}
+
+func TestHybridCyborgBindingsPrecedeAuthoredReferences(t *testing.T) {
+	t.Parallel()
+
+	t.Log("Define authored bindings that depend on the manifest, the checkpoint and the allocation")
+	checkpoint := &Checkpoint{Model: "openai/gpt-oss-20b", Revision: "6cee5e81ee83917806bbde320786a8fb61efebee"}
+	authored := []corev1.EnvVar{
+		{Name: "MODEL_PATH", Value: "$(GBUILD_MANIFEST_PATH)"},
+		{Name: "CYBORG_ARGS", Value: "--weights-path $(CYBORG_WEIGHTS_PATH)"},
+		{Name: "CYBORG_ALLOCATION", Value: "$(LPX_ALLOCATION)"},
+		{Name: "OTHER", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+	}
+	staleManifest := corev1.EnvVar{Name: gbuildManifestPathEnv, Value: "/stale/manifest"}
+	authoredWeights := corev1.EnvVar{Name: cyborgWeightsPathEnv, Value: "/models/authored"}
+	allocation := corev1.EnvVar{Name: allocationEnvVar, Value: testAgentTemplateName}
+	staleAllocations := []corev1.EnvVar{
+		{Name: allocationEnvVar, Value: "stale"},
+		{Name: allocationEnvVar, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+	}
+	weights := corev1.EnvVar{
+		Name:  cyborgWeightsPathEnv,
+		Value: "/models/models--openai--gpt-oss-20b/snapshots/6cee5e81ee83917806bbde320786a8fb61efebee",
+	}
+	manifest := []corev1.EnvVar{
+		{Name: localPartitionIDsEnv, Value: ""},
+		{Name: gbuildManifestPathEnv, Value: "/models/build/deployment.v1.capnp.bin"},
+	}
+
+	for _, test := range []struct {
+		name       string
+		checkpoint *Checkpoint
+		env        []corev1.EnvVar
+		want       []corev1.EnvVar
+	}{
+		{
+			name: "missing bindings", checkpoint: checkpoint, env: authored,
+			want: slices.Concat([]corev1.EnvVar{allocation, weights}, manifest, authored),
+		},
+		{
+			name: "stale bindings after references", checkpoint: checkpoint,
+			env:  slices.Concat(authored, []corev1.EnvVar{staleManifest, authoredWeights}, staleAllocations),
+			want: slices.Concat([]corev1.EnvVar{allocation, weights}, manifest, authored),
+		},
+		{
+			name: "no checkpoint keeps the authored weights path",
+			env:  slices.Concat(authored, []corev1.EnvVar{authoredWeights}),
+			want: slices.Concat([]corev1.EnvVar{allocation}, manifest, authored, []corev1.EnvVar{authoredWeights}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Configure a Cyborg clique whose model storage is mounted at /models")
+			cyborg := namedClique(t, renderTestPCS(true), "cond")
+			cyborg.Spec.PodSpec.Containers[0].Env = slices.Clone(test.env)
+			projection := &ModelProjection{
+				configuredBuild: Build{path: "file:///models/build", ioFPGACount: 1, ioFanoutFactor: 1},
+				checkpoint:      test.checkpoint,
+			}
+
+			t.Log("Publish the operator bindings before references while preserving other bindings")
+			require.NoError(t, configureHybridCyborg(cyborg, projection, "digest", "/models", []string{testAgentTemplateName}, nil))
+			require.Equal(t, test.want, cyborg.Spec.PodSpec.Containers[0].Env)
+
+			t.Log("Repeat rendering without duplicating or reordering environment bindings")
+			require.NoError(t, configureHybridCyborg(cyborg, projection, "digest", "/models", []string{testAgentTemplateName}, nil))
+			require.Equal(t, test.want, cyborg.Spec.PodSpec.Containers[0].Env)
 		})
 	}
 }

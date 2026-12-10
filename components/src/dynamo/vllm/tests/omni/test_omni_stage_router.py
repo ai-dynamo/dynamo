@@ -21,6 +21,7 @@ except ImportError:
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.vllm,
+    pytest.mark.multimodal,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.profiled_vram_gib(0),
@@ -111,6 +112,45 @@ def test_router_loads_stage_configs_from_model_deploy_config():
         image_png_compression_level=0,
     )
     assert router.stage_configs == stage_configs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_modalities", [["image"], ["IMAGE"], []])
+async def test_stage_router_advertises_no_image_edits(output_modalities):
+    """Stage-router discovery must reject edits, including fallback image output."""
+    config = SimpleNamespace(
+        namespace="test",
+        component="router",
+        endpoint="generate",
+        model="test-model",
+        served_model_name="served-model",
+        output_modalities=output_modalities,
+        stage_configs_path="stages.yaml",
+    )
+    router = _make_router([_make_stage_cfg(0)], {})
+    generate_endpoint = SimpleNamespace(serve_endpoint=AsyncMock())
+    stage_client = SimpleNamespace(wait_for_instances=AsyncMock())
+    stage_endpoint = SimpleNamespace(client=AsyncMock(return_value=stage_client))
+    runtime = MagicMock()
+    runtime.endpoint.side_effect = [generate_endpoint, stage_endpoint]
+    shutdown_endpoints = []
+
+    with (
+        patch.object(stage_router, "OmniStageRouter", return_value=router),
+        patch.object(stage_router, "setup_metrics_collection"),
+        patch.object(
+            stage_router, "register_model", new_callable=AsyncMock
+        ) as register,
+        patch.object(stage_router, "register_model_taint_route"),
+    ):
+        await stage_router.init_omni_stage_router(runtime, config, shutdown_endpoints)
+
+    register.assert_awaited_once()
+    assert register.call_args.kwargs["user_data"] == {
+        "image_edits": {"schema_version": 1, "max_input_images": 0}
+    }
+    assert shutdown_endpoints == [generate_endpoint]
+    generate_endpoint.serve_endpoint.assert_awaited_once()
 
 
 # ── issue-004: opaque router ──────────────────────────────
@@ -246,7 +286,11 @@ async def test_generate_stage_error_stops_pipeline():
 
 
 @pytest.mark.asyncio
-async def test_generate_delegates_formatting_to_output_formatter():
+@pytest.mark.parametrize(
+    "nvext, expected_steps",
+    [(None, {}), ({"num_inference_steps": 4}, {"num_inference_steps": 4})],
+)
+async def test_generate_delegates_formatting_to_output_formatter(nvext, expected_steps):
     """Final stage output should be deserialized and passed to OutputFormatter."""
     fake_result = SimpleNamespace(final_output_type="image")
     mock_formatter = AsyncMock()
@@ -265,14 +309,13 @@ async def test_generate_delegates_formatting_to_output_formatter():
         "prompt": "x",
         "response_format": "b64_json",
         "output_format": "JPEG",
+        "nvext": nvext,
     }
     with patch.object(stage_router, "shm_deserialize", return_value=fake_result):
         with patch(
             "dynamo.vllm.omni.stage_router.parse_request_type",
             return_value=(
-                NvCreateImageRequest(
-                    prompt="x", response_format="b64_json", output_format="JPEG"
-                ),
+                NvCreateImageRequest(**request),
                 RequestType.IMAGE_GENERATION,
             ),
         ):
@@ -288,7 +331,145 @@ async def test_generate_delegates_formatting_to_output_formatter():
         request_type=RequestType.IMAGE_GENERATION,
         response_format="b64_json",
         output_format="jpeg",
+        **expected_steps,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("enum_values", [("ok",), ()], ids=["valid", "invalid"])
+async def test_json_schema_without_stage_metadata_rejected_before_stage_dispatch(
+    streaming, enum_values
+):
+    client = SimpleNamespace(round_robin=AsyncMock())
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": client}, output_modalities=["text"]
+    )
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "string", "enum": list(enum_values)},
+            },
+        },
+    }
+
+    with pytest.raises(InvalidArgument) as caught:
+        _ = [chunk async for chunk in router.generate(request, context=None)]
+
+    assert str(caught.value) == (
+        "response_format.type=json_schema is not supported by this "
+        "Dynamo vLLM-Omni configuration"
+    )
+    client.round_robin.assert_not_awaited()
+    router._formatter.format.assert_not_awaited()
+
+
+def _text_stage_cfg(stage_id=0, **overrides):
+    config = _make_stage_cfg(stage_id)
+    config.stage_type = "llm"
+    config.is_comprehension = True
+    config.final_output = True
+    config.final_output_type = "text"
+    for key, value in overrides.items():
+        setattr(config, key, value)
+    return config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "output_modalities",
+    [
+        ("text", "audio"),
+        ("audio", "text"),
+        ("text", "image"),
+        ("image", "text"),
+        ("text", "video"),
+        ("video", "text"),
+    ],
+    ids=lambda modes: "-".join(modes),
+)
+async def test_json_schema_forwarded_raw_to_supported_single_text_stage(
+    streaming, output_modalities
+):
+    received = []
+
+    async def stage0_handler(request):
+        received.append(request)
+        return {"shm_meta": {"name": "result"}, "finished": True}
+
+    modalities = list(output_modalities)
+    router = _make_router(
+        [_text_stage_cfg()],
+        {"stage0": _StageClient(stage0_handler)},
+        output_modalities=modalities,
+    )
+
+    async def format_output(_output, _request_id, request_type, _context, **_kwargs):
+        assert request_type == RequestType.CHAT_COMPLETION
+        yield {"choices": [{"delta": {"content": "ok"}}]}
+
+    router._format_output = format_output
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "string", "enum": ["ok"]},
+            },
+        },
+    }
+
+    chunks = [chunk async for chunk in router.generate(request, context=None)]
+
+    assert chunks == [{"choices": [{"delta": {"content": "ok"}}]}]
+    assert len(received) == 1
+    assert received[0]["response_format"] == request["response_format"]
+    assert "sampling_params_list" not in received[0]
+    assert router.config.output_modalities is modalities
+    assert modalities == list(output_modalities)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "topology", ["text-then-audio", "later-text", "ambiguous-text"]
+)
+async def test_json_schema_rejects_unsupported_staged_topology(topology, streaming):
+    text = _text_stage_cfg()
+    other = _text_stage_cfg(1, is_comprehension=False, final_output_type="audio")
+    if topology == "later-text":
+        text, other = (
+            _text_stage_cfg(0, is_comprehension=False, final_output=False),
+            _text_stage_cfg(1),
+        )
+    elif topology == "ambiguous-text":
+        other = _text_stage_cfg(1)
+    clients = {
+        "stage0": SimpleNamespace(round_robin=AsyncMock()),
+        "stage1": SimpleNamespace(round_robin=AsyncMock()),
+    }
+    router = _make_router([text, other], clients, output_modalities=["text"])
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "string"}},
+        },
+    }
+
+    with pytest.raises(InvalidArgument, match="not supported"):
+        _ = [chunk async for chunk in router.generate(request, context=None)]
+
+    for client in clients.values():
+        client.round_robin.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -311,6 +492,37 @@ async def test_invalid_image_output_format_is_rejected_before_stage_call():
         [chunk async for chunk in router.generate(request, context=None)]
 
     assert not stage_called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modality", ["image", "IMAGE"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "https://example.com/image.png?signature=private",
+        "data:image/png;base64,aW1hZ2U=",
+        ["https://example.com/image.png"],
+        ["https://example.com/first.png", "https://example.com/second.png"],
+    ],
+    ids=["url", "data-url", "singleton-array", "multiple-images"],
+)
+async def test_stage_router_rejects_edit_references_before_dispatch(
+    modality, reference
+):
+    """Older frontends must not let image edits reach stages that ignore references."""
+    client = SimpleNamespace(round_robin=AsyncMock())
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": client}, output_modalities=[modality]
+    )
+    with pytest.raises(InvalidArgument) as error:
+        async for _ in router.generate(
+            {"prompt": "edit", "input_reference": reference}, context=None
+        ):
+            pytest.fail("Unsupported image edits must not yield a generation result")
+
+    assert str(error.value) == "Image edits are not supported by the Omni stage router"
+    client.round_robin.assert_not_awaited()
+    router._formatter.format.assert_not_awaited()
 
 
 @pytest.mark.asyncio

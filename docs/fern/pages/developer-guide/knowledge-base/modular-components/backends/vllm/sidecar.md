@@ -1,15 +1,11 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Note to AI agents: keep this page minimal (intro, support matrix, launch example,
-# Kubernetes example, topologies). Do not edit it unless the user explicitly asks.
+# Note to AI agents: keep this page minimal (intro, launch example, Kubernetes
+# example, topologies). Do not edit it unless the user explicitly asks.
 title: vLLM Sidecar
 subtitle: Run Dynamo beside a stock vLLM engine through native gRPC.
 ---
-
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
 
 `dynamo-vllm-sidecar` connects a Dynamo worker to vLLM's native gRPC server
 (`vllm-rs`). See [Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
@@ -18,14 +14,6 @@ for the architecture.
 > [!TIP]
 > For the best and latest support, use the upstream vLLM nightly image,
 > which carries the latest gRPC server updates: [`vllm/vllm-openai:nightly`](https://hub.docker.com/r/vllm/vllm-openai/tags?name=nightly).
-
-## Support Matrix
-
-| Feature | Supported |
-|---|---|
-| Aggregated | Yes |
-| Disaggregated | Yes |
-| KV routing | Yes |
 
 ## Launch Locally
 
@@ -50,13 +38,14 @@ curl -s localhost:8000/v1/chat/completions \
 See [`lib/sidecar/vllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging).
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../../../concepts/system-architecture/sidecar-backends.md#container-packaging)) with a Dynamo release, and on the vLLM image with a release that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ```bash
 kubectl apply -f lib/sidecar/vllm/deploy/agg.yaml -n <namespace>
 kubectl port-forward -n <namespace> svc/vllm-sidecar-agg-frontend 8000:8000
 ```
+
+For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/vllm/deploy/multinode_tp.yaml) and the [DP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/vllm/deploy/multinode_dp.yaml).
 
 ## Topologies
 

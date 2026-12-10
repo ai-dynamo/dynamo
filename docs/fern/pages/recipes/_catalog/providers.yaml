@@ -31,6 +31,8 @@ ranked:
 # name: the sidebar section title.
 # chip: the overview's filter-chip label, when it differs from `name`.
 providers:
+  amazon:
+    name: Amazon
   deepseek:
     name: DeepSeek
   google:
@@ -44,6 +46,9 @@ providers:
   moonshot:
     name: Moonshot AI
     chip: Moonshot
+  mistral:
+    name: Mistral AI
+    chip: Mistral
   motif:
     name: Motif Technologies
   nvidia:
