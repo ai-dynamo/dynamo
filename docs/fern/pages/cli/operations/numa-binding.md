@@ -220,23 +220,35 @@ For different policies per rank, use an external launcher with the wrapper **bef
 [`trtllm-llmapi-launch`](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/llmapi/trtllm-llmapi-launch).
 Calling `mpirun` directly on `python3 -m dynamo.trtllm` does not select that launch mode.
 
-For one host with four allocated GPUs, export their **GPU UUIDs** as `CUDA_VISIBLE_DEVICES` in
-the same order for every rank. Save this wrapper as `trtllm-numa-rank.sh`:
+For one host with four allocated GPUs, export their numeric **GPU indices**, as `nvidia-smi`
+reports them, as `CUDA_VISIBLE_DEVICES` in the same order for every rank. Also set
+`CUDA_DEVICE_ORDER=PCI_BUS_ID` so CUDA numbers GPUs in PCI bus order, as `nvidia-smi` does.
+TensorRT-LLM maps only numeric entries to the GPU whose CPUs it selects; with UUIDs,
+`TLLM_NUMA_AWARE_WORKER_AFFINITY=1` can pin a rank to another GPU's CPUs. Save this wrapper as
+`trtllm-numa-rank.sh`:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
 : "${OMPI_COMM_WORLD_RANK:?Run this wrapper under mpirun}"
-: "${CUDA_VISIBLE_DEVICES:?Set the allocated GPU UUID list}"
+: "${CUDA_VISIBLE_DEVICES:?Set the allocated GPU indices}"
+[[ "${CUDA_DEVICE_ORDER:-}" == PCI_BUS_ID ]] || {
+    echo "Set CUDA_DEVICE_ORDER=PCI_BUS_ID" >&2
+    exit 2
+}
 IFS=',' read -r -a devices <<< "${CUDA_VISIBLE_DEVICES}"
 [[ "${#devices[@]}" -eq 4 ]] || {
-    echo "This example requires four allocated GPU UUIDs" >&2
+    echo "This example requires four allocated GPU indices" >&2
     exit 2
 }
 
 gpu_index=$((OMPI_COMM_WORLD_RANK % ${#devices[@]}))
 gpu="${devices[gpu_index]}"
+[[ "${gpu}" =~ ^[0-9]+$ ]] || {
+    echo "CUDA_VISIBLE_DEVICES entry ${gpu} is not a numeric GPU index" >&2
+    exit 2
+}
 pci_bus_id="$(nvidia-smi -i "${gpu}" --query-gpu=pci.bus_id --format=csv,noheader)"
 pci_bus_id="${pci_bus_id,,}"
 printf -v pci_bus_id '%04x:%s' "0x${pci_bus_id%%:*}" "${pci_bus_id#*:}"
@@ -256,10 +268,13 @@ and normalizes `00000000:9D:00.0` to `0000:9d:00.0`. Unknown or CPU-less NUMA no
 supply an inspected CPU-node mapping on those systems. Launch with Open MPI rebinding disabled:
 
 ```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 export OMPI_MCA_hwloc_base_binding_policy=none
 export OMPI_MCA_rmaps_base_inherit=1
 
 mpirun -n 4 --bind-to none \
+  -x CUDA_DEVICE_ORDER \
   -x CUDA_VISIBLE_DEVICES \
   -x OMPI_MCA_hwloc_base_binding_policy \
   -x OMPI_MCA_rmaps_base_inherit \
@@ -270,7 +285,8 @@ mpirun -n 4 --bind-to none \
   --tensor-parallel-size 4
 ```
 
-Replace `--preferred` with `--membind` for strict local memory. Check that the allocation permits
+Replace `0,1,2,3` with the allocated GPU indices. Replace `--preferred` with `--membind` for strict
+local memory. Check that the allocation permits
 the selected nodes and verify every rank's placement after startup. For multiple hosts, validate
 the global-rank modulo mapping and visible-device order on each host.
 
