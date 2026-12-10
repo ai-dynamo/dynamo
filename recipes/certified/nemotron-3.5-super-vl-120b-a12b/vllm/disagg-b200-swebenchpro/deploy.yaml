@@ -37,7 +37,7 @@ spec:
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:1.7.0
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:1.7.1
               imagePullPolicy: IfNotPresent
               command:
                 - python3
@@ -55,6 +55,16 @@ spec:
                 - fastokens
                 - --no-tokenizer-fallback
               env:
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_TCP_REQUEST_TIMEOUT
+                  value: "120"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1024"
+                - name: NUMPY_MADVISE_HUGEPAGE
+                  value: "0"
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "1024"
                 - name: FASTOKENS_BPE_THREADS
                   value: "16"
                 - name: DYN_ROUTER_MODE
@@ -79,7 +89,7 @@ spec:
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.0
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.1
               imagePullPolicy: IfNotPresent
               startupProbe:
                 httpGet:
@@ -126,6 +136,8 @@ spec:
                 - '{"pass_config":{"fuse_attn_quant":true},"use_inductor_graph_partition":true,"cudagraph_mode":"FULL_AND_PIECEWISE"}'
                 - --gpu-memory-utilization
                 - '0.95'
+                - --mm-ipc-gpu-memory-gb
+                - "10"
                 - --tensor-parallel-size
                 - '1'
                 - --max-model-len
@@ -166,10 +178,18 @@ spec:
                 - --disaggregation-mode
                 - prefill
               env:
+                - name: DYN_MM_VIDEO_NUM_FRAMES
+                  value: "256"
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_TCP_REQUEST_TIMEOUT
+                  value: "120"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1024"
                 - name: NUMPY_MADVISE_HUGEPAGE
                   value: "0"
                 - name: KV_TRANSFER_CONFIG
-                  value: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"]}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"lazy_offload":false,"cpu_bytes_to_use":214748364800}}]}}'
+                  value: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"kv_lease_duration":2400}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"lazy_offload":false,"cpu_bytes_to_use":214748364800}}]}}'
                 - name: MODEL_NAME
                   value: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
                 - name: SERVED_MODEL_NAME
@@ -230,7 +250,7 @@ spec:
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.0
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.1
               imagePullPolicy: IfNotPresent
               startupProbe:
                 httpGet:
@@ -277,6 +297,8 @@ spec:
                 - '{"pass_config":{"fuse_attn_quant":true},"use_inductor_graph_partition":true,"cudagraph_mode":"FULL_AND_PIECEWISE"}'
                 - --gpu-memory-utilization
                 - '0.95'
+                - --mm-ipc-gpu-memory-gb
+                - "10"
                 - --tensor-parallel-size
                 - '1'
                 - --max-model-len
@@ -317,10 +339,18 @@ spec:
                 - --disaggregation-mode
                 - decode
               env:
+                - name: DYN_MM_VIDEO_NUM_FRAMES
+                  value: "256"
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_TCP_REQUEST_TIMEOUT
+                  value: "120"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1024"
                 - name: NUMPY_MADVISE_HUGEPAGE
                   value: "0"
                 - name: KV_TRANSFER_CONFIG
-                  value: '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"]}}'
+                  value: '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"],"kv_lease_duration":2400}}'
                 - name: MODEL_NAME
                   value: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
                 - name: SERVED_MODEL_NAME

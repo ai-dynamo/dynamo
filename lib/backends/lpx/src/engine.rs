@@ -8,11 +8,11 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput,
     LLMEngineOutputExt, MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, usage,
 };
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;

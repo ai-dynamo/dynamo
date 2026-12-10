@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -37,8 +36,8 @@ use crate::pipeline::network::StreamReceiver;
 use crate::pipeline::network::StreamSender;
 use crate::pipeline::network::TwoPartCodec;
 use crate::pipeline::network::codec::TwoPartMessage;
+use crate::pipeline::network::quic_response;
 use crate::pipeline::network::tcp;
-use crate::pipeline::network::{quic_response, velo_response};
 use crate::pipeline::{ManyIn, ManyOut, PipelineError, ResponseStream, SingleIn};
 use crate::protocols::maybe_error::MaybeError;
 use crate::traits::DistributedRuntimeProvider;
@@ -49,13 +48,13 @@ use parking_lot::Mutex;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_stream::{StreamExt, StreamNotifyClose, wrappers::ReceiverStream};
+use tokio_stream::{StreamExt, StreamNotifyClose};
 use tracing::Instrument;
 
 /// Error reasons that must never be attached as the cause of a pre-stream
 /// failure, because migration classification walks the whole cause chain.
 ///
-/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/llm/src/migration.rs`.
+/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/router/host/src/migration.rs`.
 pub(crate) const MIGRATION_SENSITIVE_ERROR_REASONS: &[&str] = &[
     "request.cancelled",
     "request.deadline_exceeded",
@@ -130,7 +129,7 @@ fn is_worker_request_rejection(class: ErrorClass) -> bool {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    /// The semantic reason set is pinned by a cross-crate test in `lib/llm/src/migration.rs`.
+    /// The semantic reason set is pinned by a cross-crate test in `lib/router/host/src/migration.rs`.
     pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
         super::MIGRATION_SENSITIVE_ERROR_REASONS
     }
@@ -1282,7 +1281,7 @@ where
 
 // A router built without a dispatch does not call `generate` or
 // `generate_bidirectional` here: to save a boxed future per request, its
-// default dispatch (`TransportDispatch` in push_router.rs) calls what they
+// default dispatch (`TransportDispatch` in push_router/transport.rs) calls what they
 // forward to. Keep them forwarding only: logic added to them would not run
 // for those routers. The lifecycle hooks are the ones it calls.
 #[async_trait::async_trait]

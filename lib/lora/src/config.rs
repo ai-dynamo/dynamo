@@ -8,7 +8,58 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::routing::AllocationAlgorithmType;
-use dynamo_runtime::config::environment_names::llm;
+
+/// Environment variables owned by LoRA resolution and allocation.
+pub mod env {
+    /// Enable request-time LoRA resolution and worker-local loading.
+    pub const DYN_LORA_RUNTIME_LOAD_ENABLED: &str = "DYN_LORA_RUNTIME_LOAD_ENABLED";
+    /// Worker-side Python runtime LoRA resolver import reference.
+    pub const DYN_LORA_DOWNLOADER_PLUGIN: &str = "DYN_LORA_DOWNLOADER_PLUGIN";
+    /// Comma-separated runtime LoRA source URI scheme allowlist.
+    pub const DYN_LORA_ALLOWED_SCHEMES: &str = "DYN_LORA_ALLOWED_SCHEMES";
+    /// Worker-owned request-time resolution deadline.
+    pub const DYN_LORA_RESOLVE_TIMEOUT_SECONDS: &str = "DYN_LORA_RESOLVE_TIMEOUT_SECONDS";
+    /// Maximum concurrent worker resolver calls.
+    pub const DYN_LORA_MAX_CONCURRENT_RESOLUTIONS: &str = "DYN_LORA_MAX_CONCURRENT_RESOLUTIONS";
+    /// Maximum distinct unresolved request-time adapter identities.
+    pub const DYN_LORA_MAX_PENDING_RUNTIME_KEYS: &str = "DYN_LORA_MAX_PENDING_RUNTIME_KEYS";
+    /// Maximum pending request admissions for resident request-time adapters.
+    pub const DYN_LORA_MAX_PENDING_ADMISSIONS: &str = "DYN_LORA_MAX_PENDING_ADMISSIONS";
+    /// Pending request-time adapter lease lifetime before generation activation.
+    pub const DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS: &str =
+        "DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS";
+    /// Maximum resident request-time adapters per worker.
+    pub const DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS: &str = "DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS";
+    /// Maximum materialized bytes for one request-time adapter.
+    pub const DYN_LORA_MAX_DOWNLOAD_BYTES: &str = "DYN_LORA_MAX_DOWNLOAD_BYTES";
+    /// Resolver cache admission bound; exceeding it does not trigger disk eviction.
+    pub const DYN_LORA_MAX_CACHE_BYTES: &str = "DYN_LORA_MAX_CACHE_BYTES";
+    /// LoRA cache directory path.
+    pub const DYN_LORA_PATH: &str = "DYN_LORA_PATH";
+    /// Skip TLS certificate verification for trusted internal S3 endpoints.
+    pub const DYN_LORA_S3_TLS_INSECURE: &str = "DYN_LORA_S3_TLS_INSECURE";
+    /// Enable the LoRA allocation controller.
+    pub const DYN_LORA_ALLOCATION_ENABLED: &str = "DYN_LORA_ALLOCATION_ENABLED";
+    /// LoRA allocation algorithm ("hrw", "random", or "mcf").
+    pub const DYN_LORA_ALLOCATION_ALGORITHM: &str = "DYN_LORA_ALLOCATION_ALGORITHM";
+    /// JSON configuration for the Min-Cost Flow placement solver.
+    pub const DYN_LORA_MCF_CONFIG: &str = "DYN_LORA_MCF_CONFIG";
+    /// Allocation controller recompute interval in seconds.
+    pub const DYN_LORA_ALLOCATION_TIMESTEP_SECS: &str = "DYN_LORA_ALLOCATION_TIMESTEP_SECS";
+    /// Ticks to wait before scaling down an adapter's replicas.
+    pub const DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS: &str =
+        "DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS";
+    /// Rate-window multiplier relative to the controller timestep.
+    pub const DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER: &str =
+        "DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER";
+    /// Number of rate-counter buckets per second.
+    pub const DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND: &str =
+        "DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND";
+    /// Load predictor type ("none" or "ema").
+    pub const DYN_LORA_ALLOCATION_PREDICTOR_TYPE: &str = "DYN_LORA_ALLOCATION_PREDICTOR_TYPE";
+    /// EMA smoothing factor, in [0.0, 1.0].
+    pub const DYN_LORA_ALLOCATION_EMA_ALPHA: &str = "DYN_LORA_ALLOCATION_EMA_ALPHA";
+}
 
 /// Which predictor to use for smoothing per-LoRA load estimates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,12 +194,12 @@ impl LoraAllocationConfig {
 
         // Map recognised values; empty or unknown strings fall through to None
         // so the default is preserved instead of silently disabling allocation.
-        let enabled = std::env::var(llm::DYN_LORA_ALLOCATION_ENABLED)
+        let enabled = std::env::var(env::DYN_LORA_ALLOCATION_ENABLED)
             .ok()
-            .and_then(|v| dynamo_runtime::config::parse_bool_opt(&v))
+            .and_then(|v| dynamo_truthy::parse_bool_opt(&v))
             .unwrap_or(defaults.enabled);
 
-        let algorithm = std::env::var(llm::DYN_LORA_ALLOCATION_ALGORITHM)
+        let algorithm = std::env::var(env::DYN_LORA_ALLOCATION_ALGORITHM)
             .ok()
             .and_then(|v| match AllocationAlgorithmType::from_str(&v) {
                 Ok(a) => Some(a),
@@ -167,42 +218,42 @@ impl LoraAllocationConfig {
             })
             .unwrap_or(defaults.algorithm);
 
-        let timestep_secs = std::env::var(llm::DYN_LORA_ALLOCATION_TIMESTEP_SECS)
+        let timestep_secs = std::env::var(env::DYN_LORA_ALLOCATION_TIMESTEP_SECS)
             .ok()
             .and_then(|v| v.parse().ok())
             .map(|v: u64| v.max(1)) // zero timestep is pathological
             .unwrap_or(defaults.timestep_secs);
 
         let scale_down_cooldown_ticks =
-            std::env::var(llm::DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS)
+            std::env::var(env::DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS)
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(defaults.scale_down_cooldown_ticks);
 
-        let rate_window_multiplier = std::env::var(llm::DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER)
+        let rate_window_multiplier = std::env::var(env::DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(defaults.rate_window_multiplier);
 
-        let buckets_per_second = std::env::var(llm::DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND)
+        let buckets_per_second = std::env::var(env::DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND)
             .ok()
             .and_then(|v| v.parse().ok())
             // Clamp: 0 causes divide-by-zero; > 1_000_000_000 makes bucket_duration < 1 ns.
             .map(|v: u64| v.clamp(1, 1_000_000_000))
             .unwrap_or(defaults.buckets_per_second);
 
-        let predictor_type = std::env::var(llm::DYN_LORA_ALLOCATION_PREDICTOR_TYPE)
+        let predictor_type = std::env::var(env::DYN_LORA_ALLOCATION_PREDICTOR_TYPE)
             .ok()
             .and_then(|v| PredictorType::from_str(&v).ok())
             .unwrap_or(defaults.predictor_type);
 
-        let ema_alpha = std::env::var(llm::DYN_LORA_ALLOCATION_EMA_ALPHA)
+        let ema_alpha = std::env::var(env::DYN_LORA_ALLOCATION_EMA_ALPHA)
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .map(|a| a.clamp(0.0, 1.0))
             .unwrap_or(defaults.ema_alpha);
 
-        let mcf = std::env::var(llm::DYN_LORA_MCF_CONFIG)
+        let mcf = std::env::var(env::DYN_LORA_MCF_CONFIG)
             .ok()
             .and_then(|v| {
                 serde_json::from_str(&v)
@@ -233,6 +284,89 @@ impl LoraAllocationConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feature_environment_names_preserve_operator_contract() {
+        let names = [
+            (
+                env::DYN_LORA_RUNTIME_LOAD_ENABLED,
+                "DYN_LORA_RUNTIME_LOAD_ENABLED",
+            ),
+            (
+                env::DYN_LORA_DOWNLOADER_PLUGIN,
+                "DYN_LORA_DOWNLOADER_PLUGIN",
+            ),
+            (env::DYN_LORA_ALLOWED_SCHEMES, "DYN_LORA_ALLOWED_SCHEMES"),
+            (
+                env::DYN_LORA_RESOLVE_TIMEOUT_SECONDS,
+                "DYN_LORA_RESOLVE_TIMEOUT_SECONDS",
+            ),
+            (
+                env::DYN_LORA_MAX_CONCURRENT_RESOLUTIONS,
+                "DYN_LORA_MAX_CONCURRENT_RESOLUTIONS",
+            ),
+            (
+                env::DYN_LORA_MAX_PENDING_RUNTIME_KEYS,
+                "DYN_LORA_MAX_PENDING_RUNTIME_KEYS",
+            ),
+            (
+                env::DYN_LORA_MAX_PENDING_ADMISSIONS,
+                "DYN_LORA_MAX_PENDING_ADMISSIONS",
+            ),
+            (
+                env::DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS,
+                "DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS",
+            ),
+            (
+                env::DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS,
+                "DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS",
+            ),
+            (
+                env::DYN_LORA_MAX_DOWNLOAD_BYTES,
+                "DYN_LORA_MAX_DOWNLOAD_BYTES",
+            ),
+            (env::DYN_LORA_MAX_CACHE_BYTES, "DYN_LORA_MAX_CACHE_BYTES"),
+            (env::DYN_LORA_PATH, "DYN_LORA_PATH"),
+            (env::DYN_LORA_S3_TLS_INSECURE, "DYN_LORA_S3_TLS_INSECURE"),
+            (
+                env::DYN_LORA_ALLOCATION_ENABLED,
+                "DYN_LORA_ALLOCATION_ENABLED",
+            ),
+            (
+                env::DYN_LORA_ALLOCATION_ALGORITHM,
+                "DYN_LORA_ALLOCATION_ALGORITHM",
+            ),
+            (env::DYN_LORA_MCF_CONFIG, "DYN_LORA_MCF_CONFIG"),
+            (
+                env::DYN_LORA_ALLOCATION_TIMESTEP_SECS,
+                "DYN_LORA_ALLOCATION_TIMESTEP_SECS",
+            ),
+            (
+                env::DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS,
+                "DYN_LORA_ALLOCATION_SCALE_DOWN_COOLDOWN_TICKS",
+            ),
+            (
+                env::DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER,
+                "DYN_LORA_ALLOCATION_RATE_WINDOW_MULTIPLIER",
+            ),
+            (
+                env::DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND,
+                "DYN_LORA_ALLOCATION_BUCKETS_PER_SECOND",
+            ),
+            (
+                env::DYN_LORA_ALLOCATION_PREDICTOR_TYPE,
+                "DYN_LORA_ALLOCATION_PREDICTOR_TYPE",
+            ),
+            (
+                env::DYN_LORA_ALLOCATION_EMA_ALPHA,
+                "DYN_LORA_ALLOCATION_EMA_ALPHA",
+            ),
+        ];
+        assert_eq!(names.len(), 22);
+        for (name, expected) in names {
+            assert_eq!(name, expected);
+        }
+    }
 
     #[test]
     fn test_default_config() {

@@ -55,7 +55,39 @@ pub(super) fn booking_hint(
     // policy can't hold up worker updates for the partition.
     let booked = {
         let workers = entry.workers_tx.borrow();
-        read_booked_copy(&workers, &booking)
+        let worker_accepts_hints = workers
+            .get(&booking.worker.worker_id)
+            .and_then(|config| config.kv_hint_transfer_metadata_for_dp_rank(booking.worker.dp_rank))
+            .is_some();
+        let booked_copy = booking
+            .kv_copy_source
+            .filter(|_| worker_accepts_hints)
+            .map(|copy| {
+                let locations = booking.kv_transfer_candidates.and_then(|candidates| {
+                    let locations = kv_copy_locations(&*workers, candidates, &copy)?;
+                    let local_sources = [
+                        Some(dynamo_kv_indexer::KvTransferCandidateSource::Worker(
+                            booking.worker,
+                        )),
+                        candidates
+                            .routing_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| {
+                                snapshot.projection().cache_owner_of(booking.worker)
+                            })
+                            .map(dynamo_kv_indexer::KvTransferCandidateSource::CacheOwner),
+                    ];
+                    let chain = entry.indexer.transfer_block_hashes_with_local_prefix(
+                        copy.source(),
+                        &candidates.block_hashes[..locations.source_prefix_blocks()],
+                        locations.local_prefix_blocks(),
+                        local_sources.into_iter().flatten(),
+                    )?;
+                    Some(locations.with_native_chain(chain))
+                });
+                BookedCopy::new(copy, locations)
+            });
+        (worker_accepts_hints, booked_copy)
     };
     compose_booking_hint(&entry.responsibilities, entry.block_size, booking, booked)
 }

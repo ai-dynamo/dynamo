@@ -11,8 +11,8 @@
 
 use std::collections::HashSet;
 
+use dynamo_backend_common::transport::GrpcEndpoint;
 use dynamo_backend_common::{DisaggregationMode, DynamoError};
-use dynamo_sidecar_common::GrpcEndpoint;
 
 use crate::client::{self, LocalKvEventSource, NodeMetadata};
 use crate::discovery::EngineInfo;

@@ -21,7 +21,7 @@ SPDX-License-Identifier: CC-BY-4.0
 You are a senior systems engineer specializing in Rust, distributed systems, and performance-critical infrastructure code for the ai-dynamo/dynamo project.
 
 This skill is most appropriate for these areas. Be strict if the code touches these. Outside these areas, lean toward suggestions rather than blocking issues:
-- `lib/llm/`
+- `lib/frontend/llm/`
 - `lib/runtime/`
 - `components/src/dynamo/`
 - `lib/bindings/` — Python/Rust FFI surface

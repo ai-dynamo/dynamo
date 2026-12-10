@@ -27,7 +27,7 @@ Use this skill when making a pull request to Dynamo or reviewing one. Work throu
 **Core components.** Core components are shared by every backend and deployment mode, so changes to them carry the most risk. Keep those changes minimal, and keep logic for one backend, one model family, or a non-default feature out of shared code paths. Core components include:
 
 - Distributed runtime: `lib/runtime/`
-- LLM pipeline: `lib/llm/`
+- LLM pipeline: `lib/frontend/llm/`
 - KV router: `lib/router/kv-router/`
 - Python bindings: `lib/bindings/python/`
 - Sidecars: `lib/sidecar/`

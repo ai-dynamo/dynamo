@@ -19,8 +19,8 @@ it. See
 
 | Model | Framework | GPU | Topology | Dynamo release | Manifest |
 |-------|-----------|-----|----------|----------------|----------|
-| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 4x B200 | Aggregated, 4 workers | 1.7.0 | [`agg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/agg-b200-swebenchpro/deploy.yaml) |
-| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 5x B200 | Disaggregated, 3 prefill and 2 decode | 1.7.0 | [`disagg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b200-swebenchpro/deploy.yaml) |
+| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 4x B200 | Aggregated, 4 workers | 1.7.1 | [`agg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/agg-b200-swebenchpro/deploy.yaml) |
+| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 5x B200 | Disaggregated, 3 prefill and 2 decode | 1.7.1 | [`disagg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b200-swebenchpro/deploy.yaml) |
 
 ## Prerequisites
 

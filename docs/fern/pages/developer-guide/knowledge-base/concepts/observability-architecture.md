@@ -13,13 +13,13 @@ workflows consistent while allowing each signal to use its native collection mod
 
 ```mermaid
 flowchart LR
-    P[Prometheus] -->|scrapes /metrics| D[Dynamo processes]
+    D[Dynamo processes] -->|/metrics, scraped| P[Prometheus]
     D -->|OTLP traces and logs| O[OpenTelemetry Collector]
     O --> T[Tempo]
     O --> L[Loki]
-    P --> G[Grafana]
-    T --> G
-    L --> G
+    P -->|metrics| G[Grafana]
+    T -->|traces| G
+    L -->|logs| G
 ```
 
 Metrics use a pull model: each Dynamo process exposes Prometheus text format, and Prometheus scrapes
@@ -58,6 +58,13 @@ events emitted inside a request span can therefore include three correlation key
 
 This is why JSONL logging is required for reliable log-to-trace correlation: the identifiers remain
 separate fields instead of being embedded in formatted text.
+
+When `DYN_NVTX=1`, request-scoped NVTX ranges in Nsight Systems have static stage names and carry a
+64-bit key derived from the same request id in their payload. That request id is the `<id>` in the
+response id `chatcmpl-<id>`, without the prefix, and spans carry it as `request_id`. Each process
+also emits a `dynamo.request rid=<id>` identity mark that maps the key back to the request id, trace
+id, and `x-request-id`, so a request found in a trace can also be found in an `nsys` report. See
+[NVTX Profiling](../../../reference/observability/nvtx-profiling.md).
 
 ## Forward Pass Metrics Persistence
 
@@ -118,7 +125,9 @@ different default; see
 [vLLM-Omni Health Checks](../../../reference/observability/health-checks.mdx#vllm-omni-health-checks).
 
 1. **Observe successful activity.** A response chunk without an error, or a clean end of stream,
-   marks the endpoint ready and resets its idle timer.
+   marks the endpoint ready and resets its idle timer. Neither counts once the request is cancelled,
+   because the backend replies to a cancel even when its engine is stuck, so that reply doesn't show
+   engine progress.
 2. **Wait for the endpoint to become idle.** If no successful activity arrives for
    `DYN_CANARY_WAIT_TIME`, the endpoint's timer expires.
 3. **Send the backend canary payload.** Dynamo sends the backend's minimal health-check payload

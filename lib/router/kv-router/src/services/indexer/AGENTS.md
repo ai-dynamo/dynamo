@@ -6,4 +6,4 @@ dependencies.
 ## Guardrails
 
 - Never introduce `lib/runtime` / `dynamo-runtime` dependencies.
-- Never introduce `lib/llm` / `dynamo-llm` dependencies, gated or ungated.
+- Never introduce `lib/frontend/llm` / `dynamo-llm` dependencies, gated or ungated.
