@@ -11,8 +11,6 @@
 #   chat processor or audio handoff settings.
 # - Clients stream 24 kHz PCM16 audio over a WebSocket. See
 #   launch/realtime_audio_client.py.
-# - The worker resamples the stream to 16 kHz with scipy, which is included in
-#   the Dynamo vLLM runtime image.
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
