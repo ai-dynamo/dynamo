@@ -400,6 +400,7 @@ class TestEngineInputsFromAudio:
         [
             {"response_format": "mp3"},
             {"response_format": "WAV"},
+            {"response_format": ""},
             {"response_format": "pcm", "data_source": "url"},
         ],
     )
