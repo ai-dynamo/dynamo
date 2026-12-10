@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+huggingface-hub==1.33.0
+laya==0.5.12
+numpy==2.3.5
+safetensors==0.9.0rc1
+# Install the CUDA 13.0 torch wheel as described in README.md before resolving this file.
+torch==2.14.1
+transformers==5.19.0

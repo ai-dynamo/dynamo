@@ -232,6 +232,7 @@
 /lib/sidecar/README.md                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/fixtures/                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/utils/                                                                                 @ai-dynamo/dynamo-runtime-codeowners
+/examples/backends/laya/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/discovery/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/llm/tests/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/config/                                                                                @ai-dynamo/dynamo-runtime-codeowners

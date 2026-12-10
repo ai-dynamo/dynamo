@@ -7,7 +7,7 @@ subtitle: Classify and score text with the OpenAI Decisions and Jev System One c
 ---
 
 > [!IMPORTANT]
-> **Experimental.** Start an [SGLang decision worker](sglang.md) with the required scoring configuration before running these examples.
+> **Experimental.** These examples use an [SGLang decision worker](sglang.md). To try both APIs with Laya instead, follow the [Laya decision worker recipe](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/laya).
 
 NVIDIA Dynamo exposes two non-streaming decision APIs over one scoring pipeline. The HTTP route chooses the public contract; the registered model chooses the executor. Neither route is a chat/completions alias, and neither returns generated prose.
 
