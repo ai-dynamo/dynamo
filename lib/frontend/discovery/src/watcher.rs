@@ -708,6 +708,21 @@ impl ModelWatcher {
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
                     let mut chooser_config = router_config.kv_router_config.clone();
                     let chooser_plugins = if is_decode_set {
+                        // The prefill hop admits a disaggregated request; the decode set's
+                        // queue is a pass-through. The prefill router books no decode load,
+                        // so a decode busy threshold is enforced by neither hop.
+                        if chooser_config
+                            .policy_profile(Some(&card.display_name))
+                            .is_ok_and(|profile| profile.has_decode_busy_threshold())
+                        {
+                            tracing::warn!(
+                                model = %card.display_name,
+                                "`decode_busy_threshold_frac` is set in the router policy but \
+                                 is not enforced in disaggregated serving: the decode set's \
+                                 queue is a pass-through and the prefill router tracks no \
+                                 decode load"
+                            );
+                        }
                         chooser_config.disable_queueing = true;
                         self.plugins.without_request_classifier()
                     } else {

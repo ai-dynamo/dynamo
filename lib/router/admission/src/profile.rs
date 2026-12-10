@@ -206,6 +206,13 @@ impl PolicyProfile {
         &self.classes[self.default_class_index]
     }
 
+    /// Whether any class holds requests on decode load (`decode_busy_threshold_frac`).
+    pub fn has_decode_busy_threshold(&self) -> bool {
+        self.classes
+            .iter()
+            .any(|class| class.busy_thresholds.decode_busy_threshold_frac().is_some())
+    }
+
     /// The same classes with nothing that can hold a request: no busy thresholds
     /// (`decode_busy_threshold_frac` included), no queue limits, no `slo_ttft_ms`, and no
     /// controlled delay. Class names, weights and order are kept, so a request's class still
@@ -279,7 +286,9 @@ mod tests {
         let batch = class("batch");
         let profile =
             PolicyProfile::from_classes(vec![interactive, batch], Some("interactive")).unwrap();
+        assert!(profile.has_decode_busy_threshold());
         let passthrough = profile.without_queueing();
+        assert!(!passthrough.has_decode_busy_threshold());
 
         assert_eq!(passthrough.resolve_class_index(Some("interactive")), Ok(0));
         assert_eq!(passthrough.resolve_class_index(Some("batch")), Ok(1));
