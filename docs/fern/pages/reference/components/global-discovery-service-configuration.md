@@ -12,9 +12,8 @@ the `global-discovery-service` binary. For choosing and setting up a registratio
 
 ## Flags
 
-`--help` groups the flags under four headings. A flag under the heading of another
-`--pool-discovery` value fails at startup when you set it, and so does a DynamoDB flag without
-`--registration-storage dynamodb`. A flag left at its default is never refused.
+`--help` groups flags by discovery mode and registration store. An explicitly set
+flag for a different mode or store fails at startup.
 
 ### All modes
 
@@ -24,7 +23,7 @@ the `global-discovery-service` binary. For choosing and setting up a registratio
 | `--tls-cert-path <path>` | Unset | Serve HTTPS with this certificate. Requires `--tls-key-path`. |
 | `--tls-key-path <path>` | Unset | Private key for `--tls-cert-path`. |
 | `--pool-discovery <mode>` | `registrations` | Where the pool and router lists come from: `registrations`, `karmada`, or `mcs`. |
-| `--registration-storage <store>` | `memory` | Where registrations are kept: `memory` or `dynamodb`. Both work with every `--pool-discovery` value. |
+| `--registration-storage <store>` | `memory` | Stores registrations in `memory`, `dynamodb`, or `redis`. All three work with every `--pool-discovery` value. |
 | `--heartbeat-interval-secs <n>` | `5` | How often a Pool Relay registers again. Must be above zero and below the lease. |
 | `--lease-duration-secs <n>` | `15` | How long a registration lasts. Longer than the heartbeat interval and at most `86400` (one day). |
 
@@ -71,11 +70,26 @@ These flags work with every `--pool-discovery` value: in each mode the service k
 
 The `--dynamodb-*` flags and `--lease-skew-secs` apply only with `--registration-storage dynamodb`; giving one with the memory store is a startup error.
 
+### With `--registration-storage redis`
+
+Redis 7.4 or later is required for expiration of individual hash fields. All service replicas
+for a deployment use the same Redis primary, database, and namespace.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--redis-url <url>` | Unset | Required unless supplied through `DYN_GLOBAL_DISCOVERY_REDIS_URL`. Accepts `redis://` and `rediss://` URLs. |
+| `--redis-namespace <name>` | `default` | Namespace for pool and router registrations. Use distinct names for deployments sharing a Redis database. |
+| `--redis-poll-interval-secs <n>` | `1` | How often a discovery watch reads Redis. Must be positive. Its sum with `--heartbeat-interval-secs` must be less than `--lease-duration-secs`. |
+
+In registrations mode, Redis-backed HTTP listings read Redis on each request and return 503
+if the read fails. After startup or recovery, listings report `complete: false` for one lease.
+
 ## Environment
 
 | Variable | Meaning |
 | --- | --- |
 | `DYN_LOG` | Log level, for example `info`. |
+| `DYN_GLOBAL_DISCOVERY_REDIS_URL` | Redis primary URL used when `--redis-url` is unset. |
 | `AWS_REGION` | Region for `--registration-storage dynamodb` when `--dynamodb-region` is unset. |
 | AWS credential variables and profile settings | Read by the AWS SDK default chain: environment, shared config, IRSA, EKS Pod Identity, or an instance role. |
 
@@ -145,7 +159,7 @@ In `karmada` and `mcs` modes, the listed frontend addresses come from MCS; the r
 | --- | --- |
 | `pools[].model` | `null` when the service does not know the pool's model. |
 | `pools[].relay_identities` | The identities of the Pool Relay allowed to stream the pool's state, such as `ip:10.43.66.175`. Empty in `registrations` mode. |
-| `complete` | `true` when the service believes it lists every live pool; `false` when the list may be missing some. It is not an authoritative inventory: with `dynamodb`, an item that cannot be decoded is logged and left out, and another region's writes arrive by replication. With either store it is `false` until one lease has passed after the service starts: a `memory` store has only the registrations it received, and while a rollout moves the service to a DynamoDB table, Pool Relays may still register with the old replicas. With `dynamodb` it is also `false` while the table cannot be reached, and for one lease after, since Pool Relays could not renew meanwhile; and with a Global Table, while a pool from another region is listed past its lease (see `--dynamodb-replication-grace-secs`). In `karmada` and `mcs` modes, both the imported and registered pool lists must be complete. |
+| `complete` | `true` when the service believes it lists every live pool; `false` when the list may be missing some. It is not an authoritative inventory: with `dynamodb`, an item that cannot be decoded is logged and left out, and another region's writes arrive by replication. With every store it is `false` until one lease has passed after the service starts: a `memory` store has only the registrations it received, and while a rollout moves the service to a DynamoDB table, Pool Relays may still register with the old replicas. With `dynamodb` it is also `false` while the table cannot be reached, and for one lease after, since Pool Relays could not renew meanwhile; and with a Global Table, while a pool from another region is listed past its lease (see `--dynamodb-replication-grace-secs`). After a Redis error, a successful list is incomplete for one lease. In `karmada` and `mcs` modes, both the imported and registered pool lists must be complete. |
 
 ### `GET /routers`
 

@@ -59,7 +59,7 @@ nearest region. It goes elsewhere only when another pool has more than
 nearest such pool, or when that pool is full, choosing the nearest pool with any
 room. The session's pin moves with it. Pins expire after
 `--session-idle-secs` (default 1800) without a request, and are held in this
-process unless `--affinity-store dynamodb` shares them (see
+process unless a shared affinity store is configured (see
 [Session affinity storage](#session-affinity-storage)).
 
 `affinity` needs `--region`, matching the pool's region (the cluster name for
@@ -121,9 +121,8 @@ on the pool that could not take the request.
 
 `--affinity-store` decides where `affinity`'s session pins live. `memory`, the
 default, keeps them in this process: a restart or a second replica starts with
-none. `dynamodb` keeps them in a DynamoDB table, so replicas of this binary
-agree on a session's pool and a restart resumes where it left off. No other
-component reads or writes the table, and nothing else in Dynamo depends on it.
+none. `dynamodb` and `redis` share pins across replicas and preserve them through a
+frontend restart while the backing store retains the records.
 
 Affinity is advisory throughout. A lookup or write that fails, or that runs
 past `--affinity-timeout-ms` (default 20), leaves the request on the pool the
@@ -142,13 +141,29 @@ as concurrent tool calls, do not conflict with each other.
 
 Reads are cached in this process for `--affinity-cache-ttl-ms` (default 1000,
 0 to disable) across at most `--affinity-cache-entries` sessions (default
-100000), so a busy session reads the table about once per TTL rather than once
+100000), so a busy session reads the shared store about once per TTL rather than once
 per request. When another replica moves a session, this replica may keep
 routing it to the old pool until its cached entry ages out, which is at most
 the TTL. A stale entry never overwrites the newer binding: a write made from it
 loses its conditional write and is re-read.
 
-#### Table
+#### Redis
+
+Set `DYN_GLOBAL_AFFINITY_REDIS_URL` to a `redis://` or `rediss://` primary URL, including
+the ACL credentials and database number if needed. The frontend also accepts
+`--affinity-redis-url`. Add these flags to each frontend serving the deployment:
+
+```bash
+--router-policy affinity --affinity-store redis --affinity-scope production
+```
+
+Each replica shares the same Redis database, `--affinity-scope`, and `--affinity-policy`.
+Use a distinct scope for each deployment sharing the same database. Redis 6.2 or later
+atomically compares and updates revisions on the primary. A pin stops influencing
+routing after its idle deadline. Its revision remains available for one hour
+before Redis reclaims the key. Discovery and affinity can share a Redis 7.4+ database.
+
+#### DynamoDB table
 
 Provision the table yourself; the frontend never creates it. It needs a string
 partition key `itemHashKey`, a string sort key `sortKey`, and TTL enabled on

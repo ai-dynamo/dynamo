@@ -22,6 +22,7 @@ dynamo-global-view-receiver = { path = "../view-receiver" }
 dynamo-global-discovery-client = { workspace = true }
 dynamo-global-router = { workspace = true }
 dynamo-global-router-store-dynamodb = { workspace = true }
+dynamo-global-router-store-redis = { workspace = true }
 # For the PoolRelay protocol.
 dynamo-pool-relay = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }

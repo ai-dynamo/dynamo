@@ -8,10 +8,9 @@
 //!   the registrations PoolRelays send (`registrations`), or the
 //!   EndpointSlices that MCS imports, with the standard MCS labels (`mcs`)
 //!   or named the Karmada way (`karmada`), joined with registrations.
-//! - `--registration-storage`: where registrations are kept. Either in this
-//!   process (`memory`), so run one replica, or in a DynamoDB table that
-//!   every replica shares (`dynamodb`), in one region or, through a Global
-//!   Table, in several.
+//! - `--registration-storage`: keep registrations in this process (`memory`),
+//!   in a shared DynamoDB table (`dynamodb`), or in a shared Redis database
+//!   (`redis`).
 //!
 //! ```bash
 //! cargo run -p dynamo-global-discovery-service -- \
@@ -50,10 +49,11 @@ use dynamo_global_discovery_service::backends::kubernetes::{
     McsPoolDirectory, McsReplicaDirectory,
 };
 use dynamo_global_discovery_service::backends::memory::{MemoryPoolStore, StaticReplicaDirectory};
+use dynamo_global_discovery_service::backends::redis::RedisRegistrationStore;
 use dynamo_global_discovery_service::backends::registered::RegisteredPoolDirectory;
 use dynamo_global_discovery_service::backends::routers::RouterStore;
 use dynamo_global_discovery_service::pool_discovery::{
-    PoolDirectory, PoolRegistrar, RouterReplica, RouterReplicaId,
+    Directory, PoolDirectory, PoolRegistrar, RouterRegistrar, RouterReplica, RouterReplicaId,
 };
 use dynamo_global_discovery_service::service::{self, PoolDiscoveryBackend, Tls};
 use kube::Client;
@@ -88,6 +88,7 @@ const WITH_MCS: &str = "With --pool-discovery mcs or karmada";
 /// dynamodb` reads, with any `--pool-discovery` value: every value keeps
 /// registrations. Without that storage, such a flag fails at startup.
 const WITH_DYNAMODB: &str = "With --registration-storage dynamodb";
+const WITH_REDIS: &str = "With --registration-storage redis";
 
 #[derive(Debug, Parser)]
 #[command(about = "Serve Global Router pool discovery over HTTP")]
@@ -107,6 +108,18 @@ struct Args {
     /// Where registrations are kept.
     #[arg(long, value_enum, default_value_t = RegistrationStorage::Memory)]
     registration_storage: RegistrationStorage,
+    /// Redis primary URL (redis:// or rediss://).
+    #[arg(long, env = "DYN_GLOBAL_DISCOVERY_REDIS_URL", hide_env_values = true,
+        required_if_eq("registration_storage", "redis"), help_heading = WITH_REDIS)]
+    redis_url: Option<String>,
+    /// Namespace shared by discovery service replicas for this deployment.
+    #[arg(long, default_value = "default", value_parser = NonEmptyStringValueParser::new(),
+        help_heading = WITH_REDIS)]
+    redis_namespace: String,
+    /// How often discovery watches read Redis again.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..),
+        help_heading = WITH_REDIS)]
+    redis_poll_interval_secs: u64,
     /// How often a PoolRelay registers again.
     #[arg(long, default_value_t = 5)]
     heartbeat_interval_secs: u64,
@@ -286,6 +299,8 @@ enum RegistrationStorage {
     /// As with `memory`, lists are complete one lease after the service
     /// starts.
     Dynamodb,
+    /// In the Redis primary at `--redis-url`, shared by every replica.
+    Redis,
 }
 
 fn parse_router(value: &str) -> Result<RouterReplica, String> {
@@ -333,9 +348,7 @@ fn http_url(value: &str, example: &str) -> Result<Url, String> {
 }
 
 /// Parses the flags. A flag set under the `--help` heading of another
-/// `--pool-discovery` value fails, as clap's own errors do, and so does a
-/// flag under [`WITH_DYNAMODB`] without `--registration-storage dynamodb`. A
-/// flag left at its default is not refused.
+/// discovery mode or registration store fails. Defaults are accepted.
 fn parse_args<I, T>(args: I) -> Result<Args, clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -359,14 +372,19 @@ where
             })
             .map(|arg| arg.get_long().unwrap_or(arg.get_id().as_str()).to_owned())
     };
-    let conflict = if let Some(flag) = given(&|arg| arg.get_help_heading() == Some(refused)) {
-        Some(format!("--{flag} works only {}", refused.to_lowercase()))
-    } else if parsed.registration_storage != RegistrationStorage::Dynamodb {
-        given(&|arg| arg.get_help_heading() == Some(WITH_DYNAMODB))
-            .map(|flag| format!("--{flag} works only {}", WITH_DYNAMODB.to_lowercase()))
-    } else {
-        None
-    };
+    let conflict = [refused, WITH_DYNAMODB, WITH_REDIS]
+        .into_iter()
+        .filter(|heading| {
+            !matches!(
+                (*heading, parsed.registration_storage),
+                (WITH_DYNAMODB, RegistrationStorage::Dynamodb)
+                    | (WITH_REDIS, RegistrationStorage::Redis)
+            )
+        })
+        .find_map(|heading| {
+            given(&|arg| arg.get_help_heading() == Some(heading))
+                .map(|flag| format!("--{flag} works only {}", heading.to_lowercase()))
+        });
     if let Some(message) = conflict {
         return Err(command.error(ErrorKind::ArgumentConflict, message));
     }
@@ -374,6 +392,17 @@ where
         return Err(command.error(
             ErrorKind::ValueValidation,
             format!("check --heartbeat-interval-secs and --lease-duration-secs: {error}"),
+        ));
+    }
+    if parsed.registration_storage == RegistrationStorage::Redis
+        && parsed
+            .redis_poll_interval_secs
+            .saturating_add(parsed.heartbeat_interval_secs)
+            >= parsed.lease_duration_secs
+    {
+        return Err(command.error(
+            ErrorKind::ValueValidation,
+            "--redis-poll-interval-secs plus --heartbeat-interval-secs must be less than --lease-duration-secs",
         ));
     }
     // In every mode, lists come from polls of the DynamoDB table. A pool's
@@ -491,11 +520,18 @@ fn lease(args: &Args) -> Result<Lease> {
         .context("check --heartbeat-interval-secs and --lease-duration-secs")
 }
 
+trait RouterRegistrationStore: Directory<RouterReplica, RouterReplicaId> + RouterRegistrar {}
+impl<T: Directory<RouterReplica, RouterReplicaId> + RouterRegistrar> RouterRegistrationStore for T {}
+
 /// Where registrations go, as `--registration-storage` says.
 async fn registration_storage(
     args: &Args,
     lease: Lease,
-) -> Result<(Arc<PoolDirectory>, Arc<dyn PoolRegistrar>, Arc<RouterStore>)> {
+) -> Result<(
+    Arc<PoolDirectory>,
+    Arc<dyn PoolRegistrar>,
+    Arc<dyn RouterRegistrationStore>,
+)> {
     match args.registration_storage {
         RegistrationStorage::Memory => {
             let store = Arc::new(MemoryPoolStore::new(lease));
@@ -505,6 +541,17 @@ async fn registration_storage(
             let store = connect_dynamodb(lease, dynamodb_config(args)?).await?;
             let routers = Arc::new(store.router_store());
             Ok((store.clone(), store, routers))
+        }
+        RegistrationStorage::Redis => {
+            let store = Arc::new(RedisRegistrationStore::new(
+                args.redis_url
+                    .as_deref()
+                    .context("--redis-url is required")?,
+                &args.redis_namespace,
+                lease,
+                Duration::from_secs(args.redis_poll_interval_secs),
+            )?);
+            Ok((store.clone(), store.clone(), store))
         }
     }
 }
@@ -715,9 +762,8 @@ mod tests {
 
     #[test]
     fn every_flag_says_what_it_works_with() {
-        // The flags that work with every --pool-discovery value and either
-        // storage. Any other flag needs one of the three headings, which
-        // `parse_args` enforces.
+        // Flags shared by all discovery modes and registration stores.
+        // Other flags are grouped by mode or store and checked by parse_args.
         const EVERY_VALUE: &[&str] = &[
             "listen",
             "tls_cert_path",
@@ -732,7 +778,7 @@ mod tests {
             let id = arg.get_id().as_str();
             let headed = matches!(
                 arg.get_help_heading(),
-                Some(WITH_REGISTRATIONS | WITH_MCS | WITH_DYNAMODB)
+                Some(WITH_REGISTRATIONS | WITH_MCS | WITH_DYNAMODB | WITH_REDIS)
             );
             assert_ne!(
                 EVERY_VALUE.contains(&id),
@@ -820,6 +866,38 @@ mod tests {
         ];
         args.extend_from_slice(extra);
         args
+    }
+
+    #[test]
+    fn redis_requires_a_url_and_valid_poll_interval() {
+        assert!(parse_args(["gds", "--registration-storage=redis"]).is_err());
+        let args = parse_args([
+            "gds",
+            "--registration-storage=redis",
+            "--redis-url=redis://localhost",
+            "--redis-namespace=production",
+            "--router-discovery=registrations",
+        ])
+        .unwrap();
+        assert_eq!(args.registration_storage, RegistrationStorage::Redis);
+        assert_eq!(args.redis_namespace, "production");
+        assert_eq!(args.redis_poll_interval_secs, 1);
+        let error = parse_args(["gds", "--redis-url=redis://localhost"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        assert!(
+            error
+                .to_string()
+                .contains("--redis-url works only with --registration-storage redis")
+        );
+        assert!(
+            parse_args([
+                "gds",
+                "--registration-storage=redis",
+                "--redis-url=redis://localhost",
+                "--redis-poll-interval-secs=10",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
