@@ -91,6 +91,8 @@ impl SglangGenerateRequest {
     }
 
     /// Move the native request into its routed input and opaque worker envelope.
+    /// `stream` is the client's choice; the version-matched worker decides
+    /// whether the engine streams.
     pub fn into_worker_envelope(self, request_id: &str) -> (Vec<u32>, Map<String, Value>) {
         let mut envelope = self.passthrough;
         if let Some(salt) = self.cache_salt.filter(|salt| !salt.is_empty()) {
@@ -103,7 +105,7 @@ impl SglangGenerateRequest {
                 .unwrap_or(Value::Null),
         );
         envelope.insert("rid".to_string(), Value::String(request_id.to_string()));
-        envelope.insert("stream".to_string(), Value::Bool(true));
+        envelope.insert("stream".to_string(), Value::Bool(self.stream));
         (self.input_ids, envelope)
     }
 }
@@ -146,7 +148,7 @@ mod tests {
         let (input_ids, envelope) = request.into_worker_envelope("resolved-request");
         assert_eq!(input_ids, [1, 2, 3]);
         assert_eq!(envelope["rid"], "resolved-request");
-        assert_eq!(envelope["stream"], true);
+        assert_eq!(envelope["stream"], false);
         assert_eq!(envelope["session_id"], "session-1");
         assert_eq!(envelope["return_text_in_logprobs"], true);
         assert_eq!(envelope["token_ids_logprob"], serde_json::json!([17]));
@@ -157,6 +159,21 @@ mod tests {
         assert_eq!(envelope["future_top_level_field"]["opaque"], true);
         assert!(envelope.get("input_ids").is_none());
         assert!(envelope.get("priority").is_none());
+    }
+
+    #[test]
+    fn envelope_carries_the_client_stream_choice() {
+        for stream in [false, true] {
+            let request: SglangGenerateRequest = serde_json::from_value(serde_json::json!({
+                "input_ids": [1],
+                "stream": stream,
+                "return_flat_raw_output_top_logprobs": true
+            }))
+            .unwrap();
+            let (_, envelope) = request.into_worker_envelope("request");
+            assert_eq!(envelope["stream"], stream);
+            assert_eq!(envelope["return_flat_raw_output_top_logprobs"], true);
+        }
     }
 
     #[test]

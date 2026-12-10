@@ -22,6 +22,12 @@ DISAGG_PREFILL_CANCEL_ANYTIME_V1 = "disagg_prefill_cancel_anytime_v1"
 _PAYLOAD_KEY = "sglang_tito"
 _GENERATE_REQUEST_ADAPTER = TypeAdapter(GenerateReqInput)
 _MEDIA_FIELDS = ("image_data", "audio_data", "video_data")
+# SGLang sets these only on the finished response and rejects them with
+# stream=True (GenerateReqInput._validate_inputs).
+_FINISHED_ONLY_FLAGS = (
+    "return_flat_raw_output_top_logprobs",
+    "return_flat_raw_sampling_mask",
+)
 
 
 def new_sglang_request_id() -> str:
@@ -115,7 +121,11 @@ def build_native_generate_request(
         payload["cache_salt"] = salt
     payload["input_ids"] = input_ids
     payload["rid"] = request_id
-    payload["stream"] = True
+    # The frontend joins streamed chunks for unary clients, so the engine
+    # streams unless a unary request asks for a finished-only field.
+    payload["stream"] = payload.get("stream") is not False or not any(
+        payload.get(flag) for flag in _FINISHED_ONLY_FLAGS
+    )
     if priority is None:
         payload.pop("priority", None)
     else:

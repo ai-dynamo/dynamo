@@ -798,6 +798,26 @@ def test_engine_generate_preserves_native_fields_and_overrides_worker_state(
     }
 
 
+@pytest.mark.parametrize(
+    "payload,expected_stream",
+    [
+        ({}, True),
+        ({"stream": False}, True),
+        ({"stream": True, "return_flat_raw_output_top_logprobs": True}, True),
+        ({"stream": False, "return_flat_raw_output_top_logprobs": True}, False),
+        ({"stream": False, "return_flat_raw_sampling_mask": True}, False),
+        ({"return_flat_raw_output_top_logprobs": True}, True),
+    ],
+)
+def test_native_generate_streams_unless_unary_needs_finished_only_fields(
+    payload, expected_stream
+):
+    native = build_native_generate_request(
+        payload, input_ids=[1], request_id="request", priority=None
+    )
+    assert native.stream is expected_stream
+
+
 def test_native_generate_rejects_salt_without_engine_support(monkeypatch):
     monkeypatch.delitem(GenerateReqInput.__dataclass_fields__, "cache_salt")
     kwargs = {"input_ids": [1], "request_id": "request", "priority": None}
