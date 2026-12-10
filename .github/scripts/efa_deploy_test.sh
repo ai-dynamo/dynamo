@@ -24,9 +24,11 @@ k() {
 dgd_selector="nvidia.com/dynamo-graph-deployment-name=${DGD_NAME}"
 prepull_selector="app.kubernetes.io/name=${PREPULL_NAME}"
 
+# A failed lookup prints a line too, so that it never reads as nothing left.
 deployment_left() {
-    k get dynamographdeployment "${DGD_NAME}" --ignore-not-found -o name
-    k get pods -l "${dgd_selector}" -o name
+    k get dynamographdeployment "${DGD_NAME}" --ignore-not-found -o name ||
+        echo "lookup of ${DGD_NAME} failed"
+    k get pods -l "${dgd_selector}" -o name || echo "lookup of its pods failed"
 }
 
 cleanup() {
@@ -36,18 +38,20 @@ cleanup() {
         if ((SECONDS >= deadline)); then
             # A pod stuck in an image pull stays Terminating until the pull ends,
             # and keeps the next run from creating a deployment of the same name.
-            echo "::warning::${DGD_NAME} still has pods after 300s; force-deleting them"
+            echo "::warning::${DGD_NAME} is not gone after 300s; force-deleting its pods"
             k delete pods -l "${dgd_selector}" --grace-period=0 --force --ignore-not-found
             sleep 30
             break
         fi
         sleep 10
     done
+    # Pre-pull pods hold no GPU, and one still pulling stays Terminating until
+    # the pull ends, so do not wait for them; the next prepare removes them.
     k delete daemonset "${PREPULL_NAME}" --ignore-not-found --wait=true --timeout=60s
     local left
     left=$(deployment_left)
     if [ -n "${left}" ]; then
-        echo "::error::Could not remove ${DGD_NAME}: $(echo "${left}" | tr '\n' ' ')"
+        echo "::error::Cannot confirm that ${DGD_NAME} is gone: $(echo "${left}" | tr '\n' ' ')"
         return 1
     fi
 }

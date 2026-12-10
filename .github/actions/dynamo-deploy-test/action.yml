@@ -69,6 +69,10 @@ inputs:
     description: 'Clean up the single DGD named by the standard deployment fixture.'
     required: false
     default: 'true'
+  dump_cluster_state:
+    description: 'On failure, dump the namespace and default with kubectl cluster-info dump into the uploaded pod logs. Set false for a namespace shared with other workloads, whose pod logs and specs the dump would upload.'
+    required: false
+    default: 'true'
 
 runs:
   using: "composite"
@@ -200,7 +204,7 @@ runs:
           --log-cli-level=INFO
 
     - name: Dump cluster state on failure
-      if: failure()
+      if: failure() && inputs.dump_cluster_state == 'true'
       shell: bash
       env:
         NAMESPACE: ${{ inputs.namespace }}

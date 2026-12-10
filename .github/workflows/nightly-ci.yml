@@ -867,9 +867,10 @@ jobs:
   # framework keeps two workflow runs from deploying the same name at once, and
   # each job removes what an earlier run left before it starts.
   #
-  # SGLang runs after vLLM whatever vLLM concluded, so the two never hold GPUs on
-  # the shared cluster at the same time but a vLLM failure still leaves SGLang
-  # measured.
+  # Within a run, SGLang starts after vLLM whatever vLLM concluded, so the two do
+  # not hold GPUs at the same time and a vLLM failure still leaves SGLang
+  # measured. The lanes of two overlapping runs can overlap: their names differ,
+  # and one group for both would make GitHub cancel a waiting lane.
   efa-deploy-test-vllm:
     name: vLLM EFA Deploy Test
     needs: [compute-release-mode, resolve-source-sha, vllm-efa-build]
@@ -916,6 +917,7 @@ jobs:
 
       - name: Encode the kubeconfig for the test
         id: kubeconfig
+        shell: bash
         run: |
           KUBECONFIG_B64=$(base64 < "${KUBECONFIG}" | tr -d '\n')
           echo "::add-mask::${KUBECONFIG_B64}"
@@ -940,6 +942,9 @@ jobs:
           platform_arch: amd64
           # The test deletes its own deployment; the step below backs it up.
           cleanup_deployment: 'false'
+          # The test saves its own pods' manifests and logs. A cluster dump of the
+          # shared namespace would also upload other workloads' logs and specs.
+          dump_cluster_state: 'false'
 
       - name: Clean up
         if: ${{ always() && steps.prepare.outcome != 'skipped' }}
@@ -993,6 +998,7 @@ jobs:
 
       - name: Encode the kubeconfig for the test
         id: kubeconfig
+        shell: bash
         run: |
           KUBECONFIG_B64=$(base64 < "${KUBECONFIG}" | tr -d '\n')
           echo "::add-mask::${KUBECONFIG_B64}"
@@ -1015,6 +1021,7 @@ jobs:
           image: ${{ env.IMAGE }}
           platform_arch: amd64
           cleanup_deployment: 'false'
+          dump_cluster_state: 'false'
 
       - name: Clean up
         if: ${{ always() && steps.prepare.outcome != 'skipped' }}
