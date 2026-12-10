@@ -22,7 +22,7 @@
 //! field or an enum value that a later `async-openai` adds fails to compile
 //! there until the owned type has it.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use dynamo_error::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -372,8 +372,8 @@ impl NvImagesResponse {
 
     /// Serialize as JSON, taking ownership of large strings that need no escaping.
     /// The returned chunks precede the final buffer. A small response has only the final buffer.
-    pub fn into_json_parts(self) -> serde_json::Result<(Vec<Bytes>, Vec<u8>)> {
-        let mut out = Vec::with_capacity(self.json_capacity());
+    pub fn into_json_parts(self) -> serde_json::Result<(Vec<Bytes>, Bytes)> {
+        let mut out = BytesMut::with_capacity(self.json_capacity());
         let mut chunks = Vec::new();
         // Every field is named, so a field added to the struct fails to
         // compile here until it is written below, in declaration order.
@@ -388,15 +388,15 @@ impl NvImagesResponse {
             nvext,
         } = self;
         out.extend_from_slice(b"{\"created\":");
-        serde_json::to_writer(&mut out, &created)?;
+        serde_json::to_writer((&mut out).writer(), &created)?;
         out.extend_from_slice(b",\"data\":[");
         for (i, image) in data.into_iter().enumerate() {
             if i > 0 {
-                out.push(b',');
+                out.put_u8(b',');
             }
             image.write_json(&mut out, &mut chunks)?;
         }
-        out.push(b']');
+        out.put_u8(b']');
         write_json_field(&mut out, "background", &background)?;
         write_json_field(&mut out, "output_format", &output_format)?;
         write_json_field(&mut out, "size", &size)?;
@@ -405,8 +405,8 @@ impl NvImagesResponse {
         if let Some(nvext) = nvext {
             write_json_field(&mut out, "nvext", &nvext)?;
         }
-        out.push(b'}');
-        Ok((chunks, out))
+        out.put_u8(b'}');
+        Ok((chunks, out.freeze()))
     }
 
     /// Estimate the buffer size for JSON fields that will be copied.
@@ -434,52 +434,52 @@ impl NvImagesResponse {
 }
 
 impl ImageData {
-    fn write_json(self, out: &mut Vec<u8>, chunks: &mut Vec<Bytes>) -> serde_json::Result<()> {
+    fn write_json(self, out: &mut BytesMut, chunks: &mut Vec<Bytes>) -> serde_json::Result<()> {
         let Self {
             url,
             b64_json,
             revised_prompt,
         } = self;
-        out.push(b'{');
+        out.put_u8(b'{');
         if let Some(url) = url {
             out.extend_from_slice(b"\"url\":");
-            serde_json::to_writer(&mut *out, &url)?;
-            out.push(b',');
+            serde_json::to_writer((&mut *out).writer(), &url)?;
+            out.put_u8(b',');
         }
         if let Some(b64_json) = b64_json {
             out.extend_from_slice(b"\"b64_json\":");
             if needs_json_escape(b64_json.as_bytes()) {
-                out.reserve(b64_json.len());
-                serde_json::to_writer(&mut *out, &b64_json)?;
+                out.reserve(b64_json.len().saturating_add(8));
+                serde_json::to_writer((&mut *out).writer(), &b64_json)?;
             } else {
-                out.push(b'"');
+                out.put_u8(b'"');
                 if b64_json.len() >= MIN_INLINE_IMAGE_CHUNK_SIZE {
-                    chunks.push(Bytes::from(std::mem::take(out)));
+                    chunks.push(out.split().freeze());
                     chunks.push(Bytes::from(b64_json));
                 } else {
                     out.extend_from_slice(b64_json.as_bytes());
                 }
-                out.push(b'"');
+                out.put_u8(b'"');
             }
-            out.push(b',');
+            out.put_u8(b',');
         }
         out.extend_from_slice(b"\"revised_prompt\":");
-        serde_json::to_writer(&mut *out, &revised_prompt)?;
-        out.push(b'}');
+        serde_json::to_writer((&mut *out).writer(), &revised_prompt)?;
+        out.put_u8(b'}');
         Ok(())
     }
 }
 
 /// Writes `,"key":value` as serde_json does. `key` must need no escaping.
 fn write_json_field<T: Serialize>(
-    out: &mut Vec<u8>,
+    out: &mut BytesMut,
     key: &str,
     value: &T,
 ) -> serde_json::Result<()> {
     out.extend_from_slice(b",\"");
     out.extend_from_slice(key.as_bytes());
     out.extend_from_slice(b"\":");
-    serde_json::to_writer(out, value)
+    serde_json::to_writer(out.writer(), value)
 }
 
 /// Whether serde_json escapes any byte of `bytes`: `"`, `\`, or a control
@@ -1159,7 +1159,7 @@ mod tests {
             let (chunks, tail) = response.into_json_parts().unwrap();
             assert_eq!(chunks.len(), chunk_count);
             let mut body = chunks.concat();
-            body.extend(tail);
+            body.extend_from_slice(&tail);
             assert_eq!(body, expected);
         }
     }

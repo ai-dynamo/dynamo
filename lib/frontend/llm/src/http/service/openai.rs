@@ -6757,7 +6757,7 @@ async fn images_with_request(
     let mut response = if chunks.is_empty() {
         Response::new(Body::from(tail))
     } else {
-        chunks.push(Bytes::from(tail));
+        chunks.push(tail);
         let content_length = chunks.iter().map(Bytes::len).sum::<usize>();
         let body = Body::from_stream(stream::iter(
             chunks
