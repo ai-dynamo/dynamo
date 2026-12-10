@@ -664,6 +664,7 @@ mod tests {
                     request_context,
                     output,
                     Some(prefill_context.clone()),
+                    None,
                 )
                 .await
                 .expect_err("decode routing must refuse the unknown class");

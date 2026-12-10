@@ -7,7 +7,7 @@
 Prints the resolved image URI to stdout so it can be captured in shell scripts.
 
 Usage:
-    python resolve_base_image.py --framework vllm --cuda-version 13.0
+    python resolve_base_image.py --framework vllm --cuda-version 13.2
     python resolve_base_image.py --framework dynamo --target frontend
     python resolve_base_image.py --framework sglang --cuda-version 12.9
 """
@@ -37,7 +37,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--cuda-version",
-        help="CUDA version (e.g. 13.0, 13.4) — required for runtime targets",
+        help="CUDA version (e.g. 13.0, 13.2, 13.4) — required for runtime targets",
     )
     parser.add_argument(
         "--context-yaml",

@@ -47,8 +47,12 @@ fn catalog_format_owns_client_shape_and_reuses_native_exchange() {
             default_request_id: "public",
         })
         .unwrap();
-    let mut bound = (opened.bind)(&crate::generate_format::testkit::worker()).unwrap();
+    let mut bound = (opened.bind)(&crate::generate_format::testkit::worker_with(
+        &crate::generate_format::testkit::engine_info(),
+    ))
+    .unwrap();
     assert_eq!(bound.request.token_ids.as_slice(), &[1]);
+    assert!(bound.exchange.migration().is_ok());
     for (ids, finish) in [
         (json!([2]), Value::Null),
         (json!([3]), json!({"type":"length"})),
@@ -318,5 +322,66 @@ fn encoder_audio_preserves_native_token_order_for_audio_only_and_mixed_media() {
     for value in [json!([[first]]), json!("file:///tmp/sound.wav")] {
         body["audio_data"] = value;
         assert!(bind_native(&body, true).is_err());
+    }
+}
+
+/// A retry asks prefill only for what the client still needs.
+#[test]
+fn migration_refreshes_prefill_annotations() {
+    use dynamo_frontend_protocols::response_merge::{
+        PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION,
+    };
+    let format = SglangFormat::native();
+    let info = crate::generate_format::testkit::engine_info();
+    for (experts, expected) in [(false, &[][..]), (true, &[PREFILL_OUTPUT_ANNOTATION][..])] {
+        let body = json!({
+            "input_ids": [1, 2],
+            "sampling_params": {"max_new_tokens": 4},
+            "return_logprob": true,
+            "logprob_start_len": 0,
+            "return_routed_experts": experts,
+            "stream": true,
+        })
+        .to_string();
+        let opened = format
+            .open(ClientRequest {
+                body: body.as_bytes(),
+                headers: &HeaderMap::from_iter([(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )]),
+                default_request_id: "public",
+            })
+            .unwrap();
+        let mut bound =
+            (opened.bind)(&crate::generate_format::testkit::worker_with(&info)).unwrap();
+        let prefill = |request: &dynamo_frontend_protocols::worker::llm_backend::PreprocessedRequest| -> Vec<String> {
+            request
+                .annotations
+                .iter()
+                .filter(|a| {
+                    *a == PREFILL_OUTPUT_ANNOTATION || *a == PREFILL_OUTPUT_FIRST_ANNOTATION
+                })
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            prefill(&bound.request),
+            [PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION]
+        );
+        let output = crate::generate_format::inspect(
+            json!({"output_ids": [5], "meta_info": {
+                "input_token_logprobs": [[-0.5, 1, null], [-0.25, 2, null]],
+                "finish_reason": null,
+            }}),
+            false,
+        )
+        .unwrap()
+        .output;
+        bound.exchange.chunk(output, false, &mut |_| {}).unwrap();
+        bound.request.annotations.push("unrelated".into());
+        bound.exchange.migrate(1, &mut bound.request).unwrap();
+        assert_eq!(prefill(&bound.request), expected, "experts: {experts}");
+        assert!(bound.request.annotations.iter().any(|a| a == "unrelated"));
     }
 }

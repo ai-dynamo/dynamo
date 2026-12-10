@@ -33,7 +33,7 @@ impl std::fmt::Debug for ZmqDirectIngress {
 
 impl ZmqDirectIngress {
     /// The listener registry; `None` until the core attaches this ingress.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "http", feature = "peer-recovery"))]
     pub(crate) fn listeners(&self) -> Option<&Arc<WorkerRegistry>> {
         self.listeners.get()
     }
@@ -116,6 +116,8 @@ impl KvEventIngress for ZmqDirectIngress {
                     && previous.replay_endpoint == record.replay_endpoint
                     && previous.engine_owned_mm_identity.unwrap_or(false)
                         == record.engine_owned_mm_identity.unwrap_or(false)
+                    && previous.mm_request_cache_scope.unwrap_or(false)
+                        == record.mm_request_cache_scope.unwrap_or(false)
                     && previous.idempotent_stores.unwrap_or(false)
                         == record.idempotent_stores.unwrap_or(false)
                 {
@@ -153,6 +155,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     block_size,
                     record.replay_endpoint.clone(),
                     record.engine_owned_mm_identity.unwrap_or(false),
+                    record.mm_request_cache_scope.unwrap_or(false),
                     record.idempotent_stores.unwrap_or(false),
                 )
                 .await

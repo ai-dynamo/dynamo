@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Wire types of vLLM's fault-tolerance HTTP API (`/v1/fault_tolerance/*`,
-//! vLLM 0.34.0), plus the two OpenAI routes used to wake an idle engine.
+//! vLLM 0.34.0; vLLM's Rust front end serves the same with vllm#69913),
+//! plus the two OpenAI routes used to wake an idle engine.
 //!
 //! The readers are tolerant: unknown fields are ignored, and a status string
 //! this crate does not know is kept as [`EngineStatus::Unknown`], which the
@@ -371,5 +372,81 @@ mod tests {
             })
         );
         assert_eq!(Instruction::Retry.to_string(), "retry");
+    }
+
+    // The bodies below are vllm#69913's Rust front end at fbaf15596d, copied
+    // by hand: re-check them whenever #69913 moves (see `FrontEnd` in
+    // `tests/common/mod.rs`). The status entry is the engine's last status
+    // push, plus the front end's `ft_state`, `last_ft_request_id` and
+    // `ft_error` (`rust/src/engine-core-client/src/client/imp.rs:375-438,443-491`).
+
+    #[test]
+    fn reads_vllm_pr69913_status_bodies() {
+        // Before any push (`imp.rs:957-965`), copied from
+        // `rust/src/server/src/routes/tests.rs:17122-17126`.
+        let report = parse(json!({
+            "schema_version": 1,
+            "total_engines": 1,
+            "engines": [{"id": 0, "status": "healthy"}],
+        }))
+        .unwrap();
+        assert_eq!(report.id, Some(0));
+        assert!(report.is_settled_healthy());
+
+        // An unhealthy push (`routes/tests.rs:17015-17020`), then the order's
+        // `recovering` mark (`imp.rs:409-438`, checked at
+        // `routes/tests.rs:17212-17216`).
+        let report = parse(json!({
+            "schema_version": 1,
+            "total_engines": 1,
+            "engines": [{
+                "id": 0,
+                "status": "unhealthy",
+                "fault_info": "NCCL error",
+                "mask": [1, 0],
+                "ft_state": "recovering",
+                "last_ft_request_id": "ft-round-1",
+            }],
+        }))
+        .unwrap();
+        assert_eq!(report.status, EngineStatus::Unhealthy);
+        assert_eq!(report.ft_state, Some(FtState::Recovering));
+        assert_eq!(report.last_ft_request_id.as_deref(), Some("ft-round-1"));
+        assert_eq!(report.ft_error, None);
+
+        // A failed round after a `dead` push, copied from
+        // `routes/tests.rs:17309-17319`.
+        let report = parse(json!({
+            "schema_version": 1,
+            "total_engines": 1,
+            "engines": [{
+                "id": 0,
+                "status": "dead",
+                "ft_state": "failed",
+                "last_ft_request_id": "ft-round-fail",
+                "ft_error": "recovery timed out",
+            }],
+        }))
+        .unwrap();
+        assert_eq!(report.status, EngineStatus::Dead);
+        assert_eq!(report.ft_state, Some(FtState::Failed));
+        assert_eq!(report.ft_error.as_deref(), Some("recovery timed out"));
+
+        // A failure without a reason is recorded as `"ft_error": null`
+        // (`imp.rs:478-484`).
+        let report = parse(json!({
+            "schema_version": 1,
+            "total_engines": 1,
+            "engines": [{
+                "id": 3,
+                "status": "unhealthy",
+                "ft_state": "failed",
+                "last_ft_request_id": "w-e1-r1-0000abcd",
+                "ft_error": null,
+            }],
+        }))
+        .unwrap();
+        assert_eq!(report.ft_state, Some(FtState::Failed));
+        assert_eq!(report.ft_error, None);
     }
 }
