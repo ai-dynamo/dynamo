@@ -47,6 +47,46 @@ model; every policy then rotates across the pool's frontends.
 | `round-robin` (default) | Each pool in turn. |
 | `least-in-flight` | The pool with the fewest of this process's requests in flight. |
 | `affinity` | The session's pool, nearest region first, moving only for a pool with much more room. |
+| `consistent-hash` | Highest-Random-Weight (HRW) pool for the session, `prompt_cache_key`, or adaptive prompt prefix, with bounded-load spillover. |
+
+### Consistent hashing (`--router-policy consistent-hash`)
+
+`consistent-hash` provides approximate KV-aware routing without tokenizing the
+prompt or consulting an external affinity store. Candidate pools are ranked by
+Highest-Random-Weight (HRW / Rendezvous) hashing on the request's routing key:
+
+1. An explicit session header (`x-dynamo-session-id`, or coding-agent session
+   headers), tenant-scoped by `authorization`.
+2. OpenAI's `prompt_cache_key` field in the request body, tenant-scoped.
+3. An **adaptive prefix hash** over canonical prompt-bearing JSON fields
+   (`system`, `instructions`, `messages`, `input`, `prompt`), stripping array
+   brackets and insignificant whitespace so Turn 1 is an exact prefix of Turn 2.
+
+Adaptive prefix hashing starts at chunk `0` (`--consistent-hash-chunk-bytes`,
+default `4096`). When a terminal prefix attracts more than a fair share of a
+model's recency-weighted traffic (exponential decay with
+`--consistent-hash-half-life-secs`, default `30`), the selector probes
+subsequent requests up to `--consistent-hash-max-depth` (default `16`, covering
+64 KB) to find the earliest divergent chunk (skipping multi-chunk shared system
+prompts) and commits the branch point only when child reuse meets
+`--consistent-hash-min-reuse-rate` (default `0.20`). Hot documents followed by
+unique one-off turns fail the reuse guard and stay pinned instead of spraying
+across the fleet. Pass `--consistent-hash-disable-adaptive` to hash only the
+leading chunk.
+
+Spillover walks the HRW ranking deterministically: when PoolRelay occupancy is
+available, a key stays on its primary HRW pool while occupancy is below
+`--consistent-hash-bounded-load` (default `0.80`) and otherwise spills to the
+next HRW pool (preferring `--region` when set, then the nearest remote region by
+RTT). Without PoolRelay signals, it falls back to bounded-load spillover on
+local in-flight counts (`--consistent-hash-in-flight-factor`, default `1.25`).
+
+```bash
+cargo run -p dynamo-global-frontend -- --port 8000 \
+  --router-policy consistent-hash --region ohio \
+  --pool ohio/dynamo/blue=Qwen/Qwen3-0.6B@http://127.0.0.1:8001 \
+  --pool ohio/dynamo/green=Qwen/Qwen3-0.6B@http://127.0.0.1:8002
+```
 
 `affinity` keeps each session's turns on one pool, so the pool's KV cache for
 the session is reused. It compares pools by how full they are against their own

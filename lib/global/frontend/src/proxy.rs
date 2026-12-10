@@ -19,9 +19,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
+use dynamo_frontend_protocols::nvext::session_affinity_from_headers;
 use dynamo_global_router::affinity::tenant_id;
 use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, RoutingRequest, SelectionCoreSelector,
+    extract_prompt_fields,
 };
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
@@ -264,19 +266,40 @@ async fn forward(
             .get(header::AUTHORIZATION)
             .and_then(|credential| credential.to_str().ok()),
     );
-    let request = RoutingRequest::new(&model)
-        .with_session(session.as_ref().and_then(|session| session.to_str().ok()))
+    // Only scan the request body for prefix / cache-key fields when the active
+    // selector actually uses them, keeping zero extra work on other policies.
+    let uses_prefix_key = matches!(&proxy.selector, Selector::Pool(s) if s.uses_prefix_key());
+    let agent_session = (uses_prefix_key && session.is_none())
+        .then(|| session_affinity_from_headers(&headers))
+        .flatten();
+    // O(1) refcount clone so `prompt_fields` can borrow slices without copying
+    // the body while the last attempt still moves `body` into reqwest.
+    let prefix_body = uses_prefix_key.then(|| body.clone());
+    let prompt_fields = prefix_body.as_deref().map(extract_prompt_fields);
+    let session_str = session
+        .as_ref()
+        .and_then(|session| session.to_str().ok())
+        .or_else(|| agent_session.as_ref().map(|id| id.as_str()));
+    let mut request = RoutingRequest::new(&model)
+        .with_session(session_str)
         .with_tenant(&tenant);
+    if let Some(fields) = &prompt_fields {
+        request = request
+            .with_prompt_cache_key(fields.prompt_cache_key.as_deref())
+            .with_prefix((!fields.prefix.is_empty()).then_some(fields.prefix));
+    }
     let mut failovers = 0;
     // The previous attempt's failure, passed through if no other pool is
     // chosen.
     let mut failed = None;
     let (pool, upstream, in_flight) = loop {
-        // A retry is selected without the session, so that a failover does
-        // not move the session to the pool it falls back to, and as a retry,
-        // so that it does not take round robin's turn.
+        // A retry is selected without the session for pin-mutating selectors so
+        // that a failover does not move the session to the pool it falls back
+        // to, and as a retry so that it does not take round robin's turn or
+        // double-count adaptive prefix statistics.
         let request = match failed {
             None => request,
+            Some(_) if uses_prefix_key => request.with_retry(true),
             Some(_) => request.with_session(None).with_retry(true),
         };
         let selecting = Instant::now();

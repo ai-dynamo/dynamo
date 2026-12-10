@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::Pool;
 use crate::affinity::ANONYMOUS_TENANT;
+use crate::consistent_hash::PromptPrefix;
 use crate::load::InFlightTracker;
 
 /// What a selector may know about a request. Routing inputs such as the
@@ -23,6 +24,12 @@ pub struct RoutingRequest<'a> {
     pub model: &'a str,
     /// The session the request belongs to, from `X-Dynamo-Session-ID`.
     pub session: Option<&'a str>,
+    /// Explicit cache-affinity key, such as OpenAI's `prompt_cache_key`.
+    pub prompt_cache_key: Option<&'a str>,
+    /// Canonical prompt-bearing byte slices extracted from the request body,
+    /// populated only when the active selector opts in via
+    /// [`PoolSelector::uses_prefix_key`].
+    pub prefix: Option<PromptPrefix<'a>>,
     /// An opaque identifier for the caller's credential (see
     /// [`affinity::tenant_id`](crate::affinity::tenant_id)), so that two
     /// tenants reusing one session ID are kept apart. Never the credential
@@ -38,6 +45,8 @@ impl<'a> RoutingRequest<'a> {
         Self {
             model,
             session: None,
+            prompt_cache_key: None,
+            prefix: None,
             tenant: ANONYMOUS_TENANT,
             retry: false,
         }
@@ -45,6 +54,16 @@ impl<'a> RoutingRequest<'a> {
 
     pub fn with_session(mut self, session: Option<&'a str>) -> Self {
         self.session = session;
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, prompt_cache_key: Option<&'a str>) -> Self {
+        self.prompt_cache_key = prompt_cache_key;
+        self
+    }
+
+    pub fn with_prefix(mut self, prefix: Option<PromptPrefix<'a>>) -> Self {
+        self.prefix = prefix;
         self
     }
 
@@ -78,6 +97,13 @@ pub struct PoolTarget<'a> {
 /// round robin and least in flight, return without awaiting.
 #[async_trait]
 pub trait PoolSelector: Send + Sync {
+    /// Whether this selector inspects `prompt_cache_key` or prompt prefix
+    /// bytes from the request body. When `false`, the frontend skips scanning
+    /// the request payload beyond `"model"`.
+    fn uses_prefix_key(&self) -> bool {
+        false
+    }
+
     /// `candidates` are the pools serving the request's model. `None` means
     /// none of them can take the request.
     async fn select<'a>(
