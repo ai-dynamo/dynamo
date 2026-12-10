@@ -5,9 +5,7 @@
 
 import asyncio
 import os
-import re
 import warnings
-from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -26,7 +24,6 @@ from tensorrt_llm.llmapi.llm import SamplingParams
 from dynamo.trtllm.args import Config, parse_args
 from dynamo.trtllm.constants import DisaggregationMode, Modality
 from dynamo.trtllm.publisher import KvEventPublicationMode
-from dynamo.trtllm.tests.conftest import make_cli_args_fixture
 from dynamo.trtllm.utils.trtllm_utils import deep_update, warn_override_collisions
 from dynamo.trtllm.workers.llm_worker import (
     _cache_transceiver_runtime,
@@ -35,14 +32,6 @@ from dynamo.trtllm.workers.llm_worker import (
     _resolve_streaming_kv_events_config,
     _strip_postprocess_workers,
     init_llm_worker,
-)
-
-# Get path relative to this test file
-REPO_ROOT = Path(__file__).resolve().parents[5]
-TEST_DIR = REPO_ROOT / "tests"
-# Now construct the full path to the shared test fixture
-JINJA_TEMPLATE_PATH = str(
-    REPO_ROOT / "tests" / "serve" / "fixtures" / "custom_template.jinja"
 )
 
 pytestmark = [
@@ -54,11 +43,6 @@ pytestmark = [
 
 # Intentionally unprofiled: these import-heavy, zero-VRAM tests run in the
 # sequential GPU stage so TensorRT-LLM initialization is shared.
-
-
-# Create TRTLLM-specific CLI args fixture
-# This will use monkeypatch to write to argv
-mock_trtllm_cli = make_cli_args_fixture("dynamo.trtllm")
 
 
 def test_populate_kv_cache_capacity_publishes_engine_values():
@@ -101,46 +85,20 @@ def test_populate_kv_cache_capacity_rejects_invalid_values():
         _populate_kv_cache_capacity(runtime_config, engine, 32)
 
 
-def test_custom_jinja_template_invalid_path(mock_trtllm_cli):
-    """Test that invalid file path raises FileNotFoundError."""
-    invalid_path = "/nonexistent/path/to/template.jinja"
-    mock_trtllm_cli(
-        "--model", "Qwen/Qwen3-0.6B", "--custom-jinja-template", invalid_path
-    )
+def test_custom_jinja_template_validation_and_env_expansion(monkeypatch, tmp_path):
+    template = tmp_path / "custom_template.jinja"
+    template.write_text("{{ messages }}")
+    monkeypatch.setenv("JINJA_DIR", str(tmp_path))
 
+    config = parse_args(["--custom-jinja-template", "$JINJA_DIR/custom_template.jinja"])
+    assert config.custom_jinja_template == str(template)
+
+    missing = str(tmp_path / "missing.jinja")
     with pytest.raises(
         FileNotFoundError,
-        match=re.escape(f"Custom Jinja template file not found: {invalid_path}"),
+        match="Custom Jinja template file not found",
     ):
-        parse_args()  # Reads from argv set by fixture
-
-
-def test_custom_jinja_template_valid_path(mock_trtllm_cli):
-    """Test that valid absolute path is stored correctly."""
-    mock_trtllm_cli(model="Qwen/Qwen3-0.6B", custom_jinja_template=JINJA_TEMPLATE_PATH)
-    config = parse_args()
-
-    assert config.custom_jinja_template == JINJA_TEMPLATE_PATH, (
-        f"Expected custom_jinja_template value to be {JINJA_TEMPLATE_PATH}, "
-        f"got {config.custom_jinja_template}"
-    )
-
-
-def test_custom_jinja_template_env_var_expansion(monkeypatch, mock_trtllm_cli):
-    """Test that environment variables in paths are expanded by Python code."""
-    jinja_dir = str(TEST_DIR / "serve" / "fixtures")
-    monkeypatch.setenv("JINJA_DIR", jinja_dir)
-
-    cli_path = "$JINJA_DIR/custom_template.jinja"
-    mock_trtllm_cli(model="Qwen/Qwen3-0.6B", custom_jinja_template=cli_path)
-
-    config = parse_args()
-
-    assert "$JINJA_DIR" not in config.custom_jinja_template
-    assert config.custom_jinja_template == JINJA_TEMPLATE_PATH, (
-        f"Expected custom_jinja_template value to be {JINJA_TEMPLATE_PATH}, "
-        f"got {config.custom_jinja_template}"
-    )
+        parse_args(["--custom-jinja-template", missing])
 
 
 # ---- Tests for trtllm/args.py (Config, parse_args) ----
@@ -205,8 +163,11 @@ def test_deprecated_publish_events_flag_alias_maps_to_both_controls(
     monkeypatch.delenv("DYN_TRTLLM_PUBLISH_KV_EVENTS", raising=False)
     monkeypatch.delenv("DYN_TRTLLM_PUBLISH_METRICS", raising=False)
     monkeypatch.delenv("DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS", raising=False)
-    with caplog.at_level("WARNING"), pytest.warns(
-        DeprecationWarning, match="--publish-events-and-metrics is deprecated"
+    with (
+        caplog.at_level("WARNING"),
+        pytest.warns(
+            DeprecationWarning, match="--publish-events-and-metrics is deprecated"
+        ),
     ):
         config = parse_args(["--publish-events-and-metrics"])
     assert config.publish_kv_events is True
@@ -229,8 +190,12 @@ def test_deprecated_publish_events_env_alias_maps_to_both_controls(monkeypatch, 
     monkeypatch.delenv("DYN_TRTLLM_PUBLISH_KV_EVENTS", raising=False)
     monkeypatch.delenv("DYN_TRTLLM_PUBLISH_METRICS", raising=False)
     monkeypatch.setenv("DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS", "true")
-    with caplog.at_level("WARNING"), pytest.warns(
-        DeprecationWarning, match="DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS is deprecated"
+    with (
+        caplog.at_level("WARNING"),
+        pytest.warns(
+            DeprecationWarning,
+            match="DYN_TRTLLM_PUBLISH_EVENTS_AND_METRICS is deprecated",
+        ),
     ):
         config = parse_args([])
     assert config.publish_kv_events is True

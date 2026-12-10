@@ -189,86 +189,102 @@ class TestInitAndResolve:
         assert handler._input_name == "TEXT_B"
         assert handler._output_name == "probs_a"
 
-    def test_override_rejects_required_unselected_string_input(self) -> None:
-        # The handler sends only the selected input, so a required
-        # TEXT_A would fail every request even under an override.
-        with pytest.raises(ValueError, match=r"required input\(s\) \['TEXT_A'\]"):
-            _make_handler(
-                inputs=[
-                    ("TEXT_A", TritonModelConfigPb.DataType.TYPE_STRING),
-                    ("TEXT_B", TritonModelConfigPb.DataType.TYPE_STRING),
-                ],
-                classify_input_name="TEXT_B",
-            )
-
-    def test_required_extra_input_rejected(self) -> None:
+    @pytest.mark.parametrize(
+        ("handler_kwargs", "expected_substrings"),
+        [
+            pytest.param(
+                {
+                    "inputs": [
+                        ("TEXT_A", TritonModelConfigPb.DataType.TYPE_STRING),
+                        ("TEXT_B", TritonModelConfigPb.DataType.TYPE_STRING),
+                    ],
+                    "classify_input_name": "TEXT_B",
+                },
+                ["required input(s) ['TEXT_A']"],
+                id="required_unselected_string_input",
+            ),
+            pytest.param(
+                {
+                    "inputs": [
+                        ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING),
+                        ("IDS", TritonModelConfigPb.DataType.TYPE_INT32),
+                    ]
+                },
+                ["['IDS']", "STRING input 'TEXT'", "/v1/classify path"],
+                id="required_extra_input",
+            ),
+            pytest.param(
+                {
+                    "inputs": [
+                        ("A", TritonModelConfigPb.DataType.TYPE_STRING),
+                        ("B", TritonModelConfigPb.DataType.TYPE_STRING),
+                    ]
+                },
+                ["TYPE_STRING input tensor"],
+                id="ambiguous_bytes_input",
+            ),
+            pytest.param(
+                {"inputs": [("tokens", TritonModelConfigPb.DataType.TYPE_INT64)]},
+                ["TYPE_STRING input tensor"],
+                id="no_bytes_input",
+            ),
+            pytest.param(
+                {
+                    "outputs": [
+                        ("probs", TritonModelConfigPb.DataType.TYPE_FP32),
+                        ("scores", TritonModelConfigPb.DataType.TYPE_FP32),
+                    ]
+                },
+                ["TYPE_FP32 output tensor"],
+                id="ambiguous_fp32_output",
+            ),
+            pytest.param(
+                {"outputs": [("classes", TritonModelConfigPb.DataType.TYPE_INT32)]},
+                ["TYPE_FP32 output tensor"],
+                id="no_fp32_output",
+            ),
+            pytest.param(
+                {"classify_input_name": "MISSING"},
+                ["no TYPE_STRING input named 'MISSING'"],
+                id="explicit_input_unknown",
+            ),
+            pytest.param(
+                {
+                    "inputs": [
+                        ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING),
+                        ("tokens", TritonModelConfigPb.DataType.TYPE_INT64),
+                    ],
+                    "classify_input_name": "tokens",
+                },
+                ["no TYPE_STRING input named 'tokens'"],
+                id="explicit_input_wrong_dtype",
+            ),
+            pytest.param(
+                {"classify_output_name": "MISSING"},
+                ["no TYPE_FP32 output named 'MISSING'"],
+                id="explicit_output_unknown",
+            ),
+            pytest.param(
+                {
+                    "outputs": [
+                        ("probs", TritonModelConfigPb.DataType.TYPE_FP32),
+                        ("classes", TritonModelConfigPb.DataType.TYPE_INT32),
+                    ],
+                    "classify_output_name": "classes",
+                },
+                ["no TYPE_FP32 output named 'classes'"],
+                id="explicit_output_wrong_dtype",
+            ),
+        ],
+    )
+    def test_invalid_tensor_selection_raises(
+        self, handler_kwargs: dict[str, Any], expected_substrings: list[str]
+    ) -> None:
         with pytest.raises(ValueError) as excinfo:
-            _make_handler(
-                inputs=[
-                    ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING),
-                    ("IDS", TritonModelConfigPb.DataType.TYPE_INT32),
-                ]
-            )
+            _make_handler(**handler_kwargs)
         message = str(excinfo.value)
-        assert "['IDS']" in message
-        assert "STRING input 'TEXT'" in message
-        assert "/v1/classify path" in message
-
-    def test_ambiguous_bytes_input_without_override_fails(self) -> None:
-        with pytest.raises(ValueError, match="TYPE_STRING input tensor"):
-            _make_handler(
-                inputs=[
-                    ("A", TritonModelConfigPb.DataType.TYPE_STRING),
-                    ("B", TritonModelConfigPb.DataType.TYPE_STRING),
-                ]
-            )
-
-    def test_no_bytes_input_fails(self) -> None:
-        with pytest.raises(ValueError, match="TYPE_STRING input tensor"):
-            _make_handler(inputs=[("tokens", TritonModelConfigPb.DataType.TYPE_INT64)])
-
-    def test_ambiguous_fp32_output_without_override_fails(self) -> None:
-        with pytest.raises(ValueError, match="TYPE_FP32 output tensor"):
-            _make_handler(
-                outputs=[
-                    ("probs", TritonModelConfigPb.DataType.TYPE_FP32),
-                    ("scores", TritonModelConfigPb.DataType.TYPE_FP32),
-                ]
-            )
-
-    def test_no_fp32_output_fails(self) -> None:
-        with pytest.raises(ValueError, match="TYPE_FP32 output tensor"):
-            _make_handler(
-                outputs=[("classes", TritonModelConfigPb.DataType.TYPE_INT32)]
-            )
-
-    def test_explicit_input_name_unknown_raises(self) -> None:
-        with pytest.raises(ValueError, match="no TYPE_STRING input named 'MISSING'"):
-            _make_handler(classify_input_name="MISSING")
-
-    def test_explicit_input_name_wrong_dtype_raises(self) -> None:
-        with pytest.raises(ValueError, match="no TYPE_STRING input named 'tokens'"):
-            _make_handler(
-                inputs=[
-                    ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING),
-                    ("tokens", TritonModelConfigPb.DataType.TYPE_INT64),
-                ],
-                classify_input_name="tokens",
-            )
-
-    def test_explicit_output_name_unknown_raises(self) -> None:
-        with pytest.raises(ValueError, match="no TYPE_FP32 output named 'MISSING'"):
-            _make_handler(classify_output_name="MISSING")
-
-    def test_explicit_output_name_wrong_dtype_raises(self) -> None:
-        with pytest.raises(ValueError, match="no TYPE_FP32 output named 'classes'"):
-            _make_handler(
-                outputs=[
-                    ("probs", TritonModelConfigPb.DataType.TYPE_FP32),
-                    ("classes", TritonModelConfigPb.DataType.TYPE_INT32),
-                ],
-                classify_output_name="classes",
-            )
+        for substring in expected_substrings:
+            assert substring in message
 
     def test_batched_reads_parsed_proto_not_runtime_config(self) -> None:
         # Regression: the disk-fallback path in main.py._read_model_config
@@ -291,12 +307,16 @@ class TestInitAndResolve:
         )
         assert handler._batched is True
 
-    def _config_with_input_dims(
-        self, dims: list[int]
-    ) -> "TritonModelConfigPb.ModelConfig":
-        """Build a classify-shaped ModelConfig with explicit STRING input
-        dims so dims-validation tests can probe shapes the shared fixture
-        does not expose."""
+    @pytest.mark.parametrize(
+        ("dims", "expected_match"),
+        [
+            ([1, 1], r"dims=\[1, 1\]"),
+            ([2], r"dims=\[2\]"),
+        ],
+    )
+    def test_invalid_string_input_dims_rejected(
+        self, dims: list[int], expected_match: str
+    ) -> None:
         config = TritonModelConfigPb.ModelConfig(
             name="mock-classifier", max_batch_size=8
         )
@@ -306,28 +326,11 @@ class TestInitAndResolve:
         config.output.add(
             name="probs", data_type=TritonModelConfigPb.DataType.TYPE_FP32, dims=[-1]
         )
-        return config
-
-    def test_rank_2_string_input_dims_rejected(self) -> None:
-        # Model declares dims=[1, 1], so Triton expects request shape
-        # [N, 1, 1]. The handler always sends [N, 1], so every request
-        # would fail. Reject at startup.
-        with pytest.raises(ValueError, match=r"dims=\[1, 1\]"):
+        with pytest.raises(ValueError, match=expected_match):
             ClassifyWorkerHandler(
                 server=MagicMock(),
                 model=_MockModel([]),
-                triton_model_config=self._config_with_input_dims([1, 1]),
-            )
-
-    def test_multi_string_per_item_dims_rejected(self) -> None:
-        # dims=[2] means two strings per request item; the OpenAI classify
-        # request only carries one string per item, so this layout cannot
-        # be served.
-        with pytest.raises(ValueError, match=r"dims=\[2\]"):
-            ClassifyWorkerHandler(
-                server=MagicMock(),
-                model=_MockModel([]),
-                triton_model_config=self._config_with_input_dims([2]),
+                triton_model_config=config,
             )
 
 

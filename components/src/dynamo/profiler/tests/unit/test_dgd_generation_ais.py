@@ -80,18 +80,99 @@ def _dgdr(
     )
 
 
+_RAPID_PLANNER = PlannerConfig(
+    enable_throughput_scaling=True,
+    enable_load_scaling=False,
+    optimization_target="sla",
+    pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Rapid,
+)
+_THOROUGH_PLANNER = PlannerConfig(
+    enable_throughput_scaling=True,
+    enable_load_scaling=False,
+    optimization_target="sla",
+    pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Thorough,
+)
+_LOAD_ONLY_RAPID_PLANNER = PlannerConfig(
+    enable_throughput_scaling=False,
+    enable_load_scaling=True,
+    pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Rapid,
+)
+_DEFAULT_PICK = PickedParallelConfig(tp=1, dp=8, moe_tp=1, moe_ep=8)
+
+
 class TestBuildAICInterpolationSpec:
-    def _rapid_planner(self) -> PlannerConfig:
-        return PlannerConfig(
-            enable_throughput_scaling=True,
-            enable_load_scaling=False,
-            optimization_target="sla",
-            pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Rapid,
-        )
-
-    def test_rapid_planner_produces_spec(self):
-        dgdr = _dgdr(planner=self._rapid_planner())
-        pick = PickedParallelConfig(tp=1, dp=8, moe_tp=1, moe_ep=8)
+    @pytest.mark.parametrize(
+        ("dgdr_kwargs", "pick", "resolved_backend", "expect_spec"),
+        [
+            pytest.param(
+                {"planner": _RAPID_PLANNER},
+                _DEFAULT_PICK,
+                "trtllm",
+                True,
+                id="rapid_planner_produces_spec",
+            ),
+            pytest.param(
+                {"planner": _THOROUGH_PLANNER},
+                _DEFAULT_PICK,
+                "trtllm",
+                False,
+                id="thorough_planner_returns_none",
+            ),
+            pytest.param(
+                {"planner": _LOAD_ONLY_RAPID_PLANNER},
+                PickedParallelConfig(tp=1),
+                "trtllm",
+                False,
+                id="throughput_disabled_returns_none",
+            ),
+            pytest.param(
+                {"planner": _RAPID_PLANNER},
+                None,
+                "trtllm",
+                False,
+                id="missing_picks_returns_none",
+            ),
+            pytest.param(
+                {"planner": _RAPID_PLANNER},
+                PickedParallelConfig(tp=1),
+                "mocker",
+                False,
+                id="unsupported_backend_returns_none",
+            ),
+            pytest.param(
+                {"planner": None},
+                PickedParallelConfig(tp=1),
+                "trtllm",
+                False,
+                id="no_planner_returns_none",
+            ),
+            pytest.param(
+                {"planner": _LOAD_ONLY_RAPID_PLANNER, "mocker_enabled": True},
+                _DEFAULT_PICK,
+                "trtllm",
+                True,
+                id="mocker_rapid_without_throughput_scaling_produces_spec",
+            ),
+            pytest.param(
+                {"mocker_enabled": True},
+                _DEFAULT_PICK,
+                "trtllm",
+                True,
+                id="mocker_only_rapid_produces_spec",
+            ),
+            pytest.param(
+                {"mocker_enabled": True, "search_strategy": "thorough"},
+                _DEFAULT_PICK,
+                "trtllm",
+                False,
+                id="mocker_only_thorough_returns_none",
+            ),
+        ],
+    )
+    def test_build_aic_interpolation_spec(
+        self, dgdr_kwargs, pick, resolved_backend, expect_spec
+    ):
+        dgdr = _dgdr(**dgdr_kwargs)
         spec = build_aic_interpolation_spec(
             dgdr,
             best_prefill_pick=pick,
@@ -99,177 +180,20 @@ class TestBuildAICInterpolationSpec:
             isl=3000,
             osl=300,
             sweep_max_context_length=8192,
-            resolved_backend="trtllm",
+            resolved_backend=resolved_backend,
             system="h200_sxm",
             prefill_interpolation_granularity=16,
             decode_interpolation_granularity=6,
         )
-        assert isinstance(spec, AICInterpolationSpec)
-        assert spec.hf_id == "Qwen/Qwen3-32B"
-        assert spec.backend == "trtllm"
-        assert spec.system == "h200_sxm"
-        assert spec.prefill_pick == pick
-        assert spec.decode_pick == pick
-
-    def test_thorough_planner_returns_none(self):
-        planner = PlannerConfig(
-            enable_throughput_scaling=True,
-            enable_load_scaling=False,
-            optimization_target="sla",
-            pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Thorough,
-        )
-        dgdr = _dgdr(planner=planner)
-        pick = PickedParallelConfig(tp=1, dp=8, moe_ep=8)
-        got = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=3000,
-            osl=300,
-            sweep_max_context_length=8192,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=16,
-            decode_interpolation_granularity=6,
-        )
-        assert got is None
-
-    def test_throughput_disabled_returns_none(self):
-        planner = PlannerConfig(
-            enable_throughput_scaling=False,
-            enable_load_scaling=True,
-            pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Rapid,
-        )
-        dgdr = _dgdr(planner=planner)
-        pick = PickedParallelConfig(tp=1)
-        got = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-        assert got is None
-
-    def test_missing_picks_returns_none(self):
-        dgdr = _dgdr(planner=self._rapid_planner())
-        got = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=None,
-            best_decode_pick=None,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-        assert got is None
-
-    def test_unsupported_backend_returns_none(self):
-        dgdr = _dgdr(planner=self._rapid_planner())
-        pick = PickedParallelConfig(tp=1)
-        got = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="mocker",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-        assert got is None
-
-    def test_no_planner_returns_none(self):
-        dgdr = _dgdr(planner=None)
-        pick = PickedParallelConfig(tp=1)
-        got = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-        assert got is None
-
-    def test_mocker_rapid_without_throughput_scaling_produces_spec(self):
-        """Mocker-only consumer still gets an AIC spec so --ais-* flags can be
-        injected on its worker args."""
-        planner = PlannerConfig(
-            enable_throughput_scaling=False,
-            enable_load_scaling=True,
-            pre_deployment_sweeping_mode=PlannerPreDeploymentSweepMode.Rapid,
-        )
-        dgdr = _dgdr(planner=planner, mocker_enabled=True)
-        pick = PickedParallelConfig(tp=1, dp=8, moe_ep=8)
-        spec = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-        assert isinstance(spec, AICInterpolationSpec)
-        assert spec.backend == "trtllm"
-
-    def test_mocker_only_rapid_produces_spec(self):
-        """Mocker-only rapid requests use the DGDR search strategy."""
-        dgdr = _dgdr(mocker_enabled=True)
-        pick = PickedParallelConfig(tp=1, dp=8, moe_ep=8)
-
-        spec = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-
-        assert isinstance(spec, AICInterpolationSpec)
-
-    def test_mocker_only_thorough_returns_none(self):
-        """Mocker-only thorough requests consume generated NPZ data."""
-        dgdr = _dgdr(mocker_enabled=True, search_strategy="thorough")
-        pick = PickedParallelConfig(tp=1, dp=8, moe_ep=8)
-
-        spec = build_aic_interpolation_spec(
-            dgdr,
-            best_prefill_pick=pick,
-            best_decode_pick=pick,
-            isl=1000,
-            osl=100,
-            sweep_max_context_length=4096,
-            resolved_backend="trtllm",
-            system="h200_sxm",
-            prefill_interpolation_granularity=8,
-            decode_interpolation_granularity=4,
-        )
-
-        assert spec is None
+        if expect_spec:
+            assert isinstance(spec, AICInterpolationSpec)
+            assert spec.hf_id == "Qwen/Qwen3-32B"
+            assert spec.backend == resolved_backend
+            assert spec.system == "h200_sxm"
+            assert spec.prefill_pick == pick
+            assert spec.decode_pick == pick
+        else:
+            assert spec is None
 
 
 class TestInjectMockerAicArgs:
@@ -841,8 +765,7 @@ _TEMPLATE = "/missing/template.yaml"
 _DATASET_PROFILE = {"root": "/not-mounted-yet/dataset", "manifest": "profile.json"}
 _COMPLETE = {"model": "Qwen/Qwen3-32B", "system": "h200_sxm", "backend": "vllm"}
 _EVERY_FIELD = (
-    "model, system, backend, tp, pp, attention_dp, moe_tp_size, moe_ep_size "
-    "and cp_size"
+    "model, system, backend, tp, pp, attention_dp, moe_tp_size, moe_ep_size and cp_size"
 )
 
 

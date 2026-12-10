@@ -105,6 +105,22 @@ def test_kv_state_endpoint_supports_cli_and_env(monkeypatch):
     assert "DYN_KV_STATE_ENDPOINT" in help_text
 
 
+def test_custom_jinja_template_supports_cli_and_env(monkeypatch, tmp_path):
+    template = str(tmp_path / "custom_template.jinja")
+    monkeypatch.delenv("DYN_CUSTOM_JINJA_TEMPLATE", raising=False)
+    default_config, help_text = _parse_runtime_args([])
+
+    monkeypatch.setenv("DYN_CUSTOM_JINJA_TEMPLATE", "/env/template.jinja")
+    env_config, _ = _parse_runtime_args([])
+    cli_config, _ = _parse_runtime_args(["--custom-jinja-template", template])
+
+    assert default_config.custom_jinja_template is None
+    assert env_config.custom_jinja_template == "/env/template.jinja"
+    assert cli_config.custom_jinja_template == template
+    assert "--custom-jinja-template" in help_text
+    assert "DYN_CUSTOM_JINJA_TEMPLATE" in help_text
+
+
 def test_response_plane_defaults_to_unset_and_accepts_quic(monkeypatch):
     # setenv records the original value, so teardown also undoes the "velo"
     # that validate() exports below instead of leaking it into later tests.

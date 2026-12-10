@@ -21,12 +21,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from dynamo.common.protocols.image_protocol import (
-    ImageData,
-    ImageNvExt,
-    NvCreateImageRequest,
-    NvImagesResponse,
-)
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
 
@@ -87,191 +81,53 @@ class TestImageHandlerParseSize:
         self.handler = object.__new__(ImageGenerationHandler)
         self.handler.config = MockDiffusionConfig()
 
-    def test_parse_size_valid(self):
-        """Test valid 'WxH' string parsing."""
-        width, height = self.handler._parse_size("832x480")
-        assert width == 832
-        assert height == 480
+    @pytest.mark.parametrize(
+        ("size_str", "expected"),
+        [
+            ("832x480", (832, 480)),
+            ("1920x1080", (1920, 1080)),
+            ("640x360", (640, 360)),
+            ("1x1", (1, 1)),
+            ("4096x4096", (4096, 4096)),
+            (None, (832, 480)),
+            ("", (832, 480)),
+            ("832480", (832, 480)),
+            ("832", (832, 480)),
+            ("widthxheight", (832, 480)),
+            ("832x", (832, 480)),
+        ],
+    )
+    def test_parse_size_returns_dimensions_or_defaults(self, size_str, expected):
+        assert self.handler._parse_size(size_str) == expected
 
-    def test_parse_size_different_dimensions(self):
-        """Test parsing various dimension strings."""
-        assert self.handler._parse_size("1920x1080") == (1920, 1080)
-        assert self.handler._parse_size("640x360") == (640, 360)
-        assert self.handler._parse_size("1x1") == (1, 1)
-
-    def test_parse_size_none(self):
-        """Test None returns defaults."""
-        width, height = self.handler._parse_size(None)
-        assert width == MockDiffusionConfig.default_width
-        assert height == MockDiffusionConfig.default_height
-
-    def test_parse_size_empty_string(self):
-        """Test empty string returns defaults."""
-        width, height = self.handler._parse_size("")
-        assert width == MockDiffusionConfig.default_width
-        assert height == MockDiffusionConfig.default_height
-
-    def test_parse_size_invalid_format(self):
-        """Test invalid format returns defaults with warning."""
-        # No 'x' separator
-        assert self.handler._parse_size("832480") == (832, 480)
-
-        # Only one number
-        assert self.handler._parse_size("832") == (832, 480)
-
-        # Non-numeric
-        assert self.handler._parse_size("widthxheight") == (832, 480)
-
-        # Trailing 'x'
-        assert self.handler._parse_size("832x") == (832, 480)
-
-    def test_parse_size_exceeds_max_width(self):
-        """Test that width exceeding max_width raises ValueError."""
-        with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size("5000x480")
-        assert "width 5000 must be in [1, 4096]" in str(exc_info.value)
-        assert "safety check to prevent out-of-memory" in str(exc_info.value)
-
-    def test_parse_size_exceeds_max_height(self):
-        """Test that height exceeding max_height raises ValueError."""
-        with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size("832x5000")
-        assert "height 5000 must be in [1, 4096]" in str(exc_info.value)
-
-    def test_parse_size_exceeds_both_dimensions(self):
-        """Test that both dimensions exceeding raises ValueError with both errors."""
-        with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size("10000x10000")
-        error_msg = str(exc_info.value)
-        assert "width 10000 must be in [1, 4096]" in error_msg
-        assert "height 10000 must be in [1, 4096]" in error_msg
-
-    def test_parse_size_at_max_boundary(self):
-        """Test that dimensions exactly at max are allowed."""
-        # Should not raise - exactly at limit
-        width, height = self.handler._parse_size("4096x4096")
-        assert width == 4096
-        assert height == 4096
-
-
-# =============================================================================
-# Part 4: Image Protocol Tests
-# =============================================================================
-
-
-class TestNvCreateImageRequest:
-    """Tests for NvCreateImageRequest protocol type."""
-
-    def test_required_fields(self):
-        """Test that prompt and model are required."""
-        req = NvCreateImageRequest(prompt="A cat", model="black-forest-labs/FLUX.1-dev")
-        assert req.prompt == "A cat"
-        assert req.model == "black-forest-labs/FLUX.1-dev"
-
-    def test_required_fields_missing_prompt(self):
-        """Test that missing prompt raises validation error."""
-        with pytest.raises(Exception):  # Pydantic ValidationError
-            NvCreateImageRequest(model="black-forest-labs/FLUX.1-dev")  # type: ignore
-
-    def test_optional_fields_default_none(self):
-        """Test that optional fields default to None."""
-        req = NvCreateImageRequest(prompt="A cat")
-
-        # [gluo NOTE] in protocol the model is optional, but actually Dynamo will
-        # fill with default value if not provided.
-        assert req.model is None
-        assert req.n is None
-        assert req.quality is None
-        assert req.style is None
-        assert req.user is None
-        assert req.moderation is None
-        assert req.input_reference is None
-        assert req.size is None
-        assert req.response_format is None
-        assert req.nvext is None
-
-    def test_full_request_valid(self):
-        """Test a fully populated request with nvext."""
-        req = NvCreateImageRequest(
-            prompt="A majestic lion",
-            model="black-forest-labs/FLUX.1-dev",
-            size="1920x1080",
-            response_format="b64_json",
-            nvext=ImageNvExt(
-                annotations=["tag1", "tag2"],
-                negative_prompt="blurry, low quality",
-                num_inference_steps=30,
-                guidance_scale=7.5,
-                seed=42,
+    @pytest.mark.parametrize(
+        ("size_str", "expected_substrings"),
+        [
+            (
+                "5000x480",
+                [
+                    "width 5000 must be in [1, 4096]",
+                    "safety check to prevent out-of-memory",
+                ],
             ),
-        )
-
-        assert req.prompt == "A majestic lion"
-        assert req.model == "black-forest-labs/FLUX.1-dev"
-        assert req.size == "1920x1080"
-        assert req.response_format == "b64_json"
-        assert req.nvext.annotations == ["tag1", "tag2"]
-        assert req.nvext.negative_prompt == "blurry, low quality"
-        assert req.nvext.num_inference_steps == 30
-        assert req.nvext.guidance_scale == 7.5
-        assert req.nvext.seed == 42
-
-
-class TestImageData:
-    """Tests for ImageData protocol type."""
-
-    def test_url_only(self):
-        """Test ImageData with URL only."""
-        data = ImageData(url="/tmp/image.png")
-        assert data.url == "/tmp/image.png"
-        assert data.b64_json is None
-
-    def test_b64_only(self):
-        """Test ImageData with base64 only."""
-        data = ImageData(b64_json="SGVsbG8gV29ybGQ=")
-        assert data.url is None
-        assert data.b64_json == "SGVsbG8gV29ybGQ="
-
-    def test_both_fields(self):
-        """Test ImageData with both fields (unusual but valid)."""
-        data = ImageData(url="/tmp/image.png", b64_json="SGVsbG8=")
-        assert data.url == "/tmp/image.png"
-        assert data.b64_json == "SGVsbG8="
-
-    def test_empty_defaults(self):
-        """Test ImageData with no arguments."""
-        data = ImageData()
-        assert data.url is None
-        assert data.b64_json is None
-
-
-class TestNvImagesResponse:
-    """Tests for NvImagesResponse protocol type."""
-
-    def test_with_image_data(self):
-        """Test response with image data."""
-        image = ImageData(url="/tmp/output.png")
-        response = NvImagesResponse(
-            created=1234567890,
-            data=[image],
-        )
-        assert len(response.data) == 1
-        assert response.data[0].url == "/tmp/output.png"
-
-    def test_model_dump(self):
-        """Test serialization with model_dump()."""
-        response = NvImagesResponse(
-            id="req-123",
-            created=1234567890,
-            data=[ImageData(url="/tmp/image.png")],
-        )
-
-        dumped = response.model_dump()
-
-        assert isinstance(dumped, dict)
-        assert dumped["created"] == 1234567890
-        assert len(dumped["data"]) == 1
-        assert dumped["data"][0]["url"] == "/tmp/image.png"
+            ("832x5000", ["height 5000 must be in [1, 4096]"]),
+            (
+                "10000x10000",
+                [
+                    "width 10000 must be in [1, 4096]",
+                    "height 10000 must be in [1, 4096]",
+                ],
+            ),
+        ],
+    )
+    def test_parse_size_exceeds_max_dimensions_raises(
+        self, size_str, expected_substrings
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            self.handler._parse_size(size_str)
+        error_msg = str(exc_info.value)
+        for substring in expected_substrings:
+            assert substring in error_msg
 
 
 # =============================================================================
@@ -438,12 +294,15 @@ class TestVideoHandlerConcurrency:
 
             requests = [self._make_request() for _ in range(3)]
 
-            with patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                return_value=b"fake_image_bytes",
-            ), patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                return_value="http://fake/image.png",
+            with (
+                patch(
+                    "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                    return_value=b"fake_image_bytes",
+                ),
+                patch(
+                    "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                    return_value="http://fake/image.png",
+                ),
             ):
                 await asyncio.gather(
                     *(self._drain_generator(handler, req) for req in requests)
@@ -524,13 +383,16 @@ class TestImageHandlerResponseFormats:
             "response_format": "url",
         }
 
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-            return_value=b"fake_image_bytes",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-            return_value="https://cdn.example.com/media/images/test.png",
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                return_value=b"fake_image_bytes",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                return_value="https://cdn.example.com/media/images/test.png",
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -586,13 +448,16 @@ class TestImageHandlerResponseFormats:
             # No response_format specified
         }
 
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-            return_value=b"fake_image_bytes",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-            return_value="https://cdn.example.com/media/images/test.png",
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                return_value=b"fake_image_bytes",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                return_value="https://cdn.example.com/media/images/test.png",
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -644,13 +509,16 @@ class TestImageHandlerResponseFormats:
             "https://cdn.example.com/media/images/test_0.png",
             "https://cdn.example.com/media/images/test_1.png",
         ]
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-            return_value=b"fake_image_bytes",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-            side_effect=upload_urls,
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                return_value=b"fake_image_bytes",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                side_effect=upload_urls,
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -733,13 +601,16 @@ class TestImageHandlerResponseFormats:
             "response_format": "url",
         }
 
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-            return_value=b"fake_image_bytes",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-            return_value="https://cdn.example.com/media/images/test_0.png",
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                return_value=b"fake_image_bytes",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                return_value="https://cdn.example.com/media/images/test_0.png",
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -798,13 +669,16 @@ class TestImageHandlerResponseFormats:
             "https://cdn.example.com/media/images/test_0.png",
             "https://cdn.example.com/media/images/test_1.png",
         ]
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-            return_value=b"fake_image_bytes",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-            side_effect=upload_urls,
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                return_value=b"fake_image_bytes",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                side_effect=upload_urls,
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)

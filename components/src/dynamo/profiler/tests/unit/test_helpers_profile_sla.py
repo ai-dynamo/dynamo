@@ -171,8 +171,6 @@ def test_aic_support_check_without_pvc_uses_dgdr_model() -> None:
 
 
 class TestExtractProfilerParams:
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_basic_ttft_itl(self):
         """Returns correct values when ttft/itl SLA is used."""
         dgdr = _make_dgdr()
@@ -202,8 +200,6 @@ class TestExtractProfilerParams:
         assert strategy == SearchStrategy.RAPID
         assert picking == "default"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_e2e_latency_sets_both_targets(self):
         """Both ttft and tpot equal e2eLatency when it is set."""
         dgdr = _make_dgdr(sla=SLASpec(ttft=None, itl=None, e2eLatency=35000.0))
@@ -212,25 +208,23 @@ class TestExtractProfilerParams:
         assert ttft == 35000.0
         assert tpot == 35000.0
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_request_rate_yields_load_match_picking(self):
         """requestRate present in workload → picking_mode == 'load_match'."""
         dgdr = _make_dgdr(workload=WorkloadSpec(isl=4000, osl=1000, requestRate=5.0))
         _, _, _, _, _, _, _, _, _, _, picking = _extract_profiler_params(dgdr)
         assert picking == "load_match"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_backend_lowercased(self):
-        """backend value is always lower-cased."""
-        dgdr = _make_dgdr(backend="trtllm")
-        _, backend, _, _, _, _, _, _, _, _, _ = _extract_profiler_params(dgdr)
+    def test_gpu_sku_lowercased(self):
+        """gpuSku value is lower-cased even when constructed in uppercase."""
+        dgdr = _make_dgdr(
+            hardware=HardwareSpec.model_construct(
+                gpuSku="H200_SXM", totalGpus=8, numGpusPerNode=8
+            )
+        )
+        _, backend, system, _, _, _, _, _, _, _, _ = _extract_profiler_params(dgdr)
         assert backend == "trtllm"
-        assert backend == backend.lower()
+        assert system == "h200_sxm"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_thorough_strategy_extracted(self):
         """searchStrategy: thorough is correctly reflected in the returned tuple."""
         dgdr = _make_dgdr(searchStrategy="thorough")
@@ -244,110 +238,64 @@ class TestExtractProfilerParams:
 
 
 class TestValidDgdrSpec:
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_thorough_auto_backend_raises(self):
-        """THOROUGH + 'auto' backend is rejected."""
-        dgdr = _make_dgdr(searchStrategy="thorough", backend="auto")
-        with pytest.raises(ValueError, match="does not support 'auto' backend"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_thorough_concrete_backend_passes(self):
-        """THOROUGH + concrete backend is fine."""
-        dgdr = _make_dgdr(searchStrategy="thorough", backend="trtllm")
-        valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_rapid_auto_backend_passes(self):
-        """RAPID allows 'auto' backend."""
-        dgdr = _make_dgdr(backend="auto")
-        valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_missing_image_raises(self):
-        """image is required."""
-        dgdr = _make_dgdr(image="")
-        with pytest.raises(ValueError, match="image.*required"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_missing_hardware_raises(self):
-        """hardware is required."""
-        dgdr = _make_dgdr(hardware=None)
-        with pytest.raises(ValueError, match="hardware.*required"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_missing_gpu_sku_raises(self):
-        """hardware.gpuSku is required."""
-        dgdr = _make_dgdr(hardware=HardwareSpec(gpuSku=None, numGpusPerNode=8))
-        with pytest.raises(ValueError, match="gpuSku.*required"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_zero_gpus_per_node_raises(self):
-        """hardware.numGpusPerNode must be positive."""
-        dgdr = _make_dgdr(hardware=HardwareSpec(gpuSku="h200_sxm", numGpusPerNode=0))
-        with pytest.raises(ValueError, match="numGpusPerNode.*positive"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_none_workload_gets_default(self):
-        """None workload is populated with a default WorkloadSpec."""
-        dgdr = _make_dgdr(workload=None)
+    @pytest.mark.parametrize(
+        ("overrides", "expect_e2e_cleared"),
+        [
+            ({"searchStrategy": "thorough", "backend": "trtllm"}, False),
+            ({"backend": "auto"}, False),
+            ({"workload": None}, False),
+            ({"sla": None}, False),
+            (
+                {"sla": SLASpec(ttft=None, itl=None, e2eLatency=35000.0)},
+                True,
+            ),
+        ],
+    )
+    def test_valid_dgdr_spec_passes(self, overrides, expect_e2e_cleared):
+        dgdr = _make_dgdr(**overrides)
         valid_dgdr_spec(dgdr)
         assert dgdr.workload is not None
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_none_sla_gets_default(self):
-        """None sla is populated with a default SLASpec."""
-        dgdr = _make_dgdr(sla=None)
-        valid_dgdr_spec(dgdr)
         assert dgdr.sla is not None
+        if expect_e2e_cleared:
+            assert dgdr.sla.ttft is None
+            assert dgdr.sla.itl is None
+            assert dgdr.sla.e2eLatency == 35000.0
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_both_concurrency_and_rate_raises(self):
-        """concurrency and requestRate are mutually exclusive."""
-        dgdr = _make_dgdr(
-            workload=WorkloadSpec(isl=4000, osl=1000, concurrency=10, requestRate=5.0)
-        )
-        with pytest.raises(ValueError, match="concurrency.*requestRate"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_negative_sla_ttft_raises(self):
-        """Negative SLA ttft must be rejected."""
-        dgdr = _make_dgdr(sla=SLASpec(ttft=-1.0, itl=30.0))
-        with pytest.raises(ValueError, match="ttft.*positive"):
-            valid_dgdr_spec(dgdr)
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_e2e_latency_clears_ttft_itl(self):
-        """e2eLatency takes precedence and nulls out ttft/itl."""
-        dgdr = _make_dgdr(sla=SLASpec(ttft=None, itl=None, e2eLatency=35000.0))
-        valid_dgdr_spec(dgdr)
-        assert dgdr.sla.ttft is None
-        assert dgdr.sla.itl is None
-        assert dgdr.sla.e2eLatency == 35000.0
-
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
-    def test_missing_ttft_and_itl_and_e2e_raises(self):
-        """At least ttft+itl or e2eLatency must be provided."""
-        dgdr = _make_dgdr(sla=SLASpec(ttft=None, itl=None, e2eLatency=None))
-        with pytest.raises(ValueError, match="ttft.*itl.*e2eLatency"):
+    @pytest.mark.parametrize(
+        ("build_overrides", "match"),
+        [
+            (
+                lambda: {"searchStrategy": "thorough", "backend": "auto"},
+                "does not support 'auto' backend",
+            ),
+            (lambda: {"image": ""}, "image.*required"),
+            (lambda: {"hardware": None}, "hardware.*required"),
+            (
+                lambda: {"hardware": HardwareSpec(gpuSku=None, numGpusPerNode=8)},
+                "gpuSku.*required",
+            ),
+            (
+                lambda: {"hardware": HardwareSpec(gpuSku="h200_sxm", numGpusPerNode=0)},
+                "numGpusPerNode.*positive",
+            ),
+            (
+                lambda: {
+                    "workload": WorkloadSpec(
+                        isl=4000, osl=1000, concurrency=10, requestRate=5.0
+                    )
+                },
+                "concurrency.*requestRate",
+            ),
+            (lambda: {"sla": SLASpec(ttft=-1.0, itl=30.0)}, "ttft.*positive"),
+            (
+                lambda: {"sla": SLASpec(ttft=None, itl=None, e2eLatency=None)},
+                "ttft.*itl.*e2eLatency",
+            ),
+        ],
+    )
+    def test_invalid_dgdr_spec_raises(self, build_overrides, match):
+        with pytest.raises(ValueError, match=match):
+            dgdr = _make_dgdr(**build_overrides())
             valid_dgdr_spec(dgdr)
 
 
@@ -357,15 +305,11 @@ class TestValidDgdrSpec:
 
 
 class TestValidateDgdrDynamoFeatures:
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_no_features_passes(self):
         """No features → no error."""
         dgdr = _make_dgdr()
         validate_dgdr_dynamo_features(dgdr, aic_supported=False)
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_planner_throughput_scaling_aic_unsupported_rapid_sweep_passes(
         self, caplog
     ):
@@ -384,8 +328,6 @@ class TestValidateDgdrDynamoFeatures:
         assert "AIC does not support" in caplog.text
         assert "AIC core fallback" in caplog.text
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_planner_throughput_scaling_aic_supported_passes(self):
         """Throughput scaling + rapid sweep + AIC supported is fine."""
         planner = _make_planner(
@@ -398,8 +340,6 @@ class TestValidateDgdrDynamoFeatures:
             == PlannerPreDeploymentSweepMode.Rapid
         )
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_planner_load_scaling_only_aic_unsupported_passes(self):
         """Load scaling only (no throughput scaling) + AIC unsupported passes."""
         planner = _make_planner(
@@ -415,8 +355,6 @@ class TestValidateDgdrDynamoFeatures:
             == PlannerPreDeploymentSweepMode.Rapid
         )
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_enabled_sweep_none_raises(self):
         """Mocker enabled + sweep mode None_ is rejected."""
         dgdr = _make_dgdr(
@@ -432,8 +370,6 @@ class TestValidateDgdrDynamoFeatures:
         with pytest.raises(ValueError, match="cannot be 'none'.*mocker"):
             validate_dgdr_dynamo_features(dgdr, aic_supported=True)
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_enabled_sweep_rapid_passes(self):
         """Mocker enabled + sweep mode Rapid is fine."""
         dgdr = _make_dgdr(
@@ -455,8 +391,6 @@ class TestValidateDgdrDynamoFeatures:
 
 
 class TestWriteFinalOutput:
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_normal_config_writes_file_and_returns_true(self, tmp_path):
         ops = _make_ops(tmp_path)
         os.makedirs(ops.output_dir, exist_ok=True)
@@ -469,8 +403,6 @@ class TestWriteFinalOutput:
         assert out.exists()
         assert yaml.safe_load(out.read_text()) == final_config
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_list_config_writes_multi_doc_yaml(self, tmp_path):
         ops = _make_ops(tmp_path)
         os.makedirs(ops.output_dir, exist_ok=True)
@@ -483,8 +415,6 @@ class TestWriteFinalOutput:
         docs = list(yaml.safe_load_all(out.read_text()))
         assert len(docs) == 2
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_none_config_not_dry_run_returns_false(self, tmp_path):
         ops = _make_ops(tmp_path, dry_run=False)
         os.makedirs(ops.output_dir, exist_ok=True)
@@ -493,8 +423,6 @@ class TestWriteFinalOutput:
 
         assert result is False
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_none_config_dry_run_writes_empty_yaml_and_returns_true(self, tmp_path):
         ops = _make_ops(tmp_path, dry_run=True)
         os.makedirs(ops.output_dir, exist_ok=True)
@@ -515,8 +443,6 @@ _DGD_GEN = "dynamo.profiler.utils.dgd_generation"
 
 
 class TestAssembleFinalConfig:
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_no_planner_no_mocker_returns_dgd_config_unchanged(self, tmp_path):
         dgdr = _make_dgdr()
         ops = _make_ops(tmp_path)
@@ -532,8 +458,6 @@ class TestAssembleFinalConfig:
 
         assert result is dgd_config
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_final_trtllm_config_enables_chunked_prefill(self, tmp_path):
         dgdr = _make_dgdr()
         ops = _make_ops(tmp_path)
@@ -567,8 +491,6 @@ class TestAssembleFinalConfig:
         idx = args.index("--trtllm.enable_chunked_prefill")
         assert args[idx + 1] == "true"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_none_dgd_config_passes_through_as_none(self, tmp_path):
         dgdr = _make_dgdr()
         ops = _make_ops(tmp_path)
@@ -583,8 +505,6 @@ class TestAssembleFinalConfig:
 
         assert result is None
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_sets_router_mode_env(self, tmp_path):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=True)))
         ops = _make_ops(tmp_path)
@@ -611,8 +531,6 @@ class TestAssembleFinalConfig:
         assert "args" not in container
         assert "command" not in container
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_disabled_kv_router_preserves_frontend_args(self, tmp_path):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=False)))
         ops = _make_ops(tmp_path)
@@ -644,8 +562,6 @@ class TestAssembleFinalConfig:
         assert container["args"] == ["--custom-arg"]
         assert "env" not in container
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_preserves_existing_frontend_args(self, tmp_path):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=True)))
         dgd_config = {
@@ -675,8 +591,6 @@ class TestAssembleFinalConfig:
         assert container["args"] == ["--http-port", "9000"]
         assert container["env"] == [{"name": "DYN_ROUTER_MODE", "value": "kv"}]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_handles_command_form_frontend(self, tmp_path):
         """A frontend produced by ``_update_frontend_cli`` puts the module
         entrypoint in ``command`` and model flags in ``args``. Setting the env
@@ -728,8 +642,6 @@ class TestAssembleFinalConfig:
         ]
         assert container["env"] == [{"name": "DYN_ROUTER_MODE", "value": "kv"}]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_replaces_existing_router_mode_env(self, tmp_path):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=True)))
         dgd_config = {
@@ -769,8 +681,6 @@ class TestAssembleFinalConfig:
             {"name": "DYN_ROUTER_MODE", "value": "kv"},
         ]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_skips_missing_frontend(self, tmp_path, caplog):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=True)))
         dgd_config = {"spec": {"components": [{"name": "decode", "type": "worker"}]}}
@@ -781,8 +691,6 @@ class TestAssembleFinalConfig:
         assert result is dgd_config
         assert "has no frontend component" in caplog.text
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_skips_frontend_without_main_container(self, tmp_path, caplog):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=True)))
         frontend = {
@@ -799,8 +707,6 @@ class TestAssembleFinalConfig:
         assert frontend["podTemplate"]["spec"]["containers"] == [{"name": "sidecar"}]
         assert "has no main container" in caplog.text
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_kv_router_configures_every_frontend(self, tmp_path):
         dgdr = _make_dgdr(features=FeaturesSpec(kvRouter=KVRouterSpec(enabled=True)))
         frontends = [
@@ -820,8 +726,6 @@ class TestAssembleFinalConfig:
                 {"name": "DYN_ROUTER_MODE", "value": "kv"}
             ]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_planner_enables_scaling_adapter_on_worker_components(self, tmp_path):
         """Planner-generated workers should be scaled through DGDSA."""
         dgdr = _make_dgdr(features=FeaturesSpec(planner=_make_planner()))
@@ -860,8 +764,6 @@ class TestAssembleFinalConfig:
         assert components["prefill"]["scalingAdapter"] == {"enabled": True}
         assert "scalingAdapter" not in components["Frontend"]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_enable_planner_worker_scaling_adapters_updates_existing_config(self):
         dgd_config = {
             "spec": {
@@ -887,8 +789,6 @@ class TestAssembleFinalConfig:
         }
         assert "scalingAdapter" not in components["Planner"]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     @pytest.mark.parametrize(
         ("mode", "enabled_services", "disabled_services"),
         [
@@ -923,8 +823,6 @@ class TestAssembleFinalConfig:
             assert "scalingAdapter" not in services[service_name]
         assert "scalingAdapter" not in services["Frontend"]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_enable_planner_worker_scaling_adapters_uses_component_name_fallback(self):
         dgd_config = {
             "spec": {
@@ -948,8 +846,6 @@ class TestAssembleFinalConfig:
         assert "scalingAdapter" not in components["decode"]
         assert components["decode"]["type"] == "worker"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_enable_planner_worker_scaling_adapters_handles_agg_worker(self):
         dgd_config = {
             "spec": {
@@ -972,8 +868,6 @@ class TestAssembleFinalConfig:
         assert components["TRTLLMWorker"]["type"] == "decode"
         assert "scalingAdapter" not in components["Frontend"]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_enable_planner_worker_scaling_adapters_skips_advisory_mode(self):
         dgd_config = {
             "spec": {
@@ -993,8 +887,6 @@ class TestAssembleFinalConfig:
             for component in dgd_config["spec"]["components"]
         )
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_rapid_planner_no_mocker_skips_profile_cm(self, tmp_path):
         """Rapid + planner + no mocker: the profile-data ConfigMap is NOT emitted.
 
@@ -1029,8 +921,6 @@ class TestAssembleFinalConfig:
         mock_profile.assert_not_called()
         assert result == [planner_cm, dgd_config]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_thorough_planner_no_mocker_returns_config_with_both_cms(self, tmp_path):
         """Thorough + planner + no mocker: both planner_cm and profile_cm are emitted."""
         dgdr = _make_dgdr(
@@ -1069,8 +959,6 @@ class TestAssembleFinalConfig:
         mock_profile.assert_called_once()
         assert result == [planner_cm, profile_cm, dgd_config]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_plus_planner_rapid_skips_profile_cm(self, tmp_path):
         """Mocker + planner + rapid: mocker base is created first, then planner
         layered. The profile-data ConfigMap is NOT emitted because the mocker
@@ -1114,8 +1002,6 @@ class TestAssembleFinalConfig:
         assert mock_planner.call_args.args[1] is mocker_base
         assert result == [planner_cm, mocker_base]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_plus_planner_thorough_keeps_profile_cm(self, tmp_path):
         """Mocker + planner + thorough: the profile-data ConfigMap is emitted
         so both planner and mocker can consume the real-GPU NPZ files."""
@@ -1159,8 +1045,6 @@ class TestAssembleFinalConfig:
         mock_profile.assert_called_once()
         assert result == [planner_cm, profile_cm, mocker_base]
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_only_rapid_returns_mocker_config_without_profile_data(
         self, tmp_path
     ):
@@ -1248,8 +1132,6 @@ class TestAddProfileDataMockerGuard:
             }
         }
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_disabled_no_planner_profile_data_in_workers(self, tmp_path):
         """When mocker is disabled, workers must NOT receive --planner-profile-data."""
         dgd = self._sglang_dgd()
@@ -1265,8 +1147,6 @@ class TestAddProfileDataMockerGuard:
                 "--planner-profile-data" not in args
             ), f"sglang worker '{name}' should not have --planner-profile-data"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     def test_mocker_enabled_injects_planner_profile_data(self, tmp_path):
         """When mocker is enabled, mocker workers MUST receive --planner-profile-data."""
         dgd = self._sglang_dgd()
@@ -1296,8 +1176,6 @@ class TestNaiveFallbackResolvedBackend:
     run_profile() can pass the concrete name to run_interpolation().
     """
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     @pytest.mark.parallel
     def test_naive_fallback_resolved_backend_auto(self):
         """_run_naive_fallback sets 'resolved_backend' to the concrete backend
@@ -1345,8 +1223,6 @@ class TestNaiveFallbackResolvedBackend:
             "trtllm",
         ), f"resolved_backend must be a concrete backend, got {resolved!r}"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     @pytest.mark.parallel
     def test_naive_fallback_resolved_backend_concrete(self):
         """_run_naive_fallback preserves the concrete backend in 'resolved_backend'
@@ -1382,8 +1258,6 @@ class TestNaiveFallbackResolvedBackend:
 
         assert result.get("resolved_backend") == "vllm"
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     @pytest.mark.parallel
     def test_naive_fallback_chosen_exp_is_agg(self):
         """_run_naive_fallback always returns chosen_exp='agg' (aggregated config)."""
@@ -1431,8 +1305,6 @@ class TestRunProfileSkipsInterpolationForAggConfig:
     configs that have separate prefill and decode services.
     """
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     @pytest.mark.parallel
     def test_run_profile_skips_interpolation_when_agg(self, tmp_path):
         """run_profile skips run_interpolation when chosen_exp='agg'."""
@@ -1535,8 +1407,6 @@ class TestRunProfileSkipsInterpolationForAggConfig:
         # run_interpolation must NOT have been called for agg configs
         mock_interp.assert_not_called()
 
-    @pytest.mark.pre_merge
-    @pytest.mark.gpu_0
     @pytest.mark.parallel
     def test_run_profile_calls_interpolation_with_resolved_backend_for_disagg(
         self, tmp_path

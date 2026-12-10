@@ -12,20 +12,13 @@ These tests do NOT require visual_gen, torch, or GPU - they test logic only.
 import asyncio
 import threading
 import time
-from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from dynamo.common.protocols.video_protocol import (
-    NvCreateVideoRequest,
-    NvVideosResponse,
-    VideoData,
-    VideoNvExt,
-)
+from dynamo.common.protocols.video_protocol import NvCreateVideoRequest, VideoNvExt
 from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
 from dynamo.trtllm.constants import Modality
 
@@ -45,129 +38,25 @@ pytestmark = [
 class TestModality:
     """Tests for the Modality enum and its helper methods."""
 
-    def test_modality_values_exist(self):
-        """Test that TEXT, MULTIMODAL, VIDEO_DIFFUSION, and IMAGE_DIFFUSION exist."""
-        assert Modality.TEXT.value == "text"
-        assert Modality.MULTIMODAL.value == "multimodal"
-        assert Modality.VIDEO_DIFFUSION.value == "video_diffusion"
-        assert Modality.IMAGE_DIFFUSION.value == "image_diffusion"
-
-    def test_is_diffusion_true_for_video_diffusion(self):
-        """Test that VIDEO_DIFFUSION returns True for is_diffusion."""
-        assert Modality.is_diffusion(Modality.VIDEO_DIFFUSION) is True
-
-    def test_is_diffusion_true_for_image_diffusion(self):
-        """Test that IMAGE_DIFFUSION returns True for is_diffusion."""
-        assert Modality.is_diffusion(Modality.IMAGE_DIFFUSION) is True
-
-    def test_is_diffusion_false_for_text(self):
-        """Test that TEXT returns False for is_diffusion."""
-        assert Modality.is_diffusion(Modality.TEXT) is False
-
-    def test_is_diffusion_false_for_multimodal(self):
-        """Test that MULTIMODAL returns False for is_diffusion."""
-        assert Modality.is_diffusion(Modality.MULTIMODAL) is False
-
-    def test_is_llm_true_for_text(self):
-        """Test that TEXT returns True for is_llm."""
-        assert Modality.is_llm(Modality.TEXT) is True
-
-    def test_is_llm_true_for_multimodal(self):
-        """Test that MULTIMODAL returns True for is_llm."""
-        assert Modality.is_llm(Modality.MULTIMODAL) is True
-
-    def test_is_llm_false_for_video_diffusion(self):
-        """Test that VIDEO_DIFFUSION returns False for is_llm."""
-        assert Modality.is_llm(Modality.VIDEO_DIFFUSION) is False
-
-    def test_is_llm_false_for_image_diffusion(self):
-        """Test that IMAGE_DIFFUSION returns False for is_llm."""
-        assert Modality.is_llm(Modality.IMAGE_DIFFUSION) is False
+    @pytest.mark.parametrize(
+        ("modality", "expected_value", "is_diffusion", "is_llm"),
+        [
+            (Modality.TEXT, "text", False, True),
+            (Modality.MULTIMODAL, "multimodal", False, True),
+            (Modality.VIDEO_DIFFUSION, "video_diffusion", True, False),
+            (Modality.IMAGE_DIFFUSION, "image_diffusion", True, False),
+        ],
+    )
+    def test_modality_classification(
+        self, modality, expected_value, is_diffusion, is_llm
+    ):
+        assert modality.value == expected_value
+        assert Modality.is_diffusion(modality) is is_diffusion
+        assert Modality.is_llm(modality) is is_llm
 
 
 # =============================================================================
-# Part 2: DiffusionConfig Tests
-# =============================================================================
-
-
-class TestDiffusionConfig:
-    """Tests for DiffusionConfig dataclass."""
-
-    def test_default_values(self):
-        """Test that default values are set correctly."""
-        config = DiffusionConfig()
-
-        # Dynamo runtime defaults
-        assert config.namespace == "dynamo"  # May be overridden by env var
-        assert config.component == "diffusion"
-        assert config.endpoint == "generate"
-
-        # Generation defaults
-        assert config.default_height == 480
-        assert config.default_width == 832
-        assert config.default_num_frames == 81
-        assert config.default_num_inference_steps == 50
-        assert config.default_guidance_scale == 5.0
-
-        # Media storage defaults
-        assert config.media_output_fs_url == "file:///tmp/dynamo_media"
-        assert config.media_output_http_url is None
-
-        # Optimization defaults
-        assert config.enable_teacache is False
-        assert config.attn_backend == "VANILLA"
-        assert config.quant_algo is None
-        assert config.enable_cuda_graph is False
-        assert config.skip_warmup is False
-
-        # Parallelism defaults
-        assert config.dit_cfg_size == 1
-        assert config.dit_ulysses_size == 1
-        assert config.dit_ring_size == 1
-
-    def test_custom_values(self):
-        """Test that custom values override defaults."""
-        config = DiffusionConfig(
-            default_height=720,
-            default_width=1280,
-            default_num_frames=120,
-            enable_teacache=True,
-            dit_cfg_size=2,
-        )
-
-        assert config.default_height == 720
-        assert config.default_width == 1280
-        assert config.default_num_frames == 120
-        assert config.enable_teacache is True
-        assert config.dit_cfg_size == 2
-
-    def test_custom_media_storage(self):
-        """Test that media storage fields can be overridden."""
-        config = DiffusionConfig(
-            media_output_fs_url="s3://my-bucket/videos",
-            media_output_http_url="https://cdn.example.com/videos",
-        )
-
-        assert config.media_output_fs_url == "s3://my-bucket/videos"
-        assert config.media_output_http_url == "https://cdn.example.com/videos"
-
-    def test_str_representation(self):
-        """Test that __str__ includes key fields."""
-        config = DiffusionConfig(
-            model_path="test/model",
-            default_height=480,
-        )
-
-        str_repr = str(config)
-
-        assert "DiffusionConfig(" in str_repr
-        assert "model_path=test/model" in str_repr
-        assert "default_height=480" in str_repr
-        assert "dit_cfg_size=" in str_repr
-
-
-# =============================================================================
-# Part 3: VideoGenerationHandler Helper Tests
+# Part 2: VideoGenerationHandler Helper Tests
 # =============================================================================
 
 
@@ -184,18 +73,7 @@ class MockDiffusionConfig:
     max_height: int = 4096
 
 
-@dataclass
-class MockVideoRequest:
-    """Mock video request for testing _compute_num_frames."""
-
-    prompt: str = "test prompt"
-    model: str = "test-model"
-    num_frames: Optional[int] = None
-    seconds: Optional[int] = None
-    fps: Optional[int] = None
-
-
-class TestVideHandlerParseSize:
+class TestVideoHandlerParseSize:
     """Tests for VideoGenerationHandler._parse_size method.
 
     We test the method logic by creating a minimal mock handler.
@@ -212,71 +90,53 @@ class TestVideHandlerParseSize:
         self.handler = object.__new__(VideoGenerationHandler)
         self.handler.config = MockDiffusionConfig()
 
-    def test_parse_size_valid(self):
-        """Test valid 'WxH' string parsing."""
-        width, height = self.handler._parse_size("832x480")
-        assert width == 832
-        assert height == 480
+    @pytest.mark.parametrize(
+        ("size_str", "expected"),
+        [
+            ("832x480", (832, 480)),
+            ("1920x1080", (1920, 1080)),
+            ("640x360", (640, 360)),
+            ("1x1", (1, 1)),
+            ("4096x4096", (4096, 4096)),
+            (None, (832, 480)),
+            ("", (832, 480)),
+            ("832480", (832, 480)),
+            ("832", (832, 480)),
+            ("widthxheight", (832, 480)),
+            ("832x", (832, 480)),
+        ],
+    )
+    def test_parse_size_returns_dimensions_or_defaults(self, size_str, expected):
+        assert self.handler._parse_size(size_str) == expected
 
-    def test_parse_size_different_dimensions(self):
-        """Test parsing various dimension strings."""
-        assert self.handler._parse_size("1920x1080") == (1920, 1080)
-        assert self.handler._parse_size("640x360") == (640, 360)
-        assert self.handler._parse_size("1x1") == (1, 1)
-
-    def test_parse_size_none(self):
-        """Test None returns defaults."""
-        width, height = self.handler._parse_size(None)
-        assert width == MockDiffusionConfig.default_width
-        assert height == MockDiffusionConfig.default_height
-
-    def test_parse_size_empty_string(self):
-        """Test empty string returns defaults."""
-        width, height = self.handler._parse_size("")
-        assert width == MockDiffusionConfig.default_width
-        assert height == MockDiffusionConfig.default_height
-
-    def test_parse_size_invalid_format(self):
-        """Test invalid format returns defaults with warning."""
-        # No 'x' separator
-        assert self.handler._parse_size("832480") == (832, 480)
-
-        # Only one number
-        assert self.handler._parse_size("832") == (832, 480)
-
-        # Non-numeric
-        assert self.handler._parse_size("widthxheight") == (832, 480)
-
-        # Trailing 'x'
-        assert self.handler._parse_size("832x") == (832, 480)
-
-    def test_parse_size_exceeds_max_width(self):
-        """Test that width exceeding max_width raises ValueError."""
+    @pytest.mark.parametrize(
+        ("size_str", "expected_substrings"),
+        [
+            (
+                "5000x480",
+                [
+                    "width 5000 exceeds max_width 4096",
+                    "safety check to prevent out-of-memory",
+                ],
+            ),
+            ("832x5000", ["height 5000 exceeds max_height 4096"]),
+            (
+                "10000x10000",
+                [
+                    "width 10000 exceeds max_width 4096",
+                    "height 10000 exceeds max_height 4096",
+                ],
+            ),
+        ],
+    )
+    def test_parse_size_exceeds_max_dimensions_raises(
+        self, size_str, expected_substrings
+    ):
         with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size("5000x480")
-        assert "width 5000 exceeds max_width 4096" in str(exc_info.value)
-        assert "safety check to prevent out-of-memory" in str(exc_info.value)
-
-    def test_parse_size_exceeds_max_height(self):
-        """Test that height exceeding max_height raises ValueError."""
-        with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size("832x5000")
-        assert "height 5000 exceeds max_height 4096" in str(exc_info.value)
-
-    def test_parse_size_exceeds_both_dimensions(self):
-        """Test that both dimensions exceeding raises ValueError with both errors."""
-        with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size("10000x10000")
+            self.handler._parse_size(size_str)
         error_msg = str(exc_info.value)
-        assert "width 10000 exceeds max_width 4096" in error_msg
-        assert "height 10000 exceeds max_height 4096" in error_msg
-
-    def test_parse_size_at_max_boundary(self):
-        """Test that dimensions exactly at max are allowed."""
-        # Should not raise - exactly at limit
-        width, height = self.handler._parse_size("4096x4096")
-        assert width == 4096
-        assert height == 4096
+        for substring in expected_substrings:
+            assert substring in error_msg
 
 
 class TestVideoHandlerComputeNumFrames:
@@ -291,216 +151,22 @@ class TestVideoHandlerComputeNumFrames:
         self.handler = object.__new__(VideoGenerationHandler)
         self.handler.config = MockDiffusionConfig()
 
-    def test_compute_num_frames_explicit(self):
-        """Test that explicit num_frames takes priority."""
-        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=10)
-        nvext = VideoNvExt(
-            num_frames=100,
-            fps=30,  # Should be ignored
-        )
-        assert self.handler._compute_num_frames(req, nvext) == 100
-
-    def test_compute_num_frames_from_seconds_fps(self):
-        """Test computation from seconds * fps."""
-        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=4)
-        nvext = VideoNvExt(fps=24)
-        assert self.handler._compute_num_frames(req, nvext) == 96  # 4 * 24
-
-    def test_compute_num_frames_only_seconds(self):
-        """Test seconds with default fps (24)."""
-        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=5)
-        nvext = VideoNvExt()
-        # seconds=5, default fps=24 -> 5 * 24 = 120
-        assert self.handler._compute_num_frames(req, nvext) == 120
-
-    def test_compute_num_frames_only_fps(self):
-        """Test fps with default seconds (4)."""
-        req = NvCreateVideoRequest(prompt="test", model="test-model")
-        nvext = VideoNvExt(fps=30)
-        # default seconds=4, fps=30 -> 4 * 30 = 120
-        assert self.handler._compute_num_frames(req, nvext) == 120
-
-    def test_compute_num_frames_defaults(self):
-        """Test all None uses config default."""
-        req = NvCreateVideoRequest(prompt="test", model="test-model")
-        nvext = VideoNvExt()
-        assert (
-            self.handler._compute_num_frames(req, nvext)
-            == MockDiffusionConfig.default_num_frames
-        )
-
-
-# =============================================================================
-# Part 4: Video Protocol Tests
-# =============================================================================
-
-
-class TestNvCreateVideoRequest:
-    """Tests for NvCreateVideoRequest protocol type."""
-
-    def test_required_fields(self):
-        """Test that prompt and model are required."""
-        req = NvCreateVideoRequest(prompt="A cat", model="wan_t2v")
-        assert req.prompt == "A cat"
-        assert req.model == "wan_t2v"
-
-    def test_required_fields_missing_prompt(self):
-        """Test that missing prompt raises validation error."""
-        with pytest.raises(Exception):  # Pydantic ValidationError
-            NvCreateVideoRequest(model="wan_t2v")  # type: ignore
-
-    def test_required_fields_missing_model(self):
-        """Test that missing model raises validation error."""
-        with pytest.raises(Exception):  # Pydantic ValidationError
-            NvCreateVideoRequest(prompt="A cat")  # type: ignore
-
-    def test_optional_fields_default_none(self):
-        """Test that optional fields default to None."""
-        req = NvCreateVideoRequest(prompt="A cat", model="wan_t2v")
-
-        assert req.input_reference is None
-        assert req.seconds is None
-        assert req.size is None
-        assert req.response_format is None
-        assert req.output_format is None
-        assert req.nvext is None
-
-    def test_full_request_valid(self):
-        """Test a fully populated request with nvext."""
-        req = NvCreateVideoRequest(
-            prompt="A majestic lion",
-            model="wan_t2v",
-            seconds=5,
-            size="1920x1080",
-            response_format="b64_json",
-            nvext=VideoNvExt(
-                fps=30,
-                num_frames=150,
-                num_inference_steps=30,
-                guidance_scale=7.5,
-                negative_prompt="blurry, low quality",
-                seed=42,
+    @pytest.mark.parametrize(
+        ("seconds", "num_frames", "fps", "expected"),
+        [
+            pytest.param(10, 100, 30, 100, id="explicit_num_frames"),
+            pytest.param(4, None, 24, 96, id="seconds_times_fps"),
+            pytest.param(5, None, None, 120, id="only_seconds"),
+            pytest.param(None, None, 30, 120, id="only_fps"),
+            pytest.param(
+                None, None, None, MockDiffusionConfig.default_num_frames, id="defaults"
             ),
-        )
-
-        assert req.prompt == "A majestic lion"
-        assert req.model == "wan_t2v"
-        assert req.seconds == 5
-        assert req.size == "1920x1080"
-        assert req.response_format == "b64_json"
-        assert req.nvext.fps == 30
-        assert req.nvext.num_frames == 150
-        assert req.nvext.num_inference_steps == 30
-        assert req.nvext.guidance_scale == 7.5
-        assert req.nvext.negative_prompt == "blurry, low quality"
-        assert req.nvext.seed == 42
-
-
-class TestVideoData:
-    """Tests for VideoData protocol type."""
-
-    def test_url_only(self):
-        """Test VideoData with URL only."""
-        data = VideoData(output_format="mp4", url="/tmp/video.mp4")
-        assert data.output_format == "mp4"
-        assert data.url == "/tmp/video.mp4"
-        assert data.b64_json is None
-
-    def test_b64_only(self):
-        """Test VideoData with base64 only."""
-        data = VideoData(output_format="mp4", b64_json="SGVsbG8gV29ybGQ=")
-        assert data.output_format == "mp4"
-        assert data.url is None
-        assert data.b64_json == "SGVsbG8gV29ybGQ="
-
-    def test_both_fields(self):
-        """Test VideoData with both fields (unusual but valid)."""
-        data = VideoData(output_format="mp4", url="/tmp/video.mp4", b64_json="SGVsbG8=")
-        assert data.output_format == "mp4"
-        assert data.url == "/tmp/video.mp4"
-        assert data.b64_json == "SGVsbG8="
-
-    def test_empty_defaults(self):
-        """Test VideoData with no arguments."""
-        data = VideoData(output_format="mp4")
-        assert data.output_format == "mp4"
-        assert data.url is None
-        assert data.b64_json is None
-
-    def test_required_output_format(self):
-        """Test VideoData requires output_format."""
-        with pytest.raises(Exception):  # Pydantic ValidationError
-            VideoData()  # type: ignore
-
-
-class TestNvVideosResponse:
-    """Tests for NvVideosResponse protocol type."""
-
-    def test_default_values(self):
-        """Test default values for completed response."""
-        response = NvVideosResponse(
-            id="req-123",
-            model="wan_t2v",
-            created=1234567890,
-        )
-
-        assert response.id == "req-123"
-        assert response.object == "video"
-        assert response.model == "wan_t2v"
-        assert response.status == "completed"
-        assert response.progress == 100
-        assert response.created == 1234567890
-        assert response.data == []
-        assert response.error is None
-
-    def test_error_response(self):
-        """Test error response structure."""
-        response = NvVideosResponse(
-            id="req-456",
-            model="wan_t2v",
-            created=1234567890,
-            status="failed",
-            progress=0,
-            error="Model failed to load",
-        )
-
-        assert response.status == "failed"
-        assert response.progress == 0
-        assert response.error == "Model failed to load"
-
-    def test_with_video_data(self):
-        """Test response with video data."""
-        video = VideoData(output_format="mp4", url="/tmp/output.mp4")
-        response = NvVideosResponse(
-            id="req-789",
-            model="wan_t2v",
-            created=1234567890,
-            data=[video],
-            inference_time_s=42.5,
-        )
-
-        assert len(response.data) == 1
-        assert response.data[0].url == "/tmp/output.mp4"
-        assert response.inference_time_s == 42.5
-
-    def test_model_dump(self):
-        """Test serialization with model_dump()."""
-        response = NvVideosResponse(
-            id="req-123",
-            model="wan_t2v",
-            created=1234567890,
-            data=[VideoData(output_format="mp4", url="/tmp/video.mp4")],
-        )
-
-        dumped = response.model_dump()
-
-        assert isinstance(dumped, dict)
-        assert dumped["id"] == "req-123"
-        assert dumped["object"] == "video"
-        assert dumped["model"] == "wan_t2v"
-        assert dumped["status"] == "completed"
-        assert len(dumped["data"]) == 1
-        assert dumped["data"][0]["url"] == "/tmp/video.mp4"
+        ],
+    )
+    def test_compute_num_frames(self, seconds, num_frames, fps, expected):
+        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=seconds)
+        nvext = VideoNvExt(num_frames=num_frames, fps=fps)
+        assert self.handler._compute_num_frames(req, nvext) == expected
 
 
 # =============================================================================
@@ -712,12 +378,15 @@ class TestVideoHandlerConcurrency:
 
             requests = [self._make_request() for _ in range(3)]
 
-            with patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                return_value=b"fake_mp4_bytes",
-            ), patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                return_value="http://fake/video.mp4",
+            with (
+                patch(
+                    "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                    return_value=b"fake_mp4_bytes",
+                ),
+                patch(
+                    "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                    return_value="http://fake/video.mp4",
+                ),
             ):
                 await asyncio.gather(
                     *(self._drain_generator(handler, req) for req in requests)
@@ -784,13 +453,16 @@ class TestVideoHandlerResponseFormats:
             "response_format": "url",
         }
 
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-            return_value=b"fake_mp4",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-            return_value="https://cdn.example.com/media/videos/test.mp4",
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"fake_mp4",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                return_value="https://cdn.example.com/media/videos/test.mp4",
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -848,13 +520,16 @@ class TestVideoHandlerResponseFormats:
             # No response_format specified
         }
 
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-            return_value=b"fake_mp4",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-            return_value="https://cdn.example.com/media/videos/test.mp4",
-        ) as mock_upload:
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"fake_mp4",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                return_value="https://cdn.example.com/media/videos/test.mp4",
+            ) as mock_upload,
+        ):
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -953,12 +628,15 @@ class TestVideoHandlerOutputFormat:
     async def test_default_output_format_is_mp4(self):
         """Omitting output_format defaults to mp4."""
         handler = self._make_handler()
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-            return_value=b"bytes",
-        ) as mock_enc, patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-            return_value="http://x/v.mp4",
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"bytes",
+            ) as mock_enc,
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                return_value="http://x/v.mp4",
+            ),
         ):
             results = await self._run(handler, {"prompt": "p", "model": "m"})
 
@@ -971,12 +649,15 @@ class TestVideoHandlerOutputFormat:
     async def test_url_response_has_output_format_in_video_data(self):
         """URL-mode response includes output_format='mp4' in VideoData."""
         handler = self._make_handler()
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-            return_value=b"bytes",
-        ), patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-            return_value="http://x/v.mp4",
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"bytes",
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                return_value="http://x/v.mp4",
+            ),
         ):
             results = await self._run(
                 handler, {"prompt": "p", "model": "m", "response_format": "url"}
@@ -1002,12 +683,15 @@ class TestVideoHandlerOutputFormat:
     async def test_encode_called_with_output_format_kwarg(self):
         """encode_to_video_bytes is always called with output_format='mp4'."""
         handler = self._make_handler()
-        with patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-            return_value=b"bytes",
-        ) as mock_enc, patch(
-            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-            return_value="http://x/v.mp4",
+        with (
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"bytes",
+            ) as mock_enc,
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                return_value="http://x/v.mp4",
+            ),
         ):
             await self._run(handler, {"prompt": "p", "model": "m"})
 

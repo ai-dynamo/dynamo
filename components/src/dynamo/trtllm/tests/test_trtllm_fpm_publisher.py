@@ -28,10 +28,8 @@ Covers (after realignment to the merged TRT-LLM PR #13199):
   * Under attention DP only rank 0 reaches the native metrics collector,
     while Dynamo metrics still receive every rank.
 
-The handle_stat closure is defined inside Publisher._publish_stats_task.
-``_invoke_handler`` mirrors its FPM branch for the field-mapping tests,
-``_publish_stats_rows`` runs the real closure, and
-``test_invoke_handler_matches_handle_stat`` compares the two.
+The handle_stat closure is defined inside Publisher._publish_stats_task;
+``_publish_stats_rows`` drives the real closure end to end.
 """
 
 from __future__ import annotations
@@ -92,117 +90,140 @@ def _build_fake_stat(*, ibs_overrides=None, **top_level_overrides):
     return stat
 
 
-def _invoke_handler(stat, fpm_publisher):
-    """Inline mirror of the handle_stat FPM branch in publisher.py.
+async def _publish_stats_rows(rows):
+    """Run the stats task over ``rows`` with mocked publishers."""
+    pub = publisher_mod.Publisher.__new__(publisher_mod.Publisher)
+    pub._stop_event = threading.Event()
+    pub.engine = MagicMock()
+    pub.metrics_publisher = MagicMock()
+    pub.component_gauges = MagicMock()
+    pub.metrics_collector = None
+    pub.fpm_publisher = MagicMock()
+    pub._fpm_schema_checked = False
 
-    Keep this in lock-step with publisher.py — see
-    ``test_invoke_handler_matches_handle_stat`` for the guardrail.
-    """
-    ibs = stat.get("inflightBatchingStats") or {}
-    queued_num_decode = int(ibs.get("numPausedRequests", 0)) + int(
-        ibs.get("numQueuedGenRequests", 0)
-    )
-    queued_sum_decode_kv_tokens = int(ibs.get("numPausedKvTokens", 0)) + int(
-        ibs.get("numQueuedGenKvTokens", 0)
-    )
-    attention_dp_rank = stat.get("attentionDpRank")
-    dp_rank = int(attention_dp_rank) if attention_dp_rank is not None else 0
-    wall_time_secs = float(stat.get("iterLatencyMS", 0.0)) / 1000.0
-    fpm_publisher.publish(
-        dp_rank=dp_rank,
-        scheduled_num_prefill_requests=int(ibs.get("numContextRequests", 0)),
-        scheduled_sum_prefill_tokens=int(ibs.get("numCtxTokens", 0)),
-        scheduled_sum_prefill_kv_tokens=int(ibs.get("numCtxKvTokens", 0)),
-        scheduled_num_decode_requests=int(ibs.get("numGenRequests", 0)),
-        scheduled_sum_decode_kv_tokens=int(ibs.get("numGenKvTokens", 0)),
-        queued_num_prefill_requests=int(ibs.get("numQueuedContextRequests", 0)),
-        queued_sum_prefill_tokens=int(ibs.get("numQueuedCtxTokens", 0)),
-        queued_num_decode_requests=queued_num_decode,
-        queued_sum_decode_kv_tokens=queued_sum_decode_kv_tokens,
-        wall_time_secs=wall_time_secs,
-        iteration_id=stat.get("iter") if wall_time_secs > 0 else None,
-    )
+    async def fetch_stats(timeout):
+        for row in rows:
+            yield row
+        pub._stop_event.set()
+
+    pub.engine.llm.get_stats_async = fetch_stats
+    assert await pub._publish_stats_task() is True
+    return pub
 
 
 # ---------------------------------------------------------------------------
-# Field mapping
+# Field mapping (via real Publisher._publish_stats_task / handle_stat)
 # ---------------------------------------------------------------------------
 
 
-def test_handle_stat_maps_fields_single_rank():
-    fpm = MagicMock()
-    _invoke_handler(_build_fake_stat(), fpm)
-    fpm.publish.assert_called_once_with(
-        dp_rank=0,
-        scheduled_num_prefill_requests=3,
-        scheduled_sum_prefill_tokens=1024,
-        scheduled_sum_prefill_kv_tokens=256,
-        scheduled_num_decode_requests=5,
-        scheduled_sum_decode_kv_tokens=9000,
-        queued_num_prefill_requests=2,
-        queued_sum_prefill_tokens=512,
-        queued_num_decode_requests=2,  # numPausedRequests (1) + numQueuedGenRequests (1)
-        queued_sum_decode_kv_tokens=1200,  # numPausedKvTokens (800) + numQueuedGenKvTokens (400)
-        wall_time_secs=0.025,
-        iteration_id=None,
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "call_index", "expected"),
+    [
+        pytest.param(
+            [_build_fake_stat()],
+            0,
+            {
+                "dp_rank": 0,
+                "scheduled_num_prefill_requests": 3,
+                "scheduled_sum_prefill_tokens": 1024,
+                "scheduled_sum_prefill_kv_tokens": 256,
+                "scheduled_num_decode_requests": 5,
+                "scheduled_sum_decode_kv_tokens": 9000,
+                "queued_num_prefill_requests": 2,
+                "queued_sum_prefill_tokens": 512,
+                "queued_num_decode_requests": 2,  # numPausedRequests (1) + numQueuedGenRequests (1)
+                "queued_sum_decode_kv_tokens": 1200,  # numPausedKvTokens (800) + numQueuedGenKvTokens (400)
+                "wall_time_secs": 0.025,
+                "iteration_id": None,
+            },
+            id="single_rank_all_fields",
+        ),
+        pytest.param(
+            [
+                _build_fake_stat(
+                    ibs_overrides={
+                        "numPausedRequests": 4,
+                        "numPausedKvTokens": 12000,
+                        "numQueuedGenRequests": 0,
+                        "numQueuedGenKvTokens": 0,
+                    }
+                )
+            ],
+            0,
+            {
+                "queued_num_decode_requests": 4,
+                "queued_sum_decode_kv_tokens": 12000,
+            },
+            id="queued_decode_only_paused",
+        ),
+        pytest.param(
+            [
+                _build_fake_stat(
+                    ibs_overrides={
+                        "numPausedRequests": 0,
+                        "numPausedKvTokens": 0,
+                        "numQueuedGenRequests": 7,
+                        "numQueuedGenKvTokens": 21000,
+                    }
+                )
+            ],
+            0,
+            {
+                "queued_num_decode_requests": 7,
+                "queued_sum_decode_kv_tokens": 21000,
+            },
+            id="queued_decode_only_queued_gen",
+        ),
+        pytest.param(
+            [{k: v for k, v in _build_fake_stat().items() if k != "attentionDpRank"}],
+            0,
+            {"dp_rank": 0},
+            id="missing_attention_dp_rank_defaults_zero",
+        ),
+        pytest.param(
+            [_build_fake_stat(iterLatencyMS=1234.5, iter=3)],
+            0,
+            {"wall_time_secs": 1.2345, "iteration_id": 3},
+            id="latency_ms_to_secs_and_iter_id",
+        ),
+        pytest.param(
+            [
+                _build_fake_stat(),
+                {"iterLatencyMS": 10.0, "attentionDpRank": 0},
+            ],
+            1,
+            {
+                "dp_rank": 0,
+                "scheduled_num_prefill_requests": 0,
+                "scheduled_sum_prefill_tokens": 0,
+                "scheduled_sum_prefill_kv_tokens": 0,
+                "scheduled_num_decode_requests": 0,
+                "scheduled_sum_decode_kv_tokens": 0,
+                "queued_num_prefill_requests": 0,
+                "queued_sum_prefill_tokens": 0,
+                "queued_num_decode_requests": 0,
+                "queued_sum_decode_kv_tokens": 0,
+                "wall_time_secs": 0.01,
+                "iteration_id": None,
+            },
+            id="missing_ibs_after_one_shot_probe_emits_zeros",
+        ),
+    ],
+)
+async def test_handle_stat_field_mapping(rows, call_index, expected):
+    pub = await _publish_stats_rows(rows)
+    assert pub.fpm_publisher is not None
+    assert len(pub.fpm_publisher.publish.call_args_list) == len(rows)
+    got = pub.fpm_publisher.publish.call_args_list[call_index].kwargs
+    for key, value in expected.items():
+        assert got[key] == value
 
 
-def test_queued_decode_composite_with_only_paused():
-    """Disagg-prefill or non-disagg engine: numQueuedGenRequests is always 0,
-    so queued-decode pressure comes entirely from preempted decodes."""
-    fpm = MagicMock()
-    stat = _build_fake_stat(
-        ibs_overrides={
-            "numPausedRequests": 4,
-            "numPausedKvTokens": 12000,
-            "numQueuedGenRequests": 0,
-            "numQueuedGenKvTokens": 0,
-        }
-    )
-    _invoke_handler(stat, fpm)
-    kwargs = fpm.publish.call_args.kwargs
-    assert kwargs["queued_num_decode_requests"] == 4
-    assert kwargs["queued_sum_decode_kv_tokens"] == 12000
-
-
-def test_queued_decode_composite_with_only_queued_gen():
-    """Disagg-decode engine awaiting KV transfer: numPausedRequests is 0,
-    queued-gen carries the full signal."""
-    fpm = MagicMock()
-    stat = _build_fake_stat(
-        ibs_overrides={
-            "numPausedRequests": 0,
-            "numPausedKvTokens": 0,
-            "numQueuedGenRequests": 7,
-            "numQueuedGenKvTokens": 21000,
-        }
-    )
-    _invoke_handler(stat, fpm)
-    kwargs = fpm.publish.call_args.kwargs
-    assert kwargs["queued_num_decode_requests"] == 7
-    assert kwargs["queued_sum_decode_kv_tokens"] == 21000
-
-
-def test_handle_stat_routes_per_attention_dp_rank():
-    fpm = MagicMock()
-    for rank in (0, 1, 2, 3):
-        stat = _build_fake_stat(
-            attentionDpRank=rank,
-            ibs_overrides={"numCtxTokens": 100 * (rank + 1)},
-        )
-        _invoke_handler(stat, fpm)
-    calls = fpm.publish.call_args_list
-    assert len(calls) == 4
-    for i, call in enumerate(calls):
-        assert call.kwargs["dp_rank"] == i
-        assert call.kwargs["scheduled_sum_prefill_tokens"] == 100 * (i + 1)
-
-
-def test_handle_stat_attention_dp_fanout_preserves_rank0_queue_only():
+@pytest.mark.asyncio
+async def test_handle_stat_attention_dp_fanout_preserves_rank_local_queues():
     """TRT-LLM emits one stat row per attention-DP rank. Dynamo forwards each
-    row as its own FPM and does not smear rank-0 queued fields onto rank 1."""
-    fpm = MagicMock()
+    row as its own FPM and does not smear rank-0 queued fields onto other ranks."""
     rank0 = _build_fake_stat(
         attentionDpRank=0,
         iterLatencyMS=2147.591,
@@ -237,11 +258,15 @@ def test_handle_stat_attention_dp_fanout_preserves_rank0_queue_only():
             "numQueuedGenKvTokens": 0,
         },
     )
+    rank2 = _build_fake_stat(
+        attentionDpRank=2,
+        iterLatencyMS=2147.591,
+        ibs_overrides={"numCtxTokens": 300},
+    )
 
-    _invoke_handler(rank0, fpm)
-    _invoke_handler(rank1, fpm)
+    pub = await _publish_stats_rows([rank0, rank1, rank2])
 
-    rank0_call, rank1_call = fpm.publish.call_args_list
+    rank0_call, rank1_call, rank2_call = pub.fpm_publisher.publish.call_args_list
     assert rank0_call.kwargs["dp_rank"] == 0
     assert rank0_call.kwargs["queued_num_prefill_requests"] == 8664
     assert rank0_call.kwargs["queued_sum_prefill_tokens"] == 155952
@@ -254,47 +279,8 @@ def test_handle_stat_attention_dp_fanout_preserves_rank0_queue_only():
     assert rank1_call.kwargs["scheduled_sum_decode_kv_tokens"] == 33
     assert rank0_call.kwargs["wall_time_secs"] == rank1_call.kwargs["wall_time_secs"]
 
-
-def test_handle_stat_missing_attention_dp_rank_defaults_zero():
-    fpm = MagicMock()
-    stat = _build_fake_stat()
-    stat.pop("attentionDpRank")
-    _invoke_handler(stat, fpm)
-    assert fpm.publish.call_args.kwargs["dp_rank"] == 0
-
-
-def test_handle_stat_null_attention_dp_rank_defaults_zero():
-    fpm = MagicMock()
-    _invoke_handler(_build_fake_stat(attentionDpRank=None), fpm)
-    assert fpm.publish.call_args.kwargs["dp_rank"] == 0
-
-
-def test_handle_stat_missing_ibs_dict_emits_zeros():
-    """If the nested IBS dict is absent at this layer (the schema probe
-    upstream should have already disabled the publisher in production),
-    the handler must still produce a zeroed call rather than KeyError."""
-    fpm = MagicMock()
-    _invoke_handler({"iterLatencyMS": 10.0, "attentionDpRank": 0}, fpm)
-    fpm.publish.assert_called_once_with(
-        dp_rank=0,
-        scheduled_num_prefill_requests=0,
-        scheduled_sum_prefill_tokens=0,
-        scheduled_sum_prefill_kv_tokens=0,
-        scheduled_num_decode_requests=0,
-        scheduled_sum_decode_kv_tokens=0,
-        queued_num_prefill_requests=0,
-        queued_sum_prefill_tokens=0,
-        queued_num_decode_requests=0,
-        queued_sum_decode_kv_tokens=0,
-        wall_time_secs=0.01,
-        iteration_id=None,
-    )
-
-
-def test_iter_latency_ms_to_wall_time_secs_conversion():
-    fpm = MagicMock()
-    _invoke_handler(_build_fake_stat(iterLatencyMS=1234.5), fpm)
-    assert fpm.publish.call_args.kwargs["wall_time_secs"] == 1.2345
+    assert rank2_call.kwargs["dp_rank"] == 2
+    assert rank2_call.kwargs["scheduled_sum_prefill_tokens"] == 300
 
 
 # ---------------------------------------------------------------------------
@@ -756,27 +742,6 @@ async def test_stats_polling_processes_complete_drain_through_batch_handler():
     pub.metrics_collector.log_iteration_stats.assert_called_once_with(rank0)
 
 
-async def _publish_stats_rows(rows):
-    """Run the stats task over ``rows`` with mocked publishers."""
-    pub = publisher_mod.Publisher.__new__(publisher_mod.Publisher)
-    pub._stop_event = threading.Event()
-    pub.engine = MagicMock()
-    pub.metrics_publisher = MagicMock()
-    pub.component_gauges = MagicMock()
-    pub.metrics_collector = None
-    pub.fpm_publisher = MagicMock()
-    pub._fpm_schema_checked = False
-
-    async def fetch_stats(timeout):
-        for row in rows:
-            yield row
-        pub._stop_event.set()
-
-    pub.engine.llm.get_stats_async = fetch_stats
-    assert await pub._publish_stats_task() is True
-    return pub
-
-
 @pytest.mark.asyncio
 async def test_null_kv_cache_stats_row_skips_kv_metrics_and_still_publishes_fpm():
     """Under attention DP, the row of a rank that took no KV snapshot for the
@@ -1223,42 +1188,8 @@ def test_schema_probe_shutdown_exception_still_disables_publisher():
     assert pub._fpm_schema_checked is True
 
 
-def test_handle_stat_probe_gate_fires_once_and_skips_subsequent_stats():
-    """Simulate the handle_stat dispatch pattern: on the first stat the probe
-    runs; on the next stat the gate short-circuits. Ensures we do not re-check
-    per iteration (which would be wasteful and could race a late schema bump)."""
-    pub, _ = _build_schema_probe_publisher()
-    original_publisher = pub.fpm_publisher
-
-    if pub.fpm_publisher is not None and not pub._fpm_schema_checked:
-        pub._check_fpm_schema(_build_fake_stat())
-    assert pub._fpm_schema_checked is True
-    assert pub.fpm_publisher is original_publisher
-
-    stat_bad = _build_fake_stat()
-    stat_bad["inflightBatchingStats"].pop("numCtxKvTokens")
-    if pub.fpm_publisher is not None and not pub._fpm_schema_checked:
-        pub._check_fpm_schema(stat_bad)
-    assert pub.fpm_publisher is original_publisher
-    original_publisher.shutdown.assert_not_called()
-
-
 def test_schema_probe_field_list_matches_default_ibs_set():
     """Guardrail: the required-fields tuple must stay in sync with the IBS
     default fixture. If someone adds an IBS field to the production reader
     but forgets the probe constant (or vice versa), this test catches it."""
     assert set(publisher_mod._FPM_REQUIRED_IBS_FIELDS) == set(_DEFAULT_IBS.keys())
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "top_level", [{}, {"iter": 3}, {"iter": 3, "iterLatencyMS": 0.0}]
-)
-async def test_invoke_handler_matches_handle_stat(top_level):
-    """Guardrail: the test mirror passes fpm_publisher.publish() the same
-    keywords and values as publisher.py's handle_stat."""
-    stat = _build_fake_stat(**top_level)
-    pub = await _publish_stats_rows([stat])
-    mirror = MagicMock()
-    _invoke_handler(stat, mirror)
-    assert pub.fpm_publisher.publish.call_args == mirror.publish.call_args

@@ -356,42 +356,28 @@ def test_prompt_logprobs_sglang_handles_missing_decoded_token():
 # ---------------------------------------------------------------------------
 
 
-def test_sglang_kwargs_empty_when_no_options():
-    assert build_sglang_logprob_kwargs({}) == {}
-
-
-def test_sglang_kwargs_logprobs_zero():
-    kwargs = build_sglang_logprob_kwargs({"logprobs": 0})
-    assert kwargs == {"return_logprob": True, "top_logprobs_num": 0}
-
-
-def test_sglang_kwargs_top_logprobs_allowed_by_default():
-    kwargs = build_sglang_logprob_kwargs({"logprobs": 2})
-    assert kwargs == {"return_logprob": True, "top_logprobs_num": 2}
-
-
-def test_sglang_kwargs_top_prompt_logprobs_allowed_by_default():
-    kwargs = build_sglang_logprob_kwargs({"prompt_logprobs": 2})
-    assert kwargs == {
-        "return_logprob": True,
-        "top_logprobs_num": 2,
-        "logprob_start_len": 0,
-    }
-
-
-def test_sglang_kwargs_prompt_logprobs_sets_start_len_zero():
-    kwargs = build_sglang_logprob_kwargs({"prompt_logprobs": 0})
-    assert kwargs == {
-        "return_logprob": True,
-        "top_logprobs_num": 0,
-        "logprob_start_len": 0,
-    }
-
-
-def test_sglang_kwargs_both_set_picks_max():
-    kwargs = build_sglang_logprob_kwargs({"logprobs": 3, "prompt_logprobs": 5})
-    assert kwargs["top_logprobs_num"] == 5
-    assert kwargs["logprob_start_len"] == 0
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, {}),
+        ({"logprobs": 0}, {"return_logprob": True, "top_logprobs_num": 0}),
+        ({"logprobs": 2}, {"return_logprob": True, "top_logprobs_num": 2}),
+        (
+            {"prompt_logprobs": 0},
+            {"return_logprob": True, "top_logprobs_num": 0, "logprob_start_len": 0},
+        ),
+        (
+            {"prompt_logprobs": 2},
+            {"return_logprob": True, "top_logprobs_num": 2, "logprob_start_len": 0},
+        ),
+        (
+            {"logprobs": 3, "prompt_logprobs": 5},
+            {"return_logprob": True, "top_logprobs_num": 5, "logprob_start_len": 0},
+        ),
+    ],
+)
+def test_build_sglang_logprob_kwargs(options, expected):
+    assert build_sglang_logprob_kwargs(options) == expected
 
 
 # ---------------------------------------------------------------------------
