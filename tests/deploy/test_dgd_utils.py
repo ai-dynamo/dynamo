@@ -412,3 +412,62 @@ async def test_discovery_capture_and_cleanup(
             pass
 
     assert events == expected_events
+
+
+async def test_shared_namespace_failure_skips_discovery_snapshot(monkeypatch, tmp_path):
+    """The snapshot lists the whole namespace, which other workloads share."""
+    deployment = managed_deployment(tmp_path)
+    deployment.shared_namespace = True
+    monkeypatch.setattr(
+        ManagedDeployment, "__aenter__", AsyncMock(return_value=deployment)
+    )
+    deployment._get_service_logs = MagicMock()
+    deployment._capture_discovery_state = AsyncMock()
+    deployment._delete_deployment = AsyncMock()
+
+    with pytest.raises(ValueError, match="inference failed"):
+        async with deployment:
+            raise ValueError("inference failed")
+
+    deployment._capture_discovery_state.assert_not_awaited()
+    deployment._delete_deployment.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("shared_namespace", "expected"),
+    [
+        (
+            False,
+            [
+                "test-deployment-0-decode-abcde: BackOff - restarting",
+                "other-app-fghij: FailedScheduling - no nodes",
+            ],
+        ),
+        (True, ["test-deployment-0-decode-abcde: BackOff - restarting"]),
+    ],
+    ids=["own-namespace", "shared-namespace"],
+)
+async def test_pod_events_in_shared_namespace_cover_only_the_deployment(
+    tmp_path, shared_namespace, expected
+) -> None:
+    deployment = managed_deployment(tmp_path)
+    deployment.shared_namespace = shared_namespace
+
+    def event(name, reason, message, event_type="Warning"):
+        return SimpleNamespace(
+            type=event_type,
+            reason=reason,
+            message=message,
+            involved_object=SimpleNamespace(kind="Pod", name=name),
+        )
+
+    events = [
+        event("test-deployment-0-decode-abcde", "BackOff", "restarting"),
+        event("other-app-fghij", "FailedScheduling", "no nodes"),
+        event("test-deployment-0-prefill-klmno", "Pulled", "pulled", "Normal"),
+    ]
+    deployment._core_api = SimpleNamespace(
+        list_namespaced_event=AsyncMock(return_value=SimpleNamespace(items=events))
+    )
+
+    assert await deployment._get_pod_events() == expected

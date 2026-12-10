@@ -64,6 +64,7 @@ spec:
           envFrom:
           - secretRef:
               name: hf-token-secret
+              optional: true
           env:
           - { name: FI_PROVIDER, value: efa }
           # FI_LOG_LEVEL=info is what surfaces the libfabric:...:efa:mr: memory
@@ -128,6 +129,7 @@ spec:
           envFrom:
           - secretRef:
               name: hf-token-secret
+              optional: true
           env:
           - { name: FI_PROVIDER, value: efa }
           - { name: FI_LOG_LEVEL, value: info }

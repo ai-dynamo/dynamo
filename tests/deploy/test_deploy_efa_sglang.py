@@ -15,9 +15,8 @@ Run it explicitly, e.g.:
     pytest tests/deploy/test_deploy_efa_sglang.py -m framework_with_efa \
         --image=<efa-sglang-runtime-image> --namespace=<ns> -v -s
 
-The deployment name is fixed, so the namespace must be clear of a previous run
-before starting a new one. CI is unaffected: every nightly gets a fresh
-vCluster.
+The deployment name is fixed, so a namespace holds one run at a time; CI runs
+it as test_deploy_efa.py describes.
 """
 
 import pytest

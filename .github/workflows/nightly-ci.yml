@@ -846,238 +846,189 @@ jobs:
   # the prefill->decode KV transfer rode NIXL -> LIBFABRIC -> EFA instead of
   # silently falling back to UCX.
   #
-  # The two framework tests share one vCluster and run one after the other rather
-  # than together, to keep peak GPU use on the shared CI pool at one 1P1D stack.
-  # SGLang is gated on the vLLM job having *finished*, not on it having passed
-  # (`!cancelled()` rather than `success()`), so a vLLM regression does not also
-  # delete the SGLang result.
+  # They deploy straight into the shared dynamo-deploy-test namespace, where the
+  # cluster's own operator reconciles them, as the recipe lanes do. They test the
+  # -efa images, not the operator, so they need no per-run vCluster, and on
+  # aws-dev-02's Kubernetes 1.36 vCluster 0.33 tries to resize the pods it syncs,
+  # which fails. Running in that namespace takes three test options:
   #
-  # It cannot reuse shared-deploy-test.yml: that workflow hardcodes its runner,
-  # timeout, ACR image reference and `-m framework_only` selector, and forwards no
-  # kube context, and this needs the Teleport kubeconfig pointed at aws-dev-02.
+  #   * --efa-priority-class: Kyverno's deploy-test-pod-policy adds a
+  #     priorityClassName only after the API server has set the pod's priority, so
+  #     a pod that does not name one is rejected.
+  #   * --model-cache-pvc: there is no hf-token-secret, so the model loads from
+  #     the shared cache with HF_HUB_OFFLINE=1.
+  #   * --efa-nodes: the images come from ECR in us-west-2 to a cluster in
+  #     us-east-1. A 16 GB pull takes 1-9 minutes on most nodes and once took 47,
+  #     so each job pre-pulls its image on every p5 node and lets the test use
+  #     only the nodes that hold it.
   #
-  # No tolerations or nodeSelector appear in tests/deploy/efa/disagg-efa.yaml --
-  # the cluster's Kyverno deploy-test-pod-policy injects them for GPU pods in the
-  # dynamo-deploy-test namespace, and what it injects differs per cluster.
+  # Kyverno also pins GPU pods to H100 nodes, which is why the manifests carry no
+  # nodeSelector. Deployment names are fixed, so a concurrency group per
+  # framework keeps two workflow runs from deploying the same name at once, and
+  # each job removes what an earlier run left before it starts.
   #
-  # Split setup / test / cleanup into three jobs, matching deploy-operator ->
-  # deploy-test-* -> deploy-cleanup above. Two properties of that shape matter and
-  # neither survives collapsing it into one job:
-  #
-  #   * Setup carries no timeout-minutes. setup-dynamo-operator's own waits
-  #     (vCluster 900s, CRD 1800s, operator readiness 1800s) can exceed any
-  #     reasonable job ceiling, so a ceiling spanning setup + test can expire
-  #     before the test even starts.
-  #   * Cleanup is a separate job with job-level `if: always()` over `needs:`, so
-  #     it fires however the upstream ended -- including job timeout, cancellation
-  #     and a dead runner, none of which a step-level `if: always()` survives.
-  #     That matters here because setup-dynamo-operator deliberately skips the
-  #     nscleanup/ttl label for dynamo-deploy-test, so a leaked vCluster holds p5
-  #     GPUs and EFA interfaces on a shared cluster with no automated reaper.
-  efa-deploy-operator:
-    name: EFA Deploy Operator
-    needs: [compute-release-mode, operator-build, resolve-source-sha]
-    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
-    runs-on: prod-deploy-tester-v1
-    permissions:
-      contents: read
-    env:
-      KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
-    outputs:
-      namespace: ${{ steps.setup.outputs.namespace }}
-      vcluster_name: ${{ steps.setup.outputs.vcluster_name }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-        with:
-          persist-credentials: false
-          ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
-
-      - name: Set kubectl context to aws-dev-02
-        uses: ./.github/actions/set-kube-context
-
-      # An empty vcluster_namespace makes the action resolve the shared
-      # dynamo-deploy-test namespace, which is what aws-dev-02 expects.
-      - name: Setup vCluster and operator
-        id: setup
-        uses: ./.github/actions/setup-dynamo-operator
-        with:
-          vcluster_name: nightly-efa-${{ github.run_id }}
-          # From ECR, like the test images below: these nodes pull ECR without a secret.
-          registry: ${{ vars.ECR_REGISTRY }}
-          repository: ${{ vars.ECR_REPOSITORY }}
-          operator_tag: ${{ needs.operator-build.outputs.operator_default_tag }}
-          hf_token: ${{ secrets.HF_TOKEN }}
-          dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
-          dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-
+  # Within a run, SGLang starts after vLLM whatever vLLM concluded, so the two do
+  # not hold GPUs at the same time and a vLLM failure still leaves SGLang
+  # measured. The lanes of two overlapping runs can overlap: their names differ,
+  # and one group for both would make GitHub cancel a waiting lane.
   efa-deploy-test-vllm:
     name: vLLM EFA Deploy Test
-    needs: [compute-release-mode, operator-build, resolve-source-sha, vllm-efa-build, efa-deploy-operator]
+    needs: [compute-release-mode, resolve-source-sha, vllm-efa-build]
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
     runs-on: prod-deploy-tester-v1
-    # Setup is already done in efa-deploy-operator, so this bounds the test alone.
-    # The test carries @pytest.mark.timeout(1200) and its readiness wait is capped
-    # at 900s below that, so pytest fails with a report first; this is the backstop
-    # for a hang outside pytest. Safe to keep tight now that teardown is a separate
-    # always() job rather than a step this would skip.
-    timeout-minutes: 30
+    timeout-minutes: 75
+    concurrency:
+      group: efa-deploy-test-vllm-aws-dev-02
+      cancel-in-progress: false
     permissions:
       contents: read
     env:
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
+      NAMESPACE: dynamo-deploy-test
+      DGD_NAME: vllm-disagg-efa
+      PREPULL_NAME: efa-prepull-vllm
+      PREPULL_NODE_SELECTOR: node.kubernetes.io/instance-type=p5.48xlarge
+      PREPULL_TIMEOUT: 1200
+      PRIORITY_CLASS: ci-nightly-high-priority
+      MODEL_CACHE_PVC: shared-model-cache
+      # Pulled straight from ECR, no copy-to-ACR hop and no imagePullSecret:
+      # aws-dev-02 is an AWS cluster whose node instance role already grants
+      # ECR read. Tag shape must stay in sync with calculate-target-tag in
+      # shared-build-image.yml (cuda13 is the default, so it adds no suffix).
+      IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ needs.resolve-source-sha.outputs.source_sha }}-${{ needs.vllm-efa-build.outputs.target_tag_plain }}-nightly
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
 
+      # tbot renews the credentials in /teleport/kubeconfig.yaml, and a copy of
+      # it stops working within an hour, so prepare and cleanup read it in place.
+      - name: Clean up an earlier run and pre-pull the image
+        id: prepare
+        timeout-minutes: 30
+        env:
+          KUBECONFIG: /teleport/kubeconfig.yaml
+        run: .github/scripts/efa_deploy_test.sh prepare
+
+      # The test runs with a copy, made after the pre-pull so that it outlasts the test.
       - name: Set kubectl context to aws-dev-02
         uses: ./.github/actions/set-kube-context
 
-      - name: Connect to vCluster
-        id: connect-vcluster
-        uses: ./.github/actions/connect-vcluster
-        with:
-          vcluster_name: ${{ needs.efa-deploy-operator.outputs.vcluster_name }}
-          vcluster_namespace: ${{ needs.efa-deploy-operator.outputs.namespace }}
+      - name: Encode the kubeconfig for the test
+        id: kubeconfig
+        shell: bash
+        run: |
+          KUBECONFIG_B64=$(base64 < "${KUBECONFIG}" | tr -d '\n')
+          echo "::add-mask::${KUBECONFIG_B64}"
+          echo "kubeconfig_base64=${KUBECONFIG_B64}" >> "$GITHUB_OUTPUT"
 
+      # The pytest timeout (1200s) fails the test first; this bounds a hang outside it.
       - name: Run EFA deploy test
+        timeout-minutes: 30
         uses: ./.github/actions/dynamo-deploy-test
         with:
           dd_api_key: ${{ secrets.DD_API_KEY }}
           dd_env: nightly
-          kubeconfig_base64: ${{ steps.connect-vcluster.outputs.kubeconfig_base64 }}
-          namespace: default
+          kubeconfig_base64: ${{ steps.kubeconfig.outputs.kubeconfig_base64 }}
+          namespace: ${{ env.NAMESPACE }}
           registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          operator_tag: ${{ needs.operator-build.outputs.operator_default_tag }}
-          hf_token: ${{ secrets.HF_TOKEN }}
           framework: vllm
           test_name: vllm_efa
           test_file: tests/deploy/test_deploy_efa.py
-          extra_pytest_args: -m framework_with_efa
-          # Pulled straight from ECR, no copy-to-ACR hop and no imagePullSecret:
-          # aws-dev-02 is an AWS cluster whose node instance role already grants
-          # ECR read. Tag shape must stay in sync with calculate-target-tag in
-          # shared-build-image.yml (cuda13 is the default, so it adds no suffix).
-          image: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ needs.resolve-source-sha.outputs.source_sha }}-${{ needs.vllm-efa-build.outputs.target_tag_plain }}-nightly
+          model_cache_pvc: ${{ env.MODEL_CACHE_PVC }}
+          extra_pytest_args: -m framework_with_efa --efa-priority-class=${{ env.PRIORITY_CLASS }} --efa-nodes=${{ steps.prepare.outputs.nodes }}
+          image: ${{ env.IMAGE }}
           platform_arch: amd64
+          # The test deletes its own deployment; the step below backs it up.
+          cleanup_deployment: 'false'
+          # The test saves its own pods' manifests and logs. A cluster dump of the
+          # shared namespace would also upload other workloads' logs and specs.
+          dump_cluster_state: 'false'
+
+      - name: Clean up
+        if: ${{ always() && steps.prepare.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          KUBECONFIG: /teleport/kubeconfig.yaml
+        run: .github/scripts/efa_deploy_test.sh cleanup
 
   efa-deploy-test-sglang:
     name: SGLang EFA Deploy Test
-    needs: [compute-release-mode, operator-build, resolve-source-sha, sglang-efa-build, efa-deploy-operator, efa-deploy-test-vllm]
-    # Runs after the vLLM test whatever that test concluded, so the two never hold
-    # GPUs on the shared CI pool at the same time, but a vLLM failure still leaves
-    # SGLang measured. Cancellation stops the lane; failure does not.
-    #
-    # `!cancelled()` replaces the default "every need succeeded" rule, so the two
-    # needs this job genuinely cannot run without -- the vCluster and the image --
-    # have to be spelled out again. Only efa-deploy-test-vllm is allowed to fail.
-    if: ${{ !cancelled() && needs.compute-release-mode.outputs.run_tests == 'true' && needs.efa-deploy-operator.result == 'success' && needs.sglang-efa-build.result == 'success' }}
+    needs: [compute-release-mode, resolve-source-sha, sglang-efa-build, efa-deploy-test-vllm]
+    # `!cancelled()` replaces the default "every need succeeded" rule, so the need
+    # this job cannot run without -- the image -- has to be spelled out again.
+    if: ${{ !cancelled() && needs.compute-release-mode.outputs.run_tests == 'true' && needs.sglang-efa-build.result == 'success' }}
     runs-on: prod-deploy-tester-v1
-    # Same reasoning as the vLLM job. Bring-up is dominated by the cold image
-    # pull rather than by engine startup (measured on aws-dev-02: ~10 min to all
-    # pods ready cold, ~1.5 min once the image is on the nodes), which the test's
-    # own 900s readiness wait covers.
-    timeout-minutes: 30
+    timeout-minutes: 75
+    concurrency:
+      group: efa-deploy-test-sglang-aws-dev-02
+      cancel-in-progress: false
     permissions:
       contents: read
     env:
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
+      NAMESPACE: dynamo-deploy-test
+      DGD_NAME: sglang-disagg-efa
+      PREPULL_NAME: efa-prepull-sglang
+      PREPULL_NODE_SELECTOR: node.kubernetes.io/instance-type=p5.48xlarge
+      PREPULL_TIMEOUT: 1200
+      PRIORITY_CLASS: ci-nightly-high-priority
+      MODEL_CACHE_PVC: shared-model-cache
+      # Straight from ECR, as for vLLM above.
+      IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ needs.resolve-source-sha.outputs.source_sha }}-${{ needs.sglang-efa-build.outputs.target_tag_plain }}-nightly
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
 
+      # tbot renews the credentials in /teleport/kubeconfig.yaml, and a copy of
+      # it stops working within an hour, so prepare and cleanup read it in place.
+      - name: Clean up an earlier run and pre-pull the image
+        id: prepare
+        timeout-minutes: 30
+        env:
+          KUBECONFIG: /teleport/kubeconfig.yaml
+        run: .github/scripts/efa_deploy_test.sh prepare
+
+      # The test runs with a copy, made after the pre-pull so that it outlasts the test.
       - name: Set kubectl context to aws-dev-02
         uses: ./.github/actions/set-kube-context
 
-      - name: Connect to vCluster
-        id: connect-vcluster
-        uses: ./.github/actions/connect-vcluster
-        with:
-          vcluster_name: ${{ needs.efa-deploy-operator.outputs.vcluster_name }}
-          vcluster_namespace: ${{ needs.efa-deploy-operator.outputs.namespace }}
-
-      # The vLLM stack normally tears itself down in the test's own fixture, but
-      # that does not survive a job timeout or a lost runner, and
-      # dynamo-deploy-test's fallback cleanup cannot help: its GRAPH_NAME reads
-      # steps.deploy.outputs.graph_name, which the pytest step never sets, so it
-      # always reports "already cleaned up". Without this, a stranded vLLM stack
-      # would still hold GPUs while SGLang runs -- the one thing running the two
-      # lanes sequentially is meant to prevent.
-      - name: Delete any stranded vLLM EFA deployment
+      - name: Encode the kubeconfig for the test
+        id: kubeconfig
         shell: bash
-        env:
-          KUBECONFIG_B64: ${{ steps.connect-vcluster.outputs.kubeconfig_base64 }}
-          PREFLIGHT_KUBECONFIG: ${{ github.workspace }}/.kubeconfig-preflight
         run: |
-          set -euo pipefail
-          printf '%s' "${KUBECONFIG_B64}" | base64 -d > "${PREFLIGHT_KUBECONFIG}"
-          chmod 600 "${PREFLIGHT_KUBECONFIG}"
-          export KUBECONFIG="${PREFLIGHT_KUBECONFIG}"
-          kubectl delete dynamographdeployment vllm-disagg-efa \
-            -n default --ignore-not-found --timeout=180s
-          # Deletion returns once the DGD object is gone; the pods it owned can
-          # outlive it, and those are what hold the GPUs and EFA devices.
-          SEL="nvidia.com/dynamo-graph-deployment-name=vllm-disagg-efa"
-          if ! kubectl wait --for=delete pod -l "${SEL}" -n default --timeout=180s; then
-            # wait also exits non-zero when the selector matched nothing, which
-            # is the normal path. Only pods that outlived the timeout matter, and
-            # they are worth a warning rather than a failure: SGLang may still
-            # schedule, and a hard failure here would lose that run entirely.
-            REMAINING=$(kubectl get pod -l "${SEL}" -n default -o name | wc -l | tr -d ' ')
-            [ "${REMAINING}" -eq 0 ] || echo "::warning::${REMAINING} stranded vllm-disagg-efa pod(s) still hold GPUs/EFA devices"
-          fi
-          rm -f "${PREFLIGHT_KUBECONFIG}"
+          KUBECONFIG_B64=$(base64 < "${KUBECONFIG}" | tr -d '\n')
+          echo "::add-mask::${KUBECONFIG_B64}"
+          echo "kubeconfig_base64=${KUBECONFIG_B64}" >> "$GITHUB_OUTPUT"
 
       - name: Run EFA deploy test
+        timeout-minutes: 30
         uses: ./.github/actions/dynamo-deploy-test
         with:
           dd_api_key: ${{ secrets.DD_API_KEY }}
           dd_env: nightly
-          kubeconfig_base64: ${{ steps.connect-vcluster.outputs.kubeconfig_base64 }}
-          namespace: default
+          kubeconfig_base64: ${{ steps.kubeconfig.outputs.kubeconfig_base64 }}
+          namespace: ${{ env.NAMESPACE }}
           registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          operator_tag: ${{ needs.operator-build.outputs.operator_default_tag }}
-          hf_token: ${{ secrets.HF_TOKEN }}
           framework: sglang
           test_name: sglang_efa
           test_file: tests/deploy/test_deploy_efa_sglang.py
-          extra_pytest_args: -m framework_with_efa
-          # Straight from ECR, as for vLLM above.
-          image: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ needs.resolve-source-sha.outputs.source_sha }}-${{ needs.sglang-efa-build.outputs.target_tag_plain }}-nightly
+          model_cache_pvc: ${{ env.MODEL_CACHE_PVC }}
+          extra_pytest_args: -m framework_with_efa --efa-priority-class=${{ env.PRIORITY_CLASS }} --efa-nodes=${{ steps.prepare.outputs.nodes }}
+          image: ${{ env.IMAGE }}
           platform_arch: amd64
+          cleanup_deployment: 'false'
+          dump_cluster_state: 'false'
 
-  efa-deploy-cleanup:
-    name: EFA Deploy Cleanup
-    if: always()
-    needs: [efa-deploy-operator, efa-deploy-test-vllm, efa-deploy-test-sglang]
-    runs-on: prod-deploy-tester-v1
-    permissions:
-      contents: read
-    env:
-      KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
-    steps:
-      # No ref: here, matching deploy-cleanup above. Teardown needs only the
-      # vCluster name and namespace, both passed in from efa-deploy-operator's
-      # outputs, so it does not depend on the commit this job checks out. Pinning
-      # the resolved SHA also tripped CodeQL's untrusted-checkout and
-      # cache-poisoning rules -- a false positive on a workflow with no
-      # pull_request trigger, but not worth carrying for no behavioural gain.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-        with:
-          persist-credentials: false
-
-      - name: Set kubectl context to aws-dev-02
-        uses: ./.github/actions/set-kube-context
-
-      - name: Teardown vCluster
-        if: needs.efa-deploy-operator.outputs.vcluster_name != '' && needs.efa-deploy-operator.outputs.namespace != ''
-        uses: ./.github/actions/teardown-dynamo-operator
-        with:
-          vcluster_name: ${{ needs.efa-deploy-operator.outputs.vcluster_name }}
-          vcluster_namespace: ${{ needs.efa-deploy-operator.outputs.namespace }}
+      - name: Clean up
+        if: ${{ always() && steps.prepare.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          KUBECONFIG: /teleport/kubeconfig.yaml
+        run: .github/scripts/efa_deploy_test.sh cleanup
 
   # ============================================================================
   # COMPLIANCE

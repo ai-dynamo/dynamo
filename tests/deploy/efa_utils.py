@@ -540,14 +540,34 @@ async def run_efa_deployment_check(
         for service in deployment_spec.services:
             deployment_spec.set_runtime_version(runtime_version, service.name)
 
+    config = request.config
+    model_cache_pvc = config.getoption("--model-cache-pvc")
+    if model_cache_pvc:
+        deployment_spec.mount_model_cache_pvc(
+            model_cache_pvc, config.getoption("--model-cache-mount")
+        )
+        # Anonymous Hugging Face requests are rate-limited (HTTP 429), and the
+        # manifests' token secret is optional, so load from the cache only.
+        for service in deployment_spec.services:
+            deployment_spec.set_service_env_var(service.name, "HF_HUB_OFFLINE", "1")
+    priority_class = config.getoption("--efa-priority-class")
+    if priority_class:
+        deployment_spec.set_priority_class(priority_class)
+    nodes = [node for node in config.getoption("--efa-nodes").split(",") if node]
+    if nodes:
+        deployment_spec.restrict_to_nodes(nodes)
+
     logger.info(
         "Starting %s EFA deploy test (image: %s, runtime version override: %s, "
-        "model: %s, namespace: %s)",
+        "model: %s, namespace: %s, model cache: %s, priority class: %s, nodes: %s)",
         profile.name,
         image,
         runtime_version,
         EFA_MODEL_NAME,
         namespace,
+        model_cache_pvc or None,
+        priority_class or None,
+        nodes or None,
     )
 
     async with ManagedDeployment(
@@ -556,6 +576,10 @@ async def run_efa_deployment_check(
         namespace=namespace,
         skip_service_restart=skip_service_restart,
         readiness_timeout=EFA_READINESS_TIMEOUT,
+        # A crash loop or a bad image fails now instead of after the full budget.
+        fail_fast_startup=True,
+        # CI runs these tests in the shared dynamo-deploy-test namespace.
+        shared_namespace=True,
     ) as deployment:
         # Both workers must be present — disaggregation is the whole point.
         worker_pods = deployment.get_pods(list(profile.worker_services))

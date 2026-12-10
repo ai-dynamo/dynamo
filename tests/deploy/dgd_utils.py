@@ -288,11 +288,17 @@ class ServiceSpec:
             return
         self._spec["envs"] = value
 
+    def pod_spec(self) -> dict:
+        """The service's pod spec, created if missing: ``podTemplate.spec`` in
+        v1beta1, ``extraPodSpec`` in v1alpha1."""
+        if self._schema == SCHEMA_V1BETA1:
+            return self._spec.setdefault("podTemplate", {}).setdefault("spec", {})
+        return self._spec.setdefault("extraPodSpec", {})
+
     def add_pvc_mount(self, pvc_name: str, mount_point: str) -> None:
         """Mount an existing PVC using the service's CRD schema. Idempotent."""
         if self._schema == SCHEMA_V1BETA1:
-            pod = self._spec.setdefault("podTemplate", {}).setdefault("spec", {})
-            volumes = pod.setdefault("volumes", [])
+            volumes = self.pod_spec().setdefault("volumes", [])
             if not any(v.get("name") == pvc_name for v in volumes):
                 volumes.append(
                     {"name": pvc_name, "persistentVolumeClaim": {"claimName": pvc_name}}
@@ -636,6 +642,35 @@ class DeploymentSpec:
         for service in self.services:
             service.add_pvc_mount(pvc_name, mount_point)
 
+    def set_priority_class(self, priority_class: str) -> None:
+        """Set ``priorityClassName`` on every service's pods."""
+        for service in self.services:
+            service.pod_spec()["priorityClassName"] = priority_class
+
+    def restrict_to_nodes(self, hostnames: list[str]) -> None:
+        """Schedule every service's pods only on nodes whose
+        ``kubernetes.io/hostname`` is in ``hostnames``, on top of any node
+        affinity the manifest already requires."""
+        for service in self.services:
+            required = (
+                service.pod_spec()
+                .setdefault("affinity", {})
+                .setdefault("nodeAffinity", {})
+                .setdefault("requiredDuringSchedulingIgnoredDuringExecution", {})
+            )
+            terms = required.setdefault("nodeSelectorTerms", [])
+            if not terms:
+                terms.append({})
+            # Node selector terms are ORed, so each one gets the restriction.
+            for term in terms:
+                term.setdefault("matchExpressions", []).append(
+                    {
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": list(hostnames),
+                    }
+                )
+
     def set_frontend_sidecar_image(
         self, image: str, service_name: Optional[str] = None
     ):
@@ -922,6 +957,9 @@ class ManagedDeployment:
     # instead of pytest-timeout killing the test mid-wait with a bare traceback.
     readiness_timeout: int = 1800
     fail_fast_startup: bool = False
+    # The namespace also holds other workloads. CI uploads the failure
+    # diagnostics, so they cover only this deployment's pods.
+    shared_namespace: bool = False
     cleanup_errors: list[Exception] = field(default_factory=list, init=False)
 
     _custom_api: Optional[client.CustomObjectsApi] = None
@@ -1406,14 +1444,20 @@ class ManagedDeployment:
             return None
 
     async def _get_pod_events(self) -> List[str]:
-        """Fetch warning events for pods in this deployment's namespace."""
+        """Fetch warning events for pods in this deployment's namespace.
+
+        In a shared namespace, only for this deployment's pods.
+        """
         try:
             assert self._core_api is not None, "Kubernetes API not initialized"
             events = await self._core_api.list_namespaced_event(self.namespace)
+            pod_prefix = f"{self._deployment_name}-"
             warnings = []
             for event in events.items:
                 if event.type != "Normal" and event.involved_object.kind == "Pod":
                     name = event.involved_object.name or "unknown"
+                    if self.shared_namespace and not name.startswith(pod_prefix):
+                        continue
                     reason = event.reason or ""
                     msg = event.message or ""
                     warnings.append(f"{name}: {reason} - {msg}")
@@ -2032,7 +2076,8 @@ class ManagedDeployment:
     async def _cleanup(self, failed: bool = False):
         pending_cancellation: asyncio.CancelledError | None = None
         try:
-            if failed:
+            # The snapshot lists every pod, service and DGD in the namespace.
+            if failed and not self.shared_namespace:
                 try:
                     async with asyncio.timeout(DISCOVERY_SNAPSHOT_TIMEOUT):
                         await self._capture_discovery_state()
