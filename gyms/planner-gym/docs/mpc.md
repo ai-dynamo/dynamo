@@ -282,6 +282,8 @@ The policy key `dynamo_mpc_config` of
 campaign preparation merges a case's entry into `config` of the `mpc`
 autoscaler of its job
 ([format and checks](comparison-60.md#dynamo-mpc-settings-for-each-case)).
+The [current standings](../README.md#current-standings) are those of runs with
+these settings ([Dynamo-MPC's row](reproducibility.md#dynamo-mpcs-row)).
 
 ## Runtime requirement
 

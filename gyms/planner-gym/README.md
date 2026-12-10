@@ -139,8 +139,8 @@ prefill and decode; disaggregated serving has a prefill pool and a decode pool.
 3. **Mean rank** orders the table. The marker shows it between 1 (best) and 6.
 4. **Wins.** Traces on which the planner had the best score; a tie splits the win.
 5. **SLO success.** Mean good rate on the same traces. Read it with the rank:
-   here Static meets the objectives more often than Dynamo-MPC and is sixth,
-   as it uses the most GPU hours.
+   here Dynamo-Agent meets the objectives more often than Reactive and is
+   fifth, a place below it, as it uses more GPU hours.
 
 Below the core leaderboard the tab plots
 [goodput per GPU against goodput](#goodput-per-gpu-against-goodput). The table
@@ -190,10 +190,11 @@ means cover the traces that all six planners completed, as the ranks do, so a
 planner's mean on the horizontal axis is its SLO success in the core
 leaderboard.
 
-On aggregated serving only Dynamo-planner's mean is on the front: 67.7% of the
-requests at 97.3% of the best goodput per GPU. On disaggregated serving two
-means are on it: Dynamo-planner's with 75.5% of the requests at 99.7% of the
-best goodput per GPU, and Dynamo-MPC's with 77.4% at 89.2%.
+On aggregated serving two means are on the front: Dynamo-MPC's with 67.6% of
+the requests at 98.1% of the best goodput per GPU, and Dynamo-planner's with
+67.7% at 97.1%. On disaggregated serving two means are on it as well:
+Dynamo-planner's with 75.5% of the requests at 99.4% of the best goodput per
+GPU, and Dynamo-Agent's with 77.3% at 84.5%.
 
 #### Latency & SLO
 
@@ -273,11 +274,11 @@ address names the trace (`traces.html#A-HT-S03`), so a view can be shared.
    oscillations are reversals, a pool scaled one way and then back.
 6. **SLO status.** The flag of the Latency & SLO tab.
 
-On this trace KEDA serves 77.4% of the requests within the objectives with
-20.6 GPUs on average and is first. Dynamo-Agent serves 87.2% with 23.6 GPUs
-and is second, and Reactive 84.8% with 23.5 GPUs and is third. Dynamo-planner
-and Dynamo-MPC keep the starting fleet of 16 GPUs, as Static does, and all
-three serve 50.0%.
+On this trace Dynamo-MPC serves 80.2% of the requests within the objectives
+with 21.1 GPUs on average and is first. KEDA serves 77.4% with 20.6 GPUs and
+is second, Dynamo-Agent 87.2% with 23.6 GPUs and is third, and Reactive 84.8%
+with 23.5 GPUs and is fourth. Dynamo-planner keeps the starting fleet of
+16 GPUs, as Static does, and both serve 50.0%.
 
 ![Traces tab: arrivals, queue, latency, cache use, workers and GPUs of every planner over the time of the trace](docs/images/leaderboard/trace-behavior.png)
 
@@ -299,18 +300,20 @@ disaggregated serving) and provisioned GPUs. A chart of prefix cache reuse
 appears only for a run that recorded it; no run of the current results did.
 Each point is a mean over a time bucket, and a trace has at most 600 points:
 5 seconds to 20 minutes each, by trace length. The six hours shown explain the
-table above: Reactive holds 3 workers and KEDA holds 3 for most of the time,
-Dynamo-Agent moves between about 2 and 4.5, and Dynamo-MPC, Dynamo-planner and
-Static stay at 2 while their ITL is above the 50 ms objective in most buckets.
+table above: Reactive holds 3 workers, KEDA and Dynamo-MPC hold 3 for most of
+the time, with Dynamo-MPC between 2 and 4, Dynamo-Agent moves between about 2
+and 4.5, and Dynamo-planner and Static stay at 2 while their ITL is above the
+50 ms objective in most buckets.
 
 ### Current standings
 
 The runs of Dynamo-planner, KEDA, Reactive and Static, 60 each, were replayed
 on 2026-12-07 (UTC) on this tree. Dynamo-planner, KEDA and Reactive ran each
 trace with its own settings ([how they reproduce](docs/reproducibility.md)).
-Dynamo-MPC's 60 runs were replayed on 2026-12-08 (UTC) on this tree, each
+Dynamo-MPC's 60 runs were replayed on 2026-12-09 (UTC) on this tree, each
 trace with its own settings
-([per-trace settings](docs/mpc.md#per-trace-settings-for-the-60-traces)).
+([per-trace settings](docs/mpc.md#per-trace-settings-for-the-60-traces),
+[Dynamo-MPC's row](docs/reproducibility.md#dynamo-mpcs-row)).
 Dynamo-Agent's 60 runs were replayed on 2026-12-05 and 2026-12-06 (UTC) on
 this tree, with its one configuration
 ([Dynamo-Agent's row](docs/reproducibility.md#dynamo-agents-row)).
@@ -345,23 +348,23 @@ like for like. Static keeps the original fleet and has nothing to tune.
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 2.133 | 12.45 | 67.71% | 18,969.5 |
-| 2 | KEDA | 2.467 | 6.95 | 66.07% | 19,743.1 |
-| 3 | Reactive | 2.783 | 7.95 | 64.08% | 17,814.9 |
-| 4 | Dynamo-MPC | 4.067 | 1.20 | 61.78% | 20,737.7 |
-| 5 | Dynamo-Agent | 4.500 | 1.00 | 66.25% | 22,034.2 |
-| 6 | Static | 5.050 | 0.45 | 62.34% | 27,718.9 |
+| 1 | Dynamo-MPC | 2.283 | 12.40 | 67.63% | 18,803.8 |
+| 2 | Dynamo-planner | 2.667 | 6.40 | 67.71% | 18,969.5 |
+| 3 | KEDA | 2.883 | 4.90 | 66.07% | 19,743.1 |
+| 4 | Reactive | 3.050 | 5.90 | 64.08% | 17,814.9 |
+| 5 | Dynamo-Agent | 4.900 | 0.00 | 66.25% | 22,034.2 |
+| 6 | Static | 5.217 | 0.40 | 62.34% | 27,718.9 |
 
 #### Disaggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 1.467 | 20.00 | 75.46% | 18,819.2 |
-| 2 | Reactive | 2.583 | 2.00 | 72.58% | 20,011.4 |
-| 3 | KEDA | 2.983 | 5.50 | 72.55% | 22,065.4 |
-| 4 | Dynamo-MPC | 4.000 | 1.50 | 77.37% | 22,051.7 |
-| 5 | Dynamo-Agent | 4.733 | 1.00 | 77.28% | 25,084.3 |
-| 6 | Static | 5.233 | 0.00 | 57.12% | 23,897.4 |
+| 1 | Dynamo-planner | 1.733 | 15.00 | 75.46% | 18,819.2 |
+| 2 | Dynamo-MPC | 2.517 | 8.00 | 74.19% | 18,884.0 |
+| 3 | Reactive | 2.950 | 2.00 | 72.58% | 20,011.4 |
+| 4 | KEDA | 3.333 | 4.00 | 72.55% | 22,065.4 |
+| 5 | Dynamo-Agent | 5.000 | 1.00 | 77.28% | 25,084.3 |
+| 6 | Static | 5.467 | 0.00 | 57.12% | 23,897.4 |
 
 The same data without a browser:
 
@@ -425,7 +428,8 @@ software GL, and no `--disable-gpu`.
 Then update the sentences of this page that state results:
 
 - under [Aggregated and Disaggregated](#aggregated-and-disaggregated), item 5
-  of the first figure (Static's place and GPU hours);
+  of the first figure (the two planners it compares, their places and GPU
+  hours);
 - the last paragraph of
   [Goodput per GPU against goodput](#goodput-per-gpu-against-goodput): the
   planners on each front and their percentages;
