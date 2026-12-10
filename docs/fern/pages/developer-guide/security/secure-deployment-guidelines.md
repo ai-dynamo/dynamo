@@ -164,6 +164,14 @@ you use.
   expected name). For the NATS transport, enable TLS with `NATS_TLS_CA_CERT_PATH`.
   This protects the confidentiality and integrity of request-plane traffic in
   transit.
+- **Response streams are plaintext on Velo.** The default Velo response plane
+  has no TLS. While any `DYN_TCP_TLS_*` certificate or key path is set, or
+  `DYN_TCP_TLS_INSECURE` is true, Dynamo selects the `tcp` response plane
+  instead. Selecting `tcp` does not by itself encrypt responses: the TCP listener
+  still needs a server certificate and key (`DYN_TCP_TLS_CERT_PATH` and
+  `DYN_TCP_TLS_KEY_PATH`). `DYN_TCP_TLS_SERVER_NAME` alone, or
+  `DYN_TCP_TLS_INSECURE=false`, leaves Velo selected. Explicit `quic` uses its
+  own TLS configuration.
 - **Authenticate both ends with mutual TLS (mTLS).** Set
   `DYN_TCP_TLS_CLIENT_CA_CERT_PATH` on the server so it requires clients to present
   a certificate — an unauthenticated client is then rejected at the handshake;

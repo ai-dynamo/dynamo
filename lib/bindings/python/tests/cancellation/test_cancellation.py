@@ -304,22 +304,31 @@ async def test_client_loop_break(temp_file_store, server, client):
 @pytest.mark.forked
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_plane", ["nats", "tcp"], indirect=True)
-async def test_server_context_cancel(temp_file_store, server, client):
+async def test_server_context_cancel(temp_file_store, runtime, server, client):
     _, handler = server
     stream = await client.generate("_generate_and_cancel_context")
 
-    iteration_count = 0
+    received = []
+    error = None
     try:
         async for annotated in stream:
             number = annotated.data()
             print(f"Received iteration: {number}")
-            assert number == iteration_count
-            iteration_count += 1
-        assert False, "Stream completed without cancellation"
+            received.append(number)
     except ValueError as e:
-        # Verify the expected cancellation exception is received
+        error = e
+
+    if runtime.response_plane == "velo":
+        # Velo delivers what the engine yielded before the stop, then ends the
+        # stream cleanly.
+        assert received == [0, 1]
+        assert error is None
+    else:
+        # tcp and QUIC end the stream at the worker without its final frame.
         # TODO: Should this be a asyncio.CancelledError?
-        assert str(e).startswith(
+        assert received == list(range(len(received)))
+        assert error is not None, "Stream completed without cancellation"
+        assert str(error).startswith(
             "Unavailable: Stream ended before generation completed"
         )
 
@@ -357,12 +366,13 @@ async def test_server_raise_cancelled(temp_file_store, server, client):
 
 async def _wait_for_cancelled_request(request, handler):
     stream = await request
-    # Cancellation propagates asynchronously, so responses can arrive before it completes.
+    # Cancellation propagates asynchronously, so responses can arrive before it
+    # completes. Velo also delivers the handler's CancelledError after the stop.
     try:
         async for _ in stream:
             pass
     except ValueError as error:
-        if str(error) != "Cancelled: CancelledError":
+        if not str(error).startswith("Cancelled: CancelledError"):
             raise
     await handler.context_cancelled.wait()
 

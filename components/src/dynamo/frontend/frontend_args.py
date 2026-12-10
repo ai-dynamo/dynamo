@@ -885,8 +885,9 @@ class FrontendArgGroup(ArgGroup):
             default=None,
             help=(
                 "Select the response transport. Frontend and workers must match. "
-                "When unset, the runtime uses tcp. velo has no TLS, so it falls "
-                "back to tcp while any DYN_TCP_TLS_* setting is present."
+                "When unset, the runtime uses velo. velo has no TLS, so it falls "
+                "back to tcp while any DYN_TCP_TLS_*_PATH setting is present or "
+                "DYN_TCP_TLS_INSECURE is true."
             ),
             choices=["tcp", "quic", "velo"],
             env=self.env,
