@@ -362,6 +362,29 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_publisher_zmq_suspicious_events_total` | counter | `event_type`, `reason` | Suspicious KV events that were still forwarded. | |
 | `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
 
+The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total` say why the publisher left an event out. A filtered event takes no event ID, so it does not count as a gap in `dynamo_component_kv_publisher_engines_dropped_events_total`.
+
+| Reason | Meaning |
+|--------|---------|
+| `ignored_event` | An event type the publisher does not use. |
+| `unscoped_multimodal_request` | A store from an engine-owned or request-scoped source whose internal `sglang-mm-v1:` cache namespace differs from its explicit `request_cache_salt`, including `null`. Omitted request metadata does not trigger this filter. |
+| `non_local_locality` | The event's `locality` is not local to the worker. |
+| `unknown_medium` | The event names a storage medium the publisher does not recognize. |
+| `unsupported_ownership` | The event's `ownership` is `kvcr`. The KV state agent publishes those events, not the worker's own publisher. |
+| `unknown_ownership` | The event's `ownership` value is not recognized. |
+| `ambiguous_cache_namespace` | A store that takes its cache namespace from a parent block stored under conflicting namespaces. |
+| `non_main_attention_kind` | The event names a KV cache group kind that the Router does not index, such as a sliding-window group or a recurrent group the worker did not declare. |
+| `non_main_attention_group` | The same, for an event that names only its group index. The kind comes from an earlier store of that group. |
+| `unknown_kind` | The event's KV cache group kind is not recognized. |
+| `unlearned_group_idx` | The event names only a group index, and no earlier store gave that group's kind. |
+| `partial_block` | A store smaller than the KV block size from a worker that has already stored a full block: the partial tail vLLM publishes with `--prefix-match-unit`. |
+| `checkpoint_unchanged` | Expected. A recurrent group's store or removal that neither completed a recurrent-state checkpoint nor broke a complete one. With several recurrent groups, every checkpoint filters all but one group's event. |
+| `recurrent_placeholder` | A recurrent group's store with no block size. The engine does not publish self-describing recurrent events, so the Router gets no checkpoint. |
+| `recurrent_block_size` | A recurrent group's store whose block size is not the worker's KV block size, so it names no checkpoint the Router can match. |
+| `recurrent_duplicate_hash` | A malformed recurrent group's store: it repeats a block hash or names its own parent. |
+
+The four recurrent values appear only on workers that publish [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
+
 ### Engine State
 
 Label sets depend on the worker type:

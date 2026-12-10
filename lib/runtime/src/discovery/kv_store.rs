@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -801,7 +799,9 @@ mod tests {
         EventChannelQuery, EventSourceQuery, EventTransport, ModelTaintsUpdate,
     };
     use crate::protocols::EndpointId;
+    use futures::StreamExt;
     use std::collections::HashSet;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn endpoint_instance(instance_id: u64) -> DiscoveryInstance {
@@ -1357,8 +1357,6 @@ mod tests {
 
     #[tokio::test]
     async fn watch_reports_a_resync_after_the_backend_lags() {
-        use crate::storage::kv::Bucket;
-
         let store = kv::Manager::memory();
         let client = KVStoreDiscovery::new(store.clone(), CancellationToken::new());
         let mut stream = client
