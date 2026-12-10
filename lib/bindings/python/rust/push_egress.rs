@@ -793,7 +793,23 @@ impl PythonPushEngine {
                             .to_string(),
                     );
                 }
-                Some(Err(error)) => sink.close_with_dynamo_error(map_python_exception(error)),
+                Some(Err(error)) => {
+                    // Classifying the exception reads it under the GIL.
+                    match tokio::task::spawn_blocking(move || map_python_exception(error)).await {
+                        Ok(error) => sink.close_with_dynamo_error(error),
+                        Err(e) => {
+                            tracing::error!(
+                                request_id,
+                                error = %e,
+                                "push egress: failed to offload the python exception classification"
+                            );
+                            sink.close_with_error(format!(
+                                "critical error: failed to offload the python exception \
+                                 classification to a blocking task: {e}"
+                            ));
+                        }
+                    }
+                }
             }
         });
 

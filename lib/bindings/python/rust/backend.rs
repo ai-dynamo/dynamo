@@ -765,6 +765,7 @@ impl PyEngineCore {
         let event_loop = self.event_loop.clone();
         let trace_context = get_distributed_tracing_context();
         let request_id = ctx.id().to_string();
+        let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
         self.request_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -805,8 +806,10 @@ impl PyEngineCore {
 
         // Pythonize the request, call generate(request, context=ctx), and
         // turn the resulting Python async generator into a Rust stream.
-        let stream = tokio::task::spawn_blocking(move || -> PyResult<_> {
-            Python::attach(|py| {
+        // A handler that raises here is classified on the blocking thread too:
+        // classifying the exception reads it under the GIL.
+        let stream = tokio::task::spawn_blocking(move || -> Result<_, DynamoError> {
+            Python::attach(|py| -> PyResult<_> {
                 let py_request = pythonize(py, &request)?;
                 let py_ctx = Py::new(
                     py,
@@ -825,9 +828,12 @@ impl PyEngineCore {
                 let bound = engine.bind(py);
                 let gen_obj = bound.call_method("generate", (py_request,), Some(&kwargs))?;
 
+                // Pulls each item, and tells the end of the stream from a
+                // failure, on a blocking thread rather than a runtime worker.
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
-                pyo3_async_runtimes::tokio::into_stream_with_locals_v1(locals, gen_obj)
+                crate::engine::demand_driven_python_stream(locals, gen_obj, nvtx_key)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -835,10 +841,9 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("generate offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        Ok((stream.boxed(), request_state_guard))
+        Ok((stream, request_state_guard))
     }
 }
 
@@ -1357,7 +1362,7 @@ impl LLMEngine for PyLLMEngine {
                 let py_obj = match item {
                     Ok(obj) => obj,
                     Err(e) => {
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(e, None).await);
                         return;
                     }
                 };
@@ -1386,8 +1391,11 @@ impl LLMEngine for PyLLMEngine {
                 match parsed {
                     Ok(Ok(chunk)) => yield Ok(chunk),
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, "failed to parse chunk from python engine");
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(
+                            e,
+                            Some("failed to parse chunk from python engine"),
+                        )
+                        .await);
                         return;
                     }
                     Err(e) => {
@@ -1517,7 +1525,7 @@ impl RawEngine for PyRawEngine {
                 let py_obj = match item {
                     Ok(obj) => obj,
                     Err(e) => {
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(e, None).await);
                         return;
                     }
                 };
@@ -1541,8 +1549,11 @@ impl RawEngine for PyRawEngine {
                 match parsed {
                     Ok(Ok(value)) => yield Ok(value),
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, "failed to parse chunk from python raw engine");
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(
+                            e,
+                            Some("failed to parse chunk from python raw engine"),
+                        )
+                        .await);
                         return;
                     }
                     Err(e) => {
@@ -1697,6 +1708,32 @@ where
         return Ok(None);
     }
     Ok(Some(attr.extract::<T>().map_err(Into::into)?))
+}
+
+/// [`py_err_to_dynamo`] on a blocking thread, for errors that end a request
+/// stream: classifying (and logging) the exception reads it under the GIL,
+/// which must not park a Tokio runtime worker. `log`, if set, is logged with
+/// the exception at error level.
+async fn py_err_to_dynamo_off_runtime(err: PyErr, log: Option<&'static str>) -> DynamoError {
+    // Keep the request's span on the log from the blocking thread.
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        if let Some(log) = log {
+            tracing::error!(error = %err, "{log}");
+        }
+        py_err_to_dynamo(err)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "python exception classification offload error");
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Unknown))
+            .message(format!(
+                "python exception classification offload error: {e}"
+            ))
+            .build()
+    })
 }
 
 /// Map a Python exception to a `BackendError` variant. `DynamoException`

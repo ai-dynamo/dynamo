@@ -152,7 +152,7 @@ fn blocking_task_failed(step: &str, error: tokio::task::JoinError) -> PyErr {
 
 /// Each `__anext__` call and the end-of-stream check that follows the last one run on a
 /// blocking task, for the reason given on [`invoke_generator`].
-fn demand_driven_python_stream(
+pub(crate) fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
     nvtx_key: Option<u64>,

@@ -23,16 +23,23 @@ must keep getting `/v1/models` answered within PROBE_TIMEOUT_S.
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from typing import AsyncGenerator, Dict
 
 import pytest
 
-from dynamo.llm import HttpAsyncEngine, HttpService
+from dynamo._core import backend
+from dynamo.common.backend.engine import EngineConfig, LLMEngine
+from dynamo.llm import HttpAsyncEngine, HttpService, ModelInput
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime import DistributedRuntime
+from tests.utils.constants import DefaultPort
+from tests.utils.port_utils import reserved_ports
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -261,3 +268,197 @@ async def test_gil_hold_does_not_stall_http_routes(
             await _cancel(reader)
         await _kill(backend)
         runtime.shutdown()
+
+
+FAILING_STREAMS = 8
+FAILING_ENDPOINT = "gil_fail_test.backend.generate"
+
+# Sends FAILING_STREAMS requests from a process with a GIL of its own and probes the serving
+# process's system `/live` until every stream has ended. Prints the probes and how each stream
+# ended.
+FAILING_CLIENT_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, http.client, json, sys, threading, time
+    from dynamo.runtime import DistributedRuntime
+
+    endpoint, port, streams, probe_timeout = (
+        sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]))
+    probes, done = [], threading.Event()
+
+    def probe():
+        while not done.is_set():
+            started_at, t0, error = time.time(), time.monotonic(), None
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=probe_timeout)
+            try:
+                # Any status will do: it is the route answering that counts, not readiness.
+                c.request("GET", "/live")
+                c.getresponse().read()
+            except (OSError, http.client.HTTPException) as e:
+                error = repr(e)
+            finally:
+                c.close()
+            probes.append([started_at, error, time.monotonic() - t0])
+            time.sleep(0.05)
+
+    async def stream(client):
+        try:
+            async for _ in await client.generate({"token_ids": [1, 2, 3]}):
+                pass
+        except Exception as e:
+            return [type(e).__name__, str(e)]
+        return None
+
+    async def main():
+        runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
+        client = await runtime.endpoint(endpoint).client()
+        await asyncio.wait_for(client.wait_for_instances(), timeout=30)
+        prober = threading.Thread(target=probe, daemon=True)
+        prober.start()
+        try:
+            ends = await asyncio.wait_for(
+                asyncio.gather(*(stream(client) for _ in range(streams))), timeout=60)
+        finally:
+            done.set()
+            prober.join()
+        print(json.dumps({"probes": probes, "ends": ends}), flush=True)
+        runtime.shutdown()
+
+    asyncio.run(main())
+    """
+)
+
+_hold_once = threading.Lock()
+_hold_window: list[float] = []
+
+
+class SlowToRenderError(InvalidArgument):
+    """Holds the GIL for HOLD_S the first time it is rendered off the event loop thread.
+
+    Rendering is what classifying the exception does, so the hold happens while the
+    other failing streams wait to be classified.
+    """
+
+    def __str__(self) -> str:
+        if threading.current_thread() is not threading.main_thread() and (
+            _hold_once.acquire(blocking=False)
+        ):
+            _hold_window.append(time.time())
+            _hold_gil(HOLD_S)
+            _hold_window.append(time.time())
+        return super().__str__()
+
+
+class FailingEngine(LLMEngine):
+    """Waits until every request has arrived, then fails them all at once.
+
+    Serves the token and raw paths through `generate` and the push path through `push`.
+    """
+
+    def __init__(self) -> None:
+        self.arrived = 0
+        self.all_arrived = asyncio.Event()
+
+    @classmethod
+    async def from_args(cls, argv=None):
+        raise NotImplementedError
+
+    async def start(self, worker_id: int) -> EngineConfig:
+        return EngineConfig(model="gil_fail_test_model")
+
+    async def fail(self) -> None:
+        self.arrived += 1
+        if self.arrived == FAILING_STREAMS:
+            self.all_arrived.set()
+        await self.all_arrived.wait()
+        raise SlowToRenderError("engine rejected the request")
+
+    async def generate(self, request, context):
+        await self.fail()
+        yield {}
+
+    async def push(self, request, context, response_sender):
+        await self.fail()
+        yield  # an async generator, as push handlers are
+
+    async def cleanup(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.forked
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("path", ["token", "raw", "push"])
+async def test_failing_streams_do_not_stall_runtime_workers(
+    path, tmp_path, monkeypatch
+):
+    """Classifying a Python exception takes the GIL, so it must not park a runtime thread."""
+    monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
+    monkeypatch.setenv("DYN_RUNTIME_NUM_WORKER_THREADS", str(WORKER_THREADS))
+    # The client must not bind this process's system port.
+    client_env = dict(os.environ)
+    loop = asyncio.get_running_loop()
+    engine = FailingEngine()
+    runtime = server = client = None
+    with reserved_ports(1, DefaultPort.SYSTEM1.value) as (system_port,):
+        monkeypatch.setenv("DYN_SYSTEM_PORT", str(system_port))
+        try:
+            if path == "push":
+                runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
+                server = asyncio.ensure_future(
+                    runtime.endpoint(FAILING_ENDPOINT).serve_endpoint(engine.push)
+                )
+            else:
+                namespace, component, endpoint = FAILING_ENDPOINT.split(".")
+                config = backend.WorkerConfig(
+                    namespace,
+                    component,
+                    endpoint,
+                    model_input=ModelInput.Text if path == "raw" else ModelInput.Tokens,
+                    enable_local_indexer=False,
+                    enable_kv_routing=False,
+                    runtime=backend.RuntimeConfig("file", "tcp", "zmq"),
+                )
+                worker = backend.Worker(engine, config, loop, raw=path == "raw")
+                server = asyncio.ensure_future(worker.run())
+
+            client = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                FAILING_CLIENT_SCRIPT,
+                FAILING_ENDPOINT,
+                str(system_port),
+                str(FAILING_STREAMS),
+                str(PROBE_TIMEOUT_S),
+                stdout=subprocess.PIPE,
+                env=client_env,
+            )
+            assert client.stdout is not None
+            line = await asyncio.wait_for(client.stdout.readline(), timeout=80)
+            assert line, f"the client exited without a report: {await client.wait()}"
+            report = json.loads(line)
+
+            assert (
+                len(_hold_window) == 2
+            ), "no exception was rendered off the event loop"
+            hold_start, hold_end = _hold_window
+            during = [p for p in report["probes"] if hold_start <= p[0] <= hold_end]
+            assert during, "no probe ran while the GIL was held"
+            failed = [p for p in during if p[1] is not None]
+            slowest = max(p[2] for p in during)
+            assert not failed and slowest < PROBE_TIMEOUT_S, (
+                f"/live stalled while the GIL was held: {len(failed)}/{len(during)} "
+                f"probes failed, slowest {slowest:.2f}s, first failure {failed[:1]}"
+            )
+            # Each stream still ends with the engine's error class and public message.
+            assert (
+                report["ends"]
+                == [["InvalidArgument", "engine rejected the request"]]
+                * FAILING_STREAMS
+            ), report["ends"]
+        finally:
+            if client is not None:
+                await _kill(client)
+            if server is not None:
+                await _cancel(server)
+            if runtime is not None:
+                runtime.shutdown()
