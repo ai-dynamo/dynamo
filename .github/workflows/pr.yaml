@@ -295,13 +295,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Set up Go for Helm upgrade-action tests
-        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          go-version-file: deploy/operator/go.mod
+          # The only Go code in this job is the upgrade-preflight test module.
+          go-version-file: deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade/go.mod
           cache: false
       - name: Lint and test
         run: make -C deploy/helm/charts/platform lint test
@@ -354,9 +355,9 @@ jobs:
             --build-arg DOCKER_PROXY=${ECR_HOSTNAME}/dockerhub/ \
             -f deploy/power-agent/Dockerfile deploy/power-agent
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Lint and test Helm chart
         run: make -C deploy/helm/charts/power-agent lint test
 
@@ -768,7 +769,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Set up Go
-        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: deploy/operator/go.mod
           cache-dependency-path: deploy/operator/go.sum
