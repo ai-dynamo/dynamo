@@ -267,6 +267,12 @@ def shell_startup_environment(request, tmp_path, monkeypatch):
         monkeypatch.setenv("ENV", str(startup))
 
 
+# A test that starts no shell runs once: only a shell reads BASH_ENV or ENV.
+starts_no_shell = pytest.mark.parametrize(
+    "shell_startup_environment", [False], ids=["clean"], indirect=True
+)
+
+
 def shell_environment():
     # CI images may source interactive configuration through BASH_ENV. These
     # subprocesses test standalone scripts and must not execute that startup code.
@@ -2347,6 +2353,7 @@ def test_platform_step_adopts_another_jobs_pending_install_after_a_failed_attemp
     assert release_calls == ["history", "upgrade", "upgrade"] + ["status"] * 3
 
 
+@starts_no_shell
 def test_setup_steps_skip_openapi_downloads_only_where_pinned():
     # The flags skip an OpenAPI download: through the tunnel, or through the
     # host API for "Create host namespace". Both API servers check fields
@@ -2398,6 +2405,7 @@ def test_platform_step_adopts_a_concurrent_install(stubs, monkeypatch):
 @pytest.mark.parametrize(
     "action", ["connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"]
 )
+@starts_no_shell
 def test_actions_load_scripts_from_their_own_checkout(action):
     # cross-version-compatibility.yml checks out an older ref into the
     # workspace, so a workspace path can load an older script or none.
@@ -2416,6 +2424,7 @@ def test_actions_load_scripts_from_their_own_checkout(action):
 @pytest.mark.parametrize(
     "action", ["connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"]
 )
+@starts_no_shell
 def test_tunnel_state_prints_on_failure_or_cancel(action):
     steps = yaml.safe_load((ACTIONS / action / "action.yml").read_text())["runs"][
         "steps"
@@ -2493,6 +2502,7 @@ def filter_matches(path, patterns):
     )
 
 
+@starts_no_shell
 def test_vcluster_scripts_run_the_vcluster_lanes():
     filters = yaml.safe_load((REPO / ".github/filters.yaml").read_text())
     scripts = set()
@@ -3251,10 +3261,13 @@ needs_gnu_timeout = pytest.mark.skipif(
 )
 
 # Starts a child that keeps stdout and stderr open, then fails (MODE=fail) or
-# hangs (MODE=hang).
-# MODE=ignore-term hangs and ignores SIGTERM; MODE=killed dies of SIGKILL at
-# once, as when the OOM killer ends it.
+# hangs (MODE=hang). MODE=ignore-term hangs and ignores SIGTERM; MODE=killed
+# dies of SIGKILL at once, as when the OOM killer ends it. It first records
+# its process group, which is the group of retry_kubectl's timeout.
 LEAVING_KUBECTL = """#!/bin/sh
+read -r stat < /proc/$$/stat
+set -- ${stat##*) }
+echo "$3" > "$WORK/kubectl.pgid"
 sleep 30 &
 echo "$!" > "$WORK/child.pid"
 echo "$$" > "$WORK/kubectl.pid"
@@ -3276,11 +3289,25 @@ def process_alive(pid):
     # A killed process that nobody reaped yet is a zombie: it no longer runs.
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # The read fails with ESRCH when the process is reaped after the open.
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
+def still_running(pids, seconds):
+    # kill returns before the process it signals has exited.
+    deadline = time.monotonic() + seconds
+    while True:
+        running = [pid for pid in pids if process_alive(pid)]
+        if not running or time.monotonic() > deadline:
+            return running
+        time.sleep(0.05)
+
+
+# Runs script with the fake kubectl. Returns the exit status, stdout, stderr,
+# the seconds until the call ended, and the pids of the fake kubectl and its
+# child that still run 5 s after that.
 def run_leaving_kubectl(tmp_path, mode, script, wrapper=()):
     work = tmp_path / "work"
     work.mkdir()
@@ -3306,29 +3333,37 @@ def run_leaving_kubectl(tmp_path, mode, script, wrapper=()):
     try:
         out, err = process.communicate(timeout=8)
         elapsed = time.monotonic() - started
+        pids = [int((work / name).read_text()) for name in ("kubectl.pid", "child.pid")]
+        running = still_running(pids, seconds=5)
     finally:
+        # A failed test can leave the fakes running in the attempt's process
+        # group, which stop_group does not reach.
         stop_group(process)
-    pids = [int((work / name).read_text()) for name in ("kubectl.pid", "child.pid")]
-    return process.returncode, out, err, elapsed, pids
+        try:
+            os.killpg(int((work / "kubectl.pgid").read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+        process.wait()
+    return process.returncode, out, err, elapsed, running
 
 
 @needs_gnu_timeout
 def test_attempt_ends_when_kubectl_leaves_a_child_holding_stderr(tmp_path):
     # Without the group kill, tee waits for the child's 30 s.
-    code, _, err, elapsed, pids = run_leaving_kubectl(
+    code, _, err, elapsed, running = run_leaving_kubectl(
         tmp_path, "fail", 'source "$1"; retry_kubectl get ns'
     )
 
     assert code == 1, err
     assert "namespaces is forbidden" in err
     assert elapsed < 5
-    assert not [pid for pid in pids if process_alive(pid)]
+    assert not running
 
 
 @needs_gnu_timeout
 def test_attempt_limit_stops_kubectl_and_its_children(tmp_path):
     # A 1 s attempt limit and no retries.
-    code, _, err, elapsed, pids = run_leaving_kubectl(
+    code, _, err, elapsed, running = run_leaving_kubectl(
         tmp_path,
         "hang",
         'source "$1"; CI_RETRY_KUBECTL_SECONDS=1; CI_RETRY_DELAYS=(); retry_kubectl get ns',
@@ -3339,7 +3374,7 @@ def test_attempt_limit_stops_kubectl_and_its_children(tmp_path):
         "kubectl attempt 1/1 was stopped at its 1s limit; no attempts are left" in err
     )
     assert elapsed < 5
-    assert not [pid for pid in pids if process_alive(pid)]
+    assert not running
 
 
 @needs_gnu_timeout
@@ -3363,7 +3398,7 @@ def test_attempt_limit_stops_kubectl_and_its_children(tmp_path):
 def test_sigkill_from_timeout_or_elsewhere_ends_an_attempt_with_137(
     tmp_path, mode, limits, outcome
 ):
-    code, _, err, _, pids = run_leaving_kubectl(
+    code, _, err, _, running = run_leaving_kubectl(
         tmp_path,
         mode,
         f'source "$1"; {limits}; CI_RETRY_DELAYS=(); retry_kubectl get ns',
@@ -3371,13 +3406,13 @@ def test_sigkill_from_timeout_or_elsewhere_ends_an_attempt_with_137(
 
     assert code == 137, err
     assert f"kubectl attempt 1/1 {outcome}; no attempts are left" in err
-    assert not [pid for pid in pids if process_alive(pid)]
+    assert not running
 
 
 @needs_gnu_timeout
 def test_step_time_cap_stops_an_attempt_and_its_children(tmp_path):
     # A step's timeout signals its own group; the attempt runs in another one.
-    code, _, err, elapsed, pids = run_leaving_kubectl(
+    code, _, err, elapsed, running = run_leaving_kubectl(
         tmp_path,
         "hang",
         'source "$1"; CI_RETRY_DELAYS=(); retry_kubectl get ns',
@@ -3386,4 +3421,4 @@ def test_step_time_cap_stops_an_attempt_and_its_children(tmp_path):
 
     assert code == 124, err
     assert elapsed < 6
-    assert not [pid for pid in pids if process_alive(pid)]
+    assert not running
