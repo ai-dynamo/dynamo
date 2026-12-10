@@ -241,11 +241,14 @@ _needs_mx_and_torch = pytest.mark.skipif(
 )
 
 
-def _fake_mx_source(monkeypatch, events, sessions, publish_error=None):
+def _fake_mx_source(
+    monkeypatch, events, sessions, publish_error=None, server_nonces=None
+):
     """Stand in for the GMS sessions, CUDA and ModelExpress `serve` uses.
 
     Each of `sessions` is the lease states its session reports, in order, as
     (epoch, readers, waiting writers); a callable among them runs first.
+    `server_nonces` names the server each session reaches, one server if None.
     """
     ctx = SimpleNamespace(
         mx_client=None,
@@ -281,8 +284,11 @@ def _fake_mx_source(monkeypatch, events, sessions, publish_error=None):
                 epoch=epoch, readers=readers, waiting_writers=waiting_writers
             )
 
+        nonce = server_nonces.pop(0) if server_nonces else "server"
         return SimpleNamespace(
-            close=lambda: events.append("close session"), lease_state=lease_state
+            close=lambda: events.append("close session"),
+            identity=(nonce, "GPU-a"),
+            lease_state=lease_state,
         )
 
     _stub_source_device(monkeypatch)
@@ -383,6 +389,35 @@ def test_mx_source_yields_to_a_waiting_writer_and_serves_the_next_epoch(
         "unmap",
         "close session",
     ]
+
+
+@pytest.mark.vllm
+@_needs_mx_and_torch
+@pytest.mark.timeout(10)
+def test_mx_source_serves_a_restarted_server_that_reuses_an_epoch(
+    monkeypatch, tmp_path
+):
+    import threading
+
+    events = []
+    stop = threading.Event()
+    socket_path = tmp_path / "gms.sock"
+    socket_path.touch()
+    _fake_mx_source(
+        monkeypatch,
+        events,
+        [
+            [(1, 2, 0), (1, 1, 1)],
+            # A restarted server counts from zero, so its first commit is 1 again.
+            [(1, 2, 0), stop.set, (1, 2, 0)],
+        ],
+        server_nonces=["before restart", "after restart"],
+    )
+    monkeypatch.setattr(mx_source, "_LEASE_POLL_SECONDS", 0)
+
+    mx_source.serve(str(socket_path), 0, 0, {}, stop)
+
+    assert events.count("publish") == 2
 
 
 @pytest.mark.vllm

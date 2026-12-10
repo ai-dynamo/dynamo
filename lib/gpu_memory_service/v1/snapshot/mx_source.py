@@ -85,12 +85,14 @@ def _serve_epoch(
     rank: int,
     backend_config: dict,
     stop: threading.Event,
-    yielded_epoch: int | None,
-) -> int | None:
+    yielded_epoch: tuple[tuple[str, str], int] | None,
+) -> tuple[tuple[str, str], int] | None:
     """Serve the leased weights until stopped or until a writer waits.
 
     Returns the epoch given up to a writer, else None. An epoch this source
     already gave up is not served again: its writer has yet to replace it.
+    An epoch is the server's identity with its counter, which starts again
+    when the server restarts.
     """
     from modelexpress.load_strategy.base import register_tensors, unpublish_metadata
     from modelexpress.metadata.publish import publish_metadata_and_ready
@@ -101,7 +103,7 @@ def _serve_epoch(
     with _Cleanup() as resources:
         resources.callback(session.close)
         _verify_session_device(session, device)
-        epoch = session.lease_state().epoch
+        epoch = (session.identity, session.lease_state().epoch)
         if epoch == yielded_epoch:
             return epoch
         records = _list_allocations(session)
