@@ -12,8 +12,8 @@
 #
 # Timing, counted in waits of 1 s:
 # - A port-forward that exits is replaced within 1 s. One that exits within
-#   10 s of its start is replaced after 5 s, so that a failing start does not
-#   repeat every second.
+#   10 s of its start without printing "Forwarding from" is replaced after
+#   5 s, so that a failing start does not repeat every second.
 # - A new port-forward has 30 s to print "Forwarding from". Until it does,
 #   probes do not run; if it does not, it is replaced.
 # - A port-forward that listens is replaced after 3 probes in a row fail. A
@@ -134,7 +134,7 @@ fi
 
 while true; do
     if ! pf_running; then
-        if (( now - pf_started < quick_exit )); then
+        if (( now - pf_started < quick_exit )) && ! printed_forwarding; then
             say "port-forward pid ${pf_pid} exited $(( now - pf_started ))s after it started; starting a new one in ${quick_exit_wait}s"
             for (( waited = 0; waited < quick_exit_wait; waited++ )); do
                 tick

@@ -161,7 +161,7 @@ _ci_retry() {
             # An attempt that runs three times past kubectl's request timeout
             # is waiting on a tunnel that does not answer.
             if (( status == 124 || status == 137 )); then
-                CI_RETRY_FAILURE="an attempt stopped at its ${limit}s limit"
+                CI_RETRY_FAILURE="an attempt stopped at its time limit"
                 outcome="was stopped at its ${limit}s limit"
             elif ci_retry_is_transient "${err_file}"; then
                 CI_RETRY_FAILURE="a transport error"

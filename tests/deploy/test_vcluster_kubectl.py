@@ -536,7 +536,7 @@ def test_retries_an_attempt_stopped_at_its_limit(stubs, monkeypatch):
     assert result.returncode == 0, result.stderr
     assert len(kubectl_calls(stubs)) == 2
     assert marker_lines(result.stderr) == [
-        f"{MARKER}kubectl attempt 2/6 starts after an attempt stopped at its 90s limit"
+        f"{MARKER}kubectl attempt 2/6 starts after an attempt stopped at its time limit"
     ]
     assert (
         "kubectl attempt 1/6 was stopped at its 90s limit; waiting 5s" in result.stderr
@@ -1664,11 +1664,21 @@ def test_watchdog_replaces_an_exited_port_forward_within_a_second(tmp_path):
 
 
 @pytest.mark.timeout(30)
-def test_watchdog_backs_off_after_quick_exits(tmp_path):
-    output, events, _ = run_watchdog(tmp_path, end=25, PF_1="exit=2", PF_2="exit=2")
+def test_watchdog_backs_off_after_failed_starts(tmp_path):
+    output, events, _ = run_watchdog(
+        tmp_path, end=25, PF_1="ready=never exit=2", PF_2="ready=never exit=2"
+    )
 
-    # A port-forward that exits within 10 s of its start is replaced after 5 s.
+    # A port-forward that exits within 10 s of its start without printing
+    # "Forwarding from" is replaced after 5 s.
     assert event_times(events, "start") == [0, 7, 14], output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_replaces_a_started_port_forward_that_exits_soon(tmp_path):
+    output, events, _ = run_watchdog(tmp_path, end=10, PF_1="exit=2")
+
+    assert event_times(events, "start") == [0, 2], output
 
 
 @pytest.mark.timeout(30)
