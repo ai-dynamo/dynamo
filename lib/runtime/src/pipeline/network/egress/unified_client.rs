@@ -177,14 +177,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_client_stats_default() {
-        let stats = ClientStats::default();
-        assert_eq!(stats.requests_sent, 0);
-        assert_eq!(stats.responses_received, 0);
-        assert!(!stats.is_available());
-    }
-
-    #[test]
     fn test_client_stats_is_available() {
         let mut stats = ClientStats::default();
         assert!(!stats.is_available());

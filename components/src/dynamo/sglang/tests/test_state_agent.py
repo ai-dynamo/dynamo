@@ -17,7 +17,7 @@ from dynamo.llm import WorkerType
 
 pytest.importorskip("sglang")
 
-from dynamo.sglang import state_agent  # noqa: E402
+from dynamo.sglang import _compat, state_agent  # noqa: E402
 from dynamo.sglang.state_agent import (  # noqa: E402
     StateAgentLifecycle,
     state_agent_descriptors,
@@ -68,6 +68,7 @@ def fixture():
             nnodes=1,
             pp_size=1,
             tokenizer_worker_num=1,
+            kv_events_config=None,
         ),
         dynamo_args=SimpleNamespace(
             use_kv_events=True,
@@ -81,12 +82,26 @@ def fixture():
     return engine, config, source, info
 
 
-@pytest.mark.parametrize("wide_pad_values", [False, True])
-def test_descriptors_use_only_reported_sources(monkeypatch, wide_pad_values):
+@pytest.mark.parametrize(
+    "wide_pad_values, request_scope", [(False, False), (True, False), (True, True)]
+)
+def test_descriptors_use_only_reported_sources(
+    monkeypatch, wide_pad_values, request_scope
+):
     monkeypatch.setattr(
-        state_agent, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
+        _compat, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
     )
     engine, config, source, _ = fixture()
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    fields = ("request_cache_salt",) if wide_pad_values else ()
+    monkeypatch.setattr(
+        _compat, "BlockStored", SimpleNamespace(__struct_fields__=fields)
+    )
+    config.server_args.kv_events_config = '{"format": "dynamo"}'
+    engine.async_generate = lambda mm_routing_labels=None: None
+    engine.tokenizer_manager = SimpleNamespace(
+        mm_processor=object() if request_scope else None
+    )
     (result,) = state_agent_descriptors(engine, config)
     assert result["cache_owner_id"] == source["cache_owner_id"]
     assert (
@@ -96,6 +111,7 @@ def test_descriptors_use_only_reported_sources(monkeypatch, wide_pad_values):
     assert result["ingress_protocol"] == "sglang_hicache_v1"
     assert result["kv_state_endpoint"] == "ns/backend/generate"
     assert result["engine_owned_mm_identity"] is wide_pad_values
+    assert result["mm_request_cache_scope"] is request_scope
     source["capabilities"] = ["router_hint"]
     assert state_agent_descriptors(engine, config) == []
 
@@ -122,12 +138,20 @@ def linker_fixture():
 
 
 @pytest.mark.parametrize("mode", LINKER_WORKER_MODES)
-@pytest.mark.parametrize("wide_pad_values", [False, True])
+@pytest.mark.parametrize(
+    "wide_pad_values, request_scope", [(False, False), (True, False), (True, True)]
+)
 def test_linker_descriptor_uses_reported_owner_endpoint_and_event_source(
-    monkeypatch, mode, wide_pad_values
+    monkeypatch, mode, wide_pad_values, request_scope
 ):
     monkeypatch.setattr(
-        state_agent, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
+        state_agent,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: _compat.MmRoutingMode(
+            engine_owned_mm_identity=wide_pad_values,
+            routing_labels=request_scope,
+            request_cache_scope=request_scope,
+        ),
     )
     engine, config, source, _ = linker_fixture()
     config.serving_mode = mode
@@ -139,6 +163,7 @@ def test_linker_descriptor_uses_reported_owner_endpoint_and_event_source(
     )
     assert descriptor["kv_block_size"] == 64
     assert descriptor["engine_owned_mm_identity"] is wide_pad_values
+    assert descriptor["mm_request_cache_scope"] is request_scope
     assert descriptor["router_hint_source"] == {
         "source_control_endpoint": "tcp://worker:24100",
         "worker_type": {
@@ -149,9 +174,19 @@ def test_linker_descriptor_uses_reported_owner_endpoint_and_event_source(
     }
 
 
-def test_linker_registration_uses_state_agent(monkeypatch):
+@pytest.mark.parametrize("request_scope", [False, True])
+def test_linker_registration_uses_state_agent(monkeypatch, request_scope):
     from dynamo.sglang import register
 
+    monkeypatch.setattr(
+        register,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: _compat.MmRoutingMode(
+            engine_owned_mm_identity=True,
+            routing_labels=True,
+            request_cache_scope=request_scope,
+        ),
+    )
     engine, config, source, _ = linker_fixture()
     config.server_args.model_path = config.server_args.served_model_name = "test-model"
     config.dynamo_args.use_sglang_tokenizer = False
@@ -175,6 +210,16 @@ def test_linker_registration_uses_state_agent(monkeypatch):
         )
     )
     assert runtime.kv_event_source_mode == "state_agent_v2"
+    assert register.register_model.await_args.kwargs["indexer_identity"] == (
+        {
+            "semantics": {
+                "model_source": "test-model",
+                "kv_event_block_id_scheme": "dynamo-canonical-v1",
+            }
+        }
+        if request_scope
+        else None
+    )
     assert values[KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY] == {
         "0": source["source_control_endpoint"]
     }

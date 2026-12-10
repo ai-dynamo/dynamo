@@ -106,7 +106,7 @@ impl Drop for PrefillTasks {
 /// Completed conversation and rendering settings for speculative next-turn prefill.
 /// Requests a history-only prompt with `add_generation_prompt = false`.
 #[derive(Default)]
-pub struct SpeculativePrefillRequest {
+struct SpeculativePrefillRequest {
     messages: Vec<ChatCompletionRequestMessage>,
     tools: Option<Value>,
     raw_tools: Option<Value>,
@@ -117,7 +117,8 @@ pub struct SpeculativePrefillRequest {
 }
 
 impl SpeculativePrefillRequest {
-    pub fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
+    #[cfg(test)]
+    fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
         Self {
             messages,
             ..Default::default()

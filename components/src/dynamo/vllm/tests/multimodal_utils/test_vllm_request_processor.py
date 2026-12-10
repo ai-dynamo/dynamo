@@ -13,7 +13,10 @@ import pytest
 import torch
 from PIL import Image
 from vllm import SamplingParams
-from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.cache import (
+    LruKeyReplicatedSenderCache,
+    MultiModalProcessorOnlyCache,
+)
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -26,6 +29,7 @@ from vllm.multimodal.processing.processor import BaseMultiModalProcessor
 from vllm.renderers.base import BaseRenderer
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineGenerateError
+from vllm.v1.engine.input_processor import InputProcessor
 
 import dynamo.common.multimodal.video_loader as video_loader_module
 from dynamo.common.constants import DisaggregationMode
@@ -1173,7 +1177,12 @@ def test_vllm_processor_cache_handles_uuid_only_unified_vision_chunk():
     processor_inputs = ProcessorInputs([], data_items, uuid_items)
     mm_hashes = processor_inputs.get_mm_hashes("test-model", "blake3")
 
-    assert mm_hashes == {"vision_chunk": ["catalog/image:v2"]}
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit the uuid: domain prefix;
+    # remove the unprefixed case once they ship 0.35.
+    assert mm_hashes in (
+        {"vision_chunk": ["uuid:catalog/image:v2"]},
+        {"vision_chunk": ["catalog/image:v2"]},
+    )
 
     empty_items = MultiModalDataItems()
     parse_mm_data = MagicMock(return_value=empty_items)
@@ -2127,11 +2136,20 @@ async def test_decode_reloads_video_media():
     processor.video_loader.load_video_batch.assert_awaited_once()
 
 
+def _lru_engine_client(input_processor) -> SimpleNamespace:
+    return SimpleNamespace(
+        input_processor=input_processor,
+        renderer=SimpleNamespace(
+            mm_processor_cache=MagicMock(spec=LruKeyReplicatedSenderCache)
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_receive_transferred_kwargs_injects_vllm_cache(monkeypatch):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor()
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2164,7 +2182,7 @@ async def test_receive_transferred_kwargs_injects_vllm_cache(monkeypatch):
 async def test_receive_transferred_kwargs_marks_vllm_feature_hash(monkeypatch):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor()
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2200,7 +2218,7 @@ async def test_receive_transferred_kwargs_uses_grouped_metadata_and_vision_chunk
 ):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor(unified_vision_chunk=True)
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2265,7 +2283,7 @@ async def test_receive_transferred_kwargs_falls_back_to_metadata_hashes(monkeypa
 async def test_receive_transferred_kwargs_rejects_partial_feature_transfer(monkeypatch):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor()
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2288,6 +2306,169 @@ async def test_receive_transferred_kwargs_rejects_partial_feature_transfer(monke
         )
 
     input_processor.inject_into_mm_cache.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", [MultiModalProcessorOnlyCache, None])
+async def test_receive_transferred_kwargs_skips_injection_without_lru_cache(
+    monkeypatch, cache_type
+):
+    input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
+    processor = _processor()
+    cache = None if cache_type is None else MagicMock(spec=cache_type)
+    processor.engine_client = SimpleNamespace(
+        input_processor=input_processor,
+        renderer=SimpleNamespace(mm_processor_cache=cache),
+    )
+    item = MagicMock(spec=mod.MultiModalKwargsItem)
+    monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
+    receiver = SimpleNamespace(
+        receive=AsyncMock(return_value={"__pickled_kwargs_item__": [b"payload"]})
+    )
+
+    result = await processor._receive_mm_kwargs(
+        {
+            "mm_hashes": ["0123456789abcdef"],
+            "mm_placeholders": [[1, 2]],
+            "expanded_token_ids": [10, 11, 12],
+        },
+        "shm",
+        receiver,
+        SimpleNamespace(modality="image", mm_hashes=[]),
+    )
+
+    assert result["mm_kwargs"] == {"image": [item]}
+    input_processor.inject_into_mm_cache.assert_not_called()
+
+
+class _SenderCacheRenderer(SimpleNamespace):
+    """vLLM's sender-cache invalidation queue, without the rest of the renderer.
+
+    Binds vLLM 0.34.0's private ``BaseRenderer._drain_mm_cache_invalidations``
+    and needs its private ``_mm_cache_invalidation_lock`` and
+    ``_pending_mm_cache_invalidations`` fields; update them if vLLM renames them.
+    """
+
+    queue_mm_cache_invalidations = BaseRenderer.queue_mm_cache_invalidations
+    drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+
+    def update_mm_cache_stats(self) -> None:
+        pass
+
+
+class _InjectingInputProcessor(SimpleNamespace):
+    inject_into_mm_cache = InputProcessor.inject_into_mm_cache
+
+
+@pytest.mark.asyncio
+async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
+    monkeypatch,
+):
+    """A transferred item must not leave its raw-media render empty prompt updates.
+
+    vLLM injects a transferred item into its sender cache with empty
+    prompt_updates. A later raw-media render of the same hash (a mixed-modality
+    request, or a frontend that does not transfer) would hit that entry and fail
+    to apply its prompt replacement.
+    """
+    cache = LruKeyReplicatedSenderCache(
+        SimpleNamespace(
+            get_multimodal_config=lambda: SimpleNamespace(mm_processor_cache_gb=1)
+        )
+    )
+    renderer = _SenderCacheRenderer(
+        mm_processor_cache=cache,
+        _mm_cache_invalidation_lock=threading.Lock(),
+        _pending_mm_cache_invalidations=set(),
+    )
+    processor = _processor()
+    processor.engine_client = SimpleNamespace(
+        input_processor=_InjectingInputProcessor(renderer=renderer),
+        renderer=renderer,
+    )
+    monkeypatch.setattr(
+        mod, "decode_mm_kwargs_item", lambda payload: _real_kwargs_item()
+    )
+    receiver = SimpleNamespace(
+        receive=AsyncMock(return_value={"__pickled_kwargs_item__": [b"payload"]})
+    )
+    image = Image.new("RGB", (1, 1))
+    processor.image_loader.load_image_batch.return_value = [image]
+    processor.video_loader.load_video_batch.return_value = [object()]
+    transferred_hash = "0123456789abcdef"
+    marked_hash = transferred_hash + "0" * 48
+
+    async def transfer(extra_args, metadata_hashes):
+        await processor._receive_mm_kwargs(
+            {
+                **extra_args,
+                "mm_placeholders": [[1, 2]],
+                "expanded_token_ids": [10, 11, 12],
+            },
+            "shm",
+            receiver,
+            SimpleNamespace(modality="image", mm_hashes=metadata_hashes),
+        )
+
+    async def render_raw(multi_modal_data, extra_args):
+        await processor.prepare_input(
+            {
+                "token_ids": [1, 2],
+                "multi_modal_data": multi_modal_data,
+                "extra_args": extra_args,
+            },
+            "raw",
+            None,
+            DisaggregationMode.AGGREGATED,
+        )
+        # vLLM drains the queue when the render starts.
+        renderer.drain_mm_cache_invalidations()
+
+    image_url = {"image_url": [{"Url": "https://example.com/a.png"}]}
+    await transfer({"mm_hashes": [transferred_hash]}, [])
+    assert cache.is_cached_item(marked_hash)
+
+    # A raw request for a hash that was never transferred queues nothing.
+    other_hash = "fedcba9876543210" + "0" * 48
+    cache.get_and_update_item((_real_kwargs_item(), ["update"]), other_hash)
+    await render_raw(image_url, {"mm_hashes": ["fedcba9876543210"]})
+    assert cache.is_cached_item(other_hash)
+
+    await render_raw(image_url, {"mm_hashes": [transferred_hash]})
+    assert not cache.is_cached_item(marked_hash)
+
+    # The render caches the real prompt updates; later requests keep them.
+    cache.get_and_update_item((_real_kwargs_item(), ["update"]), marked_hash)
+    await transfer({"mm_hashes": [transferred_hash]}, [])
+    await render_raw(image_url, {"mm_hashes": [transferred_hash]})
+    assert cache.get_and_update_item(None, marked_hash) == (None, ["update"])
+
+    # A new forwarded hash is recorded; a raw item with no Dynamo UUID cannot
+    # hit it, so it must stay cached below.
+    new_marked_hash = "1111111111111111" + "0" * 48
+    await transfer({"mm_hashes": ["1111111111111111"]}, [])
+    assert processor._injected_mm_hashes == {new_marked_hash: False}
+
+    # Without forwarded hashes, the transfer injects under vLLM's native hash.
+    # Past the prune point, the record drops hashes vLLM no longer caches.
+    processor._injected_mm_hashes["evicted_hash"] = True
+    processor._injected_mm_hashes_prune_at = 1
+    await transfer({}, ["native_hash"])
+    assert cache.is_cached_item("native_hash")
+    assert processor._injected_mm_hashes == {
+        new_marked_hash: False,
+        "native_hash": True,
+    }
+    assert processor._injected_mm_hashes_prune_at == mod._INJECTED_MM_HASHES_PRUNE_AT
+
+    await render_raw(
+        {"video_url": [{"Url": "https://example.com/v.mp4"}]},
+        {"mm_processor_kwargs": {"fps": 1}},
+    )
+    assert not cache.is_cached_item("native_hash")
+    assert cache.is_cached_item(new_marked_hash)
+    assert processor._injected_mm_hashes == {new_marked_hash: False}
+    assert cache.is_cached_item(marked_hash)
 
 
 def _real_kwargs_item(key: str = "pixel_values"):
