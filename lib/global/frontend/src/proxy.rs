@@ -267,19 +267,21 @@ async fn forward(
             .and_then(|credential| credential.to_str().ok()),
     );
     // Only scan the request body for prefix / cache-key fields when the active
-    // selector actually uses them, keeping zero extra work on other policies.
+    // selector actually uses them and no higher-precedence session header is
+    // already present, keeping zero extra work on other policies and session-
+    // keyed requests.
     let uses_prefix_key = matches!(&proxy.selector, Selector::Pool(s) if s.uses_prefix_key());
     let agent_session = (uses_prefix_key && session.is_none())
         .then(|| session_affinity_from_headers(&headers))
         .flatten();
-    // O(1) refcount clone so `prompt_fields` can borrow slices without copying
-    // the body while the last attempt still moves `body` into reqwest.
-    let prefix_body = uses_prefix_key.then(|| body.clone());
-    let prompt_fields = prefix_body.as_deref().map(extract_prompt_fields);
     let session_str = session
         .as_ref()
         .and_then(|session| session.to_str().ok())
         .or_else(|| agent_session.as_ref().map(|id| id.as_str()));
+    // O(1) refcount clone so `prompt_fields` can borrow slices without copying
+    // the body while the last attempt still moves `body` into reqwest.
+    let prefix_body = (uses_prefix_key && session_str.is_none()).then(|| body.clone());
+    let prompt_fields = prefix_body.as_deref().map(extract_prompt_fields);
     let mut request = RoutingRequest::new(&model)
         .with_session(session_str)
         .with_tenant(&tenant);
@@ -287,6 +289,14 @@ async fn forward(
         request = request
             .with_prompt_cache_key(fields.prompt_cache_key.as_deref())
             .with_prefix((!fields.prefix.is_empty()).then_some(fields.prefix));
+    }
+    if uses_prefix_key {
+        let prompt_bytes = prompt_fields
+            .as_ref()
+            .map(|f| f.prefix.byte_len())
+            .filter(|&len| len > 0)
+            .unwrap_or(body.len());
+        request = request.with_estimated_prompt_tokens(Some(((prompt_bytes / 4) as u64).max(1)));
     }
     let mut failovers = 0;
     // The previous attempt's failure, passed through if no other pool is

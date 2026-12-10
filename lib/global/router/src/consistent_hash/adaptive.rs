@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 use super::prompt::PromptPrefix;
@@ -71,7 +71,7 @@ impl Default for AdaptivePrefixConfig {
         Self {
             enabled: true,
             chunk_size: 4096,
-            max_depth: 16,
+            max_depth: 160,
             half_life: Duration::from_secs(30),
             min_samples: 32.0,
             hot_share_factor: 1.0,
@@ -95,10 +95,12 @@ pub struct AdaptivePrefixStats {
     pub splits_pruned: AtomicU64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct SplitEntry {
     next_depth: u16,
-    last_seen: Instant,
+    /// Milliseconds since [`ModelAdaptiveState::created_at`], updated via a
+    /// relaxed atomic store so steady-state lookups never need a write lock.
+    last_seen_ms: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -131,23 +133,39 @@ struct TerminalStat {
 }
 
 #[derive(Debug)]
-struct ModelAdaptiveState {
-    split_table: HashMap<(u16, u64), SplitEntry>,
+struct TerminalTracker {
     total_weight: f64,
     total_updated_at: Instant,
     terminals: HashMap<(u16, u64), TerminalStat>,
     ops: u64,
 }
 
+#[derive(Debug)]
+struct ModelAdaptiveState {
+    created_at: Instant,
+    splits: RwLock<HashMap<(u16, u64), SplitEntry>>,
+    tracker: Mutex<TerminalTracker>,
+}
+
 impl ModelAdaptiveState {
     fn new(now: Instant) -> Self {
         Self {
-            split_table: HashMap::new(),
-            total_weight: 0.0,
-            total_updated_at: now,
-            terminals: HashMap::new(),
-            ops: 0,
+            created_at: now,
+            splits: RwLock::new(HashMap::new()),
+            tracker: Mutex::new(TerminalTracker {
+                total_weight: 0.0,
+                total_updated_at: now,
+                terminals: HashMap::new(),
+                ops: 0,
+            }),
         }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.created_at)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
     }
 }
 
@@ -155,7 +173,7 @@ impl ModelAdaptiveState {
 #[derive(Debug)]
 pub struct AdaptivePrefixHasher {
     config: AdaptivePrefixConfig,
-    models: DashMap<String, Mutex<ModelAdaptiveState>>,
+    models: DashMap<String, Arc<ModelAdaptiveState>>,
     stats: Arc<AdaptivePrefixStats>,
 }
 
@@ -174,6 +192,18 @@ impl AdaptivePrefixHasher {
 
     pub fn stats(&self) -> Arc<AdaptivePrefixStats> {
         self.stats.clone()
+    }
+
+    fn model_state(&self, model: &str, now: Instant) -> Arc<ModelAdaptiveState> {
+        // Fast path: read-only shard lookup with zero String allocation.
+        if let Some(existing) = self.models.get(model) {
+            return Arc::clone(existing.value());
+        }
+        let entry = self
+            .models
+            .entry(model.to_owned())
+            .or_insert_with(|| Arc::new(ModelAdaptiveState::new(now)));
+        Arc::clone(entry.value())
     }
 
     /// Resolves `prefix` for `model` into a stable 64-bit routing hash,
@@ -208,30 +238,53 @@ impl AdaptivePrefixHasher {
             return Some(h0);
         }
 
-        let state_ref = self
-            .models
-            .entry(model.to_owned())
-            .or_insert_with(|| Mutex::new(ModelAdaptiveState::new(now)));
-        let mut state = state_ref.lock();
+        let model_state = self.model_state(model, now);
+        let now_ms = model_state.elapsed_ms(now);
+        let ttl_ms = self.config.idle_ttl.as_millis().min(u128::from(u64::MAX)) as u64;
 
         // 1. Walk the path-compressed split table starting from (0, h0).
+        //    Only a brief read lock is taken per hop; all chunk hashing runs
+        //    completely lock-free so concurrent threads never serialize.
         let mut depth: u16 = 0;
         let mut hash: u64 = h0;
         let mut can_advance = first.full;
         let mut hit_short_internal = false;
 
         while can_advance {
-            let next_depth = match state.split_table.get_mut(&(depth, hash)) {
-                Some(entry) => {
-                    if now.saturating_duration_since(entry.last_seen) > self.config.idle_ttl {
-                        state.split_table.remove(&(depth, hash));
-                        self.stats.splits_pruned.fetch_add(1, Ordering::Relaxed);
-                        break;
+            let lookup = {
+                let splits = model_state.splits.read();
+                match splits.get(&(depth, hash)) {
+                    Some(entry) => {
+                        let last = entry.last_seen_ms.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(last) > ttl_ms {
+                            SplitLookup::Expired
+                        } else {
+                            // Only write when the millisecond advances to keep
+                            // the cache line clean under multi-thread contention.
+                            if now_ms > last {
+                                entry.last_seen_ms.store(now_ms, Ordering::Relaxed);
+                            }
+                            SplitLookup::Active(entry.next_depth)
+                        }
                     }
-                    entry.last_seen = now;
-                    entry.next_depth
+                    None => SplitLookup::Missing,
                 }
-                None => break,
+            };
+
+            let next_depth = match lookup {
+                SplitLookup::Active(next_depth) => next_depth,
+                SplitLookup::Missing => break,
+                SplitLookup::Expired => {
+                    let mut splits = model_state.splits.write();
+                    if let Some(entry) = splits.get(&(depth, hash))
+                        && now_ms.saturating_sub(entry.last_seen_ms.load(Ordering::Relaxed))
+                            > ttl_ms
+                    {
+                        splits.remove(&(depth, hash));
+                        self.stats.splits_pruned.fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
             };
 
             let mut reached = true;
@@ -260,15 +313,76 @@ impl AdaptivePrefixHasher {
             return Some(hash);
         }
 
-        // 2. Periodically prune idle splits so stale traffic regimes fade out.
-        state.ops = state.ops.wrapping_add(1);
-        if state.ops.is_multiple_of(64) && !state.split_table.is_empty() {
-            let before = state.split_table.len();
-            let ttl = self.config.idle_ttl;
-            state
-                .split_table
-                .retain(|_, entry| now.saturating_duration_since(entry.last_seen) <= ttl);
-            let removed = before.saturating_sub(state.split_table.len()) as u64;
+        // 2. Update lazy exponential-decay traffic weights under a brief lock
+        //    (no chunk hashing occurs while holding `tracker`).
+        let terminal_key = (depth, hash);
+        let half_life_secs = self.config.half_life.as_secs_f64().max(0.001);
+        let (should_prune, needs_probe_sample) = {
+            let mut tracker = model_state.tracker.lock();
+            tracker.ops = tracker.ops.wrapping_add(1);
+            let should_prune = tracker.ops.is_multiple_of(64);
+
+            let total_decay = decay_factor(
+                now.saturating_duration_since(tracker.total_updated_at),
+                half_life_secs,
+            );
+            tracker.total_weight = tracker.total_weight * total_decay + 1.0;
+            tracker.total_updated_at = now;
+            let total_weight = tracker.total_weight;
+
+            if !tracker.terminals.contains_key(&terminal_key)
+                && tracker.terminals.len() >= self.config.max_tracked_terminals
+            {
+                evict_lightest_terminal(&mut tracker.terminals, now, half_life_secs);
+            }
+
+            let term = tracker
+                .terminals
+                .entry(terminal_key)
+                .or_insert_with(|| TerminalStat {
+                    weight: 0.0,
+                    last_updated: now,
+                    probe: ProbeState::Idle,
+                });
+            let term_decay = decay_factor(
+                now.saturating_duration_since(term.last_updated),
+                half_life_secs,
+            );
+            term.weight = term.weight * term_decay + 1.0;
+            term.last_updated = now;
+            let share = term.weight / total_weight;
+
+            if let ProbeState::Cooldown { until } = term.probe
+                && now >= until
+            {
+                term.probe = ProbeState::Idle;
+            }
+
+            if matches!(term.probe, ProbeState::Idle)
+                && num_pools > 1
+                && can_advance
+                && depth + 1 < self.config.max_depth
+                && total_weight >= self.config.min_samples
+            {
+                let hot_threshold =
+                    (self.config.hot_share_factor / num_pools as f64).clamp(0.05, 0.90);
+                if share > hot_threshold {
+                    term.probe =
+                        ProbeState::Probing(Probe::with_capacity(self.config.probe_samples));
+                }
+            }
+
+            (should_prune, matches!(term.probe, ProbeState::Probing(_)))
+        };
+
+        // 3. Periodically prune idle splits outside the tracker lock.
+        if should_prune && !model_state.splits.read().is_empty() {
+            let mut splits = model_state.splits.write();
+            let before = splits.len();
+            splits.retain(|_, entry| {
+                now_ms.saturating_sub(entry.last_seen_ms.load(Ordering::Relaxed)) <= ttl_ms
+            });
+            let removed = before.saturating_sub(splits.len()) as u64;
             if removed > 0 {
                 self.stats
                     .splits_pruned
@@ -276,60 +390,9 @@ impl AdaptivePrefixHasher {
             }
         }
 
-        // 3. Update lazy exponential-decay traffic weights at timestamp `now`.
-        let half_life_secs = self.config.half_life.as_secs_f64().max(0.001);
-        let total_decay = decay_factor(
-            now.saturating_duration_since(state.total_updated_at),
-            half_life_secs,
-        );
-        state.total_weight = state.total_weight * total_decay + 1.0;
-        state.total_updated_at = now;
-        let total_weight = state.total_weight;
-
-        let terminal_key = (depth, hash);
-        if !state.terminals.contains_key(&terminal_key)
-            && state.terminals.len() >= self.config.max_tracked_terminals
-        {
-            evict_lightest_terminal(&mut state.terminals, now, half_life_secs);
-        }
-
-        let term = state
-            .terminals
-            .entry(terminal_key)
-            .or_insert_with(|| TerminalStat {
-                weight: 0.0,
-                last_updated: now,
-                probe: ProbeState::Idle,
-            });
-        let term_decay = decay_factor(
-            now.saturating_duration_since(term.last_updated),
-            half_life_secs,
-        );
-        term.weight = term.weight * term_decay + 1.0;
-        term.last_updated = now;
-        let share = term.weight / total_weight;
-
-        // 4. Advance or trigger divergence probing on hot terminals.
-        if let ProbeState::Cooldown { until } = term.probe
-            && now >= until
-        {
-            term.probe = ProbeState::Idle;
-        }
-
-        if matches!(term.probe, ProbeState::Idle)
-            && num_pools > 1
-            && can_advance
-            && depth + 1 < self.config.max_depth
-            && total_weight >= self.config.min_samples
-        {
-            let hot_threshold = (self.config.hot_share_factor / num_pools as f64).clamp(0.05, 0.90);
-            if share > hot_threshold {
-                term.probe = ProbeState::Probing(Probe::with_capacity(self.config.probe_samples));
-            }
-        }
-
-        let mut split_decision: Option<Option<u16>> = None;
-        if let ProbeState::Probing(ref mut probe) = term.probe {
+        // 4. If this terminal is actively probing, hash probe chunks completely
+        //    lock-free before briefly re-acquiring `tracker` to record the sample.
+        if needs_probe_sample {
             let remaining = usize::from(self.config.max_depth.saturating_sub(depth + 1));
             let mut sample = Vec::with_capacity(remaining);
             let mut chain = hash;
@@ -342,54 +405,66 @@ impl AdaptivePrefixHasher {
                     _ => break,
                 }
             }
-            probe.samples.push(sample);
 
-            if probe.samples.len() >= self.config.probe_samples {
-                split_decision = Some(evaluate_probe(
-                    depth,
-                    &probe.samples,
-                    self.config.max_depth,
-                    self.config.min_reuse_rate,
-                    self.config.max_top_child_share,
-                ));
-            }
-        }
+            let committed_next_depth = {
+                let mut tracker = model_state.tracker.lock();
+                let mut decision = None;
+                if let Some(term) = tracker.terminals.get_mut(&terminal_key)
+                    && let ProbeState::Probing(ref mut probe) = term.probe
+                {
+                    probe.samples.push(sample);
+                    if probe.samples.len() >= self.config.probe_samples {
+                        decision = Some(evaluate_probe(
+                            depth,
+                            &probe.samples,
+                            self.config.max_depth,
+                            self.config.min_reuse_rate,
+                            self.config.max_top_child_share,
+                        ));
+                    }
+                }
+                match decision {
+                    Some(Some(next_depth)) => {
+                        tracker.terminals.remove(&terminal_key);
+                        Some(next_depth)
+                    }
+                    Some(None) => {
+                        if let Some(term) = tracker.terminals.get_mut(&terminal_key) {
+                            term.probe = ProbeState::Cooldown {
+                                until: now + self.config.probe_cooldown,
+                            };
+                        }
+                        self.stats.splits_rejected.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            model,
+                            depth,
+                            "rejected adaptive prefix split; entering cooldown"
+                        );
+                        None
+                    }
+                    None => None,
+                }
+            };
 
-        if let Some(decision) = split_decision {
-            match decision {
-                Some(next_depth) => {
-                    if state.split_table.len() >= self.config.max_split_entries {
-                        evict_oldest_split(&mut state.split_table);
-                    }
-                    state.split_table.insert(
-                        terminal_key,
-                        SplitEntry {
-                            next_depth,
-                            last_seen: now,
-                        },
-                    );
-                    state.terminals.remove(&terminal_key);
-                    self.stats.splits_committed.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(
-                        model,
-                        from_depth = depth,
-                        to_depth = next_depth,
-                        "committed adaptive prefix split point"
-                    );
+            if let Some(next_depth) = committed_next_depth {
+                let mut splits = model_state.splits.write();
+                if splits.len() >= self.config.max_split_entries {
+                    evict_oldest_split(&mut splits);
                 }
-                None => {
-                    if let Some(term) = state.terminals.get_mut(&terminal_key) {
-                        term.probe = ProbeState::Cooldown {
-                            until: now + self.config.probe_cooldown,
-                        };
-                    }
-                    self.stats.splits_rejected.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(
-                        model,
-                        depth,
-                        "rejected adaptive prefix split; entering cooldown"
-                    );
-                }
+                splits.insert(
+                    terminal_key,
+                    SplitEntry {
+                        next_depth,
+                        last_seen_ms: AtomicU64::new(now_ms),
+                    },
+                );
+                self.stats.splits_committed.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    model,
+                    from_depth = depth,
+                    to_depth = next_depth,
+                    "committed adaptive prefix split point"
+                );
             }
         }
 
@@ -401,8 +476,14 @@ impl AdaptivePrefixHasher {
     pub(crate) fn split_count(&self, model: &str) -> usize {
         self.models
             .get(model)
-            .map_or(0, |entry| entry.lock().split_table.len())
+            .map_or(0, |entry| entry.splits.read().len())
     }
+}
+
+enum SplitLookup {
+    Active(u16),
+    Expired,
+    Missing,
 }
 
 /// Evaluates a completed probe to find the earliest divergent chunk depth
@@ -484,7 +565,10 @@ fn evict_lightest_terminal(
 }
 
 fn evict_oldest_split(split_table: &mut HashMap<(u16, u64), SplitEntry>) {
-    if let Some((&oldest_key, _)) = split_table.iter().min_by_key(|(_, entry)| entry.last_seen) {
+    if let Some((&oldest_key, _)) = split_table
+        .iter()
+        .min_by_key(|(_, entry)| entry.last_seen_ms.load(Ordering::Relaxed))
+    {
         split_table.remove(&oldest_key);
     }
 }
@@ -690,5 +774,46 @@ mod tests {
             );
         }
         assert_eq!(hasher.split_count("kimi"), 0);
+    }
+
+    #[test]
+    fn default_config_splits_deep_shared_prefix_beyond_64kb() {
+        // Mirrors production traces with >64 KB shared prefixes (e.g. ~260 KB
+        // identical prefix diverging around chunk 64).
+        let hasher = AdaptivePrefixHasher::new(AdaptivePrefixConfig::default());
+        let start = Instant::now();
+        let deep_shared = "P".repeat(260 * 1024);
+        let branches: Vec<String> = (0..12)
+            .map(|i| format!("{deep_shared}BRANCH-{i:02}-{}", "B".repeat(8192)))
+            .collect();
+
+        for step in 0..110 {
+            let prompt = &branches[step % branches.len()];
+            let prefix = PromptPrefix::from_raw_bytes(prompt.as_bytes());
+            let _ = hasher.resolve_at(
+                "lightning",
+                &prefix,
+                8,
+                true,
+                start + Duration::from_millis(step as u64 * 20),
+            );
+        }
+
+        assert_eq!(hasher.split_count("lightning"), 1);
+        let hashes: HashSet<u64> = branches
+            .iter()
+            .map(|p| {
+                hasher
+                    .resolve_at(
+                        "lightning",
+                        &PromptPrefix::from_raw_bytes(p.as_bytes()),
+                        8,
+                        false,
+                        start + Duration::from_secs(5),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(hashes.len(), branches.len());
     }
 }

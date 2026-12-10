@@ -19,6 +19,14 @@ pub(crate) struct ConsistentHashArgs {
         default_value_t = 0.80
     )]
     bounded_load: f64,
+    /// `consistent-hash`: proportional spillover multiplier over estimated
+    /// prompt tokens when Relay reports `active_prefill_tokens` (0 disables).
+    #[arg(
+        long = "consistent-hash-prefill-spill-ratio",
+        env = "DYN_GLOBAL_CONSISTENT_HASH_PREFILL_SPILL_RATIO",
+        default_value_t = 2.5
+    )]
+    prefill_spill_ratio: f64,
     /// `consistent-hash`: load factor (>= 1) for local in-flight bounded-load
     /// fallback when Relay load reports are absent.
     #[arg(
@@ -41,7 +49,7 @@ pub(crate) struct ConsistentHashArgs {
     #[arg(
         long = "consistent-hash-max-depth",
         env = "DYN_GLOBAL_CONSISTENT_HASH_MAX_DEPTH",
-        default_value_t = 16,
+        default_value_t = 160,
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     max_depth: u16,
@@ -77,6 +85,9 @@ impl ConsistentHashArgs {
         if !(self.bounded_load.is_finite() && self.bounded_load > 0.0) {
             bail!("--consistent-hash-bounded-load must be a positive finite number");
         }
+        if !(self.prefill_spill_ratio.is_finite() && self.prefill_spill_ratio >= 0.0) {
+            bail!("--consistent-hash-prefill-spill-ratio must be a non-negative finite number");
+        }
         if !(self.in_flight_factor.is_finite() && self.in_flight_factor >= 1.0) {
             bail!("--consistent-hash-in-flight-factor must be at least 1");
         }
@@ -89,6 +100,7 @@ impl ConsistentHashArgs {
         Ok(ConsistentHashConfig {
             region,
             bounded_load_threshold: self.bounded_load,
+            prefill_spill_ratio: self.prefill_spill_ratio,
             in_flight_load_factor: self.in_flight_factor,
             prefix: AdaptivePrefixConfig {
                 enabled: !self.disable_adaptive,

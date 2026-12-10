@@ -28,6 +28,18 @@ pub struct ConsistentHashConfig {
     /// Maximum normalized Relay occupancy (`PoolOccupancy::load`, 1.0 = full)
     /// before a key spills from its primary HRW pool to the next HRW pool.
     pub bounded_load_threshold: f64,
+    /// Proportional prefill-queue spillover multiplier applied to the request's
+    /// estimated prompt tokens. When Relay reports `active_prefill_tokens`, a
+    /// request stays on its primary under-threshold HRW pool unless another
+    /// under-threshold backup pool has at least
+    /// `max(estimated_prompt_tokens, min_spill_prefill_tokens) * prefill_spill_ratio`
+    /// fewer active prefill tokens, in which case it spills to the backup with
+    /// the smallest prefill queue. Set to `0.0` to disable prefill spillover.
+    pub prefill_spill_ratio: f64,
+    /// Floor on the request token estimate used to compute the proportional
+    /// prefill spillover margin, preventing short prompts from oscillating on
+    /// small prefill-queue fluctuations.
+    pub min_spill_prefill_tokens: u64,
     /// Load factor (`1 + epsilon`) for local [`InFlightTracker`] bounded-load
     /// fallback when no Relay occupancy reports are available.
     pub in_flight_load_factor: f64,
@@ -44,6 +56,8 @@ impl Default for ConsistentHashConfig {
         Self {
             region: None,
             bounded_load_threshold: 0.80,
+            prefill_spill_ratio: 2.5,
+            min_spill_prefill_tokens: 1024,
             in_flight_load_factor: 1.25,
             min_in_flight_before_spill: 4,
             prefix: AdaptivePrefixConfig::default(),
@@ -113,9 +127,14 @@ impl ConsistentHashSelector {
             reachable_pools.len()
         };
 
+        let req_tokens = request
+            .estimated_prompt_tokens
+            .or_else(|| request.prefix.map(|p| ((p.byte_len() / 4) as u64).max(1)))
+            .unwrap_or(self.config.min_spill_prefill_tokens);
+
         let key_hash = self.derive_key_hash(request, share_pool_count, now);
         let chosen = match key_hash {
-            Some(key_hash) => self.pick_hrw(key_hash, &local, &remote),
+            Some(key_hash) => self.pick_hrw(key_hash, req_tokens, &local, &remote),
             None => self.pick_least_loaded(&local, &remote),
         }?;
 
@@ -167,6 +186,7 @@ impl ConsistentHashSelector {
     fn pick_hrw<'a>(
         &self,
         key_hash: u64,
+        req_tokens: u64,
         local: &[&'a Pool],
         remote: &[&'a Pool],
     ) -> Option<&'a Pool> {
@@ -176,26 +196,31 @@ impl ConsistentHashSelector {
             let local_has_relay = local_ranked.iter().any(|c| c.load.is_some());
 
             if local_has_relay {
-                if let Some(under) = local_ranked.iter().find(|c| {
-                    c.load
-                        .is_some_and(|load| load < self.config.bounded_load_threshold)
-                }) {
-                    return Some(under.pool);
+                if let Some(chosen) = self.pick_under_threshold(&local_ranked, req_tokens) {
+                    return Some(chosen);
                 }
                 // All local pools are overloaded or have unknown load: spill to
                 // the nearest remote region that has a pool under threshold.
-                if let Some(remote_pool) = self.pick_remote_hrw_under_threshold(key_hash, remote) {
+                if let Some(remote_pool) =
+                    self.pick_remote_hrw_under_threshold(key_hash, req_tokens, remote)
+                {
                     return Some(remote_pool);
                 }
                 // Fleet-wide saturation: keep traffic local on the least-loaded
-                // local pool (breaking ties by HRW rank).
+                // local pool (breaking ties by prefill tokens, then HRW rank).
                 return local_ranked
                     .iter()
                     .enumerate()
                     .min_by(|(idx_a, a), (idx_b, b)| {
                         let la = a.load.unwrap_or(f64::INFINITY);
                         let lb = b.load.unwrap_or(f64::INFINITY);
-                        la.total_cmp(&lb).then_with(|| idx_a.cmp(idx_b))
+                        la.total_cmp(&lb)
+                            .then_with(|| {
+                                a.active_prefill_tokens
+                                    .unwrap_or(u64::MAX)
+                                    .cmp(&b.active_prefill_tokens.unwrap_or(u64::MAX))
+                            })
+                            .then_with(|| idx_a.cmp(idx_b))
                     })
                     .map(|(_, c)| c.pool);
             }
@@ -208,7 +233,7 @@ impl ConsistentHashSelector {
         if remote.is_empty() {
             return None;
         }
-        if let Some(pool) = self.pick_remote_hrw_under_threshold(key_hash, remote) {
+        if let Some(pool) = self.pick_remote_hrw_under_threshold(key_hash, req_tokens, remote) {
             return Some(pool);
         }
         // Fallback within the nearest remote region group.
@@ -222,7 +247,13 @@ impl ConsistentHashSelector {
                 .min_by(|(idx_a, a), (idx_b, b)| {
                     let la = a.load.unwrap_or(f64::INFINITY);
                     let lb = b.load.unwrap_or(f64::INFINITY);
-                    la.total_cmp(&lb).then_with(|| idx_a.cmp(idx_b))
+                    la.total_cmp(&lb)
+                        .then_with(|| {
+                            a.active_prefill_tokens
+                                .unwrap_or(u64::MAX)
+                                .cmp(&b.active_prefill_tokens.unwrap_or(u64::MAX))
+                        })
+                        .then_with(|| idx_a.cmp(idx_b))
                 })
                 .map(|(_, c)| c.pool)
         } else {
@@ -230,9 +261,52 @@ impl ConsistentHashSelector {
         }
     }
 
+    /// Selects the primary under-threshold HRW pool unless its active prefill
+    /// queue exceeds an under-threshold backup's queue by more than
+    /// `max(req_tokens, min_spill_prefill_tokens) * prefill_spill_ratio`.
+    /// Scans all remaining under-threshold backups so hot prefixes spill to
+    /// the least prefill-congested pool rather than hammering only rank 2.
+    fn pick_under_threshold<'a>(
+        &self,
+        ranked: &[RankedPool<'a>],
+        req_tokens: u64,
+    ) -> Option<&'a Pool> {
+        let (home_idx, home) = ranked.iter().enumerate().find(|(_, c)| {
+            c.load
+                .is_some_and(|load| load < self.config.bounded_load_threshold)
+        })?;
+
+        if self.config.prefill_spill_ratio > 0.0
+            && let Some(home_prefill) = home.active_prefill_tokens
+        {
+            let eff_tokens = req_tokens.max(self.config.min_spill_prefill_tokens);
+            let margin = ((eff_tokens as f64) * self.config.prefill_spill_ratio).ceil() as u64;
+            let best_alt = ranked[home_idx + 1..]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, c)| {
+                    let under = c
+                        .load
+                        .is_some_and(|load| load < self.config.bounded_load_threshold);
+                    let prefill = c.active_prefill_tokens?;
+                    under.then_some((prefill, offset, c.pool))
+                })
+                .min_by_key(|&(prefill, offset, _)| (prefill, offset));
+
+            if let Some((alt_prefill, _, alt_pool)) = best_alt
+                && home_prefill > alt_prefill.saturating_add(margin)
+            {
+                return Some(alt_pool);
+            }
+        }
+
+        Some(home.pool)
+    }
+
     fn pick_remote_hrw_under_threshold<'a>(
         &self,
         key_hash: u64,
+        req_tokens: u64,
         remote: &[&'a Pool],
     ) -> Option<&'a Pool> {
         if remote.is_empty() {
@@ -240,11 +314,8 @@ impl ConsistentHashSelector {
         }
         for group in self.remote_groups_by_rtt(remote) {
             let ranked = self.rank_hrw(key_hash, &group);
-            if let Some(under) = ranked.iter().find(|c| {
-                c.load
-                    .is_some_and(|load| load < self.config.bounded_load_threshold)
-            }) {
-                return Some(under.pool);
+            if let Some(chosen) = self.pick_under_threshold(&ranked, req_tokens) {
+                return Some(chosen);
             }
         }
         None
@@ -274,16 +345,17 @@ impl ConsistentHashSelector {
     }
 
     fn rank_hrw<'a>(&self, key_hash: u64, pools: &[&'a Pool]) -> Vec<RankedPool<'a>> {
-        let mut ranked: Vec<RankedPool<'a>> = pools
-            .iter()
-            .copied()
-            .map(|pool| RankedPool {
+        let mut ranked: Vec<RankedPool<'a>> = Vec::with_capacity(pools.len());
+        for &pool in pools {
+            let occ = self.signals.occupancy(&pool.id);
+            ranked.push(RankedPool {
                 pool,
                 score: hrw_score(key_hash, &pool.id),
-                load: self.signals.occupancy(&pool.id).map(|occ| occ.load),
+                load: occ.map(|o| o.load),
+                active_prefill_tokens: occ.and_then(|o| o.active_prefill_tokens),
                 in_flight: self.in_flight.get(&pool.id),
-            })
-            .collect();
+            });
+        }
         ranked.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
@@ -359,6 +431,7 @@ struct RankedPool<'a> {
     pool: &'a Pool,
     score: u64,
     load: Option<f64>,
+    active_prefill_tokens: Option<u64>,
     in_flight: u64,
 }
 
@@ -389,6 +462,15 @@ mod tests {
     };
 
     fn set_load(signals: &PoolSignals, pool: &Pool, load: f64) {
+        set_load_with_prefill(signals, pool, load, None);
+    }
+
+    fn set_load_with_prefill(
+        signals: &PoolSignals,
+        pool: &Pool,
+        load: f64,
+        active_prefill_tokens: Option<u64>,
+    ) {
         let in_flight = (load * 100.0).round() as u64;
         signals.record_load(
             &pool.id,
@@ -397,6 +479,7 @@ mod tests {
                 in_flight,
                 generating: in_flight,
                 max_concurrency: Some(100),
+                active_prefill_tokens,
                 window: Duration::from_secs(20),
             },
         );
@@ -649,6 +732,70 @@ mod tests {
         assert_eq!(
             selector.select_at(&c1, &refs, now).unwrap().pool.id,
             selector.select_at(&c2, &refs, now).unwrap().pool.id
+        );
+    }
+
+    #[test]
+    fn prefill_spillover_keeps_home_within_margin_and_spills_to_least_queued_backup() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        let pools: Vec<Pool> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| pool(name, "qwen", &[&format!("http://{name}:8000")]))
+            .collect();
+        let refs: Vec<&Pool> = pools.iter().collect();
+        let selector = selector_with_region(signals.clone(), in_flight, None);
+        let now = Instant::now();
+
+        for p in &pools {
+            set_load_with_prefill(&signals, p, 0.25, Some(0));
+        }
+
+        // 4,000-token request with default prefill_spill_ratio = 2.5 -> margin = 10,000 tokens.
+        let req = RoutingRequest::new("qwen")
+            .with_prompt_cache_key(Some("hot-doc"))
+            .with_estimated_prompt_tokens(Some(4_000));
+        let key_hash = hash_explicit_key("qwen", crate::affinity::ANONYMOUS_TENANT, "hot-doc");
+        let ranked = selector.rank_hrw(key_hash, &refs);
+        let (rank1, rank2, rank3, rank4) = (
+            ranked[0].pool,
+            ranked[1].pool,
+            ranked[2].pool,
+            ranked[3].pool,
+        );
+
+        // Within margin (home = 10,000, backups = 0): stays pinned on rank1 for KV locality.
+        set_load_with_prefill(&signals, rank1, 0.25, Some(10_000));
+        assert_eq!(
+            selector.select_at(&req, &refs, now).unwrap().pool.id,
+            rank1.id
+        );
+
+        // Above margin (home = 25,000 > best_alt 2,000 + 10,000), while rank2 is also
+        // busy (20,000) and rank3 is lightest (2,000): spills across all backups to rank3.
+        set_load_with_prefill(&signals, rank1, 0.25, Some(25_000));
+        set_load_with_prefill(&signals, rank2, 0.25, Some(20_000));
+        set_load_with_prefill(&signals, rank3, 0.25, Some(2_000));
+        set_load_with_prefill(&signals, rank4, 0.25, Some(8_000));
+        assert_eq!(
+            selector.select_at(&req, &refs, now).unwrap().pool.id,
+            rank3.id
+        );
+
+        // If rank3 exceeds occupancy threshold (0.85 >= 0.80), skips it and spills to rank4.
+        set_load_with_prefill(&signals, rank3, 0.85, Some(0));
+        assert_eq!(
+            selector.select_at(&req, &refs, now).unwrap().pool.id,
+            rank4.id
+        );
+
+        // When Relay does not report active_prefill_tokens, stays on under-threshold rank1.
+        for p in &pools {
+            set_load(&signals, p, 0.25);
+        }
+        assert_eq!(
+            selector.select_at(&req, &refs, now).unwrap().pool.id,
+            rank1.id
         );
     }
 }

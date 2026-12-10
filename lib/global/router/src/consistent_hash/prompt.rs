@@ -49,6 +49,11 @@ impl<'a> PromptPrefix<'a> {
         self.slices.iter().all(|s| s.is_none_or(<[u8]>::is_empty))
     }
 
+    /// Total raw byte length across all extracted prompt-bearing slices.
+    pub fn byte_len(&self) -> usize {
+        self.slices.iter().flatten().map(|s| s.len()).sum()
+    }
+
     /// Creates a lazy chunk cursor that hashes canonicalized bytes in fixed
     /// `chunk_size`-byte blocks without allocating a contiguous buffer.
     pub(crate) fn chunks(&self, chunk_size: usize) -> ChunkCursor<'a> {
@@ -195,6 +200,30 @@ fn is_json_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// Returns `true` if `word` contains at least one byte equal to `target`.
+#[inline]
+fn has_byte(word: u64, target: u8) -> bool {
+    let x = word ^ u64::from_ne_bytes([target; 8]);
+    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+/// Advances `pos` past consecutive bytes in `bytes[pos..limit]` containing
+/// neither `"` nor `\`, scanning 8 bytes per iteration (SWAR).
+#[inline]
+fn skip_plain_string_bytes(bytes: &[u8], pos: usize, limit: usize) -> usize {
+    let mut i = pos;
+    for chunk in bytes[pos..limit].chunks_exact(8) {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        if has_byte(word, b'"') || has_byte(word, b'\\') {
+            break;
+        }
+        i += 8;
+    }
+    i
+}
+
 fn decode_json_string(val: &[u8]) -> Option<Cow<'_, str>> {
     if val.len() < 2 || val[0] != b'"' || val[val.len() - 1] != b'"' {
         return None;
@@ -277,7 +306,12 @@ impl<'a> Scanner<'a> {
         }
         self.pos += 1;
         let start = self.pos;
-        while self.pos < self.bytes.len() {
+        let len = self.bytes.len();
+        while self.pos < len {
+            self.pos = skip_plain_string_bytes(self.bytes, self.pos, len);
+            if self.pos >= len {
+                return None;
+            }
             match self.bytes[self.pos] {
                 b'"' => {
                     let end = self.pos;
@@ -286,7 +320,7 @@ impl<'a> Scanner<'a> {
                 }
                 b'\\' => {
                     self.pos += 2;
-                    if self.pos > self.bytes.len() {
+                    if self.pos > len {
                         return None;
                     }
                 }
@@ -457,6 +491,17 @@ impl<'a> ChunkCursor<'a> {
             // Feed runs of bytes into Xxh3, skipping JSON whitespace outside strings.
             let mut run_start = self.byte_pos;
             while self.byte_pos < slice.len() && written < self.chunk_size {
+                if self.in_string && !self.escaped {
+                    let limit = (self.byte_pos + (self.chunk_size - written)).min(slice.len());
+                    let next = skip_plain_string_bytes(slice, self.byte_pos, limit);
+                    if next > self.byte_pos {
+                        written += next - self.byte_pos;
+                        self.byte_pos = next;
+                        if self.byte_pos >= limit {
+                            break;
+                        }
+                    }
+                }
                 let b = slice[self.byte_pos];
                 if self.in_string {
                     if self.escaped {

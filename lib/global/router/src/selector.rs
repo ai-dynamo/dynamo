@@ -30,6 +30,9 @@ pub struct RoutingRequest<'a> {
     /// populated only when the active selector opts in via
     /// [`PoolSelector::uses_prefix_key`].
     pub prefix: Option<PromptPrefix<'a>>,
+    /// Rough prompt size in tokens (e.g. `bytes / 4`), used by prefill-aware
+    /// spillover heuristics without tokenizing on the Global Frontend hot path.
+    pub estimated_prompt_tokens: Option<u64>,
     /// An opaque identifier for the caller's credential (see
     /// [`affinity::tenant_id`](crate::affinity::tenant_id)), so that two
     /// tenants reusing one session ID are kept apart. Never the credential
@@ -47,6 +50,7 @@ impl<'a> RoutingRequest<'a> {
             session: None,
             prompt_cache_key: None,
             prefix: None,
+            estimated_prompt_tokens: None,
             tenant: ANONYMOUS_TENANT,
             retry: false,
         }
@@ -64,6 +68,11 @@ impl<'a> RoutingRequest<'a> {
 
     pub fn with_prefix(mut self, prefix: Option<PromptPrefix<'a>>) -> Self {
         self.prefix = prefix;
+        self
+    }
+
+    pub fn with_estimated_prompt_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.estimated_prompt_tokens = tokens;
         self
     }
 

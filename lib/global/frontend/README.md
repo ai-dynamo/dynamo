@@ -66,8 +66,8 @@ Adaptive prefix hashing starts at chunk `0` (`--consistent-hash-chunk-bytes`,
 default `4096`). When a terminal prefix attracts more than a fair share of a
 model's recency-weighted traffic (exponential decay with
 `--consistent-hash-half-life-secs`, default `30`), the selector probes
-subsequent requests up to `--consistent-hash-max-depth` (default `16`, covering
-64 KB) to find the earliest divergent chunk (skipping multi-chunk shared system
+subsequent requests up to `--consistent-hash-max-depth` (default `160`, covering
+640 KB) to find the earliest divergent chunk (skipping multi-chunk shared system
 prompts) and commits the branch point only when child reuse meets
 `--consistent-hash-min-reuse-rate` (default `0.20`). Hot documents followed by
 unique one-off turns fail the reuse guard and stay pinned instead of spraying
@@ -76,10 +76,14 @@ leading chunk.
 
 Spillover walks the HRW ranking deterministically: when PoolRelay occupancy is
 available, a key stays on its primary HRW pool while occupancy is below
-`--consistent-hash-bounded-load` (default `0.80`) and otherwise spills to the
-next HRW pool (preferring `--region` when set, then the nearest remote region by
-RTT). Without PoolRelay signals, it falls back to bounded-load spillover on
-local in-flight counts (`--consistent-hash-in-flight-factor`, default `1.25`).
+`--consistent-hash-bounded-load` (default `0.80`) unless Relay reports
+`active_prefill_tokens` and another under-threshold backup pool has at least
+`estimated_prompt_tokens * --consistent-hash-prefill-spill-ratio` (default
+`2.5`, `0` disables) fewer active prefill tokens, in which case it spills to
+the backup with the smallest prefill queue (preferring `--region` when set,
+then the nearest remote region by RTT). Without PoolRelay signals, it falls
+back to bounded-load spillover on local in-flight counts
+(`--consistent-hash-in-flight-factor`, default `1.25`).
 
 ```bash
 cargo run -p dynamo-global-frontend -- --port 8000 \
