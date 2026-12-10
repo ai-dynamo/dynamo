@@ -298,12 +298,10 @@ longest. Among settings with the same score the entry with the fewest keys
 was taken. Where the best fleet never changed, the entry switches both
 directions off.
 
-The controller was corrected after that search. With the corrected controller,
-each entry that can remove workers was replayed again beside two copies with
-`patience` at a third and at a tenth, and the best of the three was kept. Five
-cases that still ranked lower got two or three further entries. The four cases
-with the largest replays (A-HT-S04, D-HT-L01, D-HT-L02 and D-HT-S04) were left
-out of this second pass and keep their entries.
+The search ran on earlier revisions of this controller. After the controller
+changed, the entries that can remove workers were checked again beside two
+lower values of `patience`, and six cases got further entries. The saved runs
+replay every case with its entry on the controller as it is here.
 
 The policy key `dynamo_mpc_config` of
 [comparison.yaml](../configs/60traces/comparison.yaml) names the file, and

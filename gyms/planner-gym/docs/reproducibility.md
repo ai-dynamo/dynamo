@@ -115,7 +115,7 @@ Dynamo-Agent runs one configuration on all 60 cases.
 
 Dynamo-MPC's 60 saved results were run on 2026-12-10 (UTC) with the
 controller and the benchmark code of commit
-[`a9f8d49512`](https://github.com/yimingzhang2026/dynamo/commit/a9f8d495125c1fee83b0ced64d1f3902d62b13f6)
+[`df57166519`](https://github.com/yimingzhang2026/dynamo/commit/df57166519b146bc8050c10ad7d249f958320746)
 and AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
 [dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json);
 [Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces) describes
@@ -128,13 +128,11 @@ before this tree merged Dynamo `main` on 2026-12-04. It carries the
 simulator release of all 360 saved results. The trees of both commits pin
 that release, so a setup from them replays on it.
 
-Of these 60 runs, 56 repeated the run that their settings were selected by,
-with exactly its goodput per GPU. The other four (A-HT-S04, D-HT-L01, D-HT-L02
-and D-HT-S04) ran with the entries selected before the controller was
-corrected. Each run kept its telemetry; the results
-were exported with `export_completed.py` and published with
-`publish_latest.py`, which replaced Dynamo-MPC's 60 records and kept the
-others.
+The entries were selected on earlier revisions of the controller; these runs
+replay every case with its entry on the controller of that commit. Each run
+kept its telemetry; the results were exported with `export_completed.py` and
+published with `publish_latest.py`, which replaced Dynamo-MPC's 60 records
+and kept the others.
 
 The policy key `dynamo_mpc_config` of `comparison.yaml` names the settings
 file, and preparation merges a case's mapping into

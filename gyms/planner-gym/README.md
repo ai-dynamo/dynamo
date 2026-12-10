@@ -348,7 +348,7 @@ like for like. Static keeps the original fleet and has nothing to tune.
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-MPC | 2.283 | 13.40 | 67.49% | 18,866.0 |
+| 1 | Dynamo-MPC | 2.283 | 13.40 | 67.46% | 18,851.1 |
 | 2 | Dynamo-planner | 2.667 | 6.40 | 67.71% | 18,969.5 |
 | 3 | KEDA | 2.850 | 4.90 | 66.07% | 19,743.1 |
 | 4 | Reactive | 3.083 | 4.90 | 64.08% | 17,814.9 |
@@ -360,7 +360,7 @@ like for like. Static keeps the original fleet and has nothing to tune.
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
 | 1 | Dynamo-planner | 1.700 | 15.00 | 75.46% | 18,819.2 |
-| 2 | Dynamo-MPC | 2.550 | 8.00 | 73.78% | 19,150.9 |
+| 2 | Dynamo-MPC | 2.550 | 8.00 | 73.54% | 18,956.8 |
 | 3 | Reactive | 2.933 | 2.00 | 72.58% | 20,011.4 |
 | 4 | KEDA | 3.367 | 4.00 | 72.55% | 22,065.4 |
 | 5 | Dynamo-Agent | 5.000 | 1.00 | 77.28% | 25,084.3 |

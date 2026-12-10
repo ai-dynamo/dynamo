@@ -534,8 +534,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-L01-mpc/results.json",
-      "source_sha256": "d932945cb46b849b8d44734691d0b040d52c40c5f324e3e5a56fef384300a038",
-      "source_bytes": 459072141,
+      "source_sha256": "40444930d4b6f5c81f93728f542dcdef7d78927af66e5652211b75691e8782be",
+      "source_bytes": 459072142,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -714,10 +714,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02120228498824872,
-              "replay_wall_s": 562.2927331419778,
-              "wall_time_s": 609.1199379210011,
-              "peak_rss_mb": 4999.2109375,
+              "setup_wall_s": 0.030220516986446455,
+              "replay_wall_s": 601.2979992420005,
+              "wall_time_s": 650.2807467359817,
+              "peak_rss_mb": 5016.1484375,
               "timeout_s": 259200.0,
               "max_memory_mb": 16384.0,
               "isolated": true,
@@ -763,7 +763,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "8299b445b00f1dc127592a031ef730484fcbaf1aef13ef56cf90d3dc113f9b3e",
+          "config_sha256": "fd74eff1ed601e7b465b7840ccd4375ef42ac3cffeec7aed28bf5008fd336b4f",
           "replay_config_sha256": "d84f39def5ecc2c0d0854388d8b11c514bb171da2c3f1a588b330d962ba4cc99",
           "replay": {
             "kind": "match_config",
@@ -778,9 +778,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:26:18.843529+00:00",
-          "finished_at": "2026-12-10T09:36:37.812058+00:00",
-          "duration_s": 618.9718525049975,
+          "started_at": "2026-12-10T19:51:50.742413+00:00",
+          "finished_at": "2026-12-10T20:02:52.696526+00:00",
+          "duration_s": 661.9576274270075,
           "session_id": "mpc"
         }
       },
@@ -1811,7 +1811,7 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-L02-mpc/results.json",
-      "source_sha256": "27363f65c85cef76cfdccc5eb76cb11220e5dc5699a428b42e4e945c70cd14a6",
+      "source_sha256": "419f46d962c0fb9d64a508b41b40b99080a9efd585849ab157d8073fe7a4852c",
       "source_bytes": 480739703,
       "saved_status": "completed",
       "report": {
@@ -1991,10 +1991,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.031247284990968183,
-              "replay_wall_s": 410.2412732919911,
-              "wall_time_s": 470.8944622639974,
-              "peak_rss_mb": 8047.4609375,
+              "setup_wall_s": 0.020516807009698823,
+              "replay_wall_s": 471.77254634100245,
+              "wall_time_s": 535.7988058379851,
+              "peak_rss_mb": 8074.8671875,
               "timeout_s": 259200.0,
               "max_memory_mb": 19456.0,
               "isolated": true,
@@ -2040,7 +2040,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "48b48fdc6dd3dffd5e67fc2243dd87ca76ce47aa585518cdf025351c37910d42",
+          "config_sha256": "ddf7ee4d9c8ef6f3ae1c326f06da5f570b8f7a4a9650fd723c05cf389092d8bf",
           "replay_config_sha256": "24f09785c33be2ac2a8a814d23d5edea869331c6f847189d62d5f998fc6f6c4d",
           "replay": {
             "kind": "match_config",
@@ -2055,9 +2055,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:28:43.095737+00:00",
-          "finished_at": "2026-12-10T09:36:45.824573+00:00",
-          "duration_s": 482.73185772201396,
+          "started_at": "2026-12-10T19:55:34.664721+00:00",
+          "finished_at": "2026-12-10T20:04:42.493907+00:00",
+          "duration_s": 547.8327137239976,
           "session_id": "mpc"
         }
       },
@@ -3089,8 +3089,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-L03-mpc/results.json",
-      "source_sha256": "aa8d656dcb4b7520469ffb25825d0c9ce836f4b73bea8426bc767cad7ee0655e",
-      "source_bytes": 92659164,
+      "source_sha256": "661392fb408fa54110a46238baae3fca87d657b0098574a6a88b5dac86618681",
+      "source_bytes": 92659165,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -3268,10 +3268,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.03645714299636893,
-              "replay_wall_s": 324.9733989840024,
-              "wall_time_s": 340.5096894360031,
-              "peak_rss_mb": 2307.72265625,
+              "setup_wall_s": 0.030079722026130185,
+              "replay_wall_s": 342.7004779809795,
+              "wall_time_s": 358.8115256979945,
+              "peak_rss_mb": 2327.71484375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -3317,7 +3317,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "e3b7f9527b3ef5d03c0c6a371923d8f6be793791cf768a80b6b314b65729ac8b",
+          "config_sha256": "fffd03340f41bf8d8feb4b69d2df8406b3f707881823aa0745a9d517a37c883d",
           "replay_config_sha256": "94db79e7f10b0048be76677ed43a8735064b54d2b8637d26634a2bab554c6254",
           "replay": {
             "kind": "match_config",
@@ -3332,9 +3332,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:54.365262+00:00",
-          "finished_at": "2026-12-10T09:19:36.672095+00:00",
-          "duration_s": 342.3098072189896,
+          "started_at": "2026-12-10T19:38:29.939079+00:00",
+          "finished_at": "2026-12-10T19:44:30.766330+00:00",
+          "duration_s": 360.8307976399956,
           "session_id": "mpc"
         }
       },
@@ -4363,8 +4363,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-L04-mpc/results.json",
-      "source_sha256": "1a23372b39028a61f7ff570a5aee248f582b1d834fed5f0ee02ca8119579a041",
-      "source_bytes": 11729424,
+      "source_sha256": "a8a2c6b08a3aeda7d33d8bdedb26f18de8971dfbefd0f17db311433a2643ca2a",
+      "source_bytes": 11729425,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -4543,10 +4543,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019798256020294502,
-              "replay_wall_s": 8.996080798009643,
-              "wall_time_s": 19.116664352011867,
-              "peak_rss_mb": 713.6015625,
+              "setup_wall_s": 0.020881028001895174,
+              "replay_wall_s": 9.775474868016317,
+              "wall_time_s": 20.160925901989685,
+              "peak_rss_mb": 714.55859375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -4592,7 +4592,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "f2766318b04fe2b8feeba793ac03a9f7a1ffe5a0a9cf217c5d60284414f626d0",
+          "config_sha256": "934e94065e4f645f5d69a5e547133ee92b2040fbf51cdff5dde7441de22c99e2",
           "replay_config_sha256": "7daaaaaf6107b15c633a89b5e079370e43c50e4bc1549c7b4b3829fb4dadfe50",
           "replay": {
             "kind": "match_config",
@@ -4607,9 +4607,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:12:36.432854+00:00",
-          "finished_at": "2026-12-10T09:12:55.782645+00:00",
-          "duration_s": 19.352788752992637,
+          "started_at": "2026-12-10T19:37:11.145438+00:00",
+          "finished_at": "2026-12-10T19:37:31.545372+00:00",
+          "duration_s": 20.402942115004407,
           "session_id": "mpc"
         }
       },
@@ -5641,8 +5641,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-L05-mpc/results.json",
-      "source_sha256": "ca2aae3bec90b1c50f6c5b1eaae32e346066da735fd859330185756d522c4343",
-      "source_bytes": 657669511,
+      "source_sha256": "1ed479a52bf5bcbed214e77f89496d1b766cbba18b2868a2047c9fb210f335cd",
+      "source_bytes": 657669508,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -5821,10 +5821,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.028692785010207444,
-              "replay_wall_s": 421.2780431059946,
-              "wall_time_s": 462.6751795960008,
-              "peak_rss_mb": 4503.48046875,
+              "setup_wall_s": 0.02484996698331088,
+              "replay_wall_s": 476.36645100000896,
+              "wall_time_s": 519.7883925949864,
+              "peak_rss_mb": 4721.078125,
               "timeout_s": 259200.0,
               "max_memory_mb": 17408.0,
               "isolated": true,
@@ -5870,7 +5870,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "bc4d08fa8af4666b2b56524d1b342f7b7455202cb1520f6e46b2c59ac78bed27",
+          "config_sha256": "ec1d56d5061167c6804b29b04753b42b6a1100bf7b19e51d4eb4f0c912b27647",
           "replay_config_sha256": "505c05a252fa69ca5e74c61954af51b803496ff7704abda64660eced815d7955",
           "replay": {
             "kind": "match_config",
@@ -5885,9 +5885,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:26:23.474970+00:00",
-          "finished_at": "2026-12-10T09:34:18.007397+00:00",
-          "duration_s": 474.5354543849826,
+          "started_at": "2026-12-10T19:52:00.512209+00:00",
+          "finished_at": "2026-12-10T20:00:52.613563+00:00",
+          "duration_s": 532.104843158013,
           "session_id": "mpc"
         }
       },
@@ -6907,8 +6907,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S01-mpc/results.json",
-      "source_sha256": "44729a79d1ea31731d7cb0277e23c1b863bc65454d14f3404bc4f310b3537935",
-      "source_bytes": 144166275,
+      "source_sha256": "9920fd036f0b2bc2b9cf816fbd797308921c3666c0446e1df1d5fb1682ba4b9d",
+      "source_bytes": 144166276,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -7082,10 +7082,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019520561007084325,
-              "replay_wall_s": 100.4576895670034,
-              "wall_time_s": 117.06853563399636,
-              "peak_rss_mb": 2916.65625,
+              "setup_wall_s": 0.022057645983295515,
+              "replay_wall_s": 124.25807839201298,
+              "wall_time_s": 143.9980517019867,
+              "peak_rss_mb": 2926.48828125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -7131,7 +7131,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "0034483acaaf02f2411c9ca798f379161b28b4358518c9f825c72c6850eaca5e",
+          "config_sha256": "a346290a7af594d6f297ccbd0cf9efa3b88b9ad6d015b0183b0a1beff6c50925",
           "replay_config_sha256": "7cb00d068829cf3d651ed0b2922eed320c533af26569101255ac3a647953f4ab",
           "replay": {
             "kind": "match_config",
@@ -7146,9 +7146,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:23.759932+00:00",
-          "finished_at": "2026-12-10T09:17:23.808772+00:00",
-          "duration_s": 120.05532361500082,
+          "started_at": "2026-12-10T19:40:06.366291+00:00",
+          "finished_at": "2026-12-10T19:42:33.419406+00:00",
+          "duration_s": 147.056817596982,
           "session_id": "mpc"
         }
       },
@@ -8163,8 +8163,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S02-mpc/results.json",
-      "source_sha256": "211304c176917ffc11e3d5426f1c2fb37460ee646c874453546823d2bb58623a",
-      "source_bytes": 149407878,
+      "source_sha256": "08bbe58f49ed551bca6e55029ff2f1451038fc0bf39f691bbd0ec2e9417946fd",
+      "source_bytes": 149404837,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -8178,13 +8178,13 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.18574152279521883,
-              "goodput_rps": 2.4154976851851853,
-              "good_rate": 0.7201160748482642,
-              "gpu_hours": 312.1108493783529,
-              "mean_ttft_ms": 416.19453017600574,
+              "goodput_per_gpu": 0.1857553336416456,
+              "goodput_rps": 2.4155555555555557,
+              "good_rate": 0.7201333273524652,
+              "gpu_hours": 312.09512102179525,
+              "mean_ttft_ms": 416.2093695048249,
               "p99_ttft_ms": 1439.9708219915628,
-              "mean_itl_ms": 68.78138065295373,
+              "mean_itl_ms": 68.78740920949068,
               "oscillation_count": 22,
               "scale_events": 25
             },
@@ -8205,10 +8205,10 @@
               "attempted_requests": 289813,
               "duration_s": 86400.0,
               "replay_duration_s": 86399.71952492498,
-              "replay_gpu_hours": 312.11022610039805,
+              "replay_gpu_hours": 312.09449774384,
               "benchmark_hours": 24.0,
-              "gpu_hours": 312.1108493783529,
-              "average_gpus": 13.004618724098037,
+              "gpu_hours": 312.09512102179525,
+              "average_gpus": 13.003963375908135,
               "request_throughput_rps": 3.3543171296296297,
               "oscillation_count": 22,
               "oscillation_by_component": {
@@ -8216,18 +8216,18 @@
               },
               "scale_events": 25,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 416.19453017600574,
-              "p95_ttft_ms": 1046.2709350213408,
+              "mean_ttft_ms": 416.2093695048249,
+              "p95_ttft_ms": 1046.230560041964,
               "p99_ttft_ms": 1439.9708219915628,
-              "mean_itl_ms": 68.78138065295373,
-              "p95_e2e_latency_ms": 4401.709586024284,
+              "mean_itl_ms": 68.78740920949068,
+              "p95_e2e_latency_ms": 4402.404985070229,
               "goodput_available": true,
               "profiles": {
                 "HT-S": {
-                  "good_count": 208699.0,
-                  "goodput_rps": 2.4154976851851853,
-                  "good_rate": 0.7201160748482642,
-                  "goodput_per_gpu": 0.18574152279521883,
+                  "good_count": 208704.0,
+                  "goodput_rps": 2.4155555555555557,
+                  "good_rate": 0.7201333273524652,
+                  "goodput_per_gpu": 0.1857553336416456,
                   "goodput_source": "request_records"
                 }
               }
@@ -8267,7 +8267,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17281,
-                "telemetry_sha256": "4907fbefe915d26ec498866edf8e1105b6d39beec37cda039a674d480bebed71"
+                "telemetry_sha256": "471db3c1e0f51c18e8280338bad3cfae9f33b03870d4b6b219eb877cf387dff7"
               },
               "planner_config": {
                 "mode": "agg",
@@ -8338,10 +8338,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019955318013671786,
-              "replay_wall_s": 109.59190092797508,
-              "wall_time_s": 129.53218916099286,
-              "peak_rss_mb": 4894.2265625,
+              "setup_wall_s": 0.0214918699930422,
+              "replay_wall_s": 124.33363614900736,
+              "wall_time_s": 146.5609973880055,
+              "peak_rss_mb": 4970.2109375,
               "timeout_s": 259200.0,
               "max_memory_mb": 10240.0,
               "isolated": true,
@@ -8387,7 +8387,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "9135a8a6ee59004e64b2e6e96b756d263782512ae0c5b70c6e0c2300ea6661e4",
+          "config_sha256": "99169fd17dd4bee62a540c27dcdf38b011179985afd202523a0613b828daa976",
           "replay_config_sha256": "d33c0de252c756f37882174e5ca9bf789b2bbaab5e8829b9bbaa9fc76bd342d5",
           "replay": {
             "kind": "match_config",
@@ -8402,9 +8402,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:19:43.134712+00:00",
-          "finished_at": "2026-12-10T09:21:56.151515+00:00",
-          "duration_s": 133.01981175798574,
+          "started_at": "2026-12-10T19:45:04.432574+00:00",
+          "finished_at": "2026-12-10T19:47:34.986718+00:00",
+          "duration_s": 150.5637079559965,
           "session_id": "mpc"
         }
       },
@@ -9424,8 +9424,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S03-mpc/results.json",
-      "source_sha256": "3a037b9d386aaa2167b8c4cdf9825c4d1b5707e249b1fd9f49a95e860aab6a98",
-      "source_bytes": 205248601,
+      "source_sha256": "cfba22cad7a7d3c717bdfaf89869bb313399170cbc87c761a63c11c26851ddf4",
+      "source_bytes": 205248600,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -9603,10 +9603,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.018845938000595197,
-              "replay_wall_s": 274.19075514600263,
-              "wall_time_s": 303.36521640999126,
-              "peak_rss_mb": 3253.9375,
+              "setup_wall_s": 0.02085067701409571,
+              "replay_wall_s": 297.95246681099525,
+              "wall_time_s": 327.412024810008,
+              "peak_rss_mb": 3253.9921875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -9652,7 +9652,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "a8c0194ab1c1310a91c3373a68379df12810d7130b37a3af58a90655d7af59f1",
+          "config_sha256": "fb7805501422d496fa4ee91c0d89f6acc3fe8ec0979d01991d83296af260f5e2",
           "replay_config_sha256": "8a2b1202f5a5087f8834216de053fe47b78c586b2ba922e949e0969b2ffe136a",
           "replay": {
             "kind": "match_config",
@@ -9667,9 +9667,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:24.158576+00:00",
-          "finished_at": "2026-12-10T09:20:32.555721+00:00",
-          "duration_s": 308.40077459500753,
+          "started_at": "2026-12-10T19:40:06.814829+00:00",
+          "finished_at": "2026-12-10T19:45:39.430683+00:00",
+          "duration_s": 332.6201363709988,
           "session_id": "mpc"
         }
       },
@@ -10700,8 +10700,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S04-mpc/results.json",
-      "source_sha256": "0010bb823f04d6b180dfcbe96ca992417e0ecec9597b9249ffe3daa1b390ee08",
-      "source_bytes": 1037638372,
+      "source_sha256": "e4e04ff7625d925e24986500dbbbbd605b328e769fd3872577094c1db9d4aa2d",
+      "source_bytes": 1037638371,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -10880,10 +10880,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.028516641992609948,
-              "replay_wall_s": 1329.7497090889956,
-              "wall_time_s": 1556.9428562819958,
-              "peak_rss_mb": 36862.90625,
+              "setup_wall_s": 0.02671686897519976,
+              "replay_wall_s": 1278.5022783600143,
+              "wall_time_s": 1512.8897972230043,
+              "peak_rss_mb": 36873.640625,
               "timeout_s": 259200.0,
               "max_memory_mb": 72704.0,
               "isolated": true,
@@ -10929,7 +10929,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "bb878260be54cbd8117fb4c0d4769a82ca9bb61854ca609d6785d799bd7d7d18",
+          "config_sha256": "fabd41da6b64d08da75868850979e0e6a14ca143f58cd0de9223ab95eab5e32f",
           "replay_config_sha256": "a7712bfee76f1f73a598d60f6e35e5e350ff0b6a1075b7ccc640a2d4afff9459",
           "replay": {
             "kind": "match_config",
@@ -10944,9 +10944,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:36:59.057571+00:00",
-          "finished_at": "2026-12-10T10:03:33.834550+00:00",
-          "duration_s": 1594.7802669609955,
+          "started_at": "2026-12-10T21:11:11.354323+00:00",
+          "finished_at": "2026-12-10T21:37:01.947415+00:00",
+          "duration_s": 1550.596589444991,
           "session_id": "mpc"
         }
       },
@@ -11976,8 +11976,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S05-mpc/results.json",
-      "source_sha256": "5b5d2740d060e54cdc772f6db415927289928c910263896c08cdb67299be6ee8",
-      "source_bytes": 16723034,
+      "source_sha256": "5de27b0c09849b0ec873776567263c3449dc7aa48f5ab082babcd4aa3d5db566",
+      "source_bytes": 16723033,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -12156,10 +12156,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019044477987335995,
-              "replay_wall_s": 28.898320584994508,
-              "wall_time_s": 39.89009344400256,
-              "peak_rss_mb": 766.3203125,
+              "setup_wall_s": 0.02026860200567171,
+              "replay_wall_s": 30.26726286500343,
+              "wall_time_s": 41.651115577988094,
+              "peak_rss_mb": 775.8515625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -12205,7 +12205,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "227333077ea8b2cf5553eced64d94866ba806199754b06fcdacd600ea04c9c96",
+          "config_sha256": "a096d5812f58ac45fc9bf289d0f0a2a8b60dd05c131ac8c72ac91dc7f5b1cb35",
           "replay_config_sha256": "40954d3d309044bc70075716a3c9880d027897070e9dd73dc60d4637e080c023",
           "replay": {
             "kind": "match_config",
@@ -12220,9 +12220,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:46.654834+00:00",
-          "finished_at": "2026-12-10T09:15:26.936402+00:00",
-          "duration_s": 40.28453235901543,
+          "started_at": "2026-12-10T19:39:24.598079+00:00",
+          "finished_at": "2026-12-10T19:40:06.653221+00:00",
+          "duration_s": 42.05824984499486,
           "session_id": "mpc"
         }
       },
@@ -13254,7 +13254,7 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S06-mpc/results.json",
-      "source_sha256": "46cebcadea3d208d145f42bedcff5d54b74bddc5dcc28f6f9c965c3f7d6f0027",
+      "source_sha256": "532d69c81021268bfe8416a1e247684bd4be0ca536a8133649b1ce5f499ccd8f",
       "source_bytes": 18382339,
       "saved_status": "completed",
       "report": {
@@ -13434,10 +13434,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019043706997763366,
-              "replay_wall_s": 28.46458361900295,
-              "wall_time_s": 39.29577144701034,
-              "peak_rss_mb": 717.75390625,
+              "setup_wall_s": 0.02048472999013029,
+              "replay_wall_s": 29.14481011600583,
+              "wall_time_s": 40.127021854015766,
+              "peak_rss_mb": 720.58984375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -13483,7 +13483,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "922ee127eef749c2b5f29a5da05a3b604a21b6c06c6ad9e87db96f855575aaa6",
+          "config_sha256": "8eb3a1f50a7c87a8f13208c746e3e50ef94785478cd1f808a580d1d104f24218",
           "replay_config_sha256": "fd47729cbc210fe495a5b11c79cc9adee570d442557c6e2f27ef5e63fa22a668",
           "replay": {
             "kind": "match_config",
@@ -13498,9 +13498,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:05.379919+00:00",
-          "finished_at": "2026-12-10T09:14:45.062520+00:00",
-          "duration_s": 39.685576713993214,
+          "started_at": "2026-12-10T19:38:42.440343+00:00",
+          "finished_at": "2026-12-10T19:39:22.977151+00:00",
+          "duration_s": 40.540414415998384,
           "session_id": "mpc"
         }
       },
@@ -14532,7 +14532,7 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S07-mpc/results.json",
-      "source_sha256": "272c1e15d7a8b7d49a58f792cbdd00a189490f8b7829decb33fa7fdcdbe151df",
+      "source_sha256": "43bf63ede769bd924c1b98cb1963cf2eba15e24b05168b1ce69c9712670fbdc4",
       "source_bytes": 14961727,
       "saved_status": "completed",
       "report": {
@@ -14710,10 +14710,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02620685799047351,
-              "replay_wall_s": 34.16247983899666,
-              "wall_time_s": 44.82530001201667,
-              "peak_rss_mb": 712.12890625,
+              "setup_wall_s": 0.02007471301476471,
+              "replay_wall_s": 36.892938389006304,
+              "wall_time_s": 48.25437783799134,
+              "peak_rss_mb": 705.08984375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -14759,7 +14759,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "a168854236429cd17cdddea149f4d80db0e3bc8cd3cdb8f3323ebe381e0c4d6c",
+          "config_sha256": "ef4caffa19861ead8a8b7493b1e7d4b635a960dd793eb2cee677156a4e8bbd1e",
           "replay_config_sha256": "35a11184755ee2e6a364e8a935dce6391226ec17334ac9e99d3d02ecacdca6de",
           "replay": {
             "kind": "match_config",
@@ -14774,9 +14774,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:54.833794+00:00",
-          "finished_at": "2026-12-10T09:14:39.953923+00:00",
-          "duration_s": 45.123178754001856,
+          "started_at": "2026-12-10T19:38:30.450945+00:00",
+          "finished_at": "2026-12-10T19:39:19.019509+00:00",
+          "duration_s": 48.57229834300233,
           "session_id": "mpc"
         }
       },
@@ -15805,8 +15805,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S08-mpc/results.json",
-      "source_sha256": "fdc858e9218b367adbbb8e80456375123ebe832d1a63d7dd6e2bea4d2a6e54ed",
-      "source_bytes": 7128019,
+      "source_sha256": "499a7cd2af962739fbea13587ce9635279f66aab8be560d22cdead4ab903ebe9",
+      "source_bytes": 7128018,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -15983,10 +15983,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.020367719000205398,
-              "replay_wall_s": 8.499424659996293,
-              "wall_time_s": 18.823626994009828,
-              "peak_rss_mb": 591.85546875,
+              "setup_wall_s": 0.021246163989417255,
+              "replay_wall_s": 8.988478192011826,
+              "wall_time_s": 19.245134783996036,
+              "peak_rss_mb": 593.2890625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -16032,7 +16032,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "fd0868f221174631ee9c5ec6ab7b9d6af2fac6a9e630d52c0277a9cd4b1896e7",
+          "config_sha256": "bfe010322a41c7ddc6e78ae17348d6722076fd1515cd03e87b9c265d65ff7395",
           "replay_config_sha256": "57a0925c20c0e11675884cde4ac9a449d7959023eb5eeae91db89ff22c672ef3",
           "replay": {
             "kind": "match_config",
@@ -16047,9 +16047,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:37.621343+00:00",
-          "finished_at": "2026-12-10T09:13:56.596538+00:00",
-          "duration_s": 18.978273599001113,
+          "started_at": "2026-12-10T19:38:12.480529+00:00",
+          "finished_at": "2026-12-10T19:38:31.878134+00:00",
+          "duration_s": 19.400777664006455,
           "session_id": "mpc"
         }
       },
@@ -17078,8 +17078,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S09-mpc/results.json",
-      "source_sha256": "8d712b810a47375ab1342cc503c85133a1bfb886370dbb47656d239f3f395023",
-      "source_bytes": 7155235,
+      "source_sha256": "f20dbffe0548fa1e51f002b32aa0f713314ce9cf7e4acfa31f97598a3df49f86",
+      "source_bytes": 7155237,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -17256,10 +17256,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019417911011260003,
-              "replay_wall_s": 9.035273089975817,
-              "wall_time_s": 19.051064247003524,
-              "peak_rss_mb": 612.921875,
+              "setup_wall_s": 0.03099539302638732,
+              "replay_wall_s": 9.705576106003718,
+              "wall_time_s": 21.440565590019105,
+              "peak_rss_mb": 601.37890625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -17305,7 +17305,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "deddaecead655de9e3b368c99ed4d2ef5bb6062a0b7d57e9337040fc82988b64",
+          "config_sha256": "2f40651a1ddd90e86287ba87d07b10b0f0e670aea1e80c8e10328caf33c896a9",
           "replay_config_sha256": "b02d1c940b85660c2bc935c5b404947376c58b67237170dfef1efa89ee992128",
           "replay": {
             "kind": "match_config",
@@ -17320,9 +17320,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:37.665666+00:00",
-          "finished_at": "2026-12-10T09:13:56.866526+00:00",
-          "duration_s": 19.20402900199406,
+          "started_at": "2026-12-10T19:38:12.522753+00:00",
+          "finished_at": "2026-12-10T19:38:34.117667+00:00",
+          "duration_s": 21.598530896997545,
           "session_id": "mpc"
         }
       },
@@ -18354,8 +18354,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-HT-S10-mpc/results.json",
-      "source_sha256": "e9a6ccaa061f39959551c353c13cde7c7d33c70cd7a9e3cdc727dab2cba31d9b",
-      "source_bytes": 116496532,
+      "source_sha256": "f56b321c46ee8a5ef7333494cbc1f5fa14b3a78ab26f4e6516c0d478627679e9",
+      "source_bytes": 116496533,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -18534,10 +18534,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019037127000046894,
-              "replay_wall_s": 48.358276293001836,
-              "wall_time_s": 62.30739804598852,
-              "peak_rss_mb": 1091.5625,
+              "setup_wall_s": 0.02734396597952582,
+              "replay_wall_s": 49.40483654398122,
+              "wall_time_s": 63.85839036098332,
+              "peak_rss_mb": 1115.6953125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -18583,7 +18583,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "d9a7f77cd2986dc80c2a5709468e87eb20c1a7a763f8faee2071e01ed90b735f",
+          "config_sha256": "01853a24679834ca889c6a5f78719da703bbdfcd387b2aafe52f72fd2bed05f9",
           "replay_config_sha256": "b328a82132bf4605fbea62234113ed2668b02916e523bacb1735e0a345e21b82",
           "replay": {
             "kind": "match_config",
@@ -18598,9 +18598,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:28.555810+00:00",
-          "finished_at": "2026-12-10T09:16:33.325176+00:00",
-          "duration_s": 64.77537263298291,
+          "started_at": "2026-12-10T19:40:08.389553+00:00",
+          "finished_at": "2026-12-10T19:41:14.572385+00:00",
+          "duration_s": 66.18586889500148,
           "session_id": "mpc"
         }
       },
@@ -19632,8 +19632,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-L01-mpc/results.json",
-      "source_sha256": "e0ef753bf66db8faac40aa6b3697c0155c9b1db82e590860c50b4826c811aebd",
-      "source_bytes": 109383580,
+      "source_sha256": "64a9676ec928469b75a235baf9140ab26c4f2cffaf5d0b50617a3271e9e0e753",
+      "source_bytes": 109383578,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -19813,10 +19813,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019129536987747997,
-              "replay_wall_s": 272.94614373199875,
-              "wall_time_s": 302.4663236500055,
-              "peak_rss_mb": 3311.4921875,
+              "setup_wall_s": 0.02253193999058567,
+              "replay_wall_s": 303.787417028012,
+              "wall_time_s": 335.6898126869928,
+              "peak_rss_mb": 3303.90234375,
               "timeout_s": 259200.0,
               "max_memory_mb": 8192.0,
               "isolated": true,
@@ -19862,7 +19862,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "9685a4389e171fc345889ec3f9c6d872cf031bb3c0130b40b7e2e4c950c9f8b8",
+          "config_sha256": "6e1f2a5a4fea2e99b34080c8a134f4704cd31c150c29152ad6d951f0d2ba850e",
           "replay_config_sha256": "5fc41469e879bbc0d00dbbaddf67b6a0edb95a21843b4edb757d3888e4a2ec5b",
           "replay": {
             "kind": "match_config",
@@ -19877,9 +19877,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:19:03.266442+00:00",
-          "finished_at": "2026-12-10T09:24:09.547338+00:00",
-          "duration_s": 306.2839221820177,
+          "started_at": "2026-12-10T19:44:03.638409+00:00",
+          "finished_at": "2026-12-10T19:49:43.337029+00:00",
+          "duration_s": 339.7024967239995,
           "session_id": "mpc"
         }
       },
@@ -20902,8 +20902,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-L02-mpc/results.json",
-      "source_sha256": "9f0c6f974747c0f40ef537eb74910e6a2290aa9a2c8df64c6c679258dc1b8f53",
-      "source_bytes": 120246192,
+      "source_sha256": "887274a0740e3df2864d0aa09eb62a38476c274f23de6b525d1b9cd628708670",
+      "source_bytes": 119725597,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -20917,15 +20917,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.3423621308780739,
-              "goodput_rps": 21.760254629629628,
-              "good_rate": 0.7320326331449993,
-              "gpu_hours": 1525.4202027884319,
-              "mean_ttft_ms": 146.85856307463243,
-              "p99_ttft_ms": 428.2355630360544,
-              "mean_itl_ms": 17.3375899763935,
-              "oscillation_count": 716,
-              "scale_events": 1202
+              "goodput_per_gpu": 0.3426970830399321,
+              "goodput_rps": 21.569988425925924,
+              "good_rate": 0.7256319235730592,
+              "gpu_hours": 1510.604402086202,
+              "mean_ttft_ms": 147.5848385180261,
+              "p99_ttft_ms": 431.65791599825025,
+              "mean_itl_ms": 17.571108160381183,
+              "oscillation_count": 744,
+              "scale_events": 1189
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -20944,29 +20944,29 @@
               "attempted_requests": 2568309,
               "duration_s": 86400.0,
               "replay_duration_s": 86402.41333781499,
-              "replay_gpu_hours": 1525.4470176524915,
+              "replay_gpu_hours": 1510.6312169500698,
               "benchmark_hours": 24.0,
-              "gpu_hours": 1525.4202027884319,
-              "average_gpus": 63.55917511618466,
+              "gpu_hours": 1510.604402086202,
+              "average_gpus": 62.941850086925086,
               "request_throughput_rps": 29.72579861111111,
-              "oscillation_count": 716,
+              "oscillation_count": 744,
               "oscillation_by_component": {
-                "agg": 716
+                "agg": 744
               },
-              "scale_events": 1202,
+              "scale_events": 1189,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 146.85856307463243,
-              "p95_ttft_ms": 324.19386298954487,
-              "p99_ttft_ms": 428.2355630360544,
-              "mean_itl_ms": 17.3375899763935,
-              "p95_e2e_latency_ms": 1643.2247079759836,
+              "mean_ttft_ms": 147.5848385180261,
+              "p95_ttft_ms": 324.4854149892926,
+              "p99_ttft_ms": 431.65791599825025,
+              "mean_itl_ms": 17.571108160381183,
+              "p95_e2e_latency_ms": 1659.6229750029743,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 1880086.0,
-                  "goodput_rps": 21.760254629629628,
-                  "good_rate": 0.7320326331449993,
-                  "goodput_per_gpu": 0.3423621308780739,
+                  "good_count": 1863647.0,
+                  "goodput_rps": 21.569988425925924,
+                  "good_rate": 0.7256319235730592,
+                  "goodput_per_gpu": 0.3426970830399321,
                   "goodput_source": "request_records"
                 }
               }
@@ -21011,7 +21011,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17282,
-                "telemetry_sha256": "40fcd5f521cfe20997eb0e12b483fecf568a745f923e8be997ab52401b689610"
+                "telemetry_sha256": "a1372546ddc4be9087b5ee777b1220f51524e85350d79be2df3f9dcf7b9734c6"
               },
               "planner_config": {
                 "mode": "agg",
@@ -21081,10 +21081,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.022893775982083753,
-              "replay_wall_s": 385.4221901749843,
-              "wall_time_s": 454.3982175050187,
-              "peak_rss_mb": 10315.95703125,
+              "setup_wall_s": 0.02298363298177719,
+              "replay_wall_s": 428.4962015609781,
+              "wall_time_s": 500.79589613800636,
+              "peak_rss_mb": 10276.95703125,
               "timeout_s": 259200.0,
               "max_memory_mb": 21504.0,
               "isolated": true,
@@ -21130,7 +21130,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "0932767a9a8ebc4ef39f518fbe7619153c6c3230943a38c0f1dc5afd049ec5a0",
+          "config_sha256": "1aab39a83635c0557fca0a752f93b1f09fd80cf09140af2d66ebaa0823c63437",
           "replay_config_sha256": "05563964c42c76c92cd3edb04d7081d383a509d25230781144a0272988a58926",
           "replay": {
             "kind": "match_config",
@@ -21145,9 +21145,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:31:46.316821+00:00",
-          "finished_at": "2026-12-10T09:39:28.921877+00:00",
-          "duration_s": 462.6080823520024,
+          "started_at": "2026-12-10T19:58:06.959894+00:00",
+          "finished_at": "2026-12-10T20:06:36.238359+00:00",
+          "duration_s": 509.2820273069956,
           "session_id": "mpc"
         }
       },
@@ -22168,8 +22168,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-L03-mpc/results.json",
-      "source_sha256": "2268157433654388f95873da736f26bb96a6300e345965ee203a412a7ba7a54f",
-      "source_bytes": 14561198,
+      "source_sha256": "26ea32abc7faf099fccc3b72f8229ca6664cce0b3cebb657fe3f0a50ce1bff77",
+      "source_bytes": 14561199,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -22348,10 +22348,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.0288718749943655,
-              "replay_wall_s": 108.45321674202569,
-              "wall_time_s": 119.11083855698234,
-              "peak_rss_mb": 836.30859375,
+              "setup_wall_s": 0.028198009997140616,
+              "replay_wall_s": 116.14563442900544,
+              "wall_time_s": 128.64714123000158,
+              "peak_rss_mb": 825.2578125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -22397,7 +22397,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "8dfaa122772be5b8624fa0ee3ce8bf69df598c08c8b3ed28ab07e06779f8f9d4",
+          "config_sha256": "cc3dab0040823147d465fbbc556ad5da006688e2fa7219a06fee3ecc25bac6f3",
           "replay_config_sha256": "05e90a182a9214db181fb6fffbc344792750181900947c6d7924d581d4c05f64",
           "replay": {
             "kind": "match_config",
@@ -22412,9 +22412,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:55.844535+00:00",
-          "finished_at": "2026-12-10T09:15:55.290270+00:00",
-          "duration_s": 119.44869919601479,
+          "started_at": "2026-12-10T19:38:32.294080+00:00",
+          "finished_at": "2026-12-10T19:40:41.301154+00:00",
+          "duration_s": 129.01112171501154,
           "session_id": "mpc"
         }
       },
@@ -23431,8 +23431,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-L04-mpc/results.json",
-      "source_sha256": "76d2206373ae15f23a1098d3804995ff0db1cb90e1bbef2d5c5489862f9dbb53",
-      "source_bytes": 2128135,
+      "source_sha256": "9ed68d2289330cd75d3c11dc6cf241f9c56461fdedb429acf10f5b96e49a6f0c",
+      "source_bytes": 2128136,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -23609,10 +23609,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019824336981400847,
-              "replay_wall_s": 7.216301848995499,
-              "wall_time_s": 17.144578945997637,
-              "peak_rss_mb": 784.796875,
+              "setup_wall_s": 0.02130543300881982,
+              "replay_wall_s": 8.312856725999154,
+              "wall_time_s": 19.402850219019456,
+              "peak_rss_mb": 793.16015625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -23658,7 +23658,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "402a780e57605312367f1371223cab07e65978fd1e7d381bd664adeda6c09294",
+          "config_sha256": "d6f783110e91f965edc7dbab4fd903d983faf5280a8ec51f2c56873e923b2c2c",
           "replay_config_sha256": "4d71508ccd4e0208e76a2c848232dfa6d6d4dccbcd8f7b495648e75dbd8a2086",
           "replay": {
             "kind": "match_config",
@@ -23673,9 +23673,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:12:36.455723+00:00",
-          "finished_at": "2026-12-10T09:12:53.682160+00:00",
-          "duration_s": 17.229476012988016,
+          "started_at": "2026-12-10T19:37:11.212870+00:00",
+          "finished_at": "2026-12-10T19:37:30.697973+00:00",
+          "duration_s": 19.488674484018702,
           "session_id": "mpc"
         }
       },
@@ -24697,8 +24697,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-L05-mpc/results.json",
-      "source_sha256": "f81e0e797c2f3a9f96c612f475781336e39160e373a10fe01495b1b978afeed0",
-      "source_bytes": 192179790,
+      "source_sha256": "9529010c52b8941b0bdbb6b0d3836fbd7ebd73444a9215639458a80c866ce001",
+      "source_bytes": 192179787,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -24877,10 +24877,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019119978009257466,
-              "replay_wall_s": 631.4122466310218,
-              "wall_time_s": 681.8734327949933,
-              "peak_rss_mb": 6108.234375,
+              "setup_wall_s": 0.02096034400165081,
+              "replay_wall_s": 633.9497414689977,
+              "wall_time_s": 686.2568885810033,
+              "peak_rss_mb": 6006.5625,
               "timeout_s": 259200.0,
               "max_memory_mb": 13312.0,
               "isolated": true,
@@ -24926,7 +24926,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "8959290fac07a130b9642305acfe7387aca2e2a29a5c1ba29e9613d5b5a13fc0",
+          "config_sha256": "efd65384ebceea81e5f9daf2f85f9627e21d6cd2bad699fe28abcce73ff6ff0f",
           "replay_config_sha256": "09f61d492036b44da981859c906163157bd1b74725be86411f1e2654e04b018c",
           "replay": {
             "kind": "match_config",
@@ -24941,9 +24941,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:22:04.545598+00:00",
-          "finished_at": "2026-12-10T09:33:34.677685+00:00",
-          "duration_s": 690.1358413419803,
+          "started_at": "2026-12-10T19:47:16.076896+00:00",
+          "finished_at": "2026-12-10T19:58:52.530645+00:00",
+          "duration_s": 696.4593246400182,
           "session_id": "mpc"
         }
       },
@@ -25963,7 +25963,7 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S01-mpc/results.json",
-      "source_sha256": "081496f36bb8bc41bb57086d627f9330878590c34fc6f313c816491c9c9c31d2",
+      "source_sha256": "4df3357d4b2b3986d915292f7eed24a78a4e112d570a9b2da6d1a55c98352127",
       "source_bytes": 74966285,
       "saved_status": "completed",
       "report": {
@@ -26144,10 +26144,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.020024925004690886,
-              "replay_wall_s": 75.80137400998501,
-              "wall_time_s": 91.65607357499539,
-              "peak_rss_mb": 895.8046875,
+              "setup_wall_s": 0.022239193000132218,
+              "replay_wall_s": 78.39943562599365,
+              "wall_time_s": 94.70542531699175,
+              "peak_rss_mb": 904.1171875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -26193,7 +26193,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "f2e3f3537cd9a0d0dc1c48be9dd031781e4fa2efe166dfc557a09a8f29a26157",
+          "config_sha256": "ca8948893b9e1be628f7707023a6734a38a7e6287f9da99775baab1781294d3d",
           "replay_config_sha256": "85c364287203dd61b1f9492a95e730cb54105d922425942dcebe33dec15dfc88",
           "replay": {
             "kind": "match_config",
@@ -26208,9 +26208,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:41.298786+00:00",
-          "finished_at": "2026-12-10T09:17:14.704310+00:00",
-          "duration_s": 93.40858153198496,
+          "started_at": "2026-12-10T19:40:23.345135+00:00",
+          "finished_at": "2026-12-10T19:41:59.730642+00:00",
+          "duration_s": 96.38899993401719,
           "session_id": "mpc"
         }
       },
@@ -27229,8 +27229,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S02-mpc/results.json",
-      "source_sha256": "5c00cdf361abccc353c5fad97d3f67b156f77da70d83dcdda50d9588b545b20f",
-      "source_bytes": 73657221,
+      "source_sha256": "b8b967735d884c3c89d5059c6057ebde3f042d01d0d29b7a02b980eafb66d212",
+      "source_bytes": 73655658,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -27244,15 +27244,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.23654877894435108,
-              "goodput_rps": 2.562361111111111,
-              "good_rate": 0.6867001246921469,
-              "gpu_hours": 259.97456821002646,
-              "mean_ttft_ms": 169.08612650975212,
-              "p99_ttft_ms": 549.9124821126461,
-              "mean_itl_ms": 21.299728514591457,
-              "oscillation_count": 34,
-              "scale_events": 37
+              "goodput_per_gpu": 0.23655294612086872,
+              "goodput_rps": 2.5619675925925924,
+              "good_rate": 0.6865946636724009,
+              "gpu_hours": 259.9300631445309,
+              "mean_ttft_ms": 169.11237669230835,
+              "p99_ttft_ms": 549.9333110004663,
+              "mean_itl_ms": 21.30493061674521,
+              "oscillation_count": 32,
+              "scale_events": 35
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -27271,29 +27271,29 @@
               "attempted_requests": 322394,
               "duration_s": 86400.0,
               "replay_duration_s": 86399.89553231002,
-              "replay_gpu_hours": 259.97433605944866,
+              "replay_gpu_hours": 259.92983099395366,
               "benchmark_hours": 24.0,
-              "gpu_hours": 259.97456821002646,
-              "average_gpus": 10.832273675417769,
+              "gpu_hours": 259.9300631445309,
+              "average_gpus": 10.830419297688787,
               "request_throughput_rps": 3.731412037037037,
-              "oscillation_count": 34,
+              "oscillation_count": 32,
               "oscillation_by_component": {
-                "agg": 34
+                "agg": 32
               },
-              "scale_events": 37,
+              "scale_events": 35,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 169.08612650975212,
-              "p95_ttft_ms": 387.0269549936056,
-              "p99_ttft_ms": 549.9124821126461,
-              "mean_itl_ms": 21.299728514591457,
-              "p95_e2e_latency_ms": 1641.7408929914236,
+              "mean_ttft_ms": 169.11237669230835,
+              "p95_ttft_ms": 387.0914530158043,
+              "p99_ttft_ms": 549.9333110004663,
+              "mean_itl_ms": 21.30493061674521,
+              "p95_e2e_latency_ms": 1642.149893000722,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 221388.0,
-                  "goodput_rps": 2.562361111111111,
-                  "good_rate": 0.6867001246921469,
-                  "goodput_per_gpu": 0.23654877894435108,
+                  "good_count": 221354.0,
+                  "goodput_rps": 2.5619675925925924,
+                  "good_rate": 0.6865946636724009,
+                  "goodput_per_gpu": 0.23655294612086872,
                   "goodput_source": "request_records"
                 }
               }
@@ -27338,7 +27338,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17281,
-                "telemetry_sha256": "296212daebb13ca01a0fd1747eaa28e33efa850aa0055bf9abc132b38f020bd0"
+                "telemetry_sha256": "6a7c9876102657b2a7bb367d047245462aa5f6c4ce1b0be539be1c18503bbfd5"
               },
               "planner_config": {
                 "mode": "agg",
@@ -27409,10 +27409,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.020636697998270392,
-              "replay_wall_s": 86.82967242601444,
-              "wall_time_s": 106.03987037198385,
-              "peak_rss_mb": 1721.8046875,
+              "setup_wall_s": 0.027017729997169226,
+              "replay_wall_s": 92.431194942008,
+              "wall_time_s": 112.95301452698186,
+              "peak_rss_mb": 1729.9765625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -27458,7 +27458,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "1fb34d98276e3ef4df4023ddb563a15a40080bb3db09bbf641cc90f9253dfbdb",
+          "config_sha256": "6f2e9344884b38a62226f738e70705130b60d056332bf896aa2749901697cd6e",
           "replay_config_sha256": "8c2b6fb065cd7df7794766ed79bd6bd5b43267f47a867a36f77a07e8e57cea73",
           "replay": {
             "kind": "match_config",
@@ -27473,9 +27473,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:53.409120+00:00",
-          "finished_at": "2026-12-10T09:17:41.537350+00:00",
-          "duration_s": 108.1312830389943,
+          "started_at": "2026-12-10T19:40:41.684238+00:00",
+          "finished_at": "2026-12-10T19:42:36.800349+00:00",
+          "duration_s": 115.11931662401184,
           "session_id": "mpc"
         }
       },
@@ -28499,8 +28499,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S03-mpc/results.json",
-      "source_sha256": "d3a90d5d7a2e54d7b68402ca570d306d1ded28c7e0c51c5ac02a513501e31efa",
-      "source_bytes": 81362581,
+      "source_sha256": "072a1f74a7ba8cd5f4b238e6dc4ac89773aa22467540da13d271b49e90248666",
+      "source_bytes": 81362577,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -28677,10 +28677,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.020403370988788083,
-              "replay_wall_s": 156.53121394399204,
-              "wall_time_s": 178.98018993600272,
-              "peak_rss_mb": 2505.8671875,
+              "setup_wall_s": 0.02450876301736571,
+              "replay_wall_s": 166.65173625800526,
+              "wall_time_s": 191.73011631000554,
+              "peak_rss_mb": 2506.0625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -28726,7 +28726,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "6505d8f44f187a4b40481e07b637d72296a9325b362417a3125e2adf439bf1fd",
+          "config_sha256": "4ebd2a941bcba89004692bfd39d99c2c4a9740579b4a28483e756c35d169cb08",
           "replay_config_sha256": "72de66d493ea99de27eb400ce6f489b41b3a78e3484c2ce808d01b64ac7a23b7",
           "replay": {
             "kind": "match_config",
@@ -28741,9 +28741,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:56.969450+00:00",
-          "finished_at": "2026-12-10T09:18:58.621557+00:00",
-          "duration_s": 181.65620837299502,
+          "started_at": "2026-12-10T19:40:43.315199+00:00",
+          "finished_at": "2026-12-10T19:43:58.492297+00:00",
+          "duration_s": 195.18555729297805,
           "session_id": "mpc"
         }
       },
@@ -29765,8 +29765,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S04-mpc/results.json",
-      "source_sha256": "0f9852f18901d1ea6374b697a51a36cb9f40f1aca8ddb8ccf4202b066b4c437c",
-      "source_bytes": 507310401,
+      "source_sha256": "e4b25967ca18c0a4934a0406cbc98d081e4d64ef032e7eb6cb727c926e7dce5d",
+      "source_bytes": 507310404,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -29944,10 +29944,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02220068100723438,
-              "replay_wall_s": 360.8769198990194,
-              "wall_time_s": 416.03317772599985,
-              "peak_rss_mb": 6065.125,
+              "setup_wall_s": 0.0240969349979423,
+              "replay_wall_s": 397.2356907330104,
+              "wall_time_s": 458.93735430398374,
+              "peak_rss_mb": 6065.3515625,
               "timeout_s": 259200.0,
               "max_memory_mb": 14336.0,
               "isolated": true,
@@ -29993,7 +29993,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "2e02e51c1b8bea33ed2bef82cb181c123d8c781f41339723e4718e7dcfbd5efc",
+          "config_sha256": "fb703d60e0145b545ffde9cd046a26e93b364e4c294f8d9c798cc41ebcc8258c",
           "replay_config_sha256": "81e6acb32314bf215b757a6d0c16462e5372d3b6b83301e501a2581bdba9955d",
           "replay": {
             "kind": "match_config",
@@ -30008,9 +30008,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:24:15.511243+00:00",
-          "finished_at": "2026-12-10T09:31:24.279199+00:00",
-          "duration_s": 428.7710629979847,
+          "started_at": "2026-12-10T19:49:50.424800+00:00",
+          "finished_at": "2026-12-10T19:57:43.182160+00:00",
+          "duration_s": 472.7607981170004,
           "session_id": "mpc"
         }
       },
@@ -31028,7 +31028,7 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S05-mpc/results.json",
-      "source_sha256": "82859991a8479a1efd5754f257578a6c8849f065e87c5121736f77d82286a489",
+      "source_sha256": "b7cf2ece20515fac9a24cce84960604c85bd73ae71d17e31b855687c735b0daa",
       "source_bytes": 6800771,
       "saved_status": "completed",
       "report": {
@@ -31207,10 +31207,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.022233836993109435,
-              "replay_wall_s": 14.298805860016728,
-              "wall_time_s": 24.683101213013288,
-              "peak_rss_mb": 627.6171875,
+              "setup_wall_s": 0.020643288997234777,
+              "replay_wall_s": 15.850759221008047,
+              "wall_time_s": 27.941736739012413,
+              "peak_rss_mb": 626.91796875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -31256,7 +31256,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "f779abc9fff4bcb464542247c1192bf486e1383f91bfc8dfa92236f9963a0cd3",
+          "config_sha256": "9e86e55b6baa1de7b978c4536ec02b4f73094d2ffd72923886e5229859647148",
           "replay_config_sha256": "21dbd8250a401ebcbb2e9293ed3d0b68c462ad4572196d7aee306f4d0c882ce4",
           "replay": {
             "kind": "match_config",
@@ -31271,9 +31271,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:56.464823+00:00",
-          "finished_at": "2026-12-10T09:15:21.321349+00:00",
-          "duration_s": 24.859473396005342,
+          "started_at": "2026-12-10T19:39:35.672187+00:00",
+          "finished_at": "2026-12-10T19:40:03.791347+00:00",
+          "duration_s": 28.12266586199985,
           "session_id": "mpc"
         }
       },
@@ -32290,8 +32290,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S06-mpc/results.json",
-      "source_sha256": "2c81b92868e5468679c1408a04b536eb6006ad33c45f6adb88a6ba7d55d79182",
-      "source_bytes": 6979733,
+      "source_sha256": "105cd7c956396a447054d9e76a876eecd21112fe2114c39c5a2ffc99b94b55aa",
+      "source_bytes": 6979734,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -32470,10 +32470,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.027262185991276056,
-              "replay_wall_s": 16.95973998500267,
-              "wall_time_s": 27.004707665997557,
-              "peak_rss_mb": 652.421875,
+              "setup_wall_s": 0.025465654995059595,
+              "replay_wall_s": 16.975492451019818,
+              "wall_time_s": 27.661071398993954,
+              "peak_rss_mb": 651.5390625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -32519,7 +32519,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "0b0a8c785342237528ae28ffd11882917377dd67c26c192d61a0606963d95767",
+          "config_sha256": "bf58f8cd4916fe3d425e731dbaa17dee61a7bbc08ca851cf4c7d8145a6e52a2a",
           "replay_config_sha256": "bb18b226742dae46999564111b4878c6c33daaaf1afea99c3c9cef71e5d14e52",
           "replay": {
             "kind": "match_config",
@@ -32534,9 +32534,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:28.191508+00:00",
-          "finished_at": "2026-12-10T09:14:55.361811+00:00",
-          "duration_s": 27.173306320997654,
+          "started_at": "2026-12-10T19:39:06.353440+00:00",
+          "finished_at": "2026-12-10T19:39:34.183205+00:00",
+          "duration_s": 27.83274843901745,
           "session_id": "mpc"
         }
       },
@@ -33553,8 +33553,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S07-mpc/results.json",
-      "source_sha256": "7a6403c600733841c770a4afdc9c5ec1637cfa8443930bbd1cc3d203386859c5",
-      "source_bytes": 6717668,
+      "source_sha256": "57f0361231cba2e61166ae7f6dde8506aaa7d09d6afcdbf6df19b7653eef1758",
+      "source_bytes": 6717667,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -33733,10 +33733,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.01923038501990959,
-              "replay_wall_s": 20.755935221008258,
-              "wall_time_s": 30.69434476699098,
-              "peak_rss_mb": 518.2421875,
+              "setup_wall_s": 0.02259512199088931,
+              "replay_wall_s": 21.440916624007514,
+              "wall_time_s": 32.04768268001499,
+              "peak_rss_mb": 528.765625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -33782,7 +33782,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "040d2b4430c4d741cf5bc80f523a3074c51625d391b08b254388b6aa6f3ec925",
+          "config_sha256": "d09898526ff7191daecf5ba45e1f7ae04d8e7d27e920511b8e20db9033846ac7",
           "replay_config_sha256": "2d7968766b121f473f323b28726c671dca3611e0092da6167461674881c44d66",
           "replay": {
             "kind": "match_config",
@@ -33797,9 +33797,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:56.339482+00:00",
-          "finished_at": "2026-12-10T09:14:27.172995+00:00",
-          "duration_s": 30.83643611500156,
+          "started_at": "2026-12-10T19:38:32.902383+00:00",
+          "finished_at": "2026-12-10T19:39:05.094201+00:00",
+          "duration_s": 32.19488353500492,
           "session_id": "mpc"
         }
       },
@@ -34813,8 +34813,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S08-mpc/results.json",
-      "source_sha256": "ffce3dc51448062bac1f6bade323754cd9fc47eca0c569ac2039379a1cc915b1",
-      "source_bytes": 3255524,
+      "source_sha256": "3a5cba00a0485de681dcebf3324c9d6f201aaf138214580d364c71ec9b8cf481",
+      "source_bytes": 3255523,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -34991,10 +34991,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.021399388002464548,
-              "replay_wall_s": 5.954935240006307,
-              "wall_time_s": 15.755821842991281,
-              "peak_rss_mb": 558.74609375,
+              "setup_wall_s": 0.01944939000532031,
+              "replay_wall_s": 6.358836371015059,
+              "wall_time_s": 16.728533807996428,
+              "peak_rss_mb": 556.96484375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -35040,7 +35040,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "7048aaa115547bf1748e901cd993670dd358d847e9d9c9180f067aba17e479b2",
+          "config_sha256": "401aceca084e50a22643e7c2f94460eb958d846bacbb00ec87ab04ee421767f9",
           "replay_config_sha256": "a9d6a00aefbddd4c266f50898f85c415b3c2ffb25243fc0ad81a09d7d39b7825",
           "replay": {
             "kind": "match_config",
@@ -35055,9 +35055,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:37.670191+00:00",
-          "finished_at": "2026-12-10T09:13:53.515204+00:00",
-          "duration_s": 15.849416045006365,
+          "started_at": "2026-12-10T19:38:12.581578+00:00",
+          "finished_at": "2026-12-10T19:38:29.398384+00:00",
+          "duration_s": 16.821083681017626,
           "session_id": "mpc"
         }
       },
@@ -36072,8 +36072,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S09-mpc/results.json",
-      "source_sha256": "6e94e7b51b0f1c8bad49c75f654e2610df8dbb204cc0e0e55115ae7eff8a5acc",
-      "source_bytes": 3250826,
+      "source_sha256": "17418a21da6b7195ad96f4a6487ae684b6a50e6f918d0ff4523596773ecaaca1",
+      "source_bytes": 3250825,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -36250,10 +36250,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.017906901019159704,
-              "replay_wall_s": 5.905408755992539,
-              "wall_time_s": 15.361776484991424,
-              "peak_rss_mb": 546.29296875,
+              "setup_wall_s": 0.02291654798318632,
+              "replay_wall_s": 6.060080114984885,
+              "wall_time_s": 16.176571874995716,
+              "peak_rss_mb": 553.58984375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -36299,7 +36299,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "f8a6b69162f2c77c77c4d30f7990bd80568372f48c6700a9bf2298a1e7c3836f",
+          "config_sha256": "df4deb49ff390bdd542a557045727ab3313563168a50e337e849ab33d39cb16b",
           "replay_config_sha256": "c1f9c42b35f7f85d10e827de7f57757c22bd36b7deac536cd6588505c984fcd3",
           "replay": {
             "kind": "match_config",
@@ -36314,9 +36314,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:37.716307+00:00",
-          "finished_at": "2026-12-10T09:13:53.161692+00:00",
-          "duration_s": 15.448244773986517,
+          "started_at": "2026-12-10T19:38:12.548622+00:00",
+          "finished_at": "2026-12-10T19:38:28.802634+00:00",
+          "duration_s": 16.256955021992326,
           "session_id": "mpc"
         }
       },
@@ -37334,8 +37334,8 @@
       },
       "source": "Replay",
       "source_path": "results/A-LC-S10-mpc/results.json",
-      "source_sha256": "2c7d0ae4dec63884ac09fb69c392f0d2b8c84e6e813fd6fbfba237e4c9d504e7",
-      "source_bytes": 71442462,
+      "source_sha256": "da530a2fa801407e1754a3171d59496cf225685ae3cb6bc7c31a7a8f99c22a4a",
+      "source_bytes": 71442460,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -37515,10 +37515,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.028234955010702834,
-              "replay_wall_s": 84.12578387997928,
-              "wall_time_s": 102.3630649340048,
-              "peak_rss_mb": 1619.10546875,
+              "setup_wall_s": 0.02293460801593028,
+              "replay_wall_s": 91.40950584798702,
+              "wall_time_s": 111.57220742898062,
+              "peak_rss_mb": 1619.546875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -37564,7 +37564,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "5b52f0fc6d9c238abaa0b75e8a0bf4302771524ce87ac9ca257dbdaeb9e46cf8",
+          "config_sha256": "90a9b5c5893c8995ea0639058146d3bd0b8f3208c7d771c8bc692aede6811640",
           "replay_config_sha256": "5744220fdfb7bfbc042f04a447d998c91bfc3220fd0e3e09a27d2923fdcd89fc",
           "replay": {
             "kind": "match_config",
@@ -37579,9 +37579,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:16:10.944638+00:00",
-          "finished_at": "2026-12-10T09:17:55.431747+00:00",
-          "duration_s": 104.49376023499644,
+          "started_at": "2026-12-10T19:40:57.237473+00:00",
+          "finished_at": "2026-12-10T19:42:51.088651+00:00",
+          "duration_s": 113.85797861899482,
           "session_id": "mpc"
         }
       },
@@ -38609,8 +38609,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-L01-mpc/results.json",
-      "source_sha256": "919d9a7f813e9a406ec0a964722af807edaced417fa7f738ff5f31fb80ebf186",
-      "source_bytes": 600605439,
+      "source_sha256": "a4c47484b0d1923331c6c4314f470baef23fc6c40054f4f948eba206f5e4b9f9",
+      "source_bytes": 593637047,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -38624,15 +38624,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.5922754534198525,
-              "goodput_rps": 47.91848379629629,
-              "good_rate": 0.48132405598958333,
-              "gpu_hours": 1941.7377581168598,
-              "mean_ttft_ms": 5919.774244495631,
-              "p99_ttft_ms": 54476.188691983,
-              "mean_itl_ms": 44.44555777218034,
-              "oscillation_count": 1552,
-              "scale_events": 4874
+              "goodput_per_gpu": 0.6142711884057969,
+              "goodput_rps": 49.04333333333334,
+              "good_rate": 0.4926227678571429,
+              "gpu_hours": 1916.1569388509715,
+              "mean_ttft_ms": 5809.672386346447,
+              "p99_ttft_ms": 52214.511409156024,
+              "mean_itl_ms": 43.95827506547275,
+              "oscillation_count": 1606,
+              "scale_events": 4989
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -38645,36 +38645,36 @@
                 "gpu_hours_basis": "lifecycle_window",
                 "allow_idle_tail": false,
                 "idle_tail_policy": "hold_final",
-                "idle_tail_s": 43.386759750006604
+                "idle_tail_s": 44.425121023654356
               },
               "completed_requests": 8601600,
               "attempted_requests": 8601600,
               "duration_s": 86400.0,
-              "replay_duration_s": 86356.61324025,
-              "replay_gpu_hours": 1940.098702756529,
+              "replay_duration_s": 86355.57487897635,
+              "replay_gpu_hours": 1914.3799340235364,
               "benchmark_hours": 24.0,
-              "gpu_hours": 1941.7377581168598,
-              "average_gpus": 80.90573992153583,
+              "gpu_hours": 1916.1569388509715,
+              "average_gpus": 79.83987245212381,
               "request_throughput_rps": 99.55555555555556,
-              "oscillation_count": 1552,
+              "oscillation_count": 1606,
               "oscillation_by_component": {
-                "prefill": 903,
-                "decode": 649
+                "prefill": 961,
+                "decode": 645
               },
-              "scale_events": 4874,
+              "scale_events": 4989,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 5919.774244495631,
-              "p95_ttft_ms": 27206.50713505037,
-              "p99_ttft_ms": 54476.188691983,
-              "mean_itl_ms": 44.44555777218034,
-              "p95_e2e_latency_ms": 51424.84694900364,
+              "mean_ttft_ms": 5809.672386346447,
+              "p95_ttft_ms": 27183.232944952324,
+              "p99_ttft_ms": 52214.511409156024,
+              "mean_itl_ms": 43.95827506547275,
+              "p95_e2e_latency_ms": 50512.89279799443,
               "goodput_available": true,
               "profiles": {
                 "HT-S": {
-                  "good_count": 4140157.0,
-                  "goodput_rps": 47.91848379629629,
-                  "good_rate": 0.48132405598958333,
-                  "goodput_per_gpu": 0.5922754534198525,
+                  "good_count": 4237344.0,
+                  "goodput_rps": 49.04333333333334,
+                  "good_rate": 0.4926227678571429,
+                  "goodput_per_gpu": 0.6142711884057969,
                   "goodput_source": "request_records"
                 }
               }
@@ -38719,7 +38719,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17273,
-                "telemetry_sha256": "2795a9457004705c8d2fce3e8a5e845c35b2cb7e122fd0d20cbbcc342ffa3c22"
+                "telemetry_sha256": "70718868df22121c45f63209a2099171cf7b429d11e613f2fc0f24d136136356"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -38790,10 +38790,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.030295961012598127,
-              "replay_wall_s": 3370.860455835995,
-              "wall_time_s": 3628.1606284920126,
-              "peak_rss_mb": 36198.8671875,
+              "setup_wall_s": 0.021244698989903554,
+              "replay_wall_s": 3707.8215606489975,
+              "wall_time_s": 3974.8005793739867,
+              "peak_rss_mb": 36177.25390625,
               "timeout_s": 259200.0,
               "max_memory_mb": 74752.0,
               "isolated": true,
@@ -38839,7 +38839,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "37ed956e278e10dab7b7b51aba1e352f2f9f901c9975812e802956d5b2bb9da4",
+          "config_sha256": "b5e5be322d1016662cc68de84c2d653c7848c0742de45e78250c0465944ec787",
           "replay_config_sha256": "75030a40c3eca2d96e2c6b700085498bbad363ed732d27fe4e46a7a4bce2fc17",
           "replay": {
             "kind": "match_config",
@@ -38854,9 +38854,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:37:13.237382+00:00",
-          "finished_at": "2026-12-10T10:38:19.265642+00:00",
-          "duration_s": 3666.0321179269813,
+          "started_at": "2026-12-10T20:03:18.800188+00:00",
+          "finished_at": "2026-12-10T21:10:10.259695+00:00",
+          "duration_s": 4011.4627880899934,
           "session_id": "mpc"
         }
       },
@@ -39908,8 +39908,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-L02-mpc/results.json",
-      "source_sha256": "e540151c3b1be3c2de6e4ff63d472e826a7690ac592eeb74f4f2697951f9b97e",
-      "source_bytes": 664554208,
+      "source_sha256": "c466be5b9862c42b8bad8a61519cc1a6218a295c1f74747256ca969d21e48438",
+      "source_bytes": 660016910,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -39923,15 +39923,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 1.1669562501126258,
-              "goodput_rps": 104.4198263888889,
-              "good_rate": 0.6784727755394412,
-              "gpu_hours": 2147.5319516832496,
-              "mean_ttft_ms": 1729.3601478801515,
-              "p99_ttft_ms": 2832.459544479847,
-              "mean_itl_ms": 27.953493986207665,
-              "oscillation_count": 1783,
-              "scale_events": 2487
+              "goodput_per_gpu": 1.1701760629163582,
+              "goodput_rps": 103.87241898148149,
+              "good_rate": 0.6749159699413227,
+              "gpu_hours": 2130.3957024574224,
+              "mean_ttft_ms": 1738.155148648316,
+              "p99_ttft_ms": 2834.382411107421,
+              "mean_itl_ms": 27.952846435022625,
+              "oscillation_count": 1763,
+              "scale_events": 2466
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -39949,31 +39949,31 @@
               "completed_requests": 13297325,
               "attempted_requests": 13297325,
               "duration_s": 86400.0,
-              "replay_duration_s": 86407.38844257756,
-              "replay_gpu_hours": 2147.6797205611574,
+              "replay_duration_s": 86406.99545507928,
+              "replay_gpu_hours": 2130.58224795424,
               "benchmark_hours": 24.0,
-              "gpu_hours": 2147.5319516832496,
-              "average_gpus": 89.48049798680206,
+              "gpu_hours": 2130.3957024574224,
+              "average_gpus": 88.7664876023926,
               "request_throughput_rps": 153.90422453703704,
-              "oscillation_count": 1783,
+              "oscillation_count": 1763,
               "oscillation_by_component": {
                 "prefill": 1565,
-                "decode": 218
+                "decode": 198
               },
-              "scale_events": 2487,
+              "scale_events": 2466,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 1729.3601478801515,
-              "p95_ttft_ms": 2464.142710134387,
-              "p99_ttft_ms": 2832.459544479847,
-              "mean_itl_ms": 27.953493986207665,
-              "p95_e2e_latency_ms": 4028.958481222391,
+              "mean_ttft_ms": 1738.155148648316,
+              "p95_ttft_ms": 2466.5698094666004,
+              "p99_ttft_ms": 2834.382411107421,
+              "mean_itl_ms": 27.952846435022625,
+              "p95_e2e_latency_ms": 4033.5342555120587,
               "goodput_available": true,
               "profiles": {
                 "HT-S": {
-                  "good_count": 9021873.0,
-                  "goodput_rps": 104.4198263888889,
-                  "good_rate": 0.6784727755394412,
-                  "goodput_per_gpu": 1.1669562501126258,
+                  "good_count": 8974577.0,
+                  "goodput_rps": 103.87241898148149,
+                  "good_rate": 0.6749159699413227,
+                  "goodput_per_gpu": 1.1701760629163582,
                   "goodput_source": "request_records"
                 }
               }
@@ -40018,7 +40018,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17283,
-                "telemetry_sha256": "1d974bff8c7f4aec3729ad107910081c52bc892843c942d0d4a5fad27b8d7fbc"
+                "telemetry_sha256": "7b81624a687f481aba693c6556a756a0e31ec15d09da20406e1789201aa8c663"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -40089,10 +40089,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.023738267016597092,
-              "replay_wall_s": 2843.360140817007,
-              "wall_time_s": 3227.247691814002,
-              "peak_rss_mb": 51670.01171875,
+              "setup_wall_s": 0.022894822992384434,
+              "replay_wall_s": 2902.184121090977,
+              "wall_time_s": 3287.712827100011,
+              "peak_rss_mb": 51480.6171875,
               "timeout_s": 259200.0,
               "max_memory_mb": 99328.0,
               "isolated": true,
@@ -40138,7 +40138,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "04bcec4fb4888d7157790c5d033355c98e96a6378cc0009bd0b51e35a10c777f",
+          "config_sha256": "771977b66f272b0a01a3d5b03979cffca86d3f62c7c2a67300ce6fe131a2e5f3",
           "replay_config_sha256": "5d258fc8ee23a6dc603dc0f98d8e8e45119b00b1dc0fc819dce5808189da930b",
           "replay": {
             "kind": "match_config",
@@ -40153,9 +40153,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T10:39:20.619624+00:00",
-          "finished_at": "2026-12-10T11:33:57.642940+00:00",
-          "duration_s": 3277.027753300994,
+          "started_at": "2026-12-10T21:11:14.839320+00:00",
+          "finished_at": "2026-12-10T22:06:53.335928+00:00",
+          "duration_s": 3338.4997811480134,
           "session_id": "mpc"
         }
       },
@@ -41205,8 +41205,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-L03-mpc/results.json",
-      "source_sha256": "d5b4046c703a97afafb5226b77acede9de81bf8e370b8e90620abf5c05aac72d",
-      "source_bytes": 94726802,
+      "source_sha256": "20fe2721932bbfcb9cb911530b8f10870b23210eb232bf423bdd1e6dc3bdf132",
+      "source_bytes": 94726801,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -41386,10 +41386,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02590334598789923,
-              "replay_wall_s": 975.0085203159833,
-              "wall_time_s": 1000.0390750749793,
-              "peak_rss_mb": 7401.59765625,
+              "setup_wall_s": 0.021859636006411165,
+              "replay_wall_s": 1092.2532400040072,
+              "wall_time_s": 1119.3817526130006,
+              "peak_rss_mb": 7416.21875,
               "timeout_s": 259200.0,
               "max_memory_mb": 13312.0,
               "isolated": true,
@@ -41435,7 +41435,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "d66afb658def1b800c896a5160feed76f3be59a31d629293ab7b669ac6a82742",
+          "config_sha256": "f56cd39954cf59f0d92e911de51818ae8ec3ff1987ebe9727cf98058bf343797",
           "replay_config_sha256": "3b7541a3c5b9c6ad10bafc601445f36a5a2acd60707caae17ce680f871a9d64a",
           "replay": {
             "kind": "match_config",
@@ -41450,9 +41450,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:21:08.682877+00:00",
-          "finished_at": "2026-12-10T09:37:51.897999+00:00",
-          "duration_s": 1003.2182569610013,
+          "started_at": "2026-12-10T19:46:37.927275+00:00",
+          "finished_at": "2026-12-10T20:05:20.255929+00:00",
+          "duration_s": 1122.3320593560056,
           "session_id": "mpc"
         }
       },
@@ -42504,8 +42504,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-L04-mpc/results.json",
-      "source_sha256": "5a31f5b02629e85ef1596672a88129e74e579d72557d693870ff589f118c476e",
-      "source_bytes": 11345049,
+      "source_sha256": "88378596aba19b6e33dede835b4c71006fd1bcb0cd220a442c9f40344f6baa37",
+      "source_bytes": 11367503,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -42519,15 +42519,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.23942654911062852,
-              "goodput_rps": 30.694943861451527,
-              "good_rate": 0.6941868956208095,
-              "gpu_hours": 36.39599158504445,
-              "mean_ttft_ms": 4501.118385976281,
-              "p99_ttft_ms": 20896.56181500829,
-              "mean_itl_ms": 30.126640114024216,
-              "oscillation_count": 11,
-              "scale_events": 28
+              "goodput_per_gpu": 0.23867891812489941,
+              "goodput_rps": 30.412171913602894,
+              "good_rate": 0.6877918169547034,
+              "gpu_hours": 36.17365520473333,
+              "mean_ttft_ms": 4571.876077223992,
+              "p99_ttft_ms": 21086.290703002946,
+              "mean_itl_ms": 30.135986446428475,
+              "oscillation_count": 8,
+              "scale_events": 25
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -42545,31 +42545,31 @@
               "completed_requests": 45191,
               "attempted_requests": 45191,
               "duration_s": 1022.0250000000001,
-              "replay_duration_s": 1051.8363276940036,
-              "replay_gpu_hours": 37.45846675835615,
+              "replay_duration_s": 1051.7382648110029,
+              "replay_gpu_hours": 37.42821527453315,
               "benchmark_hours": 0.28389583333333335,
-              "gpu_hours": 36.39599158504445,
-              "average_gpus": 128.2019223660478,
+              "gpu_hours": 36.17365520473333,
+              "average_gpus": 127.41876053622953,
               "request_throughput_rps": 44.21711797656613,
-              "oscillation_count": 11,
+              "oscillation_count": 8,
               "oscillation_by_component": {
-                "prefill": 11,
-                "decode": 0
+                "prefill": 6,
+                "decode": 2
               },
-              "scale_events": 28,
+              "scale_events": 25,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 4501.118385976281,
-              "p95_ttft_ms": 11117.340730007272,
-              "p99_ttft_ms": 20896.56181500829,
-              "mean_itl_ms": 30.126640114024216,
-              "p95_e2e_latency_ms": 21603.29264599958,
+              "mean_ttft_ms": 4571.876077223992,
+              "p95_ttft_ms": 11290.53143300116,
+              "p99_ttft_ms": 21086.290703002946,
+              "mean_itl_ms": 30.135986446428475,
+              "p95_e2e_latency_ms": 21748.058209000155,
               "goodput_available": true,
               "profiles": {
                 "HT-L": {
-                  "good_count": 31371.0,
-                  "goodput_rps": 30.694943861451527,
-                  "good_rate": 0.6941868956208095,
-                  "goodput_per_gpu": 0.23942654911062852,
+                  "good_count": 31082.0,
+                  "goodput_rps": 30.412171913602894,
+                  "good_rate": 0.6877918169547034,
+                  "goodput_per_gpu": 0.23867891812489941,
                   "goodput_source": "request_records"
                 }
               }
@@ -42614,7 +42614,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 212,
-                "telemetry_sha256": "0c3dce2907fb83b1e8e5974f44a7a507ed38ce7c804e88346b6b0e85b622f114"
+                "telemetry_sha256": "cf52fc8417d379103f595c69afb36779cfcfea5f4b3c32f2fec103c80bb0ccf5"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -42686,10 +42686,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.01934888298274018,
-              "replay_wall_s": 29.076841244997922,
-              "wall_time_s": 40.07022760799737,
-              "peak_rss_mb": 2184.21484375,
+              "setup_wall_s": 0.033478400990134105,
+              "replay_wall_s": 35.108257321000565,
+              "wall_time_s": 47.41567926199059,
+              "peak_rss_mb": 2157.2734375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -42735,7 +42735,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "e5df3e46e02ca71cbf4b019d5766ff246dec983ce414016553629c52ed5a9763",
+          "config_sha256": "bd2ab54eaaa530b875371beaab668fc0038883ef1bc19453363b491fcfb9b1a9",
           "replay_config_sha256": "18bf3cc2f29ebbd77ae1f02de009c5f4596a3a973f7a5ce5333f7640bec1cc70",
           "replay": {
             "kind": "match_config",
@@ -42750,9 +42750,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:12:36.503086+00:00",
-          "finished_at": "2026-12-10T09:13:16.989263+00:00",
-          "duration_s": 40.48915897301049,
+          "started_at": "2026-12-10T19:37:11.259932+00:00",
+          "finished_at": "2026-12-10T19:37:59.029007+00:00",
+          "duration_s": 47.772130027005915,
           "session_id": "mpc"
         }
       },
@@ -43805,8 +43805,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-L05-mpc/results.json",
-      "source_sha256": "53d2675c4c8fb79046d2dd5cb62e8d8ab0a370b0f5f3c5356636145501ac7110",
-      "source_bytes": 706169806,
+      "source_sha256": "8c54d44e53b9fa133cc2e22fefe1c5202b296498d23ce8fc804c4b06daa2f345",
+      "source_bytes": 687665898,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -43820,15 +43820,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.19526172880176676,
-              "goodput_rps": 18.807916666666667,
-              "good_rate": 0.637961230111853,
-              "gpu_hours": 2311.717727636527,
-              "mean_ttft_ms": 5015.300821292174,
-              "p99_ttft_ms": 21083.64337832108,
-              "mean_itl_ms": 23.957948889015395,
-              "oscillation_count": 1466,
-              "scale_events": 2874
+              "goodput_per_gpu": 0.19441031728056374,
+              "goodput_rps": 18.159583333333334,
+              "good_rate": 0.6159698773115242,
+              "gpu_hours": 2241.8048902776636,
+              "mean_ttft_ms": 5285.269896214209,
+              "p99_ttft_ms": 22126.91973299533,
+              "mean_itl_ms": 23.968292204422408,
+              "oscillation_count": 1224,
+              "scale_events": 2634
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -43846,31 +43846,31 @@
               "completed_requests": 2547183,
               "attempted_requests": 2547183,
               "duration_s": 86400.0,
-              "replay_duration_s": 86419.20224421435,
-              "replay_gpu_hours": 2312.262425723015,
+              "replay_duration_s": 86429.08573066001,
+              "replay_gpu_hours": 2242.419183969366,
               "benchmark_hours": 24.0,
-              "gpu_hours": 2311.717727636527,
-              "average_gpus": 96.32157198485528,
+              "gpu_hours": 2241.8048902776636,
+              "average_gpus": 93.40853709490266,
               "request_throughput_rps": 29.481284722222224,
-              "oscillation_count": 1466,
+              "oscillation_count": 1224,
               "oscillation_by_component": {
-                "prefill": 1432,
-                "decode": 34
+                "prefill": 1196,
+                "decode": 28
               },
-              "scale_events": 2874,
+              "scale_events": 2634,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 5015.300821292174,
-              "p95_ttft_ms": 13886.263953834772,
-              "p99_ttft_ms": 21083.64337832108,
-              "mean_itl_ms": 23.957948889015395,
-              "p95_e2e_latency_ms": 15570.248301908374,
+              "mean_ttft_ms": 5285.269896214209,
+              "p95_ttft_ms": 14621.902937022503,
+              "p99_ttft_ms": 22126.91973299533,
+              "mean_itl_ms": 23.968292204422408,
+              "p95_e2e_latency_ms": 16278.191428259015,
               "goodput_available": true,
               "profiles": {
                 "HT-L": {
-                  "good_count": 1625004.0,
-                  "goodput_rps": 18.807916666666667,
-                  "good_rate": 0.637961230111853,
-                  "goodput_per_gpu": 0.19526172880176676,
+                  "good_count": 1568988.0,
+                  "goodput_rps": 18.159583333333334,
+                  "good_rate": 0.6159698773115242,
+                  "goodput_per_gpu": 0.19441031728056374,
                   "goodput_source": "request_records"
                 }
               }
@@ -43914,8 +43914,8 @@
                 "request_capture": "jsonl",
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
-                "telemetry_sample_count": 17285,
-                "telemetry_sha256": "23022ed46709fd08075fe4d5cd2ce352252916c2d0efd9ac67a77c8251be866a"
+                "telemetry_sample_count": 17287,
+                "telemetry_sha256": "649c4b6d1ef215ee92c8ef2c4addf6ec253ad52c9631844a92a922bea9237cee"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -43987,10 +43987,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.025268038996728137,
-              "replay_wall_s": 2025.284962240985,
-              "wall_time_s": 2130.646762411023,
-              "peak_rss_mb": 13278.20703125,
+              "setup_wall_s": 0.021057231992017478,
+              "replay_wall_s": 2110.695998540992,
+              "wall_time_s": 2216.6927316930087,
+              "peak_rss_mb": 13444.55078125,
               "timeout_s": 259200.0,
               "max_memory_mb": 29696.0,
               "isolated": true,
@@ -44036,7 +44036,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "4aa41f40cbc4c8d1da097a90b6de1848f4fb2d89650091283015ab62cb43b66b",
+          "config_sha256": "f8281bf4b5dc8a8f866d218bacaef6a79ed8c5d2ccf36afebb813ccb7562d8a0",
           "replay_config_sha256": "9834a08cdf559ab8ae01cdc75e50b373ca86757452fcdf0b191682c1c08fb69e",
           "replay": {
             "kind": "match_config",
@@ -44051,9 +44051,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:33:01.308620+00:00",
-          "finished_at": "2026-12-10T10:08:52.773658+00:00",
-          "duration_s": 2151.4688784519967,
+          "started_at": "2026-12-10T19:58:27.833640+00:00",
+          "finished_at": "2026-12-10T20:35:45.100798+00:00",
+          "duration_s": 2237.270770192001,
           "session_id": "mpc"
         }
       },
@@ -44064,7 +44064,7 @@
       "budget_audit": {
         "peak_allocated_gpus": 152,
         "gpu_budget": 152,
-        "telemetry_samples": 17285
+        "telemetry_samples": 17287
       }
     },
     {
@@ -45103,8 +45103,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S01-mpc/results.json",
-      "source_sha256": "9b76f7ac4145e06426a73e4de33754e7ffac4ca9f12d82c5bc0ab3b4c48f34d8",
-      "source_bytes": 179843351,
+      "source_sha256": "760b1f7b1b8a619d0c5f67ddb668705c55774a1cf9ec1cce4dc09b4d29c0ed1a",
+      "source_bytes": 179903278,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -45118,15 +45118,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.5533233676449867,
-              "goodput_rps": 9.817511574074073,
-              "good_rate": 0.9220354864412141,
-              "gpu_hours": 425.82744838810453,
-              "mean_ttft_ms": 847.7681330326478,
-              "p99_ttft_ms": 3468.655274692923,
-              "mean_itl_ms": 31.389714309963896,
-              "oscillation_count": 456,
-              "scale_events": 629
+              "goodput_per_gpu": 0.5535943124502255,
+              "goodput_rps": 9.82724537037037,
+              "good_rate": 0.9229496596036554,
+              "gpu_hours": 426.0410260448528,
+              "mean_ttft_ms": 840.1917488720608,
+              "p99_ttft_ms": 3322.3489219248295,
+              "mean_itl_ms": 31.376423482401687,
+              "oscillation_count": 458,
+              "scale_events": 633
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -45145,30 +45145,30 @@
               "attempted_requests": 919957,
               "duration_s": 86400.0,
               "replay_duration_s": 86344.7304071516,
-              "replay_gpu_hours": 425.58180575305795,
+              "replay_gpu_hours": 425.79538340980304,
               "benchmark_hours": 24.0,
-              "gpu_hours": 425.82744838810453,
-              "average_gpus": 17.742810349504357,
+              "gpu_hours": 426.0410260448528,
+              "average_gpus": 17.751709418535533,
               "request_throughput_rps": 10.647650462962963,
-              "oscillation_count": 456,
+              "oscillation_count": 458,
               "oscillation_by_component": {
-                "prefill": 451,
+                "prefill": 453,
                 "decode": 5
               },
-              "scale_events": 629,
+              "scale_events": 633,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 847.7681330326478,
-              "p95_ttft_ms": 2217.376942003146,
-              "p99_ttft_ms": 3468.655274692923,
-              "mean_itl_ms": 31.389714309963896,
-              "p95_e2e_latency_ms": 25202.84335089661,
+              "mean_ttft_ms": 840.1917488720608,
+              "p95_ttft_ms": 2201.9585929065943,
+              "p99_ttft_ms": 3322.3489219248295,
+              "mean_itl_ms": 31.376423482401687,
+              "p95_e2e_latency_ms": 25151.812104005367,
               "goodput_available": true,
               "profiles": {
                 "HT-S": {
-                  "good_count": 848233.0,
-                  "goodput_rps": 9.817511574074073,
-                  "good_rate": 0.9220354864412141,
-                  "goodput_per_gpu": 0.5533233676449867,
+                  "good_count": 849074.0,
+                  "goodput_rps": 9.82724537037037,
+                  "good_rate": 0.9229496596036554,
+                  "goodput_per_gpu": 0.5535943124502255,
                   "goodput_source": "request_records"
                 }
               }
@@ -45213,7 +45213,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17270,
-                "telemetry_sha256": "d4b645456f98929ed50558938f9cdd426f914329864168767e757336d9bcd3ea"
+                "telemetry_sha256": "0baff7939279807f389b56097fc4d2fb35b60a44cb9cd646463175e883fc14bb"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -45285,10 +45285,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019446614023763686,
-              "replay_wall_s": 288.0772518979793,
-              "wall_time_s": 327.16148970101494,
-              "peak_rss_mb": 5012.28515625,
+              "setup_wall_s": 0.025365673005580902,
+              "replay_wall_s": 319.7341491529951,
+              "wall_time_s": 361.8946268610016,
+              "peak_rss_mb": 5016.125,
               "timeout_s": 259200.0,
               "max_memory_mb": 11264.0,
               "isolated": true,
@@ -45334,7 +45334,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "fccc820647514da1424ff0c8bcb047a4e580b490c9e658e738c7070ff36fdcc5",
+          "config_sha256": "f63786bc6822692dfa0f8ac3e6cb9ef8a5c8bf63d2eb44ad79d7e974b4dce78e",
           "replay_config_sha256": "7d6129bfc12ce0069e8cc63b3ca2fada4b63ca3e6a11ce22ffec8f8ba6840d63",
           "replay": {
             "kind": "match_config",
@@ -45349,9 +45349,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:20:35.712826+00:00",
-          "finished_at": "2026-12-10T09:26:08.744464+00:00",
-          "duration_s": 333.03475439499016,
+          "started_at": "2026-12-10T19:45:43.328641+00:00",
+          "finished_at": "2026-12-10T19:51:51.316146+00:00",
+          "duration_s": 367.9917209739797,
           "session_id": "mpc"
         }
       },
@@ -46404,8 +46404,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S02-mpc/results.json",
-      "source_sha256": "e508281fd0ae5e006e43bce170b1365d654f44836093fac1cecb292e69f9cc4d",
-      "source_bytes": 208962271,
+      "source_sha256": "db234dbbfeb21eb8281c9c630e5e2a33a66f4256054752d1adf5347f43f96b4e",
+      "source_bytes": 208275929,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -46419,15 +46419,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.5864538606904562,
-              "goodput_rps": 12.775127314814815,
-              "good_rate": 0.9549852526261055,
-              "gpu_hours": 522.8084869192935,
-              "mean_ttft_ms": 1097.6114420438873,
-              "p99_ttft_ms": 2282.780067831278,
-              "mean_itl_ms": 20.439280184328812,
-              "oscillation_count": 265,
-              "scale_events": 298
+              "goodput_per_gpu": 0.5874625135013861,
+              "goodput_rps": 12.733993055555555,
+              "good_rate": 0.9519103235078071,
+              "gpu_hours": 520.2303573581333,
+              "mean_ttft_ms": 1107.6112818546967,
+              "p99_ttft_ms": 2293.3054628521204,
+              "mean_itl_ms": 20.444114854103734,
+              "oscillation_count": 247,
+              "scale_events": 288
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -46446,29 +46446,29 @@
               "attempted_requests": 1155799,
               "duration_s": 86400.0,
               "replay_duration_s": 86404.50585178191,
-              "replay_gpu_hours": 522.8285129261151,
+              "replay_gpu_hours": 520.2503833649608,
               "benchmark_hours": 24.0,
-              "gpu_hours": 522.8084869192935,
-              "average_gpus": 21.783686954970563,
+              "gpu_hours": 520.2303573581333,
+              "average_gpus": 21.676264889922223,
               "request_throughput_rps": 13.37730324074074,
-              "oscillation_count": 265,
+              "oscillation_count": 247,
               "oscillation_by_component": {
-                "prefill": 265
+                "prefill": 247
               },
-              "scale_events": 298,
+              "scale_events": 288,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 1097.6114420438873,
-              "p95_ttft_ms": 1975.176732942462,
-              "p99_ttft_ms": 2282.780067831278,
-              "mean_itl_ms": 20.439280184328812,
-              "p95_e2e_latency_ms": 2867.000505924225,
+              "mean_ttft_ms": 1107.6112818546967,
+              "p95_ttft_ms": 1990.7207800056785,
+              "p99_ttft_ms": 2293.3054628521204,
+              "mean_itl_ms": 20.444114854103734,
+              "p95_e2e_latency_ms": 2879.1190542578697,
               "goodput_available": true,
               "profiles": {
                 "HT-S": {
-                  "good_count": 1103771.0,
-                  "goodput_rps": 12.775127314814815,
-                  "good_rate": 0.9549852526261055,
-                  "goodput_per_gpu": 0.5864538606904562,
+                  "good_count": 1100217.0,
+                  "goodput_rps": 12.733993055555555,
+                  "good_rate": 0.9519103235078071,
+                  "goodput_per_gpu": 0.5874625135013861,
                   "goodput_source": "request_records"
                 }
               }
@@ -46513,7 +46513,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17282,
-                "telemetry_sha256": "7aba02e32898b44c28d765a0bc74f554689bea858a246f6b3a3a91bb02144735"
+                "telemetry_sha256": "446a676751fb12c5a7d1ed362cee90a21f1e72c6bdacac9444b58c7c2ee1b59f"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -46585,10 +46585,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02128308199462481,
-              "replay_wall_s": 274.2784941009886,
-              "wall_time_s": 321.7704860290105,
-              "peak_rss_mb": 5628.96875,
+              "setup_wall_s": 0.04590661099064164,
+              "replay_wall_s": 295.7574713609938,
+              "wall_time_s": 343.440893624007,
+              "peak_rss_mb": 5576.20703125,
               "timeout_s": 259200.0,
               "max_memory_mb": 12288.0,
               "isolated": true,
@@ -46634,7 +46634,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "72cc8d4c73b5e222e071df51c4fa67d77a925f67f0273ece96c84a3c1b9a40f6",
+          "config_sha256": "3796bb4f7235c5030daa223e13d2b581357141b2b1344781d2f517a55f8284ff",
           "replay_config_sha256": "8fba66eef5dc7e42bc9c30f1ee711b9fe8e2792fe32b492d37548864818c31fd",
           "replay": {
             "kind": "match_config",
@@ -46649,9 +46649,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:20:43.107234+00:00",
-          "finished_at": "2026-12-10T09:26:12.132346+00:00",
-          "duration_s": 329.02824880200205,
+          "started_at": "2026-12-10T19:45:49.142202+00:00",
+          "finished_at": "2026-12-10T19:51:40.454267+00:00",
+          "duration_s": 351.3171579820046,
           "session_id": "mpc"
         }
       },
@@ -47706,8 +47706,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S03-mpc/results.json",
-      "source_sha256": "25f24235de1fe4041e370df65154e7f03fc7ae272f9ebf01cc7c69b53a90bd4a",
-      "source_bytes": 225606520,
+      "source_sha256": "bfbf41da19da4772273597f39a8987e15241d61ba912611d57516205a6722191",
+      "source_bytes": 225606519,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -47887,10 +47887,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02017640002304688,
-              "replay_wall_s": 634.6290533430001,
-              "wall_time_s": 748.1606827159994,
-              "peak_rss_mb": 16793.91796875,
+              "setup_wall_s": 0.03330296598142013,
+              "replay_wall_s": 653.8789332759916,
+              "wall_time_s": 769.6086391900026,
+              "peak_rss_mb": 16786.1171875,
               "timeout_s": 259200.0,
               "max_memory_mb": 34816.0,
               "isolated": true,
@@ -47936,7 +47936,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "8ab4a3a1e6b1b9c944f4bc79693e95612373d60512d225a1e275ba7acf2cd0cd",
+          "config_sha256": "46a651cbdf0c3be5f438cc3f83b26539cb5c6de32cbbf1617c8f7e9ceb8d3c71",
           "replay_config_sha256": "a279a44bc5f46c3f6c4dc31148847ca6de9dcefbaaf32a26b501b5183046b48f",
           "replay": {
             "kind": "match_config",
@@ -47951,9 +47951,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:33:48.858689+00:00",
-          "finished_at": "2026-12-10T09:46:32.301845+00:00",
-          "duration_s": 763.4465451920114,
+          "started_at": "2026-12-10T19:59:05.641424+00:00",
+          "finished_at": "2026-12-10T20:12:11.021679+00:00",
+          "duration_s": 785.3837423289951,
           "session_id": "mpc"
         }
       },
@@ -49006,8 +49006,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S04-mpc/results.json",
-      "source_sha256": "355720165eaf8c8454f90ef0c0b3f09210652b776ed559868ca311d251811a10",
-      "source_bytes": 1235963373,
+      "source_sha256": "19658a5e99231446e50ca34547247d6ad7f98db50a146c0ce78982586c5de9b7",
+      "source_bytes": 1235978887,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -49021,15 +49021,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 1.9729246781665548,
-              "goodput_rps": 33.738736772486774,
-              "good_rate": 0.9793441636617084,
-              "gpu_hours": 2872.9468694391153,
-              "mean_ttft_ms": 430.87952271186697,
-              "p99_ttft_ms": 2289.3413884043694,
-              "mean_itl_ms": 27.171221318767127,
-              "oscillation_count": 1678,
-              "scale_events": 1931
+              "goodput_per_gpu": 1.973015214714212,
+              "goodput_rps": 33.74101025132275,
+              "good_rate": 0.979410156595713,
+              "gpu_hours": 2873.0086214987923,
+              "mean_ttft_ms": 430.37780755004815,
+              "p99_ttft_ms": 2284.530660569668,
+              "mean_itl_ms": 27.171711069253732,
+              "oscillation_count": 1684,
+              "scale_events": 1935
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -49048,30 +49048,30 @@
               "attempted_requests": 20835564,
               "duration_s": 604800.0,
               "replay_duration_s": 604472.6791582666,
-              "replay_gpu_hours": 2871.492110139273,
+              "replay_gpu_hours": 2871.5538621989026,
               "benchmark_hours": 168.0,
-              "gpu_hours": 2872.9468694391153,
-              "average_gpus": 17.10087422285188,
+              "gpu_hours": 2873.0086214987923,
+              "average_gpus": 17.10124179463567,
               "request_throughput_rps": 34.450337301587304,
-              "oscillation_count": 1678,
+              "oscillation_count": 1684,
               "oscillation_by_component": {
-                "prefill": 1579,
-                "decode": 99
+                "prefill": 1583,
+                "decode": 101
               },
-              "scale_events": 1931,
+              "scale_events": 1935,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 430.87952271186697,
-              "p95_ttft_ms": 1423.40187561512,
-              "p99_ttft_ms": 2289.3413884043694,
-              "mean_itl_ms": 27.171221318767127,
-              "p95_e2e_latency_ms": 9023.260410130024,
+              "mean_ttft_ms": 430.37780755004815,
+              "p95_ttft_ms": 1421.4405508041382,
+              "p99_ttft_ms": 2284.530660569668,
+              "mean_itl_ms": 27.171711069253732,
+              "p95_e2e_latency_ms": 9024.553670406342,
               "goodput_available": true,
               "profiles": {
                 "HT-S": {
-                  "good_count": 20405188.0,
-                  "goodput_rps": 33.738736772486774,
-                  "good_rate": 0.9793441636617084,
-                  "goodput_per_gpu": 1.9729246781665548,
+                  "good_count": 20406563.0,
+                  "goodput_rps": 33.74101025132275,
+                  "good_rate": 0.979410156595713,
+                  "goodput_per_gpu": 1.973015214714212,
                   "goodput_source": "request_records"
                 }
               }
@@ -49116,7 +49116,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 120896,
-                "telemetry_sha256": "832995f1cbc6f060aa6ea85245533b328514ff7ba205ff5499134be2a44e80f7"
+                "telemetry_sha256": "342e55e8fa8edd9047d64afd24a920c730ff6ce9dce798dd60bb126a92782c24"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -49188,10 +49188,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019307698006741703,
-              "replay_wall_s": 2411.717922062002,
-              "wall_time_s": 2964.535965563002,
-              "peak_rss_mb": 80706.0078125,
+              "setup_wall_s": 0.020043974975124,
+              "replay_wall_s": 2473.2436212169996,
+              "wall_time_s": 3042.9252592610137,
+              "peak_rss_mb": 80704.10546875,
               "timeout_s": 259200.0,
               "max_memory_mb": 163840.0,
               "isolated": true,
@@ -49237,7 +49237,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "6038700f8cb5efe74832ed2a5d579a556756095c3cc51ee1e9f16adc5e5c0683",
+          "config_sha256": "d89f79cb94ebd3ec334c7a8605ccf762192d87c181b6e6bc1eb187d79d35d139",
           "replay_config_sha256": "a687116ebc33412f41ac268c84557f953287f7a2c1089443188d5927f2f32a30",
           "replay": {
             "kind": "match_config",
@@ -49252,9 +49252,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T10:39:19.521324+00:00",
-          "finished_at": "2026-12-10T11:30:00.619161+00:00",
-          "duration_s": 3041.1010618570144,
+          "started_at": "2026-12-10T22:08:06.775515+00:00",
+          "finished_at": "2026-12-10T23:00:08.009886+00:00",
+          "duration_s": 3121.237977816985,
           "session_id": "mpc"
         }
       },
@@ -50297,8 +50297,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S05-mpc/results.json",
-      "source_sha256": "ee2d47037236202ee6c4b2ec3932dc328a8ad557f938249dc77aab9278544554",
-      "source_bytes": 23621526,
+      "source_sha256": "14061b8ccc120a214884b9d2ecb958f0a2bc40e27e61a87b5fb7f4ac8969473e",
+      "source_bytes": 23621528,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -50473,10 +50473,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.022659623995423317,
-              "replay_wall_s": 68.65458038402721,
-              "wall_time_s": 85.85651533000055,
-              "peak_rss_mb": 4208.015625,
+              "setup_wall_s": 0.02261178899789229,
+              "replay_wall_s": 80.41978151799412,
+              "wall_time_s": 100.0609794119955,
+              "peak_rss_mb": 4211.45703125,
               "timeout_s": 259200.0,
               "max_memory_mb": 8192.0,
               "isolated": true,
@@ -50522,7 +50522,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "1ba968907c99a80fc4bf32b1d600df395f1ab93629e2e4b63ca3bae878f5ab61",
+          "config_sha256": "596a31458d81e28f3dc48cbbb2acbc66303c64c42ea51772c401f6a8342b4c7f",
           "replay_config_sha256": "c75fc17da9ae8b7566278af7a9da29a90c66f115ae7f8ce0c759fff73b3d4224",
           "replay": {
             "kind": "match_config",
@@ -50537,9 +50537,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:19:06.321323+00:00",
-          "finished_at": "2026-12-10T09:20:33.348190+00:00",
-          "duration_s": 87.02996800700203,
+          "started_at": "2026-12-10T19:43:59.217066+00:00",
+          "finished_at": "2026-12-10T19:45:40.535345+00:00",
+          "duration_s": 101.32189455599291,
           "session_id": "mpc"
         }
       },
@@ -51578,8 +51578,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S06-mpc/results.json",
-      "source_sha256": "2adfdc8e5e37f437ddaab0aac21fa14c459d1fb47be96ea9ce1a245a8b5259c4",
-      "source_bytes": 23963165,
+      "source_sha256": "c1259479451c5388cab4a1ef82e770c64f809563faa459f7dacb39c3d5eb03bb",
+      "source_bytes": 23963160,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -51759,10 +51759,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.027216996997594833,
-              "replay_wall_s": 63.747199764999095,
-              "wall_time_s": 80.08026943801087,
-              "peak_rss_mb": 2119.62109375,
+              "setup_wall_s": 0.029789753985824063,
+              "replay_wall_s": 71.57078188101877,
+              "wall_time_s": 88.1948244110099,
+              "peak_rss_mb": 2169.71875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -51808,7 +51808,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "7166ab1f3c3b6261f9a55097f6bbec06af5397fe126e1bf2e0bbeb8ce00fee45",
+          "config_sha256": "3afa73be4d6e030b6997f3a427c2e2242e55f4845f6766019c01f6dfb6c546eb",
           "replay_config_sha256": "5e62e9295643a65b85938f48d9314b794dc66429c0d795c649095cf6dd4d0bdd",
           "replay": {
             "kind": "match_config",
@@ -51823,9 +51823,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:30.175339+00:00",
-          "finished_at": "2026-12-10T09:15:51.213171+00:00",
-          "duration_s": 81.04145994299324,
+          "started_at": "2026-12-10T19:39:10.444415+00:00",
+          "finished_at": "2026-12-10T19:40:39.552611+00:00",
+          "duration_s": 89.11180029201205,
           "session_id": "mpc"
         }
       },
@@ -52869,7 +52869,7 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S07-mpc/results.json",
-      "source_sha256": "cba069031577b85fbc5b906583ae3f067864167d9ab34c49bea995d11bd2e5b5",
+      "source_sha256": "3fdb70a854a675a889688a1a34dfa5128da2603724c26613ed28b04e539c5df5",
       "source_bytes": 15169443,
       "saved_status": "completed",
       "report": {
@@ -53043,10 +53043,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.03789945601602085,
-              "replay_wall_s": 87.41922659100965,
-              "wall_time_s": 99.91586613398977,
-              "peak_rss_mb": 2454.96484375,
+              "setup_wall_s": 0.02125248301308602,
+              "replay_wall_s": 92.60610386601184,
+              "wall_time_s": 105.39454019398545,
+              "peak_rss_mb": 2469.80859375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -53092,7 +53092,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "68f32177e4b66fbc2ed72c6a4c883b9d2e8062ea64bf5fca0f2d5cbf0ce9b8ab",
+          "config_sha256": "bd9aadddcf9745b86b55b56f25703a8d8aa29f6ee0f24f49bf9dcf922398c704",
           "replay_config_sha256": "0e203938e1924b5ca732a6b5b048aae944633e4f3640c2a4541551e1bcad5096",
           "replay": {
             "kind": "match_config",
@@ -53107,9 +53107,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:59.186069+00:00",
-          "finished_at": "2026-12-10T09:15:39.557261+00:00",
-          "duration_s": 100.37427846598439,
+          "started_at": "2026-12-10T19:38:34.961078+00:00",
+          "finished_at": "2026-12-10T19:40:20.824828+00:00",
+          "duration_s": 105.8673660030181,
           "session_id": "mpc"
         }
       },
@@ -54143,8 +54143,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S08-mpc/results.json",
-      "source_sha256": "4f5c7bcbf7f5fd42753aff8d90293e70a3afc3d0355bbb253b4b7a9d75c65324",
-      "source_bytes": 7237292,
+      "source_sha256": "c893326a222faf68f3dfda5f69dd7c667bf8eeee4093757710bc2ac0507b3b8d",
+      "source_bytes": 7237297,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -54317,10 +54317,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019438560993876308,
-              "replay_wall_s": 15.21381356701022,
-              "wall_time_s": 25.87547043300583,
-              "peak_rss_mb": 2349.4375,
+              "setup_wall_s": 0.023097697005141526,
+              "replay_wall_s": 16.762401929998305,
+              "wall_time_s": 27.897565758990822,
+              "peak_rss_mb": 2361.4921875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -54366,7 +54366,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "588f2968e0b633b601c004f9fe5c57f0aa586f5198cc91f25199f3c820f32b50",
+          "config_sha256": "9ece829f51cbd8bbf70c5f7295d34900fe6cad0642e03cbfca578f4414821727",
           "replay_config_sha256": "538ca631dab94371e565554ea9ffb6f5d6ac42cdf8738f1ce78cc0e55b4c0130",
           "replay": {
             "kind": "match_config",
@@ -54381,9 +54381,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:38.072980+00:00",
-          "finished_at": "2026-12-10T09:14:04.210470+00:00",
-          "duration_s": 26.140389965003124,
+          "started_at": "2026-12-10T19:38:12.831012+00:00",
+          "finished_at": "2026-12-10T19:38:40.974381+00:00",
+          "duration_s": 28.146341277024476,
           "session_id": "mpc"
         }
       },
@@ -55410,8 +55410,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S09-mpc/results.json",
-      "source_sha256": "f1281292c0e3f7dba1b2395d65890172cae78cb6238a4879d13abd2564f72c2b",
-      "source_bytes": 7829216,
+      "source_sha256": "6e0f112deee2e789b304d7d736acc29a28b541a2edc87d59cf3f145715bf2ee4",
+      "source_bytes": 7874896,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -55425,15 +55425,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.18881567166275795,
-              "goodput_rps": 3.5224776710425982,
-              "good_rate": 0.7309474919331183,
-              "gpu_hours": 18.32916358507941,
-              "mean_ttft_ms": 4422.304165928306,
-              "p99_ttft_ms": 20379.0906090294,
-              "mean_itl_ms": 23.582302010009826,
-              "oscillation_count": 159,
-              "scale_events": 170
+              "goodput_per_gpu": 0.18853138206347625,
+              "goodput_rps": 3.5702582895839097,
+              "good_rate": 0.7408624229979466,
+              "gpu_hours": 18.605803126170002,
+              "mean_ttft_ms": 4282.694172714659,
+              "p99_ttft_ms": 19291.511714993627,
+              "mean_itl_ms": 23.56797857675647,
+              "oscillation_count": 165,
+              "scale_events": 185
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -55451,30 +55451,30 @@
               "completed_requests": 17045,
               "attempted_requests": 17045,
               "duration_s": 3536.9990000000003,
-              "replay_duration_s": 3567.1425903310706,
-              "replay_gpu_hours": 18.48535731988402,
+              "replay_duration_s": 3564.9544335650453,
+              "replay_gpu_hours": 18.75449838645906,
               "benchmark_hours": 0.9824997222222223,
-              "gpu_hours": 18.32916358507941,
-              "average_gpus": 18.65564251114741,
+              "gpu_hours": 18.605803126170002,
+              "average_gpus": 18.937209553695663,
               "request_throughput_rps": 4.819057059388482,
-              "oscillation_count": 159,
+              "oscillation_count": 165,
               "oscillation_by_component": {
-                "prefill": 159
+                "prefill": 165
               },
-              "scale_events": 170,
+              "scale_events": 185,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 4422.304165928306,
-              "p95_ttft_ms": 13145.806314996793,
-              "p99_ttft_ms": 20379.0906090294,
-              "mean_itl_ms": 23.582302010009826,
-              "p95_e2e_latency_ms": 24860.655424021184,
+              "mean_ttft_ms": 4282.694172714659,
+              "p95_ttft_ms": 12595.040577031672,
+              "p99_ttft_ms": 19291.511714993627,
+              "mean_itl_ms": 23.56797857675647,
+              "p95_e2e_latency_ms": 24264.896604028065,
               "goodput_available": true,
               "profiles": {
                 "HT-L": {
-                  "good_count": 12459.0,
-                  "goodput_rps": 3.5224776710425982,
-                  "good_rate": 0.7309474919331183,
-                  "goodput_per_gpu": 0.18881567166275795,
+                  "good_count": 12628.0,
+                  "goodput_rps": 3.5702582895839097,
+                  "good_rate": 0.7408624229979466,
+                  "goodput_per_gpu": 0.18853138206347625,
                   "goodput_source": "request_records"
                 }
               }
@@ -55513,8 +55513,8 @@
                 "request_capture": "jsonl",
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
-                "telemetry_sample_count": 715,
-                "telemetry_sha256": "df00efe990844c85914affd862bce32ca4212c029685243495b6279687e58e57"
+                "telemetry_sample_count": 714,
+                "telemetry_sha256": "d8dcdec3a9bf33efe86a689d7c562f19694d74eeaf48de93d65d1c784dbfd13a"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -55586,10 +55586,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.029308030003448948,
-              "replay_wall_s": 14.612344091990963,
-              "wall_time_s": 24.855040080990875,
-              "peak_rss_mb": 1896.71484375,
+              "setup_wall_s": 0.020581239979946986,
+              "replay_wall_s": 15.871732888015686,
+              "wall_time_s": 27.96236253902316,
+              "peak_rss_mb": 1899.98046875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -55635,7 +55635,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "c747c4abb87539e9fd94dd0c7f987c833e3c17865aad43d7653b6cc7eeca038d",
+          "config_sha256": "ddcf91814f97cadce3fa26c5fe1c839b574cb67bebc9a8f182ba182e54a14951",
           "replay_config_sha256": "66ac49c4a64317667cbeaab7357cf762ddc7cab7e6954cdcfd39e0104eaa7d9d",
           "replay": {
             "kind": "match_config",
@@ -55650,9 +55650,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:38.032055+00:00",
-          "finished_at": "2026-12-10T09:14:03.081163+00:00",
-          "duration_s": 25.052068026008783,
+          "started_at": "2026-12-10T19:38:12.848920+00:00",
+          "finished_at": "2026-12-10T19:38:41.004713+00:00",
+          "duration_s": 28.158926501026144,
           "session_id": "mpc"
         }
       },
@@ -55661,9 +55661,9 @@
         "sha256": "1db131a08f162a788a5d87afac80ea2bc3e8959e1d475bc96857ddcc5dbdcecd"
       },
       "budget_audit": {
-        "peak_allocated_gpus": 32,
+        "peak_allocated_gpus": 40,
         "gpu_budget": 40,
-        "telemetry_samples": 715
+        "telemetry_samples": 714
       }
     },
     {
@@ -56690,8 +56690,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-HT-S10-mpc/results.json",
-      "source_sha256": "af50313400bbc4df51c59bb30db3e808e2e31824c149d5c65dd9b60f729b90e4",
-      "source_bytes": 171103076,
+      "source_sha256": "d9ec65bcec3e8330b49473a312b6a87b7958e189d0e83b09a5095a5198bada43",
+      "source_bytes": 171103078,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -56869,10 +56869,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019325234985444695,
-              "replay_wall_s": 313.54782676300965,
-              "wall_time_s": 341.4043921130069,
-              "peak_rss_mb": 2449.359375,
+              "setup_wall_s": 0.030795514991041273,
+              "replay_wall_s": 310.6475791770208,
+              "wall_time_s": 340.8194122729765,
+              "peak_rss_mb": 2445.67578125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -56918,7 +56918,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "7e8d1fb1eba68450ffa1e43b5575a6c03fd71fcbcae709ac7112aeed9a34b575",
+          "config_sha256": "804663c3cf578f1018d9717004b7e0b638620c5f47c373d59ec615d5242a6ea0",
           "replay_config_sha256": "cf477632844db2fba1c2499c5b20be4945cd29521ac90750a7eb26e2b620ccf5",
           "replay": {
             "kind": "match_config",
@@ -56933,9 +56933,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:16:39.113371+00:00",
-          "finished_at": "2026-12-10T09:22:25.893250+00:00",
-          "duration_s": 346.7828745150182,
+          "started_at": "2026-12-10T19:41:21.533590+00:00",
+          "finished_at": "2026-12-10T19:47:07.006440+00:00",
+          "duration_s": 345.47618275598506,
           "session_id": "mpc"
         }
       },
@@ -57990,8 +57990,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-L01-mpc/results.json",
-      "source_sha256": "d7802fdd39af2b92abf3d5f34f7f1dc39e0719da86a9f170618b3114e4fef5ef",
-      "source_bytes": 109925108,
+      "source_sha256": "143969b5996644874a8a6e8832c8fd96b018dacbcb0d59f4c0ed2d366c607999",
+      "source_bytes": 109524899,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -58005,15 +58005,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.11398596396911091,
-              "goodput_rps": 5.034479166666666,
-              "good_rate": 0.5622942194656266,
-              "gpu_hours": 1060.0208639086745,
-              "mean_ttft_ms": 421.58255827722144,
-              "p99_ttft_ms": 4169.983046009205,
-              "mean_itl_ms": 15.273206535878375,
-              "oscillation_count": 2208,
-              "scale_events": 4549
+              "goodput_per_gpu": 0.11371159301669556,
+              "goodput_rps": 5.001423611111111,
+              "good_rate": 0.5586022888418636,
+              "gpu_hours": 1055.6018386713024,
+              "mean_ttft_ms": 435.87584495891036,
+              "p99_ttft_ms": 4154.849503998645,
+              "mean_itl_ms": 15.263386030064744,
+              "oscillation_count": 2238,
+              "scale_events": 4609
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -58026,36 +58026,36 @@
                 "gpu_hours_basis": "lifecycle_window",
                 "allow_idle_tail": false,
                 "idle_tail_policy": "hold_final",
-                "idle_tail_s": 59.73874856258044
+                "idle_tail_s": 59.67864045062743
               },
               "completed_requests": 773579,
               "attempted_requests": 773579,
               "duration_s": 86400.0,
-              "replay_duration_s": 86340.26125143742,
-              "replay_gpu_hours": 1059.3571000356021,
+              "replay_duration_s": 86340.32135954937,
+              "replay_gpu_hours": 1054.9387426662747,
               "benchmark_hours": 24.0,
-              "gpu_hours": 1060.0208639086745,
-              "average_gpus": 44.16753599619477,
+              "gpu_hours": 1055.6018386713024,
+              "average_gpus": 43.9834099446376,
               "request_throughput_rps": 8.953460648148148,
-              "oscillation_count": 2208,
+              "oscillation_count": 2238,
               "oscillation_by_component": {
-                "prefill": 1126,
-                "decode": 1082
+                "prefill": 1144,
+                "decode": 1094
               },
-              "scale_events": 4549,
+              "scale_events": 4609,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 421.58255827722144,
-              "p95_ttft_ms": 1359.4222849830985,
-              "p99_ttft_ms": 4169.983046009205,
-              "mean_itl_ms": 15.273206535878375,
-              "p95_e2e_latency_ms": 13573.656606517732,
+              "mean_ttft_ms": 435.87584495891036,
+              "p95_ttft_ms": 1511.3562639951706,
+              "p99_ttft_ms": 4154.849503998645,
+              "mean_itl_ms": 15.263386030064744,
+              "p95_e2e_latency_ms": 13661.821320012212,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 434979.0,
-                  "goodput_rps": 5.034479166666666,
-                  "good_rate": 0.5622942194656266,
-                  "goodput_per_gpu": 0.11398596396911091,
+                  "good_count": 432123.0,
+                  "goodput_rps": 5.001423611111111,
+                  "good_rate": 0.5586022888418636,
+                  "goodput_per_gpu": 0.11371159301669556,
                   "goodput_source": "request_records"
                 }
               }
@@ -58100,7 +58100,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17270,
-                "telemetry_sha256": "e48728b568e3387ec2bd88f1aa687fce4e557f9d900823f96d03633a7a221d58"
+                "telemetry_sha256": "4eb33b63e2eee4623138732d156e03c3faa194d9cea3fbe6e70b2c81e66c0b70"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -58172,10 +58172,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.023178108007414266,
-              "replay_wall_s": 1047.595517529,
-              "wall_time_s": 1084.2993488179927,
-              "peak_rss_mb": 3406.9921875,
+              "setup_wall_s": 0.03157034600735642,
+              "replay_wall_s": 1134.049812881014,
+              "wall_time_s": 1172.1633740999969,
+              "peak_rss_mb": 3405.06640625,
               "timeout_s": 259200.0,
               "max_memory_mb": 8192.0,
               "isolated": true,
@@ -58221,7 +58221,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "ef8039aea19cb1c4ff287ac91b25a7ea216167ed1e1a783875deea2957219772",
+          "config_sha256": "19481756024a0e843ea29515afb0d1b6ea8b07298577f6c8c8fb7bd2c0778cad",
           "replay_config_sha256": "db2330cbc8ab34b83588581bd3b7471b66a4a202e7e6e01a68b09b04678fef51",
           "replay": {
             "kind": "match_config",
@@ -58236,9 +58236,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:19:28.778897+00:00",
-          "finished_at": "2026-12-10T09:37:37.447471+00:00",
-          "duration_s": 1088.6727188799996,
+          "started_at": "2026-12-10T19:44:30.615439+00:00",
+          "finished_at": "2026-12-10T20:04:07.767065+00:00",
+          "duration_s": 1177.1550583299831,
           "session_id": "mpc"
         }
       },
@@ -59272,8 +59272,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-L02-mpc/results.json",
-      "source_sha256": "58fa2d63dda521818dc0ad1ec5e4655ca640d0008bf1bfcd1f81c86c35d98f6c",
-      "source_bytes": 132401804,
+      "source_sha256": "d387f27842652c7a2812ca71df1597b6bde14fc33fe1220740b59af228468b08",
+      "source_bytes": 132369244,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -59287,15 +59287,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.8770063543705657,
-              "goodput_rps": 41.68043981481482,
-              "good_rate": 0.8425233565052075,
-              "gpu_hours": 1140.6195069971877,
-              "mean_ttft_ms": 284.72530566888815,
-              "p99_ttft_ms": 967.329516030848,
-              "mean_itl_ms": 12.22810806614639,
+              "goodput_per_gpu": 0.8769005084767617,
+              "goodput_rps": 41.646574074074074,
+              "good_rate": 0.8418387985282237,
+              "gpu_hours": 1139.8303092719275,
+              "mean_ttft_ms": 284.97800609991333,
+              "p99_ttft_ms": 966.7046311199665,
+              "mean_itl_ms": 12.231221410954468,
               "oscillation_count": 1942,
-              "scale_events": 2433
+              "scale_events": 2436
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -59314,30 +59314,30 @@
               "attempted_requests": 4274291,
               "duration_s": 86400.0,
               "replay_duration_s": 86402.27637657906,
-              "replay_gpu_hours": 1140.6422707593033,
+              "replay_gpu_hours": 1139.8530730339864,
               "benchmark_hours": 24.0,
-              "gpu_hours": 1140.6195069971877,
-              "average_gpus": 47.52581279154949,
+              "gpu_hours": 1139.8303092719275,
+              "average_gpus": 47.492929552996976,
               "request_throughput_rps": 49.47096064814815,
               "oscillation_count": 1942,
               "oscillation_by_component": {
-                "prefill": 1233,
-                "decode": 709
+                "prefill": 1245,
+                "decode": 697
               },
-              "scale_events": 2433,
+              "scale_events": 2436,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 284.72530566888815,
-              "p95_ttft_ms": 647.1089120656252,
-              "p99_ttft_ms": 967.329516030848,
-              "mean_itl_ms": 12.22810806614639,
-              "p95_e2e_latency_ms": 1332.7019400135614,
+              "mean_ttft_ms": 284.97800609991333,
+              "p95_ttft_ms": 647.6766437292099,
+              "p99_ttft_ms": 966.7046311199665,
+              "mean_itl_ms": 12.231221410954468,
+              "p95_e2e_latency_ms": 1332.4591603204608,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 3601190.0,
-                  "goodput_rps": 41.68043981481482,
-                  "good_rate": 0.8425233565052075,
-                  "goodput_per_gpu": 0.8770063543705657,
+                  "good_count": 3598264.0,
+                  "goodput_rps": 41.646574074074074,
+                  "good_rate": 0.8418387985282237,
+                  "goodput_per_gpu": 0.8769005084767617,
                   "goodput_source": "request_records"
                 }
               }
@@ -59382,7 +59382,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17282,
-                "telemetry_sha256": "340fef3d9136151b6221e9c5debece58cb52a222e65c889423ce6b668f2dfacd"
+                "telemetry_sha256": "34788f987ad40eb8a56cf881698fba9f48321538e4426edd0c62b629ccf87fc7"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -59454,10 +59454,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.02538867699331604,
-              "replay_wall_s": 1098.6481125919963,
-              "wall_time_s": 1224.2653473310056,
-              "peak_rss_mb": 18043.59375,
+              "setup_wall_s": 0.025245182012440637,
+              "replay_wall_s": 1186.4980338650057,
+              "wall_time_s": 1315.741825347999,
+              "peak_rss_mb": 18048.1953125,
               "timeout_s": 259200.0,
               "max_memory_mb": 37888.0,
               "isolated": true,
@@ -59503,7 +59503,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "7199fdf2587e4ca2bbf5e70bf1c52466a25e7b0ec13a4ac4a5c1eb0d23564746",
+          "config_sha256": "ed4b1b29bc8eb1e33e10590fc2d04b417479f84ec92d5bad2e4006b2e064619b",
           "replay_config_sha256": "1b59ead15a9c84d390e71b8706b6986b09b176fdb1f934dede75619d4b8d840d",
           "replay": {
             "kind": "match_config",
@@ -59518,9 +59518,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:34:50.396706+00:00",
-          "finished_at": "2026-12-10T09:55:29.369790+00:00",
-          "duration_s": 1238.97646730399,
+          "started_at": "2026-12-10T20:01:21.893388+00:00",
+          "finished_at": "2026-12-10T20:23:33.342562+00:00",
+          "duration_s": 1331.452567121014,
           "session_id": "mpc"
         }
       },
@@ -60554,8 +60554,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-L03-mpc/results.json",
-      "source_sha256": "490795c9f07fb9d2a1dfb6ff6ad2a66b6acb902198e3481b43af7a802b5b3270",
-      "source_bytes": 13920219,
+      "source_sha256": "56d0b831f9db349b8fc8d102f55d0451e8fdc28098795f735e726e6eaeddeb11",
+      "source_bytes": 13916990,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -60569,15 +60569,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.012240854909378754,
-              "goodput_rps": 1.326661970534505,
-              "good_rate": 0.6262964421688328,
-              "gpu_hours": 216.51083992076204,
-              "mean_ttft_ms": 285.5274767859937,
-              "p99_ttft_ms": 2092.0702940039337,
-              "mean_itl_ms": 14.20164244765547,
-              "oscillation_count": 112,
-              "scale_events": 172
+              "goodput_per_gpu": 0.012251286563875535,
+              "goodput_rps": 1.3261057764372262,
+              "good_rate": 0.6260338716029933,
+              "gpu_hours": 216.23579310258475,
+              "mean_ttft_ms": 284.0629448809923,
+              "p99_ttft_ms": 2088.125201054383,
+              "mean_itl_ms": 14.207691144385345,
+              "oscillation_count": 104,
+              "scale_events": 165
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -60596,30 +60596,30 @@
               "attempted_requests": 15234,
               "duration_s": 7191.734000000001,
               "replay_duration_s": 7192.864683469999,
-              "replay_gpu_hours": 216.51712149557997,
+              "replay_gpu_hours": 216.24207467741994,
               "benchmark_hours": 1.9977038888888892,
-              "gpu_hours": 216.51083992076204,
-              "average_gpus": 108.37984604474293,
+              "gpu_hours": 216.23579310258475,
+              "average_gpus": 108.24216456967193,
               "request_throughput_rps": 2.118265219486705,
-              "oscillation_count": 112,
+              "oscillation_count": 104,
               "oscillation_by_component": {
-                "prefill": 54,
-                "decode": 58
+                "prefill": 52,
+                "decode": 52
               },
-              "scale_events": 172,
+              "scale_events": 165,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 285.5274767859937,
-              "p95_ttft_ms": 1039.7688550000094,
-              "p99_ttft_ms": 2092.0702940039337,
-              "mean_itl_ms": 14.20164244765547,
-              "p95_e2e_latency_ms": 219725.7970409998,
+              "mean_ttft_ms": 284.0629448809923,
+              "p95_ttft_ms": 1036.6221721018665,
+              "p99_ttft_ms": 2088.125201054383,
+              "mean_itl_ms": 14.207691144385345,
+              "p95_e2e_latency_ms": 219909.17609615484,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 9541.0,
-                  "goodput_rps": 1.326661970534505,
-                  "good_rate": 0.6262964421688328,
-                  "goodput_per_gpu": 0.012240854909378754,
+                  "good_count": 9537.0,
+                  "goodput_rps": 1.3261057764372262,
+                  "good_rate": 0.6260338716029933,
+                  "goodput_per_gpu": 0.012251286563875535,
                   "goodput_source": "request_records"
                 }
               }
@@ -60664,7 +60664,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 1440,
-                "telemetry_sha256": "d032011f4a309c7cda76380bb51c28096aba7c5848f991ac7ac1900ee83b75e1"
+                "telemetry_sha256": "070d3d870759b0b088465318578cc949b6ea2bb700262029b13dea679e1f504e"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -60736,10 +60736,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019973106012912467,
-              "replay_wall_s": 119.17846211101278,
-              "wall_time_s": 130.14901690400438,
-              "peak_rss_mb": 763.94921875,
+              "setup_wall_s": 0.028769433993147686,
+              "replay_wall_s": 127.3422633659793,
+              "wall_time_s": 139.76844178899773,
+              "peak_rss_mb": 732.48828125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -60785,7 +60785,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "ea5c4158fb8b8c134de568f7196a0ab339e9b609db762d2aaeaa0675a0aa2e21",
+          "config_sha256": "cc7cc7ae3939fe74e642e3a2c7752b7e3efd3633be385c605d99980b7dd66af3",
           "replay_config_sha256": "19f2a7a8524f11076c30bbd760248062eecfc2863d6556842d9a013ada3631cd",
           "replay": {
             "kind": "match_config",
@@ -60800,9 +60800,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:58.399858+00:00",
-          "finished_at": "2026-12-10T09:16:08.848516+00:00",
-          "duration_s": 130.4516929340025,
+          "started_at": "2026-12-10T19:38:35.485560+00:00",
+          "finished_at": "2026-12-10T19:40:55.574718+00:00",
+          "duration_s": 140.09236515598604,
           "session_id": "mpc"
         }
       },
@@ -61832,8 +61832,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-L04-mpc/results.json",
-      "source_sha256": "98806021d96a85097b986964d2e31fa0d6b8b2f665ff2a1990d266476e6ddace",
-      "source_bytes": 2129208,
+      "source_sha256": "4983b8efd9e65733e55ef7a7d2d66b4c53d80ee66d0a721280748b5bb29b08db",
+      "source_bytes": 2046395,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -61847,15 +61847,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.09846550094958631,
-              "goodput_rps": 7.531126929380396,
-              "good_rate": 0.6800671496730871,
-              "gpu_hours": 21.713752887422224,
-              "mean_ttft_ms": 1189.684436143056,
-              "p99_ttft_ms": 8759.7560059987,
-              "mean_itl_ms": 12.279287327778082,
-              "oscillation_count": 19,
-              "scale_events": 39
+              "goodput_per_gpu": 0.0984031462257085,
+              "goodput_rps": 7.20530319708422,
+              "good_rate": 0.6506449902809683,
+              "gpu_hours": 20.787501558777805,
+              "mean_ttft_ms": 1357.920965908041,
+              "p99_ttft_ms": 9609.104361000936,
+              "mean_itl_ms": 12.203162995033042,
+              "oscillation_count": 28,
+              "scale_events": 42
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -61873,31 +61873,31 @@
               "completed_requests": 11318,
               "attempted_requests": 11318,
               "duration_s": 1022.0250000000001,
-              "replay_duration_s": 1025.1182572749974,
-              "replay_gpu_hours": 21.78592889050561,
+              "replay_duration_s": 1024.4285967540013,
+              "replay_gpu_hours": 20.832902830797686,
               "benchmark_hours": 0.28389583333333335,
-              "gpu_hours": 21.713752887422224,
-              "average_gpus": 76.4849298155329,
+              "gpu_hours": 20.787501558777805,
+              "average_gpus": 73.22228478911973,
               "request_throughput_rps": 11.074093099483866,
-              "oscillation_count": 19,
+              "oscillation_count": 28,
               "oscillation_by_component": {
-                "prefill": 9,
-                "decode": 10
+                "prefill": 16,
+                "decode": 12
               },
-              "scale_events": 39,
+              "scale_events": 42,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 1189.684436143056,
-              "p95_ttft_ms": 3608.383964001434,
-              "p99_ttft_ms": 8759.7560059987,
-              "mean_itl_ms": 12.279287327778082,
-              "p95_e2e_latency_ms": 8226.955484999977,
+              "mean_ttft_ms": 1357.920965908041,
+              "p95_ttft_ms": 4415.110800002818,
+              "p99_ttft_ms": 9609.104361000936,
+              "mean_itl_ms": 12.203162995033042,
+              "p95_e2e_latency_ms": 8486.392204994743,
               "goodput_available": true,
               "profiles": {
                 "LC-L": {
-                  "good_count": 7697.0,
-                  "goodput_rps": 7.531126929380396,
-                  "good_rate": 0.6800671496730871,
-                  "goodput_per_gpu": 0.09846550094958631,
+                  "good_count": 7364.0,
+                  "goodput_rps": 7.20530319708422,
+                  "good_rate": 0.6506449902809683,
+                  "goodput_per_gpu": 0.0984031462257085,
                   "goodput_source": "request_records"
                 }
               }
@@ -61941,8 +61941,8 @@
                 "request_capture": "jsonl",
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
-                "telemetry_sample_count": 207,
-                "telemetry_sha256": "7759ee839fa6d09c1870c7d139ce42fd14398d90d6cb89bea80ad52ef3565f0a"
+                "telemetry_sample_count": 206,
+                "telemetry_sha256": "14dd5b403b9d2da1f0c4a03c3209e0814fe6bdc8c9c9451029c87cb136d57490"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -62014,10 +62014,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.024426600022707134,
-              "replay_wall_s": 13.003665983997053,
-              "wall_time_s": 22.83541542099556,
-              "peak_rss_mb": 816.53515625,
+              "setup_wall_s": 0.026574764982797205,
+              "replay_wall_s": 14.72521263800445,
+              "wall_time_s": 24.992274785006884,
+              "peak_rss_mb": 814.27734375,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -62063,7 +62063,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "591bb742e4871aaa8fcc30cb1c1b9e2872ad8a2f994262a63ba741ac6c012bde",
+          "config_sha256": "5c76bae0cf67e3c92f4b26e1bb9cdff2523b7d8a03376912e8aacbbf452a12e3",
           "replay_config_sha256": "de6e3f4d2ceb9e7ec326f5c18a83c73910e71c81cc6fb1bffe8fc2bbb459716b",
           "replay": {
             "kind": "match_config",
@@ -62078,9 +62078,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:12:36.530991+00:00",
-          "finished_at": "2026-12-10T09:12:59.525584+00:00",
-          "duration_s": 22.997594977990957,
+          "started_at": "2026-12-10T19:37:11.282219+00:00",
+          "finished_at": "2026-12-10T19:37:36.358615+00:00",
+          "duration_s": 25.07935312000336,
           "session_id": "mpc"
         }
       },
@@ -62091,7 +62091,7 @@
       "budget_audit": {
         "peak_allocated_gpus": 104,
         "gpu_budget": 104,
-        "telemetry_samples": 207
+        "telemetry_samples": 206
       }
     },
     {
@@ -63113,8 +63113,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-L05-mpc/results.json",
-      "source_sha256": "f87971eb3d0a65889b93794e99b38fb651172ef4cf7e929d778832a912b07dcd",
-      "source_bytes": 157907033,
+      "source_sha256": "69a501a1d9cb7b53995abb27ff2094aa7a33acda2ab08f48ed4890b78fa402c1",
+      "source_bytes": 152860296,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -63128,15 +63128,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.10997119366563668,
-              "goodput_rps": 6.547916666666667,
-              "good_rate": 0.628075208270423,
-              "gpu_hours": 1429.010586879767,
-              "mean_ttft_ms": 1538.40625450037,
-              "p99_ttft_ms": 9450.594001889229,
-              "mean_itl_ms": 11.850747976736494,
-              "oscillation_count": 1271,
-              "scale_events": 2036
+              "goodput_per_gpu": 0.11082365352255481,
+              "goodput_rps": 6.2656481481481485,
+              "good_rate": 0.6010000532888076,
+              "gpu_hours": 1356.890436074201,
+              "mean_ttft_ms": 1705.7605103867659,
+              "p99_ttft_ms": 10555.003554925323,
+              "mean_itl_ms": 11.87523737040109,
+              "oscillation_count": 1263,
+              "scale_events": 1972
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -63154,31 +63154,31 @@
               "completed_requests": 900752,
               "attempted_requests": 900752,
               "duration_s": 86400.0,
-              "replay_duration_s": 86412.17987402897,
-              "replay_gpu_hours": 1429.172985200105,
+              "replay_duration_s": 86410.20342179004,
+              "replay_gpu_hours": 1357.0378188331003,
               "benchmark_hours": 24.0,
-              "gpu_hours": 1429.010586879767,
-              "average_gpus": 59.54210778665696,
+              "gpu_hours": 1356.890436074201,
+              "average_gpus": 56.53710150309171,
               "request_throughput_rps": 10.42537037037037,
-              "oscillation_count": 1271,
+              "oscillation_count": 1263,
               "oscillation_by_component": {
-                "prefill": 851,
-                "decode": 420
+                "prefill": 817,
+                "decode": 446
               },
-              "scale_events": 2036,
+              "scale_events": 1972,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 1538.40625450037,
-              "p95_ttft_ms": 5529.472219981253,
-              "p99_ttft_ms": 9450.594001889229,
-              "mean_itl_ms": 11.850747976736494,
-              "p95_e2e_latency_ms": 6354.265752993524,
+              "mean_ttft_ms": 1705.7605103867659,
+              "p95_ttft_ms": 6082.189432002604,
+              "p99_ttft_ms": 10555.003554925323,
+              "mean_itl_ms": 11.87523737040109,
+              "p95_e2e_latency_ms": 6895.486904971302,
               "goodput_available": true,
               "profiles": {
                 "LC-L": {
-                  "good_count": 565740.0,
-                  "goodput_rps": 6.547916666666667,
-                  "good_rate": 0.628075208270423,
-                  "goodput_per_gpu": 0.10997119366563668,
+                  "good_count": 541352.0,
+                  "goodput_rps": 6.2656481481481485,
+                  "good_rate": 0.6010000532888076,
+                  "goodput_per_gpu": 0.11082365352255481,
                   "goodput_source": "request_records"
                 }
               }
@@ -63223,7 +63223,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17284,
-                "telemetry_sha256": "868fc82eac5a5a35c95dcf3dd864b4a104ea94392423ac1ef1f8acf4b6aa0534"
+                "telemetry_sha256": "2398454c357e09d166525863b7ce6fa9dd858bf1ec15fb2c9b1bf667810d4015"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -63294,10 +63294,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.01945187197998166,
-              "replay_wall_s": 496.67543007299537,
-              "wall_time_s": 536.9665231209947,
-              "peak_rss_mb": 3881.859375,
+              "setup_wall_s": 0.02465559000847861,
+              "replay_wall_s": 599.5843383719912,
+              "wall_time_s": 643.65255552702,
+              "peak_rss_mb": 3836.8203125,
               "timeout_s": 259200.0,
               "max_memory_mb": 9216.0,
               "isolated": true,
@@ -63343,7 +63343,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "1738ab1d95ffc45fd23e52e85c5716430835093e885ca5119323714ae5f4acbd",
+          "config_sha256": "bd5b5cf86a62e26f08d0a63b19acb70a34aaeafb78c8422007e01295266befc7",
           "replay_config_sha256": "bfe482758d78a8b87d72571b04dd2d715ade5f9ea4caf4572a51457ba744f244",
           "replay": {
             "kind": "match_config",
@@ -63358,9 +63358,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:19:31.919959+00:00",
-          "finished_at": "2026-12-10T09:28:34.447058+00:00",
-          "duration_s": 542.5301686539897,
+          "started_at": "2026-12-10T19:44:36.107626+00:00",
+          "finished_at": "2026-12-10T19:55:25.586740+00:00",
+          "duration_s": 649.482741949003,
           "session_id": "mpc"
         }
       },
@@ -64391,8 +64391,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S01-mpc/results.json",
-      "source_sha256": "c5025a350e1fb69fc524ce49995a54ed522c7928637e50c33f43c7f1c9525413",
-      "source_bytes": 78201923,
+      "source_sha256": "1e5a799f4b0e4962f8bb932eff7ddda6de60af6a5b42b703cf7fb6411d29971b",
+      "source_bytes": 78201924,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -64574,10 +64574,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.029425850982079282,
-              "replay_wall_s": 82.72348080901429,
-              "wall_time_s": 97.548934431019,
-              "peak_rss_mb": 834.56640625,
+              "setup_wall_s": 0.02262813100242056,
+              "replay_wall_s": 86.43064629699802,
+              "wall_time_s": 102.67440361698391,
+              "peak_rss_mb": 820.140625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -64623,7 +64623,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "5bb6fb9f4149607a23e8d0ec00b2474ae231b86d11d86ea63ceee3633edadcd2",
+          "config_sha256": "ba3f3cddfc74d0b7201285d7bc7298f001920a1a1d722dd17e9a5790b2068671",
           "replay_config_sha256": "fb68a9154738db7b4699d80d660f1ef731ee28712f31c392e2793a36aed74509",
           "replay": {
             "kind": "match_config",
@@ -64638,9 +64638,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:17:19.079227+00:00",
-          "finished_at": "2026-12-10T09:18:58.230706+00:00",
-          "duration_s": 99.15444220599602,
+          "started_at": "2026-12-10T19:42:04.336102+00:00",
+          "finished_at": "2026-12-10T19:43:48.746303+00:00",
+          "duration_s": 104.41362761001801,
           "session_id": "mpc"
         }
       },
@@ -65669,8 +65669,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S02-mpc/results.json",
-      "source_sha256": "23d3feaa4d1424a13a6b72337dc7b579923df3c4f239a8d7d9b05d38b20e37e2",
-      "source_bytes": 80160909,
+      "source_sha256": "67aa77149987c26f515540283666dfde2c0165a5f792e42e4b3a5b2c8d368097",
+      "source_bytes": 80118409,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -65684,13 +65684,13 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.24250059966194787,
-              "goodput_rps": 3.1675578703703704,
-              "good_rate": 0.9615387318005509,
-              "gpu_hours": 313.48948825225455,
-              "mean_ttft_ms": 201.61071575646164,
-              "p99_ttft_ms": 692.1930079907179,
-              "mean_itl_ms": 9.942647361754279,
+              "goodput_per_gpu": 0.24267664752010143,
+              "goodput_rps": 3.1635648148148148,
+              "good_rate": 0.9603266063297543,
+              "gpu_hours": 312.867168437649,
+              "mean_ttft_ms": 202.88014427377354,
+              "p99_ttft_ms": 700.4277639985085,
+              "mean_itl_ms": 9.943072063956572,
               "oscillation_count": 39,
               "scale_events": 40
             },
@@ -65711,10 +65711,10 @@
               "attempted_requests": 284624,
               "duration_s": 86400.0,
               "replay_duration_s": 86399.65564345801,
-              "replay_gpu_hours": 313.488340396927,
+              "replay_gpu_hours": 312.8660205823201,
               "benchmark_hours": 24.0,
-              "gpu_hours": 313.48948825225455,
-              "average_gpus": 13.062062010510607,
+              "gpu_hours": 312.867168437649,
+              "average_gpus": 13.036132018235376,
               "request_throughput_rps": 3.294259259259259,
               "oscillation_count": 39,
               "oscillation_by_component": {
@@ -65722,18 +65722,18 @@
               },
               "scale_events": 40,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 201.61071575646164,
-              "p95_ttft_ms": 463.7766329944134,
-              "p99_ttft_ms": 692.1930079907179,
-              "mean_itl_ms": 9.942647361754279,
-              "p95_e2e_latency_ms": 1033.8553360141814,
+              "mean_ttft_ms": 202.88014427377354,
+              "p95_ttft_ms": 468.0531660001725,
+              "p99_ttft_ms": 700.4277639985085,
+              "mean_itl_ms": 9.943072063956572,
+              "p95_e2e_latency_ms": 1036.5447179824114,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 273677.0,
-                  "goodput_rps": 3.1675578703703704,
-                  "good_rate": 0.9615387318005509,
-                  "goodput_per_gpu": 0.24250059966194787,
+                  "good_count": 273332.0,
+                  "goodput_rps": 3.1635648148148148,
+                  "good_rate": 0.9603266063297543,
+                  "goodput_per_gpu": 0.24267664752010143,
                   "goodput_source": "request_records"
                 }
               }
@@ -65778,7 +65778,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 17281,
-                "telemetry_sha256": "801532708b07fdb9dfb2eb0e314015b298463894e3027e621f3901614a4098a0"
+                "telemetry_sha256": "5196d0772dde6cab8a58dd0d8891d7ff7173f864cb3a7eee1d0d9fdae5d15a2a"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -65850,10 +65850,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.01934984399122186,
-              "replay_wall_s": 92.85447779600509,
-              "wall_time_s": 112.77118407099624,
-              "peak_rss_mb": 1642.59765625,
+              "setup_wall_s": 0.02978378301486373,
+              "replay_wall_s": 108.50698746799026,
+              "wall_time_s": 131.04867429600563,
+              "peak_rss_mb": 1657.7890625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -65899,7 +65899,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "33c69cf901459cff2d46b24af1284dd343d6398a0e3a0fb93fa8d04f75ce132e",
+          "config_sha256": "874788dd0b3d14db3ade3a9595b6f155b4767865882600a8b7ff8d27a43186d1",
           "replay_config_sha256": "7e16ea7d66c664a782ebf17adc856e4fd373088523b5472fe1c6423a7b5d8038",
           "replay": {
             "kind": "match_config",
@@ -65914,9 +65914,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:17:31.867402+00:00",
-          "finished_at": "2026-12-10T09:19:27.301772+00:00",
-          "duration_s": 115.44099776499206,
+          "started_at": "2026-12-10T19:42:40.961599+00:00",
+          "finished_at": "2026-12-10T19:44:55.609210+00:00",
+          "duration_s": 134.6550507679931,
           "session_id": "mpc"
         }
       },
@@ -66951,8 +66951,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S03-mpc/results.json",
-      "source_sha256": "813f20c9fe7aa505cc074a244186dc5e083e27f76b2f5fbb37fef22275c0ec88",
-      "source_bytes": 80894045,
+      "source_sha256": "881a7cfaf0402b91d0fa576dc7d1c2bd7d4fee0587a40b05a9057c8c12b48d4d",
+      "source_bytes": 80894040,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -67132,10 +67132,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019360353995580226,
-              "replay_wall_s": 167.13814449301572,
-              "wall_time_s": 193.92708330400637,
-              "peak_rss_mb": 2760.87890625,
+              "setup_wall_s": 0.02573164098430425,
+              "replay_wall_s": 194.98480573599227,
+              "wall_time_s": 224.64194954501,
+              "peak_rss_mb": 2768.2421875,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -67181,7 +67181,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "7ad5a97fca25b2dc38dd1adbaa2b9ad74a529b898bc4c8efc19c5d68e0d806de",
+          "config_sha256": "0ba2d6746cf0fde5a0b2289870e5ba0f151d11e7e41320fb50562ec91963613d",
           "replay_config_sha256": "b45f40b3739695f47b43158a0059dd806fe07769e254155f27c0d67a27aedb5b",
           "replay": {
             "kind": "match_config",
@@ -67196,9 +67196,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:17:45.402761+00:00",
-          "finished_at": "2026-12-10T09:21:02.771178+00:00",
-          "duration_s": 197.37441755799227,
+          "started_at": "2026-12-10T19:42:41.941102+00:00",
+          "finished_at": "2026-12-10T19:46:30.076755+00:00",
+          "duration_s": 228.14170112399734,
           "session_id": "mpc"
         }
       },
@@ -68229,8 +68229,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S04-mpc/results.json",
-      "source_sha256": "cf2e3e5f3ffa46a1b9c52b204b73ba778cfbf51e17650ba5f05c0bf424652acd",
-      "source_bytes": 549097491,
+      "source_sha256": "bd70a863b48ecd5d5ed3056aceb824cb194777c71473606b5dd2b39a6c2bbc0f",
+      "source_bytes": 549094758,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -68244,15 +68244,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.12436392614780617,
-              "goodput_rps": 1.6332936507936509,
-              "good_rate": 0.7017632599707307,
-              "gpu_hours": 2206.374001148996,
-              "mean_ttft_ms": 241.25959681019467,
-              "p99_ttft_ms": 1153.7085970044136,
-              "mean_itl_ms": 12.728266670120178,
-              "oscillation_count": 2556,
-              "scale_events": 2988
+              "goodput_per_gpu": 0.12436189571476072,
+              "goodput_rps": 1.6332258597883598,
+              "good_rate": 0.7017341327915204,
+              "gpu_hours": 2206.3184455934406,
+              "mean_ttft_ms": 241.29149211129928,
+              "p99_ttft_ms": 1153.7266679406166,
+              "mean_itl_ms": 12.728298954548022,
+              "oscillation_count": 2554,
+              "scale_events": 2986
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -68271,30 +68271,30 @@
               "attempted_requests": 1407620,
               "duration_s": 604800.0,
               "replay_duration_s": 604458.9950776886,
-              "replay_gpu_hours": 2205.2373180572285,
+              "replay_gpu_hours": 2205.1817625016743,
               "benchmark_hours": 168.0,
-              "gpu_hours": 2206.374001148996,
-              "average_gpus": 13.133178578267833,
+              "gpu_hours": 2206.3184455934406,
+              "average_gpus": 13.132847890437146,
               "request_throughput_rps": 2.3274140211640213,
-              "oscillation_count": 2556,
+              "oscillation_count": 2554,
               "oscillation_by_component": {
                 "prefill": 939,
-                "decode": 1617
+                "decode": 1615
               },
-              "scale_events": 2988,
+              "scale_events": 2986,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 241.25959681019467,
-              "p95_ttft_ms": 788.7432541251183,
-              "p99_ttft_ms": 1153.7085970044136,
-              "mean_itl_ms": 12.728266670120178,
+              "mean_ttft_ms": 241.29149211129928,
+              "p95_ttft_ms": 789.0894939303398,
+              "p99_ttft_ms": 1153.7266679406166,
+              "mean_itl_ms": 12.728298954548022,
               "p95_e2e_latency_ms": 3124.3583750128746,
               "goodput_available": true,
               "profiles": {
                 "LC-S": {
-                  "good_count": 987816.0,
-                  "goodput_rps": 1.6332936507936509,
-                  "good_rate": 0.7017632599707307,
-                  "goodput_per_gpu": 0.12436392614780617,
+                  "good_count": 987775.0,
+                  "goodput_rps": 1.6332258597883598,
+                  "good_rate": 0.7017341327915204,
+                  "goodput_per_gpu": 0.12436189571476072,
                   "goodput_source": "request_records"
                 }
               }
@@ -68339,7 +68339,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 120893,
-                "telemetry_sha256": "9045bd992c80dc05ebcb31066fcb9e0ad097c72941f8bf7211f8297f467dfb49"
+                "telemetry_sha256": "1ee7cc1e418f18594f24e8854c7cfd908a679d1c82cca26a03a0b6f8e583b42e"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -68410,10 +68410,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019254457001807168,
-              "replay_wall_s": 516.5370336740161,
-              "wall_time_s": 582.7080613379949,
-              "peak_rss_mb": 5804.58203125,
+              "setup_wall_s": 0.028325814986601472,
+              "replay_wall_s": 534.7597448689921,
+              "wall_time_s": 600.3455411389878,
+              "peak_rss_mb": 5804.33203125,
               "timeout_s": 259200.0,
               "max_memory_mb": 13312.0,
               "isolated": true,
@@ -68459,7 +68459,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "84273107d27cb522b792b8e43c8b4a6803bfd35d96b137a87ad05c8851c7ffa3",
+          "config_sha256": "d41aa9879f7c1f601775f05bb1c1ee9e15aa1a4862e1e60c668e76ffab0ac12d",
           "replay_config_sha256": "dad36737fcad4dbf6433ddefb15ebec8e3ecc5c8fedcd3af6f4014980d7607dc",
           "replay": {
             "kind": "match_config",
@@ -68474,9 +68474,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:22:35.432724+00:00",
-          "finished_at": "2026-12-10T09:32:35.933194+00:00",
-          "duration_s": 600.5067079169967,
+          "started_at": "2026-12-10T19:47:42.968427+00:00",
+          "finished_at": "2026-12-10T19:57:58.361873+00:00",
+          "duration_s": 615.3975334730058,
           "session_id": "mpc"
         }
       },
@@ -69504,8 +69504,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S05-mpc/results.json",
-      "source_sha256": "3c51cc2a6f89eac99fdcb83379f4d3bdfd8343d64b734cfed2395823f6b98810",
-      "source_bytes": 6794550,
+      "source_sha256": "4bba7477bcc25e74261ab9d4599415e9e388a9d3edb9cd6e0fcfc1c25546ef81",
+      "source_bytes": 6794549,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -69684,10 +69684,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019381492980755866,
-              "replay_wall_s": 10.182065271015745,
-              "wall_time_s": 20.494238404993666,
-              "peak_rss_mb": 579.56640625,
+              "setup_wall_s": 0.02063376799924299,
+              "replay_wall_s": 10.79856735499925,
+              "wall_time_s": 22.339870842988603,
+              "peak_rss_mb": 590.20703125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -69733,7 +69733,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "6e226137e145f5b1267e70d4074793ebdf5b423762c6d3e1154745095d08c470",
+          "config_sha256": "26bf80d27b384c7736abc47dd65a72797654fc619786e38964b3681a77d25a8b",
           "replay_config_sha256": "daad74910dcd4157233c73ea7b7f5650a362d48626f9593f84c73f043d3308be",
           "replay": {
             "kind": "match_config",
@@ -69748,9 +69748,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:15:02.070377+00:00",
-          "finished_at": "2026-12-10T09:15:22.721054+00:00",
-          "duration_s": 20.65365252501215,
+          "started_at": "2026-12-10T19:39:42.841746+00:00",
+          "finished_at": "2026-12-10T19:40:05.342061+00:00",
+          "duration_s": 22.503400057990802,
           "session_id": "mpc"
         }
       },
@@ -70779,8 +70779,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S06-mpc/results.json",
-      "source_sha256": "c2ad1c47fdec4daeafea40f131564231e1d6d78b352056919c1ac1021d8a4a9d",
-      "source_bytes": 6587920,
+      "source_sha256": "f3a73c2ea5d2fd6d48fbe9e66a76cb91ceb5d4b29cc06680b798f81c88d16377",
+      "source_bytes": 6587917,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -70958,10 +70958,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.019151316984789446,
-              "replay_wall_s": 8.945640991994878,
-              "wall_time_s": 18.812565134983743,
-              "peak_rss_mb": 578.80859375,
+              "setup_wall_s": 0.02180454699555412,
+              "replay_wall_s": 9.762645380978938,
+              "wall_time_s": 20.903055564995157,
+              "peak_rss_mb": 571.9140625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -71007,7 +71007,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "79d5251977cdbf9b1be8cece7a3514a1621e2840bdc41910c42612552e9a4347",
+          "config_sha256": "8883d6f24071ba85cb8747cddcf22543d77b02cd02b023c837defac1137c55e5",
           "replay_config_sha256": "3a42e462ed667e4431746083c2a18eeebdb2684c9a76969a8152da5afe78b748",
           "replay": {
             "kind": "match_config",
@@ -71022,9 +71022,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:41.541096+00:00",
-          "finished_at": "2026-12-10T09:15:00.497913+00:00",
-          "duration_s": 18.959773921989836,
+          "started_at": "2026-12-10T19:39:20.441277+00:00",
+          "finished_at": "2026-12-10T19:39:41.491519+00:00",
+          "duration_s": 21.05328643298708,
           "session_id": "mpc"
         }
       },
@@ -72058,7 +72058,7 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S07-mpc/results.json",
-      "source_sha256": "97a35b94c6f422394fd25192bbc16e1173800342128cd34685acaf9c3bae7bf0",
+      "source_sha256": "1cd4827e55c0c1e9826bb83ab3aa84fd2e624a249860c12ad562853a039f6657",
       "source_bytes": 6669738,
       "saved_status": "completed",
       "report": {
@@ -72239,10 +72239,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.028666957980021834,
-              "replay_wall_s": 15.04982993300655,
-              "wall_time_s": 24.73524736298714,
-              "peak_rss_mb": 494.37890625,
+              "setup_wall_s": 0.022911837993888184,
+              "replay_wall_s": 15.984043574979296,
+              "wall_time_s": 26.60252647701418,
+              "peak_rss_mb": 503.51953125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -72288,7 +72288,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "1d9712d3919eaf16dedcfd80c665fd6d8b3ea48877a45c2d8cc30b7182f29a0e",
+          "config_sha256": "760fcb16beedfd4b7a3e10475a5dd6580f5945c48a69b0ba2a005aba08813330",
           "replay_config_sha256": "550e132601009b1e1ac6d111190b86e8bd757cb8c35061b743d7257dd88e8475",
           "replay": {
             "kind": "match_config",
@@ -72303,9 +72303,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:14:04.133196+00:00",
-          "finished_at": "2026-12-10T09:14:28.990618+00:00",
-          "duration_s": 24.860366430017166,
+          "started_at": "2026-12-10T19:38:42.182810+00:00",
+          "finished_at": "2026-12-10T19:39:08.910286+00:00",
+          "duration_s": 26.73064027199871,
           "session_id": "mpc"
         }
       },
@@ -73333,8 +73333,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S08-mpc/results.json",
-      "source_sha256": "3424c7a9e0736a9e51d6e3c67a1809e95b4417789e997637e1788a8fcf445435",
-      "source_bytes": 3335016,
+      "source_sha256": "ffe979a8b43bcb113f2f586324478199c6a0e018bcb219ac8d7470e22fe5ad6f",
+      "source_bytes": 3336370,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -73348,15 +73348,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.12113012625217151,
-              "goodput_rps": 1.5496187587273844,
-              "good_rate": 0.6961768068080783,
-              "gpu_hours": 12.569127492118882,
-              "mean_ttft_ms": 1300.969317089877,
-              "p99_ttft_ms": 7329.990320999175,
-              "mean_itl_ms": 12.109761150395391,
-              "oscillation_count": 70,
-              "scale_events": 71
+              "goodput_per_gpu": 0.12120556379235815,
+              "goodput_rps": 1.5521632887088743,
+              "good_rate": 0.6973199542741013,
+              "gpu_hours": 12.58193066625667,
+              "mean_ttft_ms": 1277.8252667442166,
+              "p99_ttft_ms": 7153.02646199835,
+              "mean_itl_ms": 12.110798557633858,
+              "oscillation_count": 72,
+              "scale_events": 73
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -73375,29 +73375,29 @@
               "attempted_requests": 7873,
               "duration_s": 3536.9990000000003,
               "replay_duration_s": 3550.7745155059956,
-              "replay_gpu_hours": 12.630352005478446,
+              "replay_gpu_hours": 12.643155179616228,
               "benchmark_hours": 0.9824997222222223,
-              "gpu_hours": 12.569127492118882,
-              "average_gpus": 12.793008697946473,
+              "gpu_hours": 12.58193066625667,
+              "average_gpus": 12.806039922127207,
               "request_throughput_rps": 2.2258982826967153,
-              "oscillation_count": 70,
+              "oscillation_count": 72,
               "oscillation_by_component": {
-                "prefill": 70
+                "prefill": 72
               },
-              "scale_events": 71,
+              "scale_events": 73,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 1300.969317089877,
-              "p95_ttft_ms": 4646.631317998515,
-              "p99_ttft_ms": 7329.990320999175,
-              "mean_itl_ms": 12.109761150395391,
-              "p95_e2e_latency_ms": 9448.40010399744,
+              "mean_ttft_ms": 1277.8252667442166,
+              "p95_ttft_ms": 4548.347707000212,
+              "p99_ttft_ms": 7153.02646199835,
+              "mean_itl_ms": 12.110798557633858,
+              "p95_e2e_latency_ms": 9352.726069002878,
               "goodput_available": true,
               "profiles": {
                 "LC-L": {
-                  "good_count": 5481.0,
-                  "goodput_rps": 1.5496187587273844,
-                  "good_rate": 0.6961768068080783,
-                  "goodput_per_gpu": 0.12113012625217151,
+                  "good_count": 5490.0,
+                  "goodput_rps": 1.5521632887088743,
+                  "good_rate": 0.6973199542741013,
+                  "goodput_per_gpu": 0.12120556379235815,
                   "goodput_source": "request_records"
                 }
               }
@@ -73442,7 +73442,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 712,
-                "telemetry_sha256": "efb399c0c579052e5e72b3c0b957d8693db3e0e01fa7d3db7890be20b0824b49"
+                "telemetry_sha256": "08337edaac66cbd86f0a0419f471dda8cad9d7e4941c83b9b25f4db33fdf2e2d"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -73514,10 +73514,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.0278166189964395,
-              "replay_wall_s": 7.307793460990069,
-              "wall_time_s": 17.119440493988805,
-              "peak_rss_mb": 576.55859375,
+              "setup_wall_s": 0.03082805499434471,
+              "replay_wall_s": 7.830568984005367,
+              "wall_time_s": 18.416623769007856,
+              "peak_rss_mb": 578.578125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -73563,7 +73563,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "92fe0da9ec1ca585107f7d4813ffa068e602cac13f41a1b524a0d5cf04d9482c",
+          "config_sha256": "8b713864af78ce4ae8937f8ec92364e5722a011ad7c34a09c100d78a7424ace5",
           "replay_config_sha256": "69786a944f73fb72cfe50eeb1baaddca8db5219bd5b16ff63731141e31da4095",
           "replay": {
             "kind": "match_config",
@@ -73578,9 +73578,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:38.001325+00:00",
-          "finished_at": "2026-12-10T09:13:55.220518+00:00",
-          "duration_s": 17.222243413008982,
+          "started_at": "2026-12-10T19:38:12.817857+00:00",
+          "finished_at": "2026-12-10T19:38:31.338099+00:00",
+          "duration_s": 18.524335792986676,
           "session_id": "mpc"
         }
       },
@@ -74603,8 +74603,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S09-mpc/results.json",
-      "source_sha256": "3581d378adce7d0ab0a0ba3c4d9b0ab4a1b8fc1a9f0c3a162952d42c0cc96563",
-      "source_bytes": 3272135,
+      "source_sha256": "011e846dab755c42dd6404ccad3124c9593019e27c699059dacf161bd94e5ef4",
+      "source_bytes": 3272561,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -74618,15 +74618,15 @@
             "status": "ok",
             "autoscaler_type": "mpc",
             "metrics": {
-              "goodput_per_gpu": 0.04873659422585243,
-              "goodput_rps": 0.5923100345801624,
-              "good_rate": 0.7096883468834688,
-              "gpu_hours": 11.940605487277788,
-              "mean_ttft_ms": 1286.307940134899,
+              "goodput_per_gpu": 0.04876432105849308,
+              "goodput_rps": 0.5928754856871602,
+              "good_rate": 0.7103658536585366,
+              "gpu_hours": 11.945208860824453,
+              "mean_ttft_ms": 1286.915683159934,
               "p99_ttft_ms": 7054.121211999933,
-              "mean_itl_ms": 10.92292851922169,
-              "oscillation_count": 37,
-              "scale_events": 39
+              "mean_itl_ms": 10.923483337555856,
+              "oscillation_count": 41,
+              "scale_events": 43
             },
             "raw_metrics": {
               "scorecard_schema_version": 3,
@@ -74645,29 +74645,29 @@
               "attempted_requests": 2952,
               "duration_s": 3536.9990000000003,
               "replay_duration_s": 3543.224495883996,
-              "replay_gpu_hours": 11.96802602911299,
+              "replay_gpu_hours": 11.972629402659642,
               "benchmark_hours": 0.9824997222222223,
-              "gpu_hours": 11.940605487277788,
-              "average_gpus": 12.153291463808735,
+              "gpu_hours": 11.945208860824453,
+              "average_gpus": 12.157976832610931,
               "request_throughput_rps": 0.8346058339287061,
-              "oscillation_count": 37,
+              "oscillation_count": 41,
               "oscillation_by_component": {
-                "prefill": 37
+                "prefill": 41
               },
-              "scale_events": 39,
+              "scale_events": 43,
               "context_metrics_basis": "full_replay",
-              "mean_ttft_ms": 1286.307940134899,
+              "mean_ttft_ms": 1286.915683159934,
               "p95_ttft_ms": 4233.686293004081,
               "p99_ttft_ms": 7054.121211999933,
-              "mean_itl_ms": 10.92292851922169,
+              "mean_itl_ms": 10.923483337555856,
               "p95_e2e_latency_ms": 9893.04292699974,
               "goodput_available": true,
               "profiles": {
                 "LC-L": {
-                  "good_count": 2095.0,
-                  "goodput_rps": 0.5923100345801624,
-                  "good_rate": 0.7096883468834688,
-                  "goodput_per_gpu": 0.04873659422585243,
+                  "good_count": 2097.0,
+                  "goodput_rps": 0.5928754856871602,
+                  "good_rate": 0.7103658536585366,
+                  "goodput_per_gpu": 0.04876432105849308,
                   "goodput_source": "request_records"
                 }
               }
@@ -74707,7 +74707,7 @@
                 "telemetry_sample_interval_s": 5.0,
                 "telemetry_contract": "dynamo.replay.telemetry.v1",
                 "telemetry_sample_count": 710,
-                "telemetry_sha256": "f5f46a506060aea8092ee76a968539b75c49ca174e1ae71ef718347d313a9ad3"
+                "telemetry_sha256": "c19408f2f6d4627f8dd89a74f0b0a0ee158a67af8baf74ff731fdb7242968558"
               },
               "planner_config": {
                 "mode": "disagg",
@@ -74772,17 +74772,17 @@
                 "min_replicas": 1,
                 "max_replicas": 7,
                 "cold_start_s": 0,
-                "target_margin": 2.2,
+                "target_margin": 2.0,
                 "patience": 0.1,
                 "gpus_per_worker": 8,
                 "prefill_gpus_per_worker": 4
               }
             },
             "execution": {
-              "setup_wall_s": 0.028275263000978157,
-              "replay_wall_s": 6.857499323989032,
-              "wall_time_s": 16.662147811992327,
-              "peak_rss_mb": 655.45703125,
+              "setup_wall_s": 0.026624072983395308,
+              "replay_wall_s": 7.767562457011081,
+              "wall_time_s": 18.704764082009206,
+              "peak_rss_mb": 658.62890625,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -74828,8 +74828,8 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "b0c14f4418d292c4f66279bf259647c099218719dd86a7d6b8f9fc1e89cf0aec",
-          "replay_config_sha256": "9c0be7d6c51658cea180110c18f493bd919165892d3f80962fd45c1652a0366d",
+          "config_sha256": "544d39ce3c8dd3e7f15ebc8b43c098ca1733aefdb1757508ebd5e36e2f6bfc85",
+          "replay_config_sha256": "8512645ab3743ad1042d5538aefc6c9b7bf18cbe2c4ee92ec979e215c8009141",
           "replay": {
             "kind": "match_config",
             "config_path": "$MATCH_CONFIG"
@@ -74843,15 +74843,15 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:13:38.146445+00:00",
-          "finished_at": "2026-12-10T09:13:54.889003+00:00",
-          "duration_s": 16.74609231200884,
+          "started_at": "2026-12-10T19:38:13.001182+00:00",
+          "finished_at": "2026-12-10T19:38:31.787582+00:00",
+          "duration_s": 18.78954241698375,
           "session_id": "mpc"
         }
       },
       "configuration": {
         "path": "configs/D-LC-S09-mpc.yaml",
-        "sha256": "6c3410c06453ebf8a166c19fc97710cc6ed61f21f5b5ab3595d6c3fffff05818"
+        "sha256": "5473780ba83365dc908119d340f1156391fa4634fa9aaf6d092127b940ae79c1"
       },
       "budget_audit": {
         "peak_allocated_gpus": 20,
@@ -75865,8 +75865,8 @@
       },
       "source": "Replay",
       "source_path": "results/D-LC-S10-mpc/results.json",
-      "source_sha256": "71f299f13f90d81ed9bd1567e03a319b5303356fdaf1635f1312944f6f49a90e",
-      "source_bytes": 78252228,
+      "source_sha256": "cb6c8bc791eff94ffcee8d2d7b3c813a3413a7e124bdb72c64a289b2e12231fe",
+      "source_bytes": 78252230,
       "saved_status": "completed",
       "report": {
         "results": [
@@ -76044,10 +76044,10 @@
               }
             },
             "execution": {
-              "setup_wall_s": 0.01998170599108562,
-              "replay_wall_s": 64.61636398997507,
-              "wall_time_s": 80.0783072230115,
-              "peak_rss_mb": 921.1328125,
+              "setup_wall_s": 0.029756253003142774,
+              "replay_wall_s": 69.40448438900057,
+              "wall_time_s": 85.97909144998994,
+              "peak_rss_mb": 918.6953125,
               "timeout_s": 259200.0,
               "max_memory_mb": 7168.0,
               "isolated": true,
@@ -76093,7 +76093,7 @@
           "schema_version": 1,
           "config_path": "<config>",
           "config_file": "mpc.yaml",
-          "config_sha256": "22ee03ea9d3c7ff560e3a737c8353de8dd0c90b6bf2d48415d04cd577d1570ef",
+          "config_sha256": "64de0790880f25085d13fa2f6e067a66c310a361ab1e5af8369039cf6199edb5",
           "replay_config_sha256": "14cb873b7725287b078012616bf7ca907c2696d9ee599699e664ee2ffe6bde2a",
           "replay": {
             "kind": "match_config",
@@ -76108,9 +76108,9 @@
           },
           "git_commit": null,
           "python_version": "3.12.3",
-          "started_at": "2026-12-10T09:18:00.854998+00:00",
-          "finished_at": "2026-12-10T09:19:23.001209+00:00",
-          "duration_s": 82.32286381197628,
+          "started_at": "2026-12-10T19:42:56.655006+00:00",
+          "finished_at": "2026-12-10T19:44:25.016685+00:00",
+          "duration_s": 88.51886242200271,
           "session_id": "mpc"
         }
       },

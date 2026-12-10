@@ -212,7 +212,7 @@
       "patience": 0.01
     },
     "D-LC-S09": {
-      "target_margin": 2.2,
+      "target_margin": 2.0,
       "patience": 0.1
     },
     "D-LC-S10": {
