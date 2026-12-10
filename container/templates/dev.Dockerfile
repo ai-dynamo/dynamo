@@ -216,7 +216,7 @@ RUN --mount=from=wheel_builder,target=/wheel_builder \
     elif [ "${FRAMEWORK}" = "vllm" ]; then \
         install_nixl_from_wheel \
             --cuda-major "${CUDA_MAJOR}" \
-            --python-version "${PYTHON_VERSION}" \
+            --site-packages "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" \
             --prefix /opt/dynamo/nixl \
             --headers-src /wheel_builder/opt/nvidia/nvda_nixl/include; \
 {% endif %}
@@ -363,6 +363,10 @@ RUN mkdir -p /opt/dynamo/venv && \
 # vllm/trtllm inherit upstream's system Python solve; keep dev installs in our venv.
 
 {% if device == "cuda" %}
+{% if framework == "vllm" and variant != "enterprise" %}
+# PyO3 0.23 needs this opt-in to build the stable-ABI bindings on Python 3.14.
+ENV PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+{% endif %}
 # CUDA: Runtime uses system Python, so --system-site-packages correctly inherits packages.
 RUN mkdir -p /opt/dynamo/venv && \
     python3 -m venv --system-site-packages /opt/dynamo/venv && \

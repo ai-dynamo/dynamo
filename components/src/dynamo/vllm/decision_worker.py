@@ -376,8 +376,6 @@ class DecisionWorker:
             self.engine.model_config,
             native.renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
         strategy = select_read_strategy(
             self.engine.model_config, await self.engine.get_supported_tasks()
@@ -386,9 +384,6 @@ class DecisionWorker:
             ReadContext(
                 native,
                 renderer,
-                None,
-                "auto",
-                {},
                 prepare=_prepare,
                 validate_prompts=lambda prompts: _request_scope.get().validate_prompts(
                     prompts, self.engine.model_config.max_model_len
