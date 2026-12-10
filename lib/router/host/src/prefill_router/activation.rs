@@ -177,6 +177,8 @@ impl PrefillRouter {
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: None,
             plugins: None,
+            admission_configured: false,
+            queueing_configured: false,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider,
@@ -309,6 +311,11 @@ impl PrefillRouter {
         let conditional_disagg_decode_busy_threshold = kv_router_config
             .as_ref()
             .and_then(|c| c.conditional_disagg_decode_busy_threshold);
+        let queueing_configured = enables_queueing(kv_router_config.as_ref(), &model_name);
+        let admission_configured = queueing_configured
+            || plugins
+                .as_ref()
+                .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier);
 
         let router = Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
@@ -318,6 +325,8 @@ impl PrefillRouter {
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: Some(selection_policy),
             plugins,
+            admission_configured,
+            queueing_configured,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider: provider.clone(),
@@ -338,13 +347,13 @@ impl PrefillRouter {
             activation_task_state: Arc::new(()),
         });
 
-        if router.has_configured_request_classifier() {
+        if router.admission_configured {
             tracing::info!(
                 model_name = %router.model_name,
                 namespace = %router.namespace,
-                "Request classifier runs on the prefill hop of this decode set: requests are \
-                 classified and queued once a KV-routed prefill target is active, and pass \
-                 through to decode unclassified until then"
+                "Admission for this decode set runs on its prefill hop: a KV-routed prefill \
+                 target classifies requests and queues them as its own router configuration \
+                 says; in every other state requests are neither classified nor queued"
             );
         }
 
@@ -474,6 +483,19 @@ impl PrefillRouter {
             {
                 plugins.validate_config(config)?;
             }
+            if drops_frontend_queueing(
+                context.queueing_configured,
+                routing.kv_router_config.as_ref(),
+                &context.model_name,
+            ) {
+                tracing::warn!(
+                    %endpoint_id,
+                    "Request queueing is configured on the frontend, but this prefill target \
+                     advertises its own router configuration, which replaces the frontend's \
+                     and enables no queueing: the frontend's queue thresholds do not apply \
+                     to requests through this prefill target"
+                );
+            }
             // Create KV chooser using the endpoint (this is a prefill router)
             let kv_chooser = context
                 .provider
@@ -560,17 +582,13 @@ impl PrefillRouter {
                 &routing.kv_router_config.unwrap_or_default(),
                 &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
             )?;
-            if context
-                .plugins
-                .as_ref()
-                .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier)
-            {
+            if context.admission_configured {
                 tracing::warn!(
                     ?prefill_router_mode,
                     %endpoint_id,
-                    "A request classifier is configured, but it runs only on a KV-routed \
-                     prefill hop: requests through this prefill target are neither classified \
-                     nor queued"
+                    "A request classifier or request queueing is configured, but both run \
+                     only on a KV-routed prefill hop: requests through this prefill target \
+                     are neither classified nor queued"
                 );
             }
             let affinity = create_affinity_coordinator(
@@ -697,6 +715,8 @@ impl PrefillRouter {
                     .clone()
                     .expect("enabled prefill router has a selection policy"),
                 plugins: router_ref.plugins.clone(),
+                admission_configured: router_ref.admission_configured,
+                queueing_configured: router_ref.queueing_configured,
                 classifier_runtime: router_ref.classifier_runtime.clone(),
                 classifier_workers: router_ref.classifier_workers.clone(),
                 prefill_load_estimator: router_ref.prefill_load_estimator.clone(),
@@ -804,13 +824,13 @@ impl PrefillRouter {
                 .store(requires_encoder_result(&target.card), Ordering::Release);
         }
         *current = target_id.clone();
-        if target.is_none() && self.has_configured_request_classifier() {
+        if target.is_none() && self.admission_configured {
             tracing::warn!(
                 model_name = %self.model_name,
                 namespace = %self.namespace,
-                "Prefill target removed while a request classifier is configured: requests \
-                 pass through to decode, which neither classifies nor queues them, until a \
-                 prefill target is set"
+                "Prefill target removed while a request classifier or request queueing is \
+                 configured: requests pass through to decode, which neither classifies nor \
+                 queues them, until a prefill target is set"
             );
         }
         let reuses_binding = target_id.is_some()
@@ -830,12 +850,6 @@ impl PrefillRouter {
         if let Some(target_tx) = &self.target_tx {
             target_tx.send_replace(target);
         }
-    }
-
-    fn has_configured_request_classifier(&self) -> bool {
-        self.plugins
-            .as_ref()
-            .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier)
     }
 
     pub(super) fn lifecycle_state(&self) -> PrefillLifecycleState {
@@ -920,6 +934,23 @@ impl PrefillRouter {
             .as_ref()
             .and_then(|tx| tx.borrow().as_ref().map(|target| target.endpoint().id()))
     }
+}
+
+/// Whether `config` holds requests for `model_name` in a queue. An invalid policy file reads
+/// as no queueing: the KV router build fails on it and reports it.
+fn enables_queueing(config: Option<&KvRouterConfig>, model_name: &str) -> bool {
+    config.is_some_and(|config| config.queueing_enabled(Some(model_name)).unwrap_or(false))
+}
+
+/// Whether a KV-routed prefill target leaves the frontend's request queueing unapplied.
+/// `resolved` is the configuration its router runs with: a card that advertises a
+/// `router_config` replaces the frontend's whole, queue thresholds included.
+fn drops_frontend_queueing(
+    frontend_queueing: bool,
+    resolved: Option<&KvRouterConfig>,
+    model_name: &str,
+) -> bool {
+    frontend_queueing && !enables_queueing(resolved, model_name)
 }
 
 #[cfg(test)]
@@ -1098,6 +1129,99 @@ mod tests {
         })
         .await
         .expect("committed prefill target must activate");
+    }
+
+    #[tokio::test]
+    async fn admission_is_configured_by_request_queueing_or_a_request_classifier() {
+        // What decides whether the router logs the states in which nothing admits requests.
+        let router = |kv_config, plugins: Option<crate::plugins::RouterPluginBuilder>| {
+            let args = (
+                Arc::new(TestEndpointProvider::default()),
+                LoadThresholdHandle::new(Default::default()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            match plugins {
+                Some(plugins) => PrefillRouter::new_with_plugins(
+                    None,
+                    args.0,
+                    RouterMode::KV,
+                    false,
+                    16,
+                    kv_config,
+                    plugins,
+                    None,
+                    None,
+                    SessionAffinityMode::Hard,
+                    "test-model".into(),
+                    "test-admission-configured".into(),
+                    args.1,
+                    args.2,
+                    None,
+                ),
+                None => PrefillRouter::new_with_selection_policy(
+                    None,
+                    args.0,
+                    RouterMode::KV,
+                    false,
+                    16,
+                    kv_config,
+                    SelectionPolicySource::Registry,
+                    None,
+                    None,
+                    SessionAffinityMode::Hard,
+                    "test-model".into(),
+                    "test-admission-configured".into(),
+                    args.1,
+                    args.2,
+                    None,
+                ),
+            }
+        };
+        assert!(!router(None, None).admission_configured);
+        assert!(!router(Some(KvRouterConfig::default()), None).admission_configured);
+        let queueing = KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            ..Default::default()
+        };
+        assert!(router(Some(queueing), None).admission_configured);
+        let classifier = crate::plugins::RouterPluginBuilder::new(
+            dynamo_kv_router::plugins::host::RouterPlugins::default()
+                .with_request_classifier(Arc::new(|_context| Box::new(PassThroughClassifier))),
+        );
+        assert!(router(None, Some(classifier)).admission_configured);
+    }
+
+    #[test]
+    fn advertised_prefill_config_without_thresholds_drops_the_frontends_queueing() {
+        let frontend = KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            ..Default::default()
+        };
+        // The configuration a KV-routed prefill binding runs with, as `build_binding`
+        // resolves it from what the prefill card advertises.
+        let resolved = |advertised: Option<KvRouterConfig>| {
+            crate::role_routing::prefill_routing(
+                advertised.map(|config| RouterConfig::new(RouterMode::KV, config)),
+                crate::role_routing::DecodeRouting {
+                    router_mode: RouterMode::KV,
+                    kv_router_config: Some(frontend.clone()),
+                    session_affinity_ttl: None,
+                    session_affinity_mode: SessionAffinityMode::Hard,
+                },
+            )
+            .unwrap()
+            .kv_router_config
+        };
+        let drops = |frontend_queueing, advertised| {
+            drops_frontend_queueing(frontend_queueing, resolved(advertised).as_ref(), "model")
+        };
+        // A card that advertises nothing inherits the frontend's thresholds.
+        assert!(!drops(true, None));
+        // An advertised configuration replaces them, unless it restates them.
+        assert!(drops(true, Some(KvRouterConfig::default())));
+        assert!(!drops(true, Some(frontend.clone())));
+        // Nothing to lose when the frontend configures no queueing.
+        assert!(!drops(false, Some(KvRouterConfig::default())));
     }
 
     #[tokio::test]

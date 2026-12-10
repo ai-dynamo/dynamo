@@ -285,6 +285,12 @@ pub struct PrefillRouter {
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
+    /// The frontend configures a request classifier or request queueing. In a decode set only
+    /// a KV-routed prefill hop runs them, so the states without one are logged.
+    admission_configured: bool,
+    /// The frontend's router configuration enables request queueing. A KV-routed prefill
+    /// target whose card advertises a configuration without it is logged.
+    queueing_configured: bool,
     classifier_runtime: Arc<OnceLock<Arc<dynamo_admission::RequestClassifierRuntime>>>,
     classifier_workers:
         Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
@@ -336,6 +342,10 @@ struct PrefillBuildContext {
     decode_router_mode: RouterMode,
     selection_policy: SelectionPolicySource,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
+    /// [`PrefillRouter::admission_configured`].
+    admission_configured: bool,
+    /// [`PrefillRouter::queueing_configured`].
+    queueing_configured: bool,
     classifier_runtime: Arc<OnceLock<Arc<dynamo_admission::RequestClassifierRuntime>>>,
     classifier_workers:
         Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,

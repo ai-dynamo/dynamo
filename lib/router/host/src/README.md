@@ -146,8 +146,13 @@ Successful consumption adds no cleanup wait.
   Either retry reports no `Sent` or `Responding`, and its `Completed` or `Aborted` names the
   worker of the classified attempt. If that attempt failed before it selected a worker, there
   is no worker to name and a completed retry reports `Aborted` with no cause.
-- Two states classify and queue nothing, and `PrefillRouter` logs both: no prefill target
-  (the request passes through to decode), and a prefill target that is not KV-routed.
+- Two states classify and queue nothing: no prefill target (the request passes through to
+  decode), and a prefill target that is not KV-routed. A third state loses only the
+  frontend's queue thresholds: a KV-routed prefill target whose card advertises a
+  `router_config` without them, because an advertised configuration replaces the frontend's
+  whole. The classifier is still installed there. `PrefillRouter` logs the first two when the
+  frontend configures a request classifier or request queueing, and the third when it
+  configures request queueing.
 - `decode_busy_threshold_frac` is enforced by neither hop: the decode queue is a pass-through
   and the prefill router books no decode load. `ModelWatcher` warns when a policy sets it.
 
