@@ -4,7 +4,7 @@
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -34,7 +34,7 @@ use uuid::Uuid;
 mod wire {
     tonic::include_proto!("robotics.scheduler.v1");
 }
-use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicySchedulerClient};
+use wire::{DescribeRequest, policy_scheduler_client::PolicySchedulerClient};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -53,10 +53,6 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Room for the bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
 type Client = PolicySchedulerClient<Channel>;
-
-const UNKNOWN: u8 = 0;
-const SERVING: u8 = 1;
-const NOT_SERVING: u8 = 2;
 
 /// Why a replica cannot serve.
 enum ProbeFailure {
@@ -85,7 +81,8 @@ impl std::fmt::Display for ProbeFailure {
 struct PolicyReplica {
     url: String,
     client: Client,
-    state: AtomicU8,
+    /// Whether the last `Describe` round found the replica serving. False until `start` has.
+    is_serving: AtomicBool,
     /// The model `start` found. A later `Describe` that reports another one fails.
     model: OnceLock<String>,
     metadata: RwLock<Bytes>,
@@ -97,7 +94,7 @@ impl PolicyReplica {
         Self {
             url,
             client,
-            state: AtomicU8::new(UNKNOWN),
+            is_serving: AtomicBool::new(false),
             model: OnceLock::new(),
             metadata: RwLock::new(Bytes::new()),
             closed: CancellationToken::new(),
@@ -122,13 +119,10 @@ impl PolicyReplica {
         Ok(Self::new(endpoint.as_str().to_string(), client))
     }
 
+    /// Records what a health round found, and logs it when the round before found otherwise.
     fn observed(&self, failure: Option<&ProbeFailure>) {
-        let state = if failure.is_none() {
-            SERVING
-        } else {
-            NOT_SERVING
-        };
-        if self.state.swap(state, Ordering::Relaxed) == state {
+        let is_serving = failure.is_none();
+        if self.is_serving.swap(is_serving, Ordering::Relaxed) == is_serving {
             return;
         }
         match failure {
@@ -139,7 +133,9 @@ impl PolicyReplica {
         }
     }
 
-    async fn describe(&self) -> Result<PolicyInfo, ProbeFailure> {
+    /// One `Describe` round, at start and in every health round. Caches the metadata of a
+    /// replica that serves, and returns the model it reports.
+    async fn describe(&self) -> Result<String, ProbeFailure> {
         let mut client = self.client.clone();
         let describe = client.describe(DescribeRequest {});
         let info = match tokio::time::timeout(PROBE_TIMEOUT, describe).await {
@@ -161,25 +157,23 @@ impl PolicyReplica {
                 actual: info.model,
             });
         }
-        Ok(info)
+        let replaced = std::mem::replace(&mut *self.metadata.write(), info.metadata);
+        // Freed here, after the guard: every session open reads this lock.
+        drop(replaced);
+        Ok(info.model)
     }
 
-    /// One `Describe` round, at start and in every health round. Records whether the replica
-    /// serves and, when it does, what the answer carries, and returns the model it reports.
-    async fn check(&self) -> Result<String, DynamoError> {
-        match self.describe().await {
-            Ok(info) => {
-                let replaced = std::mem::replace(&mut *self.metadata.write(), info.metadata);
-                // Freed here, after the guard: every session open reads this lock.
-                drop(replaced);
-                self.observed(None);
-                Ok(info.model)
-            }
-            Err(failure) => {
-                self.observed(Some(&failure));
-                Err(cannot_connect(format!("{}: {failure}", self.url)))
-            }
-        }
+    fn not_serving(&self, failure: ProbeFailure) -> DynamoError {
+        cannot_connect(format!("{}: {failure}", self.url))
+    }
+
+    /// One health round of a replica that has started.
+    async fn check(&self) -> Result<(), DynamoError> {
+        let described = self.describe().await;
+        self.observed(described.as_ref().err());
+        described
+            .map(drop)
+            .map_err(|failure| self.not_serving(failure))
     }
 }
 
@@ -211,10 +205,14 @@ where
 #[async_trait::async_trait]
 impl ActionEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-        let model = self.check().await?;
-        // The host builds a new replica for every probe, so this runs once. A second call
-        // finds the same model pinned, or `check` has failed.
+        // Not through `observed`: the host logs what each probe finds, and builds a new
+        // replica for the next one.
+        let described = self.describe().await;
+        let model = described.map_err(|failure| self.not_serving(failure))?;
+        // One replica per probe, so this runs once. A second call finds the same model
+        // pinned, or `describe` has failed.
         let _ = self.model.set(model.clone());
+        self.is_serving.store(true, Ordering::Relaxed);
         Ok(EngineConfig {
             model,
             ..Default::default()
@@ -222,7 +220,7 @@ impl ActionEngine for PolicyReplica {
     }
 
     async fn engine_lost(&self) -> DynamoError {
-        lost_after(|| async { self.check().await.map(drop) }).await
+        lost_after(|| self.check()).await
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -242,8 +240,9 @@ impl ActionEngine for PolicyReplica {
         // frame, which the router does not read. Refuse it with the error type the router
         // inhibits a worker for: it then sends this replica no session for its inhibition
         // period, whatever the next round finds. The refused session is not moved to another
-        // replica: its client is disconnected and opens a new one.
-        if self.state.load(Ordering::Relaxed) == NOT_SERVING {
+        // replica: its client is disconnected and opens a new one. A replica that has not
+        // started has no metadata to send, and refuses too.
+        if !self.is_serving.load(Ordering::Relaxed) {
             return Err(cannot_connect(format!("{}: not serving", self.url)));
         }
         let context = frames.context();

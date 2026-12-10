@@ -9,7 +9,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Endpoint;
 use tonic::{Request, Response, Status};
 use wire::{
-    Observation, Prediction,
+    Observation, PolicyInfo, Prediction,
     policy_scheduler_server::{PolicyScheduler, PolicySchedulerServer},
 };
 
@@ -286,16 +286,19 @@ async fn health_check_detects_down_or_model_change() {
 }
 
 #[tokio::test]
-async fn a_replica_known_not_to_serve_refuses_new_sessions() {
+async fn a_replica_that_is_not_serving_refuses_new_sessions() {
     use dynamo_backend_common::error::{BackendError, ErrorType};
 
     let server = spawn_server(b"a", 1).await;
-    let replica = started_replica(&server).await;
+    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
     let open = || {
         replica.generate(Context::new(RequestStream::new(Box::pin(
             futures::stream::iter([ActionFrame::binary(vec![0x80])]),
         ))))
     };
+    // Before `start`, the replica has no metadata to open a session with.
+    assert!(open().await.is_err());
+    replica.start(1).await.unwrap();
     assert!(open().await.is_ok());
 
     // One failed health round is enough, although the replica is withdrawn only after three:
