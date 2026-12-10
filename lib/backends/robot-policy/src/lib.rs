@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
@@ -25,6 +25,7 @@ use dynamo_runtime::{
 };
 use futures::StreamExt;
 use openpi::PolicyRequest;
+use parking_lot::RwLock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
@@ -88,7 +89,8 @@ struct PolicyReplica {
     url: String,
     client: Client,
     state: AtomicU8,
-    model: RwLock<Option<String>>,
+    /// The model `start` found. A later `Describe` that reports another one fails.
+    model: OnceLock<String>,
     metadata: RwLock<Bytes>,
     estimated_finish_ms: Arc<AtomicU64>,
     closed: CancellationToken,
@@ -100,7 +102,7 @@ impl PolicyReplica {
             url,
             client,
             state: AtomicU8::new(UNKNOWN),
-            model: RwLock::new(None),
+            model: OnceLock::new(),
             metadata: RwLock::new(Bytes::new()),
             estimated_finish_ms: Arc::new(AtomicU64::new(0)),
             closed: CancellationToken::new(),
@@ -159,11 +161,11 @@ impl PolicyReplica {
         if info.max_batch == 0 {
             return Err(ProbeFailure::NoBatch);
         }
-        if let Some(expected) = self.model.read().unwrap().as_deref()
-            && info.model != expected
+        if let Some(expected) = self.model.get()
+            && info.model != *expected
         {
             return Err(ProbeFailure::OtherModel {
-                expected: expected.to_string(),
+                expected: expected.clone(),
                 actual: info.model,
             });
         }
@@ -181,8 +183,7 @@ impl PolicyReplica {
             Ok(info) => {
                 self.estimated_finish_ms
                     .store(info.estimated_finish_ms, Ordering::Relaxed);
-                let replaced =
-                    std::mem::replace(&mut *self.metadata.write().unwrap(), info.metadata);
+                let replaced = std::mem::replace(&mut *self.metadata.write(), info.metadata);
                 // Freed here, after the guard: every session open reads this lock.
                 drop(replaced);
                 self.observed(None);
@@ -225,7 +226,9 @@ where
 impl ActionEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
         let model = self.check().await?;
-        *self.model.write().unwrap() = Some(model.clone());
+        // The host builds a new replica for every probe, so this runs once. A second call
+        // finds the same model pinned, or `check` has failed.
+        let _ = self.model.set(model.clone());
         Ok(EngineConfig {
             model,
             ..Default::default()
@@ -256,7 +259,7 @@ impl ActionEngine for PolicyReplica {
             return Err(cannot_connect(format!("{}: not serving", self.url)));
         }
         let client = self.client.clone();
-        let metadata = self.metadata.read().unwrap().clone();
+        let metadata = self.metadata.read().clone();
         let closed = self.closed.clone();
         let context = frames.context();
         let stop = context.clone();

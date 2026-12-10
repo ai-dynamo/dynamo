@@ -3810,6 +3810,7 @@ dependencies = [
  "dynamo-runtime",
  "futures",
  "hyper-util",
+ "parking_lot",
  "prost 0.13.5",
  "rmp",
  "rmp-serde",

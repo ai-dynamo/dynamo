@@ -3155,6 +3155,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-runtime",
  "futures",
+ "parking_lot",
  "prost 0.13.5",
  "rmp",
  "rmp-serde",
