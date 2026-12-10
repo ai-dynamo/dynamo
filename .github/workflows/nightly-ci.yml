@@ -282,7 +282,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.create-fresh-builder.outputs.builder_name }}
       inline_compliance: true
@@ -493,7 +493,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       make_efa: true
       builder_name: ${{ needs.create-fresh-builder.outputs.builder_name }}
@@ -571,7 +571,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ format('{0}-nightly', needs.vllm-build.outputs.target_tag_plain) }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       copy_timeout_minutes: 20
     secrets: inherit
 
@@ -1110,7 +1110,7 @@ jobs:
       test_type: ${{ format('vLLM Sidecar {0}-GPU E2E Test', matrix.gpu_count) }}
       amd_runner_labels: ${{ format('["gpu-{0}","amd64","runner-version-v1","gpu-generic","us-west-2"]', matrix.gpu_count) }}
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]'
       run_sanity_check: false
       gpu_test_markers: ${{ format('sidecar and vllm and gpu_{0}', matrix.gpu_count) }}
@@ -1186,7 +1186,7 @@ jobs:
       test_type: Test
       amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       enable_coverage: true
       run_cpu_only_tests: true
@@ -1219,7 +1219,7 @@ jobs:
       test_type: 2-GPU Test
       amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       enable_coverage: true
       run_sanity_check: false
@@ -1242,7 +1242,7 @@ jobs:
       test_type: 4-GPU Test
       amd_runner_labels: '["gpu-4","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       enable_coverage: true
       run_sanity_check: false
@@ -1267,7 +1267,7 @@ jobs:
       # 2x 80 GiB H100 lane; runs vllm single- and dual-GPU tests, incl. h100-only cases.
       amd_runner: aws-dev-02-tester-amd-gpu-v2
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]'
       enable_coverage: true
       run_sanity_check: false
