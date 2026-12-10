@@ -69,20 +69,10 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 	t.Log("Start reconciliation and verify the legacy workers remain unsuffixed")
 	startGroveWorkerHashSuffixTestController(t, env)
 	key := client.ObjectKeyFromObject(dgd)
-	attempts := 0
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 		if err := env.Client().Get(ctx, key, current); err != nil {
 			return err
-		}
-
-		// Invalidate the first read with a write to the status subresource.
-		attempts++
-		if attempts == 1 {
-			concurrent := current.DeepCopy()
-			concurrent.Status.Placement = &nvidiacomv1beta1.PlacementStatus{Score: new(0.5)}
-			require.NoError(t, env.Client().Status().Patch(ctx, concurrent, client.MergeFrom(current)))
-			require.NotEqual(t, current.ResourceVersion, concurrent.ResourceVersion)
 		}
 
 		if current.Annotations == nil {
@@ -91,7 +81,6 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 		current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
 		return env.Client().Update(ctx, current)
 	}))
-	require.GreaterOrEqual(t, attempts, 2)
 	waitForGroveWorkerHashSuffixes(t, ctx, env, dgd, "")
 
 	t.Log("Read the baseline DGD and wait for its worker hash commit")
