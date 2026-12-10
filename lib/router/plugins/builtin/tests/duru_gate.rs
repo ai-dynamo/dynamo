@@ -163,6 +163,7 @@ async fn underserved_root_is_admitted_before_heavy_root() {
     let (scheduler, cancel) = scheduler_with_duru(
         10,
         r#"
+    alpha: null
     thunderagent:
       buffer_per_program: 0
       pause_threshold: 0.95
@@ -269,12 +270,11 @@ async fn capacity_backfill_admits_smaller_fitting_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn alpha_admission_exception_forces_underserved_waiter() {
+async fn default_alpha_forces_underserved_waiter() {
     // 10 blocks * 64 tokens = 640 token capacity, alpha = 1.0.
     let (scheduler, cancel) = scheduler_with_duru(
         10,
         r#"
-    alpha: 1.0
     thunderagent:
       buffer_per_program: 0"#,
     );

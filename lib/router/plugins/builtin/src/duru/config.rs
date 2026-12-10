@@ -52,7 +52,7 @@ pub struct DuruConfig {
 impl Default for DuruConfig {
     fn default() -> Self {
         Self {
-            alpha: None,
+            alpha: Some(1.0),
             calibration_path: None,
             prefill_budget: 512,
             capacity_override: None,
@@ -132,6 +132,8 @@ mod tests {
     #[test]
     fn validates_default_and_rejects_bad_alpha() {
         assert!(DuruConfig::default().validate().is_ok());
+        let disabled: DuruConfig = serde_json::from_str(r#"{"alpha":null}"#).unwrap();
+        assert_eq!(disabled.alpha, None);
 
         let bad_alpha = DuruConfig {
             alpha: Some(0.0),
