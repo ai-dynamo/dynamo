@@ -1,8 +1,10 @@
 # E2E Tool-Calling Qualification
 
-This package is Dynamo's public correctness boundary for bounded tool-calling
-qualification. An external harness deploys a model endpoint; this package
-selects tests, runs them, validates coverage, and emits one normalized result.
+This package runs bounded tool-calling qualification against an existing
+OpenAI-compatible Dynamo endpoint. It selects tests, runs them, validates
+coverage, and emits a normalized result. An agent can run the verifier directly
+from this checkout using the deployment's URL, served model ID, and request
+settings.
 
 ```mermaid
 flowchart LR
@@ -12,9 +14,8 @@ flowchart LR
     V --> S{Suite}
     S --> C[Custom]
     S --> B[BFCL]
-    S --> T[tau2]
-    C & B & T -. requests .-> E
-    C & B & T --> R[suite-result.json]
+    C & B -. requests .-> E
+    C & B --> R[suite-result.json]
     R --> H
 ```
 
@@ -24,6 +25,47 @@ The ownership split is deliberate:
   `suite-result.json` contract.
 - The external harness owns image resolution, Kubernetes deployment, endpoint
   readiness, artifact retention, dashboards, cleanup, and notifications.
+
+## Standalone client setup
+
+Use Python 3.11 or newer and run the commands from the repository root. The
+verifier is maintained in [PR #13363](https://github.com/ai-dynamo/dynamo/pull/13363)
+on `ibhosale/e2e-verifier`. Create a separate client checkout from that branch.
+
+```bash
+git clone --single-branch --branch ibhosale/e2e-verifier \
+  https://github.com/ai-dynamo/dynamo.git dynamo-e2e-verifier
+cd dynamo-e2e-verifier
+python3 -m venv .venv-e2e
+source .venv-e2e/bin/activate
+python3 -m pip install -r benchmarks/tool_calling/requirements.txt
+git rev-parse HEAD
+```
+
+Keep the virtual environment active for the commands below. Record this test
+commit separately from the deployed Dynamo and parser commits.
+
+## Agent workflow for an existing deployment
+
+Give the testing agent the following inputs from the running deployment.
+
+- The OpenAI-compatible base URL, including `/v1`.
+- The exact served model ID, which can be checked with `GET /v1/models`.
+- The runtime label, such as `dynamo-vllm`, `dynamo-sglang`, or a sidecar variant.
+- The checkpoint/template revision, supported thinking controls, and any declared
+  capabilities such as `vision`.
+- The deployed Dynamo/parser versions and launch flags identifying the candidate.
+
+The endpoint determines which implementation is tested. `--runtime` labels the
+report. Automatic test-profile selection uses `--model`. Inspect that selection
+when the server exposes a custom alias or a new model family.
+
+The agent should first resolve a dry-run, check the selected profile and request
+settings, execute Custom, then run BFCL when its container prerequisites are
+available. Use a fresh output directory for each dry-run, live run, and comparison
+endpoint. Report execution status, behavioral verdict, coverage, failure
+categories, and paths to the detailed evidence. The commands are in
+[Run the verifier](#run-the-verifier).
 
 ## Qualification profile
 
@@ -35,10 +77,11 @@ benchmark scores.
 |---|---:|---:|
 | Custom | 72 generic cases in streaming and nonstreaming modes, plus matching model-specific cases or a complete model profile | 10–12 min |
 | BFCL | 50 BFCL v3 cases across 8 categories | 3–5 min |
-| tau2 | 9 tasks: 3 each from airline, retail, and telecom | 10–12 min |
 
 The exact selections, budgets, concurrency, and evaluator image digests live in
-`e2e_verifier/profiles.json`.
+[`e2e_verifier/profiles.json`](e2e_verifier/profiles.json). Target durations are
+planning estimates. The observed duration depends on model reasoning, endpoint
+load, and request timeouts.
 
 ## Custom flow
 
@@ -47,15 +90,6 @@ including tool choice, schemas, parallel calls, streaming finish reasons,
 reasoning separation, parser-marker leakage, truncation, history, and
 multi-turn tool execution. Targeted allowed-tools regressions also exercise
 the Responses API, including its native unary and SSE completion/error states.
-
-Install the lightweight Custom client dependencies in the evaluator's Python
-environment before invoking a new test bundle:
-
-```bash
-python3 -m pip install -r benchmarks/tool_calling/requirements.txt
-```
-
-These dependencies are also declared in the benchmark and CPU-test dependencies.
 
 The shared regression definitions in `custom/regression_cases.py` add eleven
 generic cases, five distinct family cases, and eight vision cases selected by
@@ -139,8 +173,7 @@ deployed parser promises that representation. Until that policy is settled,
 rejecting delimiter-admitting schemas can be a safe implementation choice.
 
 Five additional cases in `custom/guided_output_cases.py` cover
-[dynamo #18527](https://github.com/ai-dynamo/dynamo/issues/18527), tracked by
-[DGH-2516](https://linear.app/nvidia/issue/DGH-2516/bug-top-level-guided-json-output-lands-in-reasoning-content-with-force),
+[dynamo #18527](https://github.com/ai-dynamo/dynamo/issues/18527)
 and the proposed fix in [#18718](https://github.com/ai-dynamo/dynamo/pull/18718).
 They exercise top-level `guided_json`, `guided_choice`, `guided_regex`,
 `guided_grammar`, and one equivalent `response_format` control. Together with
@@ -235,25 +268,36 @@ flowchart LR
 
 Applicability and provenance are separate:
 
-- **Generic** cases run for every model.
+- **Generic** cases form the baseline for profiles that use the shared selection.
 - **Model-specific** cases run only for the resolved model profile. Kimi K2
   currently adds two multi-turn cases.
 - **Complete profiles** replace the generic selection when a model's protocol
-  requires a different contract. Muse Glimmer runs 61 declarative cases in
-  streaming and nonstreaming modes, uses always-on reasoning, and sends no
-  thinking-control kwargs.
+  requires a different contract. Muse Glimmer starts with 61 declarative cases
+  and adds eleven common and three Muse regressions, for 75 cases and 150 records.
+  It uses always-on reasoning and sends no thinking-control kwargs.
 - A `customer_` prefix identifies a customer regression. A customer case can
   be generic or model-specific.
 
-Model-specific request fields such as thinking controls are supplied through
-`--request-contract-json` and merged by `custom_runner.py`. They do not require
-copies of the generic cases.
+The `enabled` and `disabled` objects in `--request-contract-json` are merged into
+each applicable case's `chat_template_kwargs` by `custom_runner.py`. Unspecified
+keys and the case's reasoning expectations are retained. Use the control names
+and values supported by the deployed checkpoint's template.
+
+Unknown model names resolve to `generic`, including Nemotron 4 at this revision.
+The generic profile includes thinking-on/off controls and assertions that
+thinking-off cases contain no reasoning. An always-on model needs a matching
+profile and reasoning expectations before its score can qualify the deployment.
+Empty request-contract objects retain the original controls. Register model
+names and aliases in [`custom/model_profiles.py`](custom/model_profiles.py),
+then update the case definitions and qualification selection as needed.
 
 ## BFCL flow
 
 BFCL uses the NeMo Evaluator `26.03` image pinned by OCI digest. The image runs
-as short-lived Docker containers on the verifier host, not in the model's
-Kubernetes pod.
+as short-lived Docker containers on the verifier host. This suite requires a
+Linux Docker host with a running daemon, host networking, and pull access to the
+image specified in `e2e_verifier/profiles.json`. Preflight checks the image's
+installed dataset and fixed case IDs before generation.
 
 ```mermaid
 flowchart LR
@@ -277,40 +321,110 @@ The observer preserves the evaluator's requests and exceptions. A generation
 error still prevents evaluation and yields no numeric score. Captured responses
 are public API output, not pre-parser backend generations.
 
-## tau2 flow
-
-```mermaid
-flowchart LR
-    P[9 fixed tasks] --> E[Pinned tau2 evaluator]
-    U[Fixed user simulator] --> E
-    E --> M[Dynamo endpoint]
-    E --> R[Rewards and coverage]
-```
-
-tau2 requires `TAU2_SIMULATOR_MODEL`, `TAU2_SIMULATOR_BASE_URL`, and
-`TAU2_SIMULATOR_API_KEY`.
-
 ## Run the verifier
 
-The model endpoint must already be running.
+Use the existing deployment's values. The example below describes a Gemma 4
+endpoint configured to accept `chat_template_kwargs.thinking`.
 
 ```bash
+export E2E_BASE_URL=http://127.0.0.1:8000/v1
+export E2E_MODEL=google/gemma-4-31B-it
+export E2E_RUNTIME=dynamo-vllm
+export E2E_REQUEST_CONTRACT='{"enabled":{"thinking":true},"disabled":{"thinking":false}}'
+```
+
+Begin with a Custom dry-run to resolve the selection and planned command.
+
+```bash
+E2E_PLAN_DIR="$(mktemp -d /tmp/dynamo-e2e-plan.XXXXXX)"
 python3 -m benchmarks.tool_calling.e2e_verifier \
   --suite custom \
   --profile qualification \
-  --base-url http://127.0.0.1:8000/v1 \
-  --model google/gemma-4-31B-it \
-  --runtime dynamo-vllm \
-  --request-contract-json '{"enabled":{"thinking":true},"disabled":{"thinking":false}}' \
-  --output-dir /tmp/dynamo-e2e/custom
+  --base-url "$E2E_BASE_URL" \
+  --model "$E2E_MODEL" \
+  --runtime "$E2E_RUNTIME" \
+  --request-contract-json "$E2E_REQUEST_CONTRACT" \
+  --output-dir "$E2E_PLAN_DIR" \
+  --dry-run
 ```
 
-Use `--dry-run` to resolve selections and commands without sending model
-requests.
+Inspect `custom-case-ids.json` and `suite-result.json` in that directory. Confirm
+the resolved case profile, case IDs, record count, modes, and planned request
+controls. A dry-run produces `execution_status: planned` and
+`verdict: inconclusive`. It resolves commands and selections without sending
+requests to the model or starting evaluator containers.
+
+Use a fresh output directory when executing Custom against the same endpoint.
+
+```bash
+E2E_CUSTOM_DIR="$(mktemp -d /tmp/dynamo-e2e-custom.XXXXXX)"
+python3 -m benchmarks.tool_calling.e2e_verifier \
+  --suite custom \
+  --profile qualification \
+  --base-url "$E2E_BASE_URL" \
+  --model "$E2E_MODEL" \
+  --runtime "$E2E_RUNTIME" \
+  --request-contract-json "$E2E_REQUEST_CONTRACT" \
+  --output-dir "$E2E_CUSTOM_DIR"
+```
+
+The separate BFCL run below uses Docker and its own output directory.
+
+```bash
+E2E_BFCL_DIR="$(mktemp -d /tmp/dynamo-e2e-bfcl.XXXXXX)"
+python3 -m benchmarks.tool_calling.e2e_verifier \
+  --suite bfcl \
+  --profile qualification \
+  --base-url "$E2E_BASE_URL" \
+  --model "$E2E_MODEL" \
+  --runtime "$E2E_RUNTIME" \
+  --output-dir "$E2E_BFCL_DIR"
+```
+
+To compare native and Dynamo serving, repeat the run with each endpoint's URL,
+served model ID, and runtime label, retaining the same supported test profile and
+request controls. Record the exact deployment versions with each result.
+
+### Inspect results
+
+| Artifact | Location relative to the suite output directory |
+|---|---|
+| Normalized execution status, verdict, coverage, and summary | `suite-result.json` |
+| Exact Custom selection | `custom-case-ids.json` |
+| Custom HTML report | `site/models/qualification/index.html` |
+| Detailed Custom summary and per-record results | `site/models/qualification/artifacts/` |
+| Custom raw runs | `raw-runs/` |
+| BFCL request/response traces | `bfcl-http-trace.jsonl` |
+
+Exit code `0` means execution completed or a dry-run was planned. A completed
+Custom run can still have `verdict: fail`. Exit code `2` reports execution or
+setup errors. Early setup errors can occur before a result file is written.
+A Custom compatibility gate should require both completed execution and a
+passing verdict.
+
+```bash
+python3 - "$E2E_CUSTOM_DIR/suite-result.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+print(json.dumps({key: result.get(key) for key in
+                  ("execution_status", "verdict", "coverage", "summary")}, indent=2))
+passed = result["execution_status"] == "complete" and result["verdict"] == "pass"
+sys.exit(0 if passed else 1)
+PY
+```
+
+Review model-quality misses in `summary.failure_categories.model_quality`
+alongside the Custom compatibility verdict and `dynamo_api` failures.
+BFCL reports its score with an inconclusive verdict until
+a caller defines a threshold.
 
 ## Result contract
 
-Every invocation writes `suite-result.json`.
+Suite execution and dry-runs write `suite-result.json` after resolving a valid
+profile. Check the process exit status and result-file presence for setup errors.
 
 ```mermaid
 flowchart LR
@@ -318,14 +432,14 @@ flowchart LR
     C -->|no| I[incomplete or error]
     I --> N[verdict: inconclusive]
     C -->|yes| V[Behavior result]
-    V --> P[Custom: pass or fail]
-    V --> S[BFCL/tau2: score]
+    V --> P[Custom verdict]
+    V --> S[BFCL: score]
 ```
 
 - `execution_status` reports whether the expected matrix executed and produced
   valid artifacts.
-- `verdict` reports behavioral interpretation. Custom has pass/fail assertions;
-  BFCL and tau2 currently report scores with `verdict=inconclusive` because the
+- `verdict` reports behavioral interpretation. Custom reports a compatibility
+  verdict. BFCL currently reports scores with `verdict=inconclusive` because the
   qualification profile defines no pass threshold.
 - `coverage` records the resolved selection and counts.
 - `provenance` records profile hashes, selection hashes, and evaluator images.
@@ -352,16 +466,21 @@ flowchart LR
 2. Add universal cases to `generic_cases`, additive profile cases to
    `model_specific_cases`, or register a declarative replacement under
    `complete_case_profiles` in `profiles.json`.
-3. Add a `customer_` prefix when preserving a customer regression.
-4. Register any new error kind in `ERROR_KIND_SUBCATEGORIES` and in the
+3. Register new model families and served-name aliases in
+   `custom/model_profiles.py`. Match their template controls and reasoning
+   expectations in the case definitions.
+4. Add a `customer_` prefix when preserving a customer regression.
+5. Register any new error kind in `ERROR_KIND_SUBCATEGORIES` and in the
    owning `*_ERROR_KINDS` set, so it classifies instead of landing in
    `unclassified.unknown_kind`.
-5. Update the focused tests and verify the exact selection and record counts.
+6. Update the focused tests and verify the exact selection and record counts.
 
-Run the focused unit tests with:
+For contributors editing the verifier, install pytest in the client environment
+and run the focused CPU tests.
 
 ```bash
-pytest -q \
+python3 -m pip install pytest
+python3 -m pytest -q \
   benchmarks/tool_calling/custom/tests/test_probe_reliability.py \
   benchmarks/tool_calling/e2e_verifier/test_cli.py
 ```
