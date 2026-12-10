@@ -164,10 +164,6 @@ impl PolicyReplica {
         Ok(info)
     }
 
-    fn unserved(&self, failure: &ProbeFailure) -> DynamoError {
-        cannot_connect(format!("{}: {failure}", self.url))
-    }
-
     /// One `Describe` round, at start and in every health round. Records whether the replica
     /// serves and, when it does, what the answer carries, and returns the model it reports.
     async fn check(&self) -> Result<String, DynamoError> {
@@ -181,7 +177,7 @@ impl PolicyReplica {
             }
             Err(failure) => {
                 self.observed(Some(&failure));
-                Err(self.unserved(&failure))
+                Err(cannot_connect(format!("{}: {failure}", self.url)))
             }
         }
     }
