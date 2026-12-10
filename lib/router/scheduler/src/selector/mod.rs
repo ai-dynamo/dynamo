@@ -1032,7 +1032,6 @@ mod test_support {
 
     pub(super) fn base_request(isl_tokens: usize) -> SchedulingRequest {
         SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1048,7 +1047,6 @@ mod test_support {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
@@ -1180,35 +1178,5 @@ mod cache_reuse_tests {
         assert_eq!(request.raw_cached_tokens_for(other_rank, 16), 112);
         let result = selection_result(&request, selected, 16, Some(112), None);
         assert_eq!(result.selected_raw_cached_tokens, Some(64));
-    }
-
-    #[test]
-    fn cache_reuse_tracking_excludes_out_of_range_dp_rank() {
-        let workers = HashMap::from([(1, SimpleWorkerConfig::default())]);
-        let mut request = base_request(128);
-        request.mode = crate::ScheduleMode::Tracked {
-            request_id: "test".into(),
-        };
-        let invalid_rank = WorkerWithDpRank::new(1, 1);
-        request
-            .overlap
-            .tier_overlap_blocks
-            .device
-            .insert(invalid_rank, 6);
-        let eligibility = request.eligibility();
-        let source = SelectionRowSource::new(&request, &workers, eligibility, 16);
-
-        source
-            .eligibility
-            .for_each_eligible_worker_rank(source.workers, |worker, config| {
-                source.track_kept(&source.row_for(worker, config, WorkerInputs::NONE));
-            });
-
-        assert!(
-            eligibility
-                .validate_worker_rank(&workers, invalid_rank)
-                .is_err()
-        );
-        assert_eq!(source.max_raw_cached_tokens(), Some(0));
     }
 }

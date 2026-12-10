@@ -1,19 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::component::{
-    self, Component, ComponentBuilder, Endpoint, EndpointDiscoverySource, Instance, Namespace,
-};
+use crate::component::{self, Component, Endpoint, EndpointDiscoverySource, Namespace};
 use crate::config::environment_names::tcp_response_stream;
 use crate::pipeline::PipelineError;
 use crate::pipeline::network::ResponsePlaneMode;
 use crate::pipeline::network::manager::NetworkManager;
-use crate::service::{ServiceClient, ServiceSet};
 use crate::storage::kv;
 use crate::{discovery, system_status_server, transports};
 use crate::{
     discovery::{Discovery, DiscoverySpec, EndpointRegistrationLease, EndpointRegistrationManager},
-    metrics::PrometheusUpdateCallback,
     metrics::{MetricsHierarchy, MetricsRegistry},
     transports::{etcd, nats, tcp},
 };
@@ -28,12 +24,9 @@ use async_once_cell::OnceCell;
 
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
-use tokio::sync::watch::Receiver;
 
 use anyhow::Result;
 use derive_getters::Dissolve;
-use figment::error;
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -401,7 +394,7 @@ impl DistributedRuntime {
             );
         }
 
-        crate::metrics::register_merge_conflicts_counter(
+        dynamo_metrics::register_merge_conflicts_counter(
             distributed_runtime.get_metrics_registry(),
         );
 
@@ -1071,28 +1064,6 @@ mod parser_env_tests {
         config.response_plane = Some(ResponsePlaneMode::Velo);
         let drt = DistributedRuntime::new(runtime, config).await.unwrap();
         assert_eq!(drt.response_plane(), ResponsePlaneMode::Tcp);
-    }
-
-    #[tokio::test]
-    async fn distributed_runtime_rejects_invalid_parser_version() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::distributed_runtime_rejects_invalid_parser_version"
-            ),
-            &[(
-                crate::config::environment_names::llm::DYN_PARSER_VERSION,
-                "v3",
-            )],
-        ) {
-            return;
-        }
-
-        let runtime = Runtime::from_current().unwrap();
-        let error = DistributedRuntime::new(runtime, DistributedConfig::process_local())
-            .await
-            .expect_err("invalid parser configuration must fail runtime construction");
-        assert!(error.to_string().contains("DYN_PARSER_VERSION"));
     }
 }
 

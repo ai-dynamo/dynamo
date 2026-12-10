@@ -10,6 +10,7 @@ from dynamo.planner.core.types import (
     TrafficObservation,
 )
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.monitoring.traffic_metrics import Metrics
 from dynamo.planner.plugins.builtins.observe import (
     EnvironmentObservePlugin,
     ObserveStageRequest,
@@ -36,6 +37,9 @@ class _FakeEnvironment:
 
     def deployment_state(self) -> DeploymentState:
         return self.state
+
+    def metrics_state(self) -> Metrics:
+        return Metrics()
 
     async def collect_traffic(self):
         self.full_traffic_calls += 1

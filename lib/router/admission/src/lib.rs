@@ -39,4 +39,5 @@ pub use profile::{
 pub use queue::{
     BlockReason, DispatchCharge, LaneCheck, PolicyQueue, PolicyQueueEntry, PolicyQueueStats,
     QueueLane, QueueLimitKind, QueueMetadata, QueueRejection, QueueSnapshot, RecheckScope,
+    SharedQueueStats,
 };

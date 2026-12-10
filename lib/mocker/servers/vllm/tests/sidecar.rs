@@ -4,16 +4,16 @@
 use tonic_health_v14 as tonic_health;
 use tonic_v14 as tonic;
 
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{
     DisaggregationMode, FinishReason, GenerateContext, LLMEngine, MultimodalData, OutputOptions,
     PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::MockerConfig;
-use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_vllm::proto::control_server::ControlServer;
+use dynamo_vllm::proto::inference_server::InferenceServer;
+use dynamo_vllm::{GrpcEndpoint, GrpcTransportConfig, VllmEngine, VllmEngineOptions};
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::VllmSidecarEngine;
-use dynamo_vllm_sidecar::proto::control_server::ControlServer;
-use dynamo_vllm_sidecar::proto::inference_server::InferenceServer;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -104,26 +104,17 @@ fn fast_engine_args() -> MockerConfig {
     .unwrap()
 }
 
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> VllmSidecarEngine {
-    let mut argv = vec![
-        "dynamo-vllm-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--grpc-connections".to_string(),
-        "1".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-    ];
-    if mode != DisaggregationMode::Aggregated {
-        argv.extend(["--disaggregation-mode".to_string(), mode.to_string()]);
-    }
-    tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
-        .await
-        .unwrap()
-        .unwrap()
-        .0
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> VllmEngine {
+    let mut options =
+        VllmEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
+    options.transport = GrpcTransportConfig {
+        connections: std::num::NonZeroUsize::new(1).unwrap(),
+        startup_deadline: std::time::Duration::from_secs(5),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    options.worker.disaggregation_mode = mode;
+    VllmEngine::connect(options).await.unwrap().0
 }
 
 fn request(max_tokens: u32) -> PreprocessedRequest {
@@ -149,7 +140,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &VllmSidecarEngine,
+    engine: &VllmEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     let context = dynamo_backend_common::testing::mock_context();
@@ -275,5 +266,62 @@ async fn sidecar_relays_stored_and_evicted_blocks() {
     let server = RunningServer::start(ServerMode::Aggregated, args, false).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
     engine.start(0).await.unwrap();
-    common::check_kv_events(&engine, block_size).await;
+    common::check_kv_events(&engine, block_size, true).await;
+    engine.cleanup().await.unwrap();
+}
+
+#[path = "../../tests/common/parity.rs"]
+mod parity;
+
+#[tokio::test]
+#[ignore = "needs a live vLLM engine; run lib/mocker/servers/parity/run.py"]
+async fn parity_with_live_engine() {
+    let live = parity::LiveEngine::from_env();
+    let engine = sidecar(&live.endpoint, DisaggregationMode::Aggregated).await;
+    let config = engine.start(0).await.unwrap();
+    let args = MockerConfig::from_value(parity::mocker_engine_args("vllm", &config)).unwrap();
+    let llm = config.llm.clone().unwrap();
+    let block_size = llm.kv_cache_block_size.unwrap();
+    let server = RunningServer::start(ServerMode::Aggregated, args.clone(), false).await;
+    let mocker = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
+    let mocker_config = mocker.start(0).await.unwrap();
+
+    assert_eq!(
+        parity::registration(&mocker_config),
+        parity::registration(&config)
+    );
+    parity::assert_same(
+        &parity::aggregated(
+            &parity::served(&config),
+            &engine,
+            llm.context_length.unwrap(),
+            block_size,
+        )
+        .await,
+        &parity::aggregated(
+            &parity::served(&mocker_config),
+            &mocker,
+            llm.context_length.unwrap(),
+            block_size,
+        )
+        .await,
+    );
+    for backend in [&engine, &mocker] {
+        common::check_kv_events(backend, block_size, false).await;
+    }
+
+    // The engine runs a KV connector, so the same process serves a prefill leg.
+    let prefill_server = RunningServer::start(ServerMode::Prefill, args, false).await;
+    let engine_prefill = sidecar(&live.endpoint, DisaggregationMode::Prefill).await;
+    let mocker_prefill = sidecar(&prefill_server.endpoint, DisaggregationMode::Prefill).await;
+    let engine_prefill_config = engine_prefill.start(1).await.unwrap();
+    let mocker_prefill_config = mocker_prefill.start(1).await.unwrap();
+    assert_eq!(
+        parity::prefill(&parity::served(&mocker_prefill_config), &mocker_prefill).await,
+        parity::prefill(&parity::served(&engine_prefill_config), &engine_prefill).await,
+    );
+    for backend in [&engine, &mocker, &engine_prefill, &mocker_prefill] {
+        backend.cleanup().await.unwrap();
+    }
+    live.assert_version(dynamo_vllm_mocker::ENGINE_VERSION);
 }

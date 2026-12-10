@@ -25,6 +25,7 @@ use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use xxhash_rust::xxh3;
 
 pub mod host;
 mod wire;
@@ -60,7 +61,7 @@ impl From<WorkerWithDpRank> for WorkerAffinityTarget {
 pub type AffinityTarget = WorkerAffinityTarget;
 
 pub const MAX_SESSION_AFFINITY_TTL_SECS: u64 = 31_536_000;
-pub const MAX_SESSION_AFFINITY_ENTRIES: usize = 65_536;
+pub const MAX_SESSION_AFFINITY_ENTRIES: usize = 131_072;
 pub const MAX_SESSION_AFFINITY_ID_BYTES: usize = 256;
 
 /// How often a full table may sweep for expired bindings between reaper runs.
@@ -135,6 +136,18 @@ pub enum ReplicaApplyOutcome {
     RejectedCapacity,
 }
 
+/// Local affinity key. Colliding hashes share a binding; the wire ID stays a string.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SessionKey(u64);
+
+impl SessionKey {
+    #[inline]
+    fn new(session_id: &str) -> Self {
+        Self(xxh3::xxh3_64(session_id.as_bytes()))
+    }
+}
+
 enum AffinityEntry {
     Initializing {
         revision: u64,
@@ -182,7 +195,7 @@ struct ManualClock {
 
 struct Inner {
     manual_now: Option<std::sync::Mutex<ManualClock>>,
-    entries: DashMap<String, AffinityEntry>,
+    entries: DashMap<SessionKey, AffinityEntry>,
     ttl: Duration,
     mode: SessionAffinityMode,
     max_entries: usize,
@@ -451,8 +464,9 @@ impl SessionAffinity {
         requested_target: Option<AffinityTarget>,
         allow_reclaim: bool,
     ) -> Result<AcquireStep, AffinityError> {
+        let key = SessionKey::new(session_id);
         let now = self.inner.now();
-        match self.inner.entries.entry(session_id.to_string()) {
+        match self.inner.entries.entry(key) {
             Entry::Vacant(entry) => {
                 if !self.inner.reserve_entry() {
                     // The sweep locks every shard, including the one this entry holds.
@@ -478,6 +492,7 @@ impl SessionAffinity {
                     AffinityInitialization {
                         coordinator: Arc::downgrade(&self.inner),
                         session_id: session_id.to_string(),
+                        key,
                         revision,
                         notify,
                         requested_target,
@@ -514,6 +529,7 @@ impl SessionAffinity {
                         AffinityInitialization {
                             coordinator: Arc::downgrade(&self.inner),
                             session_id: session_id.to_string(),
+                            key,
                             revision,
                             notify,
                             requested_target,
@@ -542,6 +558,7 @@ impl SessionAffinity {
                         lease: AffinityLease {
                             coordinator: Arc::downgrade(&self.inner),
                             session_id: session_id.to_string(),
+                            key,
                             revision: *revision,
                             version: *version,
                             active: true,
@@ -576,7 +593,9 @@ impl SessionAffinity {
         session_id: &str,
         target: AffinityTarget,
     ) -> Option<AffinityLease> {
-        let mut entry = self.inner.entries.get_mut(session_id)?;
+        self.validate_session_id(session_id).ok()?;
+        let key = SessionKey::new(session_id);
+        let mut entry = self.inner.entries.get_mut(&key)?;
         let AffinityEntry::Initializing { revision, notify } = entry.value() else {
             return None;
         };
@@ -596,6 +615,7 @@ impl SessionAffinity {
         let lease = AffinityLease {
             coordinator: Arc::downgrade(&self.inner),
             session_id: session_id.to_string(),
+            key,
             revision,
             version,
             active: true,
@@ -642,7 +662,7 @@ impl SessionAffinity {
         requested_target: Option<AffinityTarget>,
     ) -> Result<Option<AffinityTarget>, AffinityError> {
         self.validate_session_id(session_id)?;
-        let Some(entry) = self.inner.entries.get(session_id) else {
+        let Some(entry) = self.inner.entries.get(&SessionKey::new(session_id)) else {
             return Ok(None);
         };
         let AffinityEntry::Bound {
@@ -712,7 +732,7 @@ impl SessionAffinity {
     }
 
     pub fn expire_for_test(&self, session_id: &str) {
-        let Some(mut entry) = self.inner.entries.get_mut(session_id) else {
+        let Some(mut entry) = self.inner.entries.get_mut(&SessionKey::new(session_id)) else {
             panic!("session affinity entry missing");
         };
         let AffinityEntry::Bound {
@@ -733,7 +753,7 @@ impl SessionAffinity {
 
     /// Active leases on `session_id`; an unfinished initialization has none.
     pub fn lease_count(&self, session_id: &str) -> Option<usize> {
-        let entry = self.inner.entries.get(session_id)?;
+        let entry = self.inner.entries.get(&SessionKey::new(session_id))?;
         Some(match entry.value() {
             AffinityEntry::Initializing { .. } => 0,
             AffinityEntry::Bound { active_leases, .. } => *active_leases,
@@ -819,14 +839,15 @@ impl Inner {
         if session_id.len() > self.max_session_id_bytes {
             return ReplicaApplyOutcome::RejectedSessionId;
         }
+        let key = SessionKey::new(&session_id);
         self.observe_replica_sequence(version.sequence);
 
         let now = self.now();
-        match self.entries.entry(session_id) {
+        match self.entries.entry(key) {
             Entry::Vacant(entry) => {
                 if !self.reserve_entry() {
                     // The sweep locks every shard, including the one this entry holds.
-                    let session_id = entry.into_key();
+                    drop(entry);
                     if allow_reclaim && self.reclaim_expired_if_due(now) {
                         return self.apply_replica_update(session_id, target, version, false);
                     }
@@ -891,6 +912,7 @@ impl Inner {
 pub struct AffinityInitialization {
     coordinator: Weak<Inner>,
     session_id: String,
+    key: SessionKey,
     revision: u64,
     notify: Arc<Notify>,
     requested_target: Option<AffinityTarget>,
@@ -904,7 +926,7 @@ impl AffinityInitialization {
         let Some(inner) = self.coordinator.upgrade() else {
             return Err(AffinityError::Dropped);
         };
-        let Some(mut entry) = inner.entries.get_mut(&self.session_id) else {
+        let Some(mut entry) = inner.entries.get_mut(&self.key) else {
             return Err(AffinityError::InvalidArgument(
                 "session affinity initialization was cancelled".to_string(),
             ));
@@ -927,6 +949,7 @@ impl AffinityInitialization {
                 lease: AffinityLease {
                     coordinator: Arc::downgrade(&inner),
                     session_id: self.session_id.clone(),
+                    key: self.key,
                     revision: self.revision,
                     version: *version,
                     active: true,
@@ -960,6 +983,7 @@ impl AffinityInitialization {
         let lease = AffinityLease {
             coordinator: Arc::downgrade(&inner),
             session_id: self.session_id.clone(),
+            key: self.key,
             revision: self.revision,
             version,
             active: true,
@@ -977,7 +1001,7 @@ impl Drop for AffinityInitialization {
         let Some(inner) = self.coordinator.upgrade() else {
             return;
         };
-        let removed = inner.entries.remove_if_mut(&self.session_id, |_, entry| {
+        let removed = inner.entries.remove_if_mut(&self.key, |_, entry| {
             match entry {
                 AffinityEntry::Initializing { revision, .. } => *revision == self.revision,
                 AffinityEntry::Bound {
@@ -1006,6 +1030,7 @@ impl Drop for AffinityInitialization {
 pub struct AffinityLease {
     coordinator: Weak<Inner>,
     session_id: String,
+    key: SessionKey,
     revision: u64,
     version: AffinityVersion,
     active: bool,
@@ -1028,7 +1053,7 @@ impl AffinityLease {
         let Some(inner) = self.coordinator.upgrade() else {
             return false;
         };
-        let Some(mut entry) = inner.entries.get_mut(&self.session_id) else {
+        let Some(mut entry) = inner.entries.get_mut(&self.key) else {
             return false;
         };
         let AffinityEntry::Bound {
@@ -1071,7 +1096,7 @@ impl AffinityLease {
             return;
         };
         let (target, version) = {
-            let Some(mut entry) = inner.entries.get_mut(&self.session_id) else {
+            let Some(mut entry) = inner.entries.get_mut(&self.key) else {
                 return;
             };
             let AffinityEntry::Bound {
@@ -1107,7 +1132,7 @@ impl AffinityLease {
             self.active = false;
             return;
         };
-        let removed = inner.entries.remove_if(&self.session_id, |_, entry| {
+        let removed = inner.entries.remove_if(&self.key, |_, entry| {
             matches!(
                 entry,
                 AffinityEntry::Bound { revision, version, .. }
@@ -1221,6 +1246,84 @@ mod tests {
             AcquireStep::Held(Hold::Bound { .. }) => panic!("session is already bound"),
             AcquireStep::Wait(_) => panic!("session is being initialized"),
         }
+    }
+
+    #[test]
+    fn session_key_is_fixed_width_xxh3() {
+        assert_eq!(std::mem::size_of::<SessionKey>(), 8);
+        let session_id = "session-key-width";
+        let key = SessionKey::new(session_id);
+        assert_eq!(key.0, xxh3::xxh3_64(session_id.as_bytes()));
+        assert_ne!(key.0 >> 32, 0, "the key must keep all 64 XXH3 bits");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_and_replica_tables_lookup_the_same_hashed_key() {
+        let local = table();
+        let replica = table();
+        let session_id = "shared-session";
+        let target = AffinityTarget::new(7, Some(5));
+        let AcquireStep::Held(Hold::Initialize(initialization)) =
+            local.try_acquire(session_id, None).expect("acquire")
+        else {
+            panic!("new session must initialize");
+        };
+        let lease = initialization.commit(target).expect("commit");
+        assert_eq!(local.query_target(session_id, None).unwrap(), Some(target));
+        assert_eq!(
+            replica.apply_replica_update(
+                session_id.to_string(),
+                target,
+                AffinityVersion {
+                    sequence: 1,
+                    writer_id: 2,
+                },
+            ),
+            ReplicaApplyOutcome::Inserted
+        );
+        assert_eq!(
+            replica.query_target(session_id, None).unwrap(),
+            Some(target)
+        );
+
+        let key = SessionKey::new(session_id);
+        assert!(local.inner.entries.contains_key(&key));
+        assert!(replica.inner.entries.contains_key(&key));
+        assert_eq!(local.entry_count(), 1);
+        assert_eq!(replica.entry_count(), 1);
+        drop(lease);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replication_publishes_the_original_session_id() {
+        #[derive(Default)]
+        struct RecordingSink(std::sync::Mutex<Vec<String>>);
+
+        impl AffinityReplicaSink for RecordingSink {
+            fn publish(
+                &self,
+                session_id: &str,
+                _target: AffinityTarget,
+                _version: AffinityVersion,
+            ) {
+                self.0.lock().unwrap().push(session_id.to_string());
+            }
+        }
+
+        let local = table();
+        let sink = Arc::new(RecordingSink::default());
+        assert!(local.enable_replication(1, sink.clone()));
+        let session_id = "wire-visible-session";
+        let AcquireStep::Held(Hold::Initialize(initialization)) =
+            local.try_acquire(session_id, None).expect("acquire")
+        else {
+            panic!("new session must initialize");
+        };
+        let lease = initialization
+            .commit(AffinityTarget::new(7, None))
+            .expect("commit");
+        assert_eq!(sink.0.lock().unwrap().as_slice(), [session_id.to_string()]);
+        assert_eq!(lease.session_id(), session_id);
     }
 
     /// A synchronous host owns TTL time; active work survives expiry and idle time starts at release.

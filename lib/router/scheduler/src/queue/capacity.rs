@@ -13,12 +13,13 @@ const CAPACITY_UPDATE_LIMIT: usize = 256;
 
 /// Capacity changes are hints to re-read state, not lifecycle mutations. A full
 /// buffer can therefore collapse into a full recheck without losing progress.
-/// The dispatch gate's wake rides the same channel under its own flag, so the
-/// actor can tell a freed worker from a gate that released a held head.
+/// The dispatch gate's wake and the end of an overlap refresh ride the same channel under
+/// their own flags, so the actor can tell them from a freed worker.
 pub(super) struct CapacityUpdates {
     workers: ArrayQueue<WorkerWithDpRank>,
     full_recheck: AtomicBool,
     gate_recheck: AtomicBool,
+    refresh_ended: AtomicBool,
     notify: Notify,
 }
 
@@ -29,6 +30,8 @@ pub(super) struct Drained {
     pub(super) full_recheck: bool,
     /// The dispatch gate asked for its held heads to be re-asked.
     pub(super) gate_recheck: bool,
+    /// The running overlap refresh ended.
+    pub(super) refresh_ended: bool,
 }
 
 impl CapacityUpdates {
@@ -37,6 +40,7 @@ impl CapacityUpdates {
             workers: ArrayQueue::new(CAPACITY_UPDATE_LIMIT),
             full_recheck: AtomicBool::new(false),
             gate_recheck: AtomicBool::new(false),
+            refresh_ended: AtomicBool::new(false),
             notify: Notify::new(),
         }
     }
@@ -56,6 +60,13 @@ impl CapacityUpdates {
         self.notify.notify_one();
     }
 
+    /// Record that the running overlap refresh ended. It is no capacity change, so no lane
+    /// is asked again for it.
+    pub(super) fn record_refresh_end(&self) {
+        self.refresh_ended.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
     pub(super) async fn notified(&self) {
         self.notify.notified().await;
     }
@@ -67,6 +78,9 @@ impl CapacityUpdates {
         let drained = Drained {
             full_recheck: self.full_recheck.swap(false, Ordering::AcqRel),
             gate_recheck: self.gate_recheck.swap(false, Ordering::AcqRel),
+            // Set once per refresh, so nearly every drain finds it clear: read before writing.
+            refresh_ended: self.refresh_ended.load(Ordering::Acquire)
+                && self.refresh_ended.swap(false, Ordering::AcqRel),
         };
         workers.clear();
         for _ in 0..CAPACITY_UPDATE_LIMIT {
@@ -78,6 +92,7 @@ impl CapacityUpdates {
         if !self.workers.is_empty()
             || self.full_recheck.load(Ordering::Acquire)
             || self.gate_recheck.load(Ordering::Acquire)
+            || self.refresh_ended.load(Ordering::Acquire)
         {
             self.notify.notify_one();
         }
@@ -131,10 +146,21 @@ mod tests {
         assert_eq!(
             updates.drain_into(&mut workers),
             Drained {
-                full_recheck: false,
                 gate_recheck: true,
+                ..Drained::default()
             }
         );
         assert!(workers.is_empty());
+
+        // So is the end of an overlap refresh.
+        updates.record_refresh_end();
+        updates.notified().await;
+        assert_eq!(
+            updates.drain_into(&mut workers),
+            Drained {
+                refresh_ended: true,
+                ..Drained::default()
+            }
+        );
     }
 }
