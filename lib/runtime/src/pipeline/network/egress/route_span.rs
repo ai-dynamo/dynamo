@@ -179,6 +179,7 @@ pub fn error_type_from_chain(err: &(dyn StdError + 'static)) -> ErrorType {
             fallback.get_or_insert(error_type);
             if error_type != ErrorType::Unknown
                 && dynamo_error.reason().as_str() != "runtime.unclassified"
+                && dynamo_error.reason().as_str() != "transport.cannot_connect"
             {
                 return error_type;
             }

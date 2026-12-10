@@ -1246,6 +1246,10 @@ mod tests {
             ErrorType::InvalidArgument,
             ErrorType::Backend(BackendError::InvalidArgument),
             ErrorType::InvalidRequest,
+            ErrorType::Unauthenticated,
+            ErrorType::PermissionDenied,
+            ErrorType::NotFound,
+            ErrorType::PayloadTooLarge,
             ErrorType::UnsupportedMedia,
             ErrorType::NotImplemented,
         ] {
@@ -1257,18 +1261,7 @@ mod tests {
                 format!("Generate Error: {worker_error}"),
                 worker_error,
             ));
-            assert_eq!(
-                err.class(),
-                if matches!(
-                    error_type,
-                    ErrorType::NotImplemented | ErrorType::UnsupportedMedia
-                ) {
-                    error_type
-                } else {
-                    ErrorType::InvalidRequest
-                },
-                "{error_type:?}"
-            );
+            assert_eq!(err.class(), error_type.normalized(), "{error_type:?}");
             assert!(
                 !error::match_error_chain(&err, &[ErrorType::CannotConnect], &[]),
                 "{error_type:?} must not carry a CannotConnect ancestor"

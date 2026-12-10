@@ -2858,21 +2858,42 @@ mod tests {
                 ErrorType::Backend(BackendError::InvalidArgument),
                 false,
             ),
-            (ErrorType::Conflict, ErrorType::CannotConnect, false),
+            (ErrorType::Conflict, ErrorType::Conflict, false),
+            (
+                ErrorType::Unauthenticated,
+                ErrorType::Unauthenticated,
+                false,
+            ),
+            (
+                ErrorType::PermissionDenied,
+                ErrorType::PermissionDenied,
+                false,
+            ),
+            (ErrorType::NotFound, ErrorType::NotFound, false),
+            (
+                ErrorType::PayloadTooLarge,
+                ErrorType::PayloadTooLarge,
+                false,
+            ),
             (ErrorType::NotImplemented, ErrorType::NotImplemented, false),
             (
                 ErrorType::UnsupportedMedia,
                 ErrorType::UnsupportedMedia,
                 false,
             ),
-            (ErrorType::Internal, ErrorType::CannotConnect, true),
+            (
+                ErrorType::WorkerOverloaded,
+                ErrorType::WorkerOverloaded,
+                false,
+            ),
+            (ErrorType::Internal, ErrorType::Internal, true),
             (
                 ErrorType::Backend(BackendError::Unknown),
-                ErrorType::CannotConnect,
+                ErrorType::Backend(BackendError::Unknown),
                 true,
             ),
             (ErrorType::CannotConnect, ErrorType::CannotConnect, true),
-            (ErrorType::Unavailable, ErrorType::CannotConnect, true),
+            (ErrorType::Unavailable, ErrorType::Unavailable, true),
         ] {
             let rejection = DynamoError::builder()
                 .error_type(error_type)

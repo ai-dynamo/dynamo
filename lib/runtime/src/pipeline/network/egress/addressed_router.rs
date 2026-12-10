@@ -82,8 +82,7 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// Public for a [`StreamingDispatch`] that reaches its workers another way and
 /// must report such a failure as the request plane does.
 ///
-/// A typed [`ErrorClass::InvalidRequest`], [`ErrorClass::UnsupportedMedia`] or
-/// [`ErrorClass::NotImplemented`] refusal from the worker's prologue is
+/// A typed request refusal from the worker's prologue is
 /// returned as the worker's own error. The worker is reachable and refused
 /// the request itself, so a [`ErrorType::CannotConnect`] ancestor would make
 /// fault detection quarantine a healthy worker and make migration resend a
@@ -121,7 +120,13 @@ pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
 fn is_worker_request_rejection(class: ErrorClass) -> bool {
     matches!(
         class,
-        ErrorClass::InvalidRequest | ErrorClass::UnsupportedMedia | ErrorClass::NotImplemented
+        ErrorClass::InvalidRequest
+            | ErrorClass::Unauthenticated
+            | ErrorClass::PermissionDenied
+            | ErrorClass::NotFound
+            | ErrorClass::PayloadTooLarge
+            | ErrorClass::UnsupportedMedia
+            | ErrorClass::NotImplemented
     )
 }
 
