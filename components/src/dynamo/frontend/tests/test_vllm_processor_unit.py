@@ -3980,6 +3980,41 @@ class TestPreprocessRawRequestControls:
     thinking unreachable. Direct _prepare_request tests do not cover this path.
     """
 
+    @pytest.mark.asyncio
+    async def test_responses_auto_truncation_rerenders_vllm_prompt(self, tokenizer):
+        messages = [
+            {"role": "system", "content": "Keep instructions"},
+            {"role": "user", "content": "Older question"},
+            {"role": "assistant", "content": "Older answer"},
+            {"role": "user", "content": "Latest question"},
+        ]
+        renderer = AsyncMock(
+            side_effect=[
+                (None, {"prompt_token_ids": [1, 2, 3]}),
+                (None, {"prompt_token_ids": [4, 5]}),
+            ]
+        )
+        result = await prepost_module.preprocess_chat_request(
+            {
+                "model": "test-model",
+                "messages": messages,
+                "_dynamo_responses_truncation": {
+                    "input_limit": 2,
+                    "message_count": 4,
+                    "retries": [{"start": 1, "end": 3}],
+                },
+            },
+            tokenizer=tokenizer,
+            renderer=SimpleNamespace(render_messages_async=renderer),
+            tool_parser_class=None,
+        )
+
+        assert [call.args[0] for call in renderer.await_args_list] == [
+            messages,
+            [messages[0], messages[-1]],
+        ]
+        assert result.prompt_token_ids == [4, 5]
+
     @staticmethod
     def _renderer():
         return SimpleNamespace(

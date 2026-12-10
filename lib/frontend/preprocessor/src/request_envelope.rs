@@ -63,6 +63,35 @@ impl RequestEnvelope {
         }
     }
 
+    /// Pass the Responses retry plan to an in-process prompt renderer.
+    pub fn responses_truncation_plan(
+        &self,
+        request: &Context<NvCreateChatCompletionRequest>,
+    ) -> Option<serde_json::Value> {
+        use crate::responses_truncation::{
+            RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY, input_limit, older_text_turns,
+        };
+
+        if request.responses_tools.is_none()
+            || !request
+                .get_optional::<bool>(RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
+                .ok()
+                .flatten()
+                .is_some_and(|enabled| *enabled)
+        {
+            return None;
+        }
+        let input_limit = input_limit(request, self.token_budget)?;
+        let retries = older_text_turns(request);
+        (!retries.is_empty()).then(|| {
+            serde_json::json!({
+                "input_limit": input_limit,
+                "message_count": request.inner.messages.len(),
+                "retries": retries,
+            })
+        })
+    }
+
     /// Start a chat request whose processor renders the prompt itself.
     ///
     /// The scope keeps what the request and its context say about routing, sampling and
