@@ -17,7 +17,10 @@ use anyhow::Result;
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
-    worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
+    worker::{
+        llm_backend::{LLMEngineOutput, PreprocessedRequest},
+        preprocessor::RoutingHints,
+    },
 };
 use dynamo_runtime::{
     engine::AsyncEngineContext,
@@ -33,13 +36,14 @@ use super::{
     prefill_activation_pending_error, prefill_changed_error, with_bypass_marker,
 };
 use crate::{
-    request_lease::RequestAttemptRelease, routing_host::RoutePlan, stage_router::StageRouter,
+    RouteRequest, request_lease::RequestAttemptRelease, routing_host::RoutePlan,
+    stage_router::StageRouter,
 };
 
 /// Where the prefill stage runs for one request.
 // Built once per request and moved straight into its next step.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum PrefillPlan {
+pub enum PrefillPlan {
     /// No prefill target: the request goes to decode without a prefill hop.
     Untargeted,
     /// A selected prefill worker and what holds it: a KV booking, or a
@@ -50,10 +54,22 @@ pub(crate) enum PrefillPlan {
     },
 }
 
+impl PrefillPlan {
+    /// The booked prefill route, for a caller that keeps it without
+    /// dispatching. `None` when there is no prefill target, so the request
+    /// runs aggregated on decode.
+    pub fn into_route(self) -> Option<RoutePlan> {
+        match self {
+            Self::Untargeted => None,
+            Self::Booked { route, .. } => Some(route),
+        }
+    }
+}
+
 /// What the decode stage looks like for one request.
 // Built once per request and moved straight into its next step.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum PrefillPreview {
+pub enum PrefillPreview {
     /// Run prefill on a prefill worker, the ordinary disaggregated route.
     RemotePrefill,
     /// Conditional disaggregation keeps the request on this admitted decode
@@ -62,7 +78,7 @@ pub(crate) enum PrefillPreview {
 }
 
 /// A dispatched prefill leg: where it went and its response stream.
-pub(crate) struct PrefillDispatched {
+pub struct PrefillDispatched {
     pub(super) prepared: PreparedPrefill,
     pub(super) stream: ManyOut<Annotated<LLMEngineOutput>>,
     /// Frees the KV booking early, so a migration retry can release it while
@@ -84,21 +100,28 @@ impl StageRouter for PrefillRouter {
     ///
     /// Nothing is booked for a request `generate` would reject first: one
     /// whose releasable encoder export outlived its client, or whose LoRA
-    /// policy does not allow a prefill stage.
+    /// policy does not allow a prefill stage. Only the frontend's request can
+    /// carry an encoder export; the LoRA check reads the routing hints, so it
+    /// applies to every caller.
     ///
-    /// Selection runs on the context of the request passed in, so stopping
-    /// that context cancels it. `generate` selects on the prefill leg's own
+    /// Selection runs on the request's `engine_context`, so stopping that
+    /// context cancels it. `generate` selects on the prefill leg's own
     /// context instead, which the client cannot stop. A caller that holds an
     /// encoder export that must be consumed has to pass a request its client
     /// cannot stop, or the export is lost when the client stops mid-selection.
-    async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<PrefillPlan> {
-        EncoderHandoff::for_request(request).check_cancellation(request.controller())?;
-        let Some(binding) = self.binding_for_request(request)? else {
+    async fn schedule(&self, request: &dyn RouteRequest) -> Result<PrefillPlan> {
+        if let Some(frontend) = request.frontend_request() {
+            EncoderHandoff::for_request(frontend).check_cancellation(frontend.controller())?;
+        }
+        let Some(binding) = self.binding_for_request(request.preprocessed())? else {
             return Ok(PrefillPlan::Untargeted);
         };
 
-        crate::lora_routing::check_stage(request, dynamo_lora::policy::Stage::Prefill)?;
-        require_direct_prefill_worker(&binding, request)?;
+        crate::lora_routing::check_stage(
+            request.routing_hints(),
+            dynamo_lora::policy::Stage::Prefill,
+        )?;
+        require_direct_prefill_worker(&binding, request.routing_hints())?;
         self.select_prefill_worker(binding, request).await
     }
 
@@ -205,7 +228,7 @@ impl PrefillRouter {
     pub(super) async fn select_prefill_worker(
         &self,
         binding: Arc<PrefillBinding>,
-        request: &SingleIn<PreprocessedRequest>,
+        request: &dyn RouteRequest,
     ) -> Result<PrefillPlan> {
         let route = binding
             .router
@@ -357,9 +380,9 @@ pub(super) fn strip_client_bypass_marker(req: &mut PreprocessedRequest) -> bool 
 /// prefill mode lives.
 pub(super) fn require_direct_prefill_worker(
     binding: &PrefillBinding,
-    request: &PreprocessedRequest,
+    routing: Option<&RoutingHints>,
 ) -> Result<()> {
-    let preselected_worker = request.routing.as_ref().and_then(|r| r.prefill_worker_id);
+    let preselected_worker = routing.and_then(|r| r.prefill_worker_id);
     if binding.prefill_router_mode.is_direct_routing() && preselected_worker.is_none() {
         anyhow::bail!(
             "Prefill worker ID required in Direct routing mode but none found in request. \

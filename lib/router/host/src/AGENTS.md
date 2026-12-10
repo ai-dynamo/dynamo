@@ -19,6 +19,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   leases and releases them on completion or expiry.
 - `role_routing.rs`: the routing settings each worker role runs with: how a serving set's or
   prefill pool's advertised `router_config` combines with the frontend's.
+- `route_request.rs`: `RouteRequest`, what worker selection reads from a request. Planning takes
+  it, so the Runtime EPP selects without building a `PreprocessedRequest`.
 - `routing_host.rs`: `RoutingHost`, the pipeline's terminal engine. Owns selection, dispatch,
   and response cleanup for one worker set.
   - `routing_host/kv.rs`: the KV path: preview, plan, select, track, dispatch.
@@ -37,14 +39,15 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `admission.rs`: consumes the prefill stream, in the foreground or as a background task.
   - `handoff.rs`: keeps prefill running while decode runs and reports prefill failures.
   - `conditional_bypass.rs`: conditional disaggregation's decision to skip remote prefill.
-  - `query.rs`: `reserve_prefill_worker`, the prefill-only booking used by the Runtime EPP.
-  - `stage.rs`: `PrefillRouter` as a `StageRouter`, and the plan and dispatch steps `generate`
-    is composed from.
+  - `stage.rs`: `PrefillRouter` as a `StageRouter`, `PrefillPlan`, and the plan and dispatch
+    steps `generate` is composed from.
+  - `schedule_tests.rs`: `schedule` as the Runtime EPP uses it, and binding availability.
   - `provider.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
     manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
     `KvRouter` of the prefill worker set.
 - `stage_router.rs`: `StageRouter`, the `schedule` / `preview` / `dispatch` interface shared by
-  single-stage routers. `PrefillRouter` implements it so far.
+  single-stage routers. `PrefillRouter` implements it so far. The frontend calls all three; the
+  Runtime EPP calls only `schedule`.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
   - `encoder_router/cleanup.rs`: releases unused outputs at their original encoder.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
@@ -84,8 +87,8 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
 - `KvRouter` never dispatches. `RoutingHost` dispatches decode, aggregated, and prefill requests
   (the prefill hop through the prefill set's own `RoutingHost`); `EncoderRouter` dispatches
   encode requests through a round-robin `PushRouter`.
-- Each booking has exactly one owner at a time (`RoutePlan`, then `RequestGuard`, or a detached
-  lease) and is released exactly once.
+- Each booking has exactly one owner at a time (`RoutePlan`, then `RequestGuard`, a
+  `RouteBooking`, or a lease detached under its request id) and is released exactly once.
 - A preview never books capacity and never creates an affinity binding.
 - Validate request-supplied worker pins only at initial selection. A pinned worker that
   disappears after a preview or at dispatch is a service failure, not a client error.
@@ -95,8 +98,17 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   cleanup budget runs out.
 - Fail closed while the prefill target is `Pending`. Pass through only when `Untargeted`.
 - Do not let clients request a conditional bypass.
-- When you add a selection input, add it to the inputs table in `README.md` and decide whether
-  the Runtime EPP (`deploy/inference-gateway/ext-proc/src/epp.rs`) must supply it too.
+- Selection reads a request only through `RouteRequest`. When you add a selection input, add a
+  method to it, implement it for `SingleIn<PreprocessedRequest>`, add it to the inputs table in
+  `README.md`, and decide whether the Runtime EPP
+  (`deploy/inference-gateway/ext-proc/src/epp.rs`) must supply it too. Record that decision as
+  a row in the EPP's routing parity table
+  (`deploy/inference-gateway/ext-proc/README.md`).
+- The Runtime EPP selects only through the planning interface: `PrefillRouter::schedule` for
+  prefill and `RoutingHost::plan_route` on its decode host for decode. It never dispatches, so
+  it keeps each booking with `RoutePlan::into_booking` (prefill) or `detach_booking` (decode,
+  freed by reservation id from the response callbacks). Do not add an EPP-only selection path
+  into `KvRouter`.
 - The Runtime EPP builds its own decode scoring override (`decode_router_config_override` in
   `epp.rs`). Change it together with `build_decode_router_override` in
   `prefill_router/mod.rs`, or the two hosts score decode differently.

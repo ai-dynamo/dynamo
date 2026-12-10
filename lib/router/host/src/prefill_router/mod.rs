@@ -49,12 +49,13 @@ mod cancellation;
 mod conditional_bypass;
 mod handoff;
 mod provider;
-mod query;
+#[cfg(test)]
+mod schedule_tests;
 mod stage;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
-pub use query::PrefillReservation;
+pub use stage::PrefillPlan;
 use stage::{
     PrefillDispatched, PrefillPreview, prefill_leg, require_direct_prefill_worker,
     strip_client_bypass_marker,
@@ -311,7 +312,9 @@ pub struct PrefillRouter {
     activation_task_state: Arc<()>,
 }
 
-pub(crate) struct PrefillBinding {
+/// The prefill worker set a `PrefillRouter` currently routes to. Opaque
+/// outside this module.
+pub struct PrefillBinding {
     target_id: WorkerSetTargetId,
     endpoint_id: EndpointId,
     router: Arc<RoutingHost>,
@@ -487,13 +490,16 @@ impl
         }
         handoff.check_cancellation(engine_ctx.as_ref())?;
         if self.lifecycle_state() != PrefillLifecycleState::Active
-            && self.binding_for_request(&req)?.is_none()
+            && self.binding_for_request(Some(&req))?.is_none()
         {
             self.validate_passthrough(&req, requires_prefill)?;
             return next.generate(context.map(|_| req)).await;
         }
 
-        crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
+        crate::lora_routing::check_stage(
+            req.routing.as_ref(),
+            dynamo_lora::policy::Stage::Prefill,
+        )?;
         // Fail before any routing work: under a Direct prefill binding the
         // external router picks both workers, so conditional disaggregation
         // does not apply. `prefill_and_decode` checks again, since a replaced
@@ -503,7 +509,7 @@ impl
         // conditional-disaggregation branch below does; see "Handoff to the
         // frontend" in README.md.
         if let Some(binding) = self.binding() {
-            require_direct_prefill_worker(&binding, &req)?;
+            require_direct_prefill_worker(&binding, req.routing.as_ref())?;
         }
 
         let session_affinity = context
@@ -786,7 +792,7 @@ impl PrefillRouter {
         let prefill_engine_ctx = prefill_context.context();
 
         // A tracker barrier may have outlived the target or its serving generation.
-        let Some(binding) = self.binding_for_request(&req)? else {
+        let Some(binding) = self.binding_for_request(Some(&req))? else {
             self.validate_passthrough(&req, requires_prefill)?;
             drop(prefill_phase_barrier);
             {
@@ -794,7 +800,7 @@ impl PrefillRouter {
             }
             return next.generate(context.map(|_| req)).await;
         };
-        require_direct_prefill_worker(&binding, &req)?;
+        require_direct_prefill_worker(&binding, req.routing.as_ref())?;
         let RemotePrefill {
             outcome,
             topology_constraints,

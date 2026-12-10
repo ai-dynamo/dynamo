@@ -680,9 +680,13 @@ impl PrefillRouter {
         self.binding.load_full()
     }
 
+    /// The binding to route `request` through: `None` when there is no
+    /// prefill target, an error while one is activating. Without the
+    /// frontend's request, as for the Runtime EPP, there is no encoder export
+    /// to check before passing through.
     pub(super) fn binding_for_request(
         &self,
-        request: &PreprocessedRequest,
+        request: Option<&PreprocessedRequest>,
     ) -> Result<Option<Arc<PrefillBinding>>> {
         if self.lifecycle_state() == PrefillLifecycleState::Active
             && let Some(binding) = self.binding.load_full()
@@ -697,10 +701,12 @@ impl PrefillRouter {
                 &self.namespace,
             )),
             ActivationSnapshot::Untargeted => {
-                self.validate_passthrough(
-                    request,
-                    self.handoff_needs_prefill.load(Ordering::Acquire),
-                )?;
+                if let Some(request) = request {
+                    self.validate_passthrough(
+                        request,
+                        self.handoff_needs_prefill.load(Ordering::Acquire),
+                    )?;
+                }
                 Ok(None)
             }
         }
@@ -738,6 +744,8 @@ mod tests {
 
     use super::*;
     use crate::prefill_router::{PrefillRouterLifecycle, provider::TestEndpointProvider};
+    use crate::route_request::TestRouteRequest;
+    use crate::stage_router::StageRouter;
     use crate::worker_set_target::CommittedWorkerSetTarget;
     use dynamo_frontend_protocols::worker::llm_backend::{
         FinishReason, LLMEngineOutput, PreprocessedRequest,
@@ -759,7 +767,6 @@ mod tests {
         },
         storage::kv,
     };
-    use dynamo_scheduler::host::RoutingConstraints;
     use futures::StreamExt;
     use std::collections::HashSet;
 
@@ -855,6 +862,21 @@ mod tests {
             .output_options(Default::default())
             .build()
             .unwrap()
+    }
+
+    /// The prefill worker `schedule` books, released again at once.
+    async fn scheduled_prefill_worker(
+        router: &PrefillRouter,
+        request_id: &str,
+    ) -> anyhow::Result<crate::session_affinity::AffinityTarget> {
+        let route = router
+            .schedule(&TestRouteRequest::new(request_id, &[1; 128]))
+            .await?
+            .into_route()
+            .ok_or_else(|| anyhow::anyhow!("no prefill target"))?;
+        let target = route.target();
+        route.abort(None).await;
+        Ok(target)
     }
 
     async fn prefilled_worker(router: &PrefillRouter) -> u32 {
@@ -1061,46 +1083,20 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(prefilled_worker(&router).await, 0);
         }
-        let reservation = router
-            .reserve_prefill_worker(
-                "committed-prefill",
-                &[1; 128],
-                None,
-                None,
-                None,
-                0.0,
-                0,
-                None,
-                None,
-                RoutingConstraints::default(),
-            )
+        let committed = scheduled_prefill_worker(&router, "committed-prefill")
             .await
             .unwrap();
-        assert_eq!(reservation.worker_id(), ids[0]);
-        assert_eq!(reservation.dp_rank(), Some(0));
-        reservation.release().await.unwrap();
+        assert_eq!(committed.worker_id, ids[0]);
+        assert_eq!(committed.dp_rank, Some(0));
 
         admissions.send_replace(vec![ids[0], ids[1]]);
         admissions.send_replace(vec![ids[1]]);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let reservation = router
-                    .reserve_prefill_worker(
-                        "admitted-probe",
-                        &[1; 128],
-                        None,
-                        None,
-                        None,
-                        0.0,
-                        0,
-                        None,
-                        None,
-                        RoutingConstraints::default(),
-                    )
+                let worker_id = scheduled_prefill_worker(&router, "admitted-probe")
                     .await
-                    .expect("prefill reservation must remain routable");
-                let worker_id = reservation.worker_id();
-                reservation.release().await.unwrap();
+                    .expect("prefill schedule must remain routable")
+                    .worker_id;
                 assert!(
                     ids[..2].contains(&worker_id),
                     "rejected prefill worker became selectable"

@@ -7,6 +7,8 @@ use anyhow::Result;
 use dynamo_frontend_protocols::worker::llm_backend::PreprocessedRequest;
 use dynamo_runtime::pipeline::{SingleIn, async_trait};
 
+use crate::RouteRequest;
+
 /// One routing stage of a disaggregated request.
 ///
 /// A stage router answers three questions, each as a separate call:
@@ -19,13 +21,17 @@ use dynamo_runtime::pipeline::{SingleIn, async_trait};
 ///   is needed at all.
 /// - [`dispatch`](Self::dispatch): send the request as the plan says.
 ///
-/// Nothing calls the trait yet. `PrefillRouter::generate` runs the same steps
-/// through inherent methods, so it can hold the Prefill phase barrier, link
-/// the client's cancellation, and avoid a boxed future. A host that does not
-/// send requests itself, such as the inference-gateway EPP, can call
-/// `schedule` and `preview` and hand the result to the frontend.
+/// The frontend operator does not call the trait: `PrefillRouter::generate`
+/// runs the same steps through inherent methods, so it can hold the Prefill
+/// phase barrier, link the client's cancellation, and avoid a boxed future. A
+/// host that does not send requests itself, such as the inference-gateway
+/// EPP, calls `schedule`, keeps the plan's booking, and hands the chosen
+/// worker to the frontend, which sends.
+///
+/// `schedule` reads the request through [`RouteRequest`], so such a host need
+/// not build a [`PreprocessedRequest`]. `preview` and `dispatch` take one.
 #[async_trait]
-pub(crate) trait StageRouter: Send + Sync {
+pub trait StageRouter: Send + Sync {
     /// Where the stage runs for one request.
     type Plan: Send;
     /// What the next stage looks like for one request.
@@ -35,14 +41,12 @@ pub(crate) trait StageRouter: Send + Sync {
     type Dispatched: Send;
 
     /// Choose and book where this stage runs. A caller that does not dispatch
-    /// the plan must give its booking back through the plan type.
-    // No caller yet: `PrefillRouter::generate` runs schedule's steps one by
-    // one, under the Prefill phase barrier. The EPP is the intended first
-    // caller.
-    #[allow(dead_code)]
-    async fn schedule(&self, request: &SingleIn<PreprocessedRequest>) -> Result<Self::Plan>;
+    /// the plan keeps or gives back its booking through the plan type.
+    async fn schedule(&self, request: &dyn RouteRequest) -> Result<Self::Plan>;
 
     /// Look at the next stage for this request without dispatching anything.
+    /// It takes the frontend's request: the prefill stage's preview reads the
+    /// request's encoder export, which a [`RouteRequest`] does not carry.
     // No caller yet: `PrefillRouter::generate` calls the inherent
     // `preview_decode`, whose future is not boxed.
     #[allow(dead_code)]
