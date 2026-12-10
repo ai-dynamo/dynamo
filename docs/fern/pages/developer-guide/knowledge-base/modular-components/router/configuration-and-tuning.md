@@ -13,7 +13,7 @@ For the routing cost model and worker-selection behavior, see
 
 ## Configuration Scope and Precedence
 
-The Frontend configuration is the default for worker sets that do not advertise router settings. A worker set that advertises router configuration replaces that default for requests routed to the set; it does not merge individual settings with the Frontend configuration.
+The Frontend configuration is the default for worker sets that do not advertise router settings. A worker set that advertises router configuration replaces that default for requests routed to the set; it does not merge individual settings with the Frontend configuration. One exception applies to the prefill hop of disaggregated serving: when the prefill workers advertise router configuration without a policy file, the hop still uses the decode worker set's policy file for its policy classes, worker selection, and request classifier, because requests are classified and queued there. The file's `router` section is not applied over the advertised settings.
 
 Every replica admitted to a worker set must have the same model deployment card (MDC) checksum after discovery normalization and tokenizer overrides. A worker set is defined by namespace, component, endpoint, model, and worker type. The first valid card observed by a Frontend reserves the set's configuration; replicas with a different checksum receive no traffic and cannot disrupt that configuration.
 

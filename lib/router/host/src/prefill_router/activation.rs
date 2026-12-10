@@ -461,9 +461,10 @@ impl PrefillRouter {
 
         // Logged once per activation, and deliberately the *resolved* values
         // rather than what the card asked for. An advertisement replaces the
-        // decode set's configuration rather than merging with it, so a worker
-        // that names a mode without restating tuning silently gets defaults --
-        // this line is what makes that answerable without a rebuild.
+        // decode set's configuration rather than merging with it, its policy
+        // file aside, so a worker that names a mode without restating tuning
+        // silently gets defaults -- this line is what makes that answerable
+        // without a rebuild.
         tracing::info!(
             ?prefill_router_mode,
             decode_router_mode = ?context.decode_router_mode,
@@ -957,7 +958,8 @@ fn enables_queueing(config: Option<&KvRouterConfig>, model_name: &str) -> bool {
 
 /// Whether a KV-routed prefill target leaves the frontend's request queueing unapplied.
 /// `resolved` is the configuration its router runs with: a card that advertises a
-/// `router_config` replaces the frontend's whole, queue thresholds included.
+/// `router_config` replaces the frontend's router settings, a queue threshold among them, and
+/// keeps only the policy file (`role_routing::prefill_routing`).
 fn drops_frontend_queueing(
     frontend_queueing: bool,
     resolved: Option<&KvRouterConfig>,

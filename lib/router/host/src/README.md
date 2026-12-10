@@ -150,10 +150,12 @@ Successful consumption adds no cleanup wait.
 - Two states classify and queue nothing: no prefill target (the request passes through to
   decode), and a prefill target that is not KV-routed. A third state loses only the
   frontend's queue thresholds: a KV-routed prefill target whose card advertises a
-  `router_config` without them, because an advertised configuration replaces the frontend's
-  whole. The classifier is still installed there. `PrefillRouter` logs the first two when the
-  frontend configures a request classifier or request queueing, and the third when it
-  configures request queueing.
+  `router_config` that enables no queueing. An advertisement replaces the frontend's router
+  settings. Only the policy file carries over, when the advertisement names none, and
+  without its `router` section; so the file's policy classes still queue there, and a
+  threshold set by a flag does not. The classifier is still installed there. `PrefillRouter`
+  logs the first two when the frontend configures a request classifier or request queueing,
+  and the third when it configures request queueing.
 - `decode_busy_threshold_frac` is enforced by neither hop: the decode queue is a pass-through
   and the prefill router books no decode load. `ModelWatcher` warns when a policy sets it.
 
