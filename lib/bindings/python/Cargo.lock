@@ -2279,6 +2279,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-engine-catalog"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+]
+
+[[package]]
+name = "dynamo-engine-plugins"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+ "dynamo-sglang",
+]
+
+[[package]]
 name = "dynamo-env-names"
 version = "1.9.0"
 
@@ -2322,6 +2337,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-decisions",
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-kv-hashing",
@@ -2778,6 +2794,7 @@ dependencies = [
  "bitflags 2.13.0",
  "blake3",
  "derive_builder",
+ "dynamo-decisions",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
@@ -3035,6 +3052,8 @@ dependencies = [
  "dynamo-admission",
  "dynamo-backend-common",
  "dynamo-discovery",
+ "dynamo-engine-catalog",
+ "dynamo-engine-plugins",
  "dynamo-error",
  "dynamo-fpm",
  "dynamo-frontend-protocols",
@@ -3059,7 +3078,6 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
- "dynamo-sglang",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
@@ -3210,6 +3228,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3281,6 +3300,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rmp-serde",
+ "rustc-hash 2.1.2",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -3350,11 +3370,13 @@ dependencies = [
  "blake3",
  "dashmap",
  "dynamo-router-protocol",
+ "dynamo-state-sync-core",
  "serde",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3441,7 +3463,9 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "blake3",
+ "bytes",
  "dashmap",
+ "dynamo-env-names",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -3453,6 +3477,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-state-sync-core",
  "dynamo-tokens",
  "futures",
  "parking_lot",
@@ -3462,6 +3487,20 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tmq",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "dynamo-state-sync-core"
+version = "1.9.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",

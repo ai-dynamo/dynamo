@@ -2631,6 +2631,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-engine-catalog"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+]
+
+[[package]]
+name = "dynamo-engine-plugins"
+version = "1.9.0"
+dependencies = [
+ "dynamo-backend-common",
+ "dynamo-sglang",
+]
+
+[[package]]
 name = "dynamo-env-names"
 version = "1.9.0"
 
@@ -2727,11 +2742,14 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-runtime",
  "dynamo-telemetry",
+ "flate2",
  "futures",
  "parking_lot",
  "rmp-serde",
  "serde",
  "serde_json",
+ "temp-env",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2749,6 +2767,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-decisions",
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-kv-hashing",
@@ -2786,6 +2805,28 @@ dependencies = [
  "uuid",
  "validator",
  "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-ft-controller"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum 0.8.4",
+ "clap",
+ "futures",
+ "humantime",
+ "libc",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3292,6 +3333,7 @@ dependencies = [
  "dynamo-trtllm",
  "futures",
  "prost-types 0.14.6",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
@@ -3455,6 +3497,7 @@ dependencies = [
  "bitflags 2.13.2",
  "blake3",
  "derive_builder",
+ "dynamo-decisions",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
@@ -3629,6 +3672,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-kv-indexer",
  "dynamo-lora",
  "dynamo-memory",
  "dynamo-metrics",
@@ -3638,6 +3682,7 @@ dependencies = [
  "dynamo-parsers-v2",
  "dynamo-protocols 11.1.0",
  "dynamo-renderer",
+ "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-telemetry",
  "dynamo-tokenizers",
@@ -3859,6 +3904,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3935,6 +3981,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rmp-serde",
  "rstest 0.23.0",
+ "rustc-hash 2.1.2",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -4010,11 +4057,13 @@ dependencies = [
  "blake3",
  "dashmap",
  "dynamo-router-protocol",
+ "dynamo-state-sync-core",
  "serde",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -4107,6 +4156,7 @@ dependencies = [
  "clap",
  "dynamo-backend-common",
  "dynamo-discovery",
+ "dynamo-engine-plugins",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -4179,6 +4229,7 @@ dependencies = [
  "blake3",
  "bytes",
  "dashmap",
+ "dynamo-env-names",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -4190,6 +4241,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-state-sync-core",
  "dynamo-tokens",
  "futures",
  "parking_lot",
@@ -4208,6 +4260,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "dynamo-state-sync-core"
+version = "1.9.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -4349,12 +4416,9 @@ dependencies = [
  "anyhow",
  "clap",
  "dynamo-backend-common",
- "dynamo-runtime",
  "dynamo-sidecar-common",
  "dynamo-triton",
  "tempfile",
- "tokio",
- "tokio-util",
  "tracing",
  "url",
 ]
