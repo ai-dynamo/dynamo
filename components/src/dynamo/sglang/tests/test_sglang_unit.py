@@ -1281,6 +1281,16 @@ async def test_parse_args_sets_raw_memory_saver_before_resolution(
         "NCCL_IB_DISABLE",
         "NCCL_RAS_ENABLE",
         "TORCH_NCCL_ENABLE_MONITORING",
+        "TORCH_NCCL_DUMP_ON_TIMEOUT",
+        "HF_HUB_OFFLINE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name in (
+        "NCCL_CUMEM_ENABLE",
+        "NCCL_NVLS_ENABLE",
+        "NCCL_IB_DISABLE",
+        "NCCL_RAS_ENABLE",
+        "TORCH_NCCL_ENABLE_MONITORING",
     ):
         monkeypatch.setenv(name, "unexpected")
     if snapshot_enabled:
@@ -1296,10 +1306,13 @@ async def test_parse_args_sets_raw_memory_saver_before_resolution(
 
     def resolve(parsed_args):
         if snapshot_enabled:
-            assert os.environ["NCCL_CUMEM_ENABLE"] == "0"
-            assert os.environ["NCCL_NVLS_ENABLE"] == "0"
+            assert os.environ["NCCL_CUMEM_ENABLE"] == "unexpected"
+            assert os.environ["NCCL_NVLS_ENABLE"] == "unexpected"
             assert os.environ["NCCL_IB_DISABLE"] == "1"
             assert os.environ["NCCL_RAS_ENABLE"] == "0"
+            assert os.environ["TORCH_NCCL_ENABLE_MONITORING"] == "0"
+            assert os.environ["TORCH_NCCL_DUMP_ON_TIMEOUT"] == "0"
+            assert os.environ["HF_HUB_OFFLINE"] == "1"
         # SGLang copies this raw field unchanged; configuration resolution does
         # not update it before the parent process launches the scheduler.
         server_args.enable_memory_saver = parsed_args.enable_memory_saver
