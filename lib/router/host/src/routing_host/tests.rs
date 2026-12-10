@@ -464,6 +464,62 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
 
 #[tokio::test]
 #[serial_test::serial]
+async fn hard_bound_target_reports_only_a_committed_hard_binding() {
+    use crate::session_affinity::SessionAffinityMode;
+
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("hard-bound-target".to_string())
+        .unwrap()
+        .component("workers".to_string())
+        .unwrap()
+        .endpoint("generate".to_string());
+    let client = endpoint.client().await.unwrap();
+    let load_context = test_load_context(&client).await;
+    endpoint.register_endpoint_instance().await.unwrap();
+    let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+    let target = AffinityTarget::new(worker_id, None);
+    let request = affinity_request("bound", None);
+
+    for (mode, bound) in [
+        (SessionAffinityMode::Hard, Some(target)),
+        (SessionAffinityMode::Soft, None),
+    ] {
+        let (host, _affinity) = builtin_host_with_affinity(
+            client.clone(),
+            RouterMode::Direct,
+            Arc::new(CompletedBuiltinDispatch::default()),
+            load_context.clone(),
+            mode,
+        )
+        .await;
+        assert_eq!(
+            host.hard_bound_target(&request, RequestPhase::Prefill),
+            None
+        );
+        bind_affinity_target(&host, &SessionAffinityId::new("bound"), target).await;
+        assert_eq!(
+            host.hard_bound_target(&request, RequestPhase::Prefill),
+            bound,
+            "{mode:?}"
+        );
+        // An explicit worker target is the request's own pin, not the session's binding.
+        assert_eq!(
+            host.hard_bound_target(
+                &affinity_request("bound", Some(worker_id)),
+                RequestPhase::Prefill
+            ),
+            None
+        );
+    }
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn builtin_hard_affinity_ignores_local_inhibition() {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
@@ -3218,7 +3274,12 @@ async fn query_only_selection_bypasses_classifier_and_request_lifecycle() {
     assert!(selection.request_lifecycle.is_none());
     assert!(operation.is_none());
     drop(selection);
-    assert!(!router.prefill_worker_busy(&request, 0.5).await.unwrap());
+    assert!(
+        !router
+            .prefill_worker_busy(&request, None, 0.5)
+            .await
+            .unwrap()
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert!(observations_rx.try_recv().is_err());
 
@@ -4002,7 +4063,12 @@ async fn prefill_busy_probe_does_not_admit_a_request() {
     let (router, runtime) = router(None).await;
     let request = Context::new(request());
 
-    assert!(!router.prefill_worker_busy(&request, 0.5).await.unwrap());
+    assert!(
+        !router
+            .prefill_worker_busy(&request, None, 0.5)
+            .await
+            .unwrap()
+    );
     let loads = potential_loads(&router).await;
     assert!(loads.iter().all(|load| load.active_requests == 0));
     assert_eq!(router.request_metrics.requests_started_total.get(), 0);
@@ -6330,7 +6396,7 @@ async fn prefill_prepare_failure_releases_the_booking_before_the_request_counts(
     let (router, runtime) = router(None).await;
     let started_before = router.request_metrics.requests_started_total.get();
     let error = router
-        .select_and_dispatch_prefill(Context::new(request()), |_, _| -> Result<(), Error> {
+        .select_and_dispatch_prefill(Context::new(request()), None, |_, _| -> Result<(), Error> {
             Err(anyhow::anyhow!("prepare failed"))
         })
         .await
@@ -6389,6 +6455,7 @@ async fn affinity_commit_failure_after_the_send_aborts_the_attempt() {
         .plan_kv_route(
             &request,
             RequestPhase::Aggregated,
+            None,
             None,
             CleanupBudget::default(),
         )

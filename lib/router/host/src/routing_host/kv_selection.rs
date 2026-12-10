@@ -88,6 +88,9 @@ pub(super) struct SelectionOptions {
     pub(super) policy_class: Option<String>,
     pub(super) session_context: Option<dynamo_router_protocol::session::SessionContext>,
     pub(super) admission: FindBestMatchAdmission,
+    /// Selects from this set in place of `routing.allowed_worker_ids`, without changing the
+    /// request.
+    pub(super) allowed_worker_ids: Option<HashSet<WorkerId>>,
 }
 
 struct BestMatchArgs<'a> {
@@ -213,7 +216,7 @@ impl RoutingHost {
         routing_parts: RoutingRequestParts<'_>,
         phase: RequestPhase,
         is_query_only: bool,
-        options: SelectionOptions,
+        mut options: SelectionOptions,
     ) -> Result<SelectionOutcome, Error> {
         let nvtx_key = nvtx::request_key(context_id);
         let _nvtx_select = dynamo_nvtx_keyed_range!("route.select_worker", nvtx_key);
@@ -233,7 +236,10 @@ impl RoutingHost {
         let routing_constraints = routing
             .and_then(|routing| routing.routing_constraints.clone())
             .unwrap_or_default();
-        let mut allowed_worker_ids = routing.and_then(|routing| routing.allowed_worker_ids.clone());
+        let mut allowed_worker_ids = options
+            .allowed_worker_ids
+            .take()
+            .or_else(|| routing.and_then(|routing| routing.allowed_worker_ids.clone()));
         check_candidate_policy(request, self.kv_router().admission_policy.is_some())?;
         if crate::lora_routing::requires_policy(request)
             && let Some(policy) = self.kv_router().admission_policy.as_ref()
@@ -286,6 +292,7 @@ impl RoutingHost {
             policy_class,
             session_context,
             admission,
+            allowed_worker_ids: _,
         } = options;
         let worker_only_affinity = pinned_target.filter(|target| target.dp_rank.is_none());
         if let Some(target) = worker_only_affinity {

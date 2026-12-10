@@ -11,7 +11,7 @@ use std::{
 use dynamo_admission::host::AbortCause;
 use dynamo_kv_hashing::routing::TokensWithHashes;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
-use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_runtime::{
     error::{DynamoError, ErrorType, match_error_chain},
     metrics::frontend_perf::{STAGE_ROUTE, StageGuard},
@@ -412,6 +412,13 @@ impl RoutingHost {
             .unwrap_or_default()
     }
 
+    /// Workers available for selection, shared with the client rather than copied; `None`
+    /// until discovery first reports a worker. A rebuild that leaves the set unchanged keeps
+    /// the same `Arc`.
+    pub(crate) fn available_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
+        self.inner.client.available_instance_ids()
+    }
+
     #[cfg(test)]
     pub(crate) fn occupancy_for_test(&self, worker_id: u64) -> u64 {
         self.inner.occupancy_for_test(worker_id)
@@ -544,6 +551,28 @@ impl RoutingHost {
             )));
         }
         Ok(())
+    }
+
+    /// The worker this set has hard-bound the request's session to, without taking a hold.
+    /// `None` when affinity is off or soft, the request carries no session or pins a worker
+    /// itself, or the session has no binding yet.
+    pub(crate) fn hard_bound_target(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
+    ) -> Option<AffinityTarget> {
+        let affinity = self
+            .affinity
+            .as_ref()
+            .filter(|affinity| matches!(affinity.mode(), SessionAffinityMode::Hard))?;
+        let session_id = affinity_id(request).ok().flatten()?;
+        if explicit_target(request.content(), phase).ok()?.is_some() {
+            return None;
+        }
+        let session_id = self
+            .group_binding_id(request, None, phase)
+            .unwrap_or(session_id);
+        affinity.bound_target(&session_id).ok().flatten()
     }
 
     fn affinity_target_is_valid(&self, target: AffinityTarget) -> bool {
@@ -686,19 +715,31 @@ impl RoutingHost {
         }
     }
 
+    /// Selects a prefill worker, lets `prepare` rewrite the request for it, then sends it.
+    /// `allowed_worker_ids`, when set, replaces `routing.allowed_worker_ids` for selection only;
+    /// the request sent keeps its own. Only the KV plane takes one: the prefill hop narrows
+    /// selection only when it routes on the KV plane.
     pub(crate) async fn select_and_dispatch_prefill<M, F>(
         &self,
         request: SingleIn<PreprocessedRequest>,
+        allowed_worker_ids: Option<&HashSet<WorkerId>>,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
         match &self.policy {
-            RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
+            RoutingPolicy::Kv(_) => {
+                self.select_and_dispatch_kv_prefill(request, allowed_worker_ids, prepare)
+                    .await
+            }
             RoutingPolicy::Hosted(_)
             | RoutingPolicy::Direct
             | RoutingPolicy::DeviceAwareWeighted => {
+                debug_assert!(
+                    allowed_worker_ids.is_none(),
+                    "only the KV plane selects from a narrowed prefill allowlist"
+                );
                 let (metadata, stream) = self
                     .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
                     .await?;
@@ -802,7 +843,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             return Ok(ResponseStream::new(Box::pin(stream), stream_context));
         }
 
-        let plan = self.plan_kv_route(&request, phase, None, budget).await?;
+        let plan = self
+            .plan_kv_route(&request, phase, None, None, budget)
+            .await?;
         self.dispatch_kv_plan(request, plan).await
     }
 }

@@ -194,7 +194,7 @@ impl PrefillRouter {
         Ok(None)
     }
 
-    async fn peek_prefill_chosen_worker_busy(
+    pub(super) async fn peek_prefill_chosen_worker_busy(
         &self,
         request: &SingleIn<PreprocessedRequest>,
     ) -> Result<Option<bool>> {
@@ -204,10 +204,12 @@ impl PrefillRouter {
         let Some(binding) = self.binding() else {
             return Ok(None);
         };
+        // Probe the prefill workers that dispatch can choose.
+        let steered = self.steered_allowlist(request, &binding);
         Ok(Some(
             binding
                 .router
-                .prefill_worker_busy(request, threshold)
+                .prefill_worker_busy(request, steered.as_ref(), threshold)
                 .await?,
         ))
     }
