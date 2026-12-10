@@ -564,6 +564,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             };
             let annotated = dynamo_runtime::protocols::annotated::Annotated::from_data(data);
             process_chat_response_and_observe_metrics(&annotated, &mut collector, &mut queue_guard);
@@ -612,6 +613,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         let event = process_chat_response_using_event_converter_and_observe_metrics(
             EventConverter::from(dynamo_runtime::protocols::annotated::Annotated::from_data(
@@ -679,6 +681,7 @@ mod tests {
             }),
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         let annotated = dynamo_frontend_protocols::types::Annotated::from_data(data);
 
@@ -1390,6 +1393,7 @@ mod tests {
                     llm_metrics: None,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    token_parsed_choices: Vec::new(),
                 },
             ),
             event: None,
@@ -1580,6 +1584,7 @@ mod tests {
                 engine_data: None,
                 routing_data: None,
                 jailed_text: None,
+                token_parser_output: None,
             }
         }
 
@@ -1709,6 +1714,7 @@ mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             };
             Annotated {
                 data: Some(response),

@@ -458,6 +458,10 @@ pub struct ParsingOptions {
     #[serde(skip)]
     pub responses_emit_raw_reasoning: bool,
 
+    /// Preserve the selected model's native thinking value before alias folding.
+    #[serde(skip)]
+    pub preserve_native_thinking: bool,
+
     /// A disabled thinking request must not regain a reasoning channel during raw batch recovery.
     #[serde(default)]
     pub reasoning_disabled: bool,
@@ -546,6 +550,7 @@ impl ParsingOptions {
             tool_call_parser,
             reasoning_parser,
             responses_emit_raw_reasoning: false,
+            preserve_native_thinking: false,
             reasoning_disabled: false,
             structured_response: false,
             default_thinking_mode: None,

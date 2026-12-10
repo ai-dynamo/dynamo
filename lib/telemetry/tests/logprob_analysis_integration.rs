@@ -413,6 +413,7 @@ fn create_response_with_linear_probs(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Vec::new(),
     }
 }
 
@@ -502,5 +503,6 @@ fn create_multi_choice_response(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Vec::new(),
     }
 }

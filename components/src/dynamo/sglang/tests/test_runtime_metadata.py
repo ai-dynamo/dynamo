@@ -55,6 +55,7 @@ def register():
 )
 def test_structural_tag_reasoning_policy_advertises_gate_availability(
     register,
+    monkeypatch,
     parser,
     skip_tokenizer_init,
     has_engine,
@@ -71,6 +72,15 @@ def test_structural_tag_reasoning_policy_advertises_gate_availability(
 
     tokenizer = Mock()
     tokenizer.encode.return_value = think_end_ids
+    # Model the legacy detector explicitly rather than depending on the SGLang
+    # version installed in the test environment.
+    monkeypatch.setattr(
+        register,
+        "ReasoningParser",
+        lambda **_: SimpleNamespace(
+            detector=SimpleNamespace(think_end_token="</think>")
+        ),
+    )
     engine = (
         SimpleNamespace(
             tokenizer_manager=SimpleNamespace(
@@ -90,6 +100,49 @@ def test_structural_tag_reasoning_policy_advertises_gate_availability(
         runtime_config, engine, server_args
     )
 
+    key = register.TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY
+    if expected is None:
+        assert key not in runtime_config.runtime_data
+    else:
+        assert json.loads(runtime_config.runtime_data[key]) is expected
+
+
+@pytest.mark.parametrize("think_end_ids, expected", [([9], True), ([], None)])
+def test_structural_tag_reasoning_policy_uses_control_id_accessor(
+    register, monkeypatch, think_end_ids, expected
+):
+    async def async_generate(*, require_reasoning=False):
+        pass
+
+    tokenizer = Mock()
+    # Printable <ctrl2> is ordinary, encodable text even if control IDs are
+    # unavailable. It must never serve as the token-native detector's proof.
+    tokenizer.encode.return_value = [42, 43, 44]
+    get_think_end_token_ids = Mock(return_value=think_end_ids)
+    monkeypatch.setattr(
+        register,
+        "ReasoningParser",
+        lambda **_: SimpleNamespace(
+            detector=SimpleNamespace(
+                think_end_token="<ctrl2>",
+                get_think_end_token_ids=get_think_end_token_ids,
+            )
+        ),
+    )
+    engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(tokenizer=tokenizer),
+        async_generate=async_generate,
+    )
+    runtime_config = register.ModelRuntimeConfig()
+
+    register.publish_sglang_structural_tag_reasoning_policy(
+        runtime_config,
+        engine,
+        SimpleNamespace(reasoning_parser="ergo", skip_tokenizer_init=False),
+    )
+
+    get_think_end_token_ids.assert_called_once_with(tokenizer)
+    tokenizer.encode.assert_not_called()
     key = register.TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY
     if expected is None:
         assert key not in runtime_config.runtime_data

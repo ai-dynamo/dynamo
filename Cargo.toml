@@ -116,8 +116,8 @@ dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.9.0" }
 dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
-dynamo-tokenizers = { version = "=4.3.2" }
-dynamo-renderer = { version = "=11.0.1" }
+dynamo-tokenizers = { version = "=4.5.1" }
+dynamo-renderer = { version = "=11.2.0" }
 dynamo-tokens = { path = "lib/tokens", version = "1.9.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.9.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.9.0" }
@@ -152,14 +152,14 @@ dynamo-scheduler = { path = "lib/router/scheduler", version = "1.9.0" }
 dynamo-session-affinity = { path = "lib/router/session-affinity", version = "1.9.0" }
 dynamo-slot-tracker = { path = "lib/router/slot-tracker", version = "1.9.0" }
 dynamo-worker-selection = { path = "lib/router/worker-selection", version = "1.9.0" }
-dynamo-protocols = { version = "=11.1.0" }
+dynamo-protocols = { version = "=11.2.0" }
 dynamo-decisions = { version = "=0.1.2", features = ["utoipa"] }
-dynamo-parsers = { version = "=12.0.2" }
+dynamo-parsers = { version = "=12.0.3" }
 
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.10.17" }
+dynamo-parsers-v2 = { version = "=0.10.22" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
 dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }

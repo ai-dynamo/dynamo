@@ -69,6 +69,9 @@ pub struct DeltaGenerator {
     service_tier: Option<dynamo_protocols::types::ServiceTierResponse>,
     /// Choice indices for which the assistant role has already been emitted.
     emitted_role_choices: HashSet<u32>,
+    /// Parser-local call indices are scoped to a response choice.
+    token_opened_calls: HashSet<(u32, usize)>,
+    token_tool_choices: HashSet<u32>,
     suppress_top_logprobs: bool,
     tool_call_eos_enabled: bool,
     /// Whether the unary response should include prompt logprobs at its root.
@@ -88,6 +91,8 @@ impl DeltaGenerator {
             ),
             service_tier: None,
             emitted_role_choices: HashSet::new(),
+            token_opened_calls: HashSet::new(),
+            token_tool_choices: HashSet::new(),
             suppress_top_logprobs: false,
             tool_call_eos_enabled: false,
             should_return_prompt_logprobs: false,
@@ -227,6 +232,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         }
     }
 
@@ -255,6 +261,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         }
     }
 
@@ -271,6 +278,82 @@ impl DeltaGenerator {
     pub fn get_usage(&self) -> dynamo_protocols::types::CompletionUsage {
         self.state.get_usage()
     }
+
+    /// Keep each parser event in its own choice delta so channel order survives
+    /// a backend chunk containing reasoning, visible text and complete calls.
+    fn project_token_output(
+        &mut self,
+        response: &mut NvCreateChatCompletionStreamResponse,
+        output: crate::request_state::token_parser::TokenParserOutput,
+    ) -> anyhow::Result<()> {
+        use dynamo_parsers_v2::UnifiedParserEvent;
+        use dynamo_protocols::types::{
+            ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, FunctionCallStream,
+            FunctionType,
+        };
+
+        let mut template = response.inner.choices.remove(0);
+        let index = template.index;
+        let role = template.delta.role.take();
+        let mut finish_reason = template.finish_reason.take();
+        response.token_parsed_choices.push(index);
+        for event in output.events {
+            let mut choice = template.clone();
+            match event {
+                UnifiedParserEvent::Text(text) if !text.is_empty() => {
+                    choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
+                }
+                UnifiedParserEvent::Reasoning(text) if !text.is_empty() => {
+                    choice.delta.reasoning_content = Some(text);
+                }
+                UnifiedParserEvent::ToolCall(call) => {
+                    let tool_index = u32::try_from(call.tool_index)?;
+                    let first = self.token_opened_calls.insert((index, call.tool_index));
+                    if call.complete {
+                        self.token_tool_choices.insert(index);
+                    }
+                    response
+                        .tool_call_completion
+                        .push(super::ToolCallCompletion {
+                            choice_index: index,
+                            tool_index,
+                            complete: call.complete,
+                        });
+                    choice.delta.tool_calls = Some(vec![ChatCompletionMessageToolCallChunk {
+                        custom: None,
+                        index: tool_index,
+                        id: first.then(|| format!("call-{}", uuid::Uuid::new_v4())),
+                        r#type: first.then_some(FunctionType::Function),
+                        function: Some(FunctionCallStream {
+                            name: first.then_some(call.name).flatten(),
+                            arguments: Some(call.arguments),
+                        }),
+                    }]);
+                }
+                UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd => {
+                    anyhow::bail!(
+                        "token parser message phases require a boundary-aware projection"
+                    );
+                }
+                UnifiedParserEvent::ToolCallAbandoned { .. } => {
+                    anyhow::bail!("token parser tool abandonment requires a buffering projection");
+                }
+                UnifiedParserEvent::Text(_) | UnifiedParserEvent::Reasoning(_) => continue,
+            }
+            response.inner.choices.push(choice);
+        }
+        if finish_reason == Some(dynamo_protocols::types::FinishReason::Stop)
+            && self.token_tool_choices.contains(&index)
+        {
+            finish_reason = Some(dynamo_protocols::types::FinishReason::ToolCalls);
+        }
+        if response.inner.choices.is_empty() {
+            response.inner.choices.push(template);
+        }
+        response.inner.choices[0].delta.role = role;
+        response.inner.choices.last_mut().unwrap().finish_reason = finish_reason;
+        Ok(())
+    }
 }
 
 /// Implements the [`crate::openai::DeltaGeneratorExt`] trait for [`DeltaGenerator`], allowing
@@ -281,7 +364,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
     /// * `delta` - The backend response containing generated text and metadata.
     fn choice_from_postprocessor(
         &mut self,
-        delta: crate::worker::llm_backend::BackendOutput,
+        mut delta: crate::worker::llm_backend::BackendOutput,
     ) -> anyhow::Result<NvCreateChatCompletionStreamResponse> {
         if let Err(error) = self
             .state
@@ -297,12 +380,19 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
         }
         self.state.update_usage_from_backend_output(&delta);
 
-        let logprobs = self.create_logprobs(
-            delta.tokens,
-            &delta.token_ids,
-            delta.log_probs,
-            delta.top_logprobs,
-        );
+        let token_output = delta.token_parser_output.take();
+        // Raw model-token scores cannot yet be attributed to parsed call and
+        // reasoning events. Request admission rejects Ergo logprobs.
+        let logprobs = if token_output.is_some() {
+            None
+        } else {
+            self.create_logprobs(
+                delta.tokens,
+                &delta.token_ids,
+                delta.log_probs,
+                delta.top_logprobs,
+            )
+        };
 
         // Map backend finish reasons to OpenAI's finish reasons.
         let finish_reason = match delta.finish_reason.as_ref() {
@@ -326,7 +416,15 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
 
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
-        let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
+        let text = if token_output.is_some() {
+            None
+        } else {
+            delta.text
+        };
+        let mut stream_response = self.create_choice(index, text, finish_reason, logprobs);
+        if let Some(output) = token_output {
+            self.project_token_output(&mut stream_response, *output)?;
+        }
         if self.tool_call_eos_enabled && delta.finish_reason == Some(worker::FinishReason::EoS) {
             stream_response.model_eos.push(index);
         }
@@ -433,6 +531,158 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_projection_rejects_tool_abandonment_without_sending_a_partial_response() {
+        use crate::request_state::token_parser::TokenParserOutput;
+        use dynamo_parsers_v2::UnifiedParserEvent;
+
+        let mut generator = create_test_request().response_generator("token-abandon".into());
+        let mut backend = final_backend_output();
+        backend.token_parser_output = Some(Box::new(TokenParserOutput {
+            events: vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+        }));
+        let error = generator.choice_from_postprocessor(backend).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a buffering projection")
+        );
+    }
+
+    #[test]
+    fn token_parser_projection_preserves_event_order_and_completed_calls() {
+        use crate::request_state::token_parser::TokenParserOutput;
+        use dynamo_parsers_v2::{ToolCallDelta, UnifiedParserEvent};
+        use dynamo_protocols::types::{ChatCompletionMessageContent, FinishReason};
+
+        for (terminal_finish, expected_finish) in [
+            (worker::FinishReason::Stop, FinishReason::ToolCalls),
+            (worker::FinishReason::Length, FinishReason::Length),
+        ] {
+            let mut generator = create_test_request().response_generator("token-order".into());
+            let mut backend = final_backend_output();
+            backend.token_parser_output = Some(Box::new(TokenParserOutput {
+                events: vec![
+                    UnifiedParserEvent::Text("A".into()),
+                    UnifiedParserEvent::Reasoning("B".into()),
+                    UnifiedParserEvent::ToolCall(ToolCallDelta {
+                        tool_index: 0,
+                        name: Some("f".into()),
+                        arguments: "{}".into(),
+                        complete: true,
+                    }),
+                    UnifiedParserEvent::Text("C".into()),
+                ],
+            }));
+            let response = generator.choice_from_postprocessor(backend).unwrap();
+            assert_eq!(response.token_parsed_choices, vec![0]);
+            let choices = &response.inner.choices;
+            assert_eq!(choices.len(), 4);
+            assert_eq!(
+                choices[0].delta.content,
+                Some(ChatCompletionMessageContent::Text("A".into()))
+            );
+            assert_eq!(choices[1].delta.reasoning_content.as_deref(), Some("B"));
+            let call = &choices[2].delta.tool_calls.as_ref().unwrap()[0];
+            assert!(call.id.as_deref().unwrap().starts_with("call-"));
+            assert_eq!(call.function.as_ref().unwrap().name.as_deref(), Some("f"));
+            assert_eq!(
+                response.tool_call_completion,
+                vec![super::super::ToolCallCompletion {
+                    choice_index: 0,
+                    tool_index: 0,
+                    complete: true,
+                }]
+            );
+            assert_eq!(
+                choices[3].delta.content,
+                Some(ChatCompletionMessageContent::Text("C".into()))
+            );
+            assert_eq!(choices[3].finish_reason, Some(FinishReason::ToolCalls));
+            assert!(
+                choices[..3]
+                    .iter()
+                    .all(|choice| choice.finish_reason.is_none())
+            );
+            assert!(
+                choices[1..]
+                    .iter()
+                    .all(|choice| choice.delta.role.is_none())
+            );
+            assert!(choices.iter().all(|choice| choice.logprobs.is_none()));
+
+            // Clients see one choice per chunk, in channel order (SGLang's native shape).
+            let mut with_usage = response.clone();
+            with_usage.inner.usage = Some(
+                serde_json::from_value(serde_json::json!({
+                    "prompt_tokens": 1, "completion_tokens": 4, "total_tokens": 5
+                }))
+                .unwrap(),
+            );
+            with_usage.nvext = Some(serde_json::json!({"marker": true}));
+            with_usage.llm_metrics = Some(Default::default());
+            let parts = super::super::split_stream_choices(
+                dynamo_error::annotated::Annotated::from_data(with_usage),
+            )
+            .collect::<Vec<_>>();
+            assert_eq!(parts.len(), 4);
+            let split: Vec<_> = parts
+                .iter()
+                .map(|part| part.data.as_ref().unwrap())
+                .collect();
+            assert!(split.iter().all(|data| data.inner.choices.len() == 1));
+            for (data, expected) in split.iter().zip(choices) {
+                assert_eq!(&data.inner.choices[0], expected);
+            }
+            assert!(split[..3].iter().all(|data| data.inner.usage.is_none()));
+            assert!(split[..3].iter().all(|data| data.nvext.is_none()));
+            assert!(split[0].llm_metrics.is_some());
+            assert!(split[1..].iter().all(|data| data.llm_metrics.is_none()));
+            assert!(
+                split[1..]
+                    .iter()
+                    .all(|data| data.tool_call_completion.is_empty())
+            );
+            assert_eq!(split[3].inner.usage.as_ref().unwrap().total_tokens, 5);
+            assert!(split[3].nvext.is_some());
+            assert!(split.iter().all(|data| data.inner.id == response.inner.id));
+
+            let mut terminal = final_backend_output();
+            terminal.token_parser_output = Some(Box::new(TokenParserOutput { events: vec![] }));
+            terminal.finish_reason = Some(terminal_finish);
+            let response = generator.choice_from_postprocessor(terminal).unwrap();
+            assert_eq!(
+                response.inner.choices[0].finish_reason,
+                Some(expected_finish)
+            );
+        }
+    }
+
+    #[test]
+    fn token_parser_empty_call_history_keeps_stop_and_marker_is_frontend_only() {
+        let mut generator = create_test_request().response_generator("token-no-calls".into());
+        let mut backend = final_backend_output();
+        backend.token_parser_output = Some(Box::new(
+            crate::request_state::token_parser::TokenParserOutput { events: vec![] },
+        ));
+        assert!(
+            serde_json::to_value(&backend)
+                .unwrap()
+                .get("token_parser_output")
+                .is_none()
+        );
+        let response = generator.choice_from_postprocessor(backend).unwrap();
+        assert_eq!(
+            response.inner.choices[0].finish_reason,
+            Some(dynamo_protocols::types::FinishReason::Stop)
+        );
+        assert!(
+            serde_json::to_value(response)
+                .unwrap()
+                .get("token_parsed_choices")
+                .is_none()
+        );
+    }
     use super::*;
     use crate::openai::DeltaGeneratorExt;
     use crate::{
@@ -556,6 +806,7 @@ mod tests {
             encoder_result: None,
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         }
     }
 
@@ -880,6 +1131,7 @@ mod tests {
             }))),
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         }
     }
 
@@ -1327,6 +1579,7 @@ mod tests {
             engine_data: None, // engine didn't provide any data
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         };
 
         let response = generator

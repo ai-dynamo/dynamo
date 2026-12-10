@@ -96,7 +96,7 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 
 ## Known Limitations
 
-Migration is silently skipped for two request types even when `--migration-limit` is greater than 0. Know these before relying on it:
+Migration is skipped for the following request types even when `--migration-limit` is greater than 0:
 
 ### Multiple Choices (`n > 1`)
 
@@ -105,6 +105,10 @@ Request migration is **not supported** for OpenAI-compatible requests that ask f
 ### Guided Decoding (Structured Output)
 
 Request migration is **not supported** for requests that use guided decoding (structured output / JSON schema). When a worker fails mid-stream, the error is propagated to the client instead of migrating. Inference backends initialize the guided-decoding finite state machine (FSM) fresh for every request and advance it only on newly-generated tokens; a migrated worker replays prior tokens as context but starts the FSM from the schema root, and that mismatch produces corrupted output (typically duplicated or nested JSON). This applies equally to all backends (vLLM, SGLang, TRT-LLM).
+
+### Token-native Ergo
+
+Ergo requests served with `--dyn-chat-processor dynamo` or `--dyn-chat-processor sglang` cannot migrate, including plain single-choice requests. The [Ergo recipe](../../recipes/model-recipes/ergo.mdx) uses the Dynamo chat processor and the `ergo` reasoning and tool-call parsers. These requests receive zero retries even with `--migration-limit 3`, both when the first worker cannot connect and when it disconnects after sending tokens. The migration path cannot restore the native parser state.
 
 ## Benefits
 

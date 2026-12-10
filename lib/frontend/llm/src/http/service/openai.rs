@@ -77,7 +77,7 @@ use dynamo_frontend_protocols::openai::{
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
     chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
-        NvCreateChatCompletionStreamResponse,
+        NvCreateChatCompletionStreamResponse, split_stream_choices,
     },
     classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
@@ -4710,6 +4710,11 @@ async fn chat_completions(
     );
 
     let nvtx_validate = dynamo_nvtx_keyed_range!("frontend.http.chat.validate", nvtx_key);
+    let native_null_thinking = request
+        .chat_template_args
+        .as_ref()
+        .and_then(|args| args.get("thinking"))
+        .is_some_and(serde_json::Value::is_null);
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut request);
     if allowed_tools.is_some()
         && request
@@ -4725,11 +4730,6 @@ async fn chat_completions(
         inflight_guard.mark_error(extract_error_type_from_response(&response));
         return Err(response);
     }
-    if let Err(err_response) = normalize_chat_reasoning_template_args(&mut request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-        return Err(err_response);
-    }
-
     // Retain API identity here while all engine/parser paths receive functions.
     let mut custom_tools =
         dynamo_frontend_protocols::openai::chat_completions::custom_tools::ChatCustomToolAdapter::prepare(
@@ -4824,6 +4824,15 @@ async fn chat_completions(
         parsing_options,
         ..
     } = engine_selection;
+
+    if let Err(err_response) = normalize_chat_reasoning_template_args(
+        &mut request,
+        Some(&parsing_options),
+        native_null_thinking,
+    ) {
+        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        return Err(err_response);
+    }
 
     // Beam route, before generic validation (which rejects what this normalizes): a
     // legacy `builtin_tools` declaration is promoted into `tools` (see
@@ -4989,7 +4998,7 @@ async fn chat_completions(
                     set_stream_semantic_error(&response, &producer_error_signal);
                 // Conversion consumes the typed error. Preserve only its cheap,
                 // borrowed classification before it becomes an SSE error string.
-                let response_error_type = response.error.as_ref().map(stream_error_type);
+                let mut response_error_type = response.error.as_ref().map(stream_error_type);
 
                 // When parallel_tool_calls is false, surface only the first tool call
                 // Keep index 0 and drop any higher indexes
@@ -5054,28 +5063,31 @@ async fn chat_completions(
                     );
                 }
 
-                // Convert to SSE event (this consumes the response).
+                // Convert to SSE events (this consumes the response), one choice per chunk.
                 // EventConverter will detect `event: "error"` and convert to SSE error events.
-                let sse_result = process_chat_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
-                    &mut response_collector,
-                    &mut http_queue_guard,
-                    reasoning_field,
-                );
+                for part in split_stream_choices(response) {
+                    let sse_result =
+                        process_chat_response_using_event_converter_and_observe_metrics(
+                            EventConverter::from(part),
+                            &mut response_collector,
+                            &mut http_queue_guard,
+                            reasoning_field,
+                        );
 
-                if semantic_error && matches!(&sse_result, Ok(Some(_))) {
-                    producer_error_signal.mark_terminal_event_emitted();
-                }
+                    if semantic_error && matches!(&sse_result, Ok(Some(_))) {
+                        producer_error_signal.mark_terminal_event_emitted();
+                    }
 
-                // Side-channel events come first, then the regular data event.
-                match sse_result {
-                    Ok(Some(ev)) => events.push(Ok(ev)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        if let Some(error_type) = response_error_type {
-                            producer_error_signal.set(error_type);
+                    // Side-channel events come first, then the regular data events.
+                    match sse_result {
+                        Ok(Some(ev)) => events.push(Ok(ev)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Some(error_type) = response_error_type.take() {
+                                producer_error_signal.set(error_type);
+                            }
+                            events.push(Err(e));
                         }
-                        events.push(Err(e));
                     }
                 }
 
@@ -5237,19 +5249,31 @@ pub fn validate_chat_completion_unsupported_fields(
     Ok(())
 }
 
-/// Normalizes OpenAI-style reasoning controls before chat completion validation.
+/// Normalize reasoning controls using the selected model's policy.
 fn normalize_chat_reasoning_template_args(
     request: &mut NvCreateChatCompletionRequest,
+    parsing_options: Option<&ParsingOptions>,
+    native_null_thinking: bool,
 ) -> Result<(), ErrorResponse> {
-    request.normalize_reasoning_template_args().map_err(|e| {
-        ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: 400,
-                message: VALIDATION_PREFIX.to_string() + &e.to_string(),
-            },
-        )
-    })
+    let preserve_native_thinking =
+        parsing_options.is_some_and(|options| options.preserve_native_thinking);
+    if preserve_native_thinking && native_null_thinking {
+        request
+            .chat_template_args
+            .get_or_insert_with(Default::default)
+            .insert("thinking".into(), serde_json::Value::Null);
+    }
+    request
+        .normalize_reasoning_template_args_for_model(preserve_native_thinking)
+        .map_err(|e| {
+            ErrorMessage::from_http_error(
+                ErrorClass::InvalidRequest,
+                HttpError {
+                    code: 400,
+                    message: VALIDATION_PREFIX.to_string() + &e.to_string(),
+                },
+            )
+        })
 }
 
 fn request_stream_can_defer_all_output(
@@ -5691,6 +5715,7 @@ async fn responses(
         safety_identifier: request.inner.safety_identifier.clone(),
     };
     let request_id = request.id().to_string();
+    request.insert(dynamo_preprocessor::CLIENT_STREAMING_CONTEXT_KEY, streaming);
     let (orig_request, context) = request.into_parts();
 
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
@@ -5711,8 +5736,20 @@ async fn responses(
     if let Some(indices) = tool_indices {
         chat_request.restore_responses_tool_locations(&indices);
     }
+    let native_null_thinking = chat_request
+        .chat_template_args
+        .as_ref()
+        .and_then(|args| args.get("thinking"))
+        .is_some_and(serde_json::Value::is_null);
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
-    if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
+    if let Err(err_response) = normalize_chat_reasoning_template_args(
+        &mut chat_request,
+        engine_selection
+            .as_ref()
+            .ok()
+            .map(|(_, selection)| &selection.parsing_options),
+        native_null_thinking,
+    ) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
@@ -11067,6 +11104,111 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_chat_reasoning_template_args_preserves_native_ergo_thinking() {
+        for (parser, preserve_native_thinking) in [
+            (Some("ergo"), true),
+            (None, true),
+            (Some("qwen3"), false),
+            (None, false),
+        ] {
+            for native in [
+                serde_json::Value::Null,
+                serde_json::json!(false),
+                serde_json::json!(true),
+            ] {
+                let mut request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "model": "test-model", "messages": [{"role": "user", "content": "Hello"}],
+                        "chat_template_kwargs": {"thinking": native, "enable_thinking": true}
+                    }))
+                    .unwrap();
+                let parsing = ParsingOptions {
+                    preserve_native_thinking,
+                    ..ParsingOptions::new(parser.map(str::to_string), parser.map(str::to_string))
+                };
+                normalize_chat_reasoning_template_args(
+                    &mut request,
+                    Some(&parsing),
+                    native.is_null(),
+                )
+                .unwrap();
+                let args = request.chat_template_args.as_ref().unwrap();
+                let expected = if preserve_native_thinking {
+                    native.clone()
+                } else if native.is_null() {
+                    serde_json::json!(true)
+                } else {
+                    native.clone()
+                };
+                assert_eq!(
+                    args["thinking"], expected,
+                    "parser={parser:?}, preserve_native_thinking={preserve_native_thinking}, native={native}"
+                );
+                if preserve_native_thinking {
+                    assert_eq!(
+                        args["enable_thinking"],
+                        serde_json::json!(native.as_bool().unwrap_or(false))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_normalize_ergo_native_null_after_server_template_defaults() {
+        let mut defaults = dynamo_model_card::frontend_config::ChatTemplateDefaults::default();
+        defaults.set_default_chat_template_kwargs(
+            serde_json::json!({"thinking": true, "custom": "default"})
+                .as_object()
+                .cloned(),
+        );
+        for preserve_native_thinking in [false, true] {
+            for include_alias in [false, true] {
+                let mut request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "model": "test-model", "messages": [{"role": "user", "content": "Hello"}],
+                        "chat_template_kwargs": {"thinking": null}
+                    }))
+                    .unwrap();
+                if include_alias {
+                    request
+                        .chat_template_args
+                        .as_mut()
+                        .unwrap()
+                        .insert("enable_thinking".into(), serde_json::json!(true));
+                }
+                let native_null_thinking =
+                    request.chat_template_args.as_ref().unwrap()["thinking"].is_null();
+                super::super::apply_chat_template_defaults(&defaults, &mut request);
+                let parsing = ParsingOptions {
+                    preserve_native_thinking,
+                    ..Default::default()
+                };
+                normalize_chat_reasoning_template_args(
+                    &mut request,
+                    Some(&parsing),
+                    native_null_thinking,
+                )
+                .unwrap();
+                let args = request.chat_template_args.unwrap();
+                assert_eq!(
+                    args["thinking"],
+                    if preserve_native_thinking {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(true)
+                    }
+                );
+                assert_eq!(
+                    args["enable_thinking"],
+                    serde_json::json!(!preserve_native_thinking)
+                );
+                assert_eq!(args["custom"], "default");
+            }
+        }
+    }
+
+    #[test]
     fn test_normalize_chat_reasoning_template_args_error_response() {
         let mut request: NvCreateChatCompletionRequest =
             serde_json::from_value(serde_json::json!({
@@ -11076,7 +11218,7 @@ mod tests {
             }))
             .unwrap();
 
-        let result = normalize_chat_reasoning_template_args(&mut request);
+        let result = normalize_chat_reasoning_template_args(&mut request, None, false);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -11599,6 +11741,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -12417,6 +12560,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -13262,6 +13406,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         Annotated {
             id: Some("test-id".to_string()),
@@ -14413,6 +14558,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         }
     }
 

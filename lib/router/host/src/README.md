@@ -30,6 +30,11 @@ decode for conditional disaggregation. `EncoderRouter` sends the encode hop thro
 round-robin `PushRouter`. `prefill_router/conditional_bypass.rs` plans conditional admission;
 `prefill_router/mod.rs` handles the Prefill hop and Decode continuation.
 
+Requests using the native Ergo token parser cannot migrate: `Migration` allows
+zero retries even when `--migration-limit` is positive. This applies before the
+first worker connects and after it has sent tokens, including plain single-choice
+requests. Replay cannot restore the token parser's CONTROL state.
+
 A `RoutingHost` serves one worker set. What it holds (composition, not call order):
 
 ```mermaid

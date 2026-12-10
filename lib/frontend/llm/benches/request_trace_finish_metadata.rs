@@ -117,6 +117,7 @@ fn backend_outputs(count: usize) -> Vec<BackendOutput> {
             routing_data: None,
             encoder_result: None,
             jailed_text: None,
+            token_parser_output: None,
         })
         .collect()
 }
