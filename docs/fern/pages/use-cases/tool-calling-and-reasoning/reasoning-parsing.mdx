@@ -146,8 +146,8 @@ backend, so their encoded reasoning is lost from the conversation.
 
 Without either request option, the serving deployment decides whether Dynamo
 returns raw reasoning. With no explicit policy, raw reasoning is returned when
-the worker configures any reasoning parser, as vLLM's and SGLang's own
-Responses servers do, or, when no reasoning parser is configured, when its tool
+the worker configures any reasoning parser, as the Responses servers of
+`vllm serve` and `python -m sglang.launch_server` do, or, when no reasoning parser is configured, when its tool
 parser is `kimi_k3` or `glm47`. Workers with neither don't return it by default.
 Explicit request options work regardless of this default.
 

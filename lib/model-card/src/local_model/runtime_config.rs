@@ -496,7 +496,8 @@ impl ModelRuntimeConfig {
         }
 
         // Without an explicit policy, a configured reasoning parser returns its
-        // reasoning, as vLLM's and SGLang's own Responses servers do. Kimi K3 and
+        // reasoning, as the Responses servers of `vllm serve` and
+        // `python -m sglang.launch_server` do. Kimi K3 and
         // GLM-4.7 tool parsers also carry the reasoning channel, so they count
         // when no reasoning parser is set.
         self.reasoning_parser.is_some()
