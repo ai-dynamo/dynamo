@@ -357,10 +357,12 @@ def _follow_restored_worker() -> int:
             return 0
         # A worker without a handler yet would drop the signal; it gets it
         # once it has one.
-        if worker is not None and stopping is not None and not signalled:
-            if _catches_signal(worker, stopping):
+        # Read once: a second stop may replace it between the check and the kill.
+        stop = stopping
+        if worker is not None and stop is not None and not signalled:
+            if _catches_signal(worker, stop):
                 with contextlib.suppress(ProcessLookupError):
-                    os.kill(worker, stopping)
+                    os.kill(worker, stop)
                 signalled = True
         time.sleep(_FOLLOW_INTERVAL_S)
 
