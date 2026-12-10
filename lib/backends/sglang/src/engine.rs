@@ -320,6 +320,10 @@ impl SglangEngine {
             );
             return Ok(None);
         }
+        let refusals = native
+            .iter()
+            .map(|http| http.refuse_language_only(deadline));
+        futures::future::try_join_all(refusals).await?;
         Ok(Some(native))
     }
 }
@@ -364,6 +368,11 @@ impl LLMEngine for SglangEngine {
             config
                 .runtime_data
                 .insert("sglang_generate".into(), true.into());
+            config.runtime_data.insert(
+                dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY
+                    .into(),
+                generate_engine_info(&node.engine),
+            );
         }
         let mut native_http = native_http.map(Vec::into_iter);
         let listeners = started
@@ -836,6 +845,25 @@ fn omitted_max_tokens_default(
         .filter(|remaining| *remaining >= min_tokens.unwrap_or(0).max(1))
 }
 
+/// What the frontend's SGLang format needs to continue migrated requests.
+/// All listeners of a node share one engine launch, so one listener's
+/// settings describe them all.
+fn generate_engine_info(engine: &EngineInfo) -> serde_json::Value {
+    let preferred = engine
+        .preferred_sampling_params
+        .as_deref()
+        .filter(|json| !json.is_empty())
+        .map(|json| {
+            // An unparsable value stays a string, and the frontend refuses to migrate.
+            serde_json::from_str::<serde_json::Value>(json).unwrap_or_else(|_| json.into())
+        });
+    serde_json::json!({
+        "preferred_sampling_params": preferred,
+        "skip_tokenizer_init": engine.skip_tokenizer_init,
+        "combined_token_limit": combined_token_limit(engine),
+    })
+}
+
 /// The node's one worker registration: the start listener's identity and
 /// limits, the least KV capacity of any listener, and DP ranks
 /// `[start_rank, start_rank + size)`.
@@ -1004,6 +1032,33 @@ mod tests {
     /// The engine's view of discovery responses that `update` rewrites.
     fn discovery(update: impl FnOnce(&mut Reported)) -> EngineInfo {
         try_discovery(update).unwrap()
+    }
+
+    #[test]
+    fn generate_engine_info_advertises_the_launch_settings() {
+        let info = discovery(|reported| {
+            reported.model.preferred_sampling_params = Some(r#"{"max_new_tokens": 9}"#.into());
+            reported.server.skip_tokenizer_init = true;
+            reported.server.max_context_length = 4096;
+            reported.server.num_reserved_tokens = 4;
+        });
+        assert_eq!(
+            super::generate_engine_info(&info),
+            json!({
+                "preferred_sampling_params": {"max_new_tokens": 9},
+                "skip_tokenizer_init": true,
+                "combined_token_limit": 4092,
+            })
+        );
+        for (raw, advertised) in [("", json!(null)), ("not json", json!("not json"))] {
+            let info = discovery(|reported| {
+                reported.model.preferred_sampling_params = Some(raw.into());
+            });
+            assert_eq!(
+                super::generate_engine_info(&info)["preferred_sampling_params"],
+                advertised
+            );
+        }
     }
 
     fn options() -> SglangEngineOptions {

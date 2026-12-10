@@ -28,24 +28,18 @@
 //! - `NATS_TLS_CLIENT_CERT_PATH`: client cert PEM for mutual TLS (optional)
 //! - `NATS_TLS_CLIENT_KEY_PATH`: client key PEM for mutual TLS (optional)
 //! - `NATS_TLS_INSECURE`: set to a truthy value to skip certificate verification (dev only)
-use crate::metrics::MetricsHierarchy;
 use crate::protocols::EndpointId;
 
 use anyhow::{Context, Result};
-use async_nats::connection::State;
 use async_nats::{ConnectError, ConnectErrorKind, ConnectOptions, Subscriber, client, jetstream};
-use async_trait::async_trait;
 use bytes::Bytes;
 use derive_builder::Builder;
 use futures::{StreamExt, TryStreamExt};
-use prometheus::{Counter, Gauge, Histogram, HistogramOpts, IntCounter, IntGauge, Opts, Registry};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::fs::File as TokioFile;
-use tokio::io::AsyncRead;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -1137,6 +1131,7 @@ pub fn instance_subject(endpoint_id: &EndpointId, instance_id: u64) -> String {
 mod tests {
 
     use super::*;
+    use async_nats::connection::State;
     use figment::Jail;
     use serde::{Deserialize, Serialize};
 
@@ -1349,8 +1344,9 @@ mod tests {
     #[allow(clippy::result_large_err)]
     fn test_client_options_builder() {
         Jail::expect_with(|_jail| {
-            let opts = ClientOptions::builder().build();
-            assert!(opts.is_ok());
+            let opts = ClientOptions::builder().build().unwrap();
+            assert!(opts.tls_ca_cert_path.is_none());
+            assert!(!opts.tls_insecure);
             Ok(())
         });
 
@@ -1434,17 +1430,6 @@ mod tests {
             let opts = ClientOptions::builder().build().unwrap();
             assert!(opts.tls_insecure);
             assert!(opts.tls_ca_cert_path.is_none());
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_client_options_no_tls_by_default() {
-        Jail::expect_with(|_jail| {
-            let opts = ClientOptions::builder().build().unwrap();
-            assert!(opts.tls_ca_cert_path.is_none());
-            assert!(!opts.tls_insecure);
             Ok(())
         });
     }

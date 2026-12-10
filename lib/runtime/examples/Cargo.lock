@@ -888,6 +888,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmp-serde",
+ "rustc-hash",
  "rustls",
  "rustls-pemfile",
  "serde",
