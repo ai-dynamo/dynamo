@@ -10,8 +10,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-#[cfg(test)]
-use super::replica_sync::SessionAffinityUpdate;
 use super::{SessionAffinityMode, replica_sync::ReplicaSyncRuntime};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
@@ -29,6 +27,39 @@ use dynamo_session_affinity::host::{
 
 #[cfg(test)]
 pub(super) use dynamo_session_affinity::host::ReplicaApplyOutcome;
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TestReplicaUpdate {
+    pub(super) session_id: String,
+    pub(super) worker_id: u64,
+    pub(super) dp_rank: Option<u32>,
+    pub(super) sequence: u64,
+    pub(super) writer_id: u64,
+}
+
+#[cfg(test)]
+struct TestUpdateSender {
+    tx: tokio::sync::mpsc::Sender<TestReplicaUpdate>,
+}
+
+#[cfg(test)]
+impl dynamo_session_affinity::host::AffinityReplicaSink for TestUpdateSender {
+    fn publish(
+        &self,
+        session_id: &str,
+        target: dynamo_session_affinity::host::AffinityTarget,
+        version: dynamo_session_affinity::host::AffinityVersion,
+    ) {
+        let _ = self.tx.try_send(TestReplicaUpdate {
+            session_id: session_id.to_string(),
+            worker_id: target.worker_id,
+            dp_rank: target.dp_rank,
+            sequence: version.sequence,
+            writer_id: version.writer_id,
+        });
+    }
+}
 
 /// The pipeline's routing target; the table's `AffinityTarget` has the same
 /// shape and the two convert at this boundary.
@@ -78,18 +109,7 @@ impl AffinityCoordinator {
         self.inner
             .replica
             .get_or_try_init(|| async {
-                let (replica, router_id) =
-                    ReplicaSyncRuntime::start(client, self.inner.table.downgrade()).await?;
-                if !self
-                    .inner
-                    .table
-                    .enable_replication(router_id, replica.sink())
-                {
-                    return Err(anyhow::anyhow!(
-                        "session affinity table already has a replica sink installed"
-                    ));
-                }
-                Ok(replica)
+                ReplicaSyncRuntime::start(client, &self.inner.table).await
             })
             .await?;
         Ok(())
@@ -215,29 +235,15 @@ impl AffinityCoordinator {
         &self,
         router_id: u64,
         capacity: usize,
-    ) -> tokio::sync::mpsc::Receiver<SessionAffinityUpdate> {
-        let (replica, rx) = ReplicaSyncRuntime::for_test(capacity);
+    ) -> tokio::sync::mpsc::Receiver<TestReplicaUpdate> {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
         assert!(
             self.inner
                 .table
-                .enable_replication(router_id, replica.sink()),
+                .enable_replication(router_id, Arc::new(TestUpdateSender { tx })),
             "session affinity test replica already enabled"
         );
-        self.inner
-            .replica
-            .set(replica)
-            .unwrap_or_else(|_| panic!("session affinity test replica already enabled"));
         rx
-    }
-
-    #[cfg(test)]
-    pub(super) fn next_version_for_test(&self) -> dynamo_session_affinity::host::AffinityVersion {
-        self.inner.table.next_version()
-    }
-
-    #[cfg(test)]
-    pub(super) fn table_for_test(&self) -> dynamo_session_affinity::host::WeakSessionAffinity {
-        self.inner.table.downgrade()
     }
 
     #[cfg(test)]

@@ -63,7 +63,9 @@ mod concurrent_radix_tree_compressed;
 mod config;
 pub mod cuckoo;
 mod edge_index;
+pub(crate) mod forward_prefix;
 pub mod host;
+pub(crate) mod hybrid_prefix;
 mod identity;
 mod kv_cache_groups;
 mod kv_hints;
@@ -72,9 +74,17 @@ mod local;
 mod lookup;
 mod lower_tier;
 mod lower_tier_indexers;
+mod match_observer;
 mod metrics;
 #[cfg(test)]
 mod mm_exclusion_tests;
+#[cfg(test)]
+mod mm_labels_tests;
+#[cfg(test)]
+mod mm_test_utils;
+mod native_block_ids;
+#[cfg(test)]
+mod native_block_ids_tests;
 #[cfg(feature = "bench")]
 mod observation;
 mod overlap;
@@ -163,11 +173,13 @@ pub use lower_tier::{
     CacheOwnerBlockCounts, KvTransferExtensions, LowerTierContinuation, LowerTierIndexer,
     LowerTierMatchDetails,
 };
+pub(crate) use lower_tier_indexers::query_lower_tiers_with_hybrid;
 pub use lower_tier_indexers::{
     LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, TieredMatchProvider,
-    lower_tier_query_order, query_lower_tiers_with_options,
+    lower_tier_query_order, max_reusable_blocks, query_lower_tiers_with_options,
     query_lower_tiers_with_options_and_snapshot,
 };
+pub(crate) use match_observer::{MatchEdge, MatchObserver};
 pub use metrics::{
     EventKind, EventWarningKind, KvIndexerMetrics, METRIC_EVENT_CLEARED, METRIC_EVENT_REMOVED,
     METRIC_EVENT_STORED, METRIC_STATUS_ALLOCATION_FAILED, METRIC_STATUS_BLOCK_NOT_FOUND,
