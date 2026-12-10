@@ -3,8 +3,8 @@
 
 use std::{
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -92,7 +92,6 @@ struct PolicyReplica {
     /// The model `start` found. A later `Describe` that reports another one fails.
     model: OnceLock<String>,
     metadata: RwLock<Bytes>,
-    estimated_finish_ms: Arc<AtomicU64>,
     closed: CancellationToken,
 }
 
@@ -104,7 +103,6 @@ impl PolicyReplica {
             state: AtomicU8::new(UNKNOWN),
             model: OnceLock::new(),
             metadata: RwLock::new(Bytes::new()),
-            estimated_finish_ms: Arc::new(AtomicU64::new(0)),
             closed: CancellationToken::new(),
         }
     }
@@ -181,8 +179,6 @@ impl PolicyReplica {
     async fn check(&self) -> Result<String, DynamoError> {
         match self.describe().await {
             Ok(info) => {
-                self.estimated_finish_ms
-                    .store(info.estimated_finish_ms, Ordering::Relaxed);
                 let replaced = std::mem::replace(&mut *self.metadata.write(), info.metadata);
                 // Freed here, after the guard: every session open reads this lock.
                 drop(replaced);

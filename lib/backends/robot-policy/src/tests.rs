@@ -4,7 +4,7 @@
 use super::*;
 use bytes::Bytes;
 use dynamo_runtime::pipeline::{Context, RequestStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Endpoint;
 use tonic::{Request, Response, Status};
@@ -254,14 +254,10 @@ async fn the_replica_is_lost_after_consecutive_failed_health_rounds_only() {
 }
 
 #[tokio::test]
-async fn health_check_tracks_estimated_finish_and_detects_down_or_model_change() {
+async fn health_check_detects_down_or_model_change() {
     let server = spawn_server(b"a", 15).await;
     let replica = started_replica(&server).await;
-    assert_eq!(replica.estimated_finish_ms.load(Ordering::Relaxed), 15);
-
-    server.estimate.store(42, Ordering::Relaxed);
     replica.check().await.unwrap();
-    assert_eq!(replica.estimated_finish_ms.load(Ordering::Relaxed), 42);
 
     *server.model.lock().unwrap() = "other-model".to_string();
     let err = replica.check().await.unwrap_err().to_string();
