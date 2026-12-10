@@ -5,6 +5,8 @@
 //! [`KvIndexerInterface`]. Enabled by `cfg(test)`, `testing`, or `bench`.
 
 use crate::KvIndexerInterface;
+#[cfg(any(test, feature = "testing"))]
+pub use crate::backend::test_util::{flush, flush_side, store_event};
 use crate::prelude::{
     ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData, KvCacheStoreData,
     KvCacheStoredBlockData, LocalBlockHash, OverlapScores, RouterEvent, WorkerId, WorkerWithDpRank,
@@ -361,4 +363,51 @@ pub fn assert_overlap_scores_eq(left: &OverlapScores, right: &OverlapScores, ctx
         "frequencies mismatch ({ctx}): left={:?} right={:?}",
         left.frequencies, right.frequencies
     );
+}
+
+/// The tagged store a worker publishes for one complete recurrent checkpoint.
+pub fn recurrent_store(
+    worker: WorkerWithDpRank,
+    tier: crate::prelude::StorageTier,
+    hash: u64,
+) -> RouterEvent {
+    use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag};
+    RouterEvent::with_storage_tier(
+        worker.worker_id,
+        KvCacheEvent {
+            event_id: 10,
+            dp_rank: worker.dp_rank,
+            data: KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: None,
+                blocks: vec![KvCacheStoredBlockData {
+                    block_hash: ExternalSequenceBlockHash(hash),
+                    tokens_hash: LocalBlockHash(0),
+                    mm_extra_info: None,
+                }],
+            }),
+        },
+        tier,
+    )
+    .with_kv_cache_group(KvCacheGroupTag {
+        kind: KvCacheGroupKind::RecurrentCheckpoint,
+    })
+}
+
+/// A fixed, explicitly sourced cache owner.
+pub fn cache_owner() -> dynamo_router_protocol::identity::CacheOwnerId {
+    use dynamo_router_protocol::identity::{
+        CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+        RoutingScopeId, StableDpSlotId,
+    };
+    CacheOwnerId::new(
+        PoolId::new(
+            IndexerDomainId::new(
+                CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+            ),
+            ClusterId::new(3),
+        ),
+        StableDpSlotId::new([4; 16], IdentitySource::Explicit),
+    )
 }

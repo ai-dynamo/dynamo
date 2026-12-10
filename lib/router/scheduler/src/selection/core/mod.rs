@@ -33,26 +33,25 @@ use crate::resolve::RouterResponsibilities;
 use crate::selector::{WorkerSelectionPolicy, WorkerSelector};
 use crate::shared_cache::SharedKvCache;
 use crate::tracking_hash::{TrackingHashContext, TrackingHashScope};
+use crate::types::{PotentialLoad, RejectThresholdsProvider, SessionContext};
 use crate::{
     KvSchedulerError, LocalScheduler, OverlapAnalysis, OverlapSignals, OverloadedWorkerProvider,
-    PotentialLoad, PrefillLoadEstimator, RejectThresholdsProvider, ScheduleMode, ScheduleRequest,
-    SessionContext, TieredOverlapRefresher, WorkerAvailabilityProvider, effective_prefill_tokens,
-    prefill_load_hint_from_effective_tokens,
+    PrefillLoadEstimator, ScheduleMode, ScheduleRequest, TieredOverlapRefresher,
+    WorkerAvailabilityProvider, effective_prefill_tokens, prefill_load_hint_from_effective_tokens,
 };
 use dynamo_kv_hashing::LocalBlockHash;
-use dynamo_kv_indexer::backend::{Indexer, IndexerPolicy};
-use dynamo_kv_indexer::registry::IndexRegistry;
+use dynamo_kv_indexer::IndexRegistry;
+use dynamo_kv_indexer::{Indexer, IndexerPolicy};
 use dynamo_kv_indexer::{LowerTierQueryOptions, RoutingDecisionHashes, TieredMatchDetails};
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
-use dynamo_slot_tracker::wire::PrefillLoadHint;
+use dynamo_slot_tracker::PrefillLoadHint;
 use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, LifecycleMutationOutcome, ReplicaRequestLeaseObserver,
     ReplicaWorkerPolicy, SequenceRequest, SequenceTrackerOptions, active_request_expiry_duration,
 };
 use dynamo_worker_selection::SharedCacheHits;
 use dynamo_worker_selection::WorkerInputs;
-use dynamo_worker_selection::lora_filter::{LoraWorkerFilter, narrow_allowed_worker_ids_by_lora};
 
 mod hint;
 mod operation;
@@ -76,10 +75,11 @@ use super::ingress::{KvEventIngress, LocalIndexIngress};
 use super::input::{PromptView, TrackingHashInput};
 use super::pending::{PendingKvCopy, PendingSelection, SelectionCache, SelectionCacheConfig};
 use super::types::{
-    ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse, PotentialLoadsRequest,
-    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
-    SelectResponse, SelectionWorkerConfig, SelectionWorkerLoad, WorkerCatalogRecord,
-    WorkerLifecycle, WorkerPatchRequest, WorkerRequest,
+    ModelLoadInspection, ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse,
+    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
+    SelectAndReserveRequest, SelectRequest, SelectResponse, SelectionWorkerConfig,
+    SelectionWorkerLoad, WorkerCatalogRecord, WorkerLifecycle, WorkerLoadInspection,
+    WorkerPatchRequest, WorkerRequest,
 };
 use crate::replication::AffinityBindingEvent;
 use crate::types::WorkerSelectionPolicyFactory;
@@ -181,7 +181,6 @@ impl SelectionEntry {
 pub struct SelectionHost {
     pub load: HostLoad,
     pub cache: HostCache,
-    pub eligibility: HostEligibility,
     pub telemetry: HostTelemetry,
     pub replication: HostReplication,
     pub hints: HostHints,
@@ -229,14 +228,6 @@ impl Default for KvIndexSource {
     fn default() -> Self {
         Self::Owned(Arc::new(LocalIndexIngress))
     }
-}
-
-/// Host-owned narrowing of the candidate set.
-#[derive(Clone, Default)]
-pub struct HostEligibility {
-    /// Narrows candidates to the workers that can serve the request's LoRA
-    /// adapter, strictly within the caller's `allowed_worker_ids`.
-    pub lora_worker_filter: Option<Arc<dyn LoraWorkerFilter>>,
 }
 
 /// Scheduler state the host consumes.

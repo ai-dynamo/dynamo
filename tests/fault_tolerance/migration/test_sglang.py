@@ -8,7 +8,6 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from pathlib import Path
 
 import psutil
 import pytest
@@ -24,6 +23,7 @@ from tests.utils.prometheus import sum_metric_samples
 # Customized utils for migration tests
 from .utils import (
     DynamoFrontendProcess,
+    expected_ongoing_migrations,
     managed_processes_concurrently,
     run_migration_test,
     wait_for_endpoint_instance_reduction,
@@ -370,7 +370,6 @@ class DynamoWorkerProcess(ManagedProcess):
         request,
         worker_id: str,
         frontend_port: int,
-        log_root: Path,
         disagg_mode: str | None = None,
         max_model_len: int = 8192,
         enable_metrics: bool = False,
@@ -428,7 +427,13 @@ class DynamoWorkerProcess(ManagedProcess):
             str(max_model_len),
         ]
         if not cuda_graph:
-            command.extend(["--disable-cuda-graph", "--disable-piecewise-cuda-graph"])
+            command.extend(
+                [
+                    "--disable-decode-cuda-graph",
+                    "--disable-prefill-cuda-graph",
+                    "--disable-piecewise-cuda-graph",
+                ]
+            )
         if disagg_mode is None:
             # Aggregated
             command.append("--skip-tokenizer-init")
@@ -482,7 +487,7 @@ class DynamoWorkerProcess(ManagedProcess):
                 (f"http://localhost:{frontend_port}/v1/models", check_models_api)
             )
 
-        log_dir = log_root / worker_id
+        log_dir = f"{request.node.name}_{worker_id}"
 
         super().__init__(
             command=command,
@@ -514,7 +519,6 @@ def test_request_migration_sglang_aggregated(
     immediate_kill,
     request_api,
     stream,
-    tmp_path,
 ):
     """
     End-to-end test for aggregated worker request migration.
@@ -541,14 +545,12 @@ def test_request_migration_sglang_aggregated(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             max_model_len=AGGREGATED_MAX_MODEL_LEN,
         )
         worker2 = DynamoWorkerProcess(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             max_model_len=AGGREGATED_MAX_MODEL_LEN,
         )
         with managed_processes_concurrently(worker1, worker2):
@@ -571,7 +573,9 @@ def test_request_migration_sglang_aggregated(
                 use_chat_completion=(request_api == "chat"),
                 stream=stream,
                 max_tokens=AGGREGATED_MAX_TOKENS,
-                expected_ongoing_request_count=1,
+                expected_ongoing_request_count=expected_ongoing_migrations(
+                    migration_limit, migration_max_seq_len
+                ),
                 graceful_shutdown=lambda worker: _sglang_graceful_shutdown(
                     frontend, worker
                 ),
@@ -581,7 +585,7 @@ def test_request_migration_sglang_aggregated(
 
 @pytest.mark.timeout(SGLANG_MIGRATION_TEST_TIMEOUT_S)
 @pytest.mark.nightly
-@pytest.mark.profiled_vram_gib(7.8)  # measured NVML peak with three workers
+@pytest.mark.profiled_vram_gib(9.0)  # 8.2 GiB NVML peak with three workers
 @pytest.mark.requested_sglang_kv_tokens(1024)
 @KV_TRANSFER_MIGRATION_PARAMETERS
 def test_request_migration_sglang_kv_transfer(
@@ -594,7 +598,6 @@ def test_request_migration_sglang_kv_transfer(
     immediate_kill,
     request_api,
     stream,
-    tmp_path,
 ):
     """
     End-to-end test for request migration with KV re-transfer in disaggregated mode.
@@ -626,7 +629,6 @@ def test_request_migration_sglang_kv_transfer(
             request,
             "worker0",
             frontend.frontend_port,
-            tmp_path,
             disagg_mode="prefill",
             max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
             enable_metrics=True,
@@ -635,7 +637,6 @@ def test_request_migration_sglang_kv_transfer(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             disagg_mode="decode",
             max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
         )
@@ -643,7 +644,6 @@ def test_request_migration_sglang_kv_transfer(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             disagg_mode="decode",
             max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
         )
@@ -684,7 +684,9 @@ def test_request_migration_sglang_kv_transfer(
                 max_tokens=KV_TRANSFER_MAX_TOKENS,
                 use_long_prompt=True,
                 long_prompt_repetitions=KV_TRANSFER_PROMPT_REPETITIONS,
-                expected_ongoing_request_count=1,
+                expected_ongoing_request_count=expected_ongoing_migrations(
+                    migration_limit, migration_max_seq_len
+                ),
                 graceful_shutdown=lambda worker: _sglang_graceful_shutdown(
                     frontend, worker
                 ),
@@ -713,7 +715,6 @@ def test_request_migration_sglang_decode(
     migration_max_seq_len,
     immediate_kill,
     request_api,
-    tmp_path,
 ):
     """
     End-to-end test for decode worker request migration in disaggregated mode.
@@ -742,7 +743,6 @@ def test_request_migration_sglang_decode(
             request,
             "worker0",
             frontend.frontend_port,
-            tmp_path,
             disagg_mode="prefill",
             max_model_len=DECODE_MAX_MODEL_LEN,
         )
@@ -750,7 +750,6 @@ def test_request_migration_sglang_decode(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             disagg_mode="decode",
             max_model_len=DECODE_MAX_MODEL_LEN,
         )
@@ -758,7 +757,6 @@ def test_request_migration_sglang_decode(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             disagg_mode="decode",
             max_model_len=DECODE_MAX_MODEL_LEN,
         )
@@ -784,7 +782,9 @@ def test_request_migration_sglang_decode(
                 stream=True,
                 max_tokens=DECODE_MAX_TOKENS,
                 wait_for_new_response_before_stop=True,
-                expected_ongoing_request_count=1,
+                expected_ongoing_request_count=expected_ongoing_migrations(
+                    migration_limit, migration_max_seq_len
+                ),
                 graceful_shutdown=lambda worker: _sglang_graceful_shutdown(
                     frontend, worker
                 ),
@@ -807,7 +807,6 @@ def test_request_migration_sglang_spec_decoding(
     runtime_services_dynamic_ports,
     set_ucx_tls_no_mm,
     predownload_models,
-    tmp_path,
 ):
     """
     End-to-end test for aggregated request migration between EAGLE3 workers.
@@ -827,7 +826,6 @@ def test_request_migration_sglang_spec_decoding(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             max_model_len=AGGREGATED_MAX_MODEL_LEN,
             enable_metrics=True,
             extra_args=EAGLE3_ARGS,
@@ -837,7 +835,6 @@ def test_request_migration_sglang_spec_decoding(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             max_model_len=AGGREGATED_MAX_MODEL_LEN,
             enable_metrics=True,
             extra_args=EAGLE3_ARGS,

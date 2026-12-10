@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-triton"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dynamo's NVIDIA Triton Inference Server integration: engines for Triton's KServe v2 gRPC and HTTP APIs."
+
+[dependencies]
+dynamo-backend-common = { workspace = true }
+dynamo-llm = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
+dynamo-protocols = { workspace = true }
+
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+base64 = "0.22"
+futures = { workspace = true }
+prost = { workspace = true }
+prost-reflect = { version = "0.16", features = ["serde"] }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+validator = { workspace = true }
+
+[build-dependencies]
+protox = "0.9"
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-triton-mocker = { path = "../../mocker/servers/triton" }
+tokio-stream = { workspace = true, features = ["net"] }
