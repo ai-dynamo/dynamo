@@ -11,10 +11,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dynamo_backend_common::direct::{
-    DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
-    serve_direct_engines_with_shutdown_drain,
+    DirectDispatch, DirectEngineFactory, DirectEngineOptions, DirectEngineSpec,
+    instance_id_for_url, serve_direct_engines_with_shutdown_drain,
 };
 use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
+use dynamo_backend_common::plugins::{
+    EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
+};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
     LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
@@ -237,18 +241,44 @@ impl Frontend {
         let factory_states = states.clone();
         let factory_hold_next = hold_next.clone();
         let factory_held = held.clone();
-        let config = WorkerConfig {
-            namespace: namespace.to_string(),
-            ..WorkerConfig::default()
-        };
-        let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
-            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
-                state: factory_states[spec.url.as_str()].clone(),
-                hold_next: factory_hold_next.clone(),
-                held: factory_held.clone(),
-            });
-            futures::future::ready(Ok((EngineKind::Llm(engine), config.clone()))).boxed()
-        });
+        // The engines are a registered plugin, built through the registry the frontend
+        // resolves `--direct-backend` from.
+        let mut registry = EnginePluginRegistry::default();
+        registry
+            .register(
+                "fake",
+                &[EngineHost::Direct],
+                Arc::new(move |parameters: &EngineParameters| {
+                    parameters.expect_none()?;
+                    let states = factory_states.clone();
+                    let hold_next = factory_hold_next.clone();
+                    let held = factory_held.clone();
+                    let factory: EngineFactory = Arc::new(move |target: EngineTarget| {
+                        assert_eq!(target.host, EngineHost::Direct);
+                        let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
+                            state: states[target.url.as_str()].clone(),
+                            hold_next: hold_next.clone(),
+                            held: held.clone(),
+                        });
+                        futures::future::ready(Ok(EngineBuild::one(
+                            EngineKind::Llm(engine),
+                            target.worker,
+                        )))
+                        .boxed()
+                    });
+                    Ok(factory)
+                }),
+            )
+            .unwrap();
+        let factory = host::direct_engine_factory(
+            registry
+                .resolve(EngineHost::Direct, "fake", &EngineParameters::empty())
+                .unwrap(),
+            DirectEngineOptions {
+                namespace: namespace.to_string(),
+                model_path: None,
+            },
+        );
         let specs = [A, B]
             .map(|url| DirectEngineSpec {
                 url: url.to_string(),
@@ -686,7 +716,7 @@ async fn watch_hosted_policies_in(
     };
     let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
         let engine = EngineKind::Action(policy(&spec.url));
-        futures::future::ready(Ok((engine, config.clone()))).boxed()
+        futures::future::ready(Ok(EngineBuild::one(engine, config.clone()))).boxed()
     });
     let specs = urls
         .iter()

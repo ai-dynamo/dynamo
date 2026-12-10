@@ -35,10 +35,10 @@ dynamo:
   planner_build_image: python
   planner_build_image_tag: 3.13.18-slim
   planner_runtime_image: nvcr.io/nvidia/distroless/python
-  planner_runtime_image_tag: 3.13-v4.2.1
+  planner_runtime_image_tag: 3.13-v4.2.5
   # Self-baseline of the distroless-python runtime; the licenses stage subtracts
   # it so planner NOTICES attribute only what the builder adds on top.
-  planner_baseline_sbom: python@794a5902
+  planner_baseline_sbom: python@97ab2afa
   # Planner-scoped interpreter. The planner uses a separate, newer CPython line
   # from the global python_version below because it is the only stage whose
   # interpreter is decoupled from the framework/runtime bases: the build stage
@@ -83,12 +83,14 @@ dynamo:
   efa_version: 1.51.0
 
 vllm:
-  cuda13.0:
+  cuda13.2:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
-    base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.34.0
-    vllm_omni_ref: "v0.34.0"
+    base_image_tag: 26.05-cuda13.2-devel-ubuntu24.04
+    runtime_image_tag: v0.35.0
+    python_version: "3.14"
+    # Temporary pin to vLLM-Omni #11936 (includes #11874 vLLM 0.35 rebase + Python 3.14 / dep alignment); replace with v0.35.0 once published.
+    vllm_omni_ref: "1f5a4c31fbbc1b83397f7463212e0a735ddfb968"
     # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
     # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
     # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
@@ -105,9 +107,12 @@ vllm:
     # self-baseline subtracts the whole base so compliance only attributes what
     # the Dynamo build adds.
     enterprise:
-      cuda13.0:
+      cuda13.2:
+        # The enterprise base still ships CUDA 13.0, so its build base stays on 13.0.
+        base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261110-90f0ff8
+        python_version: "3.12"
         baseline_sbom: vllm-base-enterprise-nightly@6622ab1d
         # vLLM 0.33 base: Omni v0.33.0rc1 caps Transformers below 5.20. Remove
         # these three once the base ships 0.34.

@@ -212,7 +212,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
   Environment variable: `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`
 </ParamField>
 
-<ParamField path="--router-session-affinity-max-entries" type="integer" default="65536">
+<ParamField path="--router-session-affinity-max-entries" type="integer" default="131072">
   Maximum number of sessions each affinity table holds at once; must be at least `1`. A frontend
   keeps one table per worker set it routes to. A request that would start a new session past the
   limit fails as resource exhausted (HTTP 529 by default) until an idle session expires. Replica
@@ -907,10 +907,13 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The default `sglang` connects to SGLang's Rust server
-  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
-  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
-  serve an engine that reports it.
+  Engine type behind `--engine-url`: `sglang`, an engine type that a custom image adds through the
+  engine catalog, or the experimental `policy-scheduler` described below. The default `sglang`
+  connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with
+  `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the
+  frontend does not serve an engine that reports it. Direct mode does not accept the other engines
+  that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An unknown type fails startup with the
+  list of accepted ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
@@ -1059,9 +1062,9 @@ allocator. `DYN_FRONTEND_JEMALLOC` is no longer read.
 
 jemalloc cannot be turned off at runtime. To use the system allocator, for example to heap-profile
 Rust allocations with a preloaded jemalloc, build without the default `jemalloc` feature and
-re-enable the other defaults (currently `custom-policy`):
-`maturin build --no-default-features --features custom-policy`. musl and Windows (MSVC) builds
-always use the system allocator.
+re-enable the other defaults (currently `custom-policy` and `custom-engine`):
+`maturin build --no-default-features --features custom-policy,custom-engine`. musl and Windows
+(MSVC) builds always use the system allocator.
 
 | Option | Value | Effect |
 |---|---|---|
@@ -1309,9 +1312,17 @@ or `on`, case-insensitive.
   Set the variable to `0`, `false`, `off`, or `no` to opt out for non-Harmony templates. Harmony
   templates, such as the gpt-oss template, always apply their control-token protection. An unset
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
-  builds its first prompt formatter. Restart the process after changing the setting. Dynamo
-  rejects rendered chat prompts containing NUL bytes before tokenization.
+  builds its first prompt formatter. Restart the process after changing the setting.
 </ParamField>
+
+### NUL characters in tool output
+
+If rendering a tool result would leave a NUL in the chat prompt, the Rust chat preprocessor
+shows that character to the model as the six printable characters `\u0000`. It doubles existing backslashes in
+the affected text string. Other text and image blocks retain their original contents.
+This behavior applies with either control-token setting. The frontend rejects a NUL
+that remains in the rendered chat prompt before tokenization.
+
 
 ### Media refusal for text-only models
 

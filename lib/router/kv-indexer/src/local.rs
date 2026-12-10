@@ -305,7 +305,8 @@ impl LocalKvIndexer {
             indexer,
             metrics,
             lower_tier_indexers: Arc::new(Mutex::new(HashMap::new())),
-            group_residency: Arc::new(KvCacheGroupResidency::new()),
+            // Only dumps read a worker's own checkpoints.
+            group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
@@ -850,11 +851,15 @@ mod tests {
         let worker_owner = ResidencyOwner::worker(worker);
         let cache_owner = ResidencyOwner::cache_owner(cache_owner_id());
         let owners = |table: &KvCacheGroupResidency| {
-            let hash = ExternalSequenceBlockHash(333);
-            [worker_owner, cache_owner]
-                .into_iter()
-                .filter(|owner| table.holds(*owner, hash, StorageTier::HostPinned))
-                .collect::<Vec<_>>()
+            let mut owners = Vec::new();
+            table.read_view().visit_owners(
+                ExternalSequenceBlockHash(333),
+                StorageTier::HostPinned,
+                |current| owners.extend(current.iter().copied()),
+            );
+            // The worker before the cache owner.
+            owners.sort_by_key(|owner| owner.as_worker().is_none());
+            owners
         };
         assert_eq!(owners(&restored), vec![worker_owner, cache_owner]);
         let clear = RouterEvent::with_cache_owner(

@@ -39,7 +39,7 @@ flowchart TB
     host[RoutingHost] --> push["PushRouter<br/>discovery and transport"]
     host --> policy[RoutingPolicy]
     policy --> kv["KV: KvRouter<br/>selects and books; never dispatches"]
-    policy --> builtin["Hosted picker, Direct, or DeviceAwareWeighted"]
+    policy --> builtin["Hosted picker or Direct"]
     kv --> index[Indexer]
     kv --> leases["RequestLeaseManager<br/>booking ownership and expiry"]
     kv --> core["EmbeddedSelection<br/>SelectionService / SelectionCore"]
@@ -129,6 +129,17 @@ Successful consumption adds no cleanup wait.
   prefill survives a client disconnect once decode depends on its KV.
 - If the prefill worker publishes bootstrap information, prefill runs in the background and
   decode is routed immediately. Otherwise the hop waits for `disaggregated_params`.
+- If background prefill fails while decode streams, the hop stops decode and waits up to 5 s
+  for its stream to end before returning the failure, so decode's booking is released before
+  Migration retries under the same request id. When Migration can retry the failure, the hop
+  first marks the stop as one for a retry, and decode's routing host parks the classifier
+  lifecycle for the retry to resume instead of aborting it, as after a migratable decode
+  failure. If decode has not ended within 5 s, the hop logs a warning, drops decode's stream,
+  and returns the failure anyway. The drop aborts a classifier lifecycle decode still holds but
+  only queues its booking's release, so the retry may still fail on that booking.
+- If background prefill fails while decode is still being dispatched, the hop returns the
+  failure at once and drops decode's request, which aborts its classifier lifecycle with no
+  cause; the retry starts a new one.
 - A prefill that finishes the whole request (for example EOS on the one-token step) is returned
   directly; decode does not run.
 - Its KV router tracks neither active nor output blocks, whatever the prefill card, the decode
@@ -180,10 +191,10 @@ handoff, still take a `PreprocessedRequest`. Every method has a default meaning 
 | Policy class | `policy_class` | context metadata key `policy-class` (header `x-dynamo-meta-policy-class`) |
 | Agent session context | `agent_context` | `PreprocessedRequest::agent_context` |
 | Session-affinity id | `session_affinity_id` | the `Context`, set by the HTTP layer |
-| Excluded workers, parked classifier lifecycle | `migration_state` | `PreprocessedRequest::migration_state` |
+| Excluded workers, parked classifier lifecycle, a decode stop marked for retry | `migration_state` | `PreprocessedRequest::migration_state` |
 | Staged KV that only this decode can release | `staged_kv_cleanup` | `PreprocessedRequest::staged_kv_cleanup` |
 | Query-only selection | `is_query_only` | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
-| Multimodal cache keys (device-aware mode), LoRA candidate and admission policies | `preprocessed` | the whole `PreprocessedRequest`; without it, device-aware routing weighs device types without cache hits, and the LoRA policies fail closed for a request whose routing hints require them and are skipped otherwise |
+| Multimodal cache keys (device-aware mode), LoRA candidate and admission policies | `preprocessed` | the whole `PreprocessedRequest`; without it, device-aware routing has no full embedding-cache holder to prefer and its picker weighs device types alone, and the LoRA policies fail closed for a request whose routing hints require them and are skipped otherwise |
 | Encoder handoff / mandatory prefill | none: read by the prefill operator, not by selection | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
 | Decode progress (experimental picker input) | none | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting |
 

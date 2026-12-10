@@ -3819,6 +3819,7 @@ mod tests {
     #[test]
     fn test_add_and_get_worker_set() {
         let mm = ModelManager::new();
+        assert!(mm.get_model("llama").is_none());
         let ws = make_worker_set("ns1", "abc");
         mm.add_worker_set("llama", "ns1", ws);
 
@@ -3827,15 +3828,6 @@ mod tests {
         let model = model.unwrap();
         assert!(model.has_worker_set("ns1"));
         assert_eq!(model.worker_set_count(), 1);
-    }
-
-    #[test]
-    fn test_add_worker_set_creates_model() {
-        let mm = ModelManager::new();
-        assert!(mm.get_model("llama").is_none());
-
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        assert!(mm.get_model("llama").is_some());
     }
 
     #[test]
@@ -4054,15 +4046,6 @@ mod tests {
     }
 
     #[test]
-    fn test_primary_registration_succeeds_for_unreserved_name() {
-        let mm = ModelManager::new();
-        assert!(mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc")));
-        assert!(mm.get_model("llama").is_some());
-        // A second worker set for the same primary is fine (replicas share a name).
-        assert!(mm.add_worker_set("llama", "ns2", make_worker_set("ns2", "abc")));
-    }
-
-    #[test]
     fn test_unregister_alias_if_empty_keeps_mapping_with_remaining_worker_sets() {
         let mm = ModelManager::new();
         assert!(mm.register_alias("llama-alias", "llama"));
@@ -4198,16 +4181,11 @@ mod tests {
     #[test]
     fn test_model_display_names_includes_prefill() {
         let mm = ModelManager::new();
+        assert!(mm.model_display_names().is_empty());
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
 
         let names = mm.model_display_names();
         assert!(names.contains("llama"));
-    }
-
-    #[test]
-    fn test_model_display_names_empty() {
-        let mm = ModelManager::new();
-        assert!(mm.model_display_names().is_empty());
     }
 
     #[test]
@@ -4241,15 +4219,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_realtime_engine_missing() {
-        let mm = ModelManager::new();
-        assert!(matches!(
-            mm.get_realtime_engine("does-not-exist"),
-            Err(ModelManagerError::ModelNotFound(_))
-        ));
-    }
-
-    #[test]
     fn test_list_prefill_models() {
         let mm = ModelManager::new();
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
@@ -4266,6 +4235,7 @@ mod tests {
     #[test]
     fn test_save_and_remove_model_card() {
         let mm = ModelManager::new();
+        assert!(mm.remove_model_card("nonexistent").is_none());
         let card = ModelDeploymentCard::default();
         mm.save_model_card("instance/key/1", card.clone()).unwrap();
 
@@ -4275,12 +4245,6 @@ mod tests {
         let removed = mm.remove_model_card("instance/key/1");
         assert!(removed.is_some());
         assert!(mm.get_model_cards().is_empty());
-    }
-
-    #[test]
-    fn test_remove_model_card_nonexistent() {
-        let mm = ModelManager::new();
-        assert!(mm.remove_model_card("nonexistent").is_none());
     }
 
     #[test]
@@ -5078,33 +5042,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_model_ready_to_serve_false_for_unknown_model() {
-        let mm = ModelManager::new();
-        assert!(!mm.is_model_ready_to_serve("llama"));
-        assert!(!mm.has_any_ready_model());
-    }
-
-    #[test]
-    fn test_is_model_ready_to_serve_false_for_card_only() {
-        // Reproduces the KServe race: a ModelDeploymentCard is saved before the
-        // WorkerSet is registered. `is_model_ready_to_serve` must still be false.
-        let mm = ModelManager::new();
-        let mut card = ModelDeploymentCard::default();
-        card.display_name = "llama".to_string();
-        mm.save_model_card("instance-1", card).unwrap();
-
-        assert!(!mm.get_model_cards().is_empty(), "card was saved");
-        assert!(
-            !mm.is_model_ready_to_serve("llama"),
-            "card-only registration must not report ready"
-        );
-        assert!(
-            !mm.has_any_ready_model(),
-            "card-only registration must not flip server_ready"
-        );
-    }
-
-    #[test]
     fn test_is_model_ready_to_serve_false_for_prefill_only_worker_set() {
         // Worker set exists but has no engines attached (the lifecycle state
         // between save_model_card and engine wire-up).
@@ -5119,24 +5056,16 @@ mod tests {
     }
 
     #[test]
-    fn test_is_model_ready_to_serve_true_after_chat_engine_added() {
-        let mm = ModelManager::new();
-        mm.add_chat_completions_model("llama", "abc", make_chat_engine())
-            .unwrap();
-
-        assert!(mm.is_model_ready_to_serve("llama"));
-        assert!(mm.has_any_ready_model());
-    }
-
-    #[test]
     fn test_has_any_ready_model_with_mixed_models() {
         // One model is fully wired, another is only card-registered. The
         // server-wide check must report ready as soon as any one model is.
         let mm = ModelManager::new();
+        assert!(!mm.is_model_ready_to_serve("unknown-llama"));
         let mut card = ModelDeploymentCard::default();
         card.display_name = "pending-llama".to_string();
         mm.save_model_card("instance-pending", card).unwrap();
 
+        assert!(!mm.is_model_ready_to_serve("pending-llama"));
         assert!(!mm.has_any_ready_model());
 
         mm.add_chat_completions_model("ready-llama", "abc", make_chat_engine())

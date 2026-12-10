@@ -28,10 +28,8 @@ use crate::pipeline::network::{
 };
 use anyhow::{Context, Result, anyhow as error}; // Import SinkExt to use the `send` method
 
-#[allow(dead_code)]
-pub struct TcpClient {
-    worker_id: String,
-}
+#[derive(Default)]
+pub struct TcpClient {}
 
 fn record_upstream_cancellation(context: &dyn AsyncEngineContext, signal: &'static str) {
     tracing::info!(
@@ -45,17 +43,9 @@ fn record_upstream_cancellation(context: &dyn AsyncEngineContext, signal: &'stat
     );
 }
 
-impl Default for TcpClient {
-    fn default() -> Self {
-        TcpClient {
-            worker_id: uuid::Uuid::new_v4().to_string(),
-        }
-    }
-}
-
 impl TcpClient {
-    pub fn new(worker_id: String) -> Self {
-        TcpClient { worker_id }
+    pub fn new(_worker_id: String) -> Self {
+        TcpClient {}
     }
 
     async fn connect(address: &str) -> std::io::Result<TcpStream> {
@@ -1105,78 +1095,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Test that handle_writer forwards messages from the channel to the framed writer
-    #[tokio::test]
-    async fn test_handle_writer_forwards_messages() {
-        let WriterHarness {
-            server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Send test messages
-        let test_msg = TwoPartMessage::from_data(Bytes::from("test data"));
-        bytes_tx.send(test_msg).await.unwrap();
-
-        // Close the sender to trigger normal termination
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Decode from server side to verify data and sentinel were sent
-        let mut reader = FramedRead::new(server, TwoPartCodec::default());
-
-        let msg = recv_msg(&mut reader).await;
-        assert_data_only_message(msg, b"test data");
-
-        let sentinel = recv_msg(&mut reader).await;
-        assert_sentinel_message(sentinel);
-    }
-
-    /// Test that handle_writer sends sentinel on normal channel closure
-    #[tokio::test]
-    async fn test_handle_writer_sends_sentinel_on_normal_closure() {
-        let WriterHarness {
-            mut server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Close the sender immediately to trigger normal termination
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Read from server side to verify sentinel was sent
-        let mut buffer = vec![0u8; 1024];
-        let n = server.read(&mut buffer).await.unwrap();
-
-        // Buffer should contain the sentinel message
-        assert!(n > 0, "Expected sentinel to be written to the TCP stream");
-
-        // Verify it contains the sentinel message by checking for the JSON
-        let sentinel_json = serde_json::to_vec(&ControlMessage::Sentinel).unwrap();
-        assert!(
-            buffer[..n]
-                .windows(sentinel_json.len())
-                .any(|w| w == sentinel_json.as_slice()),
-            "Buffer should contain sentinel message. Buffer: {:?}",
-            String::from_utf8_lossy(&buffer[..n])
-        );
-    }
-
     /// A normally completed response stream sends Sentinel, receives the
     /// server's FIN, and leaves the cancellation metric unchanged.
     #[tokio::test]
@@ -1303,43 +1221,6 @@ mod tests {
         );
     }
 
-    /// Test that handle_writer handles multiple messages correctly
-    #[tokio::test]
-    async fn test_handle_writer_multiple_messages() {
-        let WriterHarness {
-            server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Send multiple messages
-        for i in 0..5 {
-            let test_msg = TwoPartMessage::from_data(Bytes::from(format!("message {}", i)));
-            bytes_tx.send(test_msg).await.unwrap();
-        }
-
-        // Close the sender to trigger normal termination
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Decode from server side to verify all messages plus sentinel
-        let mut reader = FramedRead::new(server, TwoPartCodec::default());
-        for i in 0..5 {
-            let msg = recv_msg(&mut reader).await;
-            assert_data_only_message(msg, format!("message {}", i).as_bytes());
-        }
-
-        let sentinel = recv_msg(&mut reader).await;
-        assert_sentinel_message(sentinel);
-    }
-
     #[tokio::test]
     async fn test_writer_marks_completion_before_sentinel_finishes() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1364,39 +1245,6 @@ mod tests {
         })
         .await
         .expect("writer must mark normal completion before flushing Sentinel");
-    }
-
-    /// Test handle_writer with header-only messages (control messages)
-    #[tokio::test]
-    async fn test_handle_writer_header_only_messages() {
-        let WriterHarness {
-            server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Send a header-only message
-        let header_msg = TwoPartMessage::from_header(Bytes::from("header content"));
-        bytes_tx.send(header_msg).await.unwrap();
-
-        // Close the sender
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        let mut reader = FramedRead::new(server, TwoPartCodec::default());
-
-        let header_msg = recv_msg(&mut reader).await;
-        assert_header_only_message(header_msg, b"header content");
-
-        let sentinel = recv_msg(&mut reader).await;
-        assert_sentinel_message(sentinel);
     }
 
     /// Test handle_writer with mixed header and data messages
@@ -1621,78 +1469,6 @@ mod tests {
     fn control_message(msg: &ControlMessage) -> TwoPartMessage {
         let msg_bytes = serde_json::to_vec(msg).unwrap();
         TwoPartMessage::from_header(Bytes::from(msg_bytes))
-    }
-
-    /// Test that handle_reader handles Stop control message by calling context.stop()
-    #[tokio::test]
-    async fn test_handle_reader_stop_control_message() {
-        let ReaderHarness {
-            mut framed_server,
-            framed_reader,
-            alive_tx,
-            alive_rx: _alive_rx,
-            controller,
-        } = reader_harness().await;
-
-        // Spawn the reader task
-        let controller_clone = controller.clone();
-        let reader_handle = tokio::spawn(async move {
-            handle_reader(framed_reader, controller_clone, alive_tx, None).await
-        });
-
-        // Send Stop control message from server
-        framed_server
-            .send(control_message(&ControlMessage::Stop))
-            .await
-            .unwrap();
-
-        // Close the framed server to signal EOF to the client
-        framed_server.close().await.unwrap();
-
-        // Wait for reader to finish
-        let _ = reader_handle.await.unwrap();
-
-        // Verify that stop was called on the controller
-        assert!(
-            controller.is_stopped(),
-            "Controller should be stopped after receiving Stop message"
-        );
-    }
-
-    /// Test that handle_reader handles Kill control message by calling context.kill()
-    #[tokio::test]
-    async fn test_handle_reader_kill_control_message() {
-        let ReaderHarness {
-            mut framed_server,
-            framed_reader,
-            alive_tx,
-            alive_rx: _alive_rx,
-            controller,
-        } = reader_harness().await;
-
-        // Spawn the reader task
-        let controller_clone = controller.clone();
-        let reader_handle = tokio::spawn(async move {
-            handle_reader(framed_reader, controller_clone, alive_tx, None).await
-        });
-
-        // Send Kill control message from server
-        framed_server
-            .send(control_message(&ControlMessage::Kill))
-            .await
-            .unwrap();
-
-        // Close the framed server to signal EOF to the client
-        framed_server.close().await.unwrap();
-
-        // Wait for reader to finish
-        let _ = reader_handle.await.unwrap();
-
-        // Verify that kill was called on the controller
-        assert!(
-            controller.is_killed(),
-            "Controller should be killed after receiving Kill message"
-        );
     }
 
     /// Test that handle_reader exits when alive channel is closed

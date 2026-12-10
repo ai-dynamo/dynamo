@@ -242,6 +242,152 @@ async def test_wait_for_instance_by_runtime_data_links_two_late_subscribers(
         nonleader_b.shutdown()
 
 
+async def _next_matching(watch, predicate, timeout=5.0):
+    """The next item from a runtime config watch that satisfies `predicate`."""
+
+    async def scan():
+        async for configs in watch:
+            if predicate(configs):
+                return configs
+        raise AssertionError("the runtime config watch stopped")
+
+    return await asyncio.wait_for(scan(), timeout)
+
+
+@pytest.mark.parametrize(
+    "value", ["group-a", 123, 1.5, True, [1, "a"], {"host": "h", "port": 1}, None]
+)
+def test_get_engine_specific_returns_the_stored_value(value):
+    config = ModelRuntimeConfig()
+    config.set_engine_specific(SGLANG_WORKER_GROUP_ID_KEY, json.dumps(value))
+
+    result = config.get_engine_specific(SGLANG_WORKER_GROUP_ID_KEY)
+
+    assert result == value
+    assert type(result) is type(value)
+    assert config.get_engine_specific("missing") is None
+
+
+@pytest.mark.asyncio
+async def test_watch_runtime_configs_keys_each_instance_config_by_instance_id(
+    temp_file_store,
+):
+    leader_a = _runtime()
+    leader_b = _runtime()
+    other = _runtime()
+    reader = _runtime()
+    try:
+        a_id = await _register_leader(leader_a, "group-a")
+        b_id = await _register_leader(leader_b, "group-b")
+        # A config on another endpoint of the same component is not listed.
+        await _register_leader(other, "group-c", endpoint_path="test.sglang.other")
+        client = await reader.endpoint(ENDPOINT_PATH).client()
+
+        configs = await _next_matching(
+            client.watch_runtime_configs(), lambda c: a_id in c and b_id in c
+        )
+
+        assert set(configs) == {a_id, b_id}
+        assert all(
+            isinstance(config, ModelRuntimeConfig) for config in configs.values()
+        )
+        assert all(config.data_parallel_size == 2 for config in configs.values())
+        groups = {
+            instance_id: config.get_engine_specific(SGLANG_WORKER_GROUP_ID_KEY)
+            for instance_id, config in configs.items()
+        }
+        assert groups == {a_id: "group-a", b_id: "group-b"}
+    finally:
+        leader_a.shutdown()
+        leader_b.shutdown()
+        other.shutdown()
+        reader.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_watch_runtime_configs_waits_for_a_model(temp_file_store):
+    worker = _runtime()
+    reader = _runtime()
+    try:
+        await worker.endpoint(ENDPOINT_PATH).register_endpoint_instance()
+        client = await reader.endpoint(ENDPOINT_PATH).client()
+        # Nothing else holds the iterator: the pending anext keeps it running.
+        first = asyncio.ensure_future(anext(client.watch_runtime_configs()))
+
+        # An instance that serves the endpoint but has no model is not listed.
+        await asyncio.sleep(0.3)
+        assert not first.done()
+
+        worker_id = await _register_leader(worker, "group-a")
+        assert list(await asyncio.wait_for(first, 5.0)) == [worker_id]
+    finally:
+        worker.shutdown()
+        reader.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_watch_runtime_configs_reports_instance_that_leaves(temp_file_store):
+    leader = _runtime()
+    reader = _runtime()
+    try:
+        leader_id = await _register_leader(leader, "group-a")
+        client = await reader.endpoint(ENDPOINT_PATH).client()
+        watch = client.watch_runtime_configs()
+        await _next_matching(watch, lambda c: list(c) == [leader_id])
+
+        leader.shutdown()
+
+        await _next_matching(watch, lambda c: c == {})
+    finally:
+        leader.shutdown()
+        reader.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_watch_runtime_configs_return_copies(temp_file_store):
+    leader_a = _runtime()
+    leader_b = _runtime()
+    reader = _runtime()
+    try:
+        a_id = await _register_leader(leader_a, "group-a")
+        client = await reader.endpoint(ENDPOINT_PATH).client()
+        watch = client.watch_runtime_configs()
+        first = await _next_matching(watch, lambda c: a_id in c)
+
+        first[a_id].set_engine_specific(
+            SGLANG_WORKER_GROUP_ID_KEY, json.dumps("changed")
+        )
+        b_id = await _register_leader(leader_b, "group-b")
+
+        second = await _next_matching(watch, lambda c: b_id in c)
+        assert second[a_id].get_engine_specific(SGLANG_WORKER_GROUP_ID_KEY) == (
+            "group-a"
+        )
+    finally:
+        leader_a.shutdown()
+        leader_b.shutdown()
+        reader.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_watch_runtime_configs_stops_when_runtime_shuts_down(temp_file_store):
+    leader = _runtime()
+    reader = _runtime()
+    try:
+        leader_id = await _register_leader(leader, "group-a")
+        client = await reader.endpoint(ENDPOINT_PATH).client()
+        watch = client.watch_runtime_configs()
+        await _next_matching(watch, lambda c: leader_id in c)
+
+        reader.shutdown()
+
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(watch), 5.0)
+    finally:
+        leader.shutdown()
+        reader.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # Cross-version compat: prefill registers the legacy ModelType.Prefill
 # marker bit (dual-emit). register_model must accept it while still rejecting a

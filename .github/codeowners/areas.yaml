@@ -36,7 +36,6 @@ areas:
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
-  - lib/frontend/preprocessor/src/tools/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/
@@ -233,6 +232,7 @@ areas:
   - examples/custom_backend/
   - lib/backends/common/
   - lib/backends/common/examples/
+  - lib/backends/plugins/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
@@ -248,6 +248,7 @@ areas:
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
   - lib/router/state-sync/
+  - lib/router/state-sync-core/
   - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
@@ -313,6 +314,7 @@ areas:
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
   path_globs:
+  - lib/ft-controller/
   - tests/fault_tolerance/
   - tests/fault_tolerance/cancellation/
   - tests/fault_tolerance/deploy/
@@ -561,6 +563,8 @@ shared:
 - glob: Cargo.lock
   owners:
   - ops
+  - frontend
+  - router
   - runtime
 - glob: Cargo.toml
   owners:

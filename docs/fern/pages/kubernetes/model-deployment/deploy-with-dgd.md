@@ -255,7 +255,7 @@ The launch module and the way each engine takes the model differ, which is why t
 | **Model argument** | `--model` | `--model-path` (+ `--served-model-name`) | `--model-path` (+ `--served-model-name`) |
 | **Where parallelism lives** | CLI flags | CLI flags | engine-config YAML (`--extra-engine-args`) |
 
-vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in the topology step). TensorRT-LLM is the exception: it reads **all** parallelism from the engine-config YAML referenced by `--extra-engine-args`, not from worker flags.
+vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in the topology step). TensorRT-LLM also has worker flags for parallelism, but this guide sets all parallelism in the engine-config YAML referenced by `--extra-engine-args`. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence).
 
 > [!IMPORTANT]
 > **Check the model works on your hardware and backend before you deploy.** Not every model, GPU, and backend combination is valid — a quantization can be unsupported on your GPU architecture (for example, FP8 needs Hopper/Ada or newer; some FP4/NVFP4 paths need Blackwell), or an engine may not yet implement a model's architecture. Confirm against the backend's supported-models list ([vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md)) and, for sizing, the [AIConfigurator support matrix](../../developer-guide/additional-resources/aiconfigurator-reference.md).
@@ -364,7 +364,7 @@ Now decide how many GPUs each worker needs and how to split the model across the
 - **Expert parallelism (EP)** applies to Mixture-of-Experts models only: it spreads a layer's experts across GPUs so no single GPU holds them all.
 - **`multinode.nodeCount`** is infrastructure, not a model split: it tells the operator how many physical nodes one worker spans. You set it when TP×PP exceeds the GPUs on a single node.
 
-The exact flag differs per backend. vLLM and SGLang take them as CLI args on the worker; TensorRT-LLM reads them from the engine-config YAML instead:
+The exact flag differs per backend. vLLM and SGLang take them as CLI args on the worker; for TensorRT-LLM this guide sets them in the engine-config YAML:
 
 | Knob | vLLM (CLI) | SGLang (CLI) | TensorRT-LLM (engine YAML) |
 |---|---|---|---|
@@ -458,7 +458,7 @@ To pick actual numbers, start from a **[recipe](https://github.com/ai-dynamo/dyn
 </Tabs>
 
 > [!IMPORTANT]
-> **TensorRT-LLM sets parallelism in the engine config, not on the CLI.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args` — `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size` — not worker flags. Edit them there. Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
+> **For TensorRT-LLM, set parallelism in the engine config.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args`: `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size`. A key in that file replaces the value from the worker flag that sets the same engine argument, such as `--tensor-parallel-size`, so edit the YAML file. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence). Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
 
 **Context length.** There is no uniform DGD field for maximum context length — it is an engine flag: `--max-model-len` (vLLM), `--context-length` (SGLang), or `max_seq_len` in the engine config (TensorRT-LLM). Longer context needs more free GPU memory for the KV cache, so it trades off against parallel size and concurrency. Set it when the default does not match your workload, for example `--max-model-len 32000`.
 

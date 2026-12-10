@@ -227,6 +227,7 @@
 /lib/bindings/python/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/benches/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/testkit/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
+/lib/backends/plugins/                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/examples/                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/README.md                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/fixtures/                                                                                  @ai-dynamo/dynamo-runtime-codeowners
@@ -272,6 +273,9 @@
 /deploy/observability/                                                                                  @ai-dynamo/dynamo-observability-codeowners
 /dev/docker-observability.yml                                                                           @ai-dynamo/dynamo-observability-codeowners
 /dev/docker-observability-xpu.yml                                                                       @ai-dynamo/dynamo-observability-codeowners
+
+# === fault-tolerance  (@ai-dynamo/dynamo-fault-tolerance-codeowners) ===
+/lib/ft-controller/                                                                                     @ai-dynamo/dynamo-fault-tolerance-codeowners
 
 # === ops  (@ai-dynamo/dynamo-ops-codeowners) ===
 /.cargo/                                                                                                @ai-dynamo/dynamo-ops-codeowners
@@ -502,6 +506,7 @@ requirements.txt                                                                
 /tests/vllm_self_benchmark/                                                                             @ai-dynamo/dynamo-performance-codeowners
 /deploy/pre-deployment/nixl/                                                                            @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/lora/src/huggingface.rs                                                                            @ai-dynamo/dynamo-runtime-codeowners
+/lib/router/state-sync-core/                                                                            @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/src/stream.rs                                                                            @ai-dynamo/dynamo-observability-codeowners
 /lib/frontend/llm/src/grpc.rs                                                                           @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/llm/src/http.rs                                                                           @ai-dynamo/dynamo-frontend-codeowners
@@ -547,7 +552,6 @@ requirements.txt                                                                
 /lib/frontend/llm/src/http/service.rs                                                                   @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/lib.rs                                                                   @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/media/                                                                   @ai-dynamo/dynamo-multimodal-codeowners
-/lib/frontend/preprocessor/src/tools/                                                                   @ai-dynamo/dynamo-frontend-codeowners
 /lib/router/state-sync/src/metrics.rs                                                                   @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/artifacts/vllm/                                                                  @ai-dynamo/dynamo-backend-vllm-codeowners
 /dev/observability/xpu-alert-rules.yml                                                                  @ai-dynamo/dynamo-xpu-codeowners
@@ -601,7 +605,7 @@ requirements.txt                                                                
 /skills/                                                                                                @ai-dynamo/dynamo-process-codeowners @ai-dynamo/dynamo-agents-codeowners
 /.agents/                                                                                               @ai-dynamo/dynamo-process-codeowners @ai-dynamo/dynamo-agents-codeowners
 /lib/fpm/                                                                                               @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
-/Cargo.lock                                                                                             @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
+/Cargo.lock                                                                                             @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /Cargo.toml                                                                                             @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /agent-docs/                                                                                            @ai-dynamo/dynamo-process-codeowners @ai-dynamo/dynamo-agents-codeowners
 /.lycheeignore                                                                                          @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-docs-codeowners

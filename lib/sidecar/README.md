@@ -38,8 +38,8 @@ The CPU-only `dynamo-sidecar` image contains all three sidecars and is
 published to NGC:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
-docker run --rm nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version> vllm --help
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
+docker run --rm nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag> vllm --help
 ```
 
 To build it from the repository root instead:

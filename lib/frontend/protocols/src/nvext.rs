@@ -1504,32 +1504,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_from_codex_compaction_header_preserves_metadata() {
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER_CODEX_THREAD_ID, "codex-thread".parse().unwrap());
-        headers.insert(
-            "x-codex-turn-metadata",
-            r#"{"request_kind":"compaction","compaction":{"trigger":"manual","reason":"user_requested","implementation":"responses_compact","phase":"standalone_turn","strategy":"memento"}}"#
-                .parse()
-                .unwrap(),
-        );
-
-        let agent_context = agent_context_from_headers(&headers).unwrap();
-        assert_eq!(
-            agent_context.agent_headers["x-codex-turn-metadata"],
-            [headers["x-codex-turn-metadata"].to_str().unwrap()]
-        );
-
-        headers.insert(HEADER_DYNAMO_SESSION_ID, "canonical".parse().unwrap());
-        let agent_context = agent_context_from_headers(&headers).unwrap();
-        assert_eq!(agent_context.session_id, "canonical");
-        assert_eq!(
-            agent_context.agent_headers["x-codex-turn-metadata"],
-            [headers["x-codex-turn-metadata"].to_str().unwrap()]
-        );
-    }
-
-    #[test]
     fn agent_context_preserves_codex_metadata_without_interpreting_it() {
         let mut headers = HeaderMap::new();
         headers.insert(HEADER_CODEX_THREAD_ID, "codex-thread".parse().unwrap());

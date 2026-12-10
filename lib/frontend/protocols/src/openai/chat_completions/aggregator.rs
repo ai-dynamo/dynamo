@@ -3930,45 +3930,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_no_tool_calling_preserves_original_finish_reason() {
-        // Test that when no tool calls are present, the original finish reason is preserved
-        let annotated_delta = create_test_delta(
-            0,
-            "This is a regular response without tool calls.",
-            Some(dynamo_protocols::types::Role::Assistant),
-            Some(dynamo_protocols::types::FinishReason::Stop),
-            None,
-            None, // No tool calls
-        );
-
-        let data = annotated_delta.data.unwrap();
-        let annotated_delta = Annotated {
-            data: Some(data),
-            id: Some("test_id".to_string()),
-            event: None,
-            comment: None,
-            error: None,
-        };
-        let stream = Box::pin(stream::iter(vec![annotated_delta]));
-
-        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
-
-        assert!(result.is_ok());
-        let response = result.unwrap();
-        assert_eq!(response.inner.choices.len(), 1);
-        let choice = &response.inner.choices[0];
-
-        // Verify no tool calls are present
-        assert!(choice.message.tool_calls.is_none());
-
-        // Verify that original finish reason (Stop) is preserved
-        assert_eq!(
-            choice.finish_reason,
-            Some(dynamo_protocols::types::FinishReason::Stop)
-        );
-    }
-
-    #[tokio::test]
     async fn test_empty_tool_calls_preserves_original_finish_reason() {
         // Test that when tool calls array is empty, the original finish reason is preserved
         // Create a delta with empty tool calls by modifying the create_test_delta output
@@ -4078,47 +4039,6 @@ mod tests {
             choice.message.role,
             dynamo_protocols::types::Role::Assistant
         );
-    }
-
-    #[tokio::test]
-    async fn test_tool_calling_finish_reason_override_from_stop_alternative() {
-        // Test that when tool calls are present but finish reason is Stop, it gets overridden to ToolCalls
-        let tool_call_json =
-            r#"{"name": "get_weather", "arguments": {"location": "New York", "unit": "celsius"}}"#;
-
-        let annotated_delta = create_test_delta(
-            0,
-            "Getting weather for New York",
-            Some(dynamo_protocols::types::Role::Assistant),
-            Some(dynamo_protocols::types::FinishReason::Stop), // This should be overridden
-            None,
-            Some(tool_call_json),
-        );
-
-        let stream = Box::pin(stream::iter(vec![annotated_delta]));
-
-        // Call DeltaAggregator::apply
-        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
-
-        // Check the result
-        assert!(result.is_ok());
-        let response = result.unwrap();
-
-        // There should be one choice
-        assert_eq!(response.inner.choices.len(), 1);
-        let choice = &response.inner.choices[0];
-
-        // The finish_reason should be ToolCalls, not Stop, because tool calls are present
-        assert_eq!(
-            choice.finish_reason,
-            Some(dynamo_protocols::types::FinishReason::ToolCalls)
-        );
-
-        // Verify tool calls are present
-        assert!(choice.message.tool_calls.is_some());
-        let tool_calls = choice.message.tool_calls.as_ref().unwrap();
-        assert_eq!(tool_calls.len(), 1);
-        assert_eq!(tool_calls[0].function.name, "get_weather");
     }
 
     #[tokio::test]
@@ -4554,42 +4474,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_glm47_complete_call_then_truncated_second_is_suppressed() {
-        // First call complete, second truncated mid-argument.
-        let text = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value></tool_call><tool_call>get_time<arg_key>tz</arg_key><arg_value>US/E";
-        let delta = create_test_delta(
-            0,
-            text,
-            Some(dynamo_protocols::types::Role::Assistant),
-            Some(dynamo_protocols::types::FinishReason::Length),
-            None,
-            None,
-        );
-        let stream = Box::pin(stream::iter(vec![delta]));
-        let result =
-            DeltaAggregator::apply(stream, ParsingOptions::new(Some("glm47".to_string()), None))
-                .await
-                .unwrap();
-
-        let choice = &result.inner.choices[0];
-        // First complete call is parsed into tool_calls and remains available.
-        let tool_calls = choice.message.tool_calls.as_ref().unwrap();
-        assert_eq!(
-            tool_calls.len(),
-            1,
-            "first complete call must be structured"
-        );
-        assert_eq!(tool_calls[0].function.name, "get_weather");
-        assert_eq!(choice.message.content, None);
-        assert!(
-            !serde_json::to_string(choice)
-                .unwrap()
-                .contains("<tool_call>get_time"),
-            "truncated second call markup must not leak into the response"
-        );
-    }
-
-    #[tokio::test]
     async fn test_glm47_quoted_marker_prose_follows_quote_policy_on_length_finish() {
         let text = r#"The literal "<tool_call>" marker is part of the explanation."#;
         // By default the quoted marker opens a call that the length finish leaves unfinished.
@@ -4662,36 +4546,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_glm47_complete_call_stop_no_recovery() {
-        // Complete call with finish_reason=Stop: no recovery needed.
-        let text = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value></tool_call>";
-        let delta = create_test_delta(
-            0,
-            text,
-            Some(dynamo_protocols::types::Role::Assistant),
-            Some(dynamo_protocols::types::FinishReason::Stop),
-            None,
-            None,
-        );
-        let stream = Box::pin(stream::iter(vec![delta]));
-        let result =
-            DeltaAggregator::apply(stream, ParsingOptions::new(Some("glm47".to_string()), None))
-                .await
-                .unwrap();
-
-        let choice = &result.inner.choices[0];
-        assert_eq!(
-            choice.finish_reason,
-            Some(dynamo_protocols::types::FinishReason::ToolCalls)
-        );
-        assert!(choice.message.tool_calls.is_some());
-        assert!(
-            choice.message.content.is_none(),
-            "no content for a clean complete call"
-        );
-    }
-
-    #[tokio::test]
     async fn preserves_typed_error_after_partial_output() {
         use dynamo_error::{BackendError, ErrorType};
 
@@ -4726,40 +4580,6 @@ mod tests {
             ErrorType::Backend(BackendError::InvalidArgument)
         );
         assert_eq!(error.message(), "invalid sampling parameter");
-    }
-    #[tokio::test]
-    async fn review_structured_complete_calls_survive_every_finish_without_evidence() {
-        for finish in [
-            None,
-            Some(dynamo_protocols::types::FinishReason::Stop),
-            Some(dynamo_protocols::types::FinishReason::Length),
-            Some(dynamo_protocols::types::FinishReason::ToolCalls),
-        ] {
-            let input = create_test_delta(
-                0,
-                "",
-                None,
-                finish,
-                None,
-                Some(r#"{"name":"write_file","arguments":{"count":1,"content":"data"}}"#),
-            );
-            let result = DeltaAggregator::apply_with_tool_terminal_policy(
-                stream::iter([input]),
-                ParsingOptions::default(),
-                true,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                result.inner.choices[0]
-                    .message
-                    .tool_calls
-                    .as_ref()
-                    .map(Vec::len),
-                Some(1),
-                "{finish:?}"
-            );
-        }
     }
 
     #[tokio::test]

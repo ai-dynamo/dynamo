@@ -647,6 +647,7 @@ async fn unknown_class_decode_refusal_stops_pending_prefill() {
                 request_context,
                 output,
                 Some(prefill_context.clone()),
+                None,
             )
             .await
             .expect_err("decode routing must refuse the unknown class");

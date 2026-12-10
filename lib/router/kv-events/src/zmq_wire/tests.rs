@@ -20,6 +20,36 @@ use super::filter::KvCacheSpecKind;
 use super::*;
 
 #[test]
+fn sglang_map_with_wide_tokens_and_spans_decodes() {
+    let wide = 1_u64 << 61;
+    let event = serde_json::json!({
+        "type": "BlockStored", "block_hashes": [10, 11, 12], "block_size": 4,
+        "token_ids": [1, 2, 3, 4, wide, wide + 1, wide + 2, wide + 3, 5, 6, 7, 8],
+        "mm_routing_spans": [[], [[0, 4, "0123456789abcdef"]], []]
+    });
+    let mut batch = decode_event_batch(&to_vec_named(&(0.0, vec![event], 0)).unwrap()).unwrap();
+    let RawKvEvent::BlockStored {
+        token_ids,
+        block_mm_infos,
+        ..
+    } = batch.events.remove(0)
+    else {
+        panic!("expected BlockStored");
+    };
+    assert!(
+        token_ids[4..8]
+            .iter()
+            .all(|&token| token == WIDE_TOKEN_SENTINEL)
+    );
+    let infos = block_mm_infos.expect("spans become per-block multimodal info");
+    assert!(infos[0].is_none() && infos[2].is_none());
+    let image = infos[1].as_ref().expect("image block info");
+    assert_eq!(image.mm_objects.len(), 1);
+    assert_eq!(image.mm_objects[0].mm_hash, 0x0123456789abcdef);
+    assert_eq!(image.mm_objects[0].offsets, vec![(0, 4)]);
+}
+
+#[test]
 fn trtllm_digest_first_images_match_frontend_hashes_across_blocks() {
     let a = "a".repeat(64);
     let b = "b".repeat(64);
@@ -288,6 +318,8 @@ struct MapBlockStoredFixture {
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_salt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    request_cache_salt: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     extra_keys: Option<Vec<Option<Vec<String>>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     locality: Option<&'static str>,
@@ -308,6 +340,7 @@ impl Default for MapBlockStoredFixture {
             medium: None,
             lora_name: None,
             cache_salt: None,
+            request_cache_salt: None,
             extra_keys: None,
             locality: None,
             ownership: None,
@@ -412,6 +445,76 @@ fn test_deserialize_map_block_stored_cache_salt() {
         panic!("expected BlockStored");
     };
     assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
+}
+
+#[test]
+fn sglang_request_salt_overrides_internal_namespace_by_presence() {
+    for (request_cache_salt, expected) in [
+        (None, Some("sglang-mm-v1:internal")),
+        (Some(None), None),
+        (Some(Some("tenant-a")), Some("tenant-a")),
+        (Some(Some("")), None),
+    ] {
+        for lora_name in [None, Some("adapter-a")] {
+            let encoded = to_vec_named(&MapBlockStoredFixture {
+                cache_salt: Some("sglang-mm-v1:internal".to_string()),
+                request_cache_salt: request_cache_salt.map(|salt| salt.map(str::to_owned)),
+                lora_name: lora_name.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap();
+            let raw: RawKvEvent = from_slice(&encoded).unwrap();
+            let event = ZmqEventNormalizer::new(2)
+                .normalize(raw, 1, WorkerWithDpRank::new(7, 0))
+                .unwrap();
+            let KvCacheEventData::Stored(stored) = event.event.data else {
+                panic!("expected BlockStored");
+            };
+            let request_hashes = compute_block_hash_for_seq(
+                &[10, 11],
+                2,
+                BlockHashOptions {
+                    cache_namespace: expected,
+                    lora_name,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(stored.blocks[0].tokens_hash, request_hashes[0]);
+        }
+    }
+}
+
+#[test]
+fn explicit_unsalted_request_does_not_inherit_a_parent_namespace() {
+    for ambiguous_parent in [false, true] {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let mut normalizer = ZmqEventNormalizer::new(2);
+        let decode = |value| from_slice::<RawKvEvent>(&to_vec_named(&value).unwrap()).unwrap();
+        let mut parent = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [11], "token_ids": [10, 11],
+            "block_size": 2, "cache_salt": "sglang-mm-v1:internal"
+        });
+        normalizer
+            .preprocess(decode(parent.clone()), worker)
+            .unwrap();
+        if ambiguous_parent {
+            parent["cache_salt"] = serde_json::json!("another-namespace");
+            normalizer.preprocess(decode(parent), worker).unwrap();
+        }
+        let child = decode(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [12], "parent_block_hash": 11,
+            "token_ids": [12, 13], "block_size": 2,
+            "cache_salt": "sglang-mm-v1:internal", "request_cache_salt": null
+        }));
+        let event = normalizer.normalize(child, 2, worker).unwrap();
+        let KvCacheEventData::Stored(stored) = event.event.data else {
+            panic!("expected BlockStored");
+        };
+        assert_eq!(
+            stored.blocks[0].tokens_hash,
+            compute_block_hash_for_seq(&[12, 13], 2, BlockHashOptions::default())[0]
+        );
+    }
 }
 
 /// An empty-string `medium` is normalized to absent (like empty `cache_salt`),
@@ -972,6 +1075,7 @@ fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawK
         medium: medium.map(str::to_string),
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: Some(group_idx),
@@ -1029,6 +1133,41 @@ fn checkpoint_change(
         ),
         KvCacheEventData::Cleared => panic!("a group event is never a clear"),
     })
+}
+
+#[test]
+fn an_unscoped_store_cannot_complete_a_recurrent_checkpoint() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    for (medium, tier) in [
+        (None, StorageTier::Device),
+        (Some("DISK"), StorageTier::Disk),
+    ] {
+        let mut normalizer = ZmqEventNormalizer::new(2)
+            .with_engine_owned_mm_identity(true)
+            .with_recurrent_groups(Some(vec![0, 1]));
+        let mut store = recurrent_store(0, &[41], medium);
+        if let RawKvEvent::BlockStored {
+            cache_namespace,
+            request_cache_salt,
+            ..
+        } = &mut store
+        {
+            *cache_namespace = Some("sglang-mm-v1:engine".into());
+            *request_cache_salt = Some(None);
+        }
+        assert_eq!(
+            checkpoint_change(&mut normalizer, store, worker),
+            Err(ZmqEventFilterReason::UnscopedMultimodalRequest)
+        );
+        assert_eq!(
+            checkpoint_change(&mut normalizer, recurrent_store(1, &[41], medium), worker),
+            Err(ZmqEventFilterReason::CheckpointUnchanged)
+        );
+        assert_eq!(
+            checkpoint_change(&mut normalizer, recurrent_store(0, &[41], medium), worker),
+            Ok((true, vec![41], tier))
+        );
+    }
 }
 
 /// The engine reports each recurrent group on its own. One event is published
@@ -1426,6 +1565,7 @@ fn test_normalizer_propagates_cache_namespace_from_parent() {
         medium: None,
         lora_name: None,
         cache_namespace: Some("tenant-a".to_string()),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(false),
         group_idx: None,
@@ -1443,6 +1583,7 @@ fn test_normalizer_propagates_cache_namespace_from_parent() {
         medium: None,
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(false),
         group_idx: None,
@@ -1489,6 +1630,7 @@ fn test_normalizer_shares_cache_namespace_across_blocks() {
         medium: None,
         lora_name: None,
         cache_namespace: Some("tenant-a".to_string()),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(false),
         group_idx: None,
@@ -1523,6 +1665,7 @@ fn test_normalizer_rejects_ambiguous_parent_cache_namespace() {
             medium: None,
             lora_name: None,
             cache_namespace: cache_namespace.map(str::to_owned),
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: Some(false),
             group_idx: None,
@@ -1563,6 +1706,7 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
         medium: None,
         lora_name: None,
         cache_namespace: Some("tenant-a".to_string()),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(false),
         group_idx: None,
@@ -1580,6 +1724,7 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
         medium: None,
         lora_name: None,
         cache_namespace: Some(String::new()),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(false),
         group_idx: None,
@@ -1615,6 +1760,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         medium: None,
         lora_name: None,
         cache_namespace: Some("tenant-a".to_string()),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: Some(0),
@@ -1635,6 +1781,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         medium: None,
         lora_name: None,
         cache_namespace: Some(String::new()),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: Some(1),
@@ -1744,6 +1891,7 @@ fn test_convert_event_bigram_emits_eagle_windows() {
         medium: None,
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(true),
         group_idx: None,
@@ -1821,6 +1969,7 @@ fn cpu_block_stored(fixture: CpuBlockStoredFixture<'_>) -> RawKvEvent {
         medium: Some("CPU".to_string()),
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: None,
@@ -1917,6 +2066,7 @@ fn gpu_block_stored(block_hashes: &[u64], token_ids: &[u32], block_size: usize) 
         medium: None,
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: None,
@@ -2153,6 +2303,7 @@ fn raw_placement_event(
             medium: medium.map(str::to_owned),
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: Some(false),
             group_idx: None,
@@ -2346,6 +2497,7 @@ fn test_storage_placeholder_store_is_indexed_as_disk_noop() {
         medium: Some("STORAGE".to_string()),
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: None,
@@ -2393,6 +2545,7 @@ fn namespaced_block_stored(
         medium: Some(medium.to_string()),
         lora_name: None,
         cache_namespace: cache_namespace.map(str::to_owned),
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: Some(false),
         group_idx: None,
@@ -2436,6 +2589,53 @@ fn test_lower_tier_events_do_not_pollute_cache_namespace_state() {
         panic!("expected BlockStored");
     };
     assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
+}
+
+#[test]
+fn sglang_internal_media_namespace_is_filtered_on_every_framework_tier() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let internal = "sglang-mm-v1:test";
+    let former_frontend_scope = format!("dynamo-sglang-mm-v1:{}", "a".repeat(64));
+    for (medium, tier) in [
+        ("GPU", StorageTier::Device),
+        ("CPU", StorageTier::HostPinned),
+        ("STORAGE", StorageTier::Disk),
+        ("EXTERNAL", StorageTier::External),
+    ] {
+        for (engine_salt, request_salt, accepted) in [
+            (internal, None, false),
+            (internal, Some("tenant-a"), false),
+            (internal, Some(former_frontend_scope.as_str()), false),
+            (internal, Some(internal), true),
+            ("tenant-a", Some("tenant-a"), true),
+        ] {
+            let wire = serde_json::json!({
+                "type": "BlockStored", "block_hashes": [101],
+                "parent_block_hash": null, "token_ids": [1, 2], "block_size": 2,
+                "medium": medium, "cache_salt": engine_salt,
+                "request_cache_salt": request_salt,
+            });
+            let raw: RawKvEvent = from_slice(&to_vec_named(&wire).unwrap()).unwrap();
+            let mut normalizer = ZmqEventNormalizer::new(2)
+                .with_engine_owned_mm_identity(true)
+                .with_mm_request_cache_scope(true);
+            let result = normalizer.preprocess_with_reason(raw, worker);
+            if accepted {
+                let placement = normalizer
+                    .normalize_preprocessed(result.unwrap(), 1, worker)
+                    .unwrap();
+                assert_eq!(placement.placement.tier, tier);
+                assert!(
+                    matches!(placement.event.data, KvCacheEventData::Stored(ref store) if !store.blocks.is_empty())
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ZmqEventFilterReason::UnscopedMultimodalRequest)),
+                    "{medium} {request_salt:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Unrecognized media (e.g. vLLM 0.26.0 `FS` / `OBJ`, or any future string) must
@@ -2562,17 +2762,37 @@ fn default_mode_filters_recurrent_groups_on_every_medium() {
     );
 }
 
+/// A recurrent store that names its own parent, or repeats a hash, is
+/// filtered with a reason of its own. The listener takes an event id only for
+/// an event that passes this step, so the store leaves no id gap. A
+/// well-formed store of the same hash still reaches the join.
 #[test]
-fn malformed_checkpoint_keeps_its_allocated_event_id_as_a_noop() {
-    let raw: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&serde_json::json!({"type":"BlockStored", "block_hashes":[11], "parent_block_hash":11, "token_ids":[], "block_size":4, "group_idx":0, "kv_cache_spec_kind":"mamba"})).unwrap()).unwrap();
-    let mut normalizer = ZmqEventNormalizer::new(4).with_recurrent_groups(Some(vec![0]));
+fn malformed_checkpoint_store_is_filtered_before_it_takes_an_event_id() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0]));
+    let payload = serde_json::json!({"type":"BlockStored", "block_hashes":[11], "parent_block_hash":11, "token_ids":[], "block_size":2, "group_idx":0, "kv_cache_spec_kind":"mamba"});
+    let own_parent: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+    for malformed in [own_parent, recurrent_store(0, &[11, 12, 11], None)] {
+        assert_eq!(
+            normalizer.preprocess_with_reason(malformed, worker).err(),
+            Some(ZmqEventFilterReason::RecurrentDuplicateHash)
+        );
+    }
+    assert_eq!(
+        ZmqEventFilterReason::RecurrentDuplicateHash.as_label(),
+        "recurrent_duplicate_hash"
+    );
+    // The malformed stores left no group resident, so the first well-formed
+    // store of the one declared group completes the checkpoint.
+    assert!(normalizer.recurrent_presence.is_empty());
     let event = normalizer
-        .normalize(raw, 77, WorkerWithDpRank::new(7, 0))
+        .normalize(recurrent_store(0, &[11], None), 77, worker)
         .unwrap();
     assert_eq!(event.event.event_id, 77);
-    assert!(
-        matches!(&event.event.data, KvCacheEventData::Removed(data) if data.block_hashes.is_empty())
-    );
+    let KvCacheEventData::Stored(data) = &event.event.data else {
+        panic!("a well-formed store completes the checkpoint");
+    };
+    assert_eq!(data.blocks.len(), 1);
 }
 
 /// vLLM's CPU offload tier publishes a HostPinned placeholder with the same hash,
