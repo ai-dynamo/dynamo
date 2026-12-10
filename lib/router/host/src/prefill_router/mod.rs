@@ -500,9 +500,14 @@ impl
             req.routing.as_ref(),
             dynamo_lora::policy::Stage::Prefill,
         )?;
-        // Fail before any routing work. `prefill_and_decode` checks again
-        // against the binding it serves through, since a replaced target can
-        // change the mode.
+        // Fail before any routing work: under a Direct prefill binding the
+        // external router picks both workers, so conditional disaggregation
+        // does not apply. `prefill_and_decode` checks again, since a replaced
+        // target can change the mode.
+        // TODO(gluo): honor the EPP's `x-dynamo-routing-mode: aggregated`
+        // pick here, by skipping prefill handling and continuing as the
+        // conditional-disaggregation branch below does; see "Handoff to the
+        // frontend" in README.md.
         if let Some(binding) = self.binding() {
             require_direct_prefill_worker(&binding, req.routing.as_ref())?;
         }

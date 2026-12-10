@@ -306,15 +306,45 @@ The EPP sends the reserved worker as `x-dynamo-prefill-instance-id` (and
 requires that preselected worker and returns an error without it. A request
 with a preselected prefill worker also skips conditional disaggregation.
 
+Together these mean the frontend's own conditional disaggregation is not
+supported under a Direct prefill binding: the request either names a prefill
+worker, which skips it, or names none and is rejected before it runs. That is
+intended. In Direct mode the external router picks both workers, so the choice
+between remote prefill and keeping a request on its decode worker belongs to
+the EPP. Guarded by
+`direct_prefill_binding_rejects_a_request_conditional_disagg_would_keep_local`.
+
+Not built yet: the EPP making that choice. When it keeps a request local it
+names no prefill worker and marks the request
+`x-dynamo-routing-mode: aggregated`, as it already does when it falls back to
+aggregated routing. The Direct-mode check in `generate` should read that mode
+and, for such a request, skip prefill handling and continue the way the
+conditional-disaggregation branch does: add the bypass marker, set the Decode
+phase, and dispatch to decode. The two branches could then be one. Nothing in
+the frontend reads the header today, so the request is rejected.
+
 ### Known gap: errors fall back to aggregated
 
 `schedule` separates the cases: `Untargeted` is `PrefillPlan::Untargeted`, and
 `Pending` is a migratable `WorkerUnavailable` error. The EPP still falls back
 to aggregated routing on any error, including `Pending`, a policy-class queue
-rejection, and no available worker. During `Pending` this may send aggregated
-requests to decode-only workers, which is the failure ai-dynamo/dynamo#16736
-fixed for the frontend. Failing closed on `WorkerUnavailable` would let the EPP
-behave as the frontend does.
+rejection, and "No workers available". Only an invalid request, such as an
+unknown policy class, fails the pick instead.
+
+What happens to that fallback request depends on the state of the frontend's
+own router, which is independent of the EPP's:
+
+- `Active` under a Direct prefill binding: the frontend rejects it at the
+  Direct-mode check with "Prefill worker ID required". This is the usual
+  outcome after a queue rejection or "No workers available".
+- `Pending`: the frontend fails closed with the migratable 503.
+- `Untargeted`: the frontend passes it through to decode. Only this case can
+  reach a decode-only worker, which is the failure ai-dynamo/dynamo#16736
+  fixed for the frontend.
+
+Failing closed on `WorkerUnavailable`, and on the other errors the frontend
+rejects, would let the EPP fail where the frontend does, instead of sending a
+request the frontend mostly rejects.
 
 ## Cross-Use Invariants
 
