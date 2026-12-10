@@ -16,9 +16,9 @@ See [docs/backends/sglang/](../../../../docs/fern/pages/developer-guide/knowledg
 > Installing the KVCR package does not change that: both paths below need an
 > SGLang build that includes the KVCR adapter.
 >
-> - **HiCacheStorage** (`--hicache-storage-backend kvcr`): the adapter is proposed
->   in SGLang pull request [#45647](https://github.com/sgl-project/sglang/pull/45647).
->   The KVCR 0.2.0 quick start builds it from SGLang commit
+> - **HiCacheStorage** (`--hicache-storage-backend kvcr`): the adapter is on SGLang
+>   `main` ([#51381](https://github.com/sgl-project/sglang/pull/51381)) but in no
+>   SGLang release yet. The KVCR 0.2.0 quick start builds it from SGLang commit
 >   `24a3a79ed3ed3ee5811f78ba2c4cbd5ceaac27d1` (`QS_MODE=hicache`).
 > - **Experimental direct linker** (`--unified-cache-external-linker-backend kvcr`,
 >   TP1 only): the adapter is proposed in SGLang pull request
