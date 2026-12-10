@@ -281,8 +281,11 @@ def write_executable(path, text):
 # Records every call. Calls whose arguments contain FAIL_MATCH fail with ERROR
 # FAILURES times; RESPONSES maps an argument substring to the stdout of a call.
 # ADVANCE moves the fake clock by that many seconds in each of the first
-# ADVANCE_CALLS calls, as a slow call would.
-# With KILLED, a call that would fail dies of SIGKILL instead.
+# ADVANCE_CALLS calls, as a slow call would. With KILLED, a call that would
+# fail dies of SIGKILL instead. ABSENT lists [substring, error, time] triples:
+# a matching call fails with that error until the fake clock reaches the time
+# (null: never), as for an object nobody has created yet. With
+# --ignore-not-found, a NotFound error prints nothing and succeeds.
 KUBECTL_STUB = """
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ['CALLS'])
@@ -315,6 +318,14 @@ if match in joined and len(matching) <= int(os.environ.get('FAILURES', '0')):
     sys.stdout.write(os.environ.get('FAIL_STDOUT', ''))
     print(os.environ['ERROR'], file=sys.stderr)
     sys.exit(7)
+for needle, error, present_at in json.loads(os.environ.get('ABSENT', '[]')):
+    clock = pathlib.Path(os.environ['CLOCK'])
+    now = int(clock.read_text()) if clock.exists() else 0
+    if needle in joined and (present_at is None or now < present_at):
+        if '--ignore-not-found' in args and '(NotFound)' in error:
+            sys.exit(0)
+        print(error, file=sys.stderr)
+        sys.exit(1)
 for needle, text in json.loads(os.environ.get('RESPONSES', '[]')):
     if needle in joined:
         print(text)
@@ -1749,6 +1760,43 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
     assert len(marker_lines(result.stderr)) == 1
 
 
+HPM_DAEMONSET = "daemonset/vcluster-hpm-hostpath-mapper"
+# kubectl 1.36 on a DaemonSet that does not exist, as a real API server answered.
+HPM_DAEMONSET_NOT_FOUND = 'Error from server (NotFound): daemonsets.apps "vcluster-hpm-hostpath-mapper" not found'
+HPM_DAEMONSET_FORBIDDEN = (
+    'Error from server (Forbidden): daemonsets.apps "vcluster-hpm-hostpath-mapper" '
+    'is forbidden: User "ci" cannot get resource "daemonsets" in API group "apps" '
+    'in the namespace "gh-id-1-checkpoint-vllm-dt"'
+)
+HPM_ADOPTING = "vcluster-hpm was installed concurrently; adopting it"
+HPM_OWN_PENDING = (
+    "::warning::The pending vcluster-hpm revision may be this job's own; the step "
+    "passes only if the DaemonSet already exists and rolls out"
+)
+
+
+def run_hostpath_mapper_step(tmp_path, namespace, reset_existing):
+    return run_action_step(
+        tmp_path,
+        "setup-dynamo-operator",
+        "Install vCluster HostPath Mapper",
+        {
+            "steps.resolve-names.outputs.vcluster_name": "ci-1-checkpoint-vllm",
+            "steps.resolve-names.outputs.namespace": namespace,
+            "inputs.reset_existing": reset_existing,
+        },
+    )
+
+
+def daemonset_calls(tmp_path, command):
+    # The kubectl calls with command ("get" or "rollout") on the HPM DaemonSet.
+    return [
+        call["args"]
+        for call in kubectl_calls(tmp_path)
+        if HPM_DAEMONSET in call["args"] and command in call["args"]
+    ]
+
+
 @pytest.mark.parametrize(
     "namespace,reset_existing,expected",
     [
@@ -1766,28 +1814,35 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
 def test_hostpath_mapper_cleans_pending_release_only_as_owner(
     stubs, monkeypatch, namespace, reset_existing, expected
 ):
+    # The first attempt fails before the release write and a pending revision
+    # appears. Only the owner may remove it; any other caller treats it as
+    # another job's install, which creates its DaemonSet at 20 s on the fake
+    # clock.
+    owner = "uninstall" in expected
     monkeypatch.setenv("LEAVE_PENDING", "pending-install")
     monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
     monkeypatch.setenv("FAILURES", "1")
     monkeypatch.setenv("FAIL_MATCH", "--no-such-argument")
+    if not owner:
+        monkeypatch.setenv(
+            "ABSENT", json.dumps([[HPM_DAEMONSET, HPM_DAEMONSET_NOT_FOUND, 20]])
+        )
 
-    result = run_action_step(
-        stubs,
-        "setup-dynamo-operator",
-        "Install vCluster HostPath Mapper",
-        {
-            "steps.resolve-names.outputs.vcluster_name": "ci-1-checkpoint-vllm",
-            "steps.resolve-names.outputs.namespace": namespace,
-            "inputs.reset_existing": reset_existing,
-        },
-    )
+    result = run_hostpath_mapper_step(stubs, namespace, reset_existing)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert helm_commands(stubs) == expected
-    # Without cleanup the retry meets the pending revision and the step adopts
-    # it: the rollout wait reads the DaemonSet, not the release.
-    adopted = "vcluster-hpm was installed concurrently; adopting it" in result.stdout
-    assert adopted == ("uninstall" not in expected)
+    # The owner removes the pending revision and installs the chart itself.
+    # Any other caller adopts the concurrent install: it waits for the
+    # DaemonSet to appear, then for its rollout.
+    assert (HPM_ADOPTING in result.stdout) == (not owner)
+    polls = daemonset_calls(stubs, "get")
+    if owner:
+        assert polls == []
+    else:
+        assert len(polls) >= 2
+        assert clock(stubs) >= 20
+    assert len(daemonset_calls(stubs, "rollout")) == 1
     # The chart goes to the host cluster, and this step keeps helm's OpenAPI
     # download.
     assert "--disable-openapi-validation" not in helm_calls(stubs)[-1]["args"]
@@ -1799,6 +1854,396 @@ def test_hostpath_mapper_cleans_pending_release_only_as_owner(
     assert any(
         line.startswith("--kill-after=5s 720s helm upgrade") for line in timeouts(stubs)
     )
+
+
+@pytest.mark.parametrize(
+    "namespace,reset_existing",
+    [("dynamo-deploy-test", "true"), ("gh-id-1-checkpoint-vllm-dt", "false")],
+    ids=["shared-namespace", "not-owner"],
+)
+@pytest.mark.parametrize("daemonset", ["missing", "present"])
+def test_hostpath_mapper_does_not_wait_for_its_own_pending_revision(
+    stubs, monkeypatch, namespace, reset_existing, daemonset
+):
+    # This job's first attempt wrote its revision and lost the answer before
+    # it created any workload, so the retry meets its own pending revision.
+    if daemonset == "present":
+        # An earlier install deployed revision 1 and its DaemonSet.
+        monkeypatch.setenv(
+            "REVISIONS", json.dumps([{"revision": 1, "status": "deployed"}])
+        )
+        monkeypatch.setenv("LEAVE_PENDING", "pending-upgrade")
+        monkeypatch.setenv(
+            "ERROR",
+            HELM_RELEASE_WRITE_EOF.replace("Error: ", "Error: UPGRADE FAILED: ", 1),
+        )
+    else:
+        monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+        monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
+        monkeypatch.setenv(
+            "ABSENT", json.dumps([[HPM_DAEMONSET, HPM_DAEMONSET_NOT_FOUND, None]])
+        )
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("FAIL_MATCH", "--no-such-argument")
+
+    result = run_hostpath_mapper_step(stubs, namespace, reset_existing)
+
+    assert (result.returncode == 0) == (daemonset == "present"), (
+        result.stdout + result.stderr
+    )
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
+    assert OWN_PENDING in result.stdout
+    assert HPM_OWN_PENDING in result.stdout
+    assert HPM_ADOPTING not in result.stdout
+    # One rollout check of what exists, and no wait for a DaemonSet that
+    # nobody may create: the only sleep is retry_helm's.
+    assert daemonset_calls(stubs, "get") == []
+    assert len(daemonset_calls(stubs, "rollout")) == 1
+    assert len(delays(stubs)) == 1
+    if daemonset == "missing":
+        assert HPM_DAEMONSET_NOT_FOUND in result.stderr
+
+
+def test_hostpath_mapper_stops_waiting_for_a_daemonset_nobody_creates(
+    stubs, monkeypatch
+):
+    # Another job's install was pending before this step started, and its
+    # DaemonSet never appears. Each lookup takes 25 s, as on a slow API.
+    monkeypatch.setenv(
+        "REVISIONS", json.dumps([{"revision": 1, "status": "pending-install"}])
+    )
+    monkeypatch.setenv(
+        "ABSENT", json.dumps([[HPM_DAEMONSET, HPM_DAEMONSET_NOT_FOUND, None]])
+    )
+    monkeypatch.setenv("ADVANCE", "25")
+
+    result = run_hostpath_mapper_step(stubs, "gh-id-1-checkpoint-vllm-dt", "false")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert HPM_ADOPTING in result.stdout
+    assert (
+        "::error::The concurrent vcluster-hpm install created no DaemonSet within 300s"
+        in result.stdout
+    )
+    assert daemonset_calls(stubs, "rollout") == []
+    # The last lookup starts before the 300 s deadline.
+    assert 300 <= clock(stubs) <= 300 + 25 + 5
+
+
+def test_hostpath_mapper_stops_at_a_daemonset_lookup_that_fails_otherwise(
+    stubs, monkeypatch
+):
+    # Another job's install was pending before this step started, and the
+    # DaemonSet lookup gets an answer that no wait can change.
+    monkeypatch.setenv(
+        "REVISIONS", json.dumps([{"revision": 1, "status": "pending-install"}])
+    )
+    monkeypatch.setenv(
+        "ABSENT", json.dumps([[HPM_DAEMONSET, HPM_DAEMONSET_FORBIDDEN, None]])
+    )
+
+    result = run_hostpath_mapper_step(stubs, "gh-id-1-checkpoint-vllm-dt", "false")
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert HPM_ADOPTING in result.stdout
+    assert HPM_DAEMONSET_FORBIDDEN in result.stderr
+    assert "created no DaemonSet" not in result.stdout
+    assert len(daemonset_calls(stubs, "get")) == 1
+    assert daemonset_calls(stubs, "rollout") == []
+
+
+@pytest.mark.parametrize(
+    "step,context",
+    [
+        (
+            "Create host namespace",
+            {
+                "steps.resolve-names.outputs.namespace": "gh-id-1-pr-1-dt",
+                "steps.resolve-names.outputs.namespace_suffix": "pr-1",
+            },
+        ),
+        (
+            "Create shared model cache PV/PVC",
+            {
+                "inputs.model_cache_server": "cache.example",
+                "inputs.model_cache_path": "/models",
+                "inputs.model_cache_pvc": "model-cache",
+            },
+        ),
+        ("Install snapshot CRDs for checkpoint", {}),
+    ],
+    ids=["host-namespace", "model-cache", "snapshot-crds"],
+)
+@pytest.mark.parametrize("outcome", ["applied", "apply-refused"])
+def test_setup_steps_remove_their_manifest_files(
+    stubs, monkeypatch, step, context, outcome
+):
+    if outcome == "apply-refused":
+        monkeypatch.setenv("FAIL_MATCH", "apply")
+        monkeypatch.setenv("FAILURES", "1")
+        monkeypatch.setenv("ERROR", PERMANENT_ERRORS["forbidden"])
+
+    result = run_action_step(stubs, "setup-dynamo-operator", step, context)
+
+    assert (result.returncode == 0) == (outcome == "applied"), (
+        result.stdout + result.stderr
+    )
+    (apply,) = [call for call in kubectl_calls(stubs) if "apply" in call["args"]]
+    # mktemp wrote the manifest to TMPDIR; it is gone when the step ends, and
+    # so is retry_kubectl's own directory.
+    assert Path(apply["manifest"]).parent == stubs
+    assert not list(stubs.glob("tmp.*"))
+    assert not list(stubs.glob("ci-retry.*"))
+
+
+def test_snapshot_crd_step_removes_its_manifest_when_helm_fails(stubs):
+    write_executable(
+        stubs / "bin" / "helm", "#!/bin/sh\necho 'Error: chart not found' >&2\nexit 1\n"
+    )
+
+    result = run_action_step(
+        stubs, "setup-dynamo-operator", "Install snapshot CRDs for checkpoint", {}
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert not (stubs / "calls.json").exists()
+    assert not list(stubs.glob("tmp.*"))
+
+
+SNAPSHOT_AGENT_STEP = {
+    "action": "setup-snapshot-agent",
+    "step": "Install snapshot-agent",
+    "context": {
+        "inputs.namespace": "default",
+        "inputs.release_name": "snapshot",
+        "inputs.chart_version": "0.2.0",
+        "inputs.storage_size": "64Gi",
+        "inputs.storage_class": "azurefile-csi",
+        "inputs.storage_pvc_name": "snapshot-pvc",
+    },
+    "responses": [
+        ["get deployment -n", "snapshot-operator"],
+        ["get daemonset -n", "snapshot-agent"],
+        ['@.name=="agent"', "500m"],
+        ['@.name=="pagebroker"', "1"],
+        ["accessModes", "ReadWriteMany"],
+        ["desiredNumberScheduled", "2"],
+    ],
+}
+OPERATOR_STEP_CONTEXT = {
+    "steps.resolve-names.outputs.vcluster_name": "ci-1",
+    "steps.resolve-names.outputs.namespace": "gh-id-1-pr-1-dt",
+}
+DELETE_EXISTING_STEP = {
+    "action": "setup-dynamo-operator",
+    "step": "Delete existing vCluster for this run",
+    "context": OPERATOR_STEP_CONTEXT,
+    # A StatefulSet from an earlier attempt, whose pod is gone.
+    "responses": [["get statefulset", "statefulset.apps/ci-1"], ["get pod -l", ""]],
+    "stdout": "Deleting existing vCluster: ci-1",
+}
+
+
+def grove_webhook_configuration(name):
+    rule = {
+        "apiGroups": ["grove.io"],
+        "apiVersions": ["v1alpha1"],
+        "resources": ["podcliquesets"],
+        "operations": ["CREATE"],
+    }
+    return json.dumps(
+        {"webhooks": [{"name": name, "failurePolicy": "Fail", "rules": [rule]}]}
+    )
+
+
+VERIFY_OPERATOR_STEP = {
+    "action": "setup-dynamo-operator",
+    "step": "Verify operator image and admission webhooks",
+    "responses": [
+        ["--field-selector=status.phase=Running", "pod/dynamo-operator-1"],
+        [
+            "--dry-run=server",
+            '{"metadata": {"annotations": '
+            '{"nvidia.com/dynamo-operator-origin-version": "1.1.0"}}}',
+        ],
+        [
+            "mutatingwebhookconfiguration/",
+            grove_webhook_configuration("pcs.defaulting.webhooks.grove.io"),
+        ],
+        [
+            "validatingwebhookconfiguration/",
+            grove_webhook_configuration("pcs.validating.webhooks.grove.io"),
+        ],
+    ],
+    "stdout": "Grove PodCliqueSet defaulting and validation webhooks are installed",
+}
+# The operator restart runs only after 120 s of unreachable webhooks, so these
+# cases run the step up to its smoke tests and then the restart.
+RESTART_OPERATOR_STEP = {
+    **VERIFY_OPERATOR_STEP,
+    "then": "restart_operator_for_webhook",
+    "stdout": "Operator restarted and its replacement Pod is ready",
+}
+
+# Each kubectl read or wait that decides a setup step, as the step and a
+# substring of that call's arguments.
+WRAPPED_KUBECTL_CALLS = {
+    "snapshot-agent-crds": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "wait --for=condition=Established",
+    },
+    "snapshot-agent-operator-lookup": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "app.kubernetes.io/component=operator",
+    },
+    "snapshot-agent-daemonset-lookup": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "app.kubernetes.io/component=snapshot-agent",
+    },
+    "snapshot-agent-agent-cpu": {**SNAPSHOT_AGENT_STEP, "needle": '@.name=="agent"'},
+    "snapshot-agent-pagebroker-cpu": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": '@.name=="pagebroker"',
+    },
+    "snapshot-agent-pvc-access-modes": {**SNAPSHOT_AGENT_STEP, "needle": "accessModes"},
+    "snapshot-agent-desired-scheduled": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "desiredNumberScheduled",
+    },
+    "snapshot-agent-operator-rollout": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "rollout status deployment/",
+    },
+    "snapshot-agent-daemonset-rollout": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "rollout status daemonset/",
+    },
+    "snapshot-agent-listing": {
+        **SNAPSHOT_AGENT_STEP,
+        "needle": "get deployment,daemonset,pods,pvc",
+    },
+    "delete-existing-statefulset": {
+        **DELETE_EXISTING_STEP,
+        "needle": "get statefulset",
+    },
+    "delete-existing-pod-wait": {**DELETE_EXISTING_STEP, "needle": "get pod -l"},
+    "create-vcluster-host-version": {
+        "action": "setup-dynamo-operator",
+        "step": "Create vCluster",
+        "context": {
+            **OPERATOR_STEP_CONTEXT,
+            "steps.resolve-vcluster-priority.outputs.priority_class": "",
+            "inputs.reset_existing": "false",
+            "inputs.checkpoint_enabled": "false",
+            "inputs.model_cache_server": "",
+            "inputs.model_cache_path": "",
+        },
+        "responses": [
+            ["version --output=json", '{"serverVersion": {"gitVersion": "v1.36.4"}}']
+        ],
+        # Another job's release exists, so the step adopts it.
+        "env": {"REVISIONS": json.dumps([{"revision": 1, "status": "deployed"}])},
+        "needle": "version --output=json",
+        "stdout": "pinning vCluster guest to v1.36.4",
+    },
+    "vcluster-pod-ready": {
+        "action": "setup-dynamo-operator",
+        "step": "Wait for vCluster pod to be ready",
+        "context": OPERATOR_STEP_CONTEXT,
+        "needle": "wait --for=condition=ready",
+    },
+    "hostpath-mapper-rollout": {
+        "action": "setup-dynamo-operator",
+        "step": "Install vCluster HostPath Mapper",
+        "context": {**OPERATOR_STEP_CONTEXT, "inputs.reset_existing": "false"},
+        "needle": "rollout status daemonset/",
+    },
+    "snapshot-crds-for-checkpoint": {
+        "action": "setup-dynamo-operator",
+        "step": "Install snapshot CRDs for checkpoint",
+        "needle": "wait --for=condition=established",
+    },
+    "operator-crds": {
+        "action": "setup-dynamo-operator",
+        "step": "Wait for operator CRDs to be established",
+        "needle": "wait --for=condition=established",
+    },
+    "operator-deployments": {
+        "action": "setup-dynamo-operator",
+        "step": "Wait for operator Deployments to be available",
+        "needle": "--for=condition=Available",
+    },
+    "verify-operator-pod": {
+        **VERIFY_OPERATOR_STEP,
+        "needle": "--field-selector=status.phase=Running",
+    },
+    "verify-operator-image": {
+        **VERIFY_OPERATOR_STEP,
+        "needle": "initContainerStatuses",
+    },
+    "verify-grove-mutating-webhook": {
+        **VERIFY_OPERATOR_STEP,
+        "needle": "mutatingwebhookconfiguration/",
+    },
+    "verify-grove-validating-webhook": {
+        **VERIFY_OPERATOR_STEP,
+        "needle": "validatingwebhookconfiguration/",
+    },
+    "restart-operator-secret": {
+        **RESTART_OPERATOR_STEP,
+        "needle": "get secret webhook-server-cert",
+    },
+    "restart-operator-rollout": {
+        **RESTART_OPERATOR_STEP,
+        "needle": "rollout status deployment/",
+    },
+}
+
+
+@pytest.mark.parametrize("site", list(WRAPPED_KUBECTL_CALLS))
+def test_setup_steps_retry_a_tunnel_drop_in_each_kubectl_read_and_wait(
+    stubs, monkeypatch, site
+):
+    case = WRAPPED_KUBECTL_CALLS[site]
+    needle = case["needle"]
+    write_executable(stubs / "bin" / "vcluster", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("FAIL_MATCH", needle)
+    monkeypatch.setenv("FAILURES", "1")
+    # kubectl 1.36's answer while the port-forward is down.
+    monkeypatch.setenv("ERROR", TRANSIENT_ERRORS["refused"])
+    monkeypatch.setenv("RESPONSES", json.dumps(case.get("responses", [])))
+    for name, value in case.get("env", {}).items():
+        monkeypatch.setenv(name, value)
+    command, workspace, env = prepare_action_step(
+        stubs, case["action"], case["step"], case.get("context", {})
+    )
+    if "then" in case:
+        script = stubs / "step.sh"
+        head, cut, _ = script.read_text().partition(
+            "\nverify_dynamo_admission v1alpha1 smoke_v1alpha1\n"
+        )
+        assert cut
+        script.write_text(f"{head}\n{case['then']}\n")
+
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=8, cwd=workspace, env=env
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [
+        call["args"]
+        for call in kubectl_calls(stubs)
+        if needle in " ".join(call["args"])
+    ]
+    # The refused call and its retry, both through retry_kubectl.
+    assert len(calls) >= 2 and calls[0] == calls[1]
+    assert calls[0][0] == "--request-timeout=30s"
+    assert any(
+        line.startswith(f"{MARKER}kubectl attempt 2/")
+        for line in result.stderr.splitlines()
+    )
+    if "stdout" in case:
+        assert case["stdout"] in result.stdout
 
 
 PLATFORM_CONTEXT = {

@@ -157,6 +157,7 @@ runs:
         # server: it rejects a field that is not in the schema or has the
         # wrong type, a missing or invalid value, and what admission refuses.
         NAMESPACE_MANIFEST="$(mktemp)"
+        trap 'rm -f "${NAMESPACE_MANIFEST}"' EXIT
         kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml > "${NAMESPACE_MANIFEST}"
         retry_kubectl apply --server-side --force-conflicts --field-manager=ci-setup \
           --validate=false -f "${NAMESPACE_MANIFEST}"
@@ -183,13 +184,18 @@ runs:
       env:
         NAMESPACE: ${{ steps.resolve-names.outputs.namespace }}
         VCLUSTER_NAME: ${{ steps.resolve-names.outputs.vcluster_name }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         echo "Checking for existing vCluster ${VCLUSTER_NAME} in ${NAMESPACE}"
         # github.run_id is stable across re-runs, so this catches leftovers from
         # a failed or canceled attempt of the same workflow run. Gated on
         # reset_existing: a concurrent caller's cluster is indistinguishable from
         # a leftover here, so only a sole-writer bootstrap may delete.
-        if kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" >/dev/null 2>&1 \
+        # With --ignore-not-found, kubectl prints nothing and succeeds when the
+        # StatefulSet does not exist.
+        if [ -n "$(retry_kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" \
+                     --ignore-not-found -o name)" ] \
            || helm status "${VCLUSTER_NAME}" -n "${NAMESPACE}" >/dev/null 2>&1; then
           echo "Deleting existing vCluster: ${VCLUSTER_NAME}"
           vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1 || \
@@ -202,9 +208,11 @@ runs:
           # Cascading deletion drops the StatefulSet before its pod, and the
           # replacement reuses the same name and labels. Wait the old pod out so
           # the readiness check cannot select one that is still terminating.
+          # A failed lookup ends this loop as if the pod were gone, so a
+          # transport failure is retried first.
           DEADLINE=$(( SECONDS + 120 ))
-          while kubectl get pod -l "app=vcluster,release=${VCLUSTER_NAME}" \
-                  -n "${NAMESPACE}" -o name 2>/dev/null | grep -q .; do
+          while [ -n "$(retry_kubectl get pod -l "app=vcluster,release=${VCLUSTER_NAME}" \
+                          -n "${NAMESPACE}" -o name)" ]; do
             if [ "${SECONDS}" -ge "${DEADLINE}" ]; then
               echo "::error::vCluster pod for ${VCLUSTER_NAME} still terminating 120s after delete"
               exit 1
@@ -257,9 +265,11 @@ runs:
         CHECKPOINT_ENABLED: ${{ inputs.checkpoint_enabled }}
         MODEL_CACHE_SERVER: ${{ inputs.model_cache_server }}
         MODEL_CACHE_PATH: ${{ inputs.model_cache_path }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Create vCluster ${VCLUSTER_NAME} in ${NAMESPACE}"
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         set -x
         VCLUSTER_HELM_ARGS=()
         if [ -n "${VCLUSTER_HOST_PRIORITY_CLASS}" ]; then
@@ -290,7 +300,7 @@ runs:
           VCLUSTER_HELM_ARGS+=(--values "${VCLUSTER_CHECKPOINT_VALUES}")
         fi
 
-        HOST_K8S_GIT_VERSION=$(kubectl version --output=json | jq -r '.serverVersion.gitVersion // empty')
+        HOST_K8S_GIT_VERSION=$(retry_kubectl version --output=json | jq -r '.serverVersion.gitVersion // empty')
         if [[ ! "${HOST_K8S_GIT_VERSION}" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+) ]]; then
           echo "::error::Unable to resolve the host Kubernetes version from '${HOST_K8S_GIT_VERSION}'"
           exit 1
@@ -337,8 +347,10 @@ runs:
       env:
         VCLUSTER_NAME: ${{ steps.resolve-names.outputs.vcluster_name }}
         NAMESPACE: ${{ steps.resolve-names.outputs.namespace }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Wait for vCluster pod"
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         # kubectl wait fails immediately on a selector matching nothing, and when the
         # cluster was adopted the owning job may not have applied its pod yet.
         DEADLINE=$(( SECONDS + 300 ))
@@ -350,7 +362,7 @@ runs:
           fi
           sleep 5
         done
-        kubectl wait --for=condition=ready pod \
+        retry_kubectl wait --for=condition=ready pod \
           -l app=vcluster,release=${VCLUSTER_NAME} \
           -n ${NAMESPACE} \
           --timeout=900s
@@ -365,9 +377,10 @@ runs:
         RESET_EXISTING: ${{ inputs.reset_existing }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        # retry_helm ends within 990 s (helm's 10m plus 390 s). The rollout
-        # wait watches for up to its 600 s --timeout, but its first GET runs
-        # outside that limit, so the 27-minute (1620 s) cap bounds the step.
+        # retry_helm ends within 990 s (helm's 10m plus 390 s), the wait for
+        # another job's DaemonSet starts no lookup after 300 s, and the rollout
+        # wait ends within 895 s (its 600 s --timeout plus 295 s). Together
+        # they can exceed the 27-minute (1620 s) cap, which bounds the step.
         timeout --verbose --kill-after=10s 27m bash -euo pipefail /dev/fd/3 3<<'HPM_INSTALL'
         # Defer shell termination while a foreground command handles TERM, so
         # timeout can still kill the process group if that command does not exit.
@@ -384,10 +397,9 @@ runs:
         EOF
 
         # helm reads release history before writing it, so concurrent callers
-        # both choose install and the loser collides. The rollout wait below
-        # synchronizes on whichever caller won. It reads the DaemonSet, not the
-        # release, so it also ends when this job's own failed attempt left the
-        # release pending (CI_HELM_OWN_PENDING_MESSAGE).
+        # both choose install and the loser collides. The winner writes the
+        # release before it creates the DaemonSet, so the loser waits for the
+        # DaemonSet to appear and then for its rollout.
         # There is one vcluster-hpm release per host namespace, and the shared
         # dynamo-deploy-test namespace has other writers even for a
         # reset_existing caller.
@@ -396,6 +408,7 @@ runs:
           HPM_RESET_PENDING=false
         fi
         HPM_LOG="$(mktemp)"
+        HPM_ADOPTED=false
         if ! retry_helm --reset-pending="${HPM_RESET_PENDING}" vcluster-hpm "${NAMESPACE}" -- \
              upgrade --install vcluster-hpm vcluster-hpm \
              --repo https://charts.loft.sh \
@@ -405,15 +418,36 @@ runs:
              --set VclusterReleaseName="${VCLUSTER_NAME}" \
              --values "${HPM_VALUES}" \
              --debug 2>&1 | tee "${HPM_LOG}"; then
-          if grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
+          # Nobody finishes a pending revision that a failed attempt of this
+          # job may have left, so its DaemonSet may never appear.
+          if grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HPM_LOG}"; then
+            echo "::warning::The pending vcluster-hpm revision may be this job's own; the step passes only if the DaemonSet already exists and rolls out"
+          elif grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
                "${HPM_LOG}"; then
             echo "vcluster-hpm was installed concurrently; adopting it"
+            HPM_ADOPTED=true
           else
             exit 1
           fi
         fi
 
-        kubectl rollout status daemonset/vcluster-hpm-hostpath-mapper \
+        # rollout status fails at once on a DaemonSet that does not exist.
+        if [ "${HPM_ADOPTED}" = true ]; then
+          HPM_DEADLINE=$(( $(date +%s) + 300 ))
+          while true; do
+            # Empty while the DaemonSet does not exist. A lookup error that
+            # the retries do not clear ends the step here.
+            HPM_DAEMONSET=$(retry_kubectl get daemonset/vcluster-hpm-hostpath-mapper \
+              -n "${NAMESPACE}" --ignore-not-found -o name)
+            [ -z "${HPM_DAEMONSET}" ] || break
+            sleep 5
+            if (( $(date +%s) >= HPM_DEADLINE )); then
+              echo "::error::The concurrent vcluster-hpm install created no DaemonSet within 300s"
+              exit 1
+            fi
+          done
+        fi
+        retry_kubectl rollout status daemonset/vcluster-hpm-hostpath-mapper \
           -n "${NAMESPACE}" \
           --timeout=600s
         echo "::endgroup::"
@@ -466,6 +500,7 @@ runs:
         # Static PV + bound PVC in the default namespace; deploy tests reference
         # the PVC by name via --model-cache-pvc. Capacity is nominal (not enforced).
         CACHE_MANIFEST="$(mktemp)"
+        trap 'rm -f "${CACHE_MANIFEST}"' EXIT
         cat > "${CACHE_MANIFEST}" <<EOF
         apiVersion: v1
         kind: PersistentVolume
@@ -528,6 +563,7 @@ runs:
         source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         VKUBECONFIG="${{ github.workspace }}/.kubeconfig-vcluster"
         CRD_MANIFEST="$(mktemp)"
+        trap 'rm -f "${CRD_MANIFEST}"' EXIT
         helm show crds oci://ghcr.io/ai-dynamo/snapshot/snapshot \
           --version "${SNAPSHOT_CHART_VERSION}" > "${CRD_MANIFEST}"
         # --validate=false skips only kubectl's OpenAPI download; server-side
@@ -535,7 +571,7 @@ runs:
         retry_kubectl --kubeconfig="${VKUBECONFIG}" \
           apply --server-side --force-conflicts --field-manager=ci-setup \
           --validate=false -f "${CRD_MANIFEST}"
-        kubectl --kubeconfig="${VKUBECONFIG}" wait --for=condition=established \
+        retry_kubectl --kubeconfig="${VKUBECONFIG}" wait --for=condition=established \
           crd/podsnapshots.nvidia.com \
           crd/podsnapshotcontents.nvidia.com \
           crd/snapshotjobs.nvidia.com \
@@ -662,8 +698,11 @@ runs:
 
     - name: Wait for operator CRDs to be established
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Wait for Dynamo operator CRDs inside vCluster"
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         # The crd-apply init container installs CRDs asynchronously after Helm returns.
         # Poll for the resource because a condition wait fails if it does not exist yet.
         VKUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster
@@ -676,7 +715,7 @@ runs:
             fi
             sleep 5
           done
-          kubectl --kubeconfig="${VKUBECONFIG}" \
+          retry_kubectl --kubeconfig="${VKUBECONFIG}" \
             wait --for=condition=established \
             "crd/${CRD}" \
             --timeout=120s
@@ -685,14 +724,17 @@ runs:
 
     - name: Wait for operator Deployments to be available
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         echo "::group::Wait for operator Deployment rollouts (vCluster)"
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         VKUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster
         # `Available` ignores the terminal Pods an eviction leaves behind, and is
         # held back while `observedGeneration` lags. Unlike `rollout status` it
         # does not give up at the Deployment's 600s progress deadline. One
         # deadline covers both, and the release is `deployed` by now so they exist.
-        if ! kubectl --kubeconfig="${VKUBECONFIG}" -n default wait --timeout=1800s \
+        if ! retry_kubectl --kubeconfig="${VKUBECONFIG}" -n default wait --timeout=1800s \
           --for=condition=Available \
           deployment/dynamo-platform-dynamo-operator-controller-manager \
           deployment/grove-operator; then
@@ -703,13 +745,16 @@ runs:
 
     - name: Verify operator image and admission webhooks
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
+        source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         VKUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster
 
         # The Deployment's own selector; the field selector drops terminal Pods,
         # whose image is not the one now running.
-        OPERATOR_POD=$(kubectl --kubeconfig="${VKUBECONFIG}" -n default get pods \
+        OPERATOR_POD=$(retry_kubectl --kubeconfig="${VKUBECONFIG}" -n default get pods \
           -l control-plane=controller-manager \
           --field-selector=status.phase=Running \
           -o name | awk 'NR==1')
@@ -719,7 +764,7 @@ runs:
         fi
 
         echo "::group::Resolved operator image identity"
-        kubectl --kubeconfig="${VKUBECONFIG}" -n default get "${OPERATOR_POD}" \
+        retry_kubectl --kubeconfig="${VKUBECONFIG}" -n default get "${OPERATOR_POD}" \
           -o jsonpath='{range .status.initContainerStatuses[*]}initContainer={.name} image={.image} imageID={.imageID}{"\n"}{end}{range .status.containerStatuses[*]}container={.name} image={.image} imageID={.imageID}{"\n"}{end}'
         echo "::endgroup::"
 
@@ -796,14 +841,14 @@ runs:
         restart_operator_for_webhook() {
           # The certificate secret can be created after the optional volume was
           # mounted. Restart once so kubelet projects the completed secret.
-          kubectl --kubeconfig="${VKUBECONFIG}" -n default \
+          retry_kubectl --kubeconfig="${VKUBECONFIG}" -n default \
             get secret webhook-server-cert >/dev/null
           echo "::warning::Admission webhook stayed unreachable; restarting operator once to remount its certificate"
           kubectl --kubeconfig="${VKUBECONFIG}" -n default rollout restart \
             deployment/dynamo-platform-dynamo-operator-controller-manager
 
           # Tracks observedGeneration, so the outgoing Pod cannot satisfy it.
-          if ! kubectl --kubeconfig="${VKUBECONFIG}" -n default rollout status \
+          if ! retry_kubectl --kubeconfig="${VKUBECONFIG}" -n default rollout status \
             deployment/dynamo-platform-dynamo-operator-controller-manager \
             --timeout=300s; then
             echo "::error::Replacement operator Pod not ready within 300s"
@@ -875,7 +920,7 @@ runs:
           local webhook_name="$3"
           local configuration
 
-          configuration=$(kubectl --kubeconfig="${VKUBECONFIG}" \
+          configuration=$(retry_kubectl --kubeconfig="${VKUBECONFIG}" \
             get "${resource_kind}/${configuration_name}" \
             -o json)
           if ! jq -e --arg webhook_name "${webhook_name}" '

@@ -59,9 +59,10 @@ runs:
       run: |
         # Share one installation deadline and leave room inside the callers'
         # 20-minute timeout for failure diagnostics and process termination.
-        # This 17-minute (1020 s) cap, not retry_helm, bounds the step: one
-        # helm attempt alone may run 1025 s (15m plus 125 s), and retry_helm
-        # up to 1290 s (15m plus 390 s).
+        # This 17-minute (1020 s) cap, not the retries, bounds the step: one
+        # helm attempt alone may run 1025 s (15m plus 125 s), retry_helm up
+        # to 1290 s (15m plus 390 s), and each rollout wait up to 1195 s
+        # (900 s plus 295 s).
         timeout --verbose --kill-after=10s 17m bash -euo pipefail /dev/fd/3 3<<'SNAPSHOT_SETUP'
         # Defer shell termination while a foreground command handles TERM, so
         # timeout can still kill the process group if that command does not exit.
@@ -109,26 +110,27 @@ runs:
           --set daemonset.resources.requests.cpu="${AGENT_CPU_REQUEST}" \
           --debug
 
-        kubectl wait --for=condition=Established \
+        retry_kubectl wait --for=condition=Established \
           crd/podsnapshots.nvidia.com \
           crd/podsnapshotcontents.nvidia.com \
           crd/snapshotjobs.nvidia.com \
           --timeout=120s
 
-        OPERATOR_DEPLOYMENT_NAME="$(kubectl get deployment \
+        # stderr stays in the log: retry_kubectl reports its retries there.
+        OPERATOR_DEPLOYMENT_NAME="$(retry_kubectl get deployment \
           -n "${NAMESPACE}" \
           -l "app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=${RELEASE_NAME},app.kubernetes.io/component=operator" \
-          -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+          -o jsonpath='{.items[0].metadata.name}' || true)"
         if [[ -z "${OPERATOR_DEPLOYMENT_NAME}" ]]; then
           echo "::error::Snapshot operator Deployment was not created"
           kubectl get deployment,daemonset,pods -n "${NAMESPACE}" -o wide
           exit 1
         fi
 
-        DAEMONSET_NAME="$(kubectl get daemonset \
+        DAEMONSET_NAME="$(retry_kubectl get daemonset \
           -n "${NAMESPACE}" \
           -l "app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=${RELEASE_NAME},app.kubernetes.io/component=snapshot-agent" \
-          -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+          -o jsonpath='{.items[0].metadata.name}' || true)"
         if [[ -z "${DAEMONSET_NAME}" ]]; then
           echo "::error::snapshot-agent DaemonSet was not created"
           kubectl get deployment,daemonset,pods -n "${NAMESPACE}" -o wide
@@ -136,10 +138,10 @@ runs:
         fi
 
         # Helm ignores unknown --set keys; fail if the CPU overrides didn't apply.
-        AGENT_CPU="$(kubectl get daemonset "${DAEMONSET_NAME}" \
+        AGENT_CPU="$(retry_kubectl get daemonset "${DAEMONSET_NAME}" \
           -n "${NAMESPACE}" \
           -o jsonpath='{.spec.template.spec.containers[?(@.name=="agent")].resources.requests.cpu}')"
-        PAGEBROKER_CPU="$(kubectl get daemonset "${DAEMONSET_NAME}" \
+        PAGEBROKER_CPU="$(retry_kubectl get daemonset "${DAEMONSET_NAME}" \
           -n "${NAMESPACE}" \
           -o jsonpath='{.spec.template.spec.containers[?(@.name=="pagebroker")].resources.requests.cpu}')"
         if [[ "${AGENT_CPU}" != "${AGENT_CPU_REQUEST}" || "${PAGEBROKER_CPU}" != "${PAGEBROKER_CPU_REQUEST}" ]]; then
@@ -147,7 +149,7 @@ runs:
           exit 1
         fi
 
-        PVC_ACCESS_MODES="$(kubectl get pvc "${STORAGE_PVC_NAME}" \
+        PVC_ACCESS_MODES="$(retry_kubectl get pvc "${STORAGE_PVC_NAME}" \
           -n "${NAMESPACE}" \
           -o jsonpath='{.spec.accessModes[*]}')"
         if [[ "${PVC_ACCESS_MODES}" != *"ReadWriteMany"* ]]; then
@@ -156,7 +158,7 @@ runs:
           exit 1
         fi
 
-        DESIRED_SCHEDULED="$(kubectl get daemonset "${DAEMONSET_NAME}" \
+        DESIRED_SCHEDULED="$(retry_kubectl get daemonset "${DAEMONSET_NAME}" \
           -n "${NAMESPACE}" \
           -o jsonpath='{.status.desiredNumberScheduled}')"
         if [[ -z "${DESIRED_SCHEDULED}" || "${DESIRED_SCHEDULED}" == "0" ]]; then
@@ -166,13 +168,13 @@ runs:
           exit 1
         fi
 
-        kubectl rollout status "deployment/${OPERATOR_DEPLOYMENT_NAME}" \
+        retry_kubectl rollout status "deployment/${OPERATOR_DEPLOYMENT_NAME}" \
           -n "${NAMESPACE}" \
           --timeout=900s
-        kubectl rollout status "daemonset/${DAEMONSET_NAME}" \
+        retry_kubectl rollout status "daemonset/${DAEMONSET_NAME}" \
           -n "${NAMESPACE}" \
           --timeout=900s
-        kubectl get deployment,daemonset,pods,pvc \
+        retry_kubectl get deployment,daemonset,pods,pvc \
           -n "${NAMESPACE}" \
           -l app.kubernetes.io/name=snapshot \
           -o wide
