@@ -544,7 +544,7 @@ mod tests {
         // Check that both events were recorded
         assert_eq!(recorder.event_count().await, 2);
 
-        assert!(recorder.elapsed_time().await.unwrap() > Duration::ZERO);
+        assert!(recorder.elapsed_time().await.unwrap() >= Duration::from_millis(5));
 
         // Force shutdown to flush file
         recorder.shutdown();

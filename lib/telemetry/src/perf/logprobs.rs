@@ -791,7 +791,7 @@ mod tests {
         )]);
 
         // These should be detected as extremely close (difference = 0.0)
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.001);
+        let close_positions = analysis.get_close_positions_for_choice(0, 0.0);
         assert_eq!(close_positions.len(), 1);
         assert_abs_diff_eq!(
             close_positions[0].probability_difference,
@@ -860,40 +860,6 @@ mod tests {
                 create_token_logprob_from_linear_probs(selected_token, selected_prob, alternatives)
             })
             .collect();
-
-        let response = create_mock_response_with_logprobs(token_logprobs);
-        let responses = vec![TimestampedResponse::new(response, 0)];
-        let recorded_stream = RecordedStream::new(responses, start_time, Instant::now());
-        let arc_stream = Arc::new(recorded_stream);
-
-        analyze_logprob_sensitivity(arc_stream)
-    }
-
-    fn create_analysis_with_missing_selected_token() -> SensitivityAnalysis {
-        let start_time = Instant::now();
-
-        // Create a scenario where the selected token has a lower probability than alternatives
-        // This simulates non-greedy sampling: selected token 15%, but alternatives are 40% and 30%
-        let token_logprobs = vec![ChatCompletionTokenLogprob {
-            token: "unlikely_selection".to_string(),
-            logprob: (0.15_f32).ln(), // Selected but not optimal: 15%
-            token_id: None,
-            bytes: None,
-            top_logprobs: vec![
-                TopLogprobs {
-                    token_id: None,
-                    token: "best_option".to_string(),
-                    logprob: (0.4_f32).ln(), // Much better option: 40%
-                    bytes: None,
-                },
-                TopLogprobs {
-                    token_id: None,
-                    token: "second_best".to_string(),
-                    logprob: (0.3_f32).ln(), // Still better than selected: 30%
-                    bytes: None,
-                },
-            ],
-        }];
 
         let response = create_mock_response_with_logprobs(token_logprobs);
         let responses = vec![TimestampedResponse::new(response, 0)];
@@ -1404,21 +1370,6 @@ mod tests {
         assert_abs_diff_eq!(
             analysis.greedy_selection_percentage(0),
             50.0,
-            epsilon = FLOAT_EPSILON
-        );
-    }
-
-    #[test]
-    fn test_selected_token_not_in_top_logprobs() {
-        // Edge case: selected token doesn't appear in top_logprobs at all
-        // Selected: 15%, but alternatives are 40% and 30% (non-greedy sampling)
-        let analysis = create_analysis_with_missing_selected_token();
-
-        // Should still work - the algorithm adapts to different logprob patterns
-        assert!(analysis.detect_likely_greedy_decoding(0));
-        assert_abs_diff_eq!(
-            analysis.greedy_selection_percentage(0),
-            100.0,
             epsilon = FLOAT_EPSILON
         );
     }

@@ -195,7 +195,8 @@ mod nixl_tests {
         let registered = register_with_nixl(storage, &agent, None).unwrap();
 
         assert_eq!(registered.agent_name(), "test_agent");
-        assert!(registered.is_registered() && registered.storage_kind() == StorageKind::System);
+        assert!(registered.is_registered());
+        assert_eq!(registered.storage_kind(), StorageKind::System);
 
         // Validate descriptor consistency
         validate_nixl_descriptor(&registered);
@@ -221,9 +222,8 @@ mod nixl_tests {
         let registered = register_with_nixl(storage, &agent, None).unwrap();
 
         assert_eq!(registered.agent_name(), "test_agent");
-        assert!(
-            registered.is_registered() && matches!(registered.storage_kind(), StorageKind::Disk(_))
-        );
+        assert!(registered.is_registered());
+        assert!(matches!(registered.storage_kind(), StorageKind::Disk(_)));
 
         // Validate descriptor consistency
         validate_nixl_descriptor(&registered);

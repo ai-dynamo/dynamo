@@ -199,7 +199,8 @@ mod tests {
                 after
                     .iter()
                     .filter(|w| w.worker_id < 3)
-                    .all(|w| before.contains(w))
+                    .all(|w| before.contains(w)),
+                "{lora_name}: before={before:?} after={after:?}"
             );
         }
     }
