@@ -510,7 +510,7 @@ where
 /// unary impl.
 ///
 /// **Reserve-before-observe rationale.** The router-mode strategies
-/// (`RoundRobin`, `Random`, `LeastLoaded`) don't depend on frame contents, so selection
+/// ([`RouterMode::supports_bidirectional`]) don't depend on frame contents, so selection
 /// runs immediately and connection setup proceeds in parallel with the
 /// client producing its first frame. A client that connects but never
 /// sends one still releases the slot via the response-stream-drop path;
@@ -531,13 +531,10 @@ where
                     "Direct routing should not call generate on PushRouter directly; use RoutingHost"
                 );
             }
-            RouterMode::PowerOfTwoChoices | RouterMode::DeviceAwareWeighted => {
-                anyhow::bail!(
-                    "{:?} routing is not yet supported for bidirectional dispatch",
-                    self.router_mode
-                );
+            mode if mode.supports_bidirectional() => mode,
+            mode => {
+                anyhow::bail!("{mode:?} routing is not yet supported for bidirectional dispatch");
             }
-            mode @ (RouterMode::RoundRobin | RouterMode::Random | RouterMode::LeastLoaded) => mode,
         };
 
         let selected = self.select_by(mode)?;

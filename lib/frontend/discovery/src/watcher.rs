@@ -1321,7 +1321,7 @@ impl ControllerHost for ModelWatcher {
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
         anyhow::ensure!(
-            !card.model_type.supports_actions() || router_mode.supports_actions(),
+            !card.model_type.supports_actions() || router_mode.supports_bidirectional(),
             "model '{}': action policies require round-robin, random, or least-loaded routing; got {}",
             card.name(),
             router_mode.telemetry_label(),

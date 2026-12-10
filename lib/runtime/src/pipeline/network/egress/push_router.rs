@@ -168,9 +168,10 @@ impl RouterMode {
         matches!(self, Self::RoundRobin | Self::Random | Self::LeastLoaded)
     }
 
-    /// Whether this mode can route bidirectional action-policy sessions.
-    pub const fn supports_actions(self) -> bool {
-        matches!(self, Self::RoundRobin | Self::Random | Self::LeastLoaded)
+    /// Whether the bidirectional `generate` routes this mode, whatever the session carries.
+    /// It picks the session's worker with a selector, so these are the modes that have one.
+    pub const fn supports_bidirectional(self) -> bool {
+        self.picks_with_selector()
     }
 }
 
