@@ -63,7 +63,9 @@ def _write_fpm(root, model, attention_backend, moe_tp):
     for dcp in (1, 2):
         for phase, new_tokens, past_kv, latency in (
             ("prefill", 65, 0, 10.0),
+            ("prefill", 64, 0, 7.0),
             ("prefill", 33, 32, 6.0),
+            ("prefill", 1, 64, 6.0),
             ("decode", 0, 65, 3.0),
             ("decode", 0, 66, 4.0),
             ("decode", 0, 67, 9.0),
@@ -104,7 +106,7 @@ def _write_fpm(root, model, attention_backend, moe_tp):
     return version
 
 
-def _write_trace(path, model, time_scale):
+def _write_trace(path, model, time_scale, has_state_cache):
     rows = [
         {
             "schema": "dynamo.agentic_mooncake",
@@ -117,7 +119,7 @@ def _write_trace(path, model, time_scale):
     for name, session, time, hashes in (
         ("seed", "root", 0, [1, 2, 3, 4, 5]),
         ("other", "other", 1, [11, 12, 13, 14, 15]),
-        ("prefix-probe", "probe", 50, [1, 2, 3, 24, 25]),
+        ("prefix-probe", "probe", 50, [1, 2, 3, 4 if has_state_cache else 24, 25]),
         ("affinity-probe", "root", 100, [11, 12, 13, 34, 35]),
     ):
         dependencies = []
@@ -177,7 +179,7 @@ def test_dcp_fpm_replay(
     version = _write_fpm(tmp_path, model, attention_backend, moe_tp)
     trace = tmp_path / "requests.jsonl"
     latency_scale = 10 if dcp == 1 else 1
-    _write_trace(trace, model, latency_scale)
+    _write_trace(trace, model, latency_scale, has_state_cache)
     kv_cache = {
         "block_size": 32,
         "prefix_caching": True,
@@ -186,7 +188,6 @@ def test_dcp_fpm_replay(
     if has_state_cache:
         kv_cache.update(
             bytes_per_token=8192,
-            prefix_match_unit=32,
             state_cache={"bytes_per_request": 262144},
         )
     config = CorePredictionConfig.model_validate(
@@ -197,12 +198,14 @@ def test_dcp_fpm_replay(
                 "hardware": "b200_sxm",
                 "backend": "vllm",
                 "backend_version": version,
-                "systems_paths": [str(tmp_path)],
                 "context_length": 128,
-                "estimation_mode": "fpm_interpolation",
-                "estimator_config": {
-                    "fpm_interpolation": {"text_only": True},
-                    "correction": {"enabled": False},
+                "ais_perf_model": {
+                    "estimation_mode": "fpm_interpolation",
+                    "estimator_config": {
+                        "fpm_interpolation": {"text_only": True},
+                        "correction": {"enabled": False},
+                    },
+                    "systems_paths": [str(tmp_path)],
                 },
                 "workers": {
                     "aggregated": {
@@ -212,7 +215,11 @@ def test_dcp_fpm_replay(
                             "moe_tensor": moe_tp,
                             "replicas": 2,
                         },
-                        "scheduler": {"max_sequences": 1, "max_batched_tokens": 128},
+                        "scheduler": {
+                            "max_sequences": 1,
+                            # End a prefill pass at the hybrid state checkpoint.
+                            "max_batched_tokens": 64 if has_state_cache else 128,
+                        },
                         "kv_cache": kv_cache,
                         "timing": {
                             "gemm_quant_mode": "bfloat16",
@@ -262,7 +269,8 @@ def test_dcp_fpm_replay(
 
     assert report["summary"]["completed_requests"] == 4
     rows = {row["request_id"]: row for row in report["per_request"]}
-    assert rows["seed"]["ttft_ms"] == pytest.approx(10.0 * latency_scale)
+    cold_prefill_ms = 13.0 if has_state_cache else 10.0
+    assert rows["seed"]["ttft_ms"] == pytest.approx(cold_prefill_ms * latency_scale)
     # The two decode passes read 65 and 66 past tokens. Including each
     # current token would pick the 4 and 9 ms rows instead.
     assert rows["seed"]["itl_ms"] == pytest.approx(3.5 * latency_scale)
@@ -272,9 +280,11 @@ def test_dcp_fpm_replay(
         routes["prefix-probe"]["logical_worker_id"]
         == routes["seed"]["logical_worker_id"]
     )
-    # Three 16-token trace hashes share a prefix, which contains one 32-token block.
-    assert routes["prefix-probe"]["reported_overlap_tokens"] == 32
-    assert rows["prefix-probe"]["first_admission_reused_input_tokens"] == 32
+    # Three 16-token hashes cover one 32-token block. Hybrid workers need the
+    # fourth hash too, to reach the recurrent checkpoint at token 64.
+    reused_tokens = 64 if has_state_cache else 32
+    assert routes["prefix-probe"]["reported_overlap_tokens"] == reused_tokens
+    assert rows["prefix-probe"]["first_admission_reused_input_tokens"] == reused_tokens
     assert rows["prefix-probe"]["ttft_ms"] == pytest.approx(6.0 * latency_scale)
     assert (
         routes["affinity-probe"]["logical_worker_id"]

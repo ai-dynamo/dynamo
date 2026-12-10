@@ -193,8 +193,8 @@ real-hardware benchmark. Validate the candidate with AIPerf against either a
 ## Decode Context Parallelism
 
 For decode context parallelism (DCP), set `parallelism.decode_context` on the worker. To use vLLM
-whole-forward measurements, set `engine.estimation_mode` to `fpm_interpolation` and supply a timing
-table with the same DCP and tensor parallel sizes. Use autoregressive decoding with
+whole-forward measurements, set `engine.ais_perf_model.estimation_mode` to `fpm_interpolation`.
+Supply a timing table with the same DCP and tensor parallel sizes. Use autoregressive decoding with
 `engine.decoder_replay` set to false. Set `parallelism.decode_context: 1` on a baseline worker to
 use the same timing path with a matching DCP1 table.
 
@@ -202,9 +202,11 @@ Set `kv_cache.block_size` to the logical tokens per cache block. For example, a 
 block with DCP2 spans 128 logical tokens. Use the physical block size reported by the serving
 engine. Set `kv_cache.capacity` to the fixed count of usable blocks per rank. The scheduler and KV
 router use this geometry. Keep `traffic.source.block_size` at the trace's recorded hash granularity.
-If you set `kv_cache.prefix_match_unit`, use the logical block size.
+For KV-aware routing, omit `kv_cache.prefix_match_unit` so that the engine can export KV events.
+If you set it for replay without KV-aware routing, use the logical block size.
 
 For disaggregated replay, both roles require the same logical block size. Supply explicit bytes
 per token for KV transfer or offload. Keep prefill context parallelism at one on DCP workers.
-DCP with fixed recurrent state uses the AISimulate state-cache model. Grouped KV cache, including
-native hybrid cache alignment, is outside this DCP replay support.
+DCP with fixed recurrent state uses the AISimulate state-cache model. The engine checks for a
+recurrent-state checkpoint before it reuses a prefix. Grouped KV cache and native hybrid cache
+alignment remain unsupported.
