@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,11 +14,19 @@ use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 4_096;
 pub(crate) const DEFAULT_MSGPACK_ENCODE_CAPACITY: usize = 128;
 
 pub type InboundHandler = Arc<dyn Fn(InboundItem) + Send + Sync>;
+
+pub fn encode_msgpack_into<T: Serialize>(
+    buf: &mut Vec<u8>,
+    value: &T,
+) -> Result<(), rmp_serde::encode::Error> {
+    rmp_serde::encode::write_named(buf, value)
+}
 
 pub(crate) fn encode_msgpack_named<T: Serialize>(
     value: &T,
@@ -50,6 +60,8 @@ pub enum ReplicaPublishError {
     Full,
     #[error("replica channel is closed")]
     Closed,
+    #[error("replica transport publish failed: {0}")]
+    Transport(String),
 }
 
 #[derive(Debug, Error)]
@@ -221,6 +233,30 @@ impl ReplicaChannel {
     }
 }
 
+/// Direct async byte-slice publisher for async batching tasks.
+///
+/// Accepting `&[u8]` lets the caller reuse one scratch serialization buffer
+/// across batches with natural transport backpressure.
+pub trait AsyncReplicaPublisher: Send + Sync {
+    fn publish_bytes<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), ReplicaPublishError>> + Send + 'a>>;
+
+    /// Cancellation token tied to the underlying bus/runtime lifecycle so
+    /// batcher tasks exit promptly on bus or runtime shutdown.
+    fn cancellation_token(&self) -> CancellationToken;
+
+    /// Releases outbound publication resources (e.g. discovery publisher
+    /// registration) when the outbound stream reaches EOF while keeping inbound
+    /// delivery active.
+    fn release_publisher(&self) {}
+
+    /// Closes the underlying channel registration at most once and releases
+    /// transport resources synchronously.
+    fn close(&self);
+}
+
 /// Synchronous topic-scoped transport SPI for multi-replica event sync.
 ///
 /// Implementations bind transport resources during async startup so opening a
@@ -239,6 +275,17 @@ pub trait ReplicaBus: Send + Sync {
         _topic: &str,
         _on_item: InboundHandler,
     ) -> Result<Option<ReplicaPublisher>, ReplicaBusError> {
+        Ok(None)
+    }
+
+    /// Optional single-task async publish + inline inbound fast path for
+    /// [`crate::BatchedStateSyncHandle`]. Eliminates the intermediate byte
+    /// channel and allows reusing one scratch encode buffer across batches.
+    fn open_inline_async(
+        &self,
+        _topic: &str,
+        _on_item: InboundHandler,
+    ) -> Result<Option<Arc<dyn AsyncReplicaPublisher>>, ReplicaBusError> {
         Ok(None)
     }
 }
