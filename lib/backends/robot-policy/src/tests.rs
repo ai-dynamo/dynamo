@@ -282,8 +282,8 @@ async fn a_replica_known_not_to_serve_refuses_new_sessions() {
     };
     assert!(open().await.is_ok());
 
-    // One failed health round is enough: the replica is withdrawn only after three, and
-    // until then the router must pass it over, which it does for this error type.
+    // One failed health round is enough, although the replica is withdrawn only after three:
+    // this error type makes the router inhibit the replica for its inhibition period.
     for failing in ["down", "another model"] {
         match failing {
             "down" => server.estimate.store(DOWN, Ordering::Relaxed),

@@ -961,10 +961,14 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
   The frontend checks each replica about once a second; a check waits up to 2 seconds for a
   replica that does not answer. A replica that fails a check refuses new sessions until it passes
-  one, and the router passes it over. When a replica fails three checks in a row (3 to 9 seconds),
-  the frontend withdraws that replica and closes its open sessions with WebSocket code 1012. It
-  then probes that replica again after a delay of 1 to 30 seconds and serves it again once it
-  answers.
+  one. A connection routed to it is closed with WebSocket code 1011, and the client should open
+  a new one. After a refusal the router sends that replica no new session for up to
+  `DYN_RUNTIME_INHIBITED_DURATION_SECS` (5 seconds by default; see
+  [Runtime Configuration](runtime-configuration.mdx)). With that variable set to `0` the router
+  does not pass the replica over, so new sessions can keep reaching it, and being refused, until
+  it is withdrawn. When a replica fails three checks in a row (3 to 9 seconds), the frontend
+  withdraws that replica and closes its open sessions with WebSocket code 1012. It then probes
+  that replica again after a delay of 1 to 30 seconds and serves it again once it answers.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
