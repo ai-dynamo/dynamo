@@ -161,7 +161,6 @@ func RestoreCandidateTargetContainers(annotations map[string]string) ([]string, 
 // since everything the restored container does before it is Ready runs under
 // this probe.
 func EnsureRestoreStartupProbe(container *corev1.Container) {
-	// A workload StartupProbe longer than the restore's 30 minutes keeps its budget.
 	threshold := int32(restoreStartupFailureThreshold)
 	if container.StartupProbe != nil {
 		threshold = max(threshold, startupBudgetSeconds(container.StartupProbe))

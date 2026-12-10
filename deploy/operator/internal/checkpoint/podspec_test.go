@@ -109,9 +109,11 @@ func TestEnsureRestoreStartupProbeKeepsLongerWorkloadBudget(t *testing.T) {
 			wantThreshold: restoreStartupFailureThreshold,
 		},
 		{
-			name:          "unset period and threshold take Kubernetes' defaults",
-			container:     corev1.Container{StartupProbe: &corev1.Probe{ProbeHandler: live}},
-			wantThreshold: restoreStartupFailureThreshold,
+			name: "unset period and threshold take Kubernetes' defaults",
+			container: corev1.Container{StartupProbe: &corev1.Probe{
+				ProbeHandler: live, InitialDelaySeconds: 1800,
+			}},
+			wantThreshold: 1830,
 		},
 		{
 			name: "budget past int32 is capped",
