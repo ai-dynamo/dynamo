@@ -110,8 +110,8 @@ helm upgrade -i dynamo-platform \
   "https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-${DYNAMO_VERSION}.tgz" \
   --namespace "$DYNAMO_SYSTEM_NAMESPACE" \
   --reuse-values \
-  --set dynamo.serviceMesh.enabled=true \
-  --set dynamo.serviceMesh.provider=istio
+  --set dynamo-operator.dynamo.serviceMesh.enabled=true \
+  --set dynamo-operator.dynamo.serviceMesh.provider=istio
 ```
 
 </Tab>
