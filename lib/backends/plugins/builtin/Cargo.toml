@@ -14,3 +14,4 @@ description = "Engine plugins shipped with Dynamo"
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-sglang = { workspace = true }
+dynamo-tokenspeed = { workspace = true }
