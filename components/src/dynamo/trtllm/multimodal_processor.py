@@ -47,7 +47,11 @@ from dynamo.common.multimodal.image_loader import (
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import VideoLoader
-from dynamo.common.utils.token_ids import token_ids_to_list
+from dynamo.common.utils.token_ids import (
+    control_tokens_gained_by_retokenizing,
+    gained_control_tokens_message,
+    token_ids_to_list,
+)
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.trtllm.audio_loader import AudioLoader
@@ -940,6 +944,37 @@ class MultimodalRequestProcessor:
             processed_inputs["expanded_prompt_len"] = expanded_len
 
         return processed_inputs
+
+    def reject_control_tokens_gained_by_engine(
+        self, processed_inputs: Dict[str, Any], frontend_token_ids: Any
+    ) -> None:
+        """Refuse a prompt that would gain control tokens when TRT-LLM tokenizes it.
+
+        The frontend tokenizes a control token spelled in request text as
+        ordinary text, so it cannot open or close a chat turn. That only
+        holds while the prompt stays token ids. Call this when TRT-LLM will
+        tokenize text for the request instead: `processed_inputs` carries
+        `prompt`, or carries media for a model whose input processor decodes
+        `prompt_token_ids` back to text. Tokenized again, the spelling becomes
+        the control token.
+
+        Raises:
+            InvalidArgument: the text TRT-LLM tokenizes holds more of some
+                added token than the frontend's ids do.
+        """
+        expected_ids = token_ids_to_list(frontend_token_ids)
+        if not expected_ids:
+            return
+        # Without `prompt`, TRT-LLM's input processor decodes the ids, which
+        # are the frontend's. `tokenizer_factory` wraps the Hugging Face
+        # tokenizer.
+        gained = control_tokens_gained_by_retokenizing(
+            getattr(self.tokenizer, "tokenizer", self.tokenizer),
+            expected_ids,
+            processed_inputs.get("prompt"),
+        )
+        if gained:
+            raise InvalidArgument(gained_control_tokens_message("TensorRT-LLM", gained))
 
     def create_response_chunk(
         self,
