@@ -708,7 +708,11 @@ async fn direct_prefill_binding_rejects_a_request_conditional_disagg_would_keep_
         .generate(SingleIn::new(inference_request()), downstream.clone())
         .await
         .unwrap();
-    assert_eq!(fixture.dispatch.phases.lock().len(), 1);
+    assert_eq!(
+        *fixture.dispatch.phases.lock(),
+        vec![RequestPhase::Decode],
+        "the control request must stay on its decode worker"
+    );
 
     // Under a Direct prefill binding the external router decides instead, so
     // the same request, naming no prefill worker, fails before the

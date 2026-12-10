@@ -355,11 +355,6 @@ pub(super) fn strip_client_bypass_marker(req: &mut PreprocessedRequest) -> bool 
 /// by an external router such as the EPP. Keyed on the prefill mode, not the
 /// decode set's, and checked against the binding because that is where the
 /// prefill mode lives.
-///
-/// The external router owns the choice between remote prefill and keeping
-/// the request on its decode worker, so this router's conditional
-/// disaggregation is not supported together with a Direct prefill binding.
-/// See the TODO at the call in `generate` for the EPP's "aggregated" pick.
 pub(super) fn require_direct_prefill_worker(
     binding: &PrefillBinding,
     request: &PreprocessedRequest,
