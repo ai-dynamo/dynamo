@@ -20,10 +20,10 @@ use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_kv_hints::KvTransferSourceChoice;
 use dynamo_kv_indexer::host::RadixTree;
 use dynamo_kv_indexer::host::{
-    ApproximateCachePolicyKind, BlockEntry, KvIndexerInterface, LowerTierIndexers,
-    LowerTierQueryOptions, PruneConfig, PruneManager, ResidencyProjection,
-    ResidencyRoutingSnapshot, RoutingDecisionHashes, SessionPrefixIndexer, TieredMatchDetails,
-    apply_prune_removes, apply_routing_decision, query_lower_tiers_with_options,
+    ApproximateCachePolicyKind, BlockEntry, InlineLowerTierIndexers, LowerTierQueryOptions,
+    PruneConfig, PruneManager, ResidencyProjection, ResidencyRoutingSnapshot,
+    RoutingDecisionHashes, SessionPrefixIndexer, TieredMatchDetails, apply_prune_removes,
+    apply_routing_decision,
 };
 use dynamo_kv_indexer::host::{KvTransferCandidateSource, KvTransferCandidates};
 pub(in crate::replay) use dynamo_kv_router::config::KvRouterConfig as ReplayKvRouterConfig;
@@ -51,8 +51,6 @@ use dynamo_slot_tracker::host::{
 };
 use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::host::CallerHints;
-use futures::executor::block_on;
-use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -262,7 +260,8 @@ struct SyncReplayIndexer {
     tree: RadixTree,
     /// Non-device (for example cluster-shared G2 `HostPinned`) residency,
     /// allocated on the first lower-tier event so G1-only replays pay nothing.
-    lower_tier: Option<LowerTierIndexers>,
+    /// Events are applied on the replay's thread.
+    lower_tier: Option<InlineLowerTierIndexers>,
     /// Disaggregated decode placement never observes KV events, so its tree
     /// stays empty and hashing a prompt to query it would be wasted work.
     has_indexed_events: bool,
@@ -325,10 +324,8 @@ impl SyncReplayIndexer {
         self.lower_tier().set_residency_routing_snapshot(snapshot);
     }
 
-    fn lower_tier(&mut self) -> &LowerTierIndexers {
-        let block_size = self.block_size;
-        self.lower_tier
-            .get_or_insert_with(|| LowerTierIndexers::new(1, block_size))
+    fn lower_tier(&mut self) -> &mut InlineLowerTierIndexers {
+        self.lower_tier.get_or_insert_default()
     }
 
     /// Store a routing decision's prompt blocks on `worker` and restart their
@@ -409,8 +406,7 @@ impl SyncReplayIndexer {
         let device = self
             .tree
             .find_match_details_with_options(sequence.clone(), false, retain);
-        let lower_tier = query_lower_tiers_with_options(
-            lower_tier,
+        let lower_tier = lower_tier.query(
             &sequence,
             &device,
             LowerTierQueryOptions {
@@ -420,11 +416,8 @@ impl SyncReplayIndexer {
         TieredMatchDetails { device, lower_tier }
     }
 
-    /// Applies a batch in order. Lower-tier events are queued on their indexer
-    /// threads without a per-event round trip; one wait at the end acks them
-    /// all, so later placements still observe the whole batch.
+    /// Applies a batch in order, so later placements observe the whole batch.
     fn apply_events(&mut self, events: Vec<RouterEvent>) -> Result<()> {
-        let mut lower_tier_acks = Vec::new();
         for event in events {
             let label = KvEventLabel::new(&event);
             self.has_indexed_events = true;
@@ -440,15 +433,10 @@ impl SyncReplayIndexer {
                 }
                 continue;
             }
-            let indexer = self.lower_tier().get_or_create(event.storage_tier);
-            lower_tier_acks.push(async move {
-                indexer
-                    .apply_event_and_wait(event)
-                    .await
-                    .with_context(|| format!("failed to apply replay KV event {label}"))
-            });
+            self.lower_tier()
+                .apply_event(event)
+                .with_context(|| format!("failed to apply replay KV event {label}"))?;
         }
-        block_on(try_join_all(lower_tier_acks))?;
         Ok(())
     }
 
@@ -471,9 +459,9 @@ impl SyncReplayIndexer {
             .cache_owned_ranks
             .extract_if(.., |worker| worker.worker_id == worker_id)
             .collect();
-        if let Some(lower_tier) = &self.lower_tier {
-            for indexer in lower_tier.all() {
-                block_on(indexer.remove_worker(worker_id));
+        if let Some(lower_tier) = &mut self.lower_tier {
+            for indexer in lower_tier.all_mut() {
+                indexer.remove_worker(worker_id);
                 // `remove_worker` drops only worker-owned residency.
                 for &worker in &owned {
                     let clear = RouterEvent::with_cache_owner(
@@ -486,7 +474,7 @@ impl SyncReplayIndexer {
                         StorageTier::Device,
                         replay_cache_owner(worker),
                     );
-                    block_on(indexer.apply_event_and_wait(clear)).with_context(|| {
+                    indexer.apply_event(clear).with_context(|| {
                         format!("failed to clear the replay cache owner of {worker:?}")
                     })?;
                 }
