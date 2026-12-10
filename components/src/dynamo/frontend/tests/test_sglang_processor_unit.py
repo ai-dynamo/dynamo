@@ -12,12 +12,15 @@ Parallels test_vllm_unit.py for the vLLM backend.
 import asyncio
 import copy
 import json
+import shutil
 import sys
 import types
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from enum import IntEnum
+from pathlib import Path
 
+import mistral_common
 import pytest
 import xgrammar as xgr
 from _routed_engine_fakes import FakeRoutedEngine, FakeRoutedItem
@@ -71,6 +74,7 @@ from dynamo.frontend.sglang_processor import (
     _build_dynamo_preproc,
     _init_worker,
     _load_chat_template,
+    _load_tokenizer,
     _map_finish_reason,
     _model_eos_token_ids,
     _normalize_eos_token_ids,
@@ -7719,6 +7723,65 @@ def test_preprocess_preserves_responses_native_tools(native, choice, exclude):
         assert rendered_tools[0]["type"] == "function"
         assert rendered_tools[0]["function"]["name"] == "read"
     assert request["tools"][0]["function"]["name"] == "read"
+
+
+@pytest.fixture(scope="module")
+def tekken_only_tokenizer(tmp_path_factory):
+    """A checkpoint with tekken.json and no tokenizer.json, loaded as the frontend does."""
+    model_dir = tmp_path_factory.mktemp("tekken_only")
+    shutil.copy(
+        Path(mistral_common.__file__).parent / "data" / "tekken_240911.json",
+        model_dir / "tekken.json",
+    )
+    # SGLang warns for every tokenizer that is not a PreTrainedTokenizerFast.
+    with pytest.warns(UserWarning, match="Using a slow tokenizer"):
+        return _load_tokenizer(str(model_dir), trust_remote_code=False)
+
+
+@pytest.mark.core
+def test_tekken_only_tokenizer_renders_responses_native_tools(tekken_only_tokenizer):
+    """Native-tools Responses requests render through a mistral-common tokenizer (#20466)."""
+    assert "MistralCommon" in type(tekken_only_tokenizer).__name__
+    function = {"name": "read", "parameters": {"type": "object"}}
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Read a file"}],
+        "tools": [{"type": "function", "function": function}],
+    }
+    native_request = {
+        **request,
+        "responses_native_tools": {
+            "tools": [
+                {"type": "function", "function": {**function, "name": "fs.read"}}
+            ],
+            "template_tools": [
+                {
+                    "type": "namespace",
+                    "name": "fs",
+                    "description": "Files",
+                    "tools": [function],
+                }
+            ],
+            "messages": request["messages"],
+            "tool_choice": "auto",
+        },
+    }
+    engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+    processor = SglangProcessor(
+        tokenizer=tekken_only_tokenizer,
+        routed_engine=engine,
+        tool_call_parser_name="mistral",
+        reasoning_parser_name=None,
+        eos_token_ids=None,
+    )
+
+    async def collect(chat_request):
+        return [item async for item in processor.generator(chat_request)]
+
+    asyncio.run(collect(native_request))
+    asyncio.run(collect(request))
+    # No native-tools template exists, so the prompt is the function-tools prompt.
+    assert engine.requests[0]["token_ids"] == engine.requests[1]["token_ids"]
 
 
 class TestGlmNativeOutput:

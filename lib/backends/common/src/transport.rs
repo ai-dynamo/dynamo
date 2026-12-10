@@ -4,7 +4,7 @@
 //! The connection to an engine's native gRPC or HTTP server: endpoints,
 //! the gRPC channel pool, `Struct` <-> JSON conversion and gRPC status mapping.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use crate::DynamoError;
@@ -58,22 +58,37 @@ const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const DEFAULT_GRPC_RETRY_INTERVAL_SECS: u64 = 1;
 const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 
-#[derive(Clone, Copy, Debug)]
+/// As an engine plugin's parameters it deserializes with every key optional (a missing one keeps
+/// the default) and the durations in whole seconds (`connect_attempt_timeout_secs`), as the
+/// sidecars' flags are. Like the flags, it refuses a zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GrpcTransportConfig {
     pub connections: NonZeroUsize,
+    #[serde(
+        rename = "connect_attempt_timeout_secs",
+        deserialize_with = "whole_seconds"
+    )]
     pub connect_attempt_timeout: Duration,
+    #[serde(rename = "retry_interval_secs", deserialize_with = "whole_seconds")]
     pub retry_interval: Duration,
+    #[serde(rename = "startup_deadline_secs", deserialize_with = "whole_seconds")]
     pub startup_deadline: Duration,
+}
+
+fn whole_seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let seconds: NonZeroU64 = serde::Deserialize::deserialize(deserializer)?;
+    Ok(Duration::from_secs(seconds.get()))
 }
 
 impl GrpcTransportConfig {
     /// Reject a zero retry interval, connect-attempt timeout or startup
-    /// deadline, which the sidecar's flags cannot produce and a typed caller
-    /// can; and a startup deadline the clock cannot represent. A zero retry
-    /// interval would retry without a pause until the startup deadline. A zero
-    /// connect-attempt timeout leaves each TCP connect a race against an
-    /// immediate timer, and is also the engines' Abort and health-watch
-    /// timeout.
+    /// deadline, which the sidecar's flags and plugin parameters cannot
+    /// produce and a typed caller can; and a startup deadline the clock cannot
+    /// represent. A zero retry interval would retry without a pause until the
+    /// startup deadline. A zero connect-attempt timeout leaves each TCP
+    /// connect a race against an immediate timer, and is also the engines'
+    /// Abort and health-watch timeout.
     pub fn validate(&self) -> Result<(), DynamoError> {
         for (field, value) in [
             ("retry_interval", self.retry_interval),
