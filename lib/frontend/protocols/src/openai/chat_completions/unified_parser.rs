@@ -3479,6 +3479,7 @@ impl ChoiceState {
             self.incomplete_native_call
                 || !self.pending_tool_calls.is_empty()
                 || !self.pending_parsed_tool_calls.is_empty()
+                || !self.pending_kimi_native_tool_calls.is_empty()
                 || !self.abandoned_kimi_parser_indices.is_empty()
                 || has_incomplete_call_evidence(&self.parser_call_completion),
         )
@@ -3887,6 +3888,7 @@ fn parse_complete_in_mode(
 #[derive(Default)]
 struct ChoiceRecord {
     incomplete_native_call: bool,
+    pending_kimi_native_tool_call: bool,
     opened_calls: HashSet<usize>,
     tool_ids_emitted: HashSet<usize>,
     tool_types_emitted: HashSet<usize>,
@@ -4151,6 +4153,7 @@ impl ChoiceRecord {
             self.incomplete_native_call
                 || !self.pending_tool_calls.is_empty()
                 || !self.pending_parsed_tool_calls.is_empty()
+                || self.pending_kimi_native_tool_call
                 || !self.abandoned_kimi_parser_indices.is_empty()
                 || has_incomplete_call_evidence(&self.parser_call_completion),
         )
@@ -4158,6 +4161,7 @@ impl ChoiceRecord {
 
     fn remember_state(&mut self, state: &ChoiceState) {
         self.incomplete_native_call |= state.incomplete_native_call;
+        self.pending_kimi_native_tool_call = !state.pending_kimi_native_tool_calls.is_empty();
         self.opened_calls.extend(state.opened_calls.iter().copied());
         self.tool_ids_emitted
             .extend(state.tool_ids_emitted.iter().copied());
@@ -7689,6 +7693,94 @@ pub(crate) mod tests {
                         .any(|choice| choice.delta.tool_calls.is_some()),
                     streaming,
                     "only streaming mode exposes the incomplete call fragments at argument split {split}"
+                );
+            }
+        }
+
+        let literal_marker_text =
+            serde_json::to_string("echo literal <|close|>argument<|sep|><|close|>call<|sep|>")
+                .unwrap();
+        let literal_marker_then_truncated_argument = format!(
+            "<|open|>tools<|sep|><|open|>call tool=\"bash\" index=\"0\"<|sep|>\
+             <|open|>argument key=\"command\" type=\"string\"<|sep|>{literal_marker_text}\
+             <|open|>argument key=\"timeout\" type=\"number\"<|sep|>30"
+        );
+        let batch = parse_complete(
+            KIMI_K3_UNIFIED_FAMILY,
+            &literal_marker_then_truncated_argument,
+            &GuidedToolConstraint::None,
+            &[],
+        )
+        .unwrap();
+        assert!(batch.incomplete_native_call);
+        assert!(batch.tool_calls.is_empty());
+
+        for streaming in [false, true] {
+            if !streaming {
+                let mut state = ChoiceState::new(
+                    KIMI_K3_UNIFIED_FAMILY,
+                    &[],
+                    UnifiedParserStartingState::None,
+                    UnifiedToolOutputMode::Native,
+                    true,
+                    ArgumentFraming::default(),
+                )
+                .unwrap();
+                state.stream_kimi_native_tool_calls = false;
+                let events = state.push(&literal_marker_then_truncated_argument);
+                let events = state.complete_only_kimi_native_tool_calls(events);
+                assert!(
+                    events.is_empty() && state.pending_kimi_native_tool_calls.len() == 1,
+                    "the dropped terminal call must remain buffered; parser events were {events:?}"
+                );
+                assert!(state.pending_tool_calls.is_empty());
+                assert!(!has_incomplete_call_evidence(&state.parser_call_completion));
+                let mut record = ChoiceRecord::default();
+                record.remember_state(&state);
+                assert_eq!(
+                    state.normalize_finish_reason(Some(FinishReason::Stop)),
+                    Some(FinishReason::Length)
+                );
+                assert_eq!(
+                    record.normalize_finish_reason(Some(FinishReason::Stop)),
+                    Some(FinishReason::Length)
+                );
+            }
+            for split in 0..=literal_marker_then_truncated_argument.len() {
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([
+                        chunk(&literal_marker_then_truncated_argument[..split], false),
+                        chunk(&literal_marker_then_truncated_argument[split..], true),
+                    ]),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::None,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let finish_reasons: Vec<_> = choices
+                    .iter()
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect();
+                assert_eq!(
+                    finish_reasons,
+                    vec![FinishReason::Length],
+                    "literal close markers inside a typed string must not erase terminal truncation for streaming={streaming}, split={split}"
+                );
+                let aggregate = super::super::aggregator::DeltaAggregator::apply(
+                    stream::iter(responses),
+                    crate::openai::ParsingOptions::default(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    aggregate.inner.choices[0].finish_reason,
+                    Some(FinishReason::Length),
+                    "aggregation must preserve terminal truncation for streaming={streaming}, split={split}"
                 );
             }
         }
@@ -14646,12 +14738,12 @@ pub(crate) mod tests {
                     eprintln!(
                         "progress {family}/{shape}/guided={guided}/named={named}: {progress:?} final=true"
                     );
-                    let progress_is_valid = if !guided && family == KIMI_K3_UNIFIED_FAMILY {
-                        progress == [(true, false), (true, false)]
+                    let expected_progress = if !guided && family == KIMI_K3_UNIFIED_FAMILY {
+                        [(true, false), (true, false)]
                     } else {
-                        progress.iter().all(|(library, adapter)| library == adapter)
+                        [(true, true), (true, true)]
                     };
-                    if !progress_is_valid {
+                    if progress != expected_progress {
                         failures.push(format!("{family}/{shape}/{named}: {progress:?}"));
                     }
                 }

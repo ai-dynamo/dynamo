@@ -41,7 +41,7 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::{OAIPromptFormatter, PromptRenderError, RenderedPrompt};
 use dynamo_runtime::config::{
-    env_is_falsey, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
+    env_is_falsey, env_is_truthy, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
 use dynamo_runtime::telemetry::{LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTrace};
@@ -7771,10 +7771,17 @@ impl OpenAIPreprocessor {
         let reasoning_disabled_by_request =
             !Self::unified_keeps_gemma4_reasoning(tool_call_parser, reasoning_parser)
                 && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args);
-        has_reasoning_decoder
-            && Self::wants_reasoning_as_content_when_empty(chat_template_args)
-            && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
-                || !reasoning_disabled_by_request)
+        let complete_only_kimi_parser = [tool_call_parser, reasoning_parser]
+            .into_iter()
+            .flatten()
+            .filter_map(dynamo_model_card::parser_family::canonical_family)
+            .any(|family| family == dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && !env_is_truthy(env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING);
+        complete_only_kimi_parser
+            || (has_reasoning_decoder
+                && Self::wants_reasoning_as_content_when_empty(chat_template_args)
+                && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
+                    || !reasoning_disabled_by_request))
     }
 
     /// Parsers that begin streaming in reasoning mode (force_reasoning=true).
@@ -21296,6 +21303,74 @@ mod tests {
                 force.clone(),
                 ("enable_thinking", serde_json::Value::Bool(false)),
             ])),
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_complete_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_complete_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
+        ));
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi-k3"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_reasoning_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_reasoning_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            None,
+            Some("kimi_k3"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_streaming_opt_in_does_not_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_streaming_opt_in_does_not_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "true"),
+            ],
+        ) {
+            return;
+        }
+        assert!(!OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
         ));
     }
 

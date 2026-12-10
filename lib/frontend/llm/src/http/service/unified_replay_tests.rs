@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_runtime::config::environment_names as dynamo_env_names;
 use futures::StreamExt;
 
 use dynamo_preprocessor::OpenAIPreprocessor;
@@ -76,7 +77,11 @@ async fn start_unified_replay(
 
 // The backend cannot emit either continuation until the client releases it.
 // This catches transport buffering even when the final aggregate is correct.
-async fn paused_http_tool_progress(guided: bool) {
+async fn paused_http_tool_progress(
+    guided: bool,
+    only_family: Option<&str>,
+    require_keep_alive: bool,
+) {
     use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     assert!(
         unified_parser::parsers_v2_selected(),
@@ -89,16 +94,20 @@ async fn paused_http_tool_progress(guided: bool) {
             serde_json::from_str(&unified_parser::test_fixtures::ordered_arguments(&fields))
                 .unwrap();
         for (family, native) in unified_parser::test_fixtures::native_write_file_calls(&fields) {
+            if only_family.is_some_and(|only| family != only) {
+                continue;
+            }
             for named in if guided {
                 vec![false, true]
             } else {
                 vec![false]
             } {
                 let release = Arc::new(tokio::sync::Semaphore::new(0));
+                let arguments = unified_parser::test_fixtures::ordered_arguments(&fields);
                 let (port, cancel, join) = start_unified_replay(
                     family,
                     native.clone(),
-                    unified_parser::test_fixtures::ordered_arguments(&fields),
+                    arguments.clone(),
                     Some(release.clone()),
                     None,
                     None,
@@ -128,10 +137,13 @@ async fn paused_http_tool_progress(guided: bool) {
                 let mut ids = Vec::new();
                 let mut finishes = Vec::new();
                 let mut progress = Vec::new();
+                let mut keep_alive_frames = 0;
                 let buffered_kimi_native = family == "kimi_k3" && !guided;
                 for expected in ["first content", "second content"] {
                     let reached = tokio::time::timeout(
-                        if buffered_kimi_native {
+                        if require_keep_alive && buffered_kimi_native && progress.is_empty() {
+                            std::time::Duration::from_secs(17)
+                        } else if buffered_kimi_native {
                             std::time::Duration::from_millis(100)
                         } else {
                             std::time::Duration::from_secs(2)
@@ -144,6 +156,10 @@ async fn paused_http_tool_progress(guided: bool) {
                                     let line =
                                         String::from_utf8(pending.drain(..=end).collect()).unwrap();
                                     body.push_str(&line);
+                                    if line.starts_with(':') {
+                                        keep_alive_frames += 1;
+                                        continue;
+                                    }
                                     read_replay_delta(
                                         &line,
                                         &mut names,
@@ -174,6 +190,17 @@ async fn paused_http_tool_progress(guided: bool) {
                         assert!(
                             ids.is_empty(),
                             "{family}/{shape}: ID escaped before completion"
+                        );
+                    }
+                    if require_keep_alive && buffered_kimi_native && progress.len() == 1 {
+                        assert!(
+                            keep_alive_frames > 0,
+                            "Kimi K3 response produced no SSE heartbeat while the call was buffered"
+                        );
+                        eprintln!(
+                            "Kimi K3 paused HTTP fixture {shape}: native_bytes={} argument_bytes={} heartbeat_frames={keep_alive_frames}",
+                            native.len(),
+                            arguments.len()
                         );
                     }
                     release.add_permits(1);
@@ -222,6 +249,12 @@ async fn paused_http_tool_progress(guided: bool) {
                 };
                 if progress != expected_progress {
                     failures.push(format!("{family}/{shape}/{choice}: {progress:?}"));
+                }
+                if require_keep_alive {
+                    // The heartbeat check only needs one paused Kimi response. The
+                    // progress replay tests own the full fixture and family sweep.
+                    assert_eq!(progress, expected_progress, "{family}/{shape}/{choice}");
+                    return;
                 }
             }
         }
@@ -346,13 +379,37 @@ fn replay_tool_frames(body: &str) -> Vec<serde_json::Value> {
 #[tokio::test]
 #[ignore = "Run explicitly with DYN_PARSER_VERSION=2; measures upstream native buffering"]
 async fn eight_family_paused_native_http_progress() {
-    paused_http_tool_progress(false).await;
+    paused_http_tool_progress(false, None, false).await;
 }
 
 #[tokio::test]
 #[ignore = "Run explicitly with DYN_PARSER_VERSION=2; measures installed forced-tool modes"]
 async fn eight_family_paused_forced_http_progress() {
-    paused_http_tool_progress(true).await;
+    paused_http_tool_progress(true, None, false).await;
+}
+
+#[tokio::test]
+async fn kimi_k3_buffered_http_call_receives_keep_alive() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_buffered_http_call_receives_keep_alive"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "2"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "false",
+            ),
+            (
+                dynamo_env_names::llm::DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS,
+                "0",
+            ),
+        ],
+    ) {
+        return;
+    }
+    paused_http_tool_progress(false, Some("kimi_k3"), true).await;
 }
 
 #[tokio::test]
@@ -434,8 +491,22 @@ async fn eight_family_http_sse_replay() {
 }
 
 #[tokio::test]
-#[ignore = "Run explicitly with DYN_PARSER_VERSION=2; verifies complete-only native Kimi K3 delivery"]
 async fn kimi_k3_abandoned_call_is_hidden_and_retry_is_emitted_once_over_http_sse() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_abandoned_call_is_hidden_and_retry_is_emitted_once_over_http_sse"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "2"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "false",
+            ),
+        ],
+    ) {
+        return;
+    }
     use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     assert!(unified_parser::parsers_v2_selected());
 
@@ -562,8 +633,22 @@ async fn kimi_k3_abandoned_call_is_hidden_and_retry_is_emitted_once_over_http_ss
 }
 
 #[tokio::test]
-#[ignore = "Run with DYN_PARSER_VERSION=2 and DYN_KIMI_K3_TOOL_CALL_STREAMING=true"]
 async fn kimi_k3_streamed_abandoned_call_retry_finishes_as_tool_calls_over_http_sse() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_streamed_abandoned_call_retry_finishes_as_tool_calls_over_http_sse"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "2"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "true",
+            ),
+        ],
+    ) {
+        return;
+    }
     use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     assert!(unified_parser::parsers_v2_selected());
 
@@ -597,8 +682,22 @@ async fn kimi_k3_streamed_abandoned_call_retry_finishes_as_tool_calls_over_http_
 }
 
 #[tokio::test]
-#[ignore = "Run explicitly with DYN_PARSER_VERSION=2; verifies complete-only native Kimi K3 delivery"]
 async fn kimi_k3_http_keeps_completed_sibling_and_drops_abandoned_multifield_attempt() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_http_keeps_completed_sibling_and_drops_abandoned_multifield_attempt"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "2"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "false",
+            ),
+        ],
+    ) {
+        return;
+    }
     let native = concat!(
         "<|open|>tools<|sep|>",
         "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
@@ -638,8 +737,22 @@ async fn kimi_k3_http_keeps_completed_sibling_and_drops_abandoned_multifield_att
 }
 
 #[tokio::test]
-#[ignore = "Run explicitly with DYN_PARSER_VERSION=2; verifies completion boundaries over HTTP SSE"]
 async fn kimi_k3_http_streams_text_then_completes_long_call_only_after_close() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_http_streams_text_then_completes_long_call_only_after_close"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "2"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "false",
+            ),
+        ],
+    ) {
+        return;
+    }
     use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     assert!(unified_parser::parsers_v2_selected());
     let first = concat!(
@@ -773,8 +886,22 @@ async fn kimi_k3_http_streams_text_then_completes_long_call_only_after_close() {
 }
 
 #[tokio::test]
-#[ignore = "Run explicitly with DYN_PARSER_VERSION=2; validates recovery and truncation over HTTP SSE"]
 async fn kimi_k3_http_recovers_missing_call_close_and_drops_truncated_call() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_http_recovers_missing_call_close_and_drops_truncated_call"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "2"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "false",
+            ),
+        ],
+    ) {
+        return;
+    }
     let recovered = concat!(
         "<|open|>tools<|sep|>",
         "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
@@ -834,8 +961,23 @@ async fn minimax_m3_truncated_tool_eof_http_sse_evidence_only() {
 }
 
 #[tokio::test]
-#[ignore = "Run explicitly with DYN_PARSER_VERSION=1; verifies Kimi K3 jail markup stays out of SSE content"]
+#[ignore = "Requires the dynamo-parsers v1 Kimi K3 fix, which this PR does not ship (pinned at 12.0.2)"]
 async fn kimi_k3_v1_jail_truncated_markup_does_not_leak_over_http_sse() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_v1_jail_truncated_markup_does_not_leak_over_http_sse"
+        ),
+        &[
+            (dynamo_env_names::llm::DYN_PARSER_VERSION, "1"),
+            (
+                dynamo_env_names::llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
+                "false",
+            ),
+        ],
+    ) {
+        return;
+    }
     let native = concat!(
         "<|open|>think<|sep|>ok<|close|>think<|sep|>",
         "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
@@ -863,4 +1005,50 @@ async fn kimi_k3_v1_jail_truncated_markup_does_not_leak_over_http_sse() {
     assert!(!body.contains("get_weather"));
     assert!(!body.contains("Par"));
     println!("Captured Kimi K3 v1 jail Chat Completions SSE:\n{body}");
+
+    let abandoned_then_retry = concat!(
+        "Visible text<|close|>response<|sep|>",
+        "<|open|>tools<|sep|>",
+        "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo abandoned",
+        "<|close|>response<|sep|><|open|>tools<|sep|>",
+        "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+        "<|close|>argument<|sep|><|close|>call<|sep|>",
+        "<|close|>tools<|sep|><|close|>message<|sep|>",
+    );
+    let body = replay_http_sse("kimi_k3", abandoned_then_retry.to_string(), "bash", None).await;
+    let mut visible_text = String::new();
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let event: serde_json::Value = serde_json::from_str(data).unwrap();
+        for choice in event["choices"].as_array().unwrap() {
+            if let Some(text) = choice["delta"]["content"].as_str() {
+                visible_text.push_str(text);
+            }
+        }
+    }
+    assert_eq!(visible_text, "Visible text");
+    assert!(!body.contains("echo abandoned"));
+    assert!(!body.contains("<|open|>"));
+    assert_eq!(
+        replay_tool_calls(&body)
+            .into_values()
+            .map(|(name, arguments)| (
+                name,
+                serde_json::from_str::<serde_json::Value>(&arguments).unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            "bash".to_string(),
+            serde_json::json!({"command": "echo retry"})
+        )]
+    );
+    assert!(body.contains("\"finish_reason\":\"tool_calls\""));
+    println!("Captured Kimi K3 v1 abandoned/retry Chat Completions SSE:\n{body}");
 }

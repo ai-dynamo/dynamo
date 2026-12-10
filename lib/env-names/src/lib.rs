@@ -444,9 +444,9 @@ pub mod llm {
     /// behavior at runtime, no redeploy required.
     pub const DYN_ENABLE_GUIDED_TOOL_STREAMING: &str = "DYN_ENABLE_GUIDED_TOOL_STREAMING";
 
-    /// Opt in to streaming native Kimi K3 tool-call fragments before the parser
-    /// confirms that the tool call is complete. Unset or falsy buffers each call
-    /// until completion so abandoned calls are never exposed to clients.
+    /// Opt in to streaming native Kimi K3 tool-call fragments before the v2 parser
+    /// confirms that the tool call is complete. With the v2 parser (the default),
+    /// each call is buffered until complete unless this option is truthy.
     pub const DYN_KIMI_K3_TOOL_CALL_STREAMING: &str = "DYN_KIMI_K3_TOOL_CALL_STREAMING";
 
     /// Backend stream inactivity timeout in seconds.
