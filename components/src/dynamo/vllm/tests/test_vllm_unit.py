@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 import dynamo.llm as dynamo_llm
+from dynamo.common.decision import DECISION_WORKER_V1
 from dynamo.vllm import envs
 from dynamo.vllm.args import (
     _connector_to_kv_transfer_json,
@@ -2551,7 +2552,22 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 
 @pytest.mark.asyncio
-async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch):
+@pytest.mark.parametrize(
+    "decision_capabilities",
+    [
+        None,
+        {
+            "max_questions": 8,
+            "max_candidates": 26,
+            "question_types": ["Predicate", "Choice", "Score"],
+            "measured_cache_reads": True,
+            "prompt_format_version": 1,
+        },
+    ],
+)
+async def test_register_vllm_model_freezes_gc_before_register_model(
+    monkeypatch, decision_capabilities
+):
     vllm_main = _load_vllm_main()
     order: list[str] = []
     monkeypatch.setattr(
@@ -2559,14 +2575,22 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
 
-    async def fake_register_model(*_args, **_kwargs):
+    async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
+        runtime_data = kwargs["runtime_config"].runtime_data
+        if decision_capabilities is None:
+            assert DECISION_WORKER_V1 not in runtime_data
+        else:
+            assert json.loads(runtime_data[DECISION_WORKER_V1]) == decision_capabilities
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
-    # Stub everything register_vllm_model calls before register_model; this
-    # test covers only the freeze ordering.
+    runtime_config = Mock(runtime_data={})
+    runtime_config.set_engine_specific.side_effect = (
+        runtime_config.runtime_data.__setitem__
+    )
+    monkeypatch.setattr(vllm_main, "ModelRuntimeConfig", lambda: runtime_config)
+    # Stub unrelated registration metadata publishers.
     for name in (
-        "ModelRuntimeConfig",
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
@@ -2612,6 +2636,7 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         Mock(),
         vllm_config,
         worker_type=dynamo_llm.WorkerType.Aggregated,
+        worker_decision_capabilities=decision_capabilities,
     )
 
     assert order == ["freeze_gc_heap", "register_model"]

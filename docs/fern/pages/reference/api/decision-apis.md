@@ -32,6 +32,24 @@ The public contracts are the supported text-evaluation subset of [OpenAI Decisio
 
 Use the exact model alias returned by `GET /v1/models`. Supported inputs, candidate counts, and accounting depend on the model/executor profile. Dynamo currently admits at most 128 questions per request, subject to independent aggregate resource limits. These APIs accept text inputs; image, audio, and video inputs are not supported by the documented profiles.
 
+## Worker execution options
+
+Both routes accept an optional `read_kwargs` JSON object for framework-native execution options. Dynamo forwards it to the selected decision worker, which validates the options before inference. Supported keys and values depend on the serving framework, runtime version, and model. Omit the field, or send `{}`, to use the configured defaults. With the OpenAI and TypeSafe Python SDKs, pass `{"read_kwargs": options}` using `extra_body`.
+
+Nonempty `read_kwargs` requires worker-owned execution. Frontend-scored profiles reject it. The serving framework validates the options. Invalid options return HTTP 400 on `/v1/decisions` and HTTP 422 on `/v1/systemone`.
+
+For example, a vLLM Nemotron Decision runtime that supports per-request packing accepts:
+
+```json
+{
+  "read_kwargs": {
+    "decision_attention_layout": "state_sees_no_questions"
+  }
+}
+```
+
+Add this field to a complete decision request to select packed execution. Use `state_sees_own_question` for unpacked execution. Packing changes the attention layout and can change scores as well as performance.
+
 ## Usage
 
 Input usage counts rendered prompts across question executions, not only the shared input text. SGLang scores without decoding output tokens. OpenAI `total_tokens` is the sum of `input_tokens` and `output_tokens`. Cache-read values come from backend counters or a profile verified to perform no cache reads; Dynamo returns 500 rather than reporting an unmeasured read count as zero. Questions in one request can reuse cached prefixes, but separate requests do not share them.
