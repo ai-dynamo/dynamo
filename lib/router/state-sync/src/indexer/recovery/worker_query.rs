@@ -146,13 +146,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         membership_watch: KvSourceMembershipWatch,
         cancellation_token: CancellationToken,
     ) -> Result<Arc<Self>> {
-        let permits = Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT));
         Self::spawn_with_recovery_limits(
             component,
             target,
             membership_watch,
-            permits.clone(),
-            permits,
+            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
             DEFAULT_RECOVERY_ATTEMPT_TIMEOUT,
             cancellation_token,
         )
@@ -194,13 +193,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         membership_rx: watch::Receiver<KvSourceMembershipView>,
         transport: Arc<dyn WorkerQueryTransport>,
     ) -> Arc<Self> {
-        let permits = Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT));
         Self::new_target_for_test_with_recovery(
             target,
             membership_rx,
             transport,
-            permits.clone(),
-            permits,
+            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
+            Arc::new(Semaphore::new(RECOVERY_CONCURRENCY_LIMIT)),
             DEFAULT_RECOVERY_ATTEMPT_TIMEOUT,
         )
     }

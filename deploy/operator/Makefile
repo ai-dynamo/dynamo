@@ -9,7 +9,8 @@ ENVTEST_PACKAGES ?= ./internal/controller/... ./internal/webhook/defaulting ./in
 ENVTEST_ASSETS_CMD = $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
 
 CLUSTERTEST_PACKAGES ?= ./internal/testing/clusterenv ./internal/controller/...
-CLUSTERTEST_TIMEOUT ?= 30m
+# Cover three serial 20-minute profiling waits, three 10-minute AISimulate waits, and setup/cleanup.
+CLUSTERTEST_TIMEOUT ?= 2h
 UPGRADE_TEST_PARALLELISM ?= 2
 CLUSTERTEST_KIND_NAME ?= dynamo-clustertest-v136
 CLUSTERTEST_CONTEXT = kind-$(CLUSTERTEST_KIND_NAME)
@@ -587,7 +588,7 @@ export PATH := $(LOCALBIN):$(PATH)
 ## Tool Versions
 KUBECTL_VERSION ?= v1.36.1
 KIND_VERSION ?= v0.32.0
-HELM_VERSION ?= v3.17.3
+HELM_VERSION ?= v3.22.2
 YQ_VERSION ?= v4.45.4
 CONTROLLER_TOOLS_VERSION ?= v0.17.3
 ENVTEST_VERSION ?= release-0.19
@@ -734,6 +735,15 @@ clustertest-upgrade-contract-in-cluster: ## Replay in an explicitly selected, ex
 	python3 hack/generate_upgrade_fixtures.py --check
 	go test -tags=clustertest ./internal/testing/clusterenv -run '^TestCluster(HistoryStorage|ComponentHistoryBlocksWorkloads)$$' -count=1 -v -timeout=3m
 	go test -tags='clustertest upgradecontract' ./internal/controller -run '^TestClusterOperatorUpgrade$$' -parallel=$(UPGRADE_TEST_PARALLELISM) -count=1 -v -timeout=30m
+
+.PHONY: clustertest-upgrade-multinode-capture clustertest-upgrade-multinode-capture-in-cluster
+clustertest-upgrade-multinode-capture: kind kubectl ## Capture legacy multinode history in an exclusive disposable Kind cluster.
+	@test -n "$(UPGRADE_CAPTURE_OUTPUT)" || { echo "UPGRADE_CAPTURE_OUTPUT is required (new staging directory)"; exit 1; }
+	KIND_BIN='$(KIND)' bash hack/run_upgrade_clustertest.sh clustertest-upgrade-multinode-capture-in-cluster
+
+clustertest-upgrade-multinode-capture-in-cluster:
+	@test -n "$${DYNAMO_CLUSTERTEST_CONTEXT:-}" || { echo "DYNAMO_CLUSTERTEST_CONTEXT is required"; exit 1; }
+	KUBECTL="$(KUBECTL)" python3 hack/capture_multinode_history.py $(or $(UPGRADE_CAPTURE_PROGRAM),component) --existing-cluster --output "$(UPGRADE_CAPTURE_OUTPUT)"
 
 .PHONY: clustertest-upgrade-fixtures-regen clustertest-upgrade-fixtures-regen-in-cluster
 clustertest-upgrade-fixtures-regen: kind kubectl ## Capture a pinned release tree in a fresh exclusive Kind cluster.
