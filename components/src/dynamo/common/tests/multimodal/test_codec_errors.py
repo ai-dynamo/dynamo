@@ -192,6 +192,14 @@ def test_every_referenced_package_has_a_validated_spec():
         ((b"\x47" + b"\x00" * 187) * 3, True),  # MPEG-TS
         (b"\x00\x00\x01\xba\x44", True),  # MPEG-PS
         (b"FLV\x01\x05", True),
+        (b"\x0b\x77\x5a\x3c", True),  # raw AC-3
+        (b"\x7f\xfe\x80\x01\xfc", True),  # raw DTS
+        (b"\xff\x1f\x00\xe8\x07", True),  # 14-bit DTS
+        (b"wvpk\x00\x00", True),
+        (b"MAC \x96\x0f", True),
+        (b"TTA1\x01\x00", True),
+        (b"MPCK\x53\x48", True),
+        (b"MP+\x07", True),
         (b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, False),
         (b"G" + b"\x00" * 400, False),  # one 0x47 is not MPEG-TS
         (b"\x89PNG\r\n\x1a\n", False),

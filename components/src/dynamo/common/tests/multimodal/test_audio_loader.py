@@ -382,6 +382,9 @@ async def test_load_audio_missing_decoder_is_actionable(carrier_imports):
         ),
         # Audio the image may lack a decoder for stays a server error.
         pytest.param(b"ID3\x04\x00" + b"\x00" * 32, MissingMediaDecoderError, id="mp3"),
+        pytest.param(
+            b"\x0b\x77" + b"\x00" * 32, MissingMediaDecoderError, id="raw-ac3"
+        ),
     ],
 )
 async def test_load_audio_missing_decoder_splits_on_signature(

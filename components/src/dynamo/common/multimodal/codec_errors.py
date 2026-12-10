@@ -240,6 +240,16 @@ def has_media_signature(data: bytes) -> bool:
             b"#!AMR",
             b"\x00\x00\x01\xba",  # MPEG program stream
             b"FLV\x01",
+            b"\x0b\x77",  # AC-3, E-AC-3 sync word
+            b"\x7f\xfe\x80\x01",  # DTS, 16-bit big-endian
+            b"\xfe\x7f\x01\x80",  # DTS, 16-bit little-endian
+            b"\x1f\xff\xe8\x00",  # DTS, 14-bit big-endian
+            b"\xff\x1f\x00\xe8",  # DTS, 14-bit little-endian
+            b"wvpk",  # WavPack
+            b"MAC ",  # Monkey's Audio
+            b"TTA1",  # True Audio
+            b"MPCK",  # Musepack SV8
+            b"MP+",  # Musepack SV7
         )
     )
 

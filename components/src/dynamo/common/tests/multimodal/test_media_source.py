@@ -130,6 +130,8 @@ def test_decode_data_uri_head(size):
     url = "data:audio/wav;base64," + base64.b64encode(data[:size]).decode()
     head = decode_data_uri_head(url, 377)
     assert data[:size].startswith(head) and len(head) >= min(size, 377)
+    # Base64 rounding adds at most two bytes; a full decode would add more.
+    assert len(head) <= 377 + 2
 
 
 def test_extra_padding_does_not_lower_decoded_size():

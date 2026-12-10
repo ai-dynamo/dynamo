@@ -237,6 +237,7 @@ async def test_connector_downloads_remote_media_with_dynamo_fetcher(
             ImportError,
             id="wav",
         ),
+        pytest.param(b"\x0b\x77" + b"\x00" * 32, True, ImportError, id="raw-ac3"),
         # A missing image or video decoder is not an audio question.
         pytest.param(
             b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,

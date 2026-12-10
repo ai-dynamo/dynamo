@@ -205,8 +205,6 @@ try:
                         url, media_io, fetch_timeout=fetch_timeout
                     )
                 except ImportError as exc:
-                    # No decoder: a client error only if the bytes are not
-                    # media.
                     if isinstance(media_io, AudioMediaIO):
                         raise_if_not_media(
                             exc, decode_data_uri_head(url, MEDIA_SIGNATURE_BYTES)
@@ -233,7 +231,6 @@ try:
             try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
             except ImportError as exc:
-                # No decoder: a client error only if the bytes are not media.
                 if isinstance(media_io, AudioMediaIO):
                     raise_if_not_media(exc, content)
                 raise
