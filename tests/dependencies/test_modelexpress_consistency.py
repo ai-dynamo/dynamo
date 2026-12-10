@@ -26,8 +26,15 @@ CRATES = ("modelexpress-client", "modelexpress-common")
 LOCKFILES = (ROOT / "Cargo.lock", ROOT / "lib/bindings/python/Cargo.lock")
 
 
+def _staged(path: Path) -> Path:
+    # The component test images ship no container/ directory (.dockerignore).
+    if not path.exists():
+        pytest.skip(f"{path.relative_to(ROOT)} is not staged in this image")
+    return path
+
+
 def _toml(path: Path) -> dict:
-    with path.open("rb") as handle:
+    with _staged(path).open("rb") as handle:
         return tomllib.load(handle)
 
 
@@ -40,7 +47,7 @@ def _locked_source(lockfile: Path, crate: str) -> tuple[str, str]:
 def test_rust_container_and_publication_pins_share_one_revision() -> None:
     cargo = _toml(ROOT / "Cargo.toml")
     bindings = _toml(ROOT / "lib/bindings/python/Cargo.toml")
-    context = yaml.safe_load((ROOT / "container/context.yaml").read_text())
+    context = yaml.safe_load(_staged(ROOT / "container/context.yaml").read_text())
 
     revisions = set()
     for crate in CRATES:
@@ -62,7 +69,9 @@ def test_rust_container_and_publication_pins_share_one_revision() -> None:
         ]
         assert publication["registry"] == "modelexpress"
         assert publication["git-rev"] == patch["rev"]
-        assert re.fullmatch(rf"={re.escape(requirement)}-rc\.\d+", publication["version"])
+        assert re.fullmatch(
+            rf"={re.escape(requirement)}-rc\.\d+", publication["version"]
+        )
 
     assert len(revisions) == 1, "all ModelExpress crates must use one revision"
     revision = revisions.pop()
@@ -74,11 +83,13 @@ def test_rust_container_and_publication_pins_share_one_revision() -> None:
 
 def test_runtime_images_install_the_wheel_built_from_the_pinned_revision() -> None:
     templates = ROOT / "container/templates"
-    wheel_builder = (templates / "wheel_builder.Dockerfile").read_text()
+    wheel_builder = _staged(templates / "wheel_builder.Dockerfile").read_text()
     assert "modelexpress_git_rev" in wheel_builder
     assert "modelexpress_client/python" in wheel_builder
 
     for name in ("vllm_runtime.Dockerfile", "sglang_runtime.Dockerfile"):
-        runtime = (templates / name).read_text()
+        runtime = _staged(templates / name).read_text()
         assert "/opt/dynamo/wheelhouse/modelexpress-*.whl" in runtime
-        assert "git+https" not in runtime, f"{name} must not install ModelExpress from git"
+        assert (
+            "git+https" not in runtime
+        ), f"{name} must not install ModelExpress from git"
