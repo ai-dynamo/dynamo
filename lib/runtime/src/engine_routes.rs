@@ -232,27 +232,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_registry_basic() {
-        let registry = EngineRouteRegistry::new();
-
-        // Register a simple callback
-        let callback: EngineRouteCallback =
-            Arc::new(|body| Box::pin(async move { Ok(serde_json::json!({"echo": body})) }));
-
-        registry.register("test", callback);
-
-        // Verify it's registered
-        assert!(registry.get("test").is_some());
-        assert!(registry.get("nonexistent").is_none());
-
-        // Verify routes list
-        let routes = registry.routes();
-        assert_eq!(routes.len(), 1);
-        assert!(routes.contains(&"test".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_callback_execution() {
+    async fn legacy_routes_register_share_and_preserve_body_contract() {
         let registry = EngineRouteRegistry::new();
 
         let callback: EngineRouteCallback = Arc::new(|body| {
@@ -263,39 +243,40 @@ mod tests {
                 }))
             })
         });
-
         registry.register("process", callback);
 
-        // Get and execute callback
+        assert!(registry.get("process").is_some());
+        assert!(registry.get("nonexistent").is_none());
+        assert_eq!(registry.routes(), vec!["process".to_string()]);
+
         let cb = registry.get("process").unwrap();
         let result = cb(serde_json::json!({"input": "test"})).await.unwrap();
-
         assert_eq!(result["output"], "processed: test");
-    }
 
-    #[tokio::test]
-    async fn test_clone_shares_routes() {
-        let registry = EngineRouteRegistry::new();
-
-        let callback: EngineRouteCallback =
-            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": true})) }));
-        registry.register("test", callback);
-
-        // Clone the registry
+        // Clone shares the underlying route map.
         let cloned = registry.clone();
+        assert!(cloned.get("process").is_some());
+        cloned.register("legacy", Arc::new(|body| Box::pin(async move { Ok(body) })));
+        assert!(registry.get("legacy").is_some());
 
-        // Both should see the same route
-        assert!(registry.get("test").is_some());
-        assert!(cloned.get("test").is_some());
-
-        // Register on clone
-        let callback2: EngineRouteCallback =
-            Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": false})) }));
-        cloned.register("test2", callback2);
-
-        // Original should also see it (they share the Arc)
-        assert!(registry.get("test2").is_some());
+        // Legacy payloads are returned verbatim rather than unwrapped as HTTP envelopes.
+        let app = router(registry);
+        let payload = json!({"status":418, "body":{"value":7}});
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/engine/legacy")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), payload);
     }
+
     #[tokio::test]
     async fn http_handlers_preserve_methods_status_and_registration_lifetime() {
         let registry = EngineRouteRegistry::default();
@@ -319,6 +300,29 @@ mod tests {
                 }),
             )
             .unwrap();
+        registry
+            .register_http(
+                "control/pause".into(),
+                Arc::new(|request| {
+                    Box::pin(async move {
+                        assert!(request.path.is_empty());
+                        Ok(EngineHttpResponse {
+                            status: 409,
+                            body: Value::Null,
+                        })
+                    })
+                }),
+            )
+            .unwrap();
+        let nested_response = dispatch(
+            &registry,
+            "control/pause".into(),
+            Method::POST,
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(nested_response.status(), StatusCode::CONFLICT);
+
         let app = router(registry.clone());
         for (method, path, body, expected) in [
             ("GET", "/engine/planner/config", "", 200),
@@ -376,52 +380,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-    #[tokio::test]
-    async fn status_aware_engine_route_can_use_a_nested_path() {
-        let registry = EngineRouteRegistry::new();
-        registry
-            .register_http(
-                "control/pause".into(),
-                Arc::new(|request| {
-                    Box::pin(async move {
-                        assert!(request.path.is_empty());
-                        Ok(EngineHttpResponse {
-                            status: 409,
-                            body: Value::Null,
-                        })
-                    })
-                }),
-            )
-            .unwrap();
-        let response = dispatch(
-            &registry,
-            "control/pause".into(),
-            Method::POST,
-            Bytes::new(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn legacy_payloads_are_not_interpreted_as_http_envelopes() {
-        let registry = EngineRouteRegistry::new();
-        registry.register("legacy", Arc::new(|body| Box::pin(async move { Ok(body) })));
-        let app = router(registry);
-        let payload = json!({"status":418, "body":{"value":7}});
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/engine/legacy")
-                    .body(Body::from(payload.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), 1024).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), payload);
     }
 }

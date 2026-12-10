@@ -687,113 +687,67 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_and_get() {
+    fn context_registry_and_metadata_preservation() {
         let mut ctx = Context::new(Input {
             value: "Hello".to_string(),
         });
-
         ctx.insert("key1", 42);
         ctx.insert("key2", "some data".to_string());
+        ctx.insert_metadata("tenant", "alpha");
 
         assert_eq!(*ctx.get::<i32>("key1").unwrap(), 42);
         assert_eq!(*ctx.get::<String>("key2").unwrap(), "some data");
-        assert!(ctx.get::<f64>("key1").is_err()); // Testing a downcast failure
-    }
+        assert!(ctx.get::<f64>("key1").is_err());
 
-    #[test]
-    fn test_metadata_preserved_across_transfers() {
-        let mut ctx = Context::new(Input {
-            value: "Hello".to_string(),
-        });
-        ctx.insert_metadata("tenant", "alpha");
-
-        let (_, transferred) = ctx.transfer(Processed { length: 5 });
+        let (input, transferred) = ctx.transfer(Processed { length: 5 });
+        assert_eq!(input.value, "Hello");
+        assert_eq!(transferred.length, 5);
         assert_eq!(
             transferred.metadata().get("tenant").map(String::as_str),
             Some("alpha")
         );
-    }
 
-    #[test]
-    fn test_with_id_and_metadata_constructor() {
-        let metadata = BTreeMap::from([("tenant".to_string(), "alpha".to_string())]);
-        let ctx = Context::with_id_and_metadata(
-            Input {
-                value: "Hello".to_string(),
-            },
-            "request-123".to_string(),
-            metadata,
-        );
-
-        assert_eq!(ctx.id(), "request-123");
-        assert_eq!(
-            ctx.metadata().get("tenant").map(String::as_str),
-            Some("alpha")
-        );
-    }
-
-    #[test]
-    fn test_metadata_preserved_across_rejoin() {
-        let mut ctx = Context::new(Input {
-            value: "Hello".to_string(),
-        });
-        ctx.insert_metadata("tenant", "alpha");
-
-        let (input, empty_ctx) = ctx.into_parts();
-        let rejoined = Context::rejoin(input, empty_ctx);
+        let (processed, empty_ctx) = transferred.into_parts();
+        let rejoined = Context::rejoin(processed, empty_ctx);
         assert_eq!(
             rejoined.metadata().get("tenant").map(String::as_str),
             Some("alpha")
         );
-    }
 
-    #[test]
-    fn test_metadata_preserved_in_stream_context() {
-        let mut ctx = Context::new(Input {
-            value: "Hello".to_string(),
-        });
-        ctx.insert_metadata("tenant", "alpha");
-
-        let stream_ctx = StreamContext::from(ctx);
+        let stream_ctx = StreamContext::from(rejoined);
         assert_eq!(
             stream_ctx.metadata().get("tenant").map(String::as_str),
+            Some("alpha")
+        );
+
+        let explicit = Context::with_id_and_metadata(
+            Input {
+                value: "Hello".to_string(),
+            },
+            "request-123".to_string(),
+            BTreeMap::from([("tenant".to_string(), "alpha".to_string())]),
+        );
+        assert_eq!(explicit.id(), "request-123");
+        assert_eq!(
+            explicit.metadata().get("tenant").map(String::as_str),
             Some("alpha")
         );
     }
 
     #[test]
-    fn test_transfer() {
-        let ctx = Context::new(Input {
+    fn context_map_and_into_context_transformations() {
+        let mapped: Context<Final> = Context::new(Input {
             value: "Hello".to_string(),
-        });
+        })
+        .map(Processed::from)
+        .map(Final::from);
+        assert_eq!(mapped.current.message, "Processed length: 5");
 
-        let (input, ctx) = ctx.transfer(Processed { length: 5 });
-
-        assert_eq!(input.value, "Hello");
-        assert_eq!(ctx.length, 5);
-    }
-
-    #[test]
-    fn test_map() {
-        let ctx = Context::new(Input {
+        let processed: Context<Processed> = Context::new(Input {
             value: "Hello".to_string(),
-        });
-
-        let ctx: Context<Processed> = ctx.map(|input| input.into());
-        let ctx: Context<Final> = ctx.map(|processed| processed.into());
-
-        assert_eq!(ctx.current.message, "Processed length: 5");
-    }
-
-    #[test]
-    fn test_into_context() {
-        let ctx = Context::new(Input {
-            value: "Hello".to_string(),
-        });
-
-        let ctx: Context<Processed> = ctx.into_context();
-        let ctx: Context<Final> = ctx.into_context();
-
-        assert_eq!(ctx.current.message, "Processed length: 5");
+        })
+        .into_context();
+        let converted: Context<Final> = processed.into_context();
+        assert_eq!(converted.current.message, "Processed length: 5");
     }
 }

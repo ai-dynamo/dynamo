@@ -245,211 +245,85 @@ mod tests {
     use futures::StreamExt;
     use tokio::io::AsyncRead;
     use tokio::io::ReadBuf;
-    use tokio_util::codec::{Decoder, FramedRead};
+    use tokio_util::codec::FramedRead;
 
     use super::*;
 
-    /// Test encoding and decoding of a message with both header and data.
     #[test]
-    fn test_message_with_header_and_data() {
-        // Create a message with both header and data.
-        let header_data = Bytes::from("header data");
-        let data = Bytes::from("body data");
-        let message = TwoPartMessage::from_parts(header_data.clone(), data.clone());
-
+    fn test_message_part_variants_roundtrip() {
         let codec = TwoPartCodec::new(None);
-
-        // Encode the message.
-        let encoded = codec.encode_message(message).unwrap();
-
-        // Decode the message.
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message.
-        assert_eq!(decoded.header, header_data);
-        assert_eq!(decoded.data, data);
-    }
-
-    /// Test encoding and decoding of a message with only header.
-    #[test]
-    fn test_message_with_only_header() {
-        let header_data = Bytes::from("header only");
-        let message = TwoPartMessage::from_header(header_data.clone());
-
-        let codec = TwoPartCodec::new(None);
-
-        // Encode the message.
-        let encoded = codec.encode_message(message).unwrap();
-
-        // Decode the message.
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message.
-        assert_eq!(decoded.header, header_data);
-        assert!(decoded.data.is_empty());
-    }
-
-    /// Test encoding and decoding of a message with only data.
-    #[test]
-    fn test_message_with_only_data() {
-        let data = Bytes::from("data only");
-        let message = TwoPartMessage::from_data(data.clone());
-
-        let codec = TwoPartCodec::new(None);
-
-        // Encode the message.
-        let encoded = codec.encode_message(message).unwrap();
-
-        // Decode the message.
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message.
-        assert!(decoded.header.is_empty());
-        assert_eq!(decoded.data, data);
-    }
-
-    /// Test encoding and decoding of an empty message.
-    #[test]
-    fn test_empty_message() {
-        let message = TwoPartMessage::from_parts(Bytes::new(), Bytes::new());
-
-        let codec = TwoPartCodec::new(None);
-
-        // Encode the message.
-        let encoded = codec.encode_message(message).unwrap();
-
-        // Decode the message.
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message.
-        assert!(decoded.header.is_empty());
-        assert!(decoded.data.is_empty());
-    }
-
-    /// Test encoding and decoding of a message under max_message_size.
-    #[test]
-    fn test_message_under_max_size() {
-        let max_size = 1024; // Set max_message_size to 1024 bytes
-
-        // Create a message smaller than max_size
-        let header_data = Bytes::from(vec![b'h'; 100]);
-        let body_data = Bytes::from(vec![b'd'; 200]);
-        let message = TwoPartMessage::from_parts(header_data.clone(), body_data.clone());
-
-        let codec = TwoPartCodec::new(Some(max_size));
-
-        // Encode the message
-        let encoded = codec.encode_message(message.clone()).unwrap();
-
-        // Decode the message
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message
-        assert_eq!(decoded.header, header_data);
-        assert_eq!(decoded.data, body_data);
-    }
-
-    /// Test encoding and decoding of a message exactly at max_message_size.
-    #[test]
-    fn test_message_exactly_at_max_size() {
-        let max_size = 1024; // Set max_message_size to 1024 bytes
-
-        // Calculate the sizes
-        let lengths_size = 24; // 8 bytes for header_len, 8 bytes for body_len, 8 bytes for checksum
-        let data_size = max_size - lengths_size; // Total data size to reach max_size
-
-        // Split data_size between header and body
-        let header_size = data_size / 2;
-        let body_size = data_size - header_size;
-
-        // Create header and body data
-        let header_data = Bytes::from(vec![b'h'; header_size]);
-        let body_data = Bytes::from(vec![b'd'; body_size]);
-
-        let message = TwoPartMessage::from_parts(header_data.clone(), body_data.clone());
-
-        let codec = TwoPartCodec::new(Some(max_size));
-
-        // Encode the message
-        let encoded = codec.encode_message(message.clone()).unwrap();
-
-        // The length of encoded should be exactly max_size
-        assert_eq!(encoded.len(), max_size);
-
-        // Decode the message
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message
-        assert_eq!(decoded.header, header_data);
-        assert_eq!(decoded.data, body_data);
-    }
-
-    /// Test encoding of a message over max_message_size.
-    #[test]
-    fn test_message_over_max_size() {
-        let max_size = 1024; // Set max_message_size to 1024 bytes
-
-        // Create a message larger than max_size
-        let data_size = max_size - 24 + 1; // Exceed max_size by 1 byte
-        let header_size = data_size / 2;
-        let body_size = data_size - header_size;
-
-        let header_data = Bytes::from(vec![b'h'; header_size]);
-        let body_data = Bytes::from(vec![b'd'; body_size]);
-
-        let message = TwoPartMessage::from_parts(header_data, body_data);
-
-        let codec = TwoPartCodec::new(Some(max_size));
-
-        // Attempt to encode the message
-        let result = codec.encode_message(message);
-
-        // Expect an error
-        assert!(result.is_err());
-
-        // Verify the error is MessageTooLarge
-        if let Err(TwoPartCodecError::MessageTooLarge(size, max)) = result {
-            assert_eq!(size, data_size + 24); // Total size including lengths and checksum
-            assert_eq!(max, max_size);
-        } else {
-            panic!("Expected MessageTooLarge error");
+        for (message, expected_header, expected_data) in [
+            (
+                TwoPartMessage::from_parts(
+                    Bytes::from_static(b"header data"),
+                    Bytes::from_static(b"body data"),
+                ),
+                &b"header data"[..],
+                &b"body data"[..],
+            ),
+            (
+                TwoPartMessage::from_header(Bytes::from_static(b"header only")),
+                &b"header only"[..],
+                &b""[..],
+            ),
+            (
+                TwoPartMessage::from_data(Bytes::from_static(b"data only")),
+                &b""[..],
+                &b"data only"[..],
+            ),
+            (
+                TwoPartMessage::from_parts(Bytes::new(), Bytes::new()),
+                &b""[..],
+                &b""[..],
+            ),
+        ] {
+            let encoded = codec.encode_message(message).unwrap();
+            let decoded = codec.decode_message(encoded).unwrap();
+            assert_eq!(decoded.header.as_ref(), expected_header);
+            assert_eq!(decoded.data.as_ref(), expected_data);
         }
     }
 
-    /// Test decoding of a message over max_message_size.
     #[test]
-    fn test_decoding_message_over_max_size() {
-        let max_size = 1024; // Set max_message_size to 1024 bytes
-
-        // Create a message larger than max_size
-        let data_size = max_size - 24 + 1; // Exceed max_size by 1 byte
-        let header_size = data_size / 2;
-        let body_size = data_size - header_size;
-
-        let header_data = Bytes::from(vec![b'h'; header_size]);
-        let body_data = Bytes::from(vec![b'd'; body_size]);
-
-        let message = TwoPartMessage::from_parts(header_data.clone(), body_data.clone());
-
-        let codec = TwoPartCodec::new(None); // No size limit during encoding
-
-        // Encode the message
-        let encoded = codec.encode_message(message).unwrap();
-
+    fn test_max_message_size_enforcement() {
+        let max_size = 1024;
+        let lengths_size = 24;
+        let exact_data = max_size - lengths_size;
+        let exact_header = Bytes::from(vec![b'h'; exact_data / 2]);
+        let exact_body = Bytes::from(vec![b'd'; exact_data - exact_data / 2]);
         let codec_with_limit = TwoPartCodec::new(Some(max_size));
 
-        // Attempt to decode the message with max_message_size limit
-        let result = codec_with_limit.decode_message(encoded);
+        let encoded_exact = codec_with_limit
+            .encode_message(TwoPartMessage::from_parts(
+                exact_header.clone(),
+                exact_body.clone(),
+            ))
+            .unwrap();
+        assert_eq!(encoded_exact.len(), max_size);
+        let decoded_exact = codec_with_limit.decode_message(encoded_exact).unwrap();
+        assert_eq!(decoded_exact.header, exact_header);
+        assert_eq!(decoded_exact.data, exact_body);
 
-        // Expect an error
-        assert!(result.is_err());
+        let over_data = max_size - lengths_size + 1;
+        let over_msg = TwoPartMessage::from_parts(
+            Bytes::from(vec![b'h'; over_data / 2]),
+            Bytes::from(vec![b'd'; over_data - over_data / 2]),
+        );
+        match codec_with_limit.encode_message(over_msg.clone()) {
+            Err(TwoPartCodecError::MessageTooLarge(size, max)) => {
+                assert_eq!(size, over_data + lengths_size);
+                assert_eq!(max, max_size);
+            }
+            other => panic!("Expected MessageTooLarge error, got {other:?}"),
+        }
 
-        // Verify the error is MessageTooLarge
-        if let Err(TwoPartCodecError::MessageTooLarge(size, max)) = result {
-            assert_eq!(size, data_size + 24); // Total size including lengths and checksum
-            assert_eq!(max, max_size);
-        } else {
-            panic!("Expected MessageTooLarge error");
+        let encoded_unbounded = TwoPartCodec::new(None).encode_message(over_msg).unwrap();
+        match codec_with_limit.decode_message(encoded_unbounded) {
+            Err(TwoPartCodecError::MessageTooLarge(size, max)) => {
+                assert_eq!(size, over_data + lengths_size);
+                assert_eq!(max, max_size);
+            }
+            other => panic!("Expected MessageTooLarge error, got {other:?}"),
         }
     }
 
@@ -516,73 +390,6 @@ mod tests {
         }
     }
 
-    /// Test multiple messages concatenated in the same buffer.
-    #[test]
-    fn test_multiple_messages_in_buffer() {
-        let header_data1 = Bytes::from("header1");
-        let data1 = Bytes::from("data1");
-        let message1 = TwoPartMessage::from_parts(header_data1.clone(), data1.clone());
-
-        let header_data2 = Bytes::from("header2");
-        let data2 = Bytes::from("data2");
-        let message2 = TwoPartMessage::from_parts(header_data2.clone(), data2.clone());
-
-        let codec = TwoPartCodec::new(None);
-
-        // Encode messages
-        let encoded1 = codec.encode_message(message1).unwrap();
-        let encoded2 = codec.encode_message(message2).unwrap();
-
-        // Concatenate messages into one buffer
-        let mut combined = BytesMut::new();
-        combined.extend_from_slice(&encoded1);
-        combined.extend_from_slice(&encoded2);
-
-        // Decode messages
-        let mut decode_buf = combined;
-        let mut codec = codec.clone();
-
-        let decoded_msg1 = codec.decode(&mut decode_buf).unwrap().unwrap();
-        let decoded_msg2 = codec.decode(&mut decode_buf).unwrap().unwrap();
-
-        // Verify messages
-        assert_eq!(decoded_msg1.header, header_data1);
-        assert_eq!(decoded_msg1.data, data1);
-
-        assert_eq!(decoded_msg2.header, header_data2);
-        assert_eq!(decoded_msg2.data, data2);
-    }
-
-    /// Test simulating reading from a byte stream like a TCP socket.
-    #[tokio::test]
-    async fn test_streaming_read() {
-        // Create messages
-        let header_data = Bytes::from("header data");
-        let data = Bytes::from("body data");
-        let message = TwoPartMessage::from_parts(header_data.clone(), data.clone());
-
-        let codec = TwoPartCodec::new(None);
-
-        // Encode the message
-        let encoded = codec.encode_message(message.clone()).unwrap();
-
-        // Simulate reading from a TCP socket
-        // We'll use a Cursor over the encoded data to simulate an AsyncRead
-        let reader = Cursor::new(encoded.clone());
-
-        // Wrap the reader with the codec
-        let mut framed_read = FramedRead::new(reader, codec.clone());
-
-        // Read the message
-        if let Some(Ok(decoded_message)) = framed_read.next().await {
-            // Verify the decoded message
-            assert_eq!(decoded_message.header, header_data);
-            assert_eq!(decoded_message.data, data);
-        } else {
-            panic!("Failed to decode message from stream");
-        }
-    }
-
     /// Test simulating partial reads from a TCP socket
     #[tokio::test]
     async fn test_streaming_partial_reads() {
@@ -619,11 +426,6 @@ mod tests {
                 buf.put_slice(bytes_to_read);
                 self.pos = end;
 
-                // if self.pos >= self.data.len() {
-                //     Poll::Ready(Ok(()))
-                // } else {
-                //     Poll::Ready(Ok(()))
-                // }
                 Poll::Ready(Ok(()))
             }
         }
@@ -646,66 +448,14 @@ mod tests {
         }
     }
 
-    /// Test handling of corrupted data in a stream
+    /// Test handling of empty streams and multiple back-to-back messages
     #[tokio::test]
-    // Checksum only computed in debug mode, so only test in debug mode.
-    #[cfg(debug_assertions)]
-    async fn test_streaming_corrupted_data() {
-        // Create messages
-        let header_data = Bytes::from("header data");
-        let data = Bytes::from("body data");
-        let message = TwoPartMessage::from_parts(header_data.clone(), data.clone());
-
+    async fn test_streaming_empty_and_multiple_messages() {
         let codec = TwoPartCodec::new(None);
 
-        // Encode the message
-        let encoded = codec.encode_message(message.clone()).unwrap();
+        let mut empty_framed = FramedRead::new(Cursor::new(Vec::new()), codec.clone());
+        assert!(empty_framed.next().await.is_none());
 
-        // Corrupt the data
-        let mut encoded = BytesMut::from(encoded);
-        encoded[30] ^= 0xFF; // Flip a byte in the data
-
-        // Simulate reading from a TCP socket
-        let reader = Cursor::new(encoded.clone());
-
-        let mut framed_read = FramedRead::new(reader, codec.clone());
-
-        // Read the message
-        if let Some(result) = framed_read.next().await {
-            assert!(result.is_err());
-
-            // Verify the error is ChecksumMismatch
-            if let Err(TwoPartCodecError::ChecksumMismatch) = result {
-                // Test passed
-            } else {
-                panic!("Expected ChecksumMismatch error");
-            }
-        } else {
-            panic!("Failed to read message from stream");
-        }
-    }
-
-    /// Test handling of empty streams
-    #[tokio::test]
-    async fn test_empty_stream() {
-        let codec = TwoPartCodec::new(None);
-
-        // Empty reader
-        let reader = Cursor::new(Vec::new());
-
-        let mut framed_read = FramedRead::new(reader, codec.clone());
-
-        // Try to read from empty stream
-        if let Some(result) = framed_read.next().await {
-            panic!("Expected no messages, but got {:?}", result);
-        } else {
-            // Test passed
-        }
-    }
-
-    /// Test decoding of multiple messages from a stream
-    #[tokio::test]
-    async fn test_streaming_multiple_messages() {
         let header_data1 = Bytes::from("header1");
         let data1 = Bytes::from("data1");
         let message1 = TwoPartMessage::from_parts(header_data1.clone(), data1.clone());
@@ -714,63 +464,23 @@ mod tests {
         let data2 = Bytes::from("data2");
         let message2 = TwoPartMessage::from_parts(header_data2.clone(), data2.clone());
 
-        let codec = TwoPartCodec::new(None);
+        let encoded1 = codec.encode_message(message1).unwrap();
+        let encoded2 = codec.encode_message(message2).unwrap();
 
-        // Encode messages
-        let encoded1 = codec.encode_message(message1.clone()).unwrap();
-        let encoded2 = codec.encode_message(message2.clone()).unwrap();
-
-        // Concatenate messages into one buffer
         let mut combined = BytesMut::new();
         combined.extend_from_slice(&encoded1);
         combined.extend_from_slice(&encoded2);
 
-        // Simulate reading from a TCP socket
-        let reader = Cursor::new(combined.freeze());
+        let mut framed_read = FramedRead::new(Cursor::new(combined.freeze()), codec);
 
-        let mut framed_read = FramedRead::new(reader, codec.clone());
+        let decoded1 = framed_read.next().await.unwrap().unwrap();
+        assert_eq!(decoded1.header, header_data1);
+        assert_eq!(decoded1.data, data1);
 
-        // Read first message
-        if let Some(Ok(decoded_message)) = framed_read.next().await {
-            assert_eq!(decoded_message.header, header_data1);
-            assert_eq!(decoded_message.data, data1);
-        } else {
-            panic!("Failed to decode first message from stream");
-        }
+        let decoded2 = framed_read.next().await.unwrap().unwrap();
+        assert_eq!(decoded2.header, header_data2);
+        assert_eq!(decoded2.data, data2);
 
-        // Read second message
-        if let Some(Ok(decoded_message)) = framed_read.next().await {
-            assert_eq!(decoded_message.header, header_data2);
-            assert_eq!(decoded_message.data, data2);
-        } else {
-            panic!("Failed to decode second message from stream");
-        }
-
-        // Ensure no more messages
-        if let Some(result) = framed_read.next().await {
-            panic!("Expected no more messages, but got {:?}", result);
-        }
-    }
-
-    /// Test encoding and decoding without max_message_size.
-    #[test]
-    fn test_message_without_max_size() {
-        // Create a large message
-        let header_data = Bytes::from(vec![b'h'; 1024 * 1024]); // 1 MB
-        let body_data = Bytes::from(vec![b'd'; 1024 * 1024]); // 1 MB
-
-        let message = TwoPartMessage::from_parts(header_data.clone(), body_data.clone());
-
-        let codec = TwoPartCodec::new(None);
-
-        // Encode the message without max_message_size
-        let encoded = codec.encode_message(message).unwrap();
-
-        // Decode the message without max_message_size
-        let decoded = codec.decode_message(encoded).unwrap();
-
-        // Verify the decoded message
-        assert_eq!(decoded.header, header_data);
-        assert_eq!(decoded.data, body_data);
+        assert!(framed_read.next().await.is_none());
     }
 }

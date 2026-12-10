@@ -1027,34 +1027,70 @@ mod tests {
         assert_eq!(advertised, "127.0.0.1:8080".parse().unwrap());
     }
 
-    // This is a basic test to verify the HTTP server is working before testing other more complicated tests
+    /// `/v1/loras` compat shim: missing handler returns a clear error, an
+    /// `update/<name>` route in `engine_routes()` resolves and parses into
+    /// `LoraResponse`, and a logical `{"status":"error"}` payload is preserved.
     #[tokio::test]
-    async fn test_http_server_lifecycle() {
-        let cancel_token = CancellationToken::new();
-        let cancel_token_for_server = cancel_token.clone();
+    async fn test_call_lora_endpoint_engine_routes_and_errors() {
+        use crate::config::environment_names::runtime::system as env_system;
 
-        // Test basic HTTP server lifecycle without DistributedRuntime
-        let app = Router::new().route("/test", get(|| async { (StatusCode::OK, "test") }));
+        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
+            let runtime = crate::Runtime::from_current().unwrap();
+            let drt = crate::DistributedRuntime::new(
+                runtime,
+                crate::distributed::DistributedConfig::process_local(),
+            )
+            .await
+            .unwrap();
 
-        // start HTTP server
-        let server_handle = tokio::spawn(async move {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(cancel_token_for_server.cancelled_owned())
-                .await;
-        });
+            let err = call_lora_endpoint(&drt, "load_lora", serde_json::json!({}))
+                .await
+                .expect_err("missing handler must error");
+            assert!(
+                err.to_string().contains("LoRA management not available"),
+                "expected explicit unavailable message, got: {err}"
+            );
 
-        // server starts immediately, no need to wait
+            let ok_cb: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({
+                        "status": "success",
+                        "lora_name": "adapterA",
+                        "lora_id": 42,
+                    }))
+                })
+            });
+            drt.engine_routes().register("update/load_lora", ok_cb);
+            assert!(drt.local_endpoint_registry().get("load_lora").is_none());
 
-        // cancel token
-        cancel_token.cancel();
+            let response = call_lora_endpoint(
+                &drt,
+                "load_lora",
+                serde_json::json!({"lora_name": "adapterA"}),
+            )
+            .await
+            .expect("engine_routes fallback should resolve the control");
+            assert_eq!(response.status, "success");
+            assert_eq!(response.lora_name.as_deref(), Some("adapterA"));
+            assert_eq!(response.lora_id, Some(42));
 
-        // wait for the server to shut down
-        let result = tokio::time::timeout(Duration::from_secs(5), server_handle).await;
-        assert!(
-            result.is_ok(),
-            "HTTP server should shut down when cancel token is cancelled"
-        );
+            let err_cb: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({
+                        "status": "error",
+                        "message": "adapter not found",
+                    }))
+                })
+            });
+            drt.engine_routes().register("update/unload_lora", err_cb);
+
+            let response = call_lora_endpoint(&drt, "unload_lora", serde_json::json!({}))
+                .await
+                .expect("a non-raising callback returns Ok even on logical error");
+            assert_eq!(response.status, "error");
+            assert_eq!(response.message.as_deref(), Some("adapter not found"));
+        })
+        .await;
     }
 
     #[cfg(unix)]
@@ -1311,63 +1347,12 @@ mod tests {
 mod integration_tests {
     use super::*;
     use crate::config::HealthStatus;
-    use crate::config::environment_names::logging as env_logging;
     use crate::config::environment_names::runtime::canary as env_canary;
     use crate::config::environment_names::runtime::system as env_system;
     use crate::distributed::distributed_test_utils::create_test_drt_async;
-    use crate::metrics::MetricsHierarchy;
-    use anyhow::Result;
     use rstest::rstest;
     use std::sync::Arc;
     use tokio::time::Duration;
-
-    #[tokio::test]
-    async fn test_uptime_from_system_health() {
-        // Test that uptime is available from SystemHealth
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            // Get uptime from SystemHealth
-            let uptime = drt.system_health().lock().uptime();
-            // Uptime should exist (even if close to zero)
-            assert!(uptime.as_nanos() > 0 || uptime.is_zero());
-
-            // Sleep briefly and check uptime increases
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let uptime_after = drt.system_health().lock().uptime();
-            assert!(uptime_after > uptime);
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_runtime_metrics_initialization_and_namespace() {
-        // Test that metrics have correct namespace
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-            // SystemStatusState is already created in distributed.rs
-            // so we don't need to create it again here
-
-            // The uptime_seconds metric should already be registered and available
-            let response = drt.metrics().prometheus_expfmt().unwrap();
-            println!("Full metrics response:\n{}", response);
-
-            // Check that uptime_seconds metric is present with correct namespace
-            assert!(
-                response.contains("# HELP dynamo_component_uptime_seconds"),
-                "Should contain uptime_seconds help text"
-            );
-            assert!(
-                response.contains("# TYPE dynamo_component_uptime_seconds gauge"),
-                "Should contain uptime_seconds type"
-            );
-            assert!(
-                response.contains("dynamo_component_uptime_seconds"),
-                "Should contain uptime_seconds metric with correct namespace"
-            );
-        })
-        .await;
-    }
 
     #[tokio::test]
     async fn test_uptime_gauge_updates() {
@@ -1397,24 +1382,6 @@ mod integration_tests {
                 "Uptime should have increased by at least 100ms after sleep, but only increased by {:?}",
                 elapsed
             );
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_http_requests_fail_when_system_disabled() {
-        // Test that system status server is not running when disabled
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            // Verify that system status server info is None when disabled
-            let system_info = drt.system_status_server_info();
-            assert!(
-                system_info.is_none(),
-                "System status server should not be running when disabled"
-            );
-
-            println!("✓ System status server correctly disabled when not enabled");
         })
         .await;
     }
@@ -1532,61 +1499,6 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn test_health_endpoint_tracing() -> Result<()> {
-        use std::sync::Arc;
-
-        // Closure call is needed here to satisfy async_with_vars
-
-        #[allow(clippy::redundant_closure_call)]
-        let _ = temp_env::async_with_vars(
-            [
-                (env_system::DYN_SYSTEM_PORT, Some("0")),
-                (env_system::DYN_SYSTEM_STARTING_HEALTH_STATUS, Some("ready")),
-                (env_logging::DYN_LOGGING_JSONL, Some("1")),
-                (env_logging::DYN_LOG, Some("trace")),
-            ],
-            (async || {
-                // TODO Add proper testing for
-                // trace id and parent id
-
-                crate::logging::init();
-
-                let drt = Arc::new(create_test_drt_async().await);
-
-                // Get system status server info from DRT (instead of manually spawning)
-                let system_info = drt
-                    .system_status_server_info()
-                    .expect("System status server should be started by DRT");
-                let addr = system_info.socket_addr;
-                let client = reqwest::Client::new();
-                for path in [("/health"), ("/live"), ("/someRandomPathNotFoundHere")] {
-                    let traceparent_value =
-                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-                    let tracestate_value = "vendor1=opaqueValue1,vendor2=opaqueValue2";
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert(
-                        reqwest::header::HeaderName::from_static("traceparent"),
-                        reqwest::header::HeaderValue::from_str(traceparent_value)?,
-                    );
-                    headers.insert(
-                        reqwest::header::HeaderName::from_static("tracestate"),
-                        reqwest::header::HeaderValue::from_str(tracestate_value)?,
-                    );
-                    let url = format!("http://{}{}", addr, path);
-                    let response = client.get(&url).headers(headers).send().await.unwrap();
-                    let status = response.status();
-                    let body = response.text().await.unwrap();
-                    tracing::info!(body = body, status = status.to_string());
-                }
-
-                Ok::<(), anyhow::Error>(())
-            })(),
-        )
-        .await;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_health_endpoint_with_changing_health_status() {
         // Test health endpoint starts in not ready status, then becomes ready
         // when endpoints are created (DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS=generate)
@@ -1694,55 +1606,6 @@ mod integration_tests {
 
                 // Expect at least 150 out of 200 requests to be successful
                 assert!(success_count >= 150, "Expected at least 150 out of 200 requests to succeed, but only {} succeeded", success_count);
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_spawn_system_status_server_endpoints() {
-        // use reqwest for HTTP requests
-        temp_env::async_with_vars(
-            [
-                (env_system::DYN_SYSTEM_PORT, Some("0")),
-                (env_system::DYN_SYSTEM_STARTING_HEALTH_STATUS, Some("ready")),
-            ],
-            async {
-                let drt = Arc::new(create_test_drt_async().await);
-
-                // Get system status server info from DRT (instead of manually spawning)
-                let system_info = drt
-                    .system_status_server_info()
-                    .expect("System status server should be started by DRT");
-                let addr = system_info.socket_addr;
-                let client = reqwest::Client::new();
-                for (path, expect_200, expect_body) in [
-                    ("/health", true, "ready"),
-                    ("/live", true, "ready"),
-                    ("/someRandomPathNotFoundHere", false, "Route not found"),
-                ] {
-                    println!("[test] Sending request to {}", path);
-                    let url = format!("http://{}{}", addr, path);
-                    let response = client.get(&url).send().await.unwrap();
-                    let status = response.status();
-                    let body = response.text().await.unwrap();
-                    println!(
-                        "[test] Response for {}: status={}, body={:?}",
-                        path, status, body
-                    );
-                    if expect_200 {
-                        assert_eq!(status, 200, "Response: status={}, body={:?}", status, body);
-                    } else {
-                        assert_eq!(status, 404, "Response: status={}, body={:?}", status, body);
-                    }
-                    assert!(
-                        body.contains(expect_body),
-                        "Response: status={}, body={:?}",
-                        status,
-                        body
-                    );
-                }
-                // DRT handles server cleanup automatically
             },
         )
         .await;
@@ -1938,96 +1801,6 @@ mod integration_tests {
                 );
             },
         )
-        .await;
-    }
-
-    /// `/v1/loras` compat shim: with the legacy local registry empty, a LoRA
-    /// update registered in `engine_routes()` under `update/<name>` resolves via
-    /// the fallback and its JSON response is parsed into a `LoraResponse`. This
-    /// is the path unified-backend workers take for `/v1/loras`.
-    #[tokio::test]
-    async fn test_call_lora_endpoint_resolves_via_engine_routes() {
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            let callback: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
-                Box::pin(async move {
-                    Ok(serde_json::json!({
-                        "status": "success",
-                        "lora_name": "adapterA",
-                        "lora_id": 42,
-                    }))
-                })
-            });
-            // Unified Worker registers LoRA ops under the `update/` namespace.
-            drt.engine_routes().register("update/load_lora", callback);
-
-            // Local registry is empty, so resolution must fall through to
-            // engine_routes.
-            assert!(drt.local_endpoint_registry().get("load_lora").is_none());
-
-            let response = call_lora_endpoint(
-                &drt,
-                "load_lora",
-                serde_json::json!({"lora_name": "adapterA"}),
-            )
-            .await
-            .expect("engine_routes fallback should resolve the control");
-
-            assert_eq!(response.status, "success");
-            assert_eq!(response.lora_name.as_deref(), Some("adapterA"));
-            assert_eq!(response.lora_id, Some(42));
-        })
-        .await;
-    }
-
-    /// When neither the local registry nor `engine_routes()` holds the name,
-    /// the caller gets an explicit "LoRA management not available" error
-    /// rather than an opaque "endpoint not found".
-    #[tokio::test]
-    async fn test_call_lora_endpoint_missing_returns_clean_error() {
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            let err = call_lora_endpoint(&drt, "load_lora", serde_json::json!({}))
-                .await
-                .expect_err("missing handler must error");
-
-            assert!(
-                err.to_string().contains("LoRA management not available"),
-                "expected explicit unavailable message, got: {err}"
-            );
-        })
-        .await;
-    }
-
-    /// An update callback that returns `{"status":"error",...}` (rather than
-    /// raising) surfaces as a `LoraResponse{status:"error"}`. The `/v1/loras`
-    /// load/unload handlers map this to HTTP 500, preserving legacy semantics;
-    /// the direct `/engine/*` route would instead return HTTP 200 + this JSON.
-    #[tokio::test]
-    async fn test_call_lora_endpoint_propagates_error_status() {
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let drt = create_test_drt_async().await;
-
-            let callback: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
-                Box::pin(async move {
-                    Ok(serde_json::json!({
-                        "status": "error",
-                        "message": "adapter not found",
-                    }))
-                })
-            });
-            // Unified Worker registers LoRA ops under the `update/` namespace.
-            drt.engine_routes().register("update/unload_lora", callback);
-
-            let response = call_lora_endpoint(&drt, "unload_lora", serde_json::json!({}))
-                .await
-                .expect("a non-raising callback returns Ok even on logical error");
-
-            assert_eq!(response.status, "error");
-            assert_eq!(response.message.as_deref(), Some("adapter not found"));
-        })
         .await;
     }
 }

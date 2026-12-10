@@ -736,13 +736,19 @@ mod tests {
     use crate::storage::kv::{Bucket as _, FileStore, Key, Store as _, StoreError, StoreOutcome};
 
     #[test]
-    fn stale_remove_event_for_recreated_file_is_suppressed() {
+    fn file_store_atomic_write_and_delete_helpers() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("recreated");
 
         assert!(super::should_emit_delete(&path));
         fs::write(&path, b"new").unwrap();
         assert!(!super::should_emit_delete(&path));
+
+        let temp_path = temp_dir.path().join(".tmp_existing");
+        fs::write(&temp_path, b"sentinel").unwrap();
+        let created = super::write_temp_file_at(&temp_path, b"new").unwrap();
+        assert!(!created);
+        assert_eq!(fs::read(&temp_path).unwrap(), b"sentinel");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -853,24 +859,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deleted_event_path_canonicalizes_existing_parent() {
-        let t = tempfile::tempdir().unwrap();
-        let canonical_root = t.path().join("canonical");
-        let bucket = canonical_root.join("v1/tests");
-        fs::create_dir_all(&bucket).unwrap();
-        let linked_root = t.path().join("linked");
-        symlink(&canonical_root, &linked_root).unwrap();
-
-        assert_eq!(
-            super::canonicalize_event_path(&linked_root.join("v1/tests/deleted")),
-            canonical_root
-                .canonicalize()
-                .unwrap()
-                .join("v1/tests/deleted")
-        );
-    }
-
     #[tokio::test]
     async fn external_delete_is_observed_under_noncanonical_root() {
         let t = tempfile::tempdir().unwrap();
@@ -890,6 +878,13 @@ mod tests {
             .get_or_create_bucket("v1/tests", None)
             .await
             .unwrap();
+        assert_eq!(
+            super::canonicalize_event_path(&linked_root.join("v1/tests/deleted")),
+            canonical_root
+                .canonicalize()
+                .unwrap()
+                .join("v1/tests/deleted")
+        );
         let mut events = watcher_bucket.watch().await.unwrap();
         let key = Key::new("scope/item".to_string());
 
@@ -949,53 +944,32 @@ mod tests {
         assert!(keys.contains(&Key::new("v1/tests/key2".to_string())));
     }
 
-    #[test]
-    fn test_temp_file_creation_does_not_overwrite_existing_path() {
-        let t = tempfile::tempdir().unwrap();
-        let temp_path = t.path().join(".tmp_existing");
-
-        fs::write(&temp_path, b"sentinel").unwrap();
-        let created = super::write_temp_file_at(&temp_path, b"new").unwrap();
-
-        assert!(!created);
-        assert_eq!(fs::read(&temp_path).unwrap(), b"sentinel");
-    }
-
     #[tokio::test]
-    async fn test_insert_revision_zero_is_create_if_absent() {
+    async fn test_insert_revision_semantics() {
         let t = tempfile::tempdir().unwrap();
 
         let cancel_token = CancellationToken::new();
         let m = FileStore::new(cancel_token.clone(), t.path());
         let bucket = m.get_or_create_bucket("v1/tests", None).await.unwrap();
-        let key = Key::new("singleton".to_string());
 
-        let first = bucket.insert(&key, "winner".into(), 0).await.unwrap();
-        let second = bucket.insert(&key, "loser".into(), 0).await.unwrap();
-        let value = bucket.get(&key).await.unwrap().unwrap();
-        cancel_token.cancel();
-
+        // Revision 0 is create-if-absent.
+        let singleton = Key::new("singleton".to_string());
+        let first = bucket.insert(&singleton, "winner".into(), 0).await.unwrap();
+        let second = bucket.insert(&singleton, "loser".into(), 0).await.unwrap();
+        let singleton_val = bucket.get(&singleton).await.unwrap().unwrap();
         assert_eq!(first, StoreOutcome::Created(0));
         assert_eq!(second, StoreOutcome::Exists(0));
-        assert_eq!(value.as_ref(), b"winner");
-    }
+        assert_eq!(singleton_val.as_ref(), b"winner");
 
-    #[tokio::test]
-    async fn test_insert_nonzero_revision_overwrites() {
-        let t = tempfile::tempdir().unwrap();
-
-        let cancel_token = CancellationToken::new();
-        let m = FileStore::new(cancel_token.clone(), t.path());
-        let bucket = m.get_or_create_bucket("v1/tests", None).await.unwrap();
-        let key = Key::new("existing".to_string());
-
-        bucket.insert(&key, "old".into(), 0).await.unwrap();
-        let outcome = bucket.insert(&key, "new".into(), 1).await.unwrap();
-        let value = bucket.get(&key).await.unwrap().unwrap();
+        // Nonzero revision overwrites.
+        let existing = Key::new("existing".to_string());
+        bucket.insert(&existing, "old".into(), 0).await.unwrap();
+        let outcome = bucket.insert(&existing, "new".into(), 1).await.unwrap();
+        let existing_val = bucket.get(&existing).await.unwrap().unwrap();
         cancel_token.cancel();
 
         assert_eq!(outcome, StoreOutcome::Created(1));
-        assert_eq!(value.as_ref(), b"new");
+        assert_eq!(existing_val.as_ref(), b"new");
     }
 
     #[tokio::test]

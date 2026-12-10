@@ -2229,135 +2229,64 @@ pub mod tests {
     }
 
     #[test]
-    fn unset_dyn_log_uses_configured_default() {
-        let filter = targets_filter(&LoggingConfig::default(), None)
-            .expect("an unset DYN_LOG should use Targets");
-
-        assert!(filter.would_enable("request_span", &tracing::Level::TRACE));
-        assert!(filter.would_enable("unlisted_target", &tracing::Level::INFO));
-        assert!(!filter.would_enable("unlisted_target", &tracing::Level::DEBUG));
-        assert!(!filter.would_enable("tower", &tracing::Level::WARN));
-    }
-
-    #[test]
-    fn empty_dyn_log_uses_configured_default() {
-        for dyn_log in ["", ",,"] {
-            let filter = targets_filter(&LoggingConfig::default(), Some(dyn_log))
-                .expect("an empty DYN_LOG should use Targets");
-
+    fn targets_filter_resolves_default_and_target_directives() {
+        for dyn_log in [None, Some(""), Some(",,")] {
+            let filter = targets_filter(&LoggingConfig::default(), dyn_log)
+                .expect("unset or empty DYN_LOG should use Targets");
             assert!(filter.would_enable("request_span", &tracing::Level::TRACE));
             assert!(filter.would_enable("unlisted_target", &tracing::Level::INFO));
             assert!(!filter.would_enable("unlisted_target", &tracing::Level::DEBUG));
             assert!(!filter.would_enable("tower", &tracing::Level::WARN));
         }
-    }
 
-    #[test]
-    fn target_only_dyn_log_does_not_use_configured_default() {
-        let filter = targets_filter(
+        let target_only = targets_filter(
             &LoggingConfig::default(),
             Some("dynamo_runtime::logging=debug"),
         )
         .expect("target/level directives should use Targets");
+        assert!(target_only.would_enable("request_span", &tracing::Level::TRACE));
+        assert!(!target_only.would_enable("unlisted_target", &tracing::Level::INFO));
+        assert!(!target_only.would_enable("unlisted_target", &tracing::Level::DEBUG));
+        assert!(target_only.would_enable("dynamo_runtime::logging::child", &tracing::Level::DEBUG));
+        assert!(!target_only.would_enable("tower", &tracing::Level::WARN));
 
-        assert!(filter.would_enable("request_span", &tracing::Level::TRACE));
-        assert!(!filter.would_enable("unlisted_target", &tracing::Level::INFO));
-        assert!(!filter.would_enable("unlisted_target", &tracing::Level::DEBUG));
-        assert!(filter.would_enable("dynamo_runtime::logging::child", &tracing::Level::DEBUG));
-        assert!(!filter.would_enable("tower", &tracing::Level::WARN));
-    }
-
-    #[test]
-    fn trailing_empty_dyn_log_segments_do_not_enable_trace() {
-        let filter = targets_filter(
+        let trailing_comma = targets_filter(
             &LoggingConfig::default(),
             Some("dynamo_runtime::logging=debug,"),
         )
         .expect("target/level directives should use Targets");
-
-        assert!(filter.would_enable("dynamo_runtime::logging", &tracing::Level::DEBUG));
-        assert!(!filter.would_enable("unlisted_target", &tracing::Level::TRACE));
+        assert!(trailing_comma.would_enable("dynamo_runtime::logging", &tracing::Level::DEBUG));
+        assert!(!trailing_comma.would_enable("unlisted_target", &tracing::Level::TRACE));
     }
 
     #[test]
-    fn dynamic_span_directives_fall_back_to_env_filter() {
-        assert!(matches!(
-            targets_filter(
-                &LoggingConfig::default(),
-                Some("dynamo_runtime[request{model=foo}]=debug"),
-            ),
-            Err(TargetsFilterFallback::Dynamic)
-        ));
-    }
+    fn dynamic_directives_fall_back_to_env_filter() {
+        for selector in [
+            "dynamo_runtime[request{model=foo}]",
+            "dynamo_runtime[request]",
+            "dynamo_runtime[{request_id}]",
+        ] {
+            let dyn_log = format!("{selector}=debug");
+            assert!(
+                matches!(
+                    targets_filter(&LoggingConfig::default(), Some(&dyn_log)),
+                    Err(TargetsFilterFallback::Dynamic)
+                ),
+                "DYN_LOG selector {selector} should fall back"
+            );
 
-    #[test]
-    fn span_selector_dyn_log_falls_back_to_env_filter() {
-        assert!(matches!(
-            targets_filter(
-                &LoggingConfig::default(),
-                Some("dynamo_runtime[request]=debug"),
-            ),
-            Err(TargetsFilterFallback::Dynamic)
-        ));
-    }
-
-    #[test]
-    fn field_presence_dyn_log_falls_back_to_env_filter() {
-        assert!(matches!(
-            targets_filter(
-                &LoggingConfig::default(),
-                Some("dynamo_runtime[{request_id}]=debug"),
-            ),
-            Err(TargetsFilterFallback::Dynamic)
-        ));
-    }
-
-    #[test]
-    fn dynamic_log_filters_fall_back_to_env_filter() {
-        let config = LoggingConfig {
-            log_level: DEFAULT_FILTER_LEVEL.to_string(),
-            log_filters: HashMap::from([(
-                "dynamo_runtime[request{model=foo}]".to_string(),
-                "debug".to_string(),
-            )]),
-        };
-
-        assert!(matches!(
-            targets_filter(&config, None),
-            Err(TargetsFilterFallback::Dynamic)
-        ));
-    }
-
-    #[test]
-    fn span_selector_log_filters_fall_back_to_env_filter() {
-        let config = LoggingConfig {
-            log_level: DEFAULT_FILTER_LEVEL.to_string(),
-            log_filters: HashMap::from([(
-                "dynamo_runtime[request]".to_string(),
-                "debug".to_string(),
-            )]),
-        };
-
-        assert!(matches!(
-            targets_filter(&config, None),
-            Err(TargetsFilterFallback::Dynamic)
-        ));
-    }
-
-    #[test]
-    fn field_presence_log_filters_fall_back_to_env_filter() {
-        let config = LoggingConfig {
-            log_level: DEFAULT_FILTER_LEVEL.to_string(),
-            log_filters: HashMap::from([(
-                "dynamo_runtime[{request_id}]".to_string(),
-                "debug".to_string(),
-            )]),
-        };
-
-        assert!(matches!(
-            targets_filter(&config, None),
-            Err(TargetsFilterFallback::Dynamic)
-        ));
+            let config = LoggingConfig {
+                log_level: DEFAULT_FILTER_LEVEL.to_string(),
+                log_filters: HashMap::from([(selector.to_string(), "debug".to_string())]),
+            };
+            assert!(
+                matches!(
+                    targets_filter(&config, None),
+                    Err(TargetsFilterFallback::Dynamic)
+                ),
+                "config selector {selector} should fall back"
+            );
+        }
     }
 
     #[test]
@@ -2694,63 +2623,36 @@ pub mod tests {
     }
 
     #[test]
-    fn root_context_uses_otel_unsampled_decision() {
-        let provider = SdkTracerProvider::builder()
-            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
-            .build();
-        let tracer = provider.tracer("test");
-        // Core `set_default` (not `SubscriberInitExt::set_default`) to avoid
-        // installing the global `log` LogTracer, which would poison a later
-        // `logging::init()` with SetLoggerError.
-        let _interest_guard = crate::test_utils::tracing_interest_guard();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry()
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
-                .with(DistributedTraceIdLayer),
-        );
-        let span = tracing::info_span!("root");
-        let _enter = span.enter();
-        let mut headers = std::collections::HashMap::new();
+    fn root_context_uses_otel_sampling_decision() {
+        for (sampler, expected_flags) in [
+            (opentelemetry_sdk::trace::Sampler::AlwaysOff, "00"),
+            (opentelemetry_sdk::trace::Sampler::AlwaysOn, "01"),
+        ] {
+            let provider = SdkTracerProvider::builder().with_sampler(sampler).build();
+            let tracer = provider.tracer("test");
+            // Core `set_default` (not `SubscriberInitExt::set_default`) to avoid
+            // installing the global `log` LogTracer, which would poison a later
+            // `logging::init()` with SetLoggerError.
+            let _interest_guard = crate::test_utils::tracing_interest_guard();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry()
+                    .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                    .with(DistributedTraceIdLayer),
+            );
+            let span = tracing::info_span!("root");
+            let _enter = span.enter();
+            let mut headers = std::collections::HashMap::new();
 
-        inject_trace_headers_into_map(&mut headers);
+            inject_trace_headers_into_map(&mut headers);
 
-        assert!(headers["traceparent"].ends_with("-00"));
-        assert_eq!(
-            get_distributed_tracing_context()
-                .as_ref()
-                .map(|ctx| ctx.trace_flags.as_str()),
-            Some("00")
-        );
-    }
-
-    #[test]
-    fn root_context_uses_otel_sampled_decision() {
-        let provider = SdkTracerProvider::builder()
-            .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOn)
-            .build();
-        let tracer = provider.tracer("test");
-        // Core `set_default` (not `SubscriberInitExt::set_default`) to avoid
-        // installing the global `log` LogTracer, which would poison a later
-        // `logging::init()` with SetLoggerError.
-        let _interest_guard = crate::test_utils::tracing_interest_guard();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry()
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
-                .with(DistributedTraceIdLayer),
-        );
-        let span = tracing::info_span!("root");
-        let _enter = span.enter();
-        let mut headers = std::collections::HashMap::new();
-
-        inject_trace_headers_into_map(&mut headers);
-
-        assert!(headers["traceparent"].ends_with("-01"));
-        assert_eq!(
-            get_distributed_tracing_context()
-                .as_ref()
-                .map(|ctx| ctx.trace_flags.as_str()),
-            Some("01")
-        );
+            assert!(headers["traceparent"].ends_with(&format!("-{expected_flags}")));
+            assert_eq!(
+                get_distributed_tracing_context()
+                    .as_ref()
+                    .map(|ctx| ctx.trace_flags.as_str()),
+                Some(expected_flags)
+            );
+        }
     }
 
     #[tokio::test]
@@ -2966,40 +2868,23 @@ pub mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_otlp_export_works_without_json_logging() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_otlp_export_without_json_logging_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("OTEL_EXPORT_ENABLED", "1")
-            .env_remove("DYN_LOGGING_CONSOLE_FORMAT")
-            .env_remove("DYN_LOGGING_JSONL")
-            .output()
-            .expect("Failed to execute subprocess test");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
-            eprintln!(
-                "=== STDOUT ===\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            eprintln!("=== STDERR ===\n{}", stderr);
+    #[tokio::test]
+    async fn test_otlp_export_works_without_json_logging() {
+        const CHILD: &str = "DYN_TEST_OTLP_WITHOUT_JSON_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            init();
+            tracing::info!("readable log with OTLP export");
+            return;
         }
 
-        assert!(
-            output.status.success(),
-            "Subprocess test failed with exit code: {:?}",
-            output.status.code()
+        let mut command = crate::test_utils::isolated_command(
+            "logging::tests::test_otlp_export_works_without_json_logging",
         );
+        command.env(CHILD, "1").env("OTEL_EXPORT_ENABLED", "1");
+        let output = command.output().expect("Failed to execute subprocess test");
+        crate::test_utils::assert_isolated_success(&output);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !stderr.contains("has no effect without DYN_LOGGING_JSONL"),
             "OTLP export should not depend on JSONL logging: {stderr}"
@@ -3010,23 +2895,18 @@ pub mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_otlp_export_without_json_logging_subprocess() {
-        if std::env::var("OTEL_EXPORT_ENABLED").is_err() {
-            return;
-        }
-
-        init();
-        tracing::info!("readable log with OTLP export");
-    }
-
     /// The signal switches select traces only, logs only, or neither, checked through
     /// the startup lines of a fresh subprocess (logging init is process-global). How the
     /// values resolve is covered by `signal_exporter_overrides_legacy_switch`, and both
     /// signals by `test_otlp_export_works_without_json_logging`.
     #[test]
     fn otlp_signal_exporters_select_traces_and_logs_independently() {
-        use std::process::Command;
+        const CHILD: &str = "DYN_TEST_OTLP_SIGNAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            init();
+            tracing::info!("otlp signal selection smoke log");
+            return;
+        }
 
         // (OTEL_EXPORT_ENABLED, OTEL_TRACES_EXPORTER, OTEL_LOGS_EXPORTER,
         //  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, expected stderr lines)
@@ -3070,48 +2950,28 @@ pub mod tests {
         ];
 
         for (legacy, traces, logs, traces_endpoint, expected) in cases {
-            let mut command = Command::new("cargo");
+            let mut command = crate::test_utils::isolated_command(
+                "logging::tests::otlp_signal_exporters_select_traces_and_logs_independently",
+            );
+            // `isolated_command` clears host-inherited OTEL/DYN env vars; JSONL keeps trace
+            // context on when every exporter is off so the status line is still logged.
             command
-                .args([
-                    "test",
-                    "-p",
-                    "dynamo-runtime",
-                    "logging::tests::otlp_signal_exporters_subprocess",
-                    "--",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .env("DYN_TEST_OTLP_SIGNAL_CHILD", "1")
-                // JSONL keeps trace context on when every exporter is off, so the
-                // status line is still logged.
-                .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
-                .env_remove("DYN_LOGGING_JSONL")
-                // Don't let host-inherited endpoint or protocol settings change how the
-                // child builds its exporters; only the signal switches vary per case.
-                .env_remove("OTEL_EXPORTER_OTLP_PROTOCOL")
-                .env_remove("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
-                .env_remove("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
-                .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-                .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+                .env(CHILD, "1")
+                .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl");
             for (name, value) in [
                 ("OTEL_EXPORT_ENABLED", legacy),
                 ("OTEL_TRACES_EXPORTER", traces),
                 ("OTEL_LOGS_EXPORTER", logs),
                 ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces_endpoint),
             ] {
-                match value {
-                    Some(value) => command.env(name, value),
-                    None => command.env_remove(name),
-                };
+                if let Some(value) = value {
+                    command.env(name, value);
+                }
             }
             let output = command.output().expect("failed to run subprocess");
+            crate::test_utils::assert_isolated_success(&output);
 
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success(),
-                "subprocess failed for {legacy:?}/{traces:?}/{logs:?}:\n{stderr}"
-            );
             for line in expected {
                 assert!(
                     stderr.contains(line),
@@ -3121,105 +2981,63 @@ pub mod tests {
         }
     }
 
-    /// Child half of `otlp_signal_exporters_select_traces_and_logs_independently`;
-    /// a no-op unless launched by that test.
     #[test]
-    fn otlp_signal_exporters_subprocess() {
-        if std::env::var("DYN_TEST_OTLP_SIGNAL_CHILD").is_err() {
+    fn otlp_sync_init_connects_without_ambient_runtime() {
+        use std::time::Duration;
+
+        const CHILD: &str = "DYN_TEST_OTLP_SYNC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "subprocess must run with no ambient Tokio runtime",
+            );
+
+            init(); // real global init -> setup_logging -> otel_runtime_handle
+
+            // Emit real span + log data. Close the span (drop the guard) BEFORE the
+            // wait below: a span is only exported when it ends, so an open span would
+            // leave the batch trace exporter with nothing to flush in the window.
+            {
+                let _span = tracing::info_span!("otlp_sync_smoke").entered();
+                tracing::info!("otlp sync-init smoke log");
+            }
+
+            // Give the batch exporter's scheduled flush (100ms) time to fire and connect.
+            std::thread::sleep(Duration::from_millis(500));
             return;
         }
 
-        init();
-        tracing::info!("otlp signal selection smoke log");
-    }
-
-    #[test]
-    fn otlp_sync_init_connects_without_ambient_runtime() {
-        use std::process::Command;
-        use std::time::Duration;
-
         // Both settings — JSONL=1 + OTEL=1 is the combo that used to panic.
         for jsonl in ["0", "1"] {
-            // (a) Parent owns a TCP listener; the child's exporter must connect to it.
-            //     Port 0 = "OS, pick any free port", then read back which one.
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
             let addr = listener.local_addr().expect("get local addr");
 
-            // (b) Accept ONE connection on a helper thread; tell us via a channel.
             let (tx, rx) = std::sync::mpsc::channel();
             let accept = std::thread::spawn(move || {
                 if listener.accept().is_ok() {
-                    let _ = tx.send(()); // signal "a connection arrived"
+                    let _ = tx.send(());
                 }
             });
 
-            // (c) Re-run as a fresh subprocess, running ONLY the child test.
-            let output = Command::new("cargo")
-                .args([
-                    "test",
-                    "-p",
-                    "dynamo-runtime",
-                    "logging::tests::otlp_sync_init_connects_subprocess",
-                    "--",
-                    "--exact",
-                    "--nocapture",
-                ])
+            let mut command = crate::test_utils::isolated_command(
+                "logging::tests::otlp_sync_init_connects_without_ambient_runtime",
+            );
+            command
+                .env(CHILD, "1")
                 .env("OTEL_EXPORT_ENABLED", "1")
                 .env("DYN_LOGGING_JSONL", jsonl)
                 .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{addr}"))
-                // Don't let host-inherited per-signal overrides redirect an exporter
-                // away from our listener or change its protocol.
-                .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-                .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-                .env_remove("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
-                .env_remove("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
-                .env("OTEL_BSP_SCHEDULE_DELAY", "100") // flush fast (ms) so it connects promptly
-                .output()
-                .expect("failed to run subprocess");
+                .env("OTEL_BSP_SCHEDULE_DELAY", "100");
+            let output = command.output().expect("failed to run subprocess");
+            crate::test_utils::assert_isolated_success(&output);
 
-            // (d) it must NOT panic, for both JSONL modes.
-            assert!(
-                output.status.success(),
-                "sync init subprocess (JSONL={jsonl}) failed:\n{}",
-                String::from_utf8_lossy(&output.stderr),
-            );
-
-            // (e) The real proof: the exporter actually connected → the persistent
-            //     runtime is alive and DRIVEN.
             rx.recv_timeout(Duration::from_secs(10))
                 .unwrap_or_else(|_| {
                     panic!("exporter never connected (JSONL={jsonl}); export runtime not driven")
                 });
 
-            let _ = accept.join(); // let the helper thread finish
+            let _ = accept.join();
         }
-    }
-
-    #[test]
-    fn otlp_sync_init_connects_subprocess() {
-        // When run by a normal `cargo test`, OTEL_EXPORT_ENABLED isn't set → do nothing.
-        // The parent sets it, so only then do we run the real body.
-        if std::env::var("OTEL_EXPORT_ENABLED").is_err() {
-            return;
-        }
-
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "subprocess must run with no ambient Tokio runtime",
-        );
-
-        init(); // real global init → setup_logging → otel_runtime_handle
-
-        // Emit real span + log data. Close the span (drop the guard) BEFORE the
-        // wait below: a span is only exported when it ends, so an open span would
-        // leave the batch trace exporter with nothing to flush in the window.
-        {
-            let _span = tracing::info_span!("otlp_sync_smoke").entered();
-            tracing::info!("otlp sync-init smoke log");
-        }
-
-        // Give the batch exporter's scheduled flush time to fire and connect.
-        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 
     // Test functions at different log levels for filtering tests
@@ -3288,51 +3106,19 @@ pub mod tests {
         );
     }
 
-    #[test]
-    fn test_readable_console_with_otel_export() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_with_otel_export_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_READABLE_OTEL", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
-            .env("DYN_LOGGING_JSONL", "1")
-            .env("OTEL_EXPORT_ENABLED", "1")
-            .env("DYN_LOG", "info")
-            .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", DEFAULT_OTLP_ENDPOINT)
-            .env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", DEFAULT_OTLP_ENDPOINT)
-            .output()
-            .expect("Failed to execute subprocess test");
-
-        if !output.status.success() {
-            eprintln!(
-                "=== STDOUT ===\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            eprintln!(
-                "=== STDERR ===\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        assert!(
-            output.status.success(),
-            "Subprocess test failed with exit code: {:?}",
-            output.status.code()
-        );
-    }
-
     #[tokio::test]
-    async fn test_readable_console_with_otel_export_subprocess() -> Result<()> {
-        if std::env::var("DYN_TEST_LOGGING_READABLE_OTEL").is_err() {
+    async fn test_readable_console_with_otel_export() -> Result<()> {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::test_readable_console_with_otel_export"),
+            &[
+                ("DYN_LOGGING_CONSOLE_FORMAT", "readable"),
+                ("DYN_LOGGING_JSONL", "1"),
+                ("OTEL_EXPORT_ENABLED", "1"),
+                ("DYN_LOG", "info"),
+                ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", DEFAULT_OTLP_ENDPOINT),
+                ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", DEFAULT_OTLP_ENDPOINT),
+            ],
+        ) {
             return Ok(());
         }
 
@@ -3429,49 +3215,19 @@ pub mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_readable_console_preserves_legacy_trace_context() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_preserves_legacy_trace_context_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_READABLE_LEGACY_TRACE", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
-            .env("DYN_LOGGING_JSONL", "1")
-            .env_remove("OTEL_EXPORT_ENABLED")
-            .env("DYN_LOG", "info")
-            .output()
-            .expect("Failed to execute subprocess test");
-
-        if !output.status.success() {
-            eprintln!(
-                "=== STDOUT ===\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            eprintln!(
-                "=== STDERR ===\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        assert!(
-            output.status.success(),
-            "Subprocess test failed with exit code: {:?}",
-            output.status.code()
-        );
-    }
-
     #[tokio::test]
-    async fn test_readable_console_preserves_legacy_trace_context_subprocess() -> Result<()> {
-        if std::env::var("DYN_TEST_LOGGING_READABLE_LEGACY_TRACE").is_err() {
+    async fn test_readable_console_preserves_legacy_trace_context() -> Result<()> {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_readable_console_preserves_legacy_trace_context"
+            ),
+            &[
+                ("DYN_LOGGING_CONSOLE_FORMAT", "readable"),
+                ("DYN_LOGGING_JSONL", "1"),
+                ("DYN_LOG", "info"),
+            ],
+        ) {
             return Ok(());
         }
 
@@ -3519,56 +3275,19 @@ pub mod tests {
     /// - Level-based filtering (positive: allowed levels pass, negative: filtered levels blocked)
     /// - Target-based filtering (spans from allowed targets pass even at lower levels)
     ///
-    /// This test runs in a subprocess to ensure logging is initialized with our specific
-    /// filter settings (DYN_LOG=warn,dynamo_runtime::logging::tests=debug), avoiding
-    /// interference from other tests that may have initialized logging first.
-    #[test]
-    fn test_span_events() {
-        use std::process::Command;
-
-        // Run cargo test for the subprocess test with specific env vars
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_span_events_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
-            .env("DYN_LOGGING_JSONL", "1")
-            .env("DYN_LOGGING_SPAN_EVENTS", "1")
-            .env("DYN_LOG", "warn,dynamo_runtime::logging::tests=debug")
-            .output()
-            .expect("Failed to execute subprocess test");
-
-        // Print output for debugging
-        if !output.status.success() {
-            eprintln!(
-                "=== STDOUT ===\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            eprintln!(
-                "=== STDERR ===\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        assert!(
-            output.status.success(),
-            "Subprocess test failed with exit code: {:?}",
-            output.status.code()
-        );
-    }
-
-    /// Subprocess test that performs the actual span event validation.
-    /// This is called by test_span_events in a separate process with controlled env vars.
+    /// This test runs in an isolated subprocess to ensure logging is initialized with our
+    /// specific filter settings (`DYN_LOG=warn,dynamo_runtime::logging::tests=debug`).
     #[tokio::test]
-    async fn test_span_events_subprocess() -> Result<()> {
-        // Skip if not running as subprocess (env vars not set)
-        if std::env::var("DYN_LOGGING_SPAN_EVENTS").is_err() {
+    async fn test_span_events() -> Result<()> {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::test_span_events"),
+            &[
+                ("DYN_LOGGING_CONSOLE_FORMAT", "jsonl"),
+                ("DYN_LOGGING_JSONL", "1"),
+                ("DYN_LOGGING_SPAN_EVENTS", "1"),
+                ("DYN_LOG", "warn,dynamo_runtime::logging::tests=debug"),
+            ],
+        ) {
             return Ok(());
         }
 

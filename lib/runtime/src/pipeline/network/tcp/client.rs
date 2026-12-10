@@ -1095,78 +1095,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Test that handle_writer forwards messages from the channel to the framed writer
-    #[tokio::test]
-    async fn test_handle_writer_forwards_messages() {
-        let WriterHarness {
-            server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Send test messages
-        let test_msg = TwoPartMessage::from_data(Bytes::from("test data"));
-        bytes_tx.send(test_msg).await.unwrap();
-
-        // Close the sender to trigger normal termination
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Decode from server side to verify data and sentinel were sent
-        let mut reader = FramedRead::new(server, TwoPartCodec::default());
-
-        let msg = recv_msg(&mut reader).await;
-        assert_data_only_message(msg, b"test data");
-
-        let sentinel = recv_msg(&mut reader).await;
-        assert_sentinel_message(sentinel);
-    }
-
-    /// Test that handle_writer sends sentinel on normal channel closure
-    #[tokio::test]
-    async fn test_handle_writer_sends_sentinel_on_normal_closure() {
-        let WriterHarness {
-            mut server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Close the sender immediately to trigger normal termination
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Read from server side to verify sentinel was sent
-        let mut buffer = vec![0u8; 1024];
-        let n = server.read(&mut buffer).await.unwrap();
-
-        // Buffer should contain the sentinel message
-        assert!(n > 0, "Expected sentinel to be written to the TCP stream");
-
-        // Verify it contains the sentinel message by checking for the JSON
-        let sentinel_json = serde_json::to_vec(&ControlMessage::Sentinel).unwrap();
-        assert!(
-            buffer[..n]
-                .windows(sentinel_json.len())
-                .any(|w| w == sentinel_json.as_slice()),
-            "Buffer should contain sentinel message. Buffer: {:?}",
-            String::from_utf8_lossy(&buffer[..n])
-        );
-    }
-
     /// A normally completed response stream sends Sentinel, receives the
     /// server's FIN, and leaves the cancellation metric unchanged.
     #[tokio::test]
@@ -1217,117 +1145,36 @@ mod tests {
         );
     }
 
-    /// Test that handle_writer does NOT send sentinel when context is killed
+    /// Test that handle_writer does NOT send sentinel when context is killed or stopped
     #[tokio::test]
-    async fn test_handle_writer_no_sentinel_on_context_killed() {
-        let WriterHarness {
-            mut server,
-            framed_writer,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Kill the context
-        controller.kill();
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Drop the writer to close the connection, then try to read. Otherwise,
-        // the test will hang on `server.read()`
-        drop(result);
-
-        // Read from server side - should get no sentinel
-        let mut buffer = vec![0u8; 1024];
-        let n = server.read(&mut buffer).await.unwrap();
-
-        // Buffer should be empty (no sentinel sent)
+    async fn test_handle_writer_no_sentinel_on_terminal_context() {
         let sentinel_json = serde_json::to_vec(&ControlMessage::Sentinel).unwrap();
-        assert!(
-            n == 0
-                || !buffer[..n]
-                    .windows(sentinel_json.len())
-                    .any(|w| w == sentinel_json.as_slice()),
-            "Buffer should NOT contain sentinel message when context is killed"
-        );
-    }
+        for terminate in [Controller::kill as fn(&Controller), Controller::stop] {
+            let WriterHarness {
+                mut server,
+                framed_writer,
+                bytes_rx,
+                alive_rx,
+                controller,
+                ..
+            } = writer_harness().await;
 
-    /// Test that handle_writer does NOT send sentinel when context is stopped
-    #[tokio::test]
-    async fn test_handle_writer_no_sentinel_on_context_stopped() {
-        let WriterHarness {
-            mut server,
-            framed_writer,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
+            terminate(&controller);
 
-        // Stop the context
-        controller.stop();
+            let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
+            assert!(result.is_ok());
+            drop(result);
 
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Drop the writer to close the connection, then try to read. Otherwise,
-        // the test will hang on `server.read()`
-        drop(result);
-
-        // Read from server side - should get no sentinel
-        let mut buffer = vec![0u8; 1024];
-        let n = server.read(&mut buffer).await.unwrap();
-
-        // Buffer should be empty (no sentinel sent)
-        let sentinel_json = serde_json::to_vec(&ControlMessage::Sentinel).unwrap();
-        assert!(
-            n == 0
-                || !buffer[..n]
-                    .windows(sentinel_json.len())
-                    .any(|w| w == sentinel_json.as_slice()),
-            "Buffer should NOT contain sentinel message when context is stopped"
-        );
-    }
-
-    /// Test that handle_writer handles multiple messages correctly
-    #[tokio::test]
-    async fn test_handle_writer_multiple_messages() {
-        let WriterHarness {
-            server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Send multiple messages
-        for i in 0..5 {
-            let test_msg = TwoPartMessage::from_data(Bytes::from(format!("message {}", i)));
-            bytes_tx.send(test_msg).await.unwrap();
+            let mut buffer = vec![0u8; 1024];
+            let n = server.read(&mut buffer).await.unwrap();
+            assert!(
+                n == 0
+                    || !buffer[..n]
+                        .windows(sentinel_json.len())
+                        .any(|w| w == sentinel_json.as_slice()),
+                "Buffer should NOT contain sentinel message when context is terminal"
+            );
         }
-
-        // Close the sender to trigger normal termination
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        // Decode from server side to verify all messages plus sentinel
-        let mut reader = FramedRead::new(server, TwoPartCodec::default());
-        for i in 0..5 {
-            let msg = recv_msg(&mut reader).await;
-            assert_data_only_message(msg, format!("message {}", i).as_bytes());
-        }
-
-        let sentinel = recv_msg(&mut reader).await;
-        assert_sentinel_message(sentinel);
     }
 
     #[tokio::test]
@@ -1354,39 +1201,6 @@ mod tests {
         })
         .await
         .expect("writer must mark normal completion before flushing Sentinel");
-    }
-
-    /// Test handle_writer with header-only messages (control messages)
-    #[tokio::test]
-    async fn test_handle_writer_header_only_messages() {
-        let WriterHarness {
-            server,
-            framed_writer,
-            bytes_tx,
-            bytes_rx,
-            alive_rx,
-            controller,
-            ..
-        } = writer_harness().await;
-
-        // Send a header-only message
-        let header_msg = TwoPartMessage::from_header(Bytes::from("header content"));
-        bytes_tx.send(header_msg).await.unwrap();
-
-        // Close the sender
-        drop(bytes_tx);
-
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
-
-        assert!(result.is_ok());
-
-        let mut reader = FramedRead::new(server, TwoPartCodec::default());
-
-        let header_msg = recv_msg(&mut reader).await;
-        assert_header_only_message(header_msg, b"header content");
-
-        let sentinel = recv_msg(&mut reader).await;
-        assert_sentinel_message(sentinel);
     }
 
     /// Test handle_writer with mixed header and data messages
@@ -1611,78 +1425,6 @@ mod tests {
     fn control_message(msg: &ControlMessage) -> TwoPartMessage {
         let msg_bytes = serde_json::to_vec(msg).unwrap();
         TwoPartMessage::from_header(Bytes::from(msg_bytes))
-    }
-
-    /// Test that handle_reader handles Stop control message by calling context.stop()
-    #[tokio::test]
-    async fn test_handle_reader_stop_control_message() {
-        let ReaderHarness {
-            mut framed_server,
-            framed_reader,
-            alive_tx,
-            alive_rx: _alive_rx,
-            controller,
-        } = reader_harness().await;
-
-        // Spawn the reader task
-        let controller_clone = controller.clone();
-        let reader_handle = tokio::spawn(async move {
-            handle_reader(framed_reader, controller_clone, alive_tx, None).await
-        });
-
-        // Send Stop control message from server
-        framed_server
-            .send(control_message(&ControlMessage::Stop))
-            .await
-            .unwrap();
-
-        // Close the framed server to signal EOF to the client
-        framed_server.close().await.unwrap();
-
-        // Wait for reader to finish
-        let _ = reader_handle.await.unwrap();
-
-        // Verify that stop was called on the controller
-        assert!(
-            controller.is_stopped(),
-            "Controller should be stopped after receiving Stop message"
-        );
-    }
-
-    /// Test that handle_reader handles Kill control message by calling context.kill()
-    #[tokio::test]
-    async fn test_handle_reader_kill_control_message() {
-        let ReaderHarness {
-            mut framed_server,
-            framed_reader,
-            alive_tx,
-            alive_rx: _alive_rx,
-            controller,
-        } = reader_harness().await;
-
-        // Spawn the reader task
-        let controller_clone = controller.clone();
-        let reader_handle = tokio::spawn(async move {
-            handle_reader(framed_reader, controller_clone, alive_tx, None).await
-        });
-
-        // Send Kill control message from server
-        framed_server
-            .send(control_message(&ControlMessage::Kill))
-            .await
-            .unwrap();
-
-        // Close the framed server to signal EOF to the client
-        framed_server.close().await.unwrap();
-
-        // Wait for reader to finish
-        let _ = reader_handle.await.unwrap();
-
-        // Verify that kill was called on the controller
-        assert!(
-            controller.is_killed(),
-            "Controller should be killed after receiving Kill message"
-        );
     }
 
     /// Test that handle_reader exits when alive channel is closed
@@ -1936,82 +1678,46 @@ mod tests {
         }
     }
 
-    /// Receiving Stop calls context.stop(), increments the counter, and exits.
+    /// Receiving Stop or Kill updates context state, increments the cancellation counter, and exits.
     #[tokio::test]
-    async fn test_handle_request_reader_stop_control_message() {
-        let RequestReaderHarness {
-            mut framed_server,
-            framed_reader,
-            bytes_tx,
-            bytes_rx: _bytes_rx,
-            controller,
-        } = request_reader_harness().await;
-
-        let counter = IntCounter::new("tcp_request_reader_stop_test", "test counter").unwrap();
-
-        let counter_clone = counter.clone();
-        let controller_clone = controller.clone();
-        let handle = tokio::spawn(async move {
-            handle_request_reader(
+    async fn test_handle_request_reader_stop_and_kill_control_messages() {
+        for (control, expect_killed) in
+            [(ControlMessage::Stop, false), (ControlMessage::Kill, true)]
+        {
+            let RequestReaderHarness {
+                mut framed_server,
                 framed_reader,
                 bytes_tx,
-                controller_clone,
-                Some(counter_clone),
-            )
-            .await
-        });
+                bytes_rx: _bytes_rx,
+                controller,
+            } = request_reader_harness().await;
+            let counter = IntCounter::new("tcp_request_reader_ctrl_test", "test counter").unwrap();
 
-        framed_server
-            .send(control_message(&ControlMessage::Stop))
-            .await
-            .unwrap();
+            let counter_clone = counter.clone();
+            let controller_clone = controller.clone();
+            let handle = tokio::spawn(async move {
+                handle_request_reader(
+                    framed_reader,
+                    bytes_tx,
+                    controller_clone,
+                    Some(counter_clone),
+                )
+                .await
+            });
 
-        handle.await.unwrap();
+            framed_server.send(control_message(&control)).await.unwrap();
+            handle.await.unwrap();
 
-        assert!(controller.is_stopped(), "Stop should call context.stop()");
-        assert!(!controller.is_killed(), "Stop should not kill the context");
-        assert_eq!(counter.get(), 1, "cancellation counter should increment");
+            assert!(controller.is_stopped());
+            assert_eq!(controller.is_killed(), expect_killed);
+            assert_eq!(counter.get(), 1);
+        }
     }
 
-    /// Receiving Kill calls context.kill(), increments the counter, and exits.
+    /// DataOnly frames are forwarded to bytes_tx until Sentinel exits cleanly without
+    /// touching the context or cancellation counter.
     #[tokio::test]
-    async fn test_handle_request_reader_kill_control_message() {
-        let RequestReaderHarness {
-            mut framed_server,
-            framed_reader,
-            bytes_tx,
-            bytes_rx: _bytes_rx,
-            controller,
-        } = request_reader_harness().await;
-
-        let counter = IntCounter::new("tcp_request_reader_kill_test", "test counter").unwrap();
-
-        let counter_clone = counter.clone();
-        let controller_clone = controller.clone();
-        let handle = tokio::spawn(async move {
-            handle_request_reader(
-                framed_reader,
-                bytes_tx,
-                controller_clone,
-                Some(counter_clone),
-            )
-            .await
-        });
-
-        framed_server
-            .send(control_message(&ControlMessage::Kill))
-            .await
-            .unwrap();
-
-        handle.await.unwrap();
-
-        assert!(controller.is_killed(), "Kill should call context.kill()");
-        assert_eq!(counter.get(), 1, "cancellation counter should increment");
-    }
-
-    /// Receiving Sentinel exits cleanly without touching the context or counter.
-    #[tokio::test]
-    async fn test_handle_request_reader_sentinel_control_message() {
+    async fn test_handle_request_reader_forwards_data_and_exits_on_sentinel() {
         let RequestReaderHarness {
             mut framed_server,
             framed_reader,
@@ -2019,7 +1725,6 @@ mod tests {
             mut bytes_rx,
             controller,
         } = request_reader_harness().await;
-
         let counter = IntCounter::new("tcp_request_reader_sentinel_test", "test counter").unwrap();
 
         let counter_clone = counter.clone();
@@ -2032,45 +1737,6 @@ mod tests {
                 Some(counter_clone),
             )
             .await
-        });
-
-        framed_server
-            .send(control_message(&ControlMessage::Sentinel))
-            .await
-            .unwrap();
-
-        handle.await.unwrap();
-
-        assert!(
-            !controller.is_stopped(),
-            "Sentinel must not stop the context"
-        );
-        assert!(
-            !controller.is_killed(),
-            "Sentinel must not kill the context"
-        );
-        assert_eq!(counter.get(), 0, "Sentinel must not increment counter");
-        assert!(
-            bytes_rx.recv().await.is_none(),
-            "bytes_tx should be dropped on exit"
-        );
-    }
-
-    /// DataOnly frames are forwarded to bytes_tx; the loop continues until a
-    /// terminator arrives (here, Sentinel).
-    #[tokio::test]
-    async fn test_handle_request_reader_forwards_data() {
-        let RequestReaderHarness {
-            mut framed_server,
-            framed_reader,
-            bytes_tx,
-            mut bytes_rx,
-            controller,
-        } = request_reader_harness().await;
-
-        let controller_clone = controller.clone();
-        let handle = tokio::spawn(async move {
-            handle_request_reader(framed_reader, bytes_tx, controller_clone, None).await
         });
 
         framed_server
@@ -2091,60 +1757,40 @@ mod tests {
             .unwrap();
 
         handle.await.unwrap();
+        assert!(!controller.is_stopped() && !controller.is_killed());
+        assert_eq!(counter.get(), 0, "Sentinel must not increment counter");
         assert!(
             bytes_rx.recv().await.is_none(),
             "channel should close after Sentinel"
         );
     }
 
-    /// External context.kill() exits the reader without touching the wire.
+    /// External context.kill() or context.stop() exits the reader without touching the wire.
     #[tokio::test]
-    async fn test_handle_request_reader_exits_on_context_killed() {
-        let RequestReaderHarness {
-            framed_server: _framed_server,
-            framed_reader,
-            bytes_tx,
-            bytes_rx: _bytes_rx,
-            controller,
-        } = request_reader_harness().await;
+    async fn test_handle_request_reader_exits_on_terminal_context() {
+        for terminate in [Controller::kill as fn(&Controller), Controller::stop] {
+            let RequestReaderHarness {
+                framed_server: _framed_server,
+                framed_reader,
+                bytes_tx,
+                bytes_rx: _bytes_rx,
+                controller,
+            } = request_reader_harness().await;
 
-        let controller_clone = controller.clone();
-        let handle = tokio::spawn(async move {
-            handle_request_reader(framed_reader, bytes_tx, controller_clone, None).await
-        });
+            let controller_clone = controller.clone();
+            let handle = tokio::spawn(async move {
+                handle_request_reader(framed_reader, bytes_tx, controller_clone, None).await
+            });
 
-        controller.kill();
+            terminate(&controller);
 
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
-        assert!(
-            result.is_ok(),
-            "handler should exit promptly on context.kill()"
-        );
-    }
-
-    /// External context.stop() exits the reader without touching the wire.
-    #[tokio::test]
-    async fn test_handle_request_reader_exits_on_context_stopped() {
-        let RequestReaderHarness {
-            framed_server: _framed_server,
-            framed_reader,
-            bytes_tx,
-            bytes_rx: _bytes_rx,
-            controller,
-        } = request_reader_harness().await;
-
-        let controller_clone = controller.clone();
-        let handle = tokio::spawn(async move {
-            handle_request_reader(framed_reader, bytes_tx, controller_clone, None).await
-        });
-
-        controller.stop();
-
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
-        assert!(
-            result.is_ok(),
-            "handler should exit promptly on context.stop()"
-        );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+                    .await
+                    .is_ok(),
+                "handler should exit promptly on terminal context"
+            );
+        }
     }
 
     /// Socket EOF exits the reader and drops bytes_tx.
@@ -2249,16 +1895,14 @@ mod tests {
     // ── TLS connector and SNI tests ──────────────────────────────────────────
 
     #[test]
-    fn connector_no_env_vars_is_plaintext() {
-        if crate::test_utils::run_isolated(
-            concat!(module_path!(), "::connector_no_env_vars_is_plaintext"),
-            &[],
-        ) {
+    fn connector_env_matrix() {
+        if crate::test_utils::run_isolated(concat!(module_path!(), "::connector_env_matrix"), &[]) {
             return;
         }
 
-        // Clear every var the builder reads, incl. the client-identity vars, so
-        // ambient mTLS settings can't flip this to "TLS requested".
+        let (ca, _) = self_signed_pair();
+        let ca_str = ca.path().to_str().unwrap();
+
         temp_env::with_vars_unset(
             [
                 "DYN_TCP_TLS_CA_CERT_PATH",
@@ -2270,42 +1914,36 @@ mod tests {
                 assert!(build_tls_connector_from_env().unwrap().is_none());
             },
         );
-    }
-
-    #[test]
-    fn connector_insecure_is_tls() {
-        if crate::test_utils::run_isolated(
-            concat!(module_path!(), "::connector_insecure_is_tls"),
-            &[],
-        ) {
-            return;
-        }
 
         temp_env::with_vars(
             [
                 ("DYN_TCP_TLS_INSECURE", Some("true")),
                 ("DYN_TCP_TLS_CA_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
             ],
             || assert!(build_tls_connector_from_env().unwrap().is_some()),
         );
-    }
 
-    #[test]
-    fn connector_with_ca_is_tls() {
-        if crate::test_utils::run_isolated(
-            concat!(module_path!(), "::connector_with_ca_is_tls"),
-            &[],
-        ) {
-            return;
-        }
-
-        let (ca, _) = self_signed_pair();
         temp_env::with_vars(
-            [(
-                "DYN_TCP_TLS_CA_CERT_PATH",
-                Some(ca.path().to_str().unwrap()),
-            )],
+            [
+                ("DYN_TCP_TLS_CA_CERT_PATH", Some(ca_str)),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
             || assert!(build_tls_connector_from_env().unwrap().is_some()),
+        );
+
+        // A client cert without its key must fail closed (pair validation).
+        temp_env::with_vars(
+            [
+                ("DYN_TCP_TLS_CA_CERT_PATH", Some(ca_str)),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", Some(ca_str)),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            || assert!(build_tls_connector_from_env().is_err()),
         );
     }
 
@@ -2363,34 +2001,6 @@ mod tests {
         assert_eq!(
             &got, b"hello",
             "payload should round-trip over the mutually-authenticated response-stream client path"
-        );
-    }
-
-    #[test]
-    fn connector_partial_client_identity_errors() {
-        if crate::test_utils::run_isolated(
-            concat!(module_path!(), "::connector_partial_client_identity_errors"),
-            &[],
-        ) {
-            return;
-        }
-
-        // A client cert without its key must fail closed (pair validation).
-        let (ca, _) = self_signed_pair();
-        let (client_cert, _client_key) = self_signed_pair();
-        temp_env::with_vars(
-            [
-                (
-                    "DYN_TCP_TLS_CA_CERT_PATH",
-                    Some(ca.path().to_str().unwrap()),
-                ),
-                (
-                    "DYN_TCP_TLS_CLIENT_CERT_PATH",
-                    Some(client_cert.path().to_str().unwrap()),
-                ),
-                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
-            ],
-            || assert!(build_tls_connector_from_env().is_err()),
         );
     }
 

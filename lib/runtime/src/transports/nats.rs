@@ -1342,10 +1342,16 @@ mod tests {
 
     #[test]
     #[allow(clippy::result_large_err)]
-    fn test_client_options_builder() {
+    fn test_client_options_builder_and_tls_env() {
+        assert!(validate_nats_server("tls://nats:4222").is_ok());
+        assert!(validate_nats_server("nats://nats:4222").is_ok());
+        assert!(validate_nats_server("tcp://nats:4222").is_err());
+        assert!(validate_nats_server("http://nats:4222").is_err());
+
         Jail::expect_with(|_jail| {
-            let opts = ClientOptions::builder().build();
-            assert!(opts.is_ok());
+            let opts = ClientOptions::builder().build().unwrap();
+            assert!(opts.tls_ca_cert_path.is_none());
+            assert!(!opts.tls_insecure);
             Ok(())
         });
 
@@ -1354,61 +1360,28 @@ mod tests {
             jail.set_env(env_nats::auth::NATS_AUTH_USERNAME, "user");
             jail.set_env(env_nats::auth::NATS_AUTH_PASSWORD, "pass");
 
-            let opts = ClientOptions::builder().build();
-            assert!(opts.is_ok());
-            let opts = opts.unwrap();
-
+            let opts = ClientOptions::builder().build().unwrap();
             assert_eq!(opts.server, "nats://localhost:5222");
             assert_eq!(
                 opts.auth,
                 NatsAuth::UserPass("user".to_string(), "pass".to_string())
             );
 
-            Ok(())
-        });
-
-        Jail::expect_with(|jail| {
-            jail.set_env(env_nats::NATS_SERVER, "nats://localhost:5222");
-            jail.set_env(env_nats::auth::NATS_AUTH_USERNAME, "user");
-            jail.set_env(env_nats::auth::NATS_AUTH_PASSWORD, "pass");
-
-            let opts = ClientOptions::builder()
+            let overridden = ClientOptions::builder()
                 .server("nats://localhost:6222")
                 .auth(NatsAuth::Token("token".to_string()))
-                .build();
-            assert!(opts.is_ok());
-            let opts = opts.unwrap();
-
-            assert_eq!(opts.server, "nats://localhost:6222");
-            assert_eq!(opts.auth, NatsAuth::Token("token".to_string()));
-
+                .build()
+                .unwrap();
+            assert_eq!(overridden.server, "nats://localhost:6222");
+            assert_eq!(overridden.auth, NatsAuth::Token("token".to_string()));
             Ok(())
         });
-    }
 
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_client_options_tls_url_validation() {
-        // tls:// is accepted by the validator
-        assert!(validate_nats_server("tls://nats:4222").is_ok());
-        assert!(validate_nats_server("nats://nats:4222").is_ok());
-        assert!(validate_nats_server("tcp://nats:4222").is_err());
-        assert!(validate_nats_server("http://nats:4222").is_err());
-
-        // tls:// URL is preserved in options
         Jail::expect_with(|jail| {
             jail.set_env(env_nats::NATS_SERVER, "tls://nats:4222");
             let opts = ClientOptions::builder().build().unwrap();
             assert_eq!(opts.server, "tls://nats:4222");
-            Ok(())
-        });
-    }
 
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_client_options_tls_ca_from_env() {
-        Jail::expect_with(|jail| {
-            jail.set_env(env_nats::NATS_SERVER, "tls://nats:4222");
             jail.set_env(env_nats::tls::NATS_TLS_CA_CERT_PATH, "/etc/certs/ca.pem");
             let opts = ClientOptions::builder().build().unwrap();
             assert_eq!(
@@ -1416,70 +1389,7 @@ mod tests {
                 Some(PathBuf::from("/etc/certs/ca.pem"))
             );
             assert!(!opts.tls_insecure);
-            Ok(())
-        });
-    }
 
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_client_options_tls_insecure_from_env() {
-        Jail::expect_with(|jail| {
-            jail.set_env(env_nats::NATS_SERVER, "tls://nats:4222");
-            jail.set_env(env_nats::tls::NATS_TLS_INSECURE, "1");
-            let opts = ClientOptions::builder().build().unwrap();
-            assert!(opts.tls_insecure);
-            assert!(opts.tls_ca_cert_path.is_none());
-            Ok(())
-        });
-    }
-
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_client_options_no_tls_by_default() {
-        Jail::expect_with(|_jail| {
-            let opts = ClientOptions::builder().build().unwrap();
-            assert!(opts.tls_ca_cert_path.is_none());
-            assert!(!opts.tls_insecure);
-            Ok(())
-        });
-    }
-
-    #[tokio::test]
-    async fn test_connect_rejects_custom_tls_with_nats_url() {
-        // Client is not Debug, so match rather than use unwrap_err/expect_err.
-        fn assert_scheme_error(result: Result<Client>, case: &str) {
-            match result {
-                Ok(_) => panic!("{case}: expected an error, got a connection"),
-                Err(e) => assert!(
-                    e.to_string().contains("tls://"),
-                    "{case}: unexpected error: {e}"
-                ),
-            }
-        }
-
-        // CA cert set but server is nats:// (not tls://) → rejected before connecting.
-        let opts = ClientOptions::builder()
-            .server("nats://localhost:4222".to_string())
-            .tls_ca_cert_path(Some(PathBuf::from("/etc/certs/ca.pem")))
-            .build()
-            .unwrap();
-        assert_scheme_error(opts.connect().await, "nats:// + CA cert");
-
-        // Insecure mode set but server is nats:// → also rejected.
-        let opts = ClientOptions::builder()
-            .server("nats://localhost:4222".to_string())
-            .tls_insecure(true)
-            .build()
-            .unwrap();
-        assert_scheme_error(opts.connect().await, "nats:// + insecure");
-    }
-
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn test_nats_mtls_client_cert_from_env() {
-        Jail::expect_with(|jail| {
-            jail.set_env(env_nats::NATS_SERVER, "tls://localhost:4222");
-            jail.set_env(env_nats::tls::NATS_TLS_CA_CERT_PATH, "/etc/certs/ca.pem");
             jail.set_env(
                 env_nats::tls::NATS_TLS_CLIENT_CERT_PATH,
                 "/etc/certs/client.pem",
@@ -1499,42 +1409,67 @@ mod tests {
             );
             Ok(())
         });
+
+        Jail::expect_with(|jail| {
+            jail.set_env(env_nats::NATS_SERVER, "tls://nats:4222");
+            jail.set_env(env_nats::tls::NATS_TLS_INSECURE, "1");
+            let opts = ClientOptions::builder().build().unwrap();
+            assert!(opts.tls_insecure);
+            assert!(opts.tls_ca_cert_path.is_none());
+            Ok(())
+        });
     }
 
     #[tokio::test]
-    async fn test_nats_mtls_client_cert_requires_ca() {
-        // Client cert/key set, tls:// URL, but no CA and not insecure → rejected.
+    async fn test_connect_rejects_invalid_tls_combinations() {
+        // Client is not Debug, so match rather than use unwrap_err/expect_err.
+        fn assert_connect_error(result: Result<Client>, case: &str, needle: &str) {
+            match result {
+                Ok(_) => panic!("{case}: expected an error, got a connection"),
+                Err(e) => assert!(
+                    e.to_string().contains(needle),
+                    "{case}: unexpected error: {e}"
+                ),
+            }
+        }
+
+        // CA cert set with nats:// (not tls://) -> rejected before connecting.
+        let opts = ClientOptions::builder()
+            .server("nats://localhost:4222".to_string())
+            .tls_ca_cert_path(Some(PathBuf::from("/etc/certs/ca.pem")))
+            .build()
+            .unwrap();
+        assert_connect_error(opts.connect().await, "nats:// + CA cert", "tls://");
+
+        // Insecure mode set with nats:// -> also rejected.
+        let opts = ClientOptions::builder()
+            .server("nats://localhost:4222".to_string())
+            .tls_insecure(true)
+            .build()
+            .unwrap();
+        assert_connect_error(opts.connect().await, "nats:// + insecure", "tls://");
+
+        // Client cert/key set on tls:// without CA and not insecure -> rejected.
         let opts = ClientOptions::builder()
             .server("tls://localhost:4222".to_string())
             .tls_client_cert_path(Some(PathBuf::from("/tmp/client.pem")))
             .tls_client_key_path(Some(PathBuf::from("/tmp/client-key.pem")))
             .build()
             .unwrap();
-        match opts.connect().await {
-            Err(e) => assert!(
-                e.to_string().contains("requires"),
-                "expected CA-requirement error, got: {e}"
-            ),
-            Ok(_) => panic!("expected error when client cert set without CA"),
-        }
-    }
+        assert_connect_error(opts.connect().await, "mTLS without CA", "requires");
 
-    #[tokio::test]
-    async fn test_nats_mtls_partial_client_identity_errors() {
-        // Client cert without key → rejected before connecting.
+        // Client cert without key -> rejected before connecting.
         let opts = ClientOptions::builder()
             .server("tls://localhost:4222".to_string())
             .tls_ca_cert_path(Some(PathBuf::from("/tmp/ca.pem")))
             .tls_client_cert_path(Some(PathBuf::from("/tmp/client.pem")))
             .build()
             .unwrap();
-        match opts.connect().await {
-            Err(e) => assert!(
-                e.to_string().contains("must be set together"),
-                "expected both-or-neither error, got: {e}"
-            ),
-            Ok(_) => panic!("expected error when client cert set without key"),
-        }
+        assert_connect_error(
+            opts.connect().await,
+            "partial client identity",
+            "must be set together",
+        );
     }
 
     // Integration test for object store data operations using bincode

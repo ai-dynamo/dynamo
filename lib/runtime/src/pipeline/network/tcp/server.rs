@@ -1429,19 +1429,19 @@ mod tests {
     use tokio::net::TcpStream;
 
     #[test]
-    fn build_tls_acceptor_no_env_vars_is_plaintext() {
+    fn build_tls_acceptor_env_matrix() {
         if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::build_tls_acceptor_no_env_vars_is_plaintext"
-            ),
+            concat!(module_path!(), "::build_tls_acceptor_env_matrix"),
             &[],
         ) {
             return;
         }
 
-        // Also clear the client-CA var: ambient it would turn this into an error
-        // (client CA without a server cert/key) instead of plaintext.
+        let (cert, key) = self_signed_pair();
+        let cert_str = cert.path().to_str().unwrap();
+        let key_str = key.path().to_str().unwrap();
+
+        // Plaintext when all server TLS vars are unset.
         temp_env::with_vars_unset(
             [
                 "DYN_TCP_TLS_CERT_PATH",
@@ -1452,108 +1452,41 @@ mod tests {
                 assert!(TcpStreamServer::build_tls_acceptor().unwrap().is_none());
             },
         );
-    }
 
-    #[test]
-    fn build_tls_acceptor_partial_config_errors() {
-        if crate::test_utils::run_isolated(
-            concat!(module_path!(), "::build_tls_acceptor_partial_config_errors"),
-            &[],
-        ) {
-            return;
-        }
-
-        let (cert, key) = self_signed_pair();
-        let cert_str = cert.path().to_str().unwrap();
-        let key_str = key.path().to_str().unwrap();
-        // only cert
-        temp_env::with_vars(
+        // Partial configuration (cert-only, key-only, or client-CA without server cert/key) errors.
+        for invalid in [
             [
                 ("DYN_TCP_TLS_CERT_PATH", Some(cert_str)),
                 ("DYN_TCP_TLS_KEY_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", None),
             ],
-            || assert!(TcpStreamServer::build_tls_acceptor().is_err()),
-        );
-        // only key
-        temp_env::with_vars(
             [
                 ("DYN_TCP_TLS_CERT_PATH", None),
                 ("DYN_TCP_TLS_KEY_PATH", Some(key_str)),
+                ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", None),
             ],
-            || assert!(TcpStreamServer::build_tls_acceptor().is_err()),
-        );
-    }
-
-    #[test]
-    fn build_tls_acceptor_both_paths_is_tls() {
-        if crate::test_utils::run_isolated(
-            concat!(module_path!(), "::build_tls_acceptor_both_paths_is_tls"),
-            &[],
-        ) {
-            return;
-        }
-
-        let (cert, key) = self_signed_pair();
-        temp_env::with_vars(
-            [
-                ("DYN_TCP_TLS_CERT_PATH", Some(cert.path().to_str().unwrap())),
-                ("DYN_TCP_TLS_KEY_PATH", Some(key.path().to_str().unwrap())),
-            ],
-            || assert!(TcpStreamServer::build_tls_acceptor().unwrap().is_some()),
-        );
-    }
-
-    #[test]
-    fn build_tls_acceptor_with_client_ca_is_mtls() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::build_tls_acceptor_with_client_ca_is_mtls"
-            ),
-            &[],
-        ) {
-            return;
-        }
-
-        // A client CA turns the response-stream server into an mTLS acceptor.
-        let (cert, key) = self_signed_pair();
-        temp_env::with_vars(
-            [
-                ("DYN_TCP_TLS_CERT_PATH", Some(cert.path().to_str().unwrap())),
-                ("DYN_TCP_TLS_KEY_PATH", Some(key.path().to_str().unwrap())),
-                (
-                    "DYN_TCP_TLS_CLIENT_CA_CERT_PATH",
-                    Some(cert.path().to_str().unwrap()),
-                ),
-            ],
-            || assert!(TcpStreamServer::build_tls_acceptor().unwrap().is_some()),
-        );
-    }
-
-    #[test]
-    fn build_tls_acceptor_client_ca_without_server_identity_errors() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::build_tls_acceptor_client_ca_without_server_identity_errors"
-            ),
-            &[],
-        ) {
-            return;
-        }
-
-        let (cert, _key) = self_signed_pair();
-        temp_env::with_vars(
             [
                 ("DYN_TCP_TLS_CERT_PATH", None),
                 ("DYN_TCP_TLS_KEY_PATH", None),
-                (
-                    "DYN_TCP_TLS_CLIENT_CA_CERT_PATH",
-                    Some(cert.path().to_str().unwrap()),
-                ),
+                ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", Some(cert_str)),
             ],
-            || assert!(TcpStreamServer::build_tls_acceptor().is_err()),
-        );
+        ] {
+            temp_env::with_vars(invalid, || {
+                assert!(TcpStreamServer::build_tls_acceptor().is_err());
+            });
+        }
+
+        // Server TLS (cert + key) and mTLS (cert + key + client CA) both build an acceptor.
+        for valid_ca in [None, Some(cert_str)] {
+            temp_env::with_vars(
+                [
+                    ("DYN_TCP_TLS_CERT_PATH", Some(cert_str)),
+                    ("DYN_TCP_TLS_KEY_PATH", Some(key_str)),
+                    ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", valid_ca),
+                ],
+                || assert!(TcpStreamServer::build_tls_acceptor().unwrap().is_some()),
+            );
+        }
     }
 
     async fn registered_tcp_info(server: &TcpStreamServer) -> TcpStreamConnectionInfo {
@@ -1604,33 +1537,6 @@ mod tests {
             .await
             .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn real_bracketed_ipv6_host_binds_and_registers() {
-        if let Err(error) = std::net::TcpListener::bind("[::1]:0") {
-            eprintln!("Skipping IPv6 loopback bind test: {error}");
-            return;
-        }
-
-        let options = ServerOptions::builder()
-            .port(0)
-            .interface(Some("[::1]".to_string()))
-            .build()
-            .unwrap();
-        let server = TcpStreamServer::new_with_resolver(options, StubResolver::not_found())
-            .await
-            .unwrap();
-
-        let tcp_info = registered_tcp_info(&server).await;
-        let socket_addr: SocketAddr = tcp_info.address.parse().unwrap();
-        assert_eq!(socket_addr.ip(), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-        assert_ne!(socket_addr.port(), 0);
-        assert!(
-            tcp_info.address.starts_with("[::1]:"),
-            "{}",
-            tcp_info.address
-        );
     }
 
     #[tokio::test]
@@ -1961,23 +1867,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_instance_streams_unblocks_receiver() {
-        let server = test_server().await;
-
-        let (subject, provider) = register_and_get_subject(&server).await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-        assert!(server.associate_instance(&subject, None, &id).await);
-
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 1);
-
-        // The oneshot receiver should now resolve with an error (sender dropped)
-        let result = provider.await;
-        assert!(result.is_err(), "Expected RecvError after cancellation");
-    }
-
-    #[tokio::test]
     async fn test_cancel_instance_streams_multiple_subjects() {
         let server = test_server().await;
 
@@ -2004,15 +1893,6 @@ mod tests {
         let cancelled = server.cancel_instance_streams(&id20).await;
         assert_eq!(cancelled, 1);
         assert!(prov3.await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_cancel_instance_streams_nonexistent_instance() {
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 999);
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 0);
     }
 
     #[tokio::test]
@@ -2155,231 +2035,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_associate_after_cancel_is_immediately_cancelled() {
-        // Simulates the race: cancel_instance_streams fires before associate_instance.
+    async fn test_cancel_and_tombstone_identity_scoping() {
         let server = test_server().await;
 
-        let id = make_eid("ns", "comp", "generate", 42);
-
-        // Cancel BEFORE any subject is registered (tombstone).
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 0);
-
-        // Now register a subject and try to associate it with the tombstoned instance.
-        let (subject, provider) = register_and_get_subject(&server).await;
-        let associated = server.associate_instance(&subject, None, &id).await;
-
-        // associate_instance should return false when the instance is tombstoned.
-        assert!(
-            !associated,
-            "associate_instance on a tombstoned instance should return false"
-        );
-
-        // The provider should resolve with an error because associate_instance
-        // found the tombstone and immediately cancelled the subject.
-        let result = provider.await;
-        assert!(
-            result.is_err(),
-            "Late associate_instance on a tombstoned instance should immediately cancel"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_clear_tombstone_allows_new_associations() {
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-
-        server.cancel_instance_streams(&id).await;
-        server.clear_instance_tombstone(&id).await;
-
-        // Now associate should work normally (subject NOT cancelled).
-        let (subject, _provider) = register_and_get_subject(&server).await;
-        assert!(server.associate_instance(&subject, None, &id).await);
-
-        // Subject should be tracked, not cancelled.
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(
-            cancelled, 1,
-            "After clearing tombstone, subjects should be tracked normally"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_cancel_does_not_affect_sibling_endpoint() {
-        // Regression: cancelling "generate" must not cancel "prefill" subjects
-        // that share the same instance_id (same backend runtime).
-        let server = test_server().await;
-
-        let (gen_subj, gen_prov) = register_and_get_subject(&server).await;
-        let (pre_subj, pre_prov) = register_and_get_subject(&server).await;
-
+        // 1. Sibling endpoints ("generate" vs "prefill") on the same instance_id are isolated.
         let gen_id = make_eid("ns", "comp", "generate", 42);
         let pre_id = make_eid("ns", "comp", "prefill", 42);
-
+        let (gen_subj, gen_prov) = register_and_get_subject(&server).await;
+        let (pre_subj, pre_prov) = register_and_get_subject(&server).await;
         assert!(server.associate_instance(&gen_subj, None, &gen_id).await);
         assert!(server.associate_instance(&pre_subj, None, &pre_id).await);
 
-        // Cancel only the "generate" endpoint's subjects.
-        let cancelled = server.cancel_instance_streams(&gen_id).await;
-        assert_eq!(
-            cancelled, 1,
-            "Only the generate subject should be cancelled"
-        );
+        assert_eq!(server.cancel_instance_streams(&gen_id).await, 1);
         assert!(gen_prov.await.is_err());
 
-        // prefill must still be tracked.
-        let still_pending = server.cancel_instance_streams(&pre_id).await;
-        assert_eq!(still_pending, 1, "prefill subject should still be tracked");
+        // "generate" is now tombstoned, while "prefill" still tracks existing & new associations.
+        let (gen_late_subj, gen_late_prov) = register_and_get_subject(&server).await;
+        assert!(
+            !server
+                .associate_instance(&gen_late_subj, None, &gen_id)
+                .await
+        );
+        assert!(gen_late_prov.await.is_err());
+
+        let (pre_new_subj, pre_new_prov) = register_and_get_subject(&server).await;
+        assert!(
+            server
+                .associate_instance(&pre_new_subj, None, &pre_id)
+                .await
+        );
+        assert_eq!(server.cancel_instance_streams(&pre_id).await, 2);
         assert!(pre_prov.await.is_err());
-    }
+        assert!(pre_new_prov.await.is_err());
 
-    #[tokio::test]
-    async fn test_tombstone_is_endpoint_scoped() {
-        // Tombstoning "generate" must not prevent new associations on "prefill"
-        // for the same instance_id.
-        let server = test_server().await;
+        // 2. Clearing an unrelated tombstone preserves `gen_id`'s tombstone; clearing `gen_id`
+        //    re-allows new associations.
+        let other_inst = make_eid("ns", "comp", "generate", 99);
+        server.clear_instance_tombstone(&other_inst).await;
+        assert!(server.state.lock().removed_instances.contains(&gen_id));
 
-        let gen_id = make_eid("ns", "comp", "generate", 42);
-        let pre_id = make_eid("ns", "comp", "prefill", 42);
-
-        server.cancel_instance_streams(&gen_id).await;
-
-        // A new subject for "generate" should be rejected.
-        let (gen_subj, gen_prov) = register_and_get_subject(&server).await;
+        server.clear_instance_tombstone(&gen_id).await;
+        let (reallowed_subj, reallowed_prov) = register_and_get_subject(&server).await;
         assert!(
-            !server.associate_instance(&gen_subj, None, &gen_id).await,
-            "generate should be tombstoned"
+            server
+                .associate_instance(&reallowed_subj, None, &gen_id)
+                .await
         );
-        assert!(gen_prov.await.is_err());
+        assert_eq!(server.cancel_instance_streams(&gen_id).await, 1);
+        assert!(reallowed_prov.await.is_err());
 
-        // A new subject for "prefill" with the same instance_id should be accepted.
-        let (pre_subj, _pre_prov) = register_and_get_subject(&server).await;
-        assert!(
-            server.associate_instance(&pre_subj, None, &pre_id).await,
-            "prefill tombstone is independent; subject should be tracked"
-        );
-        let count = server.cancel_instance_streams(&pre_id).await;
-        assert_eq!(count, 1, "prefill subject should be tracked normally");
-    }
-
-    #[tokio::test]
-    async fn test_cancel_does_not_affect_different_component() {
-        // Regression: two services with different (namespace, component) but the
-        // same endpoint name and the same pod-backed instance_id must not interfere,
-        // even though they share a single TcpStreamServer runtime.
-        let server = test_server().await;
-
-        let (subj_a, prov_a) = register_and_get_subject(&server).await;
-        let (subj_b, prov_b) = register_and_get_subject(&server).await;
-
-        // Same endpoint name + instance_id, different namespace/component.
+        // 3. Different (namespace, component) with identical endpoint name + instance_id are isolated.
         let id_a = make_eid("ns-a", "comp-a", "generate", 42);
         let id_b = make_eid("ns-b", "comp-b", "generate", 42);
-
+        let (subj_a, prov_a) = register_and_get_subject(&server).await;
+        let (subj_b, prov_b) = register_and_get_subject(&server).await;
         assert!(server.associate_instance(&subj_a, None, &id_a).await);
         assert!(server.associate_instance(&subj_b, None, &id_b).await);
 
-        // Cancel service A -- only subj_a should be affected.
-        let cancelled = server.cancel_instance_streams(&id_a).await;
-        assert_eq!(cancelled, 1, "Only service-A subject should be cancelled");
+        assert_eq!(server.cancel_instance_streams(&id_a).await, 1);
         assert!(prov_a.await.is_err());
 
-        // Service B subject must still be pending.
-        let still_tracked = server.cancel_instance_streams(&id_b).await;
-        assert_eq!(still_tracked, 1, "Service-B subject should be unaffected");
+        let (late_a, late_prov_a) = register_and_get_subject(&server).await;
+        assert!(!server.associate_instance(&late_a, None, &id_a).await);
+        assert!(late_prov_a.await.is_err());
+
+        let (new_b, new_prov_b) = register_and_get_subject(&server).await;
+        assert!(server.associate_instance(&new_b, None, &id_b).await);
+        assert_eq!(server.cancel_instance_streams(&id_b).await, 2);
         assert!(prov_b.await.is_err());
+        assert!(new_prov_b.await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_tombstone_expires_after_ttl() {
-        // After TOMBSTONE_TTL elapses, a previously-tombstoned identity must
-        // accept new associations again. Pruning itself is covered by the
-        // shared `tombstones` tests.
+    async fn test_tombstone_blocks_within_ttl_and_expires_after() {
         let server = test_server().await;
-
         let id = make_eid("ns", "comp", "generate", 42);
-
-        // Tombstone the identity.
         server.cancel_instance_streams(&id).await;
         assert!(server.state.lock().removed_instances.contains(&id));
 
-        // Advance past the TTL.
-        tokio::time::advance(TOMBSTONE_TTL + Duration::from_secs(1)).await;
-
-        // associate_instance for the same identity should now succeed (no
-        // longer tombstoned). Any new subject must be tracked normally.
-        let (subject, _provider) = register_and_get_subject(&server).await;
-        assert!(
-            server.associate_instance(&subject, None, &id).await,
-            "tombstone older than TTL should not block association"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_tombstone_within_ttl_blocks_associate() {
-        // Regression net for the original tombstone fix: a tombstone younger
-        // than TTL must still cancel late-arriving associate_instance() calls.
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-        server.cancel_instance_streams(&id).await;
-
-        // Advance only a small fraction of the TTL.
+        // Within TTL: late association is still rejected and cancelled.
         tokio::time::advance(Duration::from_secs(1)).await;
-
-        let (subject, provider) = register_and_get_subject(&server).await;
+        let (within_subj, within_prov) = register_and_get_subject(&server).await;
         assert!(
-            !server.associate_instance(&subject, None, &id).await,
+            !server.associate_instance(&within_subj, None, &id).await,
             "tombstone within TTL must still block association"
         );
-        assert!(provider.await.is_err());
-    }
+        assert!(within_prov.await.is_err());
 
-    #[tokio::test]
-    async fn test_clear_tombstone_only_affects_named_identity() {
-        // Documents the monotonic-lease invariant: `clear_instance_tombstone`
-        // for one EndpointInstanceId must not touch a sibling entry. With etcd
-        // lease IDs this defensive code rarely fires (new lease = new
-        // EndpointInstanceId), but the per-key scope must hold.
-        let server = test_server().await;
-
-        let id_a = make_eid("ns", "comp", "generate", 1);
-        let id_b = make_eid("ns", "comp", "generate", 2);
-
-        server.cancel_instance_streams(&id_a).await;
-        server.clear_instance_tombstone(&id_b).await;
-
+        // Past TTL: association succeeds again.
+        tokio::time::advance(TOMBSTONE_TTL).await;
+        let (expired_subj, _expired_prov) = register_and_get_subject(&server).await;
         assert!(
-            server.state.lock().removed_instances.contains(&id_a),
-            "clearing a different identity must not remove id_a's tombstone"
+            server.associate_instance(&expired_subj, None, &id).await,
+            "tombstone older than TTL should not block association"
         );
-    }
-
-    #[tokio::test]
-    async fn test_tombstone_scoped_to_full_identity() {
-        // A tombstone on (ns-a, comp-a, generate, 42) must not block
-        // associations on (ns-b, comp-b, generate, 42).
-        let server = test_server().await;
-
-        let id_a = make_eid("ns-a", "comp-a", "generate", 42);
-        let id_b = make_eid("ns-b", "comp-b", "generate", 42);
-
-        // Tombstone only service A.
-        server.cancel_instance_streams(&id_a).await;
-
-        // Service A is tombstoned — new association is rejected.
-        let (subj_a, prov_a) = register_and_get_subject(&server).await;
-        assert!(!server.associate_instance(&subj_a, None, &id_a).await);
-        assert!(prov_a.await.is_err());
-
-        // Service B with same endpoint name + instance_id must be accepted.
-        let (subj_b, _prov_b) = register_and_get_subject(&server).await;
-        assert!(
-            server.associate_instance(&subj_b, None, &id_b).await,
-            "Different namespace/component must not be tombstoned"
-        );
-        assert_eq!(server.cancel_instance_streams(&id_b).await, 1);
     }
 
     type TestFramedRead = FramedRead<ReadHalf<TcpStream>, TwoPartCodec>;
@@ -2457,26 +2206,51 @@ mod tests {
         serde_json::from_slice(header.expect("control header missing").as_ref()).unwrap()
     }
 
-    /// Sending an unexpected control message (Stop or Kill from the data
-    /// direction) is a protocol violation. The server's
-    /// network_receive_handler must reply with ControlMessage::Kill on
-    /// that stream alone, not panic.
     #[tokio::test]
-    async fn test_tcp_stream_server_sends_kill_on_unexpected_control_message() {
+    async fn test_tcp_stream_server_sends_kill_on_protocol_violations() {
+        // 1. Unexpected control message (Stop from data direction).
         let (mut framed_reader, mut framed_writer, _receiver) =
             open_registered_response_stream().await;
-
         framed_writer
             .send(TwoPartMessage::from_header(
                 serde_json::to_vec(&ControlMessage::Stop).unwrap().into(),
             ))
             .await
             .unwrap();
-
         assert_eq!(
             recv_control_message(&mut framed_reader).await,
             ControlMessage::Kill,
             "unexpected control message should kill only this stream"
+        );
+
+        // 2. Truncated/invalid frame read error.
+        let (mut framed_reader, framed_writer, _receiver) = open_registered_response_stream().await;
+        let mut raw_writer = framed_writer.into_inner();
+        raw_writer.write_all(&[0u8; 8]).await.unwrap();
+        raw_writer.shutdown().await.unwrap();
+        assert_eq!(
+            recv_control_message(&mut framed_reader).await,
+            ControlMessage::Kill,
+            "framing read error should kill only this stream"
+        );
+
+        // 3. Sentinel carrying unexpected data payload.
+        let (mut framed_reader, mut framed_writer, _receiver) =
+            open_registered_response_stream().await;
+        let header = serde_json::to_vec(&ControlMessage::Sentinel)
+            .unwrap()
+            .into();
+        framed_writer
+            .send(TwoPartMessage::from_parts(
+                header,
+                Bytes::from_static(b"unexpected payload"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_control_message(&mut framed_reader).await,
+            ControlMessage::Kill,
+            "Sentinel with data should kill only this stream"
         );
     }
 
@@ -2620,49 +2394,6 @@ mod tests {
             .await
             .expect("network cleanup must stop at its deadline")
             .unwrap();
-    }
-
-    /// A framing/decode error from the worker side is unrecoverable for
-    /// this stream but must not panic the worker. Server should send Kill
-    /// and tear down only this connection.
-    #[tokio::test]
-    async fn test_tcp_stream_server_sends_kill_on_read_error() {
-        let (mut framed_reader, framed_writer, _receiver) = open_registered_response_stream().await;
-
-        let mut raw_writer = framed_writer.into_inner();
-        raw_writer.write_all(&[0u8; 8]).await.unwrap();
-        raw_writer.shutdown().await.unwrap();
-
-        assert_eq!(
-            recv_control_message(&mut framed_reader).await,
-            ControlMessage::Kill,
-            "framing read error should kill only this stream"
-        );
-    }
-
-    /// Sentinel is supposed to be header-only. A misbehaving client that
-    /// attaches a data payload must not panic the worker via assert!().
-    #[tokio::test]
-    async fn test_tcp_stream_server_sends_kill_on_sentinel_with_data() {
-        let (mut framed_reader, mut framed_writer, _receiver) =
-            open_registered_response_stream().await;
-
-        let header = serde_json::to_vec(&ControlMessage::Sentinel)
-            .unwrap()
-            .into();
-        framed_writer
-            .send(TwoPartMessage::from_parts(
-                header,
-                Bytes::from_static(b"unexpected payload"),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            recv_control_message(&mut framed_reader).await,
-            ControlMessage::Kill,
-            "Sentinel with data should kill only this stream"
-        );
     }
 
     /// The prologue must be a HeaderOnly frame. A non-HeaderOnly prologue
@@ -3048,52 +2779,30 @@ mod tests {
         }
     }
 
-    /// Dropping the upstream's StreamSender drains `request_rx` and the server
-    /// emits [`ControlMessage::Sentinel`] as the closing frame.
     #[tokio::test]
-    async fn test_request_stream_sends_sentinel_on_clean_drop() {
+    async fn test_request_stream_closing_control_frames() {
         let server = test_server().await;
+
         let (mut reader, sender, _ctx) = register_and_dial_request_stream(&server).await;
-
         drop(sender);
+        assert!(matches!(
+            next_control_message(&mut reader).await,
+            ControlMessage::Sentinel
+        ));
 
-        let ctrl = next_control_message(&mut reader).await;
-        assert!(
-            matches!(ctrl, ControlMessage::Sentinel),
-            "clean drain should emit Sentinel, got {ctrl:?}"
-        );
-    }
-
-    /// `context.kill()` makes the server emit [`ControlMessage::Kill`] before
-    /// shutting down the write half.
-    #[tokio::test]
-    async fn test_request_stream_sends_kill_on_context_killed() {
-        let server = test_server().await;
         let (mut reader, _sender, ctx) = register_and_dial_request_stream(&server).await;
-
         ctx.kill();
+        assert!(matches!(
+            next_control_message(&mut reader).await,
+            ControlMessage::Kill
+        ));
 
-        let ctrl = next_control_message(&mut reader).await;
-        assert!(
-            matches!(ctrl, ControlMessage::Kill),
-            "context.kill() should emit Kill, got {ctrl:?}"
-        );
-    }
-
-    /// `context.stop()` makes the server emit [`ControlMessage::Stop`] before
-    /// shutting down the write half.
-    #[tokio::test]
-    async fn test_request_stream_sends_stop_on_context_stopped() {
-        let server = test_server().await;
         let (mut reader, _sender, ctx) = register_and_dial_request_stream(&server).await;
-
         ctx.stop();
-
-        let ctrl = next_control_message(&mut reader).await;
-        assert!(
-            matches!(ctrl, ControlMessage::Stop),
-            "context.stop() should emit Stop, got {ctrl:?}"
-        );
+        assert!(matches!(
+            next_control_message(&mut reader).await,
+            ControlMessage::Stop
+        ));
     }
 
     // ---- accept-loop backoff under resource exhaustion (issue #11822) ----

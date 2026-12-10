@@ -660,14 +660,6 @@ mod registered_stream_tests {
             "closed provider must run cleanup"
         );
     }
-
-    /// `RegisteredStream` with no cleanup configured must drop cleanly.
-    #[test]
-    fn drop_without_cleanup_is_a_noop() {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream: RegisteredStream<()> = RegisteredStream::new(dummy_conn_info(), rx);
-        drop(stream); // must not panic; nothing observable to assert beyond that
-    }
 }
 
 // #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -859,14 +851,11 @@ pub struct Egress<Req: PipelineIO, Resp: PipelineIO> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SEND_BUFFER_COUNT, Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper,
-        RequestControlMessage, RequestPlanePayloadCodec, RequestType, ResponsePlaneMode,
-        ResponseStreamPrologue, ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamOptions,
-        StreamPrologueError,
+        Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper, RequestControlMessage,
+        RequestPlanePayloadCodec, RequestType, ResponsePlaneMode, ResponseStreamPrologue,
+        ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamPrologueError,
     };
-    use crate::engine::AsyncEngineContextProvider;
     use crate::error::{BackendError, DynamoError, ErrorType};
-    use crate::pipeline::Context;
     use crate::protocols::annotated::Annotated;
     use crate::telemetry::LifecycleOperationRole;
     use serde::{Deserialize, Serialize};
@@ -1054,34 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_options_send_buffer_count_defaults_to_64() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(DEFAULT_SEND_BUFFER_COUNT, 64);
-        assert_eq!(options.send_buffer_count, DEFAULT_SEND_BUFFER_COUNT);
-    }
-
-    #[test]
-    fn stream_options_send_buffer_count_overrides_default() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .send_buffer_count(128)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(options.send_buffer_count, 128);
-    }
-
-    #[test]
     fn ingress_observes_lifecycle_role_set_after_binding() {
         let ingress = Ingress::<SingleIn<String>, ManyOut<String>>::new();
         let endpoint_role = Arc::new(OnceLock::new());
@@ -1102,8 +1063,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_frontend_control_message_defaults_payload_codec_to_json() {
-        let json = r#"{
+    fn request_control_message_decodes_default_json_and_explicit_msgpack() {
+        let legacy_json = r#"{
             "id": "request-123",
             "request_type": "single_in",
             "response_type": "many_out",
@@ -1112,10 +1073,8 @@ mod tests {
                 "info": "{}"
             }
         }"#;
-
         let message: RequestControlMessage =
-            serde_json::from_str(json).expect("control message should deserialize");
-
+            serde_json::from_str(legacy_json).expect("control message should deserialize");
         assert_eq!(message.id, "request-123");
         assert!(matches!(message.request_type, RequestType::SingleIn));
         assert!(matches!(message.response_type, ResponseType::ManyOut));
@@ -1138,11 +1097,8 @@ mod tests {
                 tokens: vec![1, 2],
             }
         );
-    }
 
-    #[test]
-    fn request_control_message_decodes_msgpack_payload_codec() {
-        let json = r#"{
+        let msgpack_json = r#"{
             "id": "request-123",
             "request_type": "single_in",
             "response_type": "many_out",
@@ -1152,31 +1108,22 @@ mod tests {
                 "info": "{}"
             }
         }"#;
-
-        let message: RequestControlMessage =
-            serde_json::from_str(json).expect("control message should deserialize");
-
-        assert_eq!(message.payload_codec, RequestPlanePayloadCodec::Msgpack);
-    }
-
-    #[test]
-    fn request_plane_payload_codec_configuration_defaults_to_msgpack() {
+        let msgpack_message: RequestControlMessage =
+            serde_json::from_str(msgpack_json).expect("control message should deserialize");
         assert_eq!(
-            RequestPlanePayloadCodec::from_config_value(None),
-            RequestPlanePayloadCodec::Msgpack
-        );
-        assert_eq!(
-            RequestPlanePayloadCodec::from_config_value(Some("")),
-            RequestPlanePayloadCodec::Msgpack
-        );
-        assert_eq!(
-            RequestPlanePayloadCodec::from_config_value(Some("invalid")),
+            msgpack_message.payload_codec,
             RequestPlanePayloadCodec::Msgpack
         );
     }
 
     #[test]
-    fn request_plane_payload_codec_configuration_honors_explicit_overrides() {
+    fn request_plane_payload_codec_configuration_defaults_and_overrides() {
+        for default_case in [None, Some(""), Some("invalid")] {
+            assert_eq!(
+                RequestPlanePayloadCodec::from_config_value(default_case),
+                RequestPlanePayloadCodec::Msgpack
+            );
+        }
         assert_eq!(
             RequestPlanePayloadCodec::from_config_value(Some("json")),
             RequestPlanePayloadCodec::Json

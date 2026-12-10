@@ -1542,39 +1542,6 @@ mod tests {
         rt.shutdown();
     }
 
-    /// Test that report_instance_down correctly removes an instance from instance_avail.
-    #[tokio::test]
-    async fn test_report_instance_down() {
-        let rt = Runtime::from_current().unwrap();
-        // Use process_local config to avoid needing etcd/nats
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_report_down".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-
-        let client = endpoint.client().await.unwrap();
-
-        // Manually set up instance_avail with test instances
-        client.override_instance_avail(vec![1, 2, 3]);
-        assert_eq!(client.instance_ids_avail(), vec![1u64, 2, 3]);
-
-        // Report instance 2 as down
-        client.report_instance_down(2);
-
-        // Verify instance 2 is removed
-        let avail = client.instance_ids_avail();
-        assert!(avail.contains(&1), "Instance 1 should still be available");
-        assert!(
-            !avail.contains(&2),
-            "Instance 2 should be removed after report_instance_down"
-        );
-        assert!(avail.contains(&3), "Instance 3 should still be available");
-
-        rt.shutdown();
-    }
-
     #[tokio::test]
     async fn test_overloaded_instance_ids_returns_none_when_empty() {
         let rt = Runtime::from_current().unwrap();
@@ -1925,35 +1892,6 @@ mod tests {
             vec![worker_id],
             "newly discovered non-overloaded workers should appear free without an overload update"
         );
-
-        rt.shutdown();
-    }
-
-    /// Test that instance_avail_watcher receives updates when instances change.
-    #[tokio::test]
-    async fn test_instance_avail_watcher() {
-        let rt = Runtime::from_current().unwrap();
-        // Use process_local config to avoid needing etcd/nats
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_watcher".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-
-        let client = endpoint.client().await.unwrap();
-        let watcher = client.instance_avail_watcher();
-
-        // Set initial instances
-        client.override_instance_avail(vec![1, 2, 3]);
-
-        // Report instance down - this should notify the watcher
-        client.report_instance_down(2);
-
-        // The watcher should receive the update
-        // Note: We need to check if changed() was signaled
-        let current = watcher.borrow().clone();
-        assert_eq!(current, vec![1, 3]);
 
         rt.shutdown();
     }

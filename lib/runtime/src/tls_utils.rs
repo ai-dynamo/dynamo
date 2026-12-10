@@ -608,40 +608,25 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn server_config_roundtrip() {
-        let (cert, key) = test_certs::self_signed_pair();
-        server_tls_config(cert.path(), key.path(), None).unwrap();
-    }
-
-    #[test]
-    fn server_config_with_mtls() {
-        // A client CA turns on client-certificate verification (mTLS).
-        let (cert, key) = test_certs::self_signed_pair();
-        server_tls_config(cert.path(), key.path(), Some(cert.path())).unwrap();
-    }
-
-    #[test]
-    fn server_config_mtls_empty_client_ca_errors() {
+    fn server_tls_config_variants() {
         let (cert, key) = test_certs::self_signed_pair();
         let empty = NamedTempFile::new().unwrap();
+        let missing = std::path::Path::new("/nonexistent/x.pem");
+
+        server_tls_config(cert.path(), key.path(), None).unwrap();
+        server_tls_config(cert.path(), key.path(), Some(cert.path())).unwrap();
         assert!(
             server_tls_config(cert.path(), key.path(), Some(empty.path()))
                 .unwrap_err()
                 .to_string()
                 .contains("client CA certificate store is empty")
         );
-    }
-
-    #[test]
-    fn server_config_bad_paths() {
-        let missing = std::path::Path::new("/nonexistent/x.pem");
         assert!(
             server_tls_config(missing, missing, None)
                 .unwrap_err()
                 .to_string()
                 .contains("reading cert")
         );
-        let (cert, _) = test_certs::self_signed_pair();
         assert!(
             server_tls_config(cert.path(), missing, None)
                 .unwrap_err()
@@ -671,6 +656,18 @@ mod tests {
         assert_ne!(
             before, after,
             "resolver should serve the rotated certificate after the contents change"
+        );
+
+        // Simulate a partial write mid-rotation; previous identity stays active.
+        std::fs::write(cert_file.path(), b"not a valid pem").unwrap();
+        assert!(
+            resolver.reload_now().is_err(),
+            "a corrupt reload should surface an error to the caller"
+        );
+        assert_eq!(
+            after,
+            resolver.resolve_key().cert[0],
+            "a failed reload must keep serving the previously loaded certificate"
         );
     }
 
@@ -718,45 +715,12 @@ mod tests {
     }
 
     #[test]
-    fn certified_key_keeps_previous_on_corrupt_reload() {
-        let (c1, k1) = test_certs::self_signed_pem();
-        let cert_file = NamedTempFile::new().unwrap();
-        let key_file = NamedTempFile::new().unwrap();
-        std::fs::write(cert_file.path(), &c1).unwrap();
-        std::fs::write(key_file.path(), &k1).unwrap();
-        let resolver = ReloadingCertifiedKey::new(cert_file.path(), key_file.path()).unwrap();
-        let before = resolver.resolve_key().cert[0].clone();
-
-        // Simulate a partial write mid-rotation.
-        std::fs::write(cert_file.path(), b"not a valid pem").unwrap();
-        let reload_result = resolver.reload_now();
-
-        assert!(
-            reload_result.is_err(),
-            "a corrupt reload should surface an error to the caller"
-        );
-        let after = resolver.resolve_key().cert[0].clone();
-        assert_eq!(
-            before, after,
-            "a failed reload must keep serving the previously loaded certificate"
-        );
-    }
-
-    #[test]
-    fn client_config_insecure() {
-        client_tls_config(None, true, None, None).unwrap();
-    }
-
-    #[test]
-    fn client_config_with_ca() {
-        let (cert, _) = test_certs::self_signed_pair();
-        client_tls_config(Some(cert.path()), false, None, None).unwrap();
-    }
-
-    #[test]
-    fn client_config_with_mtls() {
-        // A client cert/key pair is presented as the client identity (mTLS).
+    fn client_tls_config_variants() {
         let (cert, key) = test_certs::self_signed_pair();
+        let empty = NamedTempFile::new().unwrap();
+
+        client_tls_config(None, true, None, None).unwrap();
+        client_tls_config(Some(cert.path()), false, None, None).unwrap();
         client_tls_config(
             Some(cert.path()),
             false,
@@ -764,35 +728,14 @@ mod tests {
             Some(key.path()),
         )
         .unwrap();
-    }
-
-    #[test]
-    fn client_config_mtls_insecure() {
-        // Client identity is also honored in insecure (no server verification) mode.
-        let (cert, key) = test_certs::self_signed_pair();
         client_tls_config(None, true, Some(cert.path()), Some(key.path())).unwrap();
-    }
-
-    #[test]
-    fn client_config_partial_mtls_errors() {
-        // Cert without key (or vice versa) is rejected.
-        let (cert, _) = test_certs::self_signed_pair();
         assert!(client_tls_config(Some(cert.path()), false, Some(cert.path()), None).is_err());
-    }
-
-    #[test]
-    fn client_config_empty_ca_errors() {
-        let empty = NamedTempFile::new().unwrap();
         assert!(
             client_tls_config(Some(empty.path()), false, None, None)
                 .unwrap_err()
                 .to_string()
                 .contains("CA certificate store is empty")
         );
-    }
-
-    #[test]
-    fn client_config_missing_ca_errors() {
         assert!(
             client_tls_config(
                 Some(std::path::Path::new("/nonexistent/ca.pem")),

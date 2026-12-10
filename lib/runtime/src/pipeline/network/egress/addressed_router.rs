@@ -1145,36 +1145,25 @@ mod rejection_detection_tests {
     use super::*;
 
     #[test]
-    fn overload_payload_maps_to_worker_overloaded() {
-        let err = detect_worker_rejection_response(b"Server overloaded: worker at capacity")
+    fn worker_rejection_ack_detection_and_scope() {
+        let overloaded = detect_worker_rejection_response(b"Server overloaded: worker at capacity")
             .expect("should detect overload");
-        assert_eq!(err.error_type(), ErrorType::WorkerOverloaded);
-    }
-
-    #[test]
-    fn unavailable_payload_maps_to_worker_unavailable() {
-        let err = detect_worker_rejection_response(b"Server unavailable: unknown endpoint x")
-            .expect("should detect unavailable");
-        assert_eq!(err.error_type(), ErrorType::WorkerUnavailable);
-    }
-
-    #[test]
-    fn empty_ack_is_not_overload() {
-        // The success-path ACK is empty; misreading it as overload breaks every request.
-        assert!(detect_worker_rejection_response(b"").is_none());
-        assert!(detect_worker_rejection_response(br#"{"data":"chunk"}"#).is_none());
-    }
-
-    #[test]
-    fn detected_overload_preserves_worker_scope() {
-        let err =
-            detect_worker_rejection_response(b"Server overloaded: test").expect("should detect");
-        let any_err: anyhow::Error = err.into();
+        assert_eq!(overloaded.error_type(), ErrorType::WorkerOverloaded);
+        let any_err: anyhow::Error = overloaded.into();
         assert!(crate::error::match_error_chain(
             any_err.as_ref(),
             &[ErrorType::WorkerOverloaded],
             &[]
         ));
+
+        let unavailable =
+            detect_worker_rejection_response(b"Server unavailable: unknown endpoint x")
+                .expect("should detect unavailable");
+        assert_eq!(unavailable.error_type(), ErrorType::WorkerUnavailable);
+
+        // The success-path ACK is empty; misreading it as overload breaks every request.
+        assert!(detect_worker_rejection_response(b"").is_none());
+        assert!(detect_worker_rejection_response(br#"{"data":"chunk"}"#).is_none());
     }
 }
 

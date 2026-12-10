@@ -574,122 +574,68 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn bidirectional_generate_bails_with_no_instances() {
+    async fn bidirectional_generate_rejects_empty_pool_and_unsupported_modes() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
-        let ns = drt.namespace("test_bidi_no_instances".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
+        let make_input = || -> ManyIn<u64> {
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))))
+        };
 
-        let router = PushRouter::<u64, TestResponse>::for_test(client, RouterMode::RoundRobin)
+        let empty_client = drt
+            .namespace("test_bidi_no_instances".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string())
+            .client()
             .await
             .unwrap();
-
-        let input: ManyIn<u64> =
-            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![
-                1u64, 2u64,
-            ]))));
-        let result = router.generate(input).await;
+        let empty_router =
+            PushRouter::<u64, TestResponse>::for_test(empty_client, RouterMode::RoundRobin)
+                .await
+                .unwrap();
         assert!(
-            result.is_err(),
+            empty_router.generate(make_input()).await.is_err(),
             "bidirectional generate must bail when no instances are registered"
         );
 
-        rt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn bidirectional_generate_bails_for_kv_router_mode() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
+        let component = drt
+            .namespace("test_bidi_unsupported_modes".to_string())
+            .unwrap()
+            .component("test_component".to_string())
             .unwrap();
-        let ns = drt.namespace("test_bidi_kv_mode".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-
-        let router = PushRouter::<u64, TestResponse>::from_client(client, RouterMode::KV)
-            .await
-            .unwrap();
-
-        let input: ManyIn<u64> =
-            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
-        let result = router.generate(input).await;
-        assert!(
-            result.is_err(),
-            "bidirectional generate must bail for RouterMode::KV"
-        );
-        let err_msg = format!("{:?}", result.unwrap_err());
-        assert!(
-            err_msg.contains("KV") || err_msg.contains("kv"),
-            "error should mention KV: got {err_msg}"
-        );
-
-        rt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn bidirectional_generate_bails_for_direct_router_mode() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_bidi_direct_mode".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-
-        let router = PushRouter::<u64, TestResponse>::from_client(client, RouterMode::Direct)
-            .await
-            .unwrap();
-
-        let input: ManyIn<u64> =
-            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
-        let result = router.generate(input).await;
-        assert!(
-            result.is_err(),
-            "bidirectional generate must bail for RouterMode::Direct"
-        );
-        let err_msg = format!("{:?}", result.unwrap_err());
-        assert!(
-            err_msg.contains("Direct") || err_msg.contains("direct"),
-            "error should mention Direct: got {err_msg}"
-        );
-
-        rt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn bidirectional_generate_rejects_unsupported_load_aware_modes() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_bidi_load_aware".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-
-        for mode in [RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted] {
-            let endpoint = component.endpoint("test_endpoint".to_string());
-            let client = endpoint.client().await.unwrap();
+        for (mode, expected_substr) in [
+            (RouterMode::KV, "KV"),
+            (RouterMode::Direct, "Direct"),
+            (
+                RouterMode::LeastLoaded,
+                "not yet supported for bidirectional dispatch",
+            ),
+            (
+                RouterMode::DeviceAwareWeighted,
+                "not yet supported for bidirectional dispatch",
+            ),
+        ] {
+            let client = component
+                .endpoint("test_endpoint".to_string())
+                .client()
+                .await
+                .unwrap();
             let router = PushRouter::<u64, TestResponse>::for_test(client, mode)
                 .await
                 .unwrap();
-
-            let input: ManyIn<u64> =
-                Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
-            let result = router.generate(input).await;
-            assert!(
-                result.is_err(),
-                "bidirectional generate must reject {mode:?} (not yet supported)"
+            let err_msg = format!(
+                "{:?}",
+                router
+                    .generate(make_input())
+                    .await
+                    .expect_err("bidirectional generate must reject unsupported mode")
             );
-            let err_msg = format!("{:?}", result.unwrap_err());
             assert!(
-                err_msg.contains("not yet supported for bidirectional dispatch"),
-                "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
+                err_msg.contains(expected_substr),
+                "mode {mode:?}: expected `{expected_substr}` in `{err_msg}`"
             );
         }
 

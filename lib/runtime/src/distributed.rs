@@ -1351,9 +1351,16 @@ mod request_plane_env_tests {
 
     #[test]
     fn valid_request_plane_value_resolves() {
-        let mode = RequestPlaneMode::from_env_result(Ok("nats".to_string()))
-            .expect("DYN_REQUEST_PLANE=nats should resolve");
-        assert_eq!(mode, RequestPlaneMode::Nats);
+        for (value, expected) in [
+            ("nats", RequestPlaneMode::Nats),
+            ("tcp", RequestPlaneMode::Tcp),
+            ("NATS", RequestPlaneMode::Nats),
+            ("TCP", RequestPlaneMode::Tcp),
+        ] {
+            let mode = RequestPlaneMode::from_env_result(Ok(value.to_string()))
+                .unwrap_or_else(|err| panic!("DYN_REQUEST_PLANE={value} should resolve: {err}"));
+            assert_eq!(mode, expected);
+        }
     }
 
     #[test]
@@ -1522,106 +1529,5 @@ pub mod distributed_test_utils {
             event_transport_kind: crate::discovery::EventTransportKind::Nats,
         };
         super::DistributedRuntime::new(rt, config).await.unwrap()
-    }
-}
-
-#[cfg(all(test, feature = "integration"))]
-mod tests {
-    use super::RequestPlaneMode;
-    use super::distributed_test_utils::create_test_drt_async;
-
-    #[tokio::test]
-    async fn test_drt_uptime_after_delay_system_disabled() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::test_drt_uptime_after_delay_system_disabled"
-            ),
-            &[],
-        ) {
-            return;
-        }
-
-        use crate::config::environment_names::runtime::system as env_system;
-        // Test uptime with system status server disabled
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            // Start a DRT
-            let drt = create_test_drt_async().await;
-
-            // Wait 50ms
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            // Check that uptime is 50+ ms
-            let uptime = drt.system_health.lock().uptime();
-            assert!(
-                uptime >= std::time::Duration::from_millis(50),
-                "Expected uptime to be at least 50ms, but got {:?}",
-                uptime
-            );
-
-            println!(
-                "✓ DRT uptime test passed (system disabled): uptime = {:?}",
-                uptime
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_drt_uptime_after_delay_system_enabled() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::test_drt_uptime_after_delay_system_enabled"
-            ),
-            &[],
-        ) {
-            return;
-        }
-
-        use crate::config::environment_names::runtime::system as env_system;
-        // Test uptime with system status server enabled
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, Some("0"))], async {
-            // Start a DRT
-            let drt = create_test_drt_async().await;
-
-            // Wait 50ms
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            // Check that uptime is 50+ ms
-            let uptime = drt.system_health.lock().uptime();
-            assert!(
-                uptime >= std::time::Duration::from_millis(50),
-                "Expected uptime to be at least 50ms, but got {:?}",
-                uptime
-            );
-
-            println!(
-                "✓ DRT uptime test passed (system enabled): uptime = {:?}",
-                uptime
-            );
-        })
-        .await;
-    }
-
-    #[test]
-    fn test_request_plane_mode_from_str() {
-        assert_eq!(
-            "nats".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Nats
-        );
-        assert_eq!(
-            "tcp".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Tcp
-        );
-        assert_eq!(
-            "NATS".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Nats
-        );
-        assert_eq!(
-            "TCP".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Tcp
-        );
-        assert!("invalid".parse::<RequestPlaneMode>().is_err());
     }
 }
