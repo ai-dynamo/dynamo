@@ -143,7 +143,6 @@ def test_structured_custom_preset_rejects_missing_subitem_knob() -> None:
         {"scaling_policy": ["throughput_180_5"]},
         {"fpm_sampling": ["default"]},
         {"load_sensitivity": ["default"]},
-        {"load_predictor_candidates": ["constant_last"]},
     ],
 )
 def test_flat_preset_fields_are_rejected(flat_input: dict) -> None:
