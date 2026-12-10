@@ -3,11 +3,12 @@
   "description": "Dynamo-MPC settings for each case: the keys the case adds to `config` of its `type: mpc` autoscaler, beside those that scripts/prepare_comparison.py sets. An empty mapping adds none and leaves the Match Config defaults. Each mapping was selected on its own case by goodput per GPU; docs/mpc.md describes the selection. The policy key dynamo_mpc_config of comparison.yaml names this file, and scripts/prepare_comparison.py merges a case's mapping into its Dynamo-MPC job.",
   "cases": {
     "A-HT-S01": {
-      "patience": 0.1,
+      "patience": 0.03,
       "burst_sigma": 4
     },
     "A-HT-S02": {
-      "patience": 3.0
+      "patience": 3.0,
+      "rho_scale": 0.7
     },
     "A-HT-S03": {
       "patience": 0.3
@@ -44,24 +45,26 @@
     },
     "A-HT-L01": {
       "rho_scale": 0.5,
-      "patience": 0.3
+      "patience": 0.03
     },
     "A-HT-L02": {
       "target_margin": 1.41,
+      "patience": 0.03
+    },
+    "A-HT-L03": {
       "patience": 0.3
     },
-    "A-HT-L03": {},
     "A-HT-L04": {
       "target_margin": 1.41,
       "patience": 0.3
     },
     "A-HT-L05": {
       "target_margin": 3.0,
-      "patience": 0.1
+      "patience": 0.03
     },
     "A-LC-S01": {
       "target_margin": 1.0,
-      "patience": 0.3,
+      "patience": 0.03,
       "burst_sigma": 4
     },
     "A-LC-S02": {
@@ -70,16 +73,17 @@
     },
     "A-LC-S03": {},
     "A-LC-S04": {
-      "patience": 0.3
+      "patience": 0.03
     },
     "A-LC-S05": {
       "burst_sigma": 4
     },
     "A-LC-S06": {
-      "burst_sigma": 4
+      "burst_sigma": 4,
+      "patience": 0.3
     },
     "A-LC-S07": {
-      "patience": 0.3,
+      "patience": 0.1,
       "rho_scale": 0.714
     },
     "A-LC-S08": {
@@ -92,19 +96,20 @@
     },
     "A-LC-S10": {
       "rho_scale": 1.96,
-      "scale_up": false
+      "scale_up": false,
+      "patience": 0.1
     },
     "A-LC-L01": {
       "target_margin": 1.0,
-      "patience": 0.3,
+      "patience": 0.03,
       "burst_sigma": 4
     },
     "A-LC-L02": {
-      "rho_scale": 0.7
+      "rho_scale": 0.5
     },
     "A-LC-L03": {
       "target_margin": 1.0,
-      "patience": 0.3,
+      "patience": 0.1,
       "poll_interval_s": 15
     },
     "A-LC-L04": {
@@ -116,11 +121,11 @@
       "scale_down": false
     },
     "D-HT-S01": {
-      "patience": 0.3,
+      "patience": 0.1,
       "burst_sigma": 4
     },
     "D-HT-S02": {
-      "patience": 0.3,
+      "patience": 0.03,
       "rho_scale": 1.4
     },
     "D-HT-S03": {
@@ -146,8 +151,8 @@
       "scale_down": false
     },
     "D-HT-S08": {
-      "rho_scale": 7.0,
-      "patience": 0.1
+      "scale_up": false,
+      "scale_down": false
     },
     "D-HT-S09": {
       "rho_scale": 7.0,
@@ -172,12 +177,12 @@
       "patience": 0.1
     },
     "D-HT-L05": {
-      "patience": 0.3,
+      "patience": 0.1,
       "target_margin": 1.25
     },
     "D-LC-S01": {
       "target_margin": 1.0,
-      "patience": 0.1,
+      "patience": 0.03,
       "burst_sigma": 4
     },
     "D-LC-S02": {
@@ -188,7 +193,7 @@
       "rho_scale": 1.4
     },
     "D-LC-S04": {
-      "patience": 0.1
+      "patience": 0.03
     },
     "D-LC-S05": {
       "poll_interval_s": 15,
@@ -204,7 +209,7 @@
     },
     "D-LC-S08": {
       "rho_scale": 7.0,
-      "patience": 0.1
+      "patience": 0.01
     },
     "D-LC-S09": {
       "target_margin": 2.2,
@@ -215,7 +220,7 @@
       "scale_down": false
     },
     "D-LC-L01": {
-      "patience": 0.3,
+      "patience": 0.03,
       "rho_scale": 0.5
     },
     "D-LC-L02": {
@@ -224,13 +229,15 @@
     },
     "D-LC-L03": {
       "rho_scale": 0.5,
-      "poll_interval_s": 15
+      "poll_interval_s": 15,
+      "patience": 0.01
     },
     "D-LC-L04": {
-      "rho_scale": 0.714
+      "rho_scale": 0.714,
+      "patience": 0.1
     },
     "D-LC-L05": {
-      "patience": 0.3,
+      "patience": 0.1,
       "poll_interval_s": 15
     }
   }

@@ -208,6 +208,30 @@ class OutcomeFeedback:
         }
 
 
+class FadingShare:
+    """The share of requests of one kind among all; the counts fade with a half-life."""
+
+    def __init__(self, *, half_life_s=900.0):
+        self._decay = math.log(2.0) / half_life_s
+        self._part = self._whole = 0.0
+        self._at = None
+
+    def observe(self, part, whole, at_s):
+        if whole <= 0:
+            return
+        if self._at is not None and at_s > self._at:
+            fade = math.exp(-self._decay * (at_s - self._at))
+            self._part *= fade
+            self._whole *= fade
+        self._at = at_s if self._at is None else max(self._at, at_s)
+        self._part += part
+        self._whole += whole
+
+    @property
+    def share(self):
+        return self._part / self._whole if self._whole > 0 else 0.0
+
+
 class GoodnessCurve:
     """Share of requests within one latency objective against the mean latency, learned online.
 

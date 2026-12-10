@@ -79,8 +79,9 @@ Three corrections tie the model to what the run measures:
   them, so the model only has to give the ratio between fleets. An interval
   counts when the fleet in service is the one the prediction was modelled
   for and no worker is starting or draining. After a fleet change, the
-  requests that were in flight belong to neither fleet, so nothing is
-  learned for one residence time (at most a minute).
+  requests that were in flight belong to neither fleet, so no interval that
+  begins within one residence time of the change (at most a minute) is
+  learned from.
 - **Share of good requests.** A request is good when it holds both
   objectives, and requests differ from the mean of their interval. Two
   curves, one for TTFT and one for ITL, give the share of requests within the
@@ -91,8 +92,10 @@ Three corrections tie the model to what the run measures:
   a smooth expectation (half the requests good when the mean equals the
   objective), hears from neighbouring ratios, and is kept non-increasing. The
   expected good share of a candidate is the product of the two curves at its
-  predicted latencies. One-token outputs follow the scoring profile's
-  `short_output_itl` rule.
+  predicted latencies. A request of one output token has no ITL. The share
+  of such requests is tracked beside the ITL curve, which covers the others,
+  and they hold or miss the ITL objective as the scoring profile's
+  `short_output_itl` rule says.
 
 Arrival-rate forecasts use coarse bins of three poll intervals, an
 exponentially weighted level, change-point detection and significant linear
@@ -154,8 +157,9 @@ under the 80th-percentile forecast. A reduction needs all of the following:
   the price of the removal: `patience` times `rho` times the worker's GPUs
   times its drain time. The drain time is three mean residence times of a
   request, at most 30 minutes, for a decode or aggregate worker, and three
-  mean TTFTs for a prefill worker. The sum falls again while the smaller
-  fleet does not save, and starts from zero after every change;
+  mean TTFTs for a prefill worker. A reduction by several workers needs
+  the price of each. The sum falls again while the smaller fleet does not
+  save, and starts from zero after every change;
 - the smaller fleet scores better even if the upper forecast comes true. In
   the constrained form it must hold the target with 15% room under that
   forecast.
@@ -163,9 +167,9 @@ under the 80th-percentile forecast. A reduction needs all of the following:
 `patience` below one removes workers sooner, which suits traces whose load
 falls and stays low; above one it holds the fleet through short dips.
 
-`scale_up: false` and `scale_down: false` switch a direction off. The fleet
-then never grows, or never shrinks, from the fleet the run starts with, and
-with both off it stays as it starts.
+`scale_up: false` and `scale_down: false` switch a direction off. No pool
+then grows, or none shrinks, in an exchange between the pools either, and
+with both off the fleet stays as it starts.
 
 The initial fleet stays in place until a positive-duration traffic
 observation is available; an empty startup snapshot is not evidence of zero
@@ -182,7 +186,10 @@ decode. Work waiting at decode does not pass through prefill again, and
 sustained throughput is `min(prefill_count * prefill_rate,
 decode_count * decode_rate)`. The first token of a request that meets no
 backlog takes its wait for the prefill pass in flight, its own pass, the KV
-transfer and the decode worker's step that produces the token. The model
+transfer and the decode worker's step that produces the token. Requests that
+wait for the pass in flight are therefore not a backlog: the prefill backlog
+is the measured queue without them, counted for the fleet in service and at
+most the arrivals of one pass, and every pair plans from it. The model
 includes per-pool pending replicas and the GPU cost of each pool.
 Attention-DP throughput and load use each engine's configured parallelism.
 Shared transfer bandwidth is not multiplied by the rank count.
@@ -190,9 +197,11 @@ Shared transfer bandwidth is not multiplied by the rank count.
 The feasible set enforces `prefill_count * prefill_gpu_cost + decode_count *
 decode_gpu_cost <= backend.gpu_budget` together with pool and total-worker bounds.
 The same set governs normal optimization, backlog recovery and reallocation.
-A pool exchange may bypass the ordinary scale-down rule when neither pool has
-pending orders and the coupled plan improves without worsening queue or
-latency beyond the current plan/SLO bounds.
+A pool exchange may bypass the ordinary scale-down rule when both directions
+are on, neither pool has pending orders and the coupled plan improves without
+worsening queue or latency beyond the current plan/SLO bounds. In the
+constrained form a pool is reduced under the same rule or in such an
+exchange, also when the current pair misses the target.
 
 ## Configuration
 
@@ -265,8 +274,8 @@ of its `type: mpc` autoscaler. An empty entry adds none and leaves the defaults
 above. Only seven settings are used: `rho_scale`, `patience`, `target_margin`,
 `burst_sigma`, `poll_interval_s`, `scale_up` and `scale_down`.
 
-Of the 60 cases, 2 keep the defaults, 48 set one to three of these settings,
-and 10 switch both directions off. A case with both directions off holds its
+Of the 60 cases, 1 keeps the defaults, 48 set one to three of these settings,
+and 11 switch both directions off. A case with both directions off holds its
 starting fleet, which is the Static allocation.
 
 The settings of a case were selected on that same case, by goodput per GPU,
@@ -276,6 +285,13 @@ cases, 6 to 20 on each of the 14 medium ones, and five on each of the eight
 longest. Among settings with the same score the entry with the fewest keys
 was taken. Where the best fleet never changed, the entry switches both
 directions off.
+
+The controller was corrected after that search. With the corrected controller,
+each entry that can remove workers was replayed again beside two copies with
+`patience` at a third and at a tenth, and the best of the three was kept. Five
+cases that still ranked lower got two or three further entries. The four cases
+with the largest replays (A-HT-S04, D-HT-L01, D-HT-L02 and D-HT-S04) were left
+out of this second pass and keep their entries.
 
 The policy key `dynamo_mpc_config` of
 [comparison.yaml](../configs/60traces/comparison.yaml) names the file, and

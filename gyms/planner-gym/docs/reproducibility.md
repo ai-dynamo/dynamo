@@ -21,7 +21,7 @@ simulator release that Dynamo pins:
   ([next section](#what-the-saved-results-were-run-on)).
 - **Dynamo-Agent:** runs of 2026-12-05 and 2026-12-06 (UTC)
   ([Dynamo-Agent's row](#dynamo-agents-row)).
-- **Dynamo-MPC:** runs of 2026-12-09 (UTC), each trace with its own settings
+- **Dynamo-MPC:** runs of 2026-12-10 (UTC), each trace with its own settings
   ([Dynamo-MPC's row](#dynamo-mpcs-row)).
 
 ## What the saved results were run on
@@ -113,9 +113,9 @@ Dynamo-Agent runs one configuration on all 60 cases.
 
 ## Dynamo-MPC's row
 
-Dynamo-MPC's 60 saved results were run on 2026-12-09 (UTC) with the
+Dynamo-MPC's 60 saved results were run on 2026-12-10 (UTC) with the
 controller and the benchmark code of commit
-[`b5850e4bcd`](https://github.com/yimingzhang2026/dynamo/commit/b5850e4bcdc965b43c6bbfbb284af58c22d7837f)
+[`a9f8d49512`](https://github.com/yimingzhang2026/dynamo/commit/a9f8d495125c1fee83b0ced64d1f3902d62b13f6)
 and AISimulate `0.15.0.dev202611230000000114`. Each case ran with its entry of
 [dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json);
 [Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces) describes
@@ -127,8 +127,10 @@ The native replay library of these runs was built from commit
 before this tree merged Dynamo `main` on 2026-12-04. It carries the
 simulator release of all 360 saved results.
 
-Each of these 60 runs repeated the run that its settings were selected by,
-and had exactly its goodput per GPU. Each run kept its telemetry; the results
+Of these 60 runs, 56 repeated the run that their settings were selected by,
+with exactly its goodput per GPU. The other four (A-HT-S04, D-HT-L01, D-HT-L02
+and D-HT-S04) ran with the entries selected before the controller was
+corrected. Each run kept its telemetry; the results
 were exported with `export_completed.py` and published with
 `publish_latest.py`, which replaced Dynamo-MPC's 60 records and kept the
 others.

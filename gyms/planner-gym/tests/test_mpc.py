@@ -1283,10 +1283,16 @@ def test_target_margin_takes_the_smallest_fleet_that_holds_the_target():
     assert mpc._target_action(forecast, forecast, 0, 1, False) == need
     # A larger fleet stays until a reduction has paid for itself,
     start(8)
+    mpc._rho = 2.0
     assert mpc._target_action(forecast, forecast, 0, 8, False) == 8
-    # and then goes to the smallest fleet that holds the target with room.
+    # then gives up the one worker its credit has paid for,
+    mpc._book_d.down_credit = mpc._switch_price(0, 1, mpc._patience)
+    assert mpc._target_action(forecast, forecast, 0, 8, True) == 7
+    # and with credit for all goes to the smallest fleet that holds the
+    # target with room.
+    mpc._book_d.down_credit = mpc._switch_price(0, 8, mpc._patience)
     reduced = mpc._target_action(forecast, forecast, 0, 8, True)
-    assert need <= reduced < 8
+    assert need <= reduced < 7
     assert mpc._plan_margin(reduced, forecast, 0) <= 0.85
 
 
@@ -1399,3 +1405,195 @@ def test_requests_in_flight_raise_the_predicted_itl_of_a_smaller_fleet():
     mpc._in_flight = 60.0
     assert mpc._step_itl_ms(0.1, 1, False) > quiet
     assert mpc._step_itl_ms(0.1, 1, False) > mpc._step_itl_ms(0.1, 2, False)
+
+
+def test_a_prompt_of_one_more_pass_has_its_own_estimate():
+    """8,192 tokens take one pass and 8,193 two, whichever is asked first."""
+
+    def passes(*prompts):
+        model = _LinearCapacityModel(
+            max_kv_tokens=MAX_KV_TOKENS, max_batched_tokens=8192
+        )
+        return {isl: model.group_pass(1.0, isl, 40) for isl in prompts}
+
+    assert passes(8192, 8193) == passes(8193, 8192)
+    assert len(set(passes(8192, 8193).values())) == 2
+
+
+def test_latency_anchor_skips_an_interval_that_began_in_the_hold():
+    """Requests in flight at a fleet change belong to neither fleet."""
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
+    slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
+
+    def decide(at):
+        pairs = [(100.0, 10.0)] * 8 if at else ()
+        mpc.on_telemetry(sample(at, p=0, d=1, slo=slo, pairs=pairs))
+        step = _tick(float(at), rps=1.0, isl=500, osl=40, queue=0, ready=1, expected=1)
+        asyncio.run(mpc.tick(*step))
+        return list(mpc._anchor)
+
+    unmoved = [0.0, 0.0]
+    assert decide(0) == unmoved
+    mpc._hold_until = 12.0
+    assert decide(5) == unmoved
+    assert decide(10) == unmoved
+    # The interval from 10 to 15 s ends after the hold and began inside it.
+    assert decide(15) == unmoved
+    assert decide(20) != unmoved
+
+
+MIXED = [(100.0, None)] * 4 + [(100.0, 200.0)] * 4
+ONE_TOKEN = [(100.0, None)] * 8
+
+
+@pytest.mark.parametrize(
+    "policy,pairs,itl_ms,low,high",
+    [
+        # Half the requests have one token; the others all miss the ITL.
+        ("skip", MIXED, 200.0, 0.45, 0.6),
+        ("fail", MIXED, 200.0, 0.0, 0.1),
+        # Every request has one token: no ITL was ever measured.
+        ("skip", ONE_TOKEN, 20.0, 0.9, 1.0),
+        ("fail", ONE_TOKEN, 20.0, 0.0, 0.1),
+    ],
+)
+def test_one_token_requests_hold_or_miss_the_itl_as_the_scorer_says(
+    policy, pairs, itl_ms, low, high
+):
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        cold_start_s=0,
+        short_output_itl=policy,
+    )
+    slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
+    for at in range(0, 61, 5):
+        done = 8 * (at // 5)
+        mpc.on_telemetry(
+            sample(
+                at,
+                p=0,
+                d=1,
+                slo=slo,
+                pairs=pairs if at else (),
+                terminal=done,
+                completed=done,
+                good=done,
+                gpu_seconds=at,
+            )
+        )
+        step = _tick(float(at), rps=1.0, isl=500, osl=40, queue=0, ready=1, expected=1)
+        asyncio.run(mpc.tick(*step))
+    mpc._anchor = [0.0, 0.0]
+    assert mpc._short_outputs.share == pytest.approx(
+        sum(itl is None for _, itl in pairs) / len(pairs)
+    )
+    assert low <= mpc._good_fraction(100.0, itl_ms) <= high
+
+
+def test_a_removal_of_two_workers_needs_the_price_of_two():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    mpc._rho = 2.0
+    mpc._book_d.down_credit = 1.5 * mpc._switch_price(0, 1, mpc._patience)
+    assert mpc._paid(0, 1) and not mpc._paid(0, 2)
+    # Each pool pays for its own workers.
+    assert not mpc._paid(1, 1)
+    mpc._book_p.down_credit = mpc._switch_price(1, 0, mpc._patience)
+    assert mpc._paid(1, 1)
+
+
+def test_scale_down_gives_up_one_paid_worker_at_a_time():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    mpc = _learned(_mpc(model, free_changes=False, cold_start_s=0))
+    seen = _decisions(mpc, ticks=120, fleet=6, **QUIET)
+    assert seen[-1] < 5
+    assert all(before - after <= 1 for before, after in zip([6] + seen, seen))
+
+
+def _disagg_at(pair, **kwargs):
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        mode="disagg",
+        cold_start_s=0,
+        **kwargs,
+    )
+    mpc._book_p.reconcile(0.0, pair[0], pair[0])
+    mpc._book_d.reconcile(0.0, pair[1], pair[1])
+    return mpc
+
+
+def test_requests_waiting_for_a_pass_are_not_a_backlog():
+    mpc = _disagg_at((1, 1))
+    mpc._isl_now, mpc._osl_ema = 8000.0, 8.0
+    length, wait = mpc._capacity.prefill_pass(2.0, 8000.0, 0.0)
+    waiting = 2.0 * min(wait, length) / 1000.0
+    assert waiting > 0
+    # The arrivals of the pass in flight wait for the next one,
+    assert mpc._prefill_backlog(waiting, 2.0) == 0
+    # and what a pass leaves behind is a backlog.
+    assert mpc._prefill_backlog(30, 2.0) == pytest.approx(30 - waiting)
+    # An overloaded pool keeps its queue but the arrivals of one pass.
+    length, _ = mpc._capacity.prefill_pass(70.0, 8000.0, 0.0)
+    assert mpc._prefill_backlog(1000, 70.0) == pytest.approx(1000 - 70 * length / 1000)
+    assert mpc._prefill_backlog(1000, 70.0) > 800
+
+
+def test_every_pair_plans_from_the_same_backlog():
+    mpc = _disagg_at((1, 1))
+    mpc._isl_now, mpc._osl_ema = 8000.0, 8.0
+    forecast = [2.0] * mpc._plan_steps
+    mu_p = mpc._mu_prefill()
+    for pair in ((1, 1), (4, 1)):
+        first_token_ms = mpc._disagg_first_token_ms(2.0, *pair)
+        plan = mpc._plan_disagg(forecast, (30.0, 0.0), *pair)
+        assert plan[0][1] == pytest.approx(
+            30 / (pair[0] * mu_p) * 1000 + first_token_ms
+        )
+
+
+def test_target_form_reduces_a_pool_only_with_its_guard():
+    """No traffic and a target that no fleet holds: every pair is as far from it."""
+    mpc = _disagg_at((2, 2), target_margin=0.01, max_replicas=4)
+    mpc._isl_now, mpc._osl_ema = 500.0, 40.0
+    idle = [0.0] * mpc._plan_steps
+    assert mpc._target_pair(idle, idle, (0.0, 0.0), (2, 2), True, False, False) == (
+        2,
+        2,
+    )
+    # With the guards and the price of both workers the cheapest pair is taken.
+    mpc._rho = 2.0
+    mpc._book_p.down_credit = mpc._switch_price(1, 0, mpc._patience)
+    mpc._book_d.down_credit = mpc._switch_price(0, 1, mpc._patience)
+    assert mpc._target_pair(idle, idle, (0.0, 0.0), (2, 2), True, True, True) == (1, 1)
+
+
+def test_scale_down_switch_holds_both_pools_in_an_overload():
+    """A backlog in front of prefill does not take a decode worker away."""
+    targets = WorkerLimits(2, 16).targets(
+        topology="disagg", gpu_budget=80, prefill_gpus=4, decode_gpus=8
+    )
+    mpc = _mpc(
+        _LinearCapacityModel(),
+        mode="disagg",
+        max_replicas=15,
+        cold_start_s=0,
+        feasible_targets=targets,
+        prefill_gpus_per_worker=4,
+        gpus_per_worker=8,
+        scale_down=False,
+    )
+    tick, inputs = _disagg_tick(
+        5,
+        rps=70,
+        isl=8000,
+        osl=8,
+        q_prefill=1000,
+        q_decode=0,
+        ready_p=4,
+        exp_p=4,
+        ready_d=8,
+        exp_d=8,
+    )
+    decision = asyncio.run(mpc.tick(tick, inputs)).scale_to
+    assert decision.num_prefill >= 4 and decision.num_decode >= 8

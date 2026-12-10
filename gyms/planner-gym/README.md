@@ -190,11 +190,11 @@ means cover the traces that all six planners completed, as the ranks do, so a
 planner's mean on the horizontal axis is its SLO success in the core
 leaderboard.
 
-On aggregated serving two means are on the front: Dynamo-MPC's with 67.6% of
-the requests at 98.1% of the best goodput per GPU, and Dynamo-planner's with
+On aggregated serving two means are on the front: Dynamo-MPC's with 67.5% of
+the requests at 98.0% of the best goodput per GPU, and Dynamo-planner's with
 67.7% at 97.1%. On disaggregated serving two means are on it as well:
 Dynamo-planner's with 75.5% of the requests at 99.4% of the best goodput per
-GPU, and Dynamo-Agent's with 77.3% at 84.5%.
+GPU, and Dynamo-Agent's with 77.3% at 84.6%.
 
 #### Latency & SLO
 
@@ -274,8 +274,8 @@ address names the trace (`traces.html#A-HT-S03`), so a view can be shared.
    oscillations are reversals, a pool scaled one way and then back.
 6. **SLO status.** The flag of the Latency & SLO tab.
 
-On this trace Dynamo-MPC serves 80.2% of the requests within the objectives
-with 21.1 GPUs on average and is first. KEDA serves 77.4% with 20.6 GPUs and
+On this trace Dynamo-MPC serves 80.1% of the requests within the objectives
+with 21.0 GPUs on average and is first. KEDA serves 77.4% with 20.6 GPUs and
 is second, Dynamo-Agent 87.2% with 23.6 GPUs and is third, and Reactive 84.8%
 with 23.5 GPUs and is fourth. Dynamo-planner keeps the starting fleet of
 16 GPUs, as Static does, and both serve 50.0%.
@@ -310,7 +310,7 @@ and 4.5, and Dynamo-planner and Static stay at 2 while their ITL is above the
 The runs of Dynamo-planner, KEDA, Reactive and Static, 60 each, were replayed
 on 2026-12-07 (UTC) on this tree. Dynamo-planner, KEDA and Reactive ran each
 trace with its own settings ([how they reproduce](docs/reproducibility.md)).
-Dynamo-MPC's 60 runs were replayed on 2026-12-09 (UTC) on this tree, each
+Dynamo-MPC's 60 runs were replayed on 2026-12-10 (UTC) on this tree, each
 trace with its own settings
 ([per-trace settings](docs/mpc.md#per-trace-settings-for-the-60-traces),
 [Dynamo-MPC's row](docs/reproducibility.md#dynamo-mpcs-row)).
@@ -348,10 +348,10 @@ like for like. Static keeps the original fleet and has nothing to tune.
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-MPC | 2.283 | 12.40 | 67.63% | 18,803.8 |
+| 1 | Dynamo-MPC | 2.283 | 13.40 | 67.49% | 18,866.0 |
 | 2 | Dynamo-planner | 2.667 | 6.40 | 67.71% | 18,969.5 |
-| 3 | KEDA | 2.883 | 4.90 | 66.07% | 19,743.1 |
-| 4 | Reactive | 3.050 | 5.90 | 64.08% | 17,814.9 |
+| 3 | KEDA | 2.850 | 4.90 | 66.07% | 19,743.1 |
+| 4 | Reactive | 3.083 | 4.90 | 64.08% | 17,814.9 |
 | 5 | Dynamo-Agent | 4.900 | 0.00 | 66.25% | 22,034.2 |
 | 6 | Static | 5.217 | 0.40 | 62.34% | 27,718.9 |
 
@@ -359,12 +359,12 @@ like for like. Static keeps the original fleet and has nothing to tune.
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 1.733 | 15.00 | 75.46% | 18,819.2 |
-| 2 | Dynamo-MPC | 2.517 | 8.00 | 74.19% | 18,884.0 |
-| 3 | Reactive | 2.950 | 2.00 | 72.58% | 20,011.4 |
-| 4 | KEDA | 3.333 | 4.00 | 72.55% | 22,065.4 |
+| 1 | Dynamo-planner | 1.700 | 15.00 | 75.46% | 18,819.2 |
+| 2 | Dynamo-MPC | 2.550 | 8.00 | 73.78% | 19,150.9 |
+| 3 | Reactive | 2.933 | 2.00 | 72.58% | 20,011.4 |
+| 4 | KEDA | 3.367 | 4.00 | 72.55% | 22,065.4 |
 | 5 | Dynamo-Agent | 5.000 | 1.00 | 77.28% | 25,084.3 |
-| 6 | Static | 5.467 | 0.00 | 57.12% | 23,897.4 |
+| 6 | Static | 5.450 | 0.00 | 57.12% | 23,897.4 |
 
 The same data without a browser:
 
