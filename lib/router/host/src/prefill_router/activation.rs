@@ -517,14 +517,11 @@ impl PrefillRouter {
                 && plugins.has_request_classifier()
             {
                 *context.classifier_workers.write() = Some(kv_chooser.workers_with_configs.clone());
-                let runtime = if let Some(existing) = context.classifier_runtime.get() {
-                    Arc::clone(existing)
-                } else {
+                let runtime = Arc::clone(context.classifier_runtime.get_or_init(|| {
                     let workers_slot = Arc::clone(&context.classifier_workers);
-                    let block_size = kv_chooser.block_size();
                     let classifier_ctx =
                         dynamo_kv_router::plugins::request_classifier::RequestClassifierContext::new(
-                            block_size,
+                            kv_chooser.block_size(),
                             move || {
                                 use dynamo_scheduler::host::{WorkerConfigLike, WorkerInfoExt};
                                 let Some(watch) = workers_slot.read().clone() else {
@@ -548,15 +545,13 @@ impl PrefillRouter {
                                     .collect()
                             },
                         );
-                    let built = plugins
+                    plugins
                         .build_request_classifier_runtime(
                             classifier_ctx,
                             context.router_token.child_token(),
                         )
-                        .expect("has_request_classifier guarantees factory");
-                    let _ = context.classifier_runtime.set(Arc::clone(&built));
-                    Arc::clone(context.classifier_runtime.get().unwrap_or(&built))
-                };
+                        .expect("has_request_classifier guarantees factory")
+                }));
                 kv_chooser.install_request_classifier_runtime(runtime)?;
                 owns_request_classifier = true;
             }
