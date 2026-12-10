@@ -1,0 +1,938 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Generated from observed API objects; do not edit historical inputs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 485c8d9099c722ce23967523070e14322aab9f3624602aea6f9ae6eab984a491
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+  name: workers-frontend
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-frontend
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      nvidia.com/selector: workers-frontend
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        nvidia.com/dynamo-component: frontend
+        nvidia.com/dynamo-component-type: frontend
+        nvidia.com/dynamo-discovery-backend: kubernetes
+        nvidia.com/dynamo-discovery-enabled: "true"
+        nvidia.com/dynamo-graph-deployment-name: workers
+        nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+        nvidia.com/metrics-enabled: "true"
+        nvidia.com/selector: workers-frontend
+    spec:
+      containers:
+        - command:
+            - python3
+            - -m
+            - dynamo.frontend
+          env:
+            - name: DYNAMO_PORT
+              value: "8000"
+            - name: DYN_COMPONENT
+              value: frontend
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYN_HTTP_PORT
+              value: "8000"
+            - name: DYN_NAMESPACE
+              value: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+            - name: DYN_NAMESPACE_PREFIX
+              value: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+            - name: DYN_NAMESPACE_PREFIX_STRICT
+              value: "true"
+            - name: DYN_PARENT_DGD_K8S_NAME
+              value: workers
+            - name: DYN_PARENT_DGD_K8S_NAMESPACE
+              value: upgrade-history-1-7-0-sglang-aggregated-multi-component
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.uid
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /live
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: main
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+          resources: {}
+          startupProbe:
+            failureThreshold: 30
+            httpGet:
+              path: /live
+              port: http
+              scheme: HTTP
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+            - mountPath: /dev/shm
+              name: shared-memory
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 1000
+      serviceAccount: workers-k8s-service-discovery
+      serviceAccountName: workers-k8s-service-discovery
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+          name: shared-memory
+status:
+  conditions:
+    - lastTransitionTime: "2026-12-01T13:57:15Z"
+      lastUpdateTime: "2026-12-01T13:57:15Z"
+      message: 'Failed to create new replica set "workers-frontend-65f8dddd86": replicasets.apps "workers-frontend-65f8dddd86" is forbidden: exceeded quota: clusterenv-block-workloads, requested: count/replicasets.apps=1, used: count/replicasets.apps=0, limited: count/replicasets.apps=0'
+      reason: ReplicaSetCreateError
+      status: "False"
+      type: Progressing
+---
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 0b6c7906dd55e7c2d18306481b4a211a1f18091935b2855447040fdd652f86c1
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: worker
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+    nvidia.com/dynamo-worker-hash: 89a2471e
+  name: workers-worker-89a2471e-0
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-worker-89a2471e
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  leaderWorkerTemplate:
+    leaderTemplate:
+      metadata:
+        labels:
+          nvidia.com/dynamo-component: worker
+          nvidia.com/dynamo-component-type: worker
+          nvidia.com/dynamo-discovery-backend: kubernetes
+          nvidia.com/dynamo-discovery-enabled: "true"
+          nvidia.com/dynamo-graph-deployment-name: workers
+          nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+          nvidia.com/dynamo-worker-hash: 89a2471e
+          nvidia.com/metrics-enabled: "true"
+          role: leader
+      spec:
+        containers:
+          - args:
+              - --model-path
+              - Qwen/Qwen3-0.6B
+              - --dist-init-addr
+              - $(DYNAMO_LEADER_ADDRESS):29500
+              - --nnodes
+              - "2"
+              - --node-rank
+              - $(DYNAMO_RANK)
+            command:
+              - python3
+              - -m
+              - dynamo.sglang
+            env:
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
+              - name: DYN_COMPONENT
+                value: worker
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "true"
+              - name: DYN_NAMESPACE
+                value: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: 89a2471e
+              - name: DYN_PARENT_DGD_K8S_NAME
+                value: workers
+              - name: DYN_PARENT_DGD_K8S_NAMESPACE
+                value: upgrade-history-1-7-0-sglang-aggregated-multi-component
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+            image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0
+            livenessProbe:
+              failureThreshold: 3
+              httpGet:
+                path: /live
+                port: system
+              periodSeconds: 5
+              timeoutSeconds: 4
+            name: main
+            ports:
+              - containerPort: 9090
+                name: system
+                protocol: TCP
+              - containerPort: 19090
+                name: nixl
+                protocol: TCP
+            readinessProbe:
+              failureThreshold: 3
+              httpGet:
+                path: /health
+                port: system
+              periodSeconds: 10
+              timeoutSeconds: 4
+            resources:
+              limits:
+                nvidia.com/gpu: "1"
+            startupProbe:
+              failureThreshold: 720
+              httpGet:
+                path: /live
+                port: system
+              periodSeconds: 10
+              timeoutSeconds: 5
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: shared-memory
+        restartPolicy: Always
+        securityContext:
+          fsGroup: 1000
+        serviceAccountName: workers-k8s-service-discovery
+        terminationGracePeriodSeconds: 60
+        volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+            name: shared-memory
+    restartPolicy: RecreateGroupOnPodRestart
+    size: 2
+    workerTemplate:
+      metadata:
+        labels:
+          nvidia.com/dynamo-component: worker
+          nvidia.com/dynamo-component-type: worker
+          nvidia.com/dynamo-discovery-backend: kubernetes
+          nvidia.com/dynamo-discovery-enabled: "true"
+          nvidia.com/dynamo-graph-deployment-name: workers
+          nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+          nvidia.com/dynamo-worker-hash: 89a2471e
+          nvidia.com/metrics-enabled: "true"
+          role: worker
+      spec:
+        containers:
+          - args:
+              - --model-path
+              - Qwen/Qwen3-0.6B
+              - --dist-init-addr
+              - $(DYNAMO_LEADER_ADDRESS):29500
+              - --nnodes
+              - "2"
+              - --node-rank
+              - $(DYNAMO_RANK)
+            command:
+              - python3
+              - -m
+              - dynamo.sglang
+            env:
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
+              - name: DYN_COMPONENT
+                value: worker
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "true"
+              - name: DYN_NAMESPACE
+                value: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: 89a2471e
+              - name: DYN_PARENT_DGD_K8S_NAME
+                value: workers
+              - name: DYN_PARENT_DGD_K8S_NAMESPACE
+                value: upgrade-history-1-7-0-sglang-aggregated-multi-component
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+            image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0
+            name: main
+            ports:
+              - containerPort: 9090
+                name: system
+                protocol: TCP
+              - containerPort: 19090
+                name: nixl
+                protocol: TCP
+            resources:
+              limits:
+                nvidia.com/gpu: "1"
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: shared-memory
+        restartPolicy: Always
+        securityContext:
+          fsGroup: 1000
+        serviceAccountName: workers-k8s-service-discovery
+        terminationGracePeriodSeconds: 60
+        volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+            name: shared-memory
+  networkConfig:
+    subdomainPolicy: Shared
+  replicas: 2
+  rolloutStrategy:
+    rollingUpdateConfiguration:
+      maxSurge: 0
+      maxUnavailable: 1
+      partition: 0
+    type: RollingUpdate
+  startupPolicy: LeaderCreated
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoComponentDeployment
+metadata:
+  annotations:
+    nvidia.com/dcd-spec: '{"version":1,"spec":{},"rawJSON":[{"path":"serviceName","nil":true}]}'
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 9e2353a50afeb0b4627619cfa24796a98b17908a878eda78adc2ec4ff547a0e7
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+  name: workers-frontend
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: sglang
+  name: frontend
+  podTemplate:
+    metadata:
+      annotations:
+        nvidia.com/dynamo-operator-origin-version: 1.7.0
+    spec:
+      containers:
+        - command:
+            - python3
+            - -m
+            - dynamo.frontend
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
+          name: main
+  replicas: 1
+  type: frontend
+status:
+  component:
+    availableReplicas: 0
+    componentKind: Deployment
+    componentNames:
+      - workers-frontend
+    gpusPerEngine: 0
+    gpusPerReplica: 0
+    readyReplicas: 0
+    replicas: 0
+    runtimeNamespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+    updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-01T13:57:15Z"
+      message: Deployment is not ready
+      reason: DeploymentNotReady
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-01T13:57:15Z"
+      message: DynamoComponent is not ready
+      reason: ComponentNotReady
+      status: "False"
+      type: DynamoComponentReady
+  observedGeneration: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoComponentDeployment
+metadata:
+  annotations:
+    nvidia.com/dcd-spec: '{"version":1,"spec":{"resources":{"limits":{"gpu":"1"}},"extraPodSpec":{"mainContainer":{"name":"","resources":{}}}},"rawJSON":[{"path":"serviceName","nil":true}]}'
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: cd6d65dba5fe2c15f378ee0aa48dbda009e46b35c3b86d575897f108a6b013ef
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: worker
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+    nvidia.com/dynamo-worker-hash: 89a2471e
+  name: workers-worker-89a2471e
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: sglang
+  multinode:
+    nodeCount: 2
+  name: worker
+  podTemplate:
+    metadata:
+      annotations:
+        nvidia.com/dynamo-operator-origin-version: 1.7.0
+      labels:
+        nvidia.com/dynamo-worker-hash: 89a2471e
+    spec:
+      containers:
+        - args:
+            - --model-path
+            - Qwen/Qwen3-0.6B
+          command:
+            - python3
+            - -m
+            - dynamo.sglang
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0
+          name: main
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+  replicas: 2
+  type: worker
+status:
+  component:
+    componentKind: LeaderWorkerSet
+    componentNames:
+      - workers-worker-89a2471e-0
+    gpusPerEngine: 2
+    gpusPerReplica: 2
+    readyReplicas: 0
+    replicas: 0
+    runtimeNamespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers-89a2471e
+    servedModelName: Qwen/Qwen3-0.6B
+    updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-01T13:57:16Z"
+      message: LeaderWorkerSet is not ready
+      reason: LeaderWorkerSetNotReady
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-01T13:57:16Z"
+      message: DynamoComponent is not ready
+      reason: ComponentNotReady
+      status: "False"
+      type: DynamoComponentReady
+  observedGeneration: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  annotations:
+    nvidia.com/current-worker-hash-v2: 89a2471e
+    nvidia.com/dynamo-operator-origin-version: 1.7.0
+    nvidia.com/enable-grove: "false"
+    nvidia.com/workload-provider: component
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  name: workers
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: sglang
+  components:
+    - name: frontend
+      podTemplate:
+        spec:
+          containers:
+            - command:
+                - python3
+                - -m
+                - dynamo.frontend
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
+              name: main
+      replicas: 1
+      type: frontend
+    - multinode:
+        nodeCount: 2
+      name: worker
+      podTemplate:
+        spec:
+          containers:
+            - args:
+                - --model-path
+                - Qwen/Qwen3-0.6B
+              command:
+                - python3
+                - -m
+                - dynamo.sglang
+              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0
+              name: main
+              resources:
+                limits:
+                  nvidia.com/gpu: "1"
+      replicas: 2
+      type: worker
+status:
+  components:
+    frontend:
+      availableReplicas: 0
+      componentKind: Deployment
+      componentNames:
+        - workers-frontend
+      gpusPerEngine: 0
+      gpusPerReplica: 0
+      readyReplicas: 0
+      replicas: 0
+      runtimeNamespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+      updatedReplicas: 0
+    worker:
+      componentKind: LeaderWorkerSet
+      componentNames:
+        - workers-worker-89a2471e-0
+      gpusPerEngine: 2
+      gpusPerReplica: 2
+      readyReplicas: 0
+      replicas: 0
+      runtimeNamespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers-89a2471e
+      servedModelName: Qwen/Qwen3-0.6B
+      updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-01T13:57:15Z"
+      message: 'Resources not ready: workers-frontend: Component deployment not ready - Available condition not true; workers-worker-89a2471e: Component deployment not ready - Available condition not true'
+      observedGeneration: 1
+      reason: some_resources_are_not_ready
+      status: "False"
+      type: Ready
+  observedGeneration: 1
+  state: pending
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 0d454cc8266ac38ed6453ee2ef3cf6d9dd237faebc63af22f67ca911e106796c
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: dynamo-operator
+    app.kubernetes.io/name: workers-k8s-service-discovery
+  name: workers-k8s-service-discovery-role
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - endpoints
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - nvidia.com
+    resources:
+      - dynamoworkermetadatas
+    verbs:
+      - create
+      - get
+      - list
+      - watch
+      - update
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 870991407f86326ba800a4a5845820987b9a4ac16785b898e775c6d28b64d950
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: dynamo-operator
+    app.kubernetes.io/name: workers-k8s-service-discovery
+  name: workers-k8s-service-discovery-binding
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workers-k8s-service-discovery-role
+subjects:
+  - kind: ServiceAccount
+    name: workers-k8s-service-discovery
+    namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+---
+apiVersion: v1
+data:
+  wait-for-leader.py: |
+    import socket, time, json, ssl, urllib.request, os
+
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+    host = os.environ["LEADER_HOST"]
+    port = int(os.environ["LEADER_PORT"])
+
+    def _k8s_ctx():
+        return ssl.create_default_context(cafile=f"{SA}/ca.crt")
+
+    def _k8s_headers():
+        token = open(f"{SA}/token").read()
+        return {"Authorization": f"Bearer {token}"}
+
+    def _k8s_api():
+        ns = open(f"{SA}/namespace").read()
+        return f"https://kubernetes.default.svc/api/v1/namespaces/{ns}/pods"
+
+    def resolve_leader_ip():
+        # gethostbyname is IPv4-only; fall back to IPv6 for IPv6-only clusters.
+        try:
+            return socket.gethostbyname(host)
+        except socket.gaierror:
+            return socket.getaddrinfo(host, None, socket.AF_INET6, socket.SOCK_STREAM)[0][4][0]
+
+    def leader_pod_is_healthy():
+        try:
+            ip = resolve_leader_ip()
+        except socket.gaierror:
+            return False, "DNS resolution failed", None, None
+        try:
+            req = urllib.request.Request(
+                f"{_k8s_api()}?fieldSelector=status.podIP={ip}",
+                headers=_k8s_headers(),
+            )
+            resp = json.loads(urllib.request.urlopen(req, context=_k8s_ctx(), timeout=5).read())
+            pods = resp.get("items", [])
+            if not pods:
+                return False, f"no pod found with IP {ip}", None, ip
+            pod = pods[0]
+            name = pod["metadata"].get("name", "unknown")
+            uid = pod["metadata"].get("uid", "unknown")
+            phase = pod.get("status", {}).get("phase")
+            deletion_ts = pod["metadata"].get("deletionTimestamp")
+            info = f"ip={ip} pod={name} uid={uid} phase={phase} deletionTimestamp={deletion_ts}"
+            if deletion_ts:
+                return False, f"pod {name} is terminating", info, ip
+            if phase != "Running":
+                return False, f"pod {name} phase is {phase}", info, ip
+            return True, "", info, ip
+        except Exception as e:
+            # Fall back to TCP-only when the API is unavailable (e.g. 403 no RBAC)
+            return True, f"K8s API unavailable ({e}), falling back to TCP", f"ip={ip}", ip
+
+    print(f"Waiting for leader master port at {host}:{port}...", flush=True)
+    time.sleep(5)
+    start = time.monotonic()
+    last_status = start
+    last_err = ""
+    while True:
+        healthy, reason, pod_info, leader_ip = leader_pod_is_healthy()
+        if healthy:
+            try:
+                s = socket.create_connection((leader_ip, port), timeout=2)
+                s.close()
+                elapsed = time.monotonic() - start
+                print(f"Leader master port ready (waited {elapsed:.1f}s) [{pod_info}]", flush=True)
+                break
+            except Exception as e:
+                last_err = f"tcp: {type(e).__name__}: {e} [{pod_info}]"
+        else:
+            last_err = f"{reason} [{pod_info}]" if pod_info else reason
+        now = time.monotonic()
+        if now - last_status >= 30:
+            print(f"Still waiting for {host}:{port}... ({now - start:.0f}s elapsed, last: {last_err})", flush=True)
+            last_status = now
+        time.sleep(5)
+kind: ConfigMap
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: a615bfc016f57bef619ea5c67d88da24755349bb07efff9da0b2c79f18d6d076
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-graph-deployment-name: workers
+  name: workers-wait-leader-script
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 7a3528d1ec9c1331599db74a9b307c0a82ef94110f6572b3403491e611bc2157
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+  name: workers-frontend
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-frontend
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  clusterIP: 10.96.232.157
+  clusterIPs:
+    - 10.96.232.157
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+    - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+    - name: http
+      port: 8000
+      protocol: TCP
+      targetPort: http
+  selector:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-component-type: frontend
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+  sessionAffinity: None
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 2a53455d60d8e885fd11b7724d8a0a41cabbceab33b1cccd0287baa6b05ec828
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-component: worker
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+    nvidia.com/dynamo-worker-hash: 89a2471e
+  name: workers-worker-89a2471e
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-worker-89a2471e
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  clusterIP: 10.96.72.236
+  clusterIPs:
+    - 10.96.72.236
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+    - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+    - name: system
+      port: 9090
+      protocol: TCP
+      targetPort: system
+  selector:
+    nvidia.com/dynamo-component: worker
+    nvidia.com/dynamo-component-type: worker
+    nvidia.com/dynamo-namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component-workers
+    role: leader
+  sessionAffinity: None
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: dynamo-operator
+    app.kubernetes.io/name: workers-k8s-service-discovery
+  name: workers-k8s-service-discovery
+  namespace: upgrade-history-1-7-0-sglang-aggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000

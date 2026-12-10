@@ -777,6 +777,11 @@ pub mod router {
 
     /// Stale active-request cleanup guard in seconds; this is not a request timeout.
     pub const DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: &str = "DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS";
+
+    /// Opt-in rollout flag to route active-sequence replica sync through the v2
+    /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
+    /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
+    pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
 }
 
 /// Request plane transport environment variables
@@ -1207,6 +1212,7 @@ mod tests {
             router::DYN_ROUTER_QUEUE_POLICY,
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
+            router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,
