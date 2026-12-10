@@ -182,9 +182,8 @@ def audio_decoder_missing(
     )
 
 
-# vLLM raises this for input PyAV cannot read; a missing-decoder error on
-# input that is not audio reuses it, so the client sees the same 400 whether
-# or not the image ships PyAV.
+# vLLM raises this for input PyAV cannot read. A missing-decoder error on
+# non-audio input reuses it, so the 400 is the same with or without PyAV.
 INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file."
 
 # ASF Header Object GUID, little-endian (WMA, WMV).

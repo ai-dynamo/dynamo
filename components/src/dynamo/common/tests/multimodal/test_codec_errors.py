@@ -192,7 +192,6 @@ def test_every_referenced_package_has_a_validated_spec():
         ((b"\x47" + b"\x00" * 187) * 3, True),  # MPEG-TS
         (b"\x00\x00\x01\xba\x44", True),  # MPEG-PS
         (b"FLV\x01\x05", True),
-        # The ticket's corrupt.wav.
         (b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, False),
         (b"G" + b"\x00" * 400, False),  # one 0x47 is not MPEG-TS
         (b"\x89PNG\r\n\x1a\n", False),

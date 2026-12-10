@@ -153,9 +153,8 @@ class AudioLoader:
             try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
             except ImportError as exc:
-                # No decoder: a client error only if the bytes are not media.
-                # load_audio turns any other ImportError into
-                # MissingMediaDecoderError.
+                # No decoder: a client error only if the bytes are not media;
+                # load_audio turns other ImportErrors into MissingMediaDecoderError.
                 raise_if_not_media(exc, content)
                 raise
 
