@@ -338,6 +338,16 @@ impl PrefillRouter {
             activation_task_state: Arc::new(()),
         });
 
+        if router.has_configured_request_classifier() {
+            tracing::info!(
+                model_name = %router.model_name,
+                namespace = %router.namespace,
+                "Request classifier runs on the prefill hop of this decode set: requests are \
+                 classified and queued once a KV-routed prefill target is active, and pass \
+                 through to decode unclassified until then"
+            );
+        }
+
         let router_weak = Arc::downgrade(&router);
         let drive_cancel_token = cancel_token.clone();
         let drive_task_guard = task_guard.clone();
@@ -550,6 +560,19 @@ impl PrefillRouter {
                 &routing.kv_router_config.unwrap_or_default(),
                 &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
             )?;
+            if context
+                .plugins
+                .as_ref()
+                .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier)
+            {
+                tracing::warn!(
+                    ?prefill_router_mode,
+                    %endpoint_id,
+                    "A request classifier is configured, but it runs only on a KV-routed \
+                     prefill hop: requests through this prefill target are neither classified \
+                     nor queued"
+                );
+            }
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,
@@ -780,6 +803,15 @@ impl PrefillRouter {
                 .store(requires_encoder_result(&target.card), Ordering::Release);
         }
         *current = target_id.clone();
+        if target.is_none() && self.has_configured_request_classifier() {
+            tracing::warn!(
+                model_name = %self.model_name,
+                namespace = %self.namespace,
+                "Prefill target removed while a request classifier is configured: requests \
+                 pass through to decode, which neither classifies nor queues them, until a \
+                 prefill target is set"
+            );
+        }
         let reuses_binding = target_id.is_some()
             && self
                 .binding
@@ -797,6 +829,12 @@ impl PrefillRouter {
         if let Some(target_tx) = &self.target_tx {
             target_tx.send_replace(target);
         }
+    }
+
+    fn has_configured_request_classifier(&self) -> bool {
+        self.plugins
+            .as_ref()
+            .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier)
     }
 
     pub(super) fn lifecycle_state(&self) -> PrefillLifecycleState {

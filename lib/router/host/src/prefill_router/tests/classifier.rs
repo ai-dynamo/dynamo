@@ -1018,6 +1018,59 @@ async fn conditional_bypass_is_suppressed_only_by_a_classifier_the_prefill_bindi
 }
 
 #[tokio::test]
+async fn binding_without_the_classifier_starts_no_lifecycle() {
+    // An earlier KV binding built the shared runtime; the current binding has no classifier,
+    // as a prefill target that is not KV-routed leaves it.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
+    let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![60])]);
+    let fixture = DisaggFixture::with_wiring(
+        "test-prefill-cls-unowned",
+        RouterMode::KV,
+        PrefillWiring::default(),
+        prefill_dispatch.clone(),
+        decode_dispatch.clone(),
+    )
+    .await;
+    let runtime = dynamo_admission::RequestClassifierRuntime::new(
+        Box::new(RecordingClassifier {
+            events: tx,
+            backend_priority: None,
+            reject_with: None,
+        }),
+        CancellationToken::new(),
+    );
+    assert!(
+        fixture
+            .prefill_router
+            .classifier_runtime
+            .set(runtime.clone())
+            .is_ok()
+    );
+
+    let stream = fixture
+        .run("req-unowned", test_request(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    assert_eq!(prefill_dispatch.calls(), 1);
+    assert_eq!(decode_dispatch.calls(), 1);
+
+    // Events are delivered in order, so the first one the classifier sees is the probe's:
+    // the request above reported nothing.
+    let worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
+    let mut probe = runtime.begin_request("probe").unwrap();
+    probe.sent(worker);
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Sent {
+            request_id: "probe".to_string(),
+            worker,
+        }
+    );
+}
+
+#[tokio::test]
 async fn kv_prefill_classifier_with_round_robin_decode_completes_on_decode_eof() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let decode_release = Arc::new(Notify::new());

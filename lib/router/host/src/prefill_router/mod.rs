@@ -912,12 +912,13 @@ impl PrefillRouter {
             );
         }
 
-        let classifier_runtime = self.classifier_runtime.get().cloned().or_else(|| {
-            binding
-                .router
-                .kv_router_if_enabled()
-                .and_then(|kv| kv.request_classifier_runtime())
-        });
+        // Only a binding whose router has the classifier classifies the request, so only
+        // such a binding starts a lifecycle for it.
+        let classifier_runtime = binding
+            .owns_request_classifier
+            .then(|| binding.router.kv_router_if_enabled())
+            .flatten()
+            .and_then(|kv| kv.request_classifier_runtime());
         let mut request_lifecycle = None;
         // Where a failed attempt parks the lifecycle for its retry: the request's migration
         // state, unless the request may not be replayed. Read only with a lifecycle, and
