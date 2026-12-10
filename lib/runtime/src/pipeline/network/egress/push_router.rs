@@ -342,6 +342,23 @@ mod tests {
     use crate::{engine::AsyncEngine, pipeline::SingleIn};
 
     #[test]
+    fn router_mode_telemetry_labels_are_stable() {
+        assert_eq!(RouterMode::RoundRobin.telemetry_label(), "round-robin");
+        assert_eq!(RouterMode::Random.telemetry_label(), "random");
+        assert_eq!(
+            RouterMode::PowerOfTwoChoices.telemetry_label(),
+            "power-of-two-choices"
+        );
+        assert_eq!(RouterMode::KV.telemetry_label(), "kv");
+        assert_eq!(RouterMode::Direct.telemetry_label(), "direct");
+        assert_eq!(RouterMode::LeastLoaded.telemetry_label(), "least-loaded");
+        assert_eq!(
+            RouterMode::DeviceAwareWeighted.telemetry_label(),
+            "device-aware-weighted"
+        );
+    }
+
+    #[test]
     fn selectors_resolve_once_per_mode_and_are_required_for_picking_modes() {
         let modes = |resolved: Vec<(RouterMode, Arc<dyn InstanceSelector>)>| {
             resolved

@@ -1000,6 +1000,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_resolver_implementation_remains_source_compatible() {
+        struct LegacyResolver;
+
+        impl IpResolver for LegacyResolver {
+            fn local_ip(&self) -> Result<IpAddr, Error> {
+                Err(Error::LocalIpAddressNotFound)
+            }
+
+            fn local_ipv6(&self) -> Result<IpAddr, Error> {
+                Err(Error::LocalIpAddressNotFound)
+            }
+        }
+
+        fn assert_resolver<T: IpResolver>() {}
+        assert_resolver::<LegacyResolver>();
+    }
+
+    #[test]
     fn host_override_is_trimmed_and_empty_is_unset() {
         assert_eq!(
             host_override_from_lookup("TEST_HOST", |_| Some(OsString::from(" ib0 "))).unwrap(),
