@@ -353,6 +353,29 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
         (obs.client_rtt_ms, obs.replan_interval_ms),
         (Some(12), Some(250))
     );
+
+    // 8-element predict/1: client_rtt_ms with no replan_interval_ms after it.
+    let envelope8 = (
+        "predict/1",
+        "request-11",
+        "arm",
+        "episode",
+        9,
+        Some(400u32),
+        serde_bytes::Bytes::new(b"packed observation"),
+        Some(12u32),
+    );
+    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope8).unwrap());
+    let request = PolicyRequest::decode(frame, "stock-session", 2).unwrap();
+    let reply = request.predict(server.client.clone(), BUDGET).await;
+    let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
+        rmp_serde::from_slice(&reply.data).unwrap();
+    assert_eq!((version, id, status), ("result/1", "request-11", "ok"));
+    let obs = server.last_obs.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (obs.client_rtt_ms, obs.replan_interval_ms),
+        (Some(12), None)
+    );
 }
 
 #[tokio::test]
