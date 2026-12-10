@@ -325,6 +325,9 @@ struct PrefillBinding {
     /// and changes when the binding is rebuilt.
     prefill_router_mode: RouterMode,
     encoder_result_requires_prefill: bool,
+    /// The request classifier is installed on this binding's router, so the prefill hop
+    /// classifies, queues and gates each request. Fixed when the binding is built.
+    owns_request_classifier: bool,
 }
 
 struct PrefillBuildContext {

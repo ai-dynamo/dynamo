@@ -457,6 +457,7 @@ impl PrefillRouter {
             "Activating prefill router"
         );
 
+        let mut owns_request_classifier = false;
         let router = if prefill_router_mode.is_kv_routing() {
             if let (Some(plugins), Some(config)) =
                 (&context.plugins, routing.kv_router_config.as_ref())
@@ -525,6 +526,7 @@ impl PrefillRouter {
                     Arc::clone(context.classifier_runtime.get().unwrap_or(&built))
                 };
                 kv_chooser.install_request_classifier_runtime(runtime)?;
+                owns_request_classifier = true;
             }
 
             let affinity = create_affinity_coordinator(
@@ -572,6 +574,7 @@ impl PrefillRouter {
             router,
             prefill_router_mode,
             encoder_result_requires_prefill: advertisement.encoder_result_requires_prefill,
+            owns_request_classifier,
         })
     }
 
@@ -712,6 +715,18 @@ impl PrefillRouter {
                     router_ref
                         .handoff_needs_prefill
                         .store(binding.encoder_result_requires_prefill, Ordering::Release);
+                    if router_ref.conditional_disagg_policy.is_enabled()
+                        && router_ref.classifier_suppresses_bypass(Some(&binding))
+                    {
+                        tracing::warn!(
+                            model_name = %router_ref.model_name,
+                            namespace = %router_ref.namespace,
+                            %endpoint_id,
+                            "Conditional disaggregation is enabled but suppressed: the prefill \
+                             router owns the request classifier, and a bypass to decode would \
+                             skip classification and the dispatch gate"
+                        );
+                    }
                     router_ref.binding.store(Some(Arc::new(binding)));
                     router_ref
                         .lifecycle

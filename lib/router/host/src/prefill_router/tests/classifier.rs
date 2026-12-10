@@ -264,11 +264,43 @@ struct DisaggFixture {
     decode_host: Arc<RoutingHost>,
 }
 
+/// How the prefill hop of a [`DisaggFixture`] is wired.
+#[derive(Default)]
+struct PrefillWiring {
+    /// Installed on the prefill binding's `KvRouter`, as an activated binding has it.
+    classifier: Option<Box<dyn RequestClassifier>>,
+    /// The frontend's plugin bundle, as `ModelWatcher` hands it to the prefill router.
+    plugins: Option<crate::plugins::RouterPluginBuilder>,
+    /// The prefill router's own config; `Some` also connects the decode host, as
+    /// conditional disaggregation needs.
+    router_config: Option<KvRouterConfig>,
+}
+
 impl DisaggFixture {
     async fn new(
         namespace: &str,
         decode_mode: RouterMode,
         classifier: Box<dyn RequestClassifier>,
+        prefill_dispatch: Arc<ScriptedDispatch>,
+        decode_dispatch: Arc<ScriptedDispatch>,
+    ) -> Self {
+        Self::with_wiring(
+            namespace,
+            decode_mode,
+            PrefillWiring {
+                classifier: Some(classifier),
+                ..Default::default()
+            },
+            prefill_dispatch,
+            decode_dispatch,
+        )
+        .await
+    }
+
+    async fn with_wiring(
+        namespace: &str,
+        decode_mode: RouterMode,
+        wiring: PrefillWiring,
         prefill_dispatch: Arc<ScriptedDispatch>,
         decode_dispatch: Arc<ScriptedDispatch>,
     ) -> Self {
@@ -316,9 +348,12 @@ impl DisaggFixture {
         )
         .await
         .unwrap();
-        prefill_chooser
-            .install_request_classifier(classifier)
-            .unwrap();
+        let owns_request_classifier = wiring.classifier.is_some();
+        if let Some(classifier) = wiring.classifier {
+            prefill_chooser
+                .install_request_classifier(classifier)
+                .unwrap();
+        }
         let prefill_host = Arc::new(
             RoutingHost::builder(prefill_client, RouterMode::KV)
                 .kv_router(Arc::new(prefill_chooser))
@@ -416,29 +451,55 @@ impl DisaggFixture {
         };
 
         let (_activation_tx, activation_rx) = oneshot::channel();
-        let prefill_router = PrefillRouter::new_with_selection_policy(
-            Some(activation_rx),
-            Arc::new(TestEndpointProvider::default()),
-            decode_mode,
-            false,
-            16,
-            None,
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            SessionAffinityMode::Hard,
-            "model".to_string(),
-            namespace.to_string(),
-            LoadThresholdHandle::new(Default::default()),
-            CancellationToken::new(),
-            None,
-        );
+        let connects_decode_host = wiring.router_config.is_some();
+        let prefill_router = match wiring.plugins {
+            Some(plugins) => PrefillRouter::new_with_plugins(
+                Some(activation_rx),
+                Arc::new(TestEndpointProvider::default()),
+                decode_mode,
+                false,
+                16,
+                wiring.router_config,
+                plugins,
+                None,
+                None,
+                SessionAffinityMode::Hard,
+                "model".to_string(),
+                namespace.to_string(),
+                LoadThresholdHandle::new(Default::default()),
+                CancellationToken::new(),
+                None,
+            ),
+            None => PrefillRouter::new_with_selection_policy(
+                Some(activation_rx),
+                Arc::new(TestEndpointProvider::default()),
+                decode_mode,
+                false,
+                16,
+                wiring.router_config,
+                SelectionPolicySource::Registry,
+                None,
+                None,
+                SessionAffinityMode::Hard,
+                "model".to_string(),
+                namespace.to_string(),
+                LoadThresholdHandle::new(Default::default()),
+                CancellationToken::new(),
+                None,
+            ),
+        };
+        if connects_decode_host {
+            prefill_router
+                .set_decode_routing_host(decode_host.clone())
+                .unwrap();
+        }
         prefill_router.binding.store(Some(Arc::new(PrefillBinding {
             target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
             endpoint_id: prefill_ep.id(),
             router: prefill_host,
             prefill_router_mode: RouterMode::KV,
             encoder_result_requires_prefill: false,
+            owns_request_classifier,
         })));
         prefill_router
             .lifecycle
@@ -863,6 +924,97 @@ async fn decode_stream_that_ends_in_failure_aborts_prefill_classifier_lifecycle(
             "{namespace}"
         );
     }
+}
+
+/// Conditional disaggregation that bypasses every request: nothing is cached, so the
+/// net-new ratio is 1.0, under the threshold.
+fn always_bypass() -> KvRouterConfig {
+    KvRouterConfig {
+        conditional_disagg_enabled: true,
+        conditional_disagg_eff_isl_ratio_threshold: 2.0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn conditional_bypass_is_suppressed_only_by_a_classifier_the_prefill_binding_owns() {
+    // The prefill binding owns the classifier: a bypass would skip it, so the request takes
+    // the remote prefill path and is classified.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
+    let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![50])]);
+    let fixture = DisaggFixture::with_wiring(
+        "test-prefill-cls-bypass-suppressed",
+        RouterMode::KV,
+        PrefillWiring {
+            classifier: Some(Box::new(RecordingClassifier {
+                events: tx,
+                backend_priority: None,
+                reject_with: None,
+            })),
+            router_config: Some(always_bypass()),
+            ..Default::default()
+        },
+        prefill_dispatch.clone(),
+        decode_dispatch.clone(),
+    )
+    .await;
+    assert!(fixture.prefill_router.conditional_disagg_enabled());
+    let stream = fixture
+        .run("req-owned", test_request(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    assert_eq!(prefill_dispatch.calls(), 1);
+    assert_eq!(decode_dispatch.calls(), 1);
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Classify {
+            request_id: "req-owned".to_string()
+        }
+    );
+
+    // The classifier is configured but not installed on the prefill binding, so no hop
+    // classifies: the bypass stays available.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let factory: dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory =
+        Arc::new(move |_context| {
+            Box::new(RecordingClassifier {
+                events: tx.clone(),
+                backend_priority: None,
+                reject_with: None,
+            })
+        });
+    let plugins = crate::plugins::RouterPluginBuilder::new(
+        dynamo_kv_router::plugins::host::RouterPlugins::default().with_request_classifier(factory),
+    );
+    assert!(plugins.has_request_classifier());
+    let prefill_dispatch = ScriptedDispatch::new(vec![]);
+    let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![51])]);
+    let fixture = DisaggFixture::with_wiring(
+        "test-prefill-cls-bypass-allowed",
+        RouterMode::KV,
+        PrefillWiring {
+            plugins: Some(plugins),
+            router_config: Some(always_bypass()),
+            ..Default::default()
+        },
+        prefill_dispatch.clone(),
+        decode_dispatch.clone(),
+    )
+    .await;
+    let stream = fixture
+        .run("req-unowned", test_request(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    assert_eq!(
+        prefill_dispatch.calls(),
+        0,
+        "the request must bypass prefill"
+    );
+    assert_eq!(decode_dispatch.calls(), 1);
+    assert!(rx.try_recv().is_err(), "no hop classified the request");
 }
 
 #[tokio::test]

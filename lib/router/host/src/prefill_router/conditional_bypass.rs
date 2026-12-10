@@ -36,6 +36,22 @@ impl PrefillRouter {
     }
 }
 
+impl PrefillRouter {
+    /// Whether `binding` rules out the conditional bypass: its prefill hop classifies the
+    /// request and the decode router could not.
+    pub(super) fn classifier_suppresses_bypass(
+        &self,
+        binding: Option<&super::PrefillBinding>,
+    ) -> bool {
+        binding.is_some_and(|binding| binding.owns_request_classifier)
+            && !self
+                .decode_routing_host
+                .get()
+                .and_then(|host| host.kv_router_if_enabled())
+                .is_some_and(|kv| kv.has_request_classifier())
+    }
+}
+
 fn decode_gate_allows_bypass(
     policy_says_bypass: bool,
     decode_gate_configured: bool,
@@ -85,25 +101,14 @@ impl PrefillRouter {
             return Ok(None);
         }
 
-        // When prefill owns a request classifier / dispatch gate and decode does
-        // not, bypassing remote prefill directly onto an unclassified decode host
-        // would skip classification and gating.
-        let prefill_has_classifier = self
-            .plugins
-            .as_ref()
-            .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier)
-            || self.binding().is_some_and(|binding| {
-                binding
-                    .router
-                    .kv_router_if_enabled()
-                    .is_some_and(|kv| kv.has_request_classifier())
-            });
-        let decode_has_classifier = self
-            .decode_routing_host
-            .get()
-            .and_then(|host| host.kv_router_if_enabled())
-            .is_some_and(|kv| kv.has_request_classifier());
-        if prefill_has_classifier && !decode_has_classifier {
+        // A bypass sends the request straight to decode. When the prefill hop owns the
+        // request classifier and decode has none, that would skip classification and the
+        // dispatch gate.
+        if self.classifier_suppresses_bypass(self.binding().as_deref()) {
+            tracing::debug!(
+                request_id,
+                "Skipping conditional disagg because the prefill router owns the request classifier"
+            );
             return Ok(None);
         }
 
