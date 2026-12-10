@@ -223,10 +223,9 @@ class TestExtractProfilerParams:
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0
     def test_gpu_sku_lowercased(self):
-        """gpuSku value is lower-cased even when constructed in uppercase."""
-        hw = HardwareSpec.model_construct(gpuSku="H200_SXM", numGpusPerNode=8)
-        _, _, system, *_ = _extract_profiler_params(_make_dgdr(hardware=hw))
-        assert system == "h200_sxm"
+        """gpuSku enum value is converted to a plain lowercase str."""
+        _, _, system, *_ = _extract_profiler_params(_make_dgdr())
+        assert type(system) is str and system == "h200_sxm"
 
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0

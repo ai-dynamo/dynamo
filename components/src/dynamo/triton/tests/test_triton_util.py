@@ -42,10 +42,11 @@ pytestmark = [
 def test_endpoint_slug_format_and_determinism(raw: str, expected_prefix: str):
     slug = endpoint_slug(raw)
     assert re.fullmatch(r"[a-z0-9_-]+", slug), slug
-    assert endpoint_slug(raw) == slug
     prefix, _, suffix = slug.rpartition("_")
     assert prefix == expected_prefix
     assert re.fullmatch(r"[0-9a-f]{8}", suffix), suffix
+    if raw == "identity":
+        assert slug == "identity_689f6a62"
 
 
 def test_endpoint_slug_differentiates_prefix_collisions():

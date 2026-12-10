@@ -3,8 +3,8 @@
 
 """Unit tests for video diffusion components.
 
-Tests for Modality enum, DiffusionConfig, VideoGenerationHandler helpers,
-video protocol types, and concurrency safety.
+Tests for Modality enum, VideoGenerationHandler helpers, DiffusionEngine
+generation, and concurrency safety.
 
 These tests do NOT require visual_gen, torch, or GPU - they test logic only.
 """

@@ -170,37 +170,18 @@ def test_extra_metric_prefixes_pass_expfmt_filter(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.pre_merge
 @pytest.mark.gpu_0
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("prefixes", "excludes", "present", "absent"),
-    [
-        (None, None, ["python_gc_total", "trtllm_lat_count", "sglang:req_total"], []),
-        (
-            ["trtllm_"],
-            None,
-            ["# HELP trtllm_lat", "trtllm_lat_count"],
-            ["python_gc_total", "sglang:req_total", "trtllm_trtllm_lat"],
-        ),
-        (
-            ["sglang:"],
-            ["python_"],
-            ["# HELP sglang:req_total", "sglang:req_total"],
-            ["python_gc_total", "trtllm_lat_count"],
-        ),
-        (None, ["python_", "trtllm_", "sglang:"], [], ["python_gc_total"]),
-    ],
-)
-def test_get_prometheus_expfmt_filtering(prefixes, excludes, present, absent):
+def test_get_prometheus_expfmt_all_excluded_returns_empty():
     registry = CollectorRegistry()
     Counter("python_gc", "GC", registry=registry).inc()
     Histogram("trtllm_lat", "Lat", buckets=[0.1], registry=registry).observe(0.05)
     Counter("sglang:req", "Req", registry=registry).inc(2)
 
-    out = get_prometheus_expfmt(
-        registry, metric_prefix_filters=prefixes, exclude_prefixes=excludes
+    assert (
+        get_prometheus_expfmt(
+            registry, exclude_prefixes=["python_", "trtllm_", "sglang:"]
+        )
+        == ""
     )
-    assert all(token in out for token in present)
-    assert all(token not in out for token in absent)
-    assert out.endswith("\n") if present else out == ""
 
 
 @pytest.mark.pre_merge

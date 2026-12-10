@@ -41,13 +41,7 @@ pytestmark = [
 # This part of the test has been covered in test_trtllm_video_diffusion.py
 
 # =============================================================================
-# Part 2: DiffusionConfig Tests
-# =============================================================================
-
-# This part of the test has been covered in test_trtllm_video_diffusion.py
-
-# =============================================================================
-# Part 3: VideoGenerationHandler Helper Tests
+# Part 2: VideoGenerationHandler Helper Tests
 # =============================================================================
 
 
