@@ -5,6 +5,8 @@ package controller
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"maps"
 	"testing"
 
@@ -22,6 +24,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -99,8 +102,12 @@ func newMPISSHTestReconciler(t *testing.T, objects ...client.Object) *DynamoGrap
 // reconcileMPISSHTestDGD runs one DGD reconcile, which writes its shared resources and PodCliqueSet.
 func reconcileMPISSHTestDGD(t *testing.T, reconciler *DynamoGraphDeploymentReconciler, dgd *v1beta1.DynamoGraphDeployment) {
 	t.Helper()
-	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dgd)})
+	result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dgd)})
 	require.NoError(t, err)
+	if result.Requeue {
+		_, err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dgd)})
+		require.NoError(t, err)
+	}
 }
 
 // mpiSSHVolumes returns, per rendered Grove clique of the DGD, the Secret volume mounted at /ssh-pk.
@@ -179,6 +186,7 @@ func TestDGDReconcileGivesEachTRTLLMMultinodeDGDItsOwnMPISSHKey(t *testing.T) {
 		require.Equal(t, string(original.UID), persisted.Annotations[mpiSSHKeyCreatedAnnotation])
 		recreated := newMPISSHTestDGD("team-a", "graph", "uid-recreated", mpiSSHTestOriginVersion)
 		recreated.Annotations = maps.Clone(persisted.Annotations)
+		delete(recreated.Annotations, mpiSSHKeyCreatedAnnotation)
 		reconciler = newMPISSHTestReconciler(t, recreated, leftover)
 		reconcileMPISSHTestDGD(t, reconciler, recreated)
 
@@ -293,7 +301,7 @@ func TestDGDMPISSHSecretDeletionRequiresDGDRecreation(t *testing.T) {
 	dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", mpiSSHTestOriginVersion)
 	reconciler := newMPISSHTestReconciler(t, dgd)
 	sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
-	require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
+	require.ErrorIs(t, sshKeys.Reconcile(t.Context(), dgd), errMPISSHKeyPending)
 	require.Equal(t, string(dgd.UID), dgd.Annotations[mpiSSHKeyCreatedAnnotation])
 	persisted := &v1beta1.DynamoGraphDeployment{}
 	require.NoError(t, reconciler.Get(t.Context(), client.ObjectKeyFromObject(dgd), persisted))
@@ -339,7 +347,12 @@ func TestDGDMPISSHSecretForInheritedBackend(t *testing.T) {
 			sshKeys := newDGDSSHKeysReconciler(reconciler.Client, reconciler.Client, mpiSSHTestSecretName, reconciler.SSHKeyManager)
 
 			t.Log("Provision the serving path's key while preserving older provider behavior")
-			require.NoError(t, sshKeys.Reconcile(t.Context(), dgd))
+			err := sshKeys.Reconcile(t.Context(), dgd)
+			if tc.origin == "1.8.0" {
+				require.ErrorIs(t, err, errMPISSHKeyPending)
+			} else {
+				require.NoError(t, err)
+			}
 			for _, name := range []string{mpiSSHTestSecretName, "mpi-ssh-uid-a"} {
 				identity := &corev1.Secret{}
 				err := reconciler.Get(t.Context(), client.ObjectKey{Namespace: dgd.Namespace, Name: name}, identity)
@@ -385,4 +398,46 @@ func TestDGDMPISSHSecretLegacyMixedGroveBackends(t *testing.T) {
 	newer := dgd.DeepCopy()
 	newer.Annotations["nvidia.com/dynamo-operator-origin-version"] = "1.8.0"
 	require.ErrorContains(t, sshKeys.Reconcile(t.Context(), newer), "multiple backend frameworks")
+}
+
+func TestDGDReconcileConfirmsMPISSHKeyLoss(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing_%t", missing), func(t *testing.T) {
+			t.Log("Provision the key and persist the marker through the outer controller")
+			dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", mpiSSHTestOriginVersion)
+			reconciler := newMPISSHTestReconciler(t, dgd)
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dgd)})
+			require.NoError(t, err)
+			require.True(t, result.Requeue)
+			sets := &grovev1alpha1.PodCliqueSetList{}
+			require.NoError(t, reconciler.List(t.Context(), sets, client.InNamespace(dgd.Namespace)))
+			require.Empty(t, sets.Items, "provisioning must return before workload rendering")
+			apiClient := reconciler.Client
+			key := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}
+			identity := &corev1.Secret{}
+			require.NoError(t, apiClient.Get(t.Context(), key, identity))
+			if missing {
+				require.NoError(t, apiClient.Delete(t.Context(), identity))
+			}
+
+			t.Log("Hide the Secret from the cache while retaining an independent API reader")
+			reconciler.APIReader = apiClient
+			reconciler.Client = interceptor.NewClient(apiClient.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, kubeClient client.WithWatch, objectKey client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok && objectKey == key {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+					}
+					return kubeClient.Get(ctx, objectKey, obj, opts...)
+				},
+			})
+			_, err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dgd)})
+			if missing {
+				require.ErrorContains(t, err, "recreate the DGD")
+				require.True(t, apierrors.IsNotFound(apiClient.Get(t.Context(), key, &corev1.Secret{})))
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, apiClient.Get(t.Context(), key, &corev1.Secret{}))
+			}
+		})
+	}
 }

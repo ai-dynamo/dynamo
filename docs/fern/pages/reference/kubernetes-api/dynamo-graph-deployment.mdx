@@ -65,7 +65,10 @@ The key is created once during the DGD's lifetime. If it is deleted, recreate
 the DGD to recover. The new DGD gets a new UID, Secret name, and key; garbage
 collection removes the old owned Secret. The operator records initial key
 creation before rendering workloads and does not replace a lost key under
-its old name.
+its old name. Admission permits only the operator to set
+`nvidia.com/mpi-ssh-key-created` to the DGD UID and rejects changes or removal
+once set. Keep this annotation out of authored manifests. The controller
+confirms a missing key on the API server before requiring DGD recreation.
 
 ## Grove multinode restart cascade (opt-in)
 

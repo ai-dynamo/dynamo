@@ -285,7 +285,7 @@ func (r *DynamoGraphDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) err
 
 // controllerBuilder shares production watches and indexes with instrumented reconcilers.
 func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*builder.Builder, error) {
-	// Use the API server only to verify ownership after a competing Secret create.
+	// Use the API server to confirm key loss or ownership when the Secret cache lags.
 	r.APIReader = mgr.GetAPIReader()
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
@@ -318,6 +318,8 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 			handler.EnqueueRequestsFromMapFunc(mapDGDWorkerPodToRequests),
 			builder.WithPredicates(dgdWorkerPodEventPredicate()),
 		).
+		// Key creation and deletion must enqueue the graph even when its spec is unchanged.
+		Owns(&corev1.Secret{}).
 		Owns(&nvidiacomv1beta1.DynamoComponentDeployment{}, builder.WithPredicates(predicate.Funcs{
 			CreateFunc:  func(ce event.CreateEvent) bool { return true },
 			DeleteFunc:  func(de event.DeleteEvent) bool { return true },

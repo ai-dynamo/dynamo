@@ -152,6 +152,7 @@ type admissionTestCase struct {
 	oldObject          runtime.Object
 	oldBeforeUpdate    runtime.Object
 	mutateObject       func(*testing.T, map[string]any)
+	mutateUpdateObject func(*testing.T, *unstructured.Unstructured) // sees the stored UID after fixture changes
 	gates              features.Gate
 	seedGates          *features.Gates
 	seedWithoutWebhook bool
@@ -217,6 +218,9 @@ func runAdmissionTest(t *testing.T, test admissionTestCase) *unstructured.Unstru
 		oldFixture, _ := admissionObject(t, test.oldObject, env.Namespace(), nil)
 		current = applyAdmissionFixtureChanges(old, oldFixture, current)
 		current.SetResourceVersion(old.GetResourceVersion())
+		if test.mutateUpdateObject != nil {
+			test.mutateUpdateObject(t, current)
+		}
 		if test.statusOnly {
 			t.Log("Write the status subresource while leaving the immutable spec unchanged")
 			status, found, statusErr := unstructured.NestedMap(mustUnstructured(t, test.object), "status")

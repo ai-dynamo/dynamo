@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -34,7 +35,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-const mpiSSHKeyCreatedAnnotation = "nvidia.com/mpi-ssh-key-created"
+const mpiSSHKeyCreatedAnnotation = commonconsts.KubeAnnotationMPISSHKeyCreated
+
+var errMPISSHKeyPending = errors.New("waiting for MPI SSH key provisioning")
 
 // dgdSSHKeysReconciler owns multinode MPI SSH key material: the shared namespace
 // replica and, for gated DGDs, the DGD's own key pair.
@@ -89,11 +92,15 @@ func (r *dgdSSHKeysReconciler) Reconcile(
 
 	// Record provisioning before any workload is rendered so a lost key is never replaced by name.
 	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] != string(dgd.UID) {
+		before := dgd.DeepCopy()
 		if dgd.Annotations == nil {
 			dgd.Annotations = make(map[string]string)
 		}
 		dgd.Annotations[mpiSSHKeyCreatedAnnotation] = string(dgd.UID)
-		return r.client.Update(ctx, dgd)
+		if err := r.client.Patch(ctx, dgd, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		return errMPISSHKeyPending
 	}
 	return nil
 }
@@ -188,8 +195,19 @@ func (r *dgdSSHKeysReconciler) ensureDGDSecret(ctx context.Context, dgd *nvidiac
 		return err
 	}
 
+	// A durable marker can reach the cache before its Secret. Confirm loss before requiring recreation;
+	// the owned Secret watch drives later cache convergence without regenerating a marked key.
 	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] == string(dgd.UID) {
-		return fmt.Errorf("MPI SSH key %s is missing; recreate the DGD to provision a new key", key)
+		if err := r.apiReader.Get(ctx, key, existing); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("MPI SSH key %s is missing; recreate the DGD to provision a new key", key)
+			}
+			return err
+		}
+		if !metav1.IsControlledBy(existing, dgd) {
+			return fmt.Errorf("secret %s exists and is not controlled by this DGD", key)
+		}
+		return nil
 	}
 
 	// Generate a new key pair under the shared Secret's key names, so the launch scripts are unchanged.

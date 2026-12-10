@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -164,6 +165,12 @@ func (p *groveProgram) Reconcile(
 	checkpoints, err := p.sharedResources.Reconcile(ctx, req.DGD)
 	if checkpoints.Statuses != nil {
 		programResult.Status.Checkpoints = checkpoints.Statuses
+	}
+
+	// Persist the key marker in a separate pass before rendering workloads.
+	if errors.Is(err, errMPISSHKeyPending) {
+		programResult.Requeue = true
+		return programResult, nil
 	}
 	if err != nil {
 		return programResult, err
