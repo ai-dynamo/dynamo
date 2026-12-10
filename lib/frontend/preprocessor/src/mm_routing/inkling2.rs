@@ -11,29 +11,30 @@ use serde_json::Value;
 use dynamo_frontend_protocols::TokenIdType;
 
 use super::config::read_json;
-use super::image::{ImagePromptKind, ImageRoutingBackend};
 
 const IMAGE_PROCESSOR_TYPE: &str = "Inkling2ImageProcessor";
 const PROCESSOR_CLASS: &str = "Inkling2Processor";
 const DEFAULT_IMAGE_TOKEN: &str = "<|unused_200054|>";
 
-pub(super) fn supports_model_type(model_type: Option<&str>) -> bool {
+fn supports_model_type(model_type: Option<&str>) -> bool {
     matches!(model_type, Some("inkling2" | "inkling2_loop"))
 }
 
-pub(super) struct Inkling2ImageRoutingBackend {
+pub(super) struct Inkling2Planner {
     patch_width: u32,
     patch_height: u32,
-    image_token_id: TokenIdType,
+    pub(super) image_token_id: TokenIdType,
 }
 
-impl Inkling2ImageRoutingBackend {
-    pub(super) fn try_new(model_dir: &Path) -> Result<Self> {
-        let config = read_json(model_dir, "config.json")?;
-        anyhow::ensure!(
-            supports_model_type(config.get("model_type").and_then(Value::as_str)),
-            "mm-routing: config.json model_type is not an Inkling 2 family"
-        );
+impl Inkling2Planner {
+    /// `None` when `config.json` does not name an Inkling 2 family.
+    pub(super) fn try_new(model_dir: &Path) -> Result<Option<Self>> {
+        let Ok(config) = read_json(model_dir, "config.json") else {
+            return Ok(None);
+        };
+        if !supports_model_type(config.get("model_type").and_then(Value::as_str)) {
+            return Ok(None);
+        }
 
         let processor_cfg_path = model_dir.join("processor_config.json");
         let (image_processor, image_token_str) = if processor_cfg_path.exists() {
@@ -93,16 +94,14 @@ impl Inkling2ImageRoutingBackend {
         let image_token_id =
             resolve_image_token_id(model_dir, &config, image_token_str.as_deref())?;
 
-        Ok(Self {
+        Ok(Some(Self {
             patch_width,
             patch_height,
             image_token_id,
-        })
+        }))
     }
-}
 
-impl ImageRoutingBackend for Inkling2ImageRoutingBackend {
-    fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
+    pub(super) fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
         anyhow::ensure!(
             width > 0 && height > 0,
             "mm-routing: Inkling 2 image dimensions must be positive, got {width}x{height}"
@@ -113,14 +112,6 @@ impl ImageRoutingBackend for Inkling2ImageRoutingBackend {
             .context("mm-routing: Inkling 2 patch column count overflow")?;
         rows.checked_mul(cols)
             .context("mm-routing: Inkling 2 image token count overflow")
-    }
-
-    fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
-        Some(ImagePromptKind::RepeatedPad)
-    }
-
-    fn placeholder_token_id(&self) -> Option<TokenIdType> {
-        Some(self.image_token_id)
     }
 }
 
@@ -204,7 +195,8 @@ fn lookup_in_tokenizer_json(tokenizer_json: &Value, token: &str) -> Option<Token
 mod tests {
     use super::*;
     use crate::mm_routing::image::{
-        ImageRoutingProcessor, resolve_exact_routing_image_token_id, resolve_routing_tokens,
+        ImagePromptKind, ImageRoutingProcessor, resolve_exact_routing_image_token_id,
+        resolve_routing_tokens,
     };
     use crate::{MmRoutingEntry, OpenAIPreprocessor};
     use dynamo_model_card::checked_file::CheckedFile;
@@ -268,12 +260,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             write_inkling2_checkpoint(dir.path(), model_type, with_tc);
 
-            let counter = ImageRoutingProcessor::try_new(
-                "thinkingmachines/Inkling-2-Mini",
-                Some(model_type),
-                dir.path(),
-            )
-            .unwrap();
+            let counter =
+                ImageRoutingProcessor::try_new("thinkingmachines/Inkling-2-Mini", dir.path())
+                    .unwrap();
             for ((w, h), expected) in [
                 ((1, 1), 1),
                 ((40, 40), 1),
@@ -283,10 +272,7 @@ mod tests {
             ] {
                 assert_eq!(counter.count_tokens(w, h).unwrap(), expected);
             }
-            assert_eq!(
-                counter.routing_prompt_kind(),
-                Some(ImagePromptKind::RepeatedPad)
-            );
+            assert_eq!(counter.routing_prompt_kind(), ImagePromptKind::Planner);
 
             let resolved = resolve_routing_tokens(
                 "thinkingmachines/Inkling-2-Mini",
@@ -294,10 +280,6 @@ mod tests {
                 Some(&counter),
             );
             assert_eq!(resolved.image_token_id, Some(200054));
-            assert_eq!(
-                resolved.image_prompt_kind,
-                Some(ImagePromptKind::RepeatedPad)
-            );
             assert_eq!(
                 resolve_exact_routing_image_token_id("thinkingmachines/Inkling-2-Mini", dir.path()),
                 Some(200054)
@@ -319,12 +301,8 @@ mod tests {
         )
         .unwrap();
 
-        let counter = ImageRoutingProcessor::try_new(
-            "thinkingmachines/Inkling-2-Mini",
-            Some("inkling2_loop"),
-            dir.path(),
-        )
-        .unwrap();
+        let counter =
+            ImageRoutingProcessor::try_new("thinkingmachines/Inkling-2-Mini", dir.path()).unwrap();
         assert_eq!(counter.count_tokens(80, 80).unwrap(), 4);
         assert_eq!(
             resolve_exact_routing_image_token_id("thinkingmachines/Inkling-2-Mini", dir.path()),
@@ -336,12 +314,8 @@ mod tests {
     fn inkling2_rejects_zero_dimensions_and_unsupported_resize() {
         let dir = tempfile::tempdir().unwrap();
         write_inkling2_checkpoint(dir.path(), "inkling2_loop", true);
-        let counter = ImageRoutingProcessor::try_new(
-            "thinkingmachines/Inkling-2-Mini",
-            Some("inkling2_loop"),
-            dir.path(),
-        )
-        .unwrap();
+        let counter =
+            ImageRoutingProcessor::try_new("thinkingmachines/Inkling-2-Mini", dir.path()).unwrap();
         assert!(counter.count_tokens(0, 40).is_err());
         assert!(counter.count_tokens(40, 0).is_err());
 
@@ -352,12 +326,7 @@ mod tests {
         std::fs::write(&proc_path, proc_cfg.to_string()).unwrap();
 
         assert!(
-            ImageRoutingProcessor::try_new(
-                "thinkingmachines/Inkling-2-Mini",
-                Some("inkling2_loop"),
-                dir.path(),
-            )
-            .is_err()
+            ImageRoutingProcessor::try_new("thinkingmachines/Inkling-2-Mini", dir.path()).is_err()
         );
         assert_eq!(
             resolve_exact_routing_image_token_id("thinkingmachines/Inkling-2-Mini", dir.path()),
@@ -392,7 +361,7 @@ mod tests {
             height: 80,
         }];
         let routing = preprocessor
-            .build_mm_exact_routing_info(&entries, &frontend_ids, None)
+            .build_mm_exact_routing_info(&entries, &frontend_ids)
             .unwrap();
         assert_eq!(routing.expanded_prompt_len, 7);
 

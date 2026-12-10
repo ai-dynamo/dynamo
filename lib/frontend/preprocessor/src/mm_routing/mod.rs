@@ -12,12 +12,11 @@ mod config;
 pub(super) mod dmm;
 pub mod image;
 pub(super) mod inkling2;
-pub(super) mod nemotron;
 mod qwen3;
 
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
 use dynamo_frontend_protocols::TokenIdType;
@@ -164,6 +163,47 @@ pub(crate) struct VideoRoutingInput<'a> {
     pub sampled_timestamps: &'a [f64],
 }
 
+impl VideoRoutingInput<'_> {
+    /// The source frame of each sampled frame.
+    fn frame_indices(&self) -> Result<Vec<u64>> {
+        anyhow::ensure!(
+            self.frame_count > 0,
+            "mm-routing: video requires at least one sampled frame"
+        );
+        anyhow::ensure!(
+            self.sampled_timestamps.len() == self.frame_count,
+            "mm-routing: sampled timestamp count {} does not match frame count {}",
+            self.sampled_timestamps.len(),
+            self.frame_count
+        );
+        anyhow::ensure!(
+            self.source_fps.is_finite() && self.source_fps > 0.0,
+            "mm-routing: video source fps must be finite and positive"
+        );
+        anyhow::ensure!(
+            (self.sampled_timestamps.iter())
+                .all(|timestamp| timestamp.is_finite() && *timestamp >= 0.0),
+            "mm-routing: sampled timestamps must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            self.sampled_timestamps
+                .windows(2)
+                .all(|pair| pair[0] <= pair[1]),
+            "mm-routing: sampled timestamps must be non-decreasing"
+        );
+        (self.sampled_timestamps.iter())
+            .map(|timestamp| {
+                let index = (timestamp * self.source_fps).round_ties_even();
+                anyhow::ensure!(
+                    index <= u64::MAX as f64,
+                    "mm-routing: sampled frame index is out of range"
+                );
+                Ok(index as u64)
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct VideoRoutingReplacement {
     pub placeholder_token_id: TokenIdType,
     /// Token ID passed to the worker KV-event normalizer for video runs.
@@ -177,7 +217,7 @@ pub(crate) struct VideoRoutingReplacement {
 
 enum SupportedVideoModel {
     Qwen3(qwen3::Qwen3VideoRoutingSpec),
-    Nemotron(nemotron::NemotronVideoRoutingSpec),
+    Nemotron(dmm::DmmNemotronVideo),
     #[cfg(test)]
     TestStub,
 }
@@ -195,31 +235,22 @@ impl VideoRoutingProcessor {
     }
 
     pub(crate) fn try_new(
-        model_id: &str,
-        model_type: &str,
         model_dir: &Path,
         tokenizer: Arc<dyn Tokenizer>,
         contracts: VideoProcessorContracts,
     ) -> Result<Option<Self>> {
-        let model = if qwen3::supports_model_type(model_type) {
-            SupportedVideoModel::Qwen3(qwen3::Qwen3VideoRoutingSpec::from_model_dir(
-                model_id,
-                model_type,
+        // A worker publishes a video contract only for its model's video
+        // processor; `dynamo-multimodal` then decides whether it can plan the
+        // checkpoint.
+        let model = if let Some(contract) = contracts.nemotron {
+            SupportedVideoModel::Nemotron(dmm::DmmNemotronVideo::try_new(
                 model_dir,
                 tokenizer,
-                contracts
-                    .qwen
-                    .context("mm-routing: Qwen video worker contract is missing")?,
+                contract.video_pruning_rate,
             )?)
-        } else if nemotron::supports_model_type(Some(model_type)) {
-            SupportedVideoModel::Nemotron(nemotron::NemotronVideoRoutingSpec::from_model_dir(
-                model_id,
-                model_type,
-                model_dir,
-                tokenizer,
-                contracts
-                    .nemotron
-                    .context("mm-routing: Nemotron video worker contract is missing")?,
+        } else if let Some(contract) = contracts.qwen {
+            SupportedVideoModel::Qwen3(qwen3::Qwen3VideoRoutingSpec::from_model_dir(
+                model_dir, tokenizer, contract,
             )?)
         } else {
             return Ok(None);

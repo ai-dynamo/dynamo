@@ -244,7 +244,7 @@ async fn video_boundary_matches_the_decoded_store() {
         model.path().join("config.json"),
         json!({
             "model_type": "qwen3_vl", "architectures": ["Qwen3VLForConditionalGeneration"],
-            "video_token_id": VIDEO, "vision_start_token_id": START, "vision_end_token_id": 151653,
+            "image_token_id": 151655, "video_token_id": VIDEO, "vision_start_token_id": START, "vision_end_token_id": 151653,
             "vision_config": {"patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2},
         })
         .to_string(),
@@ -256,6 +256,21 @@ async fn video_boundary_matches_the_decoded_store() {
             "video_processor_type": "Qwen3VLVideoProcessor", "patch_size": 16,
             "merge_size": 2, "temporal_patch_size": 2,
             "size": {"shortest_edge": 4096, "longest_edge": 25165824},
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // dmm reads processor_config.json first, and the GLM one would select the GLM planner.
+    std::fs::remove_file(model.path().join("processor_config.json")).unwrap();
+    std::fs::write(
+        model.path().join("preprocessor_config.json"),
+        json!({
+            "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+            "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+            "processor_class": "Qwen3VLProcessor",
+            "image_processor_type": "Qwen2VLImageProcessorFast",
         })
         .to_string(),
     )
@@ -269,8 +284,6 @@ async fn video_boundary_matches_the_decoded_store() {
     }))
     .unwrap();
     let processor = VideoRoutingProcessor::try_new(
-        "Qwen/Qwen3-VL-2B-Instruct",
-        "qwen3_vl",
         model.path(),
         frontend.tokenizer.clone(),
         VideoProcessorContracts {
@@ -307,7 +320,7 @@ async fn video_boundary_matches_the_decoded_store() {
             replacement_tokens: video.replacement_tokens,
         }];
         prepared.mm_routing_info =
-            frontend.build_mm_exact_routing_info(&entries, &prepared.token_ids, None);
+            frontend.build_mm_exact_routing_info(&entries, &prepared.token_ids);
         requests.push(prepared);
     }
     // First two sampled frames (0s and 1s) make one 0.5s temporal patch.
