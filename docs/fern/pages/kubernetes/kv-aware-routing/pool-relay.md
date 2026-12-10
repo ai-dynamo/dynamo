@@ -5,6 +5,10 @@ title: Deploy the Pool Relay
 subtitle: Discover existing workers and publish endpoint-local KV pool facts from Kubernetes
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 **Experimental.** Deploy NVIDIA Dynamo's Pool Relay (formerly KV DC Relay) alongside existing inference workers.
 The Relay uses the shared Dynamo runtime and universal publisher; it does not serve inference
 requests or choose a destination data center. For the producer model, see
