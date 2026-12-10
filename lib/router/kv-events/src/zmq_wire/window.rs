@@ -142,7 +142,7 @@ pub(super) fn window_reach(
         return k;
     };
     for &block in path.iter().rev() {
-        reach = (reach + 1).min(k);
+        reach = reach.saturating_add(1).min(k);
         memo.insert(block, reach);
     }
     reach

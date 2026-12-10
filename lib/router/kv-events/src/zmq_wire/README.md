@@ -108,22 +108,29 @@ This adds no positional slot. SGLang omits the field when it equals
 A worker that declares recurrent groups (`recurrent_groups` on the publisher)
 publishes one tagged checkpoint per hash once every declared group holds it.
 Events of a declared group carry its `group_idx` and either the kind `mamba`
-or no kind. The hash and `block_size` are those of the attention store.
+or no kind. A sized store with no kind is filtered as `unlearned_group_idx`
+until a store of the group has named its kind, since the group may be a
+sliding-window group. The hash and `block_size` are those of the attention
+store.
 
 A declared group may also have the kind `sliding_window`, with the window in
-tokens as `kv_cache_spec_sliding_window` on its stores (a store without it is
-filtered as `sliding_window_unknown`). Its source reports each block the group
+tokens as `kv_cache_spec_sliding_window` on its stores. A store without it
+uses the window an earlier store of the group gave; with none, or a window of
+zero, it is filtered as `sliding_window_unknown`. Its source reports each block the group
 holds, as vLLM does; the publisher derives the checkpoints. A block is one when
 the group also holds the `ceil(window / block_size)` blocks ending there, or
 every block back to the start of the sequence. A store gives its first block's
 parent, and its blocks follow each other, unless the source left out blocks it
 holds no state for: then its tokens cover more than one block per hash, and
-the first block's parent is taken as unknown. A block with an unknown parent
+the first block's parent is taken as unknown. The source must not leave out
+blocks in the middle of a store, which the event cannot show: the vLLM worker
+requires dense prefix-cache retention. A block with an unknown parent
 ends its chain, which can only withhold a checkpoint. One event of the group
 can add or end the checkpoints of the blocks up to one window after it, so the
 tagged event can name hashes the source event did not. Window checkpoints are
-joined in the device tier only: lower-tier events of a worker with a window
-group are filtered as `sliding_window_lower_tier`. Window groups that are not
+joined in the device tier only: once a window group's window is known, the
+lower-tier events of the worker's declared groups are filtered as
+`sliding_window_lower_tier`. Its attention events are not affected. Window groups that are not
 declared are filtered as non-main attention.
 
 ## Multimodal Span Translation

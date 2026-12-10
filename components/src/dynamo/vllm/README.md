@@ -87,7 +87,10 @@ cached prefix only at a block where each window group still holds the window
 ending there: vLLM needs the last `ceil((window - 1) / block_size)` blocks of
 the group cached. Its other cached attention blocks are not resume points.
 `DYN_VLLM_SWA_KV_EVENTS=1` publishes these points as checkpoints, with the same
-upgrade requirement as recurrent checkpoints.
+upgrade requirement as recurrent checkpoints. It also requires
+`--prefix-cache-retention-interval None`: under sparse retention, vLLM's
+default, a window group's store can leave out blocks in the middle of its
+range, and the event does not say which.
 
 vLLM already reports each window group's blocks on its own, with the window
 size. The worker's publisher keeps each block's parent and publishes a block as

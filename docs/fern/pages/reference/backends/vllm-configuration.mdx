@@ -95,6 +95,7 @@ If workers do not publish KV events, configure the frontend with `--no-router-kv
 
 - The requirements above apply, except `mamba_cache_mode`, which only matters for a model with recurrent groups. Every sliding-window group must report its window size.
 - A model with both recurrent and sliding-window groups needs both `DYN_VLLM_RECURRENT_KV_EVENTS=1` and `DYN_VLLM_SWA_KV_EVENTS=1`; either alone fails at startup.
+- The worker needs dense prefix-cache retention: set `--prefix-cache-retention-interval None`. Under vLLM's default of `0`, or a positive interval, a window group's KV events can leave out blocks in the middle of a sequence without saying which, so the worker fails at startup.
 - Checkpoints are published for the GPU tier only. With CPU offload, offloaded prefixes of the model are not credited.
 - Sliding-window MLA and chunked-local attention groups fail at startup.
 

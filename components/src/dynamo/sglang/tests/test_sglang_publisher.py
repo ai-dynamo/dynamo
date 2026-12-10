@@ -797,6 +797,22 @@ def test_window_opt_in_rejects_the_kv_state_agent(monkeypatch):
     assert calls == []
 
 
+def test_window_opt_in_rejects_request_scoped_multimodal_routing(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_SWA_KV_EVENTS", "1")
+    publisher, calls = _window_publisher(monkeypatch)
+    monkeypatch.setattr(
+        publisher_mod,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: SimpleNamespace(
+            engine_owned_mm_identity=True, request_cache_scope=True
+        ),
+    )
+
+    with pytest.raises(ValueError, match="request-scoped multimodal routing"):
+        publisher.init_kv_event_publish()
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "engine_owned, multimodal, language_model_only, request_scope",
     [

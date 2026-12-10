@@ -24,6 +24,7 @@ def _config(unit=576):
             prefix_match_unit=None,
             enable_prefix_caching=True,
             mamba_cache_mode="align",
+            prefix_cache_retention_interval=None,
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
@@ -335,6 +336,20 @@ def test_window_worker_rejects_speculative_decoding():
     config.speculative_config = SimpleNamespace(method="eagle")
     with pytest.raises(ValueError, match="EAGLE or speculative"):
         recurrent_kv_layout(config, window_enabled=True)
+
+
+@pytest.mark.parametrize("retention", [0, 1152])
+def test_window_worker_requires_dense_retention(retention):
+    # Sparse retention can leave blocks out of the middle of a window group's
+    # store, and the event does not say which.
+    config = _window_config()
+    config.cache_config.prefix_cache_retention_interval = retention
+    with pytest.raises(ValueError, match="dense prefix-cache retention"):
+        recurrent_kv_layout(config, window_enabled=True)
+    # A recurrent-only worker's checkpoints are single blocks.
+    config = _config()
+    config.cache_config.prefix_cache_retention_interval = retention
+    assert recurrent_kv_layout(config, enabled=True) is not None
 
 
 def test_window_worker_uses_the_common_block_size():

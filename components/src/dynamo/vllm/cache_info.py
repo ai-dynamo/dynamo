@@ -249,6 +249,17 @@ def recurrent_kv_layout(
                 "default CPU offloading spec"
             )
 
+    # Under sparse retention (vLLM's default of 0, or a positive interval) a
+    # sliding-window group caches only the blocks before some boundaries, so
+    # one store can leave out blocks in the middle of its range. The event
+    # does not say where, and the publisher would join the blocks on either
+    # side. Dense retention caches every block.
+    if window_groups and getattr(cache, "prefix_cache_retention_interval", None) is not None:
+        raise ValueError(
+            "Sliding-window KV events require dense prefix-cache retention: "
+            "set --prefix-cache-retention-interval None"
+        )
+
     # With no CP, no speculative tail, equal physical group sizes and no finer
     # prefix-match override, vLLM's scheduler LCM, hash GCD and hit alignment
     # are all the indexer block, so the engine can resume at every block

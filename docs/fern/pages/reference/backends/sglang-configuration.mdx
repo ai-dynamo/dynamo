@@ -142,7 +142,7 @@ The SGLang wrapper selects a worker role from these flags and the native `--disa
 
 - The worker must publish KV events in the `dynamo` format: `--kv-events-config` with a publisher, and no other `format`. The installed SGLang must have the `publish_sliding_window_blocks` option. Otherwise the worker fails at startup.
 - The model must have one sliding window, and its cached window KV must decide which prefixes SGLang reuses; SGLang rejects other layouts at startup.
-- Prefix caching and the worker's local indexer must be on. Disaggregated serving and the KV state agent are not supported yet.
+- Prefix caching and the worker's local indexer must be on. Disaggregated serving, the KV state agent, and request-scoped multimodal routing are not supported yet.
 - Checkpoints are published for the GPU tier only. With HiCache, prefixes kept only on the host are not credited.
 
 ## Deprecated

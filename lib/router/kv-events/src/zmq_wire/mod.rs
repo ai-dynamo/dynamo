@@ -701,11 +701,19 @@ impl ZmqEventNormalizer {
             return;
         };
 
+        // A store that names the kind but not the window keeps the window
+        // learned for the group.
+        let sliding_window = metadata.kv_cache_spec_sliding_window.or_else(|| {
+            self.group_metadata
+                .get(&(dp_rank, group_idx))
+                .filter(|learned| learned.kind == kind)
+                .and_then(|learned| learned.sliding_window)
+        });
         self.group_metadata.insert(
             (dp_rank, group_idx),
             KvCacheGroupMetadata {
                 kind,
-                sliding_window: metadata.kv_cache_spec_sliding_window,
+                sliding_window,
             },
         );
     }
@@ -1171,8 +1179,11 @@ impl ZmqEventNormalizer {
         };
 
         // The changed blocks and the blocks after them that can be affected,
-        // parents first. A block's window passes only through blocks that
-        // hold every window group, so the walk stops at the others.
+        // parents first. A group's window passes only through blocks that
+        // hold the group, so the walk stops at blocks that hold no window
+        // group. It does not stop at a block that lacks only some of them:
+        // with windows of different widths, a wider group's window reaches
+        // past the blocks a narrower group does not hold.
         let mut candidates: Vec<u64> = Vec::new();
         let mut farthest: FxHashMap<u64, u32> = FxHashMap::default();
         let mut queue: std::collections::VecDeque<(u64, u32)> = changed.into();
@@ -1193,11 +1204,11 @@ impl ZmqEventNormalizer {
                 continue;
             }
             for &child in self.hash_chain.children(worker, hash) {
-                let holds_windows = self
+                let holds_a_window = self
                     .recurrent_presence
                     .get(&(worker, child))
-                    .is_some_and(|tiers| tiers[slot] & window_mask == window_mask);
-                if holds_windows {
+                    .is_some_and(|tiers| tiers[slot] & window_mask != 0);
+                if holds_a_window {
                     queue.push_back((child, after - 1));
                 }
             }

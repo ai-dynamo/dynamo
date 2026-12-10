@@ -632,3 +632,97 @@ fn window_state_survives_a_snapshot() {
         );
     }
 }
+
+/// With window groups of different widths, the wider group's window reaches
+/// past blocks the narrower group does not hold, and so does a change to it.
+#[test]
+fn a_wider_window_change_reaches_past_blocks_of_a_narrower_group() {
+    const NARROW: u32 = 0;
+    const WIDE: u32 = 1;
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer =
+        ZmqEventNormalizer::new(BLOCK as u32).with_recurrent_groups(Some(vec![NARROW, WIDE]));
+    // One block for the narrow group's window, three for the wide group's.
+    let narrow = |parent, hashes: &[u64]| {
+        group_store(
+            NARROW,
+            KvCacheSpecKind::SlidingWindow,
+            Some(2),
+            parent,
+            hashes,
+        )
+    };
+    let wide = |parent, hashes: &[u64]| {
+        group_store(
+            WIDE,
+            KvCacheSpecKind::SlidingWindow,
+            Some(6),
+            parent,
+            hashes,
+        )
+    };
+    let wide_removal = |hashes: &[u64]| group_removal(WIDE, KvCacheSpecKind::SlidingWindow, hashes);
+
+    // The narrow group holds only block 3 of the chain 1 -> 2 -> 3.
+    assert_eq!(
+        checkpoint_change(&mut normalizer, narrow(Some(2), &[3]), worker),
+        Err(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, wide(None, &[1, 2, 3]), worker),
+        Ok((true, vec![3], StorageTier::Device))
+    );
+    // Block 2 lacks the narrow group, yet block 3's wide window needs block 1.
+    assert_eq!(
+        checkpoint_change(&mut normalizer, wide_removal(&[1]), worker),
+        Ok((false, vec![3], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, wide(None, &[1]), worker),
+        Ok((true, vec![3], StorageTier::Device))
+    );
+}
+
+/// A store that names a window group's kind but not its window keeps the
+/// window learned from an earlier store.
+#[test]
+fn typed_store_without_a_window_keeps_the_learned_window() {
+    let (mut normalizer, worker) = window_worker();
+    assert_eq!(
+        checkpoint_change(&mut normalizer, window_store(4, None, &[1]), worker),
+        Ok((true, vec![1], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, window_store(4, Some(1), &[2]), worker),
+        Ok((true, vec![2], StorageTier::Device))
+    );
+    let mut no_window = window_store(4, Some(2), &[3]);
+    if let RawKvEvent::BlockStored {
+        kv_cache_spec_sliding_window,
+        ..
+    } = &mut no_window
+    {
+        *kv_cache_spec_sliding_window = None;
+    }
+    assert_eq!(
+        checkpoint_change(&mut normalizer, no_window, worker),
+        Ok((true, vec![3], StorageTier::Device))
+    );
+}
+
+/// The widest window a wire value can name does not overflow the count of a
+/// chain that starts within it.
+#[test]
+fn widest_window_reaches_the_start_without_overflow() {
+    let parent = |hash: u64| {
+        Some(match hash {
+            1 => window::Parent::Root,
+            _ => window::Parent::Block(hash - 1),
+        })
+    };
+    let mut memo = FxHashMap::default();
+    assert_eq!(
+        window::window_reach(u32::MAX, 3, |_| true, parent, &mut memo),
+        u32::MAX
+    );
+}

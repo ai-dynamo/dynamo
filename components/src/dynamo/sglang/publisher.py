@@ -435,6 +435,15 @@ class DynamoSglangPublisher:
             recurrent_groups = (
                 [SWA_WINDOW_GROUP_IDX] if swa_window_events_enabled() else None
             )
+            # Under request-scoped multimodal routing the router matches
+            # Dynamo's own block ids, while checkpoints keep SGLang's hashes,
+            # so no checkpoint would match and the worker would lose its
+            # prefix credit.
+            if recurrent_groups and mm_routing.request_cache_scope:
+                raise ValueError(
+                    "DYN_SGLANG_SWA_KV_EVENTS is not supported with "
+                    "request-scoped multimodal routing"
+                )
 
             # Determine DP attention configuration
             dp_ranks = get_local_dp_rank_range(self.server_args)
