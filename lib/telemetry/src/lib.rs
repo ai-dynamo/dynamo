@@ -34,7 +34,7 @@ mod tests {
     use super::parse_sink_names;
 
     #[test]
-    fn parse_sink_names_normalizes_and_defaults_empty_to_stderr() {
+    fn trims_and_normalizes() {
         assert_eq!(
             parse_sink_names(" jsonl, JSONL_GZ, STDERR "),
             vec![
@@ -43,6 +43,10 @@ mod tests {
                 "stderr".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn defaults_empty_value_to_stderr() {
         assert_eq!(parse_sink_names(" , "), vec!["stderr".to_string()]);
     }
 }

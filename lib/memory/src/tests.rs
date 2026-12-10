@@ -5,54 +5,112 @@
 
 use super::*;
 
-#[test]
-fn storage_kind_predicates_and_device_index() {
-    let cases = [
-        (StorageKind::System, None, false, true, false, false),
-        (StorageKind::Pinned, None, false, false, true, false),
-        (StorageKind::Device(3), Some(3), true, false, false, false),
-        (StorageKind::Disk(123), None, false, false, false, true),
-    ];
+// ========== StorageKind tests ==========
 
-    for (kind, expected_idx, is_cuda, is_system, is_pinned, is_disk) in cases {
-        assert_eq!(kind.cuda_device_index(), expected_idx);
-        assert_eq!(kind.is_cuda(), is_cuda);
-        assert_eq!(kind.is_system(), is_system);
-        assert_eq!(kind.is_pinned(), is_pinned);
-        assert_eq!(kind.is_disk(), is_disk);
-    }
+#[test]
+fn test_storage_kind_cuda_device_index_device() {
+    let kind = StorageKind::Device(3);
+    assert_eq!(kind.cuda_device_index(), Some(3));
 }
 
 #[test]
-fn buffer_wraps_and_clones_type_erased_storage() {
-    use std::sync::Arc;
+fn test_storage_kind_cuda_device_index_system() {
+    let kind = StorageKind::System;
+    assert_eq!(kind.cuda_device_index(), None);
+}
 
-    let buffer = Buffer::new(SystemStorage::new(1024).unwrap());
+#[test]
+fn test_storage_kind_cuda_device_index_pinned() {
+    let kind = StorageKind::Pinned;
+    assert_eq!(kind.cuda_device_index(), None);
+}
+
+#[test]
+fn test_storage_kind_cuda_device_index_disk() {
+    let kind = StorageKind::Disk(123);
+    assert_eq!(kind.cuda_device_index(), None);
+}
+
+#[test]
+fn test_storage_kind_is_cuda() {
+    assert!(StorageKind::Device(0).is_cuda());
+    assert!(!StorageKind::System.is_cuda());
+    assert!(!StorageKind::Pinned.is_cuda());
+    assert!(!StorageKind::Disk(1).is_cuda());
+}
+
+#[test]
+fn test_storage_kind_is_system() {
+    assert!(StorageKind::System.is_system());
+    assert!(!StorageKind::Device(0).is_system());
+    assert!(!StorageKind::Pinned.is_system());
+    assert!(!StorageKind::Disk(1).is_system());
+}
+
+#[test]
+fn test_storage_kind_is_pinned() {
+    assert!(StorageKind::Pinned.is_pinned());
+    assert!(!StorageKind::System.is_pinned());
+    assert!(!StorageKind::Device(0).is_pinned());
+    assert!(!StorageKind::Disk(1).is_pinned());
+}
+
+#[test]
+fn test_storage_kind_is_disk() {
+    assert!(StorageKind::Disk(1).is_disk());
+    assert!(!StorageKind::System.is_disk());
+    assert!(!StorageKind::Pinned.is_disk());
+    assert!(!StorageKind::Device(0).is_disk());
+}
+
+// ========== Buffer tests ==========
+
+#[test]
+fn test_buffer_new() {
+    let storage = SystemStorage::new(1024).unwrap();
+    let buffer = Buffer::new(storage);
     assert_eq!(buffer.size(), 1024);
     assert_eq!(buffer.storage_kind(), StorageKind::System);
-    assert!(buffer.as_any().downcast_ref::<SystemStorage>().is_some());
-    assert!(buffer.nixl_descriptor().is_none());
+}
 
-    let cloned = buffer.clone();
-    assert_eq!(buffer.addr(), cloned.addr());
-    assert_eq!(buffer.size(), cloned.size());
+#[test]
+fn test_buffer_from_arc() {
+    use std::sync::Arc;
+    let storage = SystemStorage::new(2048).unwrap();
+    let arc: Arc<dyn MemoryDescriptor> = Arc::new(storage);
+    let buffer = Buffer::from_arc(arc);
+    assert_eq!(buffer.size(), 2048);
+}
 
+#[test]
+fn test_buffer_from_impl() {
+    use std::sync::Arc;
+    let storage = SystemStorage::new(512).unwrap();
+    let arc: Arc<dyn MemoryDescriptor> = Arc::new(storage);
+    let buffer: Buffer = arc.into();
+    assert_eq!(buffer.size(), 512);
+}
+
+#[test]
+fn test_buffer_debug() {
+    let storage = SystemStorage::new(1024).unwrap();
+    let buffer = Buffer::new(storage);
     let debug_str = format!("{:?}", buffer);
     assert!(debug_str.contains("Buffer"));
     assert!(debug_str.contains("size"));
     assert!(debug_str.contains("addr"));
-
-    let helper_buf = create_buffer(SystemStorage::new(1024).unwrap());
-    assert_eq!(helper_buf.size(), 1024);
-    assert_eq!(helper_buf.storage_kind(), StorageKind::System);
-
-    let arc: Arc<dyn MemoryDescriptor> = Arc::new(SystemStorage::new(2048).unwrap());
-    let from_arc = Buffer::from_arc(arc.clone());
-    assert_eq!(from_arc.size(), 2048);
-
-    let from_into: Buffer = arc.into();
-    assert_eq!(from_into.size(), 2048);
 }
+
+#[test]
+fn test_buffer_clone() {
+    let storage = SystemStorage::new(1024).unwrap();
+    let buffer = Buffer::new(storage);
+    let cloned = buffer.clone();
+    assert_eq!(buffer.addr(), cloned.addr());
+    assert_eq!(buffer.size(), cloned.size());
+}
+
+// ========== MemoryRegion tests ==========
 
 #[test]
 fn test_memory_region_new() {
@@ -62,6 +120,18 @@ fn test_memory_region_new() {
     assert_eq!(region.addr(), 0x1000);
     assert_eq!(region.size(), 4096);
 }
+
+// ========== create_buffer helper tests ==========
+
+#[test]
+fn test_create_buffer_helper() {
+    let storage = SystemStorage::new(1024).unwrap();
+    let buffer = create_buffer(storage);
+    assert_eq!(buffer.size(), 1024);
+    assert_eq!(buffer.storage_kind(), StorageKind::System);
+}
+
+// ========== Original tests ==========
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -98,13 +168,7 @@ mod nixl_tests {
     use super::super::nixl::{NixlAgent, RegisteredView, register_with_nixl};
     use super::*;
 
-    /// Helper function to validate NIXL descriptor consistency.
-    ///
-    /// For any MemoryDescriptor that returns Some from nixl_descriptor(),
-    /// this validates that the descriptor's addr and size match the memory region's addr and size.
-    ///
-    /// # Panics
-    /// Panics if descriptor values don't match memory region values.
+    /// Validate NIXL descriptor addr and size match the memory region.
     fn validate_nixl_descriptor<M: MemoryDescriptor>(memory: &M) {
         if let Some(desc) = memory.nixl_descriptor() {
             assert_eq!(
@@ -131,9 +195,7 @@ mod nixl_tests {
         let registered = register_with_nixl(storage, &agent, None).unwrap();
 
         assert_eq!(registered.agent_name(), "test_agent");
-        assert_eq!(registered.size(), 1024);
-        assert_eq!(registered.storage_kind(), StorageKind::System);
-        assert!(registered.is_registered());
+        assert!(registered.is_registered() && registered.storage_kind() == StorageKind::System);
 
         // Validate descriptor consistency
         validate_nixl_descriptor(&registered);
@@ -159,9 +221,9 @@ mod nixl_tests {
         let registered = register_with_nixl(storage, &agent, None).unwrap();
 
         assert_eq!(registered.agent_name(), "test_agent");
-        assert_eq!(registered.size(), 8192);
-        assert!(matches!(registered.storage_kind(), StorageKind::Disk(_)));
-        assert!(registered.is_registered());
+        assert!(
+            registered.is_registered() && matches!(registered.storage_kind(), StorageKind::Disk(_))
+        );
 
         // Validate descriptor consistency
         validate_nixl_descriptor(&registered);

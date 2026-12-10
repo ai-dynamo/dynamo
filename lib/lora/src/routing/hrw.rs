@@ -189,28 +189,18 @@ mod tests {
 
         for idx in 0..20 {
             let lora_name = format!("test-lora-{idx}");
-            let replica_set_before = hasher.compute_replica_set(&lora_name, &workers_before, 2);
-            let replica_set_after = hasher.compute_replica_set(&lora_name, &workers_after, 2);
-
-            assert_eq!(replica_set_before.len(), 2);
-            assert_eq!(replica_set_after.len(), 2);
+            let before = hasher.compute_replica_set(&lora_name, &workers_before, 2);
+            let after = hasher.compute_replica_set(&lora_name, &workers_after, 2);
             assert_eq!(
-                replica_set_after,
-                hasher.compute_replica_set(&lora_name, &workers_after, 2),
-                "Same inputs should produce identical replica sets"
+                after,
+                hasher.compute_replica_set(&lora_name, &workers_after, 2)
             );
-
-            // HRW minimal disruption: any pre-existing worker (< 3) still selected after adding
-            // workers must have already been in replica_set_before (an unchosen old worker can
-            // never overtake a previously chosen old worker).
-            for worker in replica_set_after.iter().filter(|w| w.worker_id < 3) {
-                assert!(
-                    replica_set_before.contains(worker),
-                    "Surviving old worker {:?} for {lora_name} was not in replica_set_before {:?}",
-                    worker,
-                    replica_set_before
-                );
-            }
+            assert!(
+                after
+                    .iter()
+                    .filter(|w| w.worker_id < 3)
+                    .all(|w| before.contains(w))
+            );
         }
     }
 

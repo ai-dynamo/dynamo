@@ -251,49 +251,81 @@ mod tests {
         SystemStorage::new(size).expect("allocation failed")
     }
 
-    #[test]
-    fn memset_regions_and_bounds() {
-        let mut storage = create_storage(1024);
+    // ========== Memset tests ==========
 
-        // Full region
+    #[test]
+    fn test_memset_full_region() {
+        let mut storage = create_storage(1024);
         storage
             .memset(0xAB, 0, 1024)
             .expect("memset should succeed");
-        assert!(
-            unsafe { storage.as_slice().expect("as_slice should succeed") }
-                .iter()
-                .all(|&b| b == 0xAB)
-        );
 
-        // Partial middle region and tail region
+        let slice = unsafe { storage.as_slice().expect("as_slice should succeed") };
+        assert!(slice.iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn test_memset_partial_region() {
+        let mut storage = create_storage(1024);
+        // First fill with 0x00
         storage
             .memset(0x00, 0, 1024)
             .expect("memset should succeed");
+        // Then fill middle region with 0xFF
         storage
             .memset(0xFF, 100, 200)
             .expect("memset should succeed");
+
+        let slice = unsafe { storage.as_slice().expect("as_slice should succeed") };
+        // Check before region
+        assert!(slice[..100].iter().all(|&b| b == 0x00));
+        // Check filled region
+        assert!(slice[100..300].iter().all(|&b| b == 0xFF));
+        // Check after region
+        assert!(slice[300..].iter().all(|&b| b == 0x00));
+    }
+
+    #[test]
+    fn test_memset_at_end() {
+        let mut storage = create_storage(1024);
+        // Fill the last 100 bytes
         storage
             .memset(0x42, 924, 100)
             .expect("memset should succeed");
 
-        // Zero-size memset should succeed (no-op)
-        storage
-            .memset(0xEE, 500, 0)
-            .expect("zero-size memset should succeed");
-
         let slice = unsafe { storage.as_slice().expect("as_slice should succeed") };
-        assert!(slice[..100].iter().all(|&b| b == 0x00));
-        assert!(slice[100..300].iter().all(|&b| b == 0xFF));
-        assert!(slice[300..924].iter().all(|&b| b == 0x00));
         assert!(slice[924..].iter().all(|&b| b == 0x42));
-
-        // Out of bounds and offset overflow
-        assert!(storage.memset(0xFF, 900, 200).is_err());
-        assert!(storage.memset(0xFF, usize::MAX, 1).is_err());
     }
 
     #[test]
-    fn byte_slice_regions_and_bounds() {
+    fn test_memset_zero_size() {
+        let mut storage = create_storage(1024);
+        // Zero-size memset should succeed (no-op)
+        storage
+            .memset(0xFF, 500, 0)
+            .expect("zero-size memset should succeed");
+    }
+
+    #[test]
+    fn test_memset_out_of_bounds() {
+        let mut storage = create_storage(1024);
+        // Try to write beyond the storage
+        let result = storage.memset(0xFF, 900, 200);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_memset_offset_overflow() {
+        let mut storage = create_storage(1024);
+        // offset + size would overflow
+        let result = storage.memset(0xFF, usize::MAX, 1);
+        assert!(result.is_err());
+    }
+
+    // ========== Slice tests ==========
+
+    #[test]
+    fn test_slice_partial() {
         let mut storage = create_storage(1024);
         storage
             .memset(0x00, 0, 1024)
@@ -305,48 +337,125 @@ mod tests {
         let partial = storage.slice(100, 50).expect("slice should succeed");
         assert_eq!(partial.len(), 50);
         assert!(partial.iter().all(|&b| b == 0xAA));
-
-        assert_eq!(storage.slice(0, 100).expect("slice at start").len(), 100);
-        assert_eq!(storage.slice(924, 100).expect("slice at end").len(), 100);
-        assert!(storage.slice(500, 0).expect("zero-length slice").is_empty());
-
-        // Out of bounds and saturating offset overflow
-        assert!(storage.slice(900, 200).is_err());
-        assert!(storage.slice(usize::MAX, 1).is_err());
     }
 
     #[test]
-    fn typed_slice_alignment_and_bounds() {
+    fn test_slice_at_start() {
+        let storage = create_storage(1024);
+        let slice = storage.slice(0, 100).expect("slice should succeed");
+        assert_eq!(slice.len(), 100);
+    }
+
+    #[test]
+    fn test_slice_at_end() {
+        let storage = create_storage(1024);
+        let slice = storage.slice(924, 100).expect("slice should succeed");
+        assert_eq!(slice.len(), 100);
+    }
+
+    #[test]
+    fn test_slice_zero_length() {
+        let storage = create_storage(1024);
+        let slice = storage
+            .slice(500, 0)
+            .expect("zero-length slice should succeed");
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn test_slice_out_of_bounds() {
+        let storage = create_storage(1024);
+        let result = storage.slice(900, 200);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_slice_offset_overflow() {
+        let storage = create_storage(1024);
+        // offset + len would overflow when using saturating_add
+        let result = storage.slice(usize::MAX, 1);
+        assert!(result.is_err());
+    }
+
+    // ========== Typed slice tests ==========
+
+    #[test]
+    fn test_as_slice_typed_u32() {
+        let mut storage = create_storage(1024);
+        // Fill with known pattern
+        storage
+            .memset(0x00, 0, 1024)
+            .expect("memset should succeed");
+
+        let typed: &[u32] = storage
+            .as_slice_typed()
+            .expect("typed slice should succeed");
+        assert_eq!(typed.len(), 256); // 1024 / 4
+        assert!(typed.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn test_as_slice_typed_u64() {
+        let storage = create_storage(1024);
+        let typed: &[u64] = storage
+            .as_slice_typed()
+            .expect("typed slice should succeed");
+        assert_eq!(typed.len(), 128); // 1024 / 8
+    }
+
+    #[test]
+    fn test_slice_typed_partial() {
         let mut storage = create_storage(1024);
         storage
             .memset(0x00, 0, 1024)
             .expect("memset should succeed");
 
-        let typed_u32: &[u32] = storage
-            .as_slice_typed()
-            .expect("typed slice should succeed");
-        assert_eq!(typed_u32.len(), 256);
-        assert!(typed_u32.iter().all(|&v| v == 0));
-
-        let typed_u64: &[u64] = storage
-            .as_slice_typed()
-            .expect("typed slice should succeed");
-        assert_eq!(typed_u64.len(), 128);
-
-        let partial_u32: &[u32] = storage
+        // Slice 10 u32 elements starting at offset 0
+        let typed: &[u32] = storage
             .slice_typed(0, 10)
             .expect("typed slice should succeed");
-        assert_eq!(partial_u32.len(), 10);
+        assert_eq!(typed.len(), 10);
+    }
 
-        let offset_u64: &[u64] = storage
+    #[test]
+    fn test_slice_typed_with_offset() {
+        let storage = create_storage(1024);
+        // Slice starting at offset 64 (aligned for u64)
+        let typed: &[u64] = storage
             .slice_typed(64, 5)
             .expect("typed slice should succeed");
-        assert_eq!(offset_u64.len(), 5);
+        assert_eq!(typed.len(), 5);
+    }
 
-        // Zero-sized types, non-multiple storage size, length overflow, and out of bounds
-        assert!(storage.as_slice_typed::<()>().is_err());
-        assert!(create_storage(1023).as_slice_typed::<u32>().is_err());
-        assert!(storage.slice_typed::<u64>(0, usize::MAX).is_err());
-        assert!(storage.slice_typed::<u64>(0, 200).is_err());
+    #[test]
+    fn test_as_slice_typed_zst_error() {
+        let storage = create_storage(1024);
+        // Zero-sized types should fail
+        let result: Result<&[()], _> = storage.as_slice_typed();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_as_slice_typed_size_not_multiple() {
+        // Create storage with size not divisible by 4
+        let storage = create_storage(1023);
+        let result: Result<&[u32], _> = storage.as_slice_typed();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_slice_typed_length_overflow() {
+        let storage = create_storage(1024);
+        // len * size_of::<u64>() would overflow
+        let result: Result<&[u64], _> = storage.slice_typed(0, usize::MAX);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_slice_typed_out_of_bounds() {
+        let storage = create_storage(1024);
+        // Request more elements than available
+        let result: Result<&[u64], _> = storage.slice_typed(0, 200);
+        assert!(result.is_err());
     }
 }

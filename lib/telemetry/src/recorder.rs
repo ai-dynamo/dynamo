@@ -544,12 +544,7 @@ mod tests {
         // Check that both events were recorded
         assert_eq!(recorder.event_count().await, 2);
 
-        // Check that elapsed time since the first event is positive without a flaky upper bound
-        let elapsed = recorder.elapsed_time().await.unwrap();
-        assert!(
-            elapsed > Duration::ZERO,
-            "Expected positive elapsed time since first event, got {elapsed:?}"
-        );
+        assert!(recorder.elapsed_time().await.unwrap() > Duration::ZERO);
 
         // Force shutdown to flush file
         recorder.shutdown();

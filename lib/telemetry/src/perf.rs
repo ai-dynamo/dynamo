@@ -417,16 +417,6 @@ pub mod tests {
 
         // Verify timing was recorded
         assert!(recorded.total_duration() > Duration::from_nanos(0));
-
-        // Also verify the ResponseStream convenience wrapper path
-        let response_stream = ResponseStream::new(
-            Box::pin(stream::iter(test_data.clone())),
-            Arc::new(MockContext::new()),
-        );
-        let (wrapped_resp_stream, resp_rx) =
-            record_response_stream(response_stream, RecordingMode::Scan);
-        assert_eq!(wrapped_resp_stream.collect::<Vec<_>>().await, test_data);
-        assert_eq!(resp_rx.await.unwrap().response_count(), 3);
     }
 
     #[tokio::test]
@@ -449,6 +439,39 @@ pub mod tests {
         assert_eq!(collected_responses, Vec::<&str>::new());
 
         // Get the recorded data - should contain all original items
+        let recorded = recording_rx.await.unwrap();
+        assert_eq!(recorded.response_count(), 3);
+        assert_eq!(recorded.responses[0].response, "token1");
+        assert_eq!(recorded.responses[1].response, "token2");
+        assert_eq!(recorded.responses[2].response, "token3");
+
+        // Verify timing was recorded
+        assert!(recorded.total_duration() > Duration::from_nanos(0));
+    }
+
+    #[tokio::test]
+    async fn test_recording_stream_from_response_stream() {
+        use futures::StreamExt;
+
+        // Create a simple test stream
+        let test_data = vec!["token1", "token2", "token3"];
+        let base_stream = stream::iter(test_data.clone());
+
+        // Create a ResponseStream (the traditional way)
+        let ctx = Arc::new(MockContext::new());
+        let response_stream = ResponseStream::new(Box::pin(base_stream), ctx);
+
+        // Use the convenience API for ResponseStream
+        let (recorded_stream, recording_rx) =
+            record_response_stream(response_stream, RecordingMode::Scan);
+
+        // Consume the stream normally (pass-through mode)
+        let collected_responses: Vec<_> = recorded_stream.collect().await;
+
+        // Verify the responses passed through unchanged
+        assert_eq!(collected_responses, test_data);
+
+        // Get the recorded data
         let recorded = recording_rx.await.unwrap();
         assert_eq!(recorded.response_count(), 3);
         assert_eq!(recorded.responses[0].response, "token1");

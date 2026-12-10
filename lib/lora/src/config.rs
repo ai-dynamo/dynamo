@@ -369,37 +369,46 @@ mod tests {
     }
 
     #[test]
-    fn lora_allocation_and_mcf_config_defaults_and_overrides() {
+    fn test_default_config() {
         let config = LoraAllocationConfig::default();
         assert!(config.enabled);
         assert_eq!(config.algorithm, AllocationAlgorithmType::Hrw);
         assert_eq!(config.timestep_secs, 3);
         assert_eq!(config.scale_down_cooldown_ticks, 3);
         assert_eq!(config.rate_window_multiplier, 30);
+    }
 
-        let min_window_cfg = LoraAllocationConfig::new(true, "hrw", 1, 2, 2).unwrap();
-        assert_eq!(
-            min_window_cfg.effective_rate_window_secs(),
-            MIN_RATE_WINDOW_SECS
-        );
+    #[test]
+    fn test_effective_rate_window_respects_minimum() {
+        let config = LoraAllocationConfig::new(true, "hrw", 1, 2, 2).unwrap();
+        assert_eq!(config.effective_rate_window_secs(), MIN_RATE_WINDOW_SECS);
+    }
 
-        let scaled_window_cfg = LoraAllocationConfig::new(true, "hrw", 10, 2, 5).unwrap();
-        assert_eq!(scaled_window_cfg.effective_rate_window_secs(), 50);
+    #[test]
+    fn test_effective_rate_window_uses_multiplier() {
+        let config = LoraAllocationConfig::new(true, "hrw", 10, 2, 5).unwrap();
+        assert_eq!(config.effective_rate_window_secs(), 50);
+    }
 
+    #[test]
+    fn test_mcf_config_defaults() {
         let mcf = McfConfig::default();
         assert_eq!(mcf.candidate_m, 16);
         assert_eq!(mcf.alpha_pref, 1);
         assert_eq!(mcf.gamma_load, 1000);
         assert_eq!(mcf.beta_keep, 250);
         assert!(mcf.allow_overflow);
+    }
 
-        let partial: McfConfig =
-            serde_json::from_str(r#"{"candidate_m":32,"gamma_load":2000}"#).unwrap();
-        assert_eq!(partial.candidate_m, 32);
-        assert_eq!(partial.gamma_load, 2000);
+    #[test]
+    fn test_mcf_config_partial_json() {
+        let json = r#"{"candidate_m":32,"gamma_load":2000}"#;
+        let mcf: McfConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(mcf.candidate_m, 32);
+        assert_eq!(mcf.gamma_load, 2000);
         // Omitted fields use defaults
-        assert_eq!(partial.beta_keep, 250);
-        assert_eq!(partial.alpha_pref, 1);
+        assert_eq!(mcf.beta_keep, 250);
+        assert_eq!(mcf.alpha_pref, 1);
     }
 
     #[test]

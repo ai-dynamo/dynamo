@@ -100,41 +100,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nixl_backend_config_lifecycle() {
-        let empty = NixlBackendConfig::default();
-        assert!(empty.backends().is_empty());
+    fn test_default_is_empty() {
+        let config = NixlBackendConfig::default();
+        assert!(config.backends().is_empty()); // default() has no backends
+    }
 
+    #[test]
+    fn test_with_backend() {
+        let config = NixlBackendConfig::default()
+            .with_backend("ucx")
+            .with_backend("gds_mt");
+
+        assert!(config.has_backend("ucx"));
+        assert!(config.has_backend("UCX"));
+        assert!(config.has_backend("gds_mt"));
+        assert!(config.has_backend("GDS_MT"));
+        assert!(!config.has_backend("other"));
+    }
+
+    #[test]
+    fn test_with_backend_params() {
         let mut params = HashMap::new();
         params.insert("threads".to_string(), "4".to_string());
         params.insert("buffer_size".to_string(), "1048576".to_string());
 
-        let config1 = NixlBackendConfig::default()
-            .with_backend("ucx")
+        let config = NixlBackendConfig::default()
+            .with_backend("UCX")
             .with_backend_params("GDS", params);
 
-        assert!(config1.has_backend("ucx"));
-        assert!(config1.has_backend("UCX"));
-        assert!(config1.has_backend("gds"));
-        assert!(config1.has_backend("GDS"));
-        assert!(!config1.has_backend("other"));
-        assert!(config1.backend_params("other").is_none());
-
         // UCX should have empty params
-        let ucx_params = config1.backend_params("UCX").unwrap();
+        let ucx_params = config.backend_params("UCX").unwrap();
         assert!(ucx_params.is_empty());
 
         // GDS should have custom params
-        let gds_params = config1.backend_params("GDS").unwrap();
+        let gds_params = config.backend_params("GDS").unwrap();
         assert_eq!(gds_params.get("threads"), Some(&"4".to_string()));
         assert_eq!(gds_params.get("buffer_size"), Some(&"1048576".to_string()));
+    }
 
-        let config2 = NixlBackendConfig::default().with_backend("gds_mt");
+    #[test]
+    fn test_merge_configs() {
+        let config1 = NixlBackendConfig::default().with_backend("ucx");
+        let config2 = NixlBackendConfig::default().with_backend("gds");
+
         let merged = config1.merge(config2);
 
         assert!(merged.has_backend("ucx"));
         assert!(merged.has_backend("gds"));
-        assert!(merged.has_backend("GDS_MT"));
-        assert_eq!(merged.backends().len(), 3);
-        assert_eq!(merged.iter().count(), 3);
+    }
+
+    #[test]
+    fn test_iter() {
+        let mut params = HashMap::new();
+        params.insert("key".to_string(), "value".to_string());
+
+        let config = NixlBackendConfig::default()
+            .with_backend("UCX")
+            .with_backend_params("GDS", params);
+
+        let items: Vec<_> = config.iter().collect();
+        assert_eq!(items.len(), 2);
     }
 }

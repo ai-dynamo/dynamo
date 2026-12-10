@@ -244,26 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn create_handle_with_config_gates_and_model_override() {
-        let store_false = create_test_request("test-model", false);
+    fn request_payload_records_emit_even_when_store_is_false() {
+        let request = create_test_request("test-model", false);
+        let handle = create_handle_with_config(&request, "test-id", true, true, None, None);
+
         assert!(
-            create_handle_with_config(&store_false, "test-id", true, true, None, None).is_some(),
+            handle.is_some(),
             "request_payload records should create a handle even with store=false"
         );
-
-        let store_true = create_test_request("test-model", true);
-        assert!(
-            create_handle_with_config(&store_true, "test-id", true, false, None, None).is_none(),
-            "request_payload records disabled should skip payloads even with store=true"
-        );
-
-        let secret_model = create_test_request("base|secret-source", true);
-        let handle =
-            create_handle_with_config(&secret_model, "test-id", true, true, None, Some("base"))
-                .expect("payload handle");
-        assert_eq!(handle.model, "base");
-        assert_eq!(handle.request.inner.model, "base");
-        assert_eq!(secret_model.inner.model, "base|secret-source");
     }
 
     #[test]
@@ -318,6 +306,28 @@ mod tests {
     }
 
     #[test]
+    fn request_payload_records_disabled_skips_store_true_payloads() {
+        let request = create_test_request("test-model", true);
+        let handle = create_handle_with_config(&request, "test-id", true, false, None, None);
+
+        assert!(
+            handle.is_none(),
+            "request_payload records disabled should skip payloads even with store=true"
+        );
+    }
+
+    #[test]
+    fn request_payload_model_override_is_applied_after_capture_gate() {
+        let request = create_test_request("base|secret-source", true);
+        let handle = create_handle_with_config(&request, "test-id", true, true, None, Some("base"))
+            .expect("payload handle");
+
+        assert_eq!(handle.model, "base");
+        assert_eq!(handle.request.inner.model, "base");
+        assert_eq!(request.inner.model, "base|secret-source");
+    }
+
+    #[test]
     fn response_model_override_is_applied_only_for_sanitized_runtime_payloads() {
         let runtime_request = create_test_request("base|secret-source", true);
         let runtime_handle = create_handle_with_config(
@@ -346,18 +356,13 @@ mod tests {
     }
 
     #[test]
-    fn capture_http_headers_allowlist_and_joining() {
+    fn capture_http_headers_records_only_allowlisted() {
         let capture_list = vec!["x-request-id".to_string(), "nvcf-function-id".to_string()];
 
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", "abc-123".parse().unwrap());
         headers.insert("NVCF-Function-Id", "fn-9".parse().unwrap());
         headers.insert("authorization", "Bearer secret".parse().unwrap());
-
-        assert!(
-            capture_http_headers_with_list(&headers, &[]).is_none(),
-            "empty allowlist must capture nothing"
-        );
 
         let captured = capture_http_headers_with_list(&headers, &capture_list)
             .expect("allowlisted headers are captured");
@@ -373,35 +378,57 @@ mod tests {
             !captured.contains_key("authorization"),
             "non-allowlisted header must never be captured"
         );
+    }
 
-        let tag_list = vec!["x-tag".to_string()];
-        let mut repeated = HeaderMap::new();
-        repeated.append("x-tag", "a".parse().unwrap());
-        repeated.append("x-tag", "b".parse().unwrap());
-        assert_eq!(
-            capture_http_headers_with_list(&repeated, &tag_list)
-                .expect("repeated header is captured")
-                .get("x-tag")
-                .map(String::as_str),
-            Some("a, b")
-        );
+    #[test]
+    fn capture_http_headers_empty_list_captures_nothing() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "abc-123".parse().unwrap());
 
-        let mut empty_values = HeaderMap::new();
-        empty_values.append("x-tag", "".parse().unwrap());
-        empty_values.append("x-tag", "".parse().unwrap());
         assert!(
-            capture_http_headers_with_list(&empty_values, &tag_list).is_none(),
+            capture_http_headers_with_list(&headers, &[]).is_none(),
+            "empty allowlist must capture nothing"
+        );
+    }
+
+    #[test]
+    fn capture_http_headers_joins_repeated_headers() {
+        let capture_list = vec!["x-tag".to_string()];
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-tag", "a".parse().unwrap());
+        headers.append("x-tag", "b".parse().unwrap());
+
+        let captured = capture_http_headers_with_list(&headers, &capture_list)
+            .expect("repeated header is captured");
+        assert_eq!(captured.get("x-tag").map(String::as_str), Some("a, b"));
+    }
+
+    #[test]
+    fn capture_http_headers_omits_repeated_empty_values() {
+        let capture_list = vec!["x-tag".to_string()];
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-tag", "".parse().unwrap());
+        headers.append("x-tag", "".parse().unwrap());
+
+        assert!(
+            capture_http_headers_with_list(&headers, &capture_list).is_none(),
             "repeated empty values must be omitted, not joined into \", \""
         );
+    }
 
-        empty_values.append("x-tag", "tenant-a".parse().unwrap());
-        assert_eq!(
-            capture_http_headers_with_list(&empty_values, &tag_list)
-                .expect("non-empty value is captured")
-                .get("x-tag")
-                .map(String::as_str),
-            Some("tenant-a")
-        );
+    #[test]
+    fn capture_http_headers_skips_empty_values_when_joining() {
+        let capture_list = vec!["x-tag".to_string()];
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-tag", "".parse().unwrap());
+        headers.append("x-tag", "tenant-a".parse().unwrap());
+
+        let captured = capture_http_headers_with_list(&headers, &capture_list)
+            .expect("non-empty value is captured");
+        assert_eq!(captured.get("x-tag").map(String::as_str), Some("tenant-a"));
     }
 
     /// Test-only constructor. `create_handle` gates on env vars + a cached

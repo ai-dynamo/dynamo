@@ -577,39 +577,31 @@ mod tests {
     }
 
     #[test]
-    fn runtime_restriction_requires_capability_taint() {
+    fn runtime_restriction_requires_requested_capability_taint() {
         let capable = capable_worker(&["custom"]);
         let mut missing_taint = capable_worker(&["custom"]);
         missing_taint.1.clear();
         assert!(supports_runtime_lora(&capable, true, true, true));
         assert!(!supports_runtime_lora(&missing_taint, true, true, true));
-
         let configs = HashMap::from([(1, capable), (2, missing_taint)]);
-        let live = HashSet::from([1, 2]);
-        let requested_constraints = RoutingConstraints {
+        let constraints = RoutingConstraints {
             required_taints: HashSet::from(["dynamo.runtime-lora/v2".into()]),
             ..Default::default()
         };
-        for constraints in [&requested_constraints, &RoutingConstraints::default()] {
-            assert_eq!(
-                constrain_runtime_lora_workers(true, None, &live, &configs, constraints),
-                Some(HashSet::from([1]))
-            );
-        }
+        assert_eq!(
+            constrain_runtime_lora_workers(
+                true,
+                None,
+                &HashSet::from([1, 2]),
+                &configs,
+                &constraints
+            ),
+            Some(HashSet::from([1]))
+        );
         assert_eq!(
             configs[&2].2.get(),
             0,
             "reject missing taint before capability decoding"
-        );
-        assert_eq!(
-            constrain_runtime_lora_workers(
-                false,
-                None,
-                &live,
-                &configs,
-                &RoutingConstraints::default()
-            ),
-            None
         );
     }
 
@@ -644,6 +636,34 @@ mod tests {
         );
         assert_eq!(
             constrain_runtime_lora_workers(false, None, &live, &configs, &constraints),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_restriction_requires_capability_taint_without_caller_constraints() {
+        let mut untainted = capable_worker(&["a"]);
+        untainted.1.clear();
+        let configs = HashMap::from([(1, capable_worker(&["a"])), (2, untainted)]);
+        let live = HashSet::from([1, 2]);
+        assert_eq!(
+            constrain_runtime_lora_workers(
+                true,
+                None,
+                &live,
+                &configs,
+                &RoutingConstraints::default()
+            ),
+            Some(HashSet::from([1]))
+        );
+        assert_eq!(
+            constrain_runtime_lora_workers(
+                false,
+                None,
+                &live,
+                &configs,
+                &RoutingConstraints::default()
+            ),
             None
         );
     }

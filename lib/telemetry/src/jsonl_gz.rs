@@ -970,46 +970,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_keeps_newest_configured_segments() {
+    async fn retention_of_one_keeps_only_active_segment() {
         let dir = tempdir().unwrap();
-        for (max_segments, total_records) in [(1_usize, 3_u64), (4, 6)] {
-            let path = dir.path().join(format!("test_trace_{max_segments}"));
-            let writer: JsonlGzipWriter<TestRecord> = JsonlGzipWriter::new(
-                path.display().to_string(),
-                JsonlGzipSinkOptions {
-                    buffer_bytes: 1,
-                    flush_interval: Duration::from_secs(60),
-                    roll_uncompressed_bytes: 1024 * 1024,
-                    roll_lines: Some(1),
-                    roll_interval: None,
-                    max_segments: Some(max_segments),
-                },
-            )
-            .await
-            .unwrap();
+        let path = dir.path().join("test_trace");
+        let writer: JsonlGzipWriter<TestRecord> = JsonlGzipWriter::new(
+            path.display().to_string(),
+            JsonlGzipSinkOptions {
+                buffer_bytes: 1,
+                flush_interval: Duration::from_secs(60),
+                roll_uncompressed_bytes: 1024 * 1024,
+                roll_lines: Some(1),
+                roll_interval: None,
+                max_segments: Some(1),
+            },
+        )
+        .await
+        .unwrap();
 
-            for id in 0..total_records {
-                writer
-                    .send(TestRecord {
-                        id,
-                        name: format!("record {id}"),
-                    })
-                    .await
-                    .unwrap();
-            }
-            writer.close().await.unwrap();
+        for id in 0..3 {
+            writer
+                .send(TestRecord {
+                    id,
+                    name: format!("record {id}"),
+                })
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
 
-            let first_kept = total_records - max_segments as u64;
-            for index in 0..first_kept {
-                assert!(!segment_path(&path, index).exists());
-            }
-            for index in first_kept..total_records {
-                assert!(segment_path(&path, index).exists());
-            }
-            let newest = total_records - 1;
-            assert!(
-                read_gzip_jsonl(&segment_path(&path, newest)).contains(&format!("record {newest}"))
-            );
+        assert!(!segment_path(&path, 0).exists());
+        assert!(!segment_path(&path, 1).exists());
+        assert!(segment_path(&path, 2).exists());
+        assert!(read_gzip_jsonl(&segment_path(&path, 2)).contains("record 2"));
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_four_newest_segments() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test_trace");
+        let writer: JsonlGzipWriter<TestRecord> = JsonlGzipWriter::new(
+            path.display().to_string(),
+            JsonlGzipSinkOptions {
+                buffer_bytes: 1,
+                flush_interval: Duration::from_secs(60),
+                roll_uncompressed_bytes: 1024 * 1024,
+                roll_lines: Some(1),
+                roll_interval: None,
+                max_segments: Some(4),
+            },
+        )
+        .await
+        .unwrap();
+
+        for id in 0..6 {
+            writer
+                .send(TestRecord {
+                    id,
+                    name: format!("record {id}"),
+                })
+                .await
+                .unwrap();
+        }
+        writer.close().await.unwrap();
+
+        assert!(!segment_path(&path, 0).exists());
+        assert!(!segment_path(&path, 1).exists());
+        for index in 2..6 {
+            assert!(segment_path(&path, index).exists());
         }
     }
 

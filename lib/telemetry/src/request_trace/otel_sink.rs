@@ -492,19 +492,28 @@ mod tests {
         let decoded: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert!(decoded["payload"].get("http_request_headers").is_none());
         assert_eq!(decoded["payload"]["request_id"], "req-otel");
+    }
 
-        // Headerless records over the limit return the stripped marker directly.
-        let headerless = sample_payload_record();
-        let (marker_payload, marker_complete, marker_reason) =
-            OtelRequestTraceSink::payload_for_limit(&headerless, 1).unwrap();
-        assert!(!marker_complete);
+    #[test]
+    fn payload_over_limit_emits_request_trace_marker() {
+        let record = sample_payload_record();
+        let (payload, complete, drop_reason) =
+            OtelRequestTraceSink::payload_for_limit(&record, 1).unwrap();
+
+        assert!(!complete);
+        assert!(drop_reason.unwrap().starts_with("otel_payload_too_large:"));
+        let decoded: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(decoded["schema"], "dynamo.request.trace.v1");
+        assert_eq!(decoded["event_type"], "request_payload");
+        assert_eq!(decoded["payload"]["request_id"], "req-otel");
+        assert_eq!(decoded["payload"]["payload_complete"], false);
+        assert!(decoded["payload"].get("request").is_none());
+        assert!(decoded["payload"].get("response").is_none());
         assert!(
-            marker_reason
+            decoded["payload"]["payload_drop_reason"]
+                .as_str()
                 .unwrap()
                 .starts_with("otel_payload_too_large:")
         );
-        let marker_decoded: serde_json::Value = serde_json::from_str(&marker_payload).unwrap();
-        assert_eq!(marker_decoded["payload"]["payload_complete"], false);
-        assert!(marker_decoded["payload"].get("request").is_none());
     }
 }

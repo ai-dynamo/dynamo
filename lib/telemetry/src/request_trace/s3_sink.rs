@@ -515,38 +515,52 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[test]
-    fn object_key_and_utc_date_formatting() {
-        assert_eq!(utc_date_parts(0), (1970, 1, 1, 0, 0, 0));
-        // 2026-07-15T12:34:56Z = 1_784_118_896 (`date -u -d ...`)
-        assert_eq!(utc_date_parts(1_784_118_896), (2026, 7, 15, 12, 34, 56));
+    fn utc_date_parts_epoch() {
+        let (y, m, d, h, mi, s) = utc_date_parts(0);
+        assert_eq!((y, m, d, h, mi, s), (1970, 1, 1, 0, 0, 0));
+    }
 
-        let prefixed = test_uploader("traces/");
+    #[test]
+    fn utc_date_parts_known_moment() {
+        // 2026-07-15T12:34:56Z = 1_784_118_896 (`date -u -d ...`)
+        let (y, m, d, h, mi, s) = utc_date_parts(1_784_118_896);
+        assert_eq!((y, m, d, h, mi, s), (2026, 7, 15, 12, 34, 56));
+    }
+
+    #[test]
+    fn object_key_includes_prefix_date_run_and_seq() {
+        let uploader = test_uploader("traces/");
         let at = UNIX_EPOCH + Duration::from_secs(1_784_118_896);
+        let key = uploader.object_key(at, 42);
         assert_eq!(
-            prefixed.object_key(at, 42),
+            key,
             "traces/2026/07/15/frontend-0-123456-cafebabe-000042.jsonl.gz"
         );
+    }
 
-        let unprefixed = test_uploader("");
-        let root_key = unprefixed.object_key(UNIX_EPOCH, 0);
-        assert!(!root_key.starts_with('/'));
-        assert!(root_key.starts_with("1970/01/01/frontend-0-"));
+    #[test]
+    fn object_key_omits_leading_slash_when_prefix_empty() {
+        let uploader = test_uploader("");
+        let key = uploader.object_key(UNIX_EPOCH, 0);
+        assert!(!key.starts_with('/'));
+        assert!(key.starts_with("1970/01/01/frontend-0-"));
     }
 
     #[tokio::test]
-    async fn put_object_writes_gzip_preserves_encoded_keys_and_rejects_empty_segments() {
+    async fn put_object_writes_body_and_content_type() {
         let store = Arc::new(InMemory::new());
         let uploader = S3Uploader {
             store: store.clone(),
             options: test_options(""),
         };
+        let key = "traces/batch.jsonl.gz";
         let body = vec![1, 2, 3, 4];
 
-        let key = "traces/batch.jsonl.gz";
         uploader
             .put_object(key.to_string(), body.clone())
             .await
             .unwrap();
+
         let result = store.get(&ObjectPath::from(key)).await.unwrap();
         assert_eq!(
             result
@@ -556,23 +570,37 @@ mod tests {
             Some("application/gzip")
         );
         assert_eq!(result.bytes().await.unwrap().as_ref(), body.as_slice());
+    }
 
-        let encoded_key = "traces/%2F/batch.jsonl.gz";
+    #[tokio::test]
+    async fn put_object_preserves_percent_encoded_key() {
+        let store = Arc::new(InMemory::new());
+        let uploader = S3Uploader {
+            store: store.clone(),
+            options: test_options(""),
+        };
+        let key = "traces/%2F/batch.jsonl.gz";
+        let body = vec![1, 2, 3, 4];
+
         uploader
-            .put_object(encoded_key.to_string(), body.clone())
+            .put_object(key.to_string(), body.clone())
             .await
             .unwrap();
-        let encoded_location = ObjectPath::parse(encoded_key).unwrap();
-        let encoded_result = store.get(&encoded_location).await.unwrap();
-        assert_eq!(
-            encoded_result.bytes().await.unwrap().as_ref(),
-            body.as_slice()
-        );
+
+        let location = ObjectPath::parse(key).unwrap();
+        let result = store.get(&location).await.unwrap();
+        assert_eq!(result.bytes().await.unwrap().as_ref(), body.as_slice());
+    }
+
+    #[tokio::test]
+    async fn put_object_rejects_key_with_empty_segment() {
+        let uploader = test_uploader("");
 
         let error = uploader
-            .put_object("traces//batch.jsonl.gz".to_string(), body)
+            .put_object("traces//batch.jsonl.gz".to_string(), vec![1, 2, 3, 4])
             .await
             .unwrap_err();
+
         assert!(
             error
                 .to_string()

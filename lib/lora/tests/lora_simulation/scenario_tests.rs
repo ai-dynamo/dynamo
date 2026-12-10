@@ -253,71 +253,121 @@ fn test_simulation_lora_pool_fits_resident_slots() {
 }
 
 #[test]
-fn test_simulation_cluster_scales() {
-    let configs = [
-        // Small cluster: 4 backends, 2 slots each, 6 LoRAs, 3 concurrent
-        SimConfig {
-            num_backends: 4,
-            slots_per_backend: 2,
-            total_loras: 6,
-            concurrent_loras: 3,
-            total_ticks: 40,
-            ramp_ticks: 3,
-            steady_ticks: 8,
-            ramp_down_ticks: 3,
-            max_load_per_lora: 10,
-            ..Default::default()
-        },
-        // Medium cluster: 8 backends, 4 slots each, 20 LoRAs, 6 concurrent
-        SimConfig::default(),
-        // Large cluster: 16 backends, 8 slots each, 50 LoRAs, 12 concurrent
-        SimConfig {
-            num_backends: 16,
-            slots_per_backend: 8,
-            total_loras: 50,
-            concurrent_loras: 12,
-            total_ticks: 100,
-            ramp_ticks: 5,
-            steady_ticks: 15,
-            ramp_down_ticks: 5,
-            max_load_per_lora: 30,
-            ..Default::default()
-        },
-    ];
+fn test_simulation_small_cluster() {
+    // Small cluster: 4 backends, 2 slots each, 6 LoRAs, 3 concurrent
+    let config = SimConfig {
+        num_backends: 4,
+        slots_per_backend: 2,
+        total_loras: 6,
+        concurrent_loras: 3,
+        total_ticks: 40,
+        ramp_ticks: 3,
+        steady_ticks: 8,
+        ramp_down_ticks: 3,
+        max_load_per_lora: 10,
+        ..Default::default()
+    };
 
-    for config in configs {
-        let schedules = generate_load_schedules(&config);
-        print_simulation_header(&config);
+    let schedules = generate_load_schedules(&config);
+    print_simulation_header(&config);
 
-        let hrw_metrics = run_hrw_simulation(&config, &schedules);
-        let random_metrics = run_random_simulation(&config, &schedules);
-        let mcf_metrics = run_mcf_simulation(&config, &schedules);
+    let hrw_metrics = run_hrw_simulation(&config, &schedules);
+    let random_metrics = run_random_simulation(&config, &schedules);
+    let mcf_metrics = run_mcf_simulation(&config, &schedules);
 
-        print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
-        if config.total_ticks <= 60 {
-            print_per_tick_churn(
-                &hrw_metrics,
-                &random_metrics,
-                &mcf_metrics,
-                config.total_ticks,
-            );
-        }
+    print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
+    print_per_tick_churn(
+        &hrw_metrics,
+        &random_metrics,
+        &mcf_metrics,
+        config.total_ticks,
+    );
 
-        assert!(
-            hrw_metrics.total_churn <= random_metrics.total_churn,
-            "HRW ({}) should have <= churn than Random ({}) for N={}",
-            hrw_metrics.total_churn,
-            random_metrics.total_churn,
-            config.num_backends
-        );
-        assert!(
-            mcf_metrics.total_churn <= random_metrics.total_churn,
-            "MCF ({}) should have <= churn than Random ({}) for N={}",
-            mcf_metrics.total_churn,
-            random_metrics.total_churn,
-            config.num_backends
-        );
-    }
+    assert!(
+        hrw_metrics.total_churn <= random_metrics.total_churn,
+        "HRW ({}) should have <= churn than Random ({})",
+        hrw_metrics.total_churn,
+        random_metrics.total_churn
+    );
+    assert!(
+        mcf_metrics.total_churn <= random_metrics.total_churn,
+        "MCF ({}) should have <= churn than Random ({})",
+        mcf_metrics.total_churn,
+        random_metrics.total_churn
+    );
+}
+
+#[test]
+fn test_simulation_medium_cluster() {
+    // Medium cluster: 8 backends, 4 slots each, 20 LoRAs, 6 concurrent
+    let config = SimConfig::default();
+
+    let schedules = generate_load_schedules(&config);
+    print_simulation_header(&config);
+
+    let hrw_metrics = run_hrw_simulation(&config, &schedules);
+    let random_metrics = run_random_simulation(&config, &schedules);
+    let mcf_metrics = run_mcf_simulation(&config, &schedules);
+
+    print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
+    print_per_tick_churn(
+        &hrw_metrics,
+        &random_metrics,
+        &mcf_metrics,
+        config.total_ticks,
+    );
+
+    assert!(
+        hrw_metrics.total_churn <= random_metrics.total_churn,
+        "HRW ({}) should have <= churn than Random ({})",
+        hrw_metrics.total_churn,
+        random_metrics.total_churn
+    );
+    assert!(
+        mcf_metrics.total_churn <= random_metrics.total_churn,
+        "MCF ({}) should have <= churn than Random ({})",
+        mcf_metrics.total_churn,
+        random_metrics.total_churn
+    );
+}
+
+#[test]
+fn test_simulation_large_cluster() {
+    // Large cluster: 16 backends, 8 slots each, 50 LoRAs, 12 concurrent
+    let config = SimConfig {
+        num_backends: 16,
+        slots_per_backend: 8,
+        total_loras: 50,
+        concurrent_loras: 12,
+        total_ticks: 100,
+        ramp_ticks: 5,
+        steady_ticks: 15,
+        ramp_down_ticks: 5,
+        max_load_per_lora: 30,
+        ..Default::default()
+    };
+
+    let schedules = generate_load_schedules(&config);
+    print_simulation_header(&config);
+
+    let hrw_metrics = run_hrw_simulation(&config, &schedules);
+    let random_metrics = run_random_simulation(&config, &schedules);
+    let mcf_metrics = run_mcf_simulation(&config, &schedules);
+
+    print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
+
+    assert!(
+        hrw_metrics.total_churn <= random_metrics.total_churn,
+        "HRW ({}) should have <= churn than Random ({})",
+        hrw_metrics.total_churn,
+        random_metrics.total_churn
+    );
+    assert!(
+        mcf_metrics.total_churn <= random_metrics.total_churn,
+        "MCF ({}) should have <= churn than Random ({})",
+        mcf_metrics.total_churn,
+        random_metrics.total_churn
+    );
 }
 
 #[test]
