@@ -5082,6 +5082,7 @@ func mpiSSHKeyDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 					if old.Annotations == nil {
 						old.Annotations = map[string]string{}
 					}
+					old.Annotations["example.com/owner"] = "test"
 					if transition == "unchanged" || transition == "replace" || transition == "remove" {
 						old.Annotations[consts.KubeAnnotationMPISSHKeyCreated] = "recorded-uid"
 					}
