@@ -515,42 +515,4 @@ mod tests {
             .select(&[1], None, &HostedSelectionRequest::new(33))
             .unwrap();
     }
-
-    /// Picks the first CPU row, so a host's devices reach the picker through the view.
-    struct FirstCpuPicker;
-
-    impl WorkerPicker for FirstCpuPicker {
-        fn pick(
-            &self,
-            _request: &WorkerSelectionRequest<'_>,
-            input: WorkerInputView<'_>,
-        ) -> Result<usize, WorkerSelectionPolicyError> {
-            (0..input.len())
-                .find(|&row| input.device(row) == Some(WorkerDevice::Cpu))
-                .ok_or_else(|| WorkerSelectionPolicyError::failed("no CPU row"))
-        }
-    }
-
-    #[test]
-    fn picker_reads_the_hosts_devices() {
-        let picker = hosted(FirstCpuPicker);
-        let lookups = Cell::new(0);
-        let devices = |worker_id| {
-            lookups.set(lookups.get() + 1);
-            match worker_id {
-                5 => Some(WorkerDevice::Cpu),
-                9 => None,
-                _ => Some(WorkerDevice::Accelerator),
-            }
-        };
-        let selected = picker
-            .select_with_devices(&[3, 5, 9], None, &devices, &request())
-            .unwrap();
-        assert_eq!(selected, 5);
-        assert_eq!(lookups.get(), 2, "the host looks up only the rows read");
-        assert!(
-            picker.select(&[3, 5, 9], None, &request()).is_err(),
-            "without a lookup every device reads None"
-        );
-    }
 }

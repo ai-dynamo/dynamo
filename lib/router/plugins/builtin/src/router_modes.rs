@@ -4,7 +4,8 @@
 //! The non-KV routing modes as worker-selection policies, one module per mode.
 //!
 //! `--router-mode random`, `round-robin`, `least-loaded` and `device-aware-weighted` resolve to
-//! these types by name. Each picker declares at most [`WorkerInputs::ACTIVE_REQUESTS`].
+//! these types by name. Each picker declares at most [`WorkerInputs::ACTIVE_REQUESTS`], and
+//! device-aware-weighted also declares `WorkerInputs::DEVICE`, which keeps it off the KV path.
 //! `PushRouter` runs the same pickers through the instance selectors its caller passes, so each
 //! algorithm lives only here.
 //!

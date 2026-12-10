@@ -117,7 +117,7 @@ link no catalog and reject a configured policy type at startup.
 | `round-robin` | One shared rotation over the eligible workers. |
 | `random` | A uniform random eligible worker. |
 | `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
-| `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. See [Device-Aware Weighted Routing](routing-concepts.md#device-aware-weighted-routing). |
+| `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. Select it with `--router-mode device-aware-weighted`. The KV path supplies no worker devices, so naming it under `worker_selection` fails at startup. See [Device-Aware Weighted Routing](routing-concepts.md#device-aware-weighted-routing). |
 | `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |

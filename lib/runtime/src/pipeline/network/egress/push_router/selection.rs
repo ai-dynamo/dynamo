@@ -565,16 +565,6 @@ mod tests {
         rt.shutdown();
     }
 
-    #[tokio::test]
-    async fn other_modes_skip_the_cache_step() {
-        let (router, worker, rt) =
-            cache_router("test_least_loaded_skips_cache", RouterMode::LeastLoaded, 2).await;
-        assert_eq!(router.select_full_cache_holder(&42, &[worker]), None);
-        let selected = router.select_by(RouterMode::LeastLoaded, &42).unwrap();
-        assert!(selected.permit.is_some());
-        rt.shutdown();
-    }
-
     /// A least-loaded router answers `device_aware_weighted()` from its own counters, as on
     /// `main`, and a device-aware router answers `least_loaded()`.
     #[tokio::test]

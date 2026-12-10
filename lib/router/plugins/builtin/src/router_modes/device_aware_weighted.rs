@@ -34,7 +34,8 @@ impl DeviceAwareWeightedPicker {
 
 impl WorkerPicker for DeviceAwareWeightedPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        WorkerInputs::ACTIVE_REQUESTS
+        // DEVICE keeps the policy off the KV path, which supplies no devices.
+        WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DEVICE
     }
 
     fn pick(
