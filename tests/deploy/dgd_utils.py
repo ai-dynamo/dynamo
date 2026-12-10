@@ -957,6 +957,9 @@ class ManagedDeployment:
     # instead of pytest-timeout killing the test mid-wait with a bare traceback.
     readiness_timeout: int = 1800
     fail_fast_startup: bool = False
+    # The namespace also holds other workloads. CI uploads the failure
+    # diagnostics, so they cover only this deployment's pods.
+    shared_namespace: bool = False
     cleanup_errors: list[Exception] = field(default_factory=list, init=False)
 
     _custom_api: Optional[client.CustomObjectsApi] = None
@@ -1441,14 +1444,20 @@ class ManagedDeployment:
             return None
 
     async def _get_pod_events(self) -> List[str]:
-        """Fetch warning events for pods in this deployment's namespace."""
+        """Fetch warning events for pods in this deployment's namespace.
+
+        In a shared namespace, only for this deployment's pods.
+        """
         try:
             assert self._core_api is not None, "Kubernetes API not initialized"
             events = await self._core_api.list_namespaced_event(self.namespace)
+            pod_prefix = f"{self._deployment_name}-"
             warnings = []
             for event in events.items:
                 if event.type != "Normal" and event.involved_object.kind == "Pod":
                     name = event.involved_object.name or "unknown"
+                    if self.shared_namespace and not name.startswith(pod_prefix):
+                        continue
                     reason = event.reason or ""
                     msg = event.message or ""
                     warnings.append(f"{name}: {reason} - {msg}")
@@ -2067,7 +2076,8 @@ class ManagedDeployment:
     async def _cleanup(self, failed: bool = False):
         pending_cancellation: asyncio.CancelledError | None = None
         try:
-            if failed:
+            # The snapshot lists every pod, service and DGD in the namespace.
+            if failed and not self.shared_namespace:
                 try:
                     async with asyncio.timeout(DISCOVERY_SNAPSHOT_TIMEOUT):
                         await self._capture_discovery_state()

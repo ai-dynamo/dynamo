@@ -578,6 +578,8 @@ async def run_efa_deployment_check(
         readiness_timeout=EFA_READINESS_TIMEOUT,
         # A crash loop or a bad image fails now instead of after the full budget.
         fail_fast_startup=True,
+        # CI runs these tests in the shared dynamo-deploy-test namespace.
+        shared_namespace=True,
     ) as deployment:
         # Both workers must be present — disaggregation is the whole point.
         worker_pods = deployment.get_pods(list(profile.worker_services))
