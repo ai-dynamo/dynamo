@@ -776,6 +776,31 @@ impl OpenAIPreprocessor {
         {
             preprocessed_request.require_reasoning =
                 reasoning_boundary == ResolvedReasoningBoundary::Backend;
+        } else if applied
+            && prompt_injected_reasoning
+            && reasoning_boundary == ResolvedReasoningBoundary::StructuralTag
+            && preprocessed_request.require_reasoning
+        {
+            // Under `auto` the tag owns the reasoning block whenever the gate is not
+            // advertised by every worker (mixed or stale fleet). A backend that also
+            // honors `require_reasoning` would hold the grammar until `</think>` and
+            // then ask for a second reasoning block, so the gate must be off.
+            // SGLang drops `max_thinking_tokens` without the gate, so a budgeted
+            // request is rejected instead, as on the structured-output path.
+            if preprocessed_request
+                .stop_conditions
+                .max_thinking_tokens
+                .is_some()
+                && self.uses_sglang_reasoning_gate()
+            {
+                return Err(DynamoError::builder()
+                    .error_type(ErrorType::InvalidArgument)
+                    .message(
+                        "thinking_token_budget is not supported with structural-tag tool calls on SGLang unless every worker advertises the reasoning gate",
+                    )
+                    .build());
+            }
+            preprocessed_request.require_reasoning = false;
         }
         Ok(applied)
     }
@@ -1484,49 +1509,64 @@ mod tests {
             .collect()
     }
 
-    fn required_format(preprocessor: &Arc<OpenAIPreprocessor>) -> serde_json::Value {
-        let tools = [ToolDefinition {
-            name: "get_weather".to_string(),
-            parameters: None,
-            strict: None,
-        }];
+    /// Apply a required tool choice to a reasoning request and return the
+    /// tag format plus the `require_reasoning` the worker would receive.
+    fn required_format(preprocessor: &Arc<OpenAIPreprocessor>) -> (serde_json::Value, bool) {
         let mut request = preprocessed_request();
         request.require_reasoning = true;
 
-        assert!(
-            preprocessor
-                .apply_tool_choice_structural_tag(
-                    &ToolChoice::Required,
-                    &tools,
-                    None,
-                    true,
-                    None,
-                    &mut request,
-                )
-                .unwrap()
-        );
+        assert!(apply_required(preprocessor, &mut request).unwrap());
 
-        request
+        let format = request
             .sampling_options
             .guided_decoding
             .unwrap()
             .structural_tag
             .unwrap()["format"]
-            .clone()
+            .clone();
+        (format, request.require_reasoning)
     }
 
-    fn assert_models_reasoning(format: &serde_json::Value, why: &str) {
+    fn apply_required(
+        preprocessor: &Arc<OpenAIPreprocessor>,
+        request: &mut PreprocessedRequest,
+    ) -> Result<bool, DynamoError> {
+        let tools = [ToolDefinition {
+            name: "get_weather".to_string(),
+            parameters: None,
+            strict: None,
+        }];
+        preprocessor.apply_tool_choice_structural_tag(
+            &ToolChoice::Required,
+            &tools,
+            None,
+            true,
+            None,
+            request,
+        )
+    }
+
+    /// The tag owns the reasoning block, so the backend gate must be off:
+    /// with `require_reasoning` still set, the grammar would start after
+    /// `</think>` and ask for a second reasoning block (#13240).
+    fn assert_models_reasoning((format, require_reasoning): &(serde_json::Value, bool), why: &str) {
         assert_eq!(format["elements"][0]["type"], "tag", "{why}");
         assert_eq!(format["elements"][0]["end"], "</think>", "{why}");
+        assert!(
+            !require_reasoning,
+            "{why}: require_reasoning must be cleared"
+        );
     }
 
-    fn assert_omits_reasoning(format: &serde_json::Value, why: &str) {
+    /// The backend gate owns the reasoning block and the tag starts after it.
+    fn assert_omits_reasoning((format, require_reasoning): &(serde_json::Value, bool), why: &str) {
         assert_ne!(format["elements"][0]["type"], "tag", "{why}");
         assert_eq!(
             kimi_k2_call_section(format)["type"],
             "tags_with_separator",
             "{why}"
         );
+        assert!(require_reasoning, "{why}: require_reasoning must stay set");
     }
 
     /// Regression for the N/N-1 rollout hazard: the structural tag is chosen
@@ -1580,6 +1620,57 @@ mod tests {
             &required_format(&preprocessor),
             "an empty fleet advertises nothing",
         );
+    }
+
+    /// The fallback clears `require_reasoning`, and SGLang drops
+    /// `max_thinking_tokens` without it, so a budgeted request on a mixed
+    /// SGLang fleet is rejected rather than silently losing its budget.
+    #[test]
+    fn mixed_version_fleet_rejects_sglang_thinking_budget() {
+        use dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY;
+
+        let key = TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
+        let (preprocessor, _tx) = kimi_k2_preprocessor_with_fleet(key, None, &[Some(true), None]);
+
+        // Not an SGLang card: nothing drops the budget, so the gate is just cleared.
+        let mut request = preprocessed_request();
+        request.require_reasoning = true;
+        request.stop_conditions.max_thinking_tokens = Some(32);
+        assert!(apply_required(&preprocessor, &mut request).unwrap());
+        assert!(!request.require_reasoning);
+
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        mdc.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+        mdc.runtime_config.tool_call_parser = Some("kimi_k2".to_string());
+        mdc.runtime_config
+            .set_engine_specific(SGLANG_GENERATE_CAPABILITY, true)
+            .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(worker_configs(key, &[Some(true), None]));
+        let crate::PromptFormatter::OAI(formatter) =
+            crate::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let preprocessor = OpenAIPreprocessor::new_with_parts_and_runtime_configs(
+            mdc, formatter, tokenizer, None, rx,
+        )
+        .unwrap();
+
+        let mut budgeted = preprocessed_request();
+        budgeted.require_reasoning = true;
+        budgeted.stop_conditions.max_thinking_tokens = Some(32);
+        let error = apply_required(&preprocessor, &mut budgeted).unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+        assert!(
+            error.to_string().contains("thinking_token_budget"),
+            "{error}"
+        );
+
+        // Without a budget the same SGLang fleet takes the fallback.
+        let mut unbudgeted = preprocessed_request();
+        unbudgeted.require_reasoning = true;
+        assert!(apply_required(&preprocessor, &mut unbudgeted).unwrap());
+        assert!(!unbudgeted.require_reasoning);
     }
 
     /// The representative card is one worker's view. When a fleet view exists
