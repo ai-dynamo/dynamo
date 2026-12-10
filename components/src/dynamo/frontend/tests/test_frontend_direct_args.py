@@ -106,10 +106,15 @@ def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() ->
 
 
 @pytest.mark.parametrize(
-    "router_mode", [[], ["--router-mode", "random"], ["--router-mode", "least-loaded"]]
+    ("router_mode", "expected"),
+    [
+        ([], "round-robin"),
+        (["--router-mode", "random"], "random"),
+        (["--router-mode", "least-loaded"], "least-loaded"),
+    ],
 )
 def test_policy_scheduler_accepts_supported_router_modes(
-    router_mode: list[str],
+    router_mode: list[str], expected: str
 ) -> None:
     config = parse_frontend_config(
         [
@@ -122,7 +127,7 @@ def test_policy_scheduler_accepts_supported_router_modes(
         ]
     )
     assert config.direct_backend == "policy-scheduler"
-    assert config.router_mode in ("round-robin", "random", "least-loaded")
+    assert config.router_mode == expected
 
 
 def test_policy_scheduler_rejects_other_router_modes() -> None:
