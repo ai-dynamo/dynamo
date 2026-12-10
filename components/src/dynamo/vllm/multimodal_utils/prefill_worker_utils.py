@@ -260,6 +260,68 @@ def _ensure_owned_tensors(multi_modal_data: Dict[str, Any]) -> None:
         multi_modal_data["image"] = img.clone()
 
 
+async def _receive_encode_responses(
+    encode_response_streams: List[Any],
+    receiver: AbstractEmbeddingReceiver,
+) -> tuple[List[MultiModalGroup], List[int], List[tuple[int, torch.Tensor]]]:
+    """Read the encode streams concurrently and claim each transfer as it arrives.
+
+    A NIXL-write sender reclaims a transfer that is not claimed within
+    ``DYN_NIXL_WRITE_UNCLAIMED_TIMEOUT_S``, so a finished batch must not wait for
+    a slower one. On any failure, tensors already received are released before
+    the first error is raised.
+    """
+    stream_groups: List[List[MultiModalGroup]] = [[] for _ in encode_response_streams]
+    receives: Dict[tuple[int, int], asyncio.Task] = {}
+
+    async def read_stream(stream_idx: int, stream: Any) -> None:
+        groups = stream_groups[stream_idx]
+        async for response in stream:
+            output = vLLMMultimodalRequest.model_validate_json(response.data())
+            for group in output.multimodal_inputs or ():
+                if group.serialized_request is not None:
+                    receives[(stream_idx, len(groups))] = asyncio.create_task(
+                        receiver.receive_embeddings(group.serialized_request)
+                    )
+                groups.append(group)
+
+    def release_received() -> None:
+        for task in receives.values():
+            if task.done() and not task.cancelled() and task.exception() is None:
+                receiver.release_tensor(task.result()[0])
+
+    try:
+        stream_results = await asyncio.gather(
+            *(
+                read_stream(idx, stream)
+                for idx, stream in enumerate(encode_response_streams)
+            ),
+            return_exceptions=True,
+        )
+        keys = sorted(receives)
+        results = await asyncio.gather(
+            *(receives[key] for key in keys), return_exceptions=True
+        )
+    except asyncio.CancelledError:
+        for task in receives.values():
+            task.cancel()
+        await asyncio.gather(*receives.values(), return_exceptions=True)
+        release_received()
+        raise
+
+    errors = [r for r in (*stream_results, *results) if isinstance(r, BaseException)]
+    if errors:
+        release_received()
+        raise errors[0]
+
+    offsets = [0]
+    for groups in stream_groups:
+        offsets.append(offsets[-1] + len(groups))
+    multimodal_groups = [group for groups in stream_groups for group in groups]
+    transfer_group_indices = [offsets[stream_idx] + idx for stream_idx, idx in keys]
+    return multimodal_groups, transfer_group_indices, results
+
+
 async def _fetch_from_encode_workers(
     encode_worker_client: Client,
     image_items: List[Any],
@@ -319,32 +381,13 @@ async def _fetch_from_encode_workers(
             )
 
     with time_and_log_code_section(
-        f"[PREFILL] request: {request_id} receive encode responses"
+        f"[PREFILL] request: {request_id} receive encode responses and embeddings"
     ):
-        multimodal_groups: List[MultiModalGroup] = []
-        for stream in encode_response_streams:
-            async for response in stream:
-                output = vLLMMultimodalRequest.model_validate_json(response.data())  # type: ignore[attr-defined]
-                if output.multimodal_inputs:
-                    multimodal_groups.extend(output.multimodal_inputs)
-
-    with time_and_log_code_section(
-        f"[PREFILL] request: {request_id} receive embeddings"
-    ):
-        transfer_group_indices = [
-            idx
-            for idx, group in enumerate(multimodal_groups)
-            if group.serialized_request is not None
-        ]
-        tasks = [
-            asyncio.create_task(
-                receiver.receive_embeddings(
-                    multimodal_groups[idx].serialized_request  # type: ignore[arg-type]
-                )
-            )
-            for idx in transfer_group_indices
-        ]
-        loaded = await asyncio.gather(*tasks)
+        (
+            multimodal_groups,
+            transfer_group_indices,
+            loaded,
+        ) = await _receive_encode_responses(encode_response_streams, receiver)
 
     is_local = isinstance(receiver, LocalEmbeddingReceiver)
     pending: _PendingRelease | None = None if is_local else _PendingRelease(receiver)

@@ -406,8 +406,9 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         # Seconds a prepared tensor may wait for its receiver's handshake before it is
         # reclaimed. A receiver that gave up (buffer wait timeout, cancelled or failed
         # request, dead worker) never claims it, so without this the tensor and its
-        # NIXL registration are held forever. A receiver may wait up to its buffer
-        # wait before handshaking, so a shorter timeout would drop live transfers.
+        # NIXL registration are held forever. The prefill worker claims a transfer as
+        # soon as its encode response arrives, then waits up to its 60 s buffer wait
+        # before handshaking; the 120 s default doubles that as a safety margin.
         # Validated before any NIXL agent or background task exists.
         self.unclaimed_timeout = float(
             os.getenv("DYN_NIXL_WRITE_UNCLAIMED_TIMEOUT_S", "120")

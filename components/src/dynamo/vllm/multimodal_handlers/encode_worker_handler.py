@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 # [gluo NOTE] default off to benchmark standalone encoder
 ENABLE_ENCODER_CACHE = int(os.getenv("ENABLE_ENCODER_CACHE", 1))
 SPLIT_ENCODE = int(os.getenv("DYN_SPLIT_ENCODE", 1))
+# Shutdown waits this long for outstanding embedding transfers, the same bound
+# graceful shutdown gives in-flight NIXL transfers.
+PENDING_SEND_DRAIN_TIMEOUT_S = 30.0
 
 
 def _load_image_processor(engine_args: AsyncEngineArgs):
@@ -223,6 +226,25 @@ class EncodeWorkerHandler:
     async def _wait_sent(transfer_future: Any, tensor: torch.Tensor) -> None:
         # ``tensor`` is unused; this frame holding it is what keeps it alive.
         await transfer_future
+
+    async def drain_pending_sends(
+        self, timeout: float = PENDING_SEND_DRAIN_TIMEOUT_S
+    ) -> None:
+        """Wait up to ``timeout`` for outstanding transfers; call before ``cleanup``.
+
+        Cancelling a NIXL_READ wait drops its ``ReadableOperation``, which
+        deregisters the source buffer even if the prefill worker is still reading.
+        """
+        if not self._pending_sends:
+            return
+        _, pending = await asyncio.wait(set(self._pending_sends), timeout=timeout)
+        if pending:
+            logger.warning(
+                "%d embedding transfer(s) still pending after %gs; releasing "
+                "their buffers",
+                len(pending),
+                timeout,
+            )
 
     def cleanup(self):
         for task in list(self._pending_sends):

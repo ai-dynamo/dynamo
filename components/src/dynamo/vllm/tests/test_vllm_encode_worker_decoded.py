@@ -168,6 +168,45 @@ async def test_failed_transfer_is_logged_and_released(caplog):
     assert "nixl write failed" in caplog.text
 
 
+class _FakeReadableOperation:
+    """Like ``ReadableOperation``: deregisters its source when collected."""
+
+    def __init__(self, name: str, events: list[str]):
+        self.name, self.events, self.read_done = name, events, asyncio.Event()
+        weakref.finalize(self, events.append, f"{name} deregistered")
+
+    async def wait_for_completion(self) -> None:
+        await self.read_done.wait()
+        self.events.append(f"{self.name} read")
+
+
+async def test_drain_keeps_read_sources_registered_until_read_or_timeout(caplog):
+    handler = EncodeWorkerHandler.__new__(EncodeWorkerHandler)
+    handler._pending_sends = set()
+    events: list[str] = []
+    finished = _FakeReadableOperation("finished", events)
+    stuck = _FakeReadableOperation("stuck", events)
+    # As with NIXL_READ, the pending wait is the only owner of each operation.
+    handler._keep_alive_until_sent(finished.wait_for_completion(), torch.empty(4))
+    handler._keep_alive_until_sent(stuck.wait_for_completion(), torch.empty(4))
+    asyncio.get_running_loop().call_later(0.05, finished.read_done.set)
+    del finished, stuck
+
+    with caplog.at_level(logging.WARNING, logger=encode_worker_handler.__name__):
+        await handler.drain_pending_sends(timeout=0.5)
+    gc.collect()
+
+    # The finished source outlived its read; the stuck one is still registered.
+    assert events == ["finished read", "finished deregistered"]
+    assert "1 embedding transfer(s) still pending" in caplog.text
+
+    (stuck_wait,) = handler._pending_sends
+    handler.cleanup()
+    await asyncio.gather(stuck_wait, return_exceptions=True)
+    assert stuck_wait.cancelled()
+    assert not handler._pending_sends
+
+
 @pytest.mark.asyncio
 async def test_encode_worker_image_matches_vllm_loader(monkeypatch):
     handler = _encode_handler_with_cache_env(monkeypatch, "8")

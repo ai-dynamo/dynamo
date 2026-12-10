@@ -163,8 +163,51 @@ class TestNixlWriteUnclaimedReclaim:
         await correctness(sender, receiver)
         assert len(sender.transfer_tracker) == 1
 
+    @pytest.mark.timeout(30)
+    async def test_in_flight_transfer_survives_expiry_sweep(self, monkeypatch):
+        sender = NixlWriteEmbeddingSender()
+        receiver = NixlWriteEmbeddingReceiver()
+        claimed_tensor = torch.randn(256, EMBEDDING_SIZE)
+        claimed_request, claimed_future = await sender.send_embeddings(
+            claimed_tensor, stage_embeddings=True
+        )
+        claimed_id = next(iter(sender.transfer_tracker))
+        _, unclaimed_future = await sender.send_embeddings(
+            torch.randn(256, EMBEDDING_SIZE), stage_embeddings=True
+        )
+
+        # Report the claimed write as in progress until the test lets it finish.
+        write_started, write_released = asyncio.Event(), asyncio.Event()
+        check_xfer_state = sender.nixl_agent.check_xfer_state
+
+        def held_xfer_state(handle):
+            write_started.set()
+            return check_xfer_state(handle) if write_released.is_set() else "PROC"
+
+        monkeypatch.setattr(sender.nixl_agent, "check_xfer_state", held_xfer_state)
+        receive = asyncio.create_task(receiver.receive_embeddings(claimed_request))
+        await asyncio.wait_for(write_started.wait(), timeout=10)
+        # Expire entries only once the claimed write is in flight.
+        sender.unclaimed_timeout = 0.5
+
+        # A sweep reclaims the unclaimed entry while the claimed one is in flight.
+        await asyncio.wait_for(unclaimed_future, timeout=10)
+        _, _, _, claimed_send_time = sender.transfer_tracker[claimed_id]
+        assert time.perf_counter() - claimed_send_time > sender.unclaimed_timeout
+        assert list(sender.transfer_tracker) == [claimed_id]
+        assert not claimed_future.done()
+
+        write_released.set()
+        await asyncio.wait_for(claimed_future, timeout=10)
+        tensor_id, received = await asyncio.wait_for(receive, timeout=10)
+        assert torch.equal(received, claimed_tensor)
+        receiver.release_tensor(tensor_id)
+        assert not sender.transfer_tracker
+        assert not sender.registered_descs
+
     async def test_late_claim_times_out_and_sender_keeps_serving(self):
         sender = NixlWriteEmbeddingSender()
+        default_timeout = sender.unclaimed_timeout
         sender.unclaimed_timeout = 0.5
         receiver = NixlWriteEmbeddingReceiver()
         request, send_future = await sender.send_embeddings(
@@ -174,6 +217,8 @@ class TestNixlWriteUnclaimedReclaim:
 
         with pytest.raises(TimeoutError):
             await receiver.receive_embeddings(request, receive_timeout=2)
+        # Serve with the default timeout: claims below are sequential and slower than 0.5 s.
+        sender.unclaimed_timeout = default_timeout
         await correctness(sender, receiver)
 
     @pytest.mark.parametrize("timeout", ["30", "60", "inf", "nan"])
