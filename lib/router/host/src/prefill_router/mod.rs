@@ -1010,12 +1010,7 @@ impl PrefillRouter {
             .then(|| binding.router.kv_router_if_enabled())
             .flatten()
             .and_then(|kv| kv.request_classifier_runtime());
-        let mut request_lifecycle = None;
-        // Where a failed attempt parks the lifecycle for its retry: the request's migration
-        // state, unless the request may not be replayed. Read only with a lifecycle, and
-        // captured here because `req` moves into the decode request.
-        let mut migration_state = None;
-        let lifecycle = match (self.take_parked_lifecycle(&req), classifier_runtime) {
+        let mut request_lifecycle = match (self.take_parked_lifecycle(&req), classifier_runtime) {
             (Some(parked), _) => Some(parked),
             (None, Some(runtime)) => {
                 Some(Box::new(runtime.begin_request(engine_ctx.id()).map_err(
@@ -1024,10 +1019,13 @@ impl PrefillRouter {
             }
             (None, None) => None,
         };
-        if let Some(mut lifecycle) = lifecycle {
+        // Where a failed attempt parks the lifecycle for its retry: the request's migration
+        // state, unless the request may not be replayed. Read only with a lifecycle, and
+        // captured here because `req` moves into the decode request.
+        let mut migration_state = None;
+        if let Some(lifecycle) = request_lifecycle.as_mut() {
             lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
             tracker.set_classifier_progress(lifecycle.progress_updater());
-            request_lifecycle = Some(lifecycle);
             migration_state = req
                 .migration_state
                 .clone()
