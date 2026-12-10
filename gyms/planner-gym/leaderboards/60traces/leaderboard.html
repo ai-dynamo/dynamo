@@ -682,21 +682,23 @@ function paretoLabels(marks,r,lines,area){
  };
  const disc=m=>({x0:m.px-m.size,x1:m.px+m.size,y0:m.py-m.size,y1:m.py+m.size}),hard=area=>area>.5?1e5:0;
  // The places a label can take, the cheapest first. box: the room it is given. ink: what is drawn there, the square
- // and the name. cost: what the place costs wherever the other labels are.
+ // and the name. drawn: the box up to the top of a note mark, which no other label's line may pass through.
+ // cost: what the place costs wherever the other labels are.
  const places=marks.map(m=>{
   const reach=Math.max(r,m.size),list=[];
   for(const [x0,side] of [[m.px-m.width/2,10],[area.x1-m.width,10],[area.x0,10],...[4,14,24,44,64,94,124].flatMap(gap=>[[m.px+reach+gap,0],[m.px-reach-gap-m.width,3]])])for(let row=-10;row<=10;row++){
-   const y=m.py+row*9,box={x0,x1:x0+m.width,y0:y-8,y1:y+8},ink={x0:x0+2,x1:x0+m.width-2,y0:y-7-m.rise,y1:y+7},room={x0:x0-2,x1:x0+m.width+2,y0:y-10,y1:y+10};
+   const y=m.py+row*9,box={x0,x1:x0+m.width,y0:y-8,y1:y+8},ink={x0:x0+2,x1:x0+m.width-2,y0:y-7-m.rise,y1:y+7},drawn={...box,y0:Math.min(box.y0,ink.y0)},room={x0:x0-2,x1:x0+m.width+2,y0:y-10,y1:y+10};
    const own=away(m,box),out=m.width*16-shared(box,area),nearer=marks.some(o=>o!==m&&away(o,ink)<away(m,ink)-.5),line=own>reach+6||nearer?tie(m,box):null;
    // A line through a mark that does not touch its own costs as much as a long way. A label further than 96 px
-   // from its mark is taken only when every nearer place lies on a mark or on another label.
+   // from its mark is taken only when every nearer place lies on a mark or on another label. A place that leaves
+   // the plot by any amount costs as much as one on a mark: a name with a note mark is drawn up to its box's top.
    const through=line&&marks.some(o=>Math.hypot(o.px-m.px,o.py-m.py)>=m.size+o.size&&cut(line,disc(o)));
-   list.push({y,box,ink,room,tie:line,cost:own*3+Math.max(0,own-30)**2/3+(own>96)*5e3+side+Math.abs(row)*4+hard(out)+out*100+nearer*60+through*400+lines.reduce((sum,line)=>sum+shared(box,line),0)*2+marks.reduce((sum,o)=>sum+hard(shared(ink,disc(o)))+shared(room,disc(o))*30,0)});
+   list.push({y,box,ink,drawn,room,tie:line,cost:own*3+Math.max(0,own-30)**2/3+(own>96)*5e3+side+Math.abs(row)*4+(out>1e-6)*1e5+out*100+nearer*60+through*400+lines.reduce((sum,line)=>sum+shared(box,line),0)*2+marks.reduce((sum,o)=>sum+hard(shared(ink,disc(o)))+shared(room,disc(o))*30,0)});
   }
   return list.sort((a,b)=>a.cost-b.cost);
  });
  // What a label costs beside another: one on the other, and a line through a label.
- const pair=(a,b)=>hard(shared(a.ink,b.ink))+shared(a.room,b.box)*30+((a.tie&&cut(a.tie,b.box)?1:0)+(b.tie&&cut(b.tie,a.box)?1:0))*1e4;
+ const pair=(a,b)=>hard(shared(a.ink,b.ink))+shared(a.room,b.box)*30+((a.tie&&cut(a.tie,b.drawn)?1:0)+(b.tie&&cut(b.tie,a.drawn)?1:0))*1e4;
  // Each label in turn takes its cheapest place with the others where they are, until none moves. A label that is
  // held keeps its place.
  const settle=(taken,order,held=-1)=>{
