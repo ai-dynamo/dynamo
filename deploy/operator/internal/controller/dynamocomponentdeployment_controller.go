@@ -616,20 +616,14 @@ func (r *DynamoComponentDeploymentReconciler) clearDCDComponentProjections(ctx c
 // zero even though its spec failed to render.
 const dcdReasonScaledDownWithoutRender = "ScaledDownWithoutRender"
 
-// scaleDownWithoutRenderApplies reports whether a failed workload sync may
-// still lower the workload to the DCD's explicit replicas, as the DGD does step
-// by step for a superseded worker generation during a rolling update. Conflicts
-// are left to the normal requeue.
+// scaleDownWithoutRenderApplies reports whether a failed workload sync may still
+// lower the workload to the DCD's explicit replicas; conflicts just requeue.
 func scaleDownWithoutRenderApplies(dcd *nvidiacomv1beta1.DynamoComponentDeployment, syncErr error) bool {
 	return dcd.Spec.Replicas != nil && !k8serrors.IsConflict(syncErr)
 }
 
-// scaleDownWithoutRender lowers spec.replicas on the DCD's existing workload to
-// the DCD's replicas without rendering the rest of its spec, which may
-// reference objects that no longer exist, such as a deleted checkpointRef
-// PodSnapshot. It never scales up. workload is a Deployment or LeaderWorkerSet
-// naming the object to scale and receives its live state. A missing workload is
-// left alone, and a workload the DCD does not control is not patched.
+// scaleDownWithoutRender lowers a DCD-controlled workload's spec.replicas, never raising it,
+// without rendering its spec; workload names the object and receives its live state.
 func (r *DynamoComponentDeploymentReconciler) scaleDownWithoutRender(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object) error {
 	if err := r.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
 		return client.IgnoreNotFound(err)

@@ -171,9 +171,8 @@ func TestDynamoComponentDeploymentReconcileFinalizesDeletingStoredCheckpointInco
 	}
 }
 
-// A superseded worker DCD whose checkpointRef PodSnapshot was deleted cannot
-// render its workload; scaled to zero, it must still stop its Pods so the DGD
-// rolling update can finish.
+// A DCD whose checkpointRef PodSnapshot was deleted cannot render; it must still
+// scale its workload down so a DGD rolling update can finish.
 func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *testing.T) {
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
 	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
