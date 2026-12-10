@@ -132,7 +132,6 @@ where
     }
 
     fn full_cache_holder(&self, mode: RouterMode, request: &T, candidates: &[u64]) -> Option<u64> {
-        // Least loaded among full holders for the EPD device-aware policy (#8750).
         if mode != RouterMode::DeviceAwareWeighted {
             return None;
         }
