@@ -126,7 +126,7 @@ def test_rendezvous_in_a_gms_region_allocates_outside_gms_pools(monkeypatch):
     assert allocated_from == [[]] + [[client._peer_table_pool]] * 3
 
 
-def test_publish_warns_about_blocks_no_tensor_uses(monkeypatch, caplog):
+def test_publish_warns_about_blocks_no_tensor_uses(monkeypatch):
     client = object.__new__(TorchMempoolMemoryClient)
     client._weights_pool = object()
     monkeypatch.setattr(
@@ -134,11 +134,13 @@ def test_publish_warns_about_blocks_no_tensor_uses(monkeypatch, caplog):
         "unused_live_blocks",
         Mock(return_value=[(0x1000, 512), (0x1200, 512)]),
     )
-    gms_logger = mempool_module.logger
-    monkeypatch.setattr(gms_logger, "propagate", True)
+    # Patch the logger itself: other tests may disable or reconfigure it.
+    logger = Mock()
+    monkeypatch.setattr(mempool_module, "logger", logger)
 
-    with caplog.at_level("WARNING", logger=gms_logger.name):
-        client._warn_on_unused_weight_blocks(("model",))
+    client._warn_on_unused_weight_blocks(("model",))
 
-    assert "2 live blocks (1024 bytes)" in caplog.text
-    assert "(0x1000, 512)" in caplog.text
+    message, *args = logger.warning.call_args.args
+    text = message % tuple(args)
+    assert "2 live blocks (1024 bytes)" in text
+    assert "(0x1000, 512)" in text
