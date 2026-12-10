@@ -170,11 +170,20 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     }
                     _ => return Ok(RawKvEvent::Ignored),
                 };
+                // A sliding-window or Mamba group lists lookahead tokens only for
+                // the blocks it keeps, while `token_ids` covers every block. The
+                // router hashes no tokens of those groups, so their lookahead is
+                // not read.
+                let lookahead_token_ids = lookahead_token_ids.unwrap_or(None).filter(|_| {
+                    metadata
+                        .kv_cache_spec_kind
+                        .is_none_or(KvCacheSpecKind::is_main_attention)
+                });
                 let (mut raw_token_ids, lookahead_tokens) = apply_lookahead_token_ids(
                     raw_token_ids,
                     lookahead_tokens,
                     block_size,
-                    lookahead_token_ids.unwrap_or(None),
+                    lookahead_token_ids,
                 );
                 let medium = normalize_medium(medium.unwrap_or(None));
                 let lora_name = lora_name.unwrap_or(None);
@@ -602,9 +611,10 @@ fn apply_lookahead_token_ids(
 
     let width = lookahead[0].len();
     let uniform = width > 0 && lookahead.iter().all(|tokens| tokens.len() == width);
+    let block_tokens = token_ids.len();
     let valid = uniform
         && block_size > 0
-        && token_ids.len() == lookahead.len() * block_size
+        && lookahead.len().checked_mul(block_size) == Some(block_tokens)
         && u32::try_from(width).is_ok();
     if valid {
         let tail = lookahead[lookahead.len() - 1]
@@ -614,7 +624,10 @@ fn apply_lookahead_token_ids(
         // Every block's lookahead must be exactly the tokens that follow it.
         let consistent = lookahead.iter().enumerate().all(|(block_idx, tokens)| {
             let start = (block_idx + 1) * block_size;
-            token_ids.get(start..start + width).is_some_and(|next| {
+            let next = start
+                .checked_add(width)
+                .and_then(|end| token_ids.get(start..end));
+            next.is_some_and(|next| {
                 next.iter()
                     .zip(tokens)
                     .all(|(&a, &b)| a == narrow_token_id(b))
@@ -623,10 +636,12 @@ fn apply_lookahead_token_ids(
         if consistent {
             return (token_ids, width as u32);
         }
-        token_ids.truncate(lookahead.len() * block_size);
+        token_ids.truncate(block_tokens);
     }
 
-    tracing::warn!(
+    // Debug, not warn: on a worker that registers a lookahead, the normalizer
+    // filters this store as `lookahead_mismatch` and warns once for the worker.
+    tracing::debug!(
         blocks = lookahead.len(),
         "Inconsistent lookahead_token_ids layout; hashing without lookahead"
     );

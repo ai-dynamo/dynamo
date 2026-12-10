@@ -353,6 +353,49 @@ fn missing_or_null_lookahead_is_unchanged() {
     assert_eq!(lookahead_tokens, Some(0));
 }
 
+/// vLLM 0.35 names each store's spec kind. A sliding-window or Mamba group
+/// lists lookahead tokens only for the blocks it keeps (here only the last),
+/// while `token_ids` covers every block. Their lookahead is not read; a
+/// full-attention store's is.
+#[test]
+fn only_main_attention_stores_read_their_lookahead() {
+    let decode = |kind: &str, block_hashes: serde_json::Value, lookahead: serde_json::Value| {
+        let event = serde_json::json!({
+            "type": "BlockStored",
+            "block_hashes": block_hashes,
+            "parent_block_hash": null,
+            "token_ids": [10, 11, 12, 13],
+            "block_size": 2,
+            "kv_cache_spec_kind": kind,
+            "lookahead_token_ids": lookahead,
+        });
+        match serde_json::from_value::<RawKvEvent>(event).unwrap() {
+            RawKvEvent::BlockStored {
+                token_ids,
+                lookahead_tokens,
+                ..
+            } => (token_ids, lookahead_tokens),
+            other => panic!("expected BlockStored, got {other:?}"),
+        }
+    };
+    let kept_last = || (serde_json::json!([12]), serde_json::json!([[14]]));
+    let kept_both = || (serde_json::json!([11, 12]), serde_json::json!([[12], [14]]));
+    for kind in ["sliding_window", "mamba"] {
+        for (block_hashes, lookahead) in [kept_last(), kept_both()] {
+            assert_eq!(
+                decode(kind, block_hashes, lookahead),
+                (vec![10, 11, 12, 13], Some(0)),
+                "{kind}"
+            );
+        }
+    }
+    let (block_hashes, lookahead) = kept_both();
+    assert_eq!(
+        decode("full_attention", block_hashes, lookahead),
+        (vec![10, 11, 12, 13, 14], Some(1))
+    );
+}
+
 /// A vLLM store of blocks [10,11] and [12,13], as vLLM's named map encodes it.
 fn vllm_store(lookahead: serde_json::Value) -> RawKvEvent {
     serde_json::from_value(serde_json::json!({
