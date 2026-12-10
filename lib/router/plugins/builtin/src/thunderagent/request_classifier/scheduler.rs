@@ -1424,10 +1424,6 @@ mod tests {
         updater
     }
 
-    fn go(target: Option<WorkerWithDpRank>) -> DispatchDecision {
-        DispatchDecision::go(target)
-    }
-
     fn complete(
         state: &mut State,
         request_id: &str,
@@ -1461,9 +1457,15 @@ mod tests {
         let caps = capacities(&[(1, 1_000), (2, 1_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Asking again changes nothing.
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.is_empty());
 
         // Taking room for a new program frees nothing a held head could use.
@@ -1485,7 +1487,10 @@ mod tests {
 
         // The next new session lands on the other rank.
         register(&mut state, "b1", "b", 200, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(2))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
     }
 
     #[test]
@@ -1494,7 +1499,10 @@ mod tests {
         let caps = capacities(&[(1, 400)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), &caps, now);
 
         // A second turn of the same session waits for the first with no timer: its terminal
@@ -1514,7 +1522,10 @@ mod tests {
         );
 
         complete(&mut state, "a1", worker(1), 220, &caps, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Still no room for b: a holds 320 of 400.
         assert!(matches!(
             state.check("b1", &caps, now),
@@ -1523,7 +1534,10 @@ mod tests {
 
         // Past the timeout b goes anyway, onto the rank with the most decayed room.
         let later = now + Duration::from_secs(60);
-        assert_eq!(state.check("b1", &caps, later), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, later),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1553,7 +1567,10 @@ mod tests {
 
         // With no event in between, the check itself settles the expired program, once, and
         // sizes room without it.
-        assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, expiry),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(!state.programs.contains_key("a"));
         assert!(state.normal_usage.is_empty());
         state.dispatched("b1", Some(worker(1)), &caps, expiry);
@@ -1584,7 +1601,7 @@ mod tests {
         ));
         assert_eq!(
             state.check("a2", &caps, short_deadline),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
         assert_eq!(current_token_total(&state.programs["a"]), 220);
         assert_eq!(state.normal_usage[&worker(1)], 320);
@@ -1639,7 +1656,10 @@ mod tests {
             }
         );
         a.record_single_choice_stop();
-        assert_eq!(state.check("c1", &caps, b_deadline), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", &caps, b_deadline),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.contains_key("a"));
         assert!(!state.programs.contains_key("b"));
     }
@@ -1704,7 +1724,10 @@ mod tests {
         state.dispatched("a1", Some(worker(1)), &caps, now);
         complete(&mut state, "a1", worker(1), 400, &caps, now);
         register(&mut state, "b1", "b", 300, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), &caps, now);
         // b's context grows past the threshold: 500 + 100 + 400 + 100 = 1,100 > 900.
         complete(&mut state, "b1", worker(1), 500, &caps, now);
@@ -1722,7 +1745,10 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
         assert!(!state.programs.contains_key("b"));
@@ -1731,7 +1757,10 @@ mod tests {
 
         // a's next turn goes where it was resumed.
         register(&mut state, "a2", "a", 420, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1759,7 +1788,10 @@ mod tests {
         assert_eq!(state.programs["a"].step_count, 1);
 
         register(&mut state, "a3", "a", 300, now);
-        assert_eq!(state.check("a3", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a3", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a3", Some(worker(1)), &caps, now);
         assert_eq!(state.programs["a"].step_count, 2);
         state.on_event(
@@ -1810,7 +1842,7 @@ mod tests {
         // Past the timeout the pin is honored regardless.
         assert_eq!(
             state.check("a2", &caps, now + Duration::from_secs(60)),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
     }
 
@@ -1820,7 +1852,7 @@ mod tests {
         let caps = WorkerCapacitySnapshot::default();
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(None));
+        assert_eq!(state.check("a1", &caps, now), DispatchDecision::go(None));
         state.dispatched("a1", None, &caps, now);
         assert_eq!(state.programs["a"].assigned_worker, None);
         assert!(state.normal_usage.is_empty());
@@ -1842,7 +1874,10 @@ mod tests {
 
         // b is in flight and cannot be evicted; a is idle and goes.
         register(&mut state, "c1", "c", 100, now);
-        assert_eq!(state.check("c1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("c1", Some(worker(1)), &caps, now);
         assert!(!state.programs.contains_key("a"));
         assert!(state.programs.contains_key("c"));
@@ -1872,14 +1907,20 @@ mod tests {
         let now = Instant::now();
 
         let a_progress = register_with_updater(&mut state, "a1", "a", 598, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), &caps, now);
         a_progress.update_context_tokens(600);
         complete(&mut state, "a1", worker(1), 600, &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 600);
 
         let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 700);
         b_progress.update_context_tokens(900);
@@ -1903,12 +1944,18 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
 
         assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
