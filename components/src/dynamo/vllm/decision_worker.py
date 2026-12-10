@@ -330,7 +330,7 @@ class DecisionWorker:
     def capabilities(self) -> DecisionWorkerCapabilities:
         limits = self.strategy.limits()
         questions, candidates = _request_limits()
-        capabilities: DecisionWorkerCapabilities = {
+        return {
             "max_questions": min(limits.max_questions, questions),
             "max_candidates": (
                 min(limits.max_options, candidates)
@@ -341,9 +341,6 @@ class DecisionWorker:
             "measured_cache_reads": True,
             "prompt_format_version": 1,
         }
-        if callable(getattr(self.strategy, "check_read_kwargs", None)):
-            capabilities["supports_read_kwargs"] = True
-        return capabilities
 
     @staticmethod
     def health_check_payload():
@@ -528,12 +525,8 @@ class DecisionWorker:
             raise InvalidArgument("read_kwargs must be a JSON object")
         native_options = {}
         if read_kwargs:
-            # Older vLLM runtimes support only server-wide execution settings.
-            check_read_kwargs = getattr(self.strategy, "check_read_kwargs", None)
-            if not callable(check_read_kwargs):
-                raise InvalidArgument("this vLLM runtime does not support read_kwargs")
             try:
-                check_read_kwargs(read_kwargs)
+                self.strategy.check_read_kwargs(read_kwargs)
             except StructuredDecisionError as cause:
                 raise InvalidArgument(str(cause)) from cause
             native_options["read_kwargs"] = read_kwargs

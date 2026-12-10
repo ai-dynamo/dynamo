@@ -330,17 +330,6 @@ mod tests {
         card.worker_type = Some(WorkerType::Aggregated);
         card.runtime_config.max_num_seqs = Some(8);
         card.runtime_config.data_parallel_size = 4;
-        let mut capabilities = capabilities;
-        if let Some(value) = capabilities
-            .as_object_mut()
-            .unwrap()
-            .remove("supports_read_kwargs")
-        {
-            card.runtime_config.runtime_data.insert(
-                dynamo_model_card::decision::DECISION_READ_KWARGS.into(),
-                value,
-            );
-        }
         card.runtime_config
             .runtime_data
             .insert(DECISION_WORKER_V1.into(), capabilities);
@@ -395,7 +384,8 @@ mod tests {
         let members = register(&state, engine.clone());
         let (_, app) = super::super::router(state.clone(), None);
         let available = state.systemone_admission().available_permits();
-        for (path, body) in [
+        let options = json!({"framework_option":{"enabled":false,"values":[1,null]}});
+        for (path, mut body) in [
             (
                 "/v1/systemone",
                 json!({"model":"public-model","state":"test","questions":{
@@ -413,6 +403,7 @@ mod tests {
                 ]}),
             ),
         ] {
+            body["read_kwargs"] = options.clone();
             let response = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 app.clone().oneshot(
@@ -429,6 +420,10 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                engine.read_kwargs.lock().unwrap().as_ref(),
+                options.as_object(),
+            );
             assert_eq!(
                 engine.requested_model.lock().unwrap().as_deref(),
                 Some("test-model"),
@@ -597,9 +592,7 @@ mod tests {
             narrow,
         );
         let worker = CanonicalWorker::new(Reply::Good, None);
-        let mut options_capable = descriptor();
-        options_capable["supports_read_kwargs"] = json!(true);
-        let wide = register_with(&state, worker.clone(), "wide", options_capable);
+        let wide = register_with(&state, worker.clone(), "wide", descriptor());
         let selection = state
             .manager()
             .get_systemone_execution_selection("public-model", |caps| caps.max_candidates >= 40)
@@ -651,25 +644,6 @@ mod tests {
                     >= 40),
             Err(SystemOneSelectionError::Unavailable)
         ));
-    }
-
-    #[tokio::test]
-    async fn old_workers_cannot_silently_ignore_request_options() {
-        let service = service_v2::HttpService::builder().build().unwrap();
-        let state = service.state_clone();
-        let worker = CanonicalWorker::new(Reply::Good, None);
-        let _members = register(&state, worker.clone());
-        let before = state.systemone_admission().available_permits();
-        let response = super::super::handle_request(
-            state.clone(),
-            "old-worker-options".into(),
-            canonical_request(),
-            serde_json::from_value(json!({"framework_option":true})).unwrap(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(worker.read_kwargs.lock().unwrap().is_none());
-        assert_eq!(state.systemone_admission().available_permits(), before);
     }
 
     #[tokio::test]

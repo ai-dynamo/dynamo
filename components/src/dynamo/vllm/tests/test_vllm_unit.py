@@ -20,7 +20,7 @@ import torch
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
-from dynamo.common.decision import DECISION_READ_KWARGS, DECISION_WORKER_V1
+from dynamo.common.decision import DECISION_WORKER_V1
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
@@ -3230,14 +3230,8 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
         ),
     ],
 )
-@pytest.mark.parametrize("supports_read_kwargs", [None, False, True])
 async def test_register_vllm_model_publishes_registration_contract(
-    monkeypatch,
-    enable_lora,
-    model_type,
-    worker_type,
-    lora_capable,
-    supports_read_kwargs,
+    monkeypatch, enable_lora, model_type, worker_type, lora_capable
 ):
     vllm_main = _load_vllm_main()
     order: list[str] = []
@@ -3260,26 +3254,13 @@ async def test_register_vllm_model_publishes_registration_contract(
         else None
     )
 
-    if decision_capabilities is not None and supports_read_kwargs is not None:
-        decision_capabilities["supports_read_kwargs"] = supports_read_kwargs
-
     async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
         runtime_data = kwargs["runtime_config"].runtime_data
         if decision_capabilities is not None:
-            expected = {
-                k: v
-                for k, v in decision_capabilities.items()
-                if k != "supports_read_kwargs"
-            }
-            assert json.loads(runtime_data[DECISION_WORKER_V1]) == expected
-            if supports_read_kwargs:
-                assert json.loads(runtime_data[DECISION_READ_KWARGS]) is True
-            else:
-                assert DECISION_READ_KWARGS not in runtime_data
+            assert json.loads(runtime_data[DECISION_WORKER_V1]) == decision_capabilities
         else:
             assert DECISION_WORKER_V1 not in runtime_data
-            assert DECISION_READ_KWARGS not in runtime_data
         if enable_lora and lora_capable:
             assert json.loads(runtime_data["lora_requires_registration"]) is True
             assert kwargs["max_gpu_lora_count"] == 3
@@ -3360,8 +3341,6 @@ async def test_register_vllm_model_publishes_registration_contract(
         worker_decision_capabilities=decision_capabilities,
     )
 
-    if decision_capabilities is not None:
-        assert decision_capabilities.get("supports_read_kwargs") is supports_read_kwargs
     assert order == ["freeze_gc_heap", "register_model"]
 
 
