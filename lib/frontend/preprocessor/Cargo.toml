@@ -73,7 +73,7 @@ futures = { workspace = true }
 ipnet = { workspace = true }
 libc = { workspace = true }
 lru = { workspace = true }
-moka = { workspace = true }
+moka = { workspace = true, features = ["sync"] }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -115,7 +115,7 @@ ndarray = { version = "0.16" }
 # Metadata-only image planners for the families in mm_routing/dmm.rs; routing
 # needs no parallel pixel processing. Pinned exactly: image token counts can
 # change between releases, so re-check a bump against transformers.
-dynamo-multimodal = { version = "=0.2.28", default-features = false, optional = true }
+dynamo-multimodal = { version = "=0.2.36", default-features = false, optional = true }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }
