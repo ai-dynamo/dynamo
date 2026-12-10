@@ -529,7 +529,7 @@ impl PrefillRouter {
                     let built = plugins
                         .build_request_classifier_runtime(
                             classifier_ctx,
-                            context.parent_token.child_token(),
+                            context.router_token.child_token(),
                         )
                         .expect("has_request_classifier guarantees factory");
                     let _ = context.classifier_runtime.set(Arc::clone(&built));
@@ -705,6 +705,7 @@ impl PrefillRouter {
                 model_name: router_ref.model_name.clone(),
                 load_thresholds: load_thresholds.clone(),
                 parent_token: cancel_token.child_token(),
+                router_token: cancel_token.clone(),
                 task_guard: router_ref.task_guard.clone(),
             };
             drop(router_ref);
@@ -1032,6 +1033,21 @@ mod tests {
         }
     }
 
+    struct PassThroughClassifier;
+
+    impl dynamo_kv_router::plugins::request_classifier::RequestClassifier for PassThroughClassifier {
+        fn classify(
+            &mut self,
+            request: dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
+            _workers: dynamo_kv_router::plugins::worker_selection::WorkerCandidates<'_>,
+        ) -> Result<
+            dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
+            Box<dynamo_kv_router::plugins::request_classifier::RequestClassifierError>,
+        > {
+            Ok(request)
+        }
+    }
+
     fn request() -> PreprocessedRequest {
         PreprocessedRequest::builder()
             .model("test-model".into())
@@ -1209,14 +1225,28 @@ mod tests {
                 excludes_images: false,
             })
         };
-        let router = PrefillRouter::new_with_selection_policy(
+        // The frontend's plugin bundle carries a request classifier, as `ModelWatcher` hands
+        // it to the prefill router of a decode set.
+        let classifiers_built = Arc::new(AtomicUsize::new(0));
+        let plugins = crate::plugins::RouterPluginBuilder::new(
+            dynamo_kv_router::plugins::host::RouterPlugins::default().with_request_classifier(
+                Arc::new({
+                    let classifiers_built = classifiers_built.clone();
+                    move |_context| {
+                        classifiers_built.fetch_add(1, Ordering::Relaxed);
+                        Box::new(PassThroughClassifier)
+                    }
+                }),
+            ),
+        );
+        let router = PrefillRouter::new_with_plugins(
             None,
             Arc::new(TestEndpointProvider::default()),
             RouterMode::RoundRobin,
             false,
             16,
             None,
-            SelectionPolicySource::Registry,
+            plugins,
             None,
             None,
             SessionAffinityMode::Hard,
@@ -1229,6 +1259,15 @@ mod tests {
         let (admissions, admitted_ids) = watch::channel(vec![ids[0]]);
         router.set_target(Some(target(1, 64, admitted_ids)));
         await_activation(&router, 0).await;
+        let classifier_runtime = |binding: &PrefillBinding| {
+            assert!(binding.owns_request_classifier);
+            binding
+                .router
+                .kv_router_if_enabled()
+                .and_then(|chooser| chooser.request_classifier_runtime())
+                .expect("a KV prefill binding installs the configured classifier")
+        };
+        let retired_classifier = classifier_runtime(&router.binding().unwrap());
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[0]]))
@@ -1340,6 +1379,13 @@ mod tests {
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[2]]))
         );
+        // The rebuilt binding serves the classifier the retired one did, so the classifier
+        // keeps its state across the rebuild.
+        assert!(Arc::ptr_eq(
+            &classifier_runtime(&router.binding().unwrap()),
+            &retired_classifier
+        ));
+        assert_eq!(classifiers_built.load(Ordering::Relaxed), 1);
         assert_eq!(
             router
                 .binding()

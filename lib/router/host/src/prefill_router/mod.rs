@@ -344,7 +344,11 @@ struct PrefillBuildContext {
     session_affinity_mode: SessionAffinityMode,
     model_name: String,
     load_thresholds: dynamo_state_sync::load::LoadThresholdHandle,
+    /// Scoped to this one build: a committed target cancels it when the target retires.
     parent_token: CancellationToken,
+    /// The prefill router's own token. What bindings share, as the classifier runtime, must
+    /// stop with the router and not with the target that first built it.
+    router_token: CancellationToken,
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
 }
 
