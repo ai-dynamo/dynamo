@@ -626,6 +626,123 @@ async fn cancelled_encoder_handoff_never_starts_independent_prefill() {
 }
 
 #[tokio::test]
+async fn schedule_books_nothing_for_a_releasable_export_whose_client_stopped() {
+    use crate::stage_router::StageRouter;
+
+    let router = fresh_decode_router_with_mode(RouterMode::RoundRobin);
+    router.set_test_binding(Some(local_prefill_binding("schedule-cancelled").await));
+    let mut request = inference_request();
+    request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+    let mut request = SingleIn::new(request);
+    request.insert(
+        ENCODER_RESULT_RELEASE_SUPPORTED,
+        EncoderResultReleaseSupported(true),
+    );
+    request.context().stop_generating();
+
+    let Err(error) = router.schedule(&request).await else {
+        panic!("schedule must not book a prefill worker for a stopped client");
+    };
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn trait_preview_keeps_a_must_consume_export_on_remote_prefill() {
+    use crate::prefill_router::stage::PrefillPreview;
+    use crate::stage_router::StageRouter;
+
+    // The fixture's policy keeps every request local, so only the export
+    // rules can send one to remote prefill.
+    let fixture = ConditionalFixture::new("preview-must-consume").await;
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let request = |releasable: bool| {
+        let mut request = SingleIn::new(inference_request());
+        request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+        if releasable {
+            request.insert(
+                ENCODER_RESULT_RELEASE_SUPPORTED,
+                EncoderResultReleaseSupported(true),
+            );
+        }
+        request
+    };
+
+    // An export the encoder can release may stay on the decode worker.
+    let PrefillPreview::LocalDecode(decision) =
+        fixture.router.preview(&request(true)).await.unwrap()
+    else {
+        panic!("a releasable export must be allowed to stay local");
+    };
+    decision.plan.abort(None).await;
+
+    // Without the release capability the export must be consumed.
+    assert!(matches!(
+        fixture.router.preview(&request(false)).await.unwrap(),
+        PrefillPreview::RemotePrefill
+    ));
+    fixture.runtime.shutdown();
+}
+
+#[tokio::test]
+async fn direct_prefill_binding_rejects_a_request_conditional_disagg_would_keep_local() {
+    // The fixture's policy keeps every request local.
+    let fixture = ConditionalFixture::new("direct-prefill-conditional").await;
+    let kv_binding = fixture.binding(false);
+    fixture.router.set_test_binding(Some(kv_binding.clone()));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let downstream = Arc::new(QueryOnlyDecodeHost::default());
+
+    // Control: under a KV prefill binding the request stays on decode.
+    fixture
+        .router
+        .generate(SingleIn::new(inference_request()), downstream.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        *fixture.dispatch.phases.lock(),
+        vec![RequestPhase::Decode],
+        "the control request must stay on its decode worker"
+    );
+
+    // Under a Direct prefill binding the external router decides instead, so
+    // the same request, naming no prefill worker, fails before the
+    // conditional decision runs.
+    fixture
+        .router
+        .set_test_binding(Some(Arc::new(PrefillBinding {
+            target_id: kv_binding.target_id.clone(),
+            endpoint_id: kv_binding.endpoint_id.clone(),
+            router: kv_binding.router.clone(),
+            prefill_router_mode: RouterMode::Direct,
+            encoder_result_requires_prefill: false,
+        })));
+    let Err(error) = fixture
+        .router
+        .generate(SingleIn::new(inference_request()), downstream.clone())
+        .await
+    else {
+        panic!("a Direct prefill binding must reject a request without a prefill worker");
+    };
+    assert!(
+        error.to_string().contains("Prefill worker ID required"),
+        "{error:#}"
+    );
+    assert_eq!(fixture.dispatch.phases.lock().len(), 1);
+    assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
+    fixture.runtime.shutdown();
+}
+
+#[tokio::test]
 async fn releasable_handoff_can_bypass_prefill() {
     let fixture = ConditionalFixture::new("encoder-bypass-controls").await;
     fixture
@@ -1059,7 +1176,7 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
             .await
             .unwrap()
             .expect("optional Prefill permits a media bypass");
-        let worker = decision.plan.worker().worker_id;
+        let worker = decision.plan.target().worker_id;
         request.routing_mut().decode_worker_id = Some(worker);
         let expected_binding = decision.encoder_binding;
         assert!(

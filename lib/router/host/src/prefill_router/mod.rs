@@ -27,7 +27,7 @@ use futures::{StreamExt, stream};
 use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
-    routing_host::{PrefillDispatch, cancelled_error},
+    routing_host::cancelled_error,
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
@@ -50,10 +50,15 @@ mod conditional_bypass;
 mod handoff;
 mod provider;
 mod query;
+mod stage;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
+use stage::{
+    PrefillDispatched, PrefillPreview, prefill_leg, require_direct_prefill_worker,
+    strip_client_bypass_marker,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -215,7 +220,7 @@ fn extract_bootstrap_info(params: &serde_json::Value) -> Option<BootstrapInfo> {
     })
 }
 
-struct PreparedPrefill {
+pub(crate) struct PreparedPrefill {
     worker_id: u64,
     prefill_dp_rank: Option<u32>,
     bootstrap_info: Option<BootstrapInfo>,
@@ -306,7 +311,7 @@ pub struct PrefillRouter {
     activation_task_state: Arc<()>,
 }
 
-struct PrefillBinding {
+pub(crate) struct PrefillBinding {
     target_id: WorkerSetTargetId,
     endpoint_id: EndpointId,
     router: Arc<RoutingHost>,
@@ -442,28 +447,39 @@ impl
         ManyOut<Annotated<LLMEngineOutput>>,
     > for PrefillRouter
 {
+    /// Runs one request through the prefill hop, then hands it to decode.
+    ///
+    /// Operation order:
+    ///
+    /// 1. Drop any client-supplied `x-bypass-remote-prefill` marker. Only the
+    ///    conditional-disagg policy below may add it. Remember whether the
+    ///    client listed it, to echo it on a bypass.
+    /// 2. Worker lookups (`query_instance_id` under KV routing) go straight
+    ///    to decode. A request whose releasable encoder export outlived its
+    ///    client is cancelled here.
+    /// 3. Activation gate: `Pending` fails closed with a migratable error,
+    ///    `Untargeted` passes through to decode unless the request carries an
+    ///    encoder export that needs a prefill worker, `Active` continues.
+    ///    The request's LoRA policy must allow a prefill stage, and Direct
+    ///    routing mode then requires a preselected prefill worker.
+    /// 4. Conditional disagg, when enabled: `preview_decode` (the body of
+    ///    `StageRouter::preview`) decides whether the request stays on its
+    ///    decode worker. If it does, the admitted decode plan is dispatched
+    ///    without a prefill hop.
+    /// 5. Otherwise `prefill_and_decode` selects the prefill worker,
+    ///    dispatches to it, waits for prefill as far as decode needs, and
+    ///    sends the decode leg.
     async fn generate(
         &self,
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let handoff = EncoderHandoff::for_request(&request);
-        let requires_prefill =
-            request.encoder_result.is_some() && self.handoff_needs_prefill.load(Ordering::Acquire);
-        let (mut req, mut context) = request.into_parts();
-        let request_id = context.id().to_string();
+        let requires_prefill = self.encoder_result_requires_prefill(&request);
+        let (mut req, context) = request.into_parts();
         let engine_ctx = context.context();
 
-        // Conditional-disagg bypass is a router-owned decision. Drop any
-        // client-supplied marker before the policy runs so normal disagg
-        // requests cannot accidentally or maliciously skip remote prefill.
-        // A client that lists the marker in `nvext.annotations` is only asking
-        // to be told when the bypass happens (like `request_id`), so remember
-        // that before the marker is removed.
-        let annotations_before = req.annotations.len();
-        req.annotations
-            .retain(|annotation| annotation != BYPASS_REMOTE_PREFILL_ANNOTATION);
-        let client_requested_bypass_marker = req.annotations.len() != annotations_before;
+        let client_requested_bypass_marker = strip_client_bypass_marker(&mut req);
 
         // Worker lookups never execute Prefill or consume an encoder export.
         if self.is_query_only(&req) {
@@ -478,90 +494,38 @@ impl
         }
 
         crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
+        // Fail before any routing work: under a Direct prefill binding the
+        // external router picks both workers, so conditional disaggregation
+        // does not apply. `prefill_and_decode` checks again, since a replaced
+        // target can change the mode.
+        // TODO(gluo): honor the EPP's `x-dynamo-routing-mode: aggregated`
+        // pick here, by skipping prefill handling and continuing as the
+        // conditional-disaggregation branch below does; see "Handoff to the
+        // frontend" in README.md.
+        if let Some(binding) = self.binding() {
+            require_direct_prefill_worker(&binding, &req)?;
+        }
 
         let session_affinity = context
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
 
         let passthrough_phase = req.phase();
-        if self.conditional_disagg_policy.is_enabled()
-            && handoff != EncoderHandoff::MustConsume
-            && !requires_prefill
-            && !(req.encoder_result.is_some() && engine_ctx.is_stopped())
+        let request = context.map(|_| req);
+        // Call the inherent method, not `StageRouter::preview`: the trait
+        // call would box its future and recompute `handoff` and
+        // `requires_prefill` on every request.
+        if let PrefillPreview::LocalDecode(decision) = self
+            .preview_decode(&request, handoff, requires_prefill)
+            .await?
         {
-            let conditional_request = context.map(|_| req);
-            match self
-                .plan_conditional_disagg_decode(&conditional_request, &request_id)
-                .await
-            {
-                Ok(Some(decision)) => {
-                    let mut conditional_request = conditional_request;
-                    conditional_request.ensure_tracker();
-                    if let Some(ref tracker) = conditional_request.tracker {
-                        let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
-                    }
-                    let worker = decision.plan.worker();
-                    tracing::info!(
-                        request_id = %request_id,
-                        worker_id = worker.worker_id,
-                        dp_rank = worker.dp_rank,
-                        net_new_tokens = decision.net_new_tokens,
-                        overlap_tokens = decision.overlap_tokens,
-                        "Conditional disagg routing to decode worker"
-                    );
-
-                    conditional_request
-                        .annotations
-                        .push(BYPASS_REMOTE_PREFILL_ANNOTATION.to_string());
-
-                    let decode_host = self
-                        .decode_routing_host
-                        .get()
-                        .expect("conditional plan requires a decode RoutingHost");
-                    let tracker = conditional_request.tracker.clone();
-                    let encoder_binding = decision.encoder_binding;
-                    let response_stream = decode_host
-                        .dispatch_kv_plan_with_validation(
-                            conditional_request,
-                            decision.plan,
-                            || async {
-                                if self.allows_encoder_bypass(encoder_binding.as_ref()) {
-                                    return Ok(());
-                                }
-                                if let Some(tracker) = &tracker {
-                                    let _permit = tracker.set_phase(RequestPhase::Prefill).await;
-                                }
-                                Err(prefill_changed_error())
-                            },
-                        )
-                        .await?;
-                    return with_bypass_marker(response_stream, client_requested_bypass_marker);
-                }
-                Ok(None) => {
-                    (req, context) = conditional_request.into_parts();
-                }
-                Err(error)
-                    if match_error_chain(
-                        error.as_ref(),
-                        &[ErrorType::Cancelled, ErrorType::InvalidArgument],
-                        &[],
-                    ) =>
-                {
-                    return Err(error);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        error = %error,
-                        "Conditional disagg decision failed; falling back to remote prefill"
-                    );
-                    (req, context) = conditional_request.into_parts();
-                }
-            }
+            return self
+                .dispatch_local_decode(request, decision, client_requested_bypass_marker)
+                .await;
         }
 
         self.prefill_and_decode(
-            context.map(|_| req),
+            request,
             next,
             handoff,
             session_affinity,
@@ -581,6 +545,12 @@ fn prefill_changed_error() -> anyhow::Error {
 }
 
 impl PrefillRouter {
+    /// Whether the request carries an encoder export that only a prefill
+    /// worker can consume.
+    fn encoder_result_requires_prefill(&self, request: &PreprocessedRequest) -> bool {
+        request.encoder_result.is_some() && self.handoff_needs_prefill.load(Ordering::Acquire)
+    }
+
     fn is_query_only(&self, request: &PreprocessedRequest) -> bool {
         self.decode_router_mode.is_kv_routing()
             && request.get_annotation_value("query_instance_id").is_some()
@@ -609,6 +579,30 @@ impl PrefillRouter {
 
     pub fn conditional_disagg_enabled(&self) -> bool {
         self.conditional_disagg_policy.is_enabled()
+    }
+
+    /// Shape the decode leg from the original request and the prefill outcome.
+    ///
+    /// The original request still carries the client's `max_tokens`: only the
+    /// prefill clone is capped at one token.
+    fn build_decode_request(
+        &self,
+        req: PreprocessedRequest,
+        outcome: PrefillOutcome,
+        topology_constraints: Option<RoutingConstraints>,
+    ) -> PreprocessedRequest {
+        let mut decode_req = into_decode_request(req, outcome);
+        if let Some(topology_constraints) = topology_constraints {
+            merge_decode_topology_constraints(&mut decode_req, topology_constraints);
+        }
+        // Decode should not account prompt-side load. Normal disagg also
+        // forces zero overlap credit so decode routing stays load-only.
+        let existing_override = decode_req.router_config_override.take();
+        decode_req.router_config_override = Some(build_decode_router_override(
+            existing_override,
+            self.conditional_disagg_policy.is_enabled(),
+        ));
+        decode_req
     }
 
     pub fn set_decode_routing_host(&self, routing_host: Arc<RoutingHost>) -> Result<()> {
@@ -703,6 +697,19 @@ fn build_decode_router_override(
     override_config
 }
 
+/// Which prefill output, if any, the request asked to receive.
+fn prefill_need(annotations: &[String]) -> PrefillNeed {
+    let annotated = |name| annotations.iter().any(|a| a == name);
+    match (
+        annotated(PREFILL_OUTPUT_ANNOTATION),
+        annotated(PREFILL_OUTPUT_FIRST_ANNOTATION),
+    ) {
+        (false, _) => PrefillNeed::None,
+        (true, false) => PrefillNeed::BeforeLast,
+        (true, true) => PrefillNeed::BeforeFirst,
+    }
+}
+
 fn merge_decode_topology_constraints(
     request: &mut PreprocessedRequest,
     topology_constraints: RoutingConstraints,
@@ -771,20 +778,11 @@ impl PrefillRouter {
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let (mut req, context) = request.into_parts();
         let engine_ctx = context.context();
-        let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
         handoff.check_cancellation(engine_ctx.as_ref())?;
 
-        let mut prefill_req = req.clone();
-        prefill_req.stop_conditions.max_tokens = Some(1);
-        let mut prefill_context = independent_prefill_context(prefill_req, &context)?;
-        if let Some(session_affinity) = session_affinity {
-            prefill_context.insert(
-                SESSION_AFFINITY_CONTEXT_KEY,
-                session_affinity.as_ref().clone(),
-            );
-        }
+        let prefill_context = prefill_leg(req.clone(), &context, session_affinity)?;
         let prefill_engine_ctx = prefill_context.context();
 
         // A tracker barrier may have outlived the target or its serving generation.
@@ -796,25 +794,20 @@ impl PrefillRouter {
             }
             return next.generate(context.map(|_| req)).await;
         };
-        if binding.prefill_router_mode.is_direct_routing()
-            && req
-                .routing
-                .as_ref()
-                .and_then(|r| r.prefill_worker_id)
-                .is_none()
-        {
-            anyhow::bail!(
-                "Prefill worker ID required in Direct routing mode but none found in request. \
-                 Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
-            );
-        }
+        require_direct_prefill_worker(&binding, &req)?;
         let RemotePrefill {
             outcome,
             topology_constraints,
             completion,
         } = async {
+            // Selection books a KV worker or takes a built-in mode's
+            // reservations; dispatch prepares the request for the worker it
+            // is sent to and links the prefill to the client's cancellation.
+            let plan = self
+                .select_prefill_worker(binding, &prefill_context)
+                .await?;
             let dispatched = self
-                .dispatch_prefill(prefill_context, &binding, handoff, engine_ctx.clone())
+                .dispatch_prefill(prefill_context, plan, handoff, Some(engine_ctx.clone()))
                 .await?;
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
@@ -846,25 +839,8 @@ impl PrefillRouter {
         {
             let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
-        let mut decode_req = into_decode_request(req, outcome);
-        if let Some(topology_constraints) = topology_constraints {
-            merge_decode_topology_constraints(&mut decode_req, topology_constraints);
-        }
-        decode_req.stop_conditions.max_tokens = original_max_tokens;
-        let existing_override = decode_req.router_config_override.take();
-        decode_req.router_config_override = Some(build_decode_router_override(
-            existing_override,
-            self.conditional_disagg_policy.is_enabled(),
-        ));
-        let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
-        let output = match (
-            annotated(PREFILL_OUTPUT_ANNOTATION),
-            annotated(PREFILL_OUTPUT_FIRST_ANNOTATION),
-        ) {
-            (false, _) => PrefillNeed::None,
-            (true, false) => PrefillNeed::BeforeLast,
-            (true, true) => PrefillNeed::BeforeFirst,
-        };
+        let decode_req = self.build_decode_request(req, outcome, topology_constraints);
+        let output = prefill_need(&decode_req.annotations);
         let migration_state = decode_req.migration_state.clone();
         let decode = next.generate(context.map(|_| decode_req));
         match completion {
@@ -883,56 +859,17 @@ impl PrefillRouter {
         }
     }
 
-    async fn dispatch_prefill(
-        &self,
-        prefill_context: SingleIn<PreprocessedRequest>,
-        binding: &Arc<PrefillBinding>,
-        handoff: EncoderHandoff,
-        client: Arc<dyn AsyncEngineContext>,
-    ) -> Result<PrefillDispatch<PreparedPrefill>> {
-        let prefill_ctx = prefill_context.context();
-        binding
-            .router
-            .select_and_dispatch_prefill(prefill_context, |request, target| {
-                if handoff != EncoderHandoff::None {
-                    handoff.check_cancellation(client.as_ref())?;
-                    if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)
-                        if Arc::ptr_eq(&current, binding))
-                    {
-                        return Err(prefill_activation_pending_error(
-                            &self.model_name,
-                            &self.namespace,
-                        ));
-                    }
-                }
-                let prepared =
-                    self.prepare_prefill_dispatch(request, target, &binding.endpoint_id)?;
-                if handoff != EncoderHandoff::MustConsume
-                    && let Some(guard) = cancellation::arm_for(
-                        prepared.supports_cancel_anytime,
-                        self.decode_supports_prefill_cancellation,
-                        client.clone(),
-                        Arc::downgrade(&prefill_ctx),
-                    )
-                {
-                    prefill_ctx.retain(guard);
-                }
-                Ok(prepared)
-            })
-            .await
-    }
-
     async fn finish_prefill_dispatch(
         &self,
         request: &PreprocessedRequest,
-        dispatch: PrefillDispatch<PreparedPrefill>,
+        dispatched: PrefillDispatched,
         prefill_phase_barrier: OwnedSemaphorePermit,
     ) -> Result<RemotePrefill> {
-        let PrefillDispatch {
-            metadata: prepared,
+        let PrefillDispatched {
+            prepared,
             stream,
             booking,
-        } = dispatch;
+        } = dispatched;
         if let (Some(state), Some(booking)) = (request.migration_state.as_ref(), booking) {
             state.store_prefill_release(Box::new(booking));
         }
@@ -1509,6 +1446,194 @@ mod tests {
         assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
         drop(router);
         runtime.shutdown();
+    }
+
+    /// A prefill binding on a process-local runtime that routes in `mode`.
+    /// With `register`, the endpoint has one instance, whose ID is returned.
+    async fn builtin_prefill_binding(
+        distributed: &dynamo_runtime::DistributedRuntime,
+        namespace: &str,
+        mode: RouterMode,
+        register: bool,
+    ) -> (Arc<PrefillBinding>, Option<u64>) {
+        use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
+
+        let endpoint = distributed
+            .namespace(namespace)
+            .unwrap()
+            .component("prefill")
+            .unwrap()
+            .endpoint("generate");
+        let endpoint_id = endpoint.id();
+        let client = endpoint.client().await.unwrap();
+        let worker_id = if register {
+            endpoint.register_endpoint_instance().await.unwrap();
+            Some(client.wait_for_instances().await.unwrap()[0].id())
+        } else {
+            None
+        };
+        let load_context = RoutingLoadContext::start(
+            client.clone(),
+            RouterLoadSource::Prefill,
+            LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let host = RoutingHost::builder(client, mode)
+            .load_context(load_context)
+            .build()
+            .await
+            .unwrap();
+        let binding = Arc::new(PrefillBinding {
+            target_id: WorkerSetTargetId::Committed {
+                group: format!("{namespace}/prefill/generate"),
+                generation: 1,
+            },
+            endpoint_id,
+            router: Arc::new(host),
+            prefill_router_mode: mode,
+            encoder_result_requires_prefill: false,
+        });
+        (binding, worker_id)
+    }
+
+    #[tokio::test]
+    async fn direct_mode_without_prefill_worker_fails_before_routing() {
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let (binding, _) = builtin_prefill_binding(
+            &distributed,
+            "direct-missing-prefill-worker",
+            RouterMode::Direct,
+            false,
+        )
+        .await;
+        let router = fresh_decode_router();
+        router.set_test_binding(Some(binding));
+        tokio::time::pause();
+
+        // Hold the Prefill phase barrier. A check that ran after it would
+        // never return.
+        let tracker = Arc::new(RequestTracker::new());
+        let _barrier = tracker.set_phase(RequestPhase::Prefill).await;
+        let mut request = inference_request();
+        request.tracker = Some(tracker);
+
+        let downstream = Arc::new(CountingDecodeHost::default());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.generate(SingleIn::new(request), downstream.clone()),
+        )
+        .await
+        .expect("the Direct-mode check must run before the Prefill phase barrier");
+        let Err(error) = result else {
+            panic!("Direct mode without a prefill worker must fail");
+        };
+        assert!(
+            error.to_string().contains("Prefill worker ID required"),
+            "{error:#}"
+        );
+        assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
+        drop(router);
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn client_bypass_marker_is_stripped_and_reported() {
+        let mut request = inference_request();
+        assert!(!strip_client_bypass_marker(&mut request));
+
+        request.annotations = vec![
+            "request_id".to_string(),
+            BYPASS_REMOTE_PREFILL_ANNOTATION.to_string(),
+        ];
+        assert!(strip_client_bypass_marker(&mut request));
+        assert_eq!(request.annotations, vec!["request_id".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn schedule_selects_a_built_in_prefill_worker() {
+        use crate::stage_router::StageRouter;
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let (binding, worker_id) = builtin_prefill_binding(
+            &distributed,
+            "builtin-prefill-schedule",
+            RouterMode::RoundRobin,
+            true,
+        )
+        .await;
+        let router = fresh_decode_router();
+        router.set_test_binding(Some(binding));
+
+        // A built-in prefill mode selects its worker at `schedule`, like KV
+        // routing, instead of choosing it while sending.
+        let plan = router
+            .schedule(&SingleIn::new(inference_request()))
+            .await
+            .unwrap();
+        let stage::PrefillPlan::Booked { route, .. } = plan else {
+            panic!("a built-in prefill binding must select its worker at schedule");
+        };
+        assert_eq!(Some(route.target().worker_id), worker_id);
+        assert!(route.attempt_release().is_none());
+        route.abort(None).await;
+
+        drop(router);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn decode_request_keeps_client_limits_and_applies_prefill_topology() {
+        for (router, expected_overlap) in [
+            (fresh_decode_router(), Some(0.0)),
+            (active_conditional_router(), None),
+        ] {
+            let mut request = request_with_constraints(None);
+            request.stop_conditions.max_tokens = Some(64);
+            let outcome = PrefillOutcome::Completed {
+                result: PrefillResult {
+                    disaggregated_params: serde_json::json!({}),
+                    prompt_tokens_details: None,
+                },
+                worker_id: 12,
+                worker_link: None,
+            };
+            let topology = RoutingConstraints {
+                required_taints: HashSet::from(["dynamo.topology/zone=us-east-1a".to_string()]),
+                preferred_taints: HashMap::new(),
+            };
+
+            let decode = router.build_decode_request(request, outcome, Some(topology));
+
+            assert_eq!(decode.stop_conditions.max_tokens, Some(64));
+            assert!(decode.staged_kv_cleanup);
+            assert!(
+                decode
+                    .routing
+                    .as_ref()
+                    .and_then(|routing| routing.routing_constraints.as_ref())
+                    .is_some_and(|constraints| constraints
+                        .required_taints
+                        .contains("dynamo.topology/zone=us-east-1a"))
+            );
+            let override_config = decode.router_config_override.unwrap();
+            assert_eq!(override_config.overlap_score_credit, expected_overlap);
+            assert_eq!(override_config.assume_kv_reuse, Some(false));
+            assert_eq!(override_config.track_prefill_tokens, Some(false));
+        }
     }
 
     #[tokio::test]
