@@ -275,6 +275,14 @@ impl Migration {
         })
     }
 
+    fn migration_limit_for_model(mdc: &ModelDeploymentCard, migration_limit: u32) -> u32 {
+        if mdc.is_ergo_model() {
+            0
+        } else {
+            migration_limit
+        }
+    }
+
     /// For a pipeline whose requests carry engine-native state that canonical
     /// replay does not rebuild: a request migrates only when its format
     /// supplies a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
@@ -285,7 +293,7 @@ impl Migration {
         metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            migration_limit,
+            migration_limit: Self::migration_limit_for_model(mdc, migration_limit),
             max_seq_len,
             model_name: Arc::new(mdc.display_name.clone()),
             metrics,
@@ -313,7 +321,7 @@ impl Migration {
         metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         Self::new(
-            migration_limit,
+            Self::migration_limit_for_model(mdc, migration_limit),
             max_seq_len,
             mdc.display_name.clone(),
             metrics,
@@ -1575,6 +1583,118 @@ mod tests {
         assert_eq!(migration.retry_limit(&request), 3);
         request.token_id_parsing = true;
         assert_eq!(migration.retry_limit(&request), 0);
+    }
+
+    #[tokio::test]
+    async fn ergo_model_without_parser_flags_never_replays_native_requests() {
+        use dynamo_model_card::checked_file::CheckedFile;
+        use dynamo_model_card::model_card::{ModelInfoType, TokenizerKind};
+
+        for (case, model_type, tokenizer_class, expect_ergo) in [
+            ("model_type", Some("ergo"), None, true),
+            (
+                "tokenizer_class_with_generic_config",
+                Some("llama"),
+                Some("ErgoTokenizer"),
+                true,
+            ),
+            (
+                "tokenizer_class_without_config",
+                None,
+                Some("ErgoTokenizer"),
+                true,
+            ),
+            (
+                "ordinary_model",
+                Some("llama"),
+                Some("LlamaTokenizer"),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut card = ModelDeploymentCard::with_name_only(TEST_MODEL);
+            if let Some(model_type) = model_type {
+                let path = dir.path().join("config.json");
+                std::fs::write(
+                    &path,
+                    serde_json::json!({
+                        "architectures": [], "model_type": model_type,
+                        "vocab_size": 400, "eos_token_id": 1
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                card.model_info = Some(ModelInfoType::HfConfigJson(
+                    CheckedFile::from_disk(&path).unwrap(),
+                ));
+            }
+            if let Some(tokenizer_class) = tokenizer_class {
+                std::fs::write(
+                    dir.path().join("tokenizer_config.json"),
+                    serde_json::json!({"tokenizer_class": tokenizer_class}).to_string(),
+                )
+                .unwrap();
+            }
+            let tokenizer_path = dir.path().join("tokenizer.model");
+            std::fs::write(&tokenizer_path, b"metadata-only tokenizer fixture").unwrap();
+            card.tokenizer = Some(TokenizerKind::TikTokenModel(
+                CheckedFile::from_disk(&tokenizer_path).unwrap(),
+            ));
+            assert!(card.runtime_config.tool_call_parser.is_none());
+            assert!(card.runtime_config.reasoning_parser.is_none());
+            if !expect_ergo {
+                assert_eq!(
+                    Migration::from_mdc(&card, 3, None, Arc::new(Metrics::new()))
+                        .retry_limit(&create_mock_request(8)),
+                    3,
+                    "{case}"
+                );
+                continue;
+            }
+            for midstream in [false, true] {
+                let context_id = uuid::Uuid::new_v4().to_string();
+                let mock_engine = Arc::new(MockEngine::new(
+                    if midstream {
+                        MockBehavior::MidStreamFailAlwaysStreamError { fail_after: 3 }
+                    } else {
+                        MockBehavior::AlwaysFail
+                    },
+                    8,
+                    100,
+                    context_id.clone(),
+                ));
+                let calls = mock_engine.call_count.clone();
+                let mut request = create_mock_request(8);
+                request.extra_args = Some(serde_json::json!({
+                    "sglang_tito": {"input_ids": [1, 2, 3], "sampling_params": {"max_new_tokens": 8}}
+                }));
+                assert!(!request.token_id_parsing);
+                assert!(request.sampling_options.guided_decoding.is_none());
+                let metrics = Arc::new(Metrics::new());
+                let migration = Migration::from_mdc(&card, 3, None, metrics.clone());
+                let result = migration
+                    .generate(
+                        Context::with_id_and_metadata(request, context_id, BTreeMap::new()),
+                        mock_engine,
+                    )
+                    .await;
+                if midstream {
+                    let responses = result.unwrap().collect::<Vec<_>>().await;
+                    assert_eq!(responses.len(), 4, "{case}");
+                    assert!(responses[..3].iter().all(|response| !response.is_error()));
+                    assert_eq!(
+                        responses[3].err().unwrap().error_type(),
+                        ErrorType::Disconnected,
+                        "{case}"
+                    );
+                } else {
+                    assert!(result.is_err(), "{case}");
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+                assert_eq!(metrics.get_migration_new_request_count(TEST_MODEL), 0);
+                assert_eq!(metrics.get_migration_ongoing_request_count(TEST_MODEL), 0);
+            }
+        }
     }
 
     #[test]

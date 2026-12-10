@@ -297,9 +297,6 @@ impl DeltaGenerator {
         let role = template.delta.role.take();
         let mut finish_reason = template.finish_reason.take();
         response.token_parsed_choices.push(index);
-        if output.has_tool_calls {
-            self.token_tool_choices.insert(index);
-        }
         for event in output.events {
             let mut choice = template.clone();
             match event {
@@ -307,11 +304,7 @@ impl DeltaGenerator {
                     choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
                 }
                 UnifiedParserEvent::Reasoning(text) if !text.is_empty() => {
-                    if output.separate_reasoning {
-                        choice.delta.reasoning_content = Some(text);
-                    } else {
-                        choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
-                    }
+                    choice.delta.reasoning_content = Some(text);
                 }
                 UnifiedParserEvent::ToolCall(call) => {
                     let tool_index = u32::try_from(call.tool_index)?;
@@ -547,8 +540,6 @@ mod tests {
         let mut backend = final_backend_output();
         backend.token_parser_output = Some(Box::new(TokenParserOutput {
             events: vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
-            separate_reasoning: true,
-            has_tool_calls: false,
         }));
         let error = generator.choice_from_postprocessor(backend).unwrap_err();
         assert!(
@@ -564,7 +555,10 @@ mod tests {
         use dynamo_parsers_v2::{ToolCallDelta, UnifiedParserEvent};
         use dynamo_protocols::types::{ChatCompletionMessageContent, FinishReason};
 
-        for separate_reasoning in [false, true] {
+        for (terminal_finish, expected_finish) in [
+            (worker::FinishReason::Stop, FinishReason::ToolCalls),
+            (worker::FinishReason::Length, FinishReason::Length),
+        ] {
             let mut generator = create_test_request().response_generator("token-order".into());
             let mut backend = final_backend_output();
             backend.token_parser_output = Some(Box::new(TokenParserOutput {
@@ -579,8 +573,6 @@ mod tests {
                     }),
                     UnifiedParserEvent::Text("C".into()),
                 ],
-                separate_reasoning,
-                has_tool_calls: true,
             }));
             let response = generator.choice_from_postprocessor(backend).unwrap();
             assert_eq!(response.token_parsed_choices, vec![0]);
@@ -590,14 +582,7 @@ mod tests {
                 choices[0].delta.content,
                 Some(ChatCompletionMessageContent::Text("A".into()))
             );
-            if separate_reasoning {
-                assert_eq!(choices[1].delta.reasoning_content.as_deref(), Some("B"));
-            } else {
-                assert_eq!(
-                    choices[1].delta.content,
-                    Some(ChatCompletionMessageContent::Text("B".into()))
-                );
-            }
+            assert_eq!(choices[1].delta.reasoning_content.as_deref(), Some("B"));
             let call = &choices[2].delta.tool_calls.as_ref().unwrap()[0];
             assert!(call.id.as_deref().unwrap().starts_with("call-"));
             assert_eq!(call.function.as_ref().unwrap().name.as_deref(), Some("f"));
@@ -663,16 +648,12 @@ mod tests {
             assert!(split.iter().all(|data| data.inner.id == response.inner.id));
 
             let mut terminal = final_backend_output();
-            terminal.token_parser_output = Some(Box::new(TokenParserOutput {
-                events: vec![],
-                separate_reasoning,
-                has_tool_calls: true,
-            }));
-            terminal.finish_reason = Some(worker::FinishReason::Length);
+            terminal.token_parser_output = Some(Box::new(TokenParserOutput { events: vec![] }));
+            terminal.finish_reason = Some(terminal_finish);
             let response = generator.choice_from_postprocessor(terminal).unwrap();
             assert_eq!(
                 response.inner.choices[0].finish_reason,
-                Some(FinishReason::Length)
+                Some(expected_finish)
             );
         }
     }
@@ -682,11 +663,7 @@ mod tests {
         let mut generator = create_test_request().response_generator("token-no-calls".into());
         let mut backend = final_backend_output();
         backend.token_parser_output = Some(Box::new(
-            crate::request_state::token_parser::TokenParserOutput {
-                events: vec![],
-                separate_reasoning: true,
-                has_tool_calls: false,
-            },
+            crate::request_state::token_parser::TokenParserOutput { events: vec![] },
         ));
         assert!(
             serde_json::to_value(&backend)

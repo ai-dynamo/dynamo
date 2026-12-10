@@ -538,9 +538,12 @@ class AdapterStreamingPostProcessor:
             },
         }
         if finish_type is not None:
+            matched_stop = engine_response.get("stop_reason")
+            if matched_stop is None:
+                matched_stop = _native_matched_stop(engine_response)
             content["meta_info"]["finish_reason"] = {
                 "type": finish_type,
-                "matched": engine_response.get("stop_reason"),
+                "matched": matched_stop,
             }
         with self._context_scope():
             chunks = self._output.stream_chat_chunks(
@@ -581,6 +584,16 @@ class AdapterStreamingPostProcessor:
         # metadata to the last step, after every ordered native delta.
         steps[-1]["finish_reason"] = finish_reason
         return steps[0] if len(steps) == 1 else steps
+
+
+def _native_matched_stop(engine_response: dict[str, Any]) -> Any:
+    """Recover native stop metadata preserved by the Generate worker."""
+    value = engine_response.get("engine_data")
+    for key in ("sglang_response", "meta_info", "finish_reason", "matched"):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
 
 
 def _parse_sse_deltas(chunks: Iterable[str]) -> list[dict[str, Any]]:

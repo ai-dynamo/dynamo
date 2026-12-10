@@ -108,10 +108,7 @@ Request migration is **not supported** for requests that use guided decoding (st
 
 ### Token-native Ergo
 
-Requests using Dynamo's native Ergo token parser cannot migrate, including plain
-single-choice requests. They receive zero retries even with `--migration-limit 3`,
-both when the first worker cannot connect and when it disconnects after sending
-tokens. The migration path cannot restore the native parser's CONTROL-token state.
+Ergo requests served with `--dyn-chat-processor dynamo` or `--dyn-chat-processor sglang` cannot migrate, including plain single-choice requests. The [Ergo recipe](../../recipes/model-recipes/ergo.mdx) uses the Dynamo chat processor and the `ergo` reasoning and tool-call parsers. These requests receive zero retries even with `--migration-limit 3`, both when the first worker cannot connect and when it disconnects after sending tokens. The migration path cannot restore the native parser state.
 
 ## Benefits
 

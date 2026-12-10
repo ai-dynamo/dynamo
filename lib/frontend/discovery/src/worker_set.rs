@@ -202,6 +202,8 @@ pub struct WorkerSet {
 
     /// The model deployment card used to build this set's pipeline
     card: ModelDeploymentCard,
+    /// Cached to avoid reading model metadata on each request.
+    is_ergo_model: bool,
     pub(crate) native_parser_overrides: dynamo_model_card::local_model::NativeParserOverrides,
 
     /// Image support belongs to the serving pool, including for adapter views.
@@ -269,12 +271,14 @@ impl WorkerSet {
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
+        let is_ergo_model = card.is_ergo_model();
         Self {
             namespace,
             endpoint_id: None,
             topology_target: None,
             mdcsum,
             card,
+            is_ergo_model,
             native_parser_overrides: Default::default(),
             excludes_images,
             chat_engine: None,
@@ -509,6 +513,7 @@ impl WorkerSet {
     /// Build ParsingOptions from this WorkerSet's card configuration.
     pub fn parsing_options(&self) -> dynamo_frontend_protocols::openai::ParsingOptions {
         dynamo_frontend_protocols::openai::ParsingOptions {
+            preserve_native_thinking: self.is_ergo_model,
             default_thinking_mode: self
                 .card
                 .runtime_config
@@ -716,6 +721,7 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
+            is_ergo_model: self.is_ergo_model,
             native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
             chat_engine: lora_context_engine(&self.chat_engine, &lora_name),
@@ -806,6 +812,87 @@ mod tests {
             mdcsum.to_string(),
             ModelDeploymentCard::default(),
         )
+    }
+
+    #[test]
+    fn ergo_model_identity_preserves_native_thinking_without_parser_flags() {
+        use dynamo_model_card::checked_file::CheckedFile;
+        use dynamo_model_card::model_card::{ModelInfoType, TokenizerKind};
+
+        for (case, model_type, tokenizer_class, expect_ergo) in [
+            ("model_type", Some("ergo"), None, true),
+            (
+                "tokenizer_class_with_generic_config",
+                Some("llama"),
+                Some("ErgoTokenizer"),
+                true,
+            ),
+            (
+                "tokenizer_class_without_config",
+                None,
+                Some("ErgoTokenizer"),
+                true,
+            ),
+            (
+                "ordinary_model",
+                Some("llama"),
+                Some("LlamaTokenizer"),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut card = ModelDeploymentCard::with_name_only("test-model");
+            if let Some(model_type) = model_type {
+                let path = dir.path().join("config.json");
+                std::fs::write(
+                    &path,
+                    serde_json::json!({
+                        "architectures": [], "model_type": model_type,
+                        "vocab_size": 400, "eos_token_id": 1
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                card.model_info = Some(ModelInfoType::HfConfigJson(
+                    CheckedFile::from_disk(&path).unwrap(),
+                ));
+            }
+            if let Some(tokenizer_class) = tokenizer_class {
+                std::fs::write(
+                    dir.path().join("tokenizer_config.json"),
+                    serde_json::json!({"tokenizer_class": tokenizer_class}).to_string(),
+                )
+                .unwrap();
+            }
+            let tokenizer_path = dir.path().join("tokenizer.model");
+            std::fs::write(&tokenizer_path, b"metadata-only tokenizer fixture").unwrap();
+            card.tokenizer = Some(TokenizerKind::TikTokenModel(
+                CheckedFile::from_disk(&tokenizer_path).unwrap(),
+            ));
+            let workers = WorkerSet::new("ns".into(), "checksum".into(), card);
+            let options = workers.parsing_options();
+            assert!(options.tool_call_parser.is_none());
+            assert!(options.reasoning_parser.is_none());
+            assert_eq!(options.preserve_native_thinking, expect_ergo, "{case}");
+            let mut request: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model", "messages": [{"role": "user", "content": "hello"}],
+                    "chat_template_kwargs": {"thinking": null, "enable_thinking": true}
+                }))
+                .unwrap();
+            request
+                .normalize_reasoning_template_args_for_model(options.preserve_native_thinking)
+                .unwrap();
+            assert_eq!(
+                request.chat_template_args.unwrap()["thinking"],
+                if expect_ergo {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(true)
+                },
+                "{case}"
+            );
+        }
     }
 
     #[test]

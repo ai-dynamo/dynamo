@@ -1126,6 +1126,8 @@ class SglangProcessor:
                     mapped_response["log_probs"] = pending_log_probs
                 if pending_top_logprobs is not None:
                     mapped_response["top_logprobs"] = pending_top_logprobs
+                if self.chat_encoding_bridge is not None:
+                    mapped_response["engine_data"] = engine_report.get("engine_data")
 
                 if self.debug_perf:
                     t_pp0 = time.monotonic()

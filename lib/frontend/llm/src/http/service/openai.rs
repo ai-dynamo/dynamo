@@ -4711,6 +4711,11 @@ async fn chat_completions(
     );
 
     let nvtx_validate = dynamo_nvtx_keyed_range!("frontend.http.chat.validate", nvtx_key);
+    let native_null_thinking = request
+        .chat_template_args
+        .as_ref()
+        .and_then(|args| args.get("thinking"))
+        .is_some_and(serde_json::Value::is_null);
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut request);
     if allowed_tools.is_some()
         && request
@@ -4821,9 +4826,11 @@ async fn chat_completions(
         ..
     } = engine_selection;
 
-    if let Err(err_response) =
-        normalize_chat_reasoning_template_args(&mut request, Some(&parsing_options))
-    {
+    if let Err(err_response) = normalize_chat_reasoning_template_args(
+        &mut request,
+        Some(&parsing_options),
+        native_null_thinking,
+    ) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
@@ -5243,16 +5250,22 @@ pub fn validate_chat_completion_unsupported_fields(
     Ok(())
 }
 
-/// Normalize reasoning controls using the selected model's parser policy.
+/// Normalize reasoning controls using the selected model's policy.
 fn normalize_chat_reasoning_template_args(
     request: &mut NvCreateChatCompletionRequest,
     parsing_options: Option<&ParsingOptions>,
+    native_null_thinking: bool,
 ) -> Result<(), ErrorResponse> {
+    let preserve_native_thinking =
+        parsing_options.is_some_and(|options| options.preserve_native_thinking);
+    if preserve_native_thinking && native_null_thinking {
+        request
+            .chat_template_args
+            .get_or_insert_with(Default::default)
+            .insert("thinking".into(), serde_json::Value::Null);
+    }
     request
-        .normalize_reasoning_template_args_for_parsers(
-            parsing_options.and_then(|options| options.tool_call_parser.as_deref()),
-            parsing_options.and_then(|options| options.reasoning_parser.as_deref()),
-        )
+        .normalize_reasoning_template_args_for_model(preserve_native_thinking)
         .map_err(|e| {
             ErrorMessage::from_http_error(
                 ErrorClass::InvalidRequest,
@@ -5716,6 +5729,11 @@ async fn responses(
     // that the stream converter needs for faithful response reconstruction.
     let responses_ctx = unified_request.responses_context().cloned();
     let mut chat_request = unified_request.into_inner();
+    let native_null_thinking = chat_request
+        .chat_template_args
+        .as_ref()
+        .and_then(|args| args.get("thinking"))
+        .is_some_and(serde_json::Value::is_null);
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(
         &mut chat_request,
@@ -5723,6 +5741,7 @@ async fn responses(
             .as_ref()
             .ok()
             .map(|(_, selection)| &selection.parsing_options),
+        native_null_thinking,
     ) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
@@ -11169,7 +11188,12 @@ mod tests {
 
     #[test]
     fn test_normalize_chat_reasoning_template_args_preserves_native_ergo_thinking() {
-        for parser in ["ergo", "qwen3"] {
+        for (parser, preserve_native_thinking) in [
+            (Some("ergo"), true),
+            (None, true),
+            (Some("qwen3"), false),
+            (None, false),
+        ] {
             for native in [
                 serde_json::Value::Null,
                 serde_json::json!(false),
@@ -11181,10 +11205,18 @@ mod tests {
                         "chat_template_kwargs": {"thinking": native, "enable_thinking": true}
                     }))
                     .unwrap();
-                let parsing = ParsingOptions::new(Some(parser.into()), Some(parser.into()));
-                normalize_chat_reasoning_template_args(&mut request, Some(&parsing)).unwrap();
+                let parsing = ParsingOptions {
+                    preserve_native_thinking,
+                    ..ParsingOptions::new(parser.map(str::to_string), parser.map(str::to_string))
+                };
+                normalize_chat_reasoning_template_args(
+                    &mut request,
+                    Some(&parsing),
+                    native.is_null(),
+                )
+                .unwrap();
                 let args = request.chat_template_args.as_ref().unwrap();
-                let expected = if parser == "ergo" {
+                let expected = if preserve_native_thinking {
                     native.clone()
                 } else if native.is_null() {
                     serde_json::json!(true)
@@ -11193,14 +11225,68 @@ mod tests {
                 };
                 assert_eq!(
                     args["thinking"], expected,
-                    "parser={parser}, native={native}"
+                    "parser={parser:?}, preserve_native_thinking={preserve_native_thinking}, native={native}"
                 );
-                if parser == "ergo" {
+                if preserve_native_thinking {
                     assert_eq!(
                         args["enable_thinking"],
                         serde_json::json!(native.as_bool().unwrap_or(false))
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_normalize_ergo_native_null_after_server_template_defaults() {
+        let mut defaults = dynamo_model_card::frontend_config::ChatTemplateDefaults::default();
+        defaults.set_default_chat_template_kwargs(
+            serde_json::json!({"thinking": true, "custom": "default"})
+                .as_object()
+                .cloned(),
+        );
+        for preserve_native_thinking in [false, true] {
+            for include_alias in [false, true] {
+                let mut request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "model": "test-model", "messages": [{"role": "user", "content": "Hello"}],
+                        "chat_template_kwargs": {"thinking": null}
+                    }))
+                    .unwrap();
+                if include_alias {
+                    request
+                        .chat_template_args
+                        .as_mut()
+                        .unwrap()
+                        .insert("enable_thinking".into(), serde_json::json!(true));
+                }
+                let native_null_thinking =
+                    request.chat_template_args.as_ref().unwrap()["thinking"].is_null();
+                super::super::apply_chat_template_defaults(&defaults, &mut request);
+                let parsing = ParsingOptions {
+                    preserve_native_thinking,
+                    ..Default::default()
+                };
+                normalize_chat_reasoning_template_args(
+                    &mut request,
+                    Some(&parsing),
+                    native_null_thinking,
+                )
+                .unwrap();
+                let args = request.chat_template_args.unwrap();
+                assert_eq!(
+                    args["thinking"],
+                    if preserve_native_thinking {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(true)
+                    }
+                );
+                assert_eq!(
+                    args["enable_thinking"],
+                    serde_json::json!(!preserve_native_thinking)
+                );
+                assert_eq!(args["custom"], "default");
             }
         }
     }
@@ -11215,7 +11301,7 @@ mod tests {
             }))
             .unwrap();
 
-        let result = normalize_chat_reasoning_template_args(&mut request, None);
+        let result = normalize_chat_reasoning_template_args(&mut request, None, false);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);

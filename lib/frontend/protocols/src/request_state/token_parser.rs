@@ -6,6 +6,4 @@
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenParserOutput {
     pub events: Vec<dynamo_parsers_v2::UnifiedParserEvent>,
-    pub separate_reasoning: bool,
-    pub has_tool_calls: bool,
 }

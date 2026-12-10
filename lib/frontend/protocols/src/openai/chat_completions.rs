@@ -182,19 +182,14 @@ impl NvCreateChatCompletionRequest {
     /// Runs once at the HTTP boundary, so every render path reads one answer.
     /// Model-specific overrides still apply later in the default preprocessor.
     pub fn normalize_reasoning_template_args(&mut self) -> anyhow::Result<()> {
-        self.normalize_reasoning_template_args_for_parsers(None, None)
+        self.normalize_reasoning_template_args_for_model(false)
     }
 
     /// Preserve an explicitly supplied native Ergo thinking value, including null.
-    pub fn normalize_reasoning_template_args_for_parsers(
+    pub fn normalize_reasoning_template_args_for_model(
         &mut self,
-        tool_call_parser: Option<&str>,
-        reasoning_parser: Option<&str>,
+        preserve_native_thinking: bool,
     ) -> anyhow::Result<()> {
-        let preserve_native_thinking = dynamo_model_card_types::parser_family::configured_family(
-            tool_call_parser,
-            reasoning_parser,
-        ) == Some("ergo");
         let thinking_mode = self
             .thinking
             .as_ref()

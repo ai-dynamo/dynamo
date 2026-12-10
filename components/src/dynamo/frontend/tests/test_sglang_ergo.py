@@ -624,6 +624,37 @@ def test_native_output_receives_terminal_stop_metadata(
     assert len(adapter.seen) == 2
 
 
+@pytest.mark.parametrize("stop_reason", [None, "top-level", 0])
+def test_native_terminal_prefers_top_level_matched_stop(stop_reason):
+    seen = []
+
+    class StopMetadataAdapter:
+        def stream_chat_chunks(self, *, content, **_kwargs):
+            seen.append(content["meta_info"]["finish_reason"])
+            return []
+
+    post = native.AdapterStreamingPostProcessor(
+        StopMetadataAdapter(), ChatRequest(request()), context_scope=nullcontext
+    )
+    post.process_output(
+        {
+            "token_ids": [],
+            "finish_reason": "stop",
+            "stop_reason": stop_reason,
+            "engine_data": {
+                "sglang_response": {
+                    "meta_info": {
+                        "finish_reason": {"type": "stop", "matched": "nested"}
+                    }
+                }
+            },
+        }
+    )
+    assert seen == [
+        {"type": "stop", "matched": "nested" if stop_reason is None else stop_reason}
+    ]
+
+
 def test_native_output_error_is_not_silently_dropped():
     with pytest.raises(native.ChatEncodingBridgeError, match="bad adapter"):
         native._parse_sse_deltas(['data: {"error":"bad adapter"}'])
@@ -723,6 +754,61 @@ def _processor(module, bridge, engine, *, pooled=False):
         processor.preprocess_pool = Pool()
         processor._worker_semaphore = asyncio.Semaphore(1)
     return processor
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("no_stop_trim", [False, True])
+def test_native_nested_worker_stop_reaches_adapter_with_trim_policy(
+    module_stubs, bridge, pooled, no_stop_trim
+):
+    module = _load_processor_module(module_stubs)
+    observed = []
+
+    class MatchedStopAdapter:
+        def stream_chat_chunks(self, *, content, request, **_kwargs):
+            finish = content["meta_info"]["finish_reason"]
+            keep = request.fields["no_stop_trim"]
+            observed.append((copy.deepcopy(finish), keep))
+            # Model the native parser's finish contract: matched metadata owns
+            # trimming, while no_stop_trim keeps that stop in the response.
+            text = "A brown fox"
+            if finish["matched"] == "ox" and not keep:
+                text = "A brown f"
+            return ["data: " + json.dumps({"choices": [{"delta": {"content": text}}]})]
+
+    ids = list(b"A brown fox")
+    terminal = {
+        "token_ids": ids,
+        "finish_reason": "stop",
+        "engine_data": {
+            "sglang_response": {
+                "output_ids": ids,
+                "meta_info": {"finish_reason": {"type": "stop", "matched": "ox"}},
+            }
+        },
+    }
+    original_terminal = copy.deepcopy(terminal)
+    engine = FakeRoutedEngine(items=[terminal])
+    processor = _processor(module, bridge, engine, pooled=pooled)
+    bridge.new_postprocessor = lambda chat: native.AdapterStreamingPostProcessor(
+        MatchedStopAdapter(),
+        ChatRequest.model_validate(chat) if isinstance(chat, dict) else chat,
+        context_scope=nullcontext,
+    )
+    body = {**request(False), "stop": ["ox"], "no_stop_trim": no_stop_trim}
+
+    async def collect():
+        return [row async for row in processor.generator(body)]
+
+    rows = asyncio.run(collect())
+    assert observed == [({"type": "stop", "matched": "ox"}, no_stop_trim)]
+    assert rows[-1]["delta"]["content"] == (
+        "A brown fox" if no_stop_trim else "A brown f"
+    )
+    assert rows[-1]["token_ids"] == ids
+    assert rows[-1]["finish_reason"] == "stop"
+    assert terminal == original_terminal
+    assert engine.stream_released is True
 
 
 @pytest.mark.parametrize("pooled", [False, True])

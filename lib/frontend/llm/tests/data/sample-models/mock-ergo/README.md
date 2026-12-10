@@ -1,14 +1,21 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # mock-ergo
 
 `tokenizer.model` is a 400-piece synthetic SentencePiece BPE tokenizer generated
-by `frontend-crates/tokenizers/tests/data/sample-models/mock-ergo/generate_ergo_fixture.py`
+by [generate_ergo_fixture.py](https://github.com/ai-dynamo/frontend-crates/blob/c2a92a47b94dce2e91901281ae409e9bf6418fe9/tokenizers/tests/data/sample-models/mock-ergo/generate_ergo_fixture.py)
+in `ai-dynamo/frontend-crates` at commit `c2a92a47b94dce2e91901281ae409e9bf6418fe9`,
 with Python SentencePiece 0.2.0. It contains no checkpoint vocabulary or model
 weights. This file copies that companion fixture byte-for-byte; its SHA256 is
 `345a3f9c3fdd3e85914503c87294a41393e188d69424b07cd5caf3a783403a16`.
 
 `prompts.json` records expected prompt IDs using this synthetic tokenizer, plus
 native history request/error/encode-segment oracles shared with
-`frontend-crates/renderer/tests/data/ergo_native_prompts.json`. Its metadata pins
+[ergo_native_prompts.json](https://github.com/ai-dynamo/frontend-crates/blob/c2a92a47b94dce2e91901281ae409e9bf6418fe9/renderer/tests/data/ergo_native_prompts.json)
+in the same repository and revision. Its metadata pins
 public SGLang `966094c4fc9c51121210e5ac49417238fe19efdf` and the source and tokenizer
 hashes. The native oracle includes compact tool-definition JSON, complete nested
 parameter schemas and Chat history validation. All nine original prompt-ID

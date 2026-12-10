@@ -128,7 +128,9 @@ reasoning omitted from `reasoning_content`.
 
 When `ignore_eos = true` the preprocessor does not propagate the model's
 EOS token ids; otherwise it does. Universal — not parser-specific —
-included here as a baseline reminder that the preprocessor owns this.
+included here as a baseline reminder that the preprocessor owns this. Ergo also
+keeps its token parser active after EOS and interaction-close CONTROL IDs when
+`ignore_eos = true`, preserving subsequent text and token accounting.
 
 ## PRE.6 — Disabled Nemotron leading `<think>` strip
 

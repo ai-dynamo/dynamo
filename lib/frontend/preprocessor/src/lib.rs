@@ -6418,7 +6418,12 @@ impl OpenAIPreprocessor {
                 Box::pin(stream),
                 Self::tool_call_parsing_enabled(request),
                 Self::wants_reasoning_as_content_when_empty(request.chat_template_args.as_ref()),
-                false,
+                request
+                    .chat_template_args
+                    .as_ref()
+                    .and_then(|args| args.get("separate_reasoning"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false),
             ));
         }
         let prompt_prefill = prompt_injected_reasoning;
@@ -9964,7 +9969,7 @@ mod ergo_integration_tests {
         card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         assert!(matches!(
             card.tokenizer,
-            Some(TokenizerKind::ErgoSentencePiece(_))
+            Some(TokenizerKind::TikTokenModel(_))
         ));
         if let Some(config) = config {
             card.runtime_config.structural_tag = Some(config);
@@ -10202,52 +10207,75 @@ mod ergo_integration_tests {
         ]
         .concat();
         for skip in [None, Some(false), Some(true)] {
-            let mut value = json!({
-                "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
-                "tools":[{"type":"function", "function":{"name":"f"}}],
-                "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
-                "stream":true, "max_tokens":256
-            });
-            if let Some(skip) = skip {
-                value["skip_special_tokens"] = json!(skip);
-            }
-            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
-            let output = Operator::generate(
-                preprocessor.as_ref(),
-                Context::new(request),
-                Arc::new(TokenReplayBackend {
-                    token_ids: token_ids.clone(),
-                }),
-            )
-            .await
-            .unwrap();
-            let response = DeltaAggregator::apply(
-                output,
-                ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
-            )
-            .await
-            .unwrap();
-            let choice = &response.inner.choices[0];
-            let expected = format!(
-                "{}beforeafter",
-                if skip == Some(true) {
-                    ""
-                } else {
-                    &unknown_text
+            for separate_reasoning in [
+                None,
+                Some(serde_json::Value::Null),
+                Some(json!(false)),
+                Some(json!(true)),
+            ] {
+                let mut value = json!({
+                    "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                    "tools":[{"type":"function", "function":{"name":"f"}}],
+                    "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                    "stream":true, "max_tokens":256
+                });
+                if let Some(skip) = skip {
+                    value["skip_special_tokens"] = json!(skip);
                 }
-            );
-            assert_eq!(
-                choice.message.content,
-                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
-                    expected
-                )),
-                "skip_special_tokens={skip:?}"
-            );
-            assert_eq!(choice.message.reasoning_content.as_deref(), Some("think"));
-            let calls = choice.message.tool_calls.as_ref().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].function.name, "f");
-            assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+                if let Some(separate_reasoning) = &separate_reasoning {
+                    value["chat_template_kwargs"]["separate_reasoning"] =
+                        separate_reasoning.clone();
+                }
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+                let output = Operator::generate(
+                    preprocessor.as_ref(),
+                    Context::new(request),
+                    Arc::new(TokenReplayBackend {
+                        token_ids: token_ids.clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+                let response = DeltaAggregator::apply(
+                    output,
+                    ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                )
+                .await
+                .unwrap();
+                let choice = &response.inner.choices[0];
+                let expected = format!(
+                    "{}{}beforeafter",
+                    if skip == Some(true) {
+                        ""
+                    } else {
+                        &unknown_text
+                    },
+                    if separate_reasoning == Some(json!(false)) {
+                        "think"
+                    } else {
+                        ""
+                    }
+                );
+                assert_eq!(
+                    choice.message.content,
+                    Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                        expected
+                    )),
+                    "skip_special_tokens={skip:?}"
+                );
+                assert_eq!(
+                    choice.message.reasoning_content.as_deref(),
+                    if separate_reasoning == Some(json!(false)) {
+                        None
+                    } else {
+                        Some("think")
+                    }
+                );
+                let calls = choice.message.tool_calls.as_ref().unwrap();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].function.name, "f");
+                assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+            }
         }
     }
 
@@ -10329,7 +10357,7 @@ mod ergo_integration_tests {
             }))
             .unwrap();
             request
-                .normalize_reasoning_template_args_for_parsers(Some("ergo"), Some("ergo"))
+                .normalize_reasoning_template_args_for_model(true)
                 .unwrap();
             let (mut common, _, _) = preprocessor
                 .preprocess_request(&request, None)

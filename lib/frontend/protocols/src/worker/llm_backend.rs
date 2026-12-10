@@ -629,8 +629,6 @@ mod tests {
             events: vec![dynamo_parsers_v2::UnifiedParserEvent::Text(
                 "parser-only".into(),
             )],
-            separate_reasoning: true,
-            has_tool_calls: false,
         }));
         assert_eq!(serde_json::to_value(output).unwrap(), legacy);
         let decoded: BackendOutput = serde_json::from_value(legacy).unwrap();

@@ -43,7 +43,6 @@ pub(super) struct ErgoStreamConfig {
     starts_in_reasoning: bool,
     parse_tools: bool,
     streaming: bool,
-    separate_reasoning: bool,
     choices: usize,
     tracker: Option<Arc<RequestTracker>>,
 }
@@ -104,12 +103,6 @@ impl ErgoStreamConfig {
                     )),
             parse_tools: super::OpenAIPreprocessor::tool_call_parsing_enabled(request),
             streaming: original_stream_flag,
-            separate_reasoning: request
-                .chat_template_args
-                .as_ref()
-                .and_then(|args| args.get("separate_reasoning"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true),
             choices: common.sampling_options.n.unwrap_or(1) as usize,
             tracker,
         };
@@ -260,11 +253,7 @@ impl Choice {
                 data.finish_reason = None;
             }
             data.stop_reason = None;
-            data.token_parser_output = Some(Box::new(TokenParserOutput {
-                events: Vec::new(),
-                separate_reasoning: config.separate_reasoning,
-                has_tool_calls: self.parser.has_tool_calls(),
-            }));
+            data.token_parser_output = Some(Box::new(TokenParserOutput { events: Vec::new() }));
             return Ok(());
         }
         ensure!(
@@ -277,7 +266,13 @@ impl Choice {
         for &id in &data.token_ids {
             let (step, source) = self.decoder.step_with_decoded_text(id)?;
             consumed += 1;
-            self.enqueue(source, config.protocol.is_boundary(id).then_some(id));
+            // Ignoring an end token must also keep the native parser open.
+            let ignored_end = config.stops.ignore_eos.unwrap_or(false)
+                && [config.protocol.eos, config.protocol.interaction_close].contains(&id);
+            self.enqueue(
+                source,
+                (config.protocol.is_boundary(id) && !ignored_end).then_some(id),
+            );
             self.admit(step.released_text.as_deref(), &mut out)?;
             if step.stop_trigger.is_some() {
                 stop = step.stop_trigger;
@@ -319,11 +314,7 @@ impl Choice {
                 data.finish_reason = Some(FinishReason::Stop);
             }
         }
-        data.token_parser_output = Some(Box::new(TokenParserOutput {
-            events: out.events,
-            separate_reasoning: config.separate_reasoning,
-            has_tool_calls: self.parser.has_tool_calls(),
-        }));
+        data.token_parser_output = Some(Box::new(TokenParserOutput { events: out.events }));
         Ok(())
     }
 }
@@ -382,7 +373,7 @@ where
                     match choice.finish(true, false, &mut out) {
                         Ok(_) => yield Annotated::from_data(BackendOutput {
                             index: Some(*index),
-                            token_parser_output: Some(Box::new(TokenParserOutput { events: out.events, separate_reasoning: config.separate_reasoning, has_tool_calls: choice.parser.has_tool_calls() })),
+                            token_parser_output: Some(Box::new(TokenParserOutput { events: out.events })),
                             ..Default::default()
                         }),
                         Err(error) => yield Annotated::from_error(error.to_string()),
@@ -457,6 +448,7 @@ mod tests {
             .token_ids(vec![])
             .stop_conditions(StopConditions {
                 stop: Some(stops.iter().map(|stop| (*stop).into()).collect()),
+                ignore_eos: request.common.ignore_eos,
                 ..Default::default()
             })
             .sampling_options(SamplingOptions::default())
@@ -771,7 +763,6 @@ mod tests {
                     1
                 );
                 assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
-                assert!(terminal.token_parser_output.unwrap().has_tool_calls);
             }
         }
     }
@@ -993,31 +984,44 @@ mod tests {
     }
 
     #[test]
-    fn ignore_eos_keeps_generation_accounting_until_worker_completion() {
-        let (mut config, _) = setup(json!({}), &[]);
-        config.stops.ignore_eos = Some(true);
-        config.stops.stop_token_ids_hidden = None;
-        let mut choice = config.choice().unwrap();
-        let tokens = [ids("answer"), vec![248], ids("ignored suffix")].concat();
-        let mut data = BackendOutput {
-            token_ids: tokens.clone(),
-            ..Default::default()
-        };
-        choice.process(&mut data, &config).unwrap();
-        assert!(!choice.finished);
-        assert!(data.finish_reason.is_none());
-        assert_eq!(data.token_ids, tokens);
-        assert_eq!(
-            text(&data.token_parser_output.as_ref().unwrap().events),
-            "answer"
-        );
-        data = BackendOutput {
-            finish_reason: Some(FinishReason::Length),
-            ..Default::default()
-        };
-        choice.process(&mut data, &config).unwrap();
-        assert!(choice.finished);
-        assert_eq!(data.finish_reason, Some(FinishReason::Length));
+    fn ignore_eos_preserves_text_and_accounting_after_both_end_tokens() {
+        for end in [1, 248] {
+            let tokens = [ids("A"), vec![end], ids("B")].concat();
+            for ignore_eos in [false, true] {
+                let (config, _) = setup(json!({"ignore_eos":ignore_eos}), &[]);
+                for chunk_size in [1, tokens.len()] {
+                    let mut choice = config.choice().unwrap();
+                    let mut events = Vec::new();
+                    let mut accounted = Vec::new();
+                    for chunk in tokens.chunks(chunk_size) {
+                        let mut data = BackendOutput {
+                            token_ids: chunk.to_vec(),
+                            ..Default::default()
+                        };
+                        choice.process(&mut data, &config).unwrap();
+                        accounted.extend(data.token_ids);
+                        events.extend(data.token_parser_output.unwrap().events);
+                        if choice.finished {
+                            assert_eq!(data.finish_reason, Some(FinishReason::Stop));
+                            break;
+                        }
+                    }
+                    assert_eq!(text(&events), if ignore_eos { "AB" } else { "A" });
+                    assert_eq!(choice.finished, !ignore_eos);
+                    if ignore_eos {
+                        assert_eq!(accounted, tokens);
+                        let mut terminal = BackendOutput {
+                            finish_reason: Some(FinishReason::Length),
+                            ..Default::default()
+                        };
+                        choice.process(&mut terminal, &config).unwrap();
+                        assert!(choice.finished);
+                        assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
+                        assert!(terminal.token_parser_output.unwrap().events.is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
