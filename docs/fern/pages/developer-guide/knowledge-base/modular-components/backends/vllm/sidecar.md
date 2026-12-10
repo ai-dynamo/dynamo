@@ -7,10 +7,6 @@ title: vLLM Sidecar
 subtitle: Run Dynamo beside a stock vLLM engine through native gRPC.
 ---
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-vllm-sidecar` connects a Dynamo worker to vLLM's native gRPC server
 (`vllm-rs`). See [Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
 for the architecture.
@@ -42,8 +38,7 @@ curl -s localhost:8000/v1/chat/completions \
 See [`lib/sidecar/vllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging).
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../../../concepts/system-architecture/sidecar-backends.md#container-packaging)) with a Dynamo release, and on the vLLM image with a release that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ```bash
 kubectl apply -f lib/sidecar/vllm/deploy/agg.yaml -n <namespace>
