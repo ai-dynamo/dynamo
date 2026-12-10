@@ -1104,7 +1104,7 @@ fn recurrent_removal(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> Ra
 
 /// Hashes of the tagged event a recurrent group's event turns into, or the
 /// reason it was filtered.
-fn checkpoint_change(
+pub(super) fn checkpoint_change(
     normalizer: &mut ZmqEventNormalizer,
     raw: RawKvEvent,
     worker: WorkerWithDpRank,

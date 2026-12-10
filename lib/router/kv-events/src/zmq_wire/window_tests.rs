@@ -7,9 +7,9 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::filter::KvCacheSpecKind;
+use super::tests::checkpoint_change;
 use super::*;
-use crate::event::KvCacheEventData;
-use crate::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
+use crate::residency::StorageTier;
 
 const BLOCK: usize = 2;
 const WINDOW_GROUP: u32 = 1;
@@ -102,39 +102,6 @@ fn in_medium(mut event: RawKvEvent, value: &str) -> RawKvEvent {
         _ => unreachable!(),
     }
     event
-}
-
-/// Whether the event became a checkpoint store, its hashes in order, and its
-/// tier; or why it was filtered.
-fn checkpoint_change(
-    normalizer: &mut ZmqEventNormalizer,
-    raw: RawKvEvent,
-    worker: WorkerWithDpRank,
-) -> Result<(bool, Vec<u64>, StorageTier), ZmqEventFilterReason> {
-    let raw = normalizer.preprocess_with_reason(raw, worker)?;
-    let event = normalizer
-        .normalize_preprocessed(raw, 1, worker)
-        .expect("converts");
-    assert_eq!(
-        event.placement.kv_cache_group,
-        Some(KvCacheGroupTag {
-            kind: KvCacheGroupKind::RecurrentCheckpoint,
-        })
-    );
-    let tier = event.placement.tier;
-    Ok(match event.event.data {
-        KvCacheEventData::Stored(data) => (
-            true,
-            data.blocks.iter().map(|block| block.block_hash.0).collect(),
-            tier,
-        ),
-        KvCacheEventData::Removed(data) => (
-            false,
-            data.block_hashes.iter().map(|hash| hash.0).collect(),
-            tier,
-        ),
-        KvCacheEventData::Cleared => panic!("a group event is never a clear"),
-    })
 }
 
 fn window_worker() -> (ZmqEventNormalizer, WorkerWithDpRank) {
