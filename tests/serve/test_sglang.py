@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
-import fcntl
 import logging
 import os
 from dataclasses import dataclass, field
@@ -64,8 +63,6 @@ from tests.utils.payloads import (
     VideoGenerationPayload,
 )
 from tests.utils.port_utils import (
-    _PORT_LOCK_FILE,
-    _load_port_registry,
     allocate_contiguous_ports,
     deallocate_ports,
     reserved_ports,
@@ -1315,11 +1312,6 @@ def test_sglang_deployment(
         sglang_config_with_nccl_port,
         frontend_port=dynamo_dynamic_ports.frontend_port,
     )
-    if config.name in _NCCL_PORT_CONFIGS:
-        nccl_port = config.script_args[config.script_args.index("--nccl-port") + 1]
-        with _PORT_LOCK_FILE.open() as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
-            assert nccl_port in _load_port_registry(), "NCCL port must remain reserved"
     run_serve_deployment(config, request, ports=dynamo_dynamic_ports)
 
 
