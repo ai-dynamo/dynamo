@@ -1504,15 +1504,6 @@ impl ModelManager {
         requested_model: &str,
         supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
-        self.get_systemone_execution_selection_with_read_kwargs(requested_model, false, supports)
-    }
-
-    pub fn get_systemone_execution_selection_with_read_kwargs(
-        &self,
-        requested_model: &str,
-        requires_read_kwargs: bool,
-        supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
-    ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         let catalog = self.catalog.load();
         let canonical_model = catalog
             .aliases
@@ -1520,11 +1511,7 @@ impl ModelManager {
             .map(String::as_str)
             .unwrap_or(requested_model);
         if let Some(model) = catalog.models.get(canonical_model) {
-            return if requires_read_kwargs {
-                model.get_systemone_execution_selection_with_read_kwargs(true, supports)
-            } else {
-                model.get_systemone_execution_selection(supports)
-            };
+            return model.get_systemone_execution_selection(supports);
         }
 
         Err(SystemOneSelectionError::NotFound)

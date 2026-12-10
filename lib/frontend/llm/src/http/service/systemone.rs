@@ -275,11 +275,8 @@ async fn handle_request(
     };
     let selection = match state
         .manager()
-        .get_systemone_execution_selection_with_read_kwargs(
-            &request.model,
-            !read_kwargs.is_empty(),
-            supports,
-        ) {
+        .get_systemone_execution_selection(&request.model, supports)
+    {
         Ok(selection) => selection,
         Err(SystemOneSelectionError::NotFound) => {
             return error(dialect, StatusCode::NOT_FOUND, "model is not registered");
@@ -305,10 +302,11 @@ async fn handle_request(
         return decision_error(cause);
     }
 
-    if !read_kwargs.is_empty() && !selection.card.supports_decision_read_kwargs() {
+    if !read_kwargs.is_empty() && matches!(&selection.engine, DecisionEngine::DynamoFrontend { .. })
+    {
         return decision_error(DecisionError::unsupported(
             dialect,
-            "selected decision profile does not support read_kwargs",
+            "read_kwargs requires worker-owned decision execution",
         ));
     }
 

@@ -1415,15 +1415,6 @@ impl ModelDeploymentCard {
         self.decision_profile().is_some()
     }
 
-    pub fn supports_decision_read_kwargs(&self) -> bool {
-        self.runtime_config
-            .runtime_flag_enabled(crate::decision::DECISION_READ_KWARGS)
-            && matches!(
-                self.decision_profile(),
-                Some((crate::decision::DecisionExecution::WorkerCanonicalV1, _))
-            )
-    }
-
     pub fn decision_profile(
         &self,
     ) -> Option<(
@@ -1649,14 +1640,6 @@ impl ModelDeploymentCard {
                         .ok().and_then(|caps| serde_json::to_value(caps).ok())
                         .unwrap_or_else(|| value.clone());
                     append_contract_checksum(&mut bytes_to_hash, crate::decision::DECISION_WORKER_V1, &normalized);
-                }
-
-                if self.runtime_config.runtime_flag_enabled(crate::decision::DECISION_READ_KWARGS) {
-                    append_contract_checksum(
-                        &mut bytes_to_hash,
-                        crate::decision::DECISION_READ_KWARGS,
-                        &serde_json::Value::Bool(true),
-                    );
                 }
 
                 // Opaque JSON cannot be dispatched to older workers that ignore it.
@@ -4845,24 +4828,6 @@ mod worker_type_tests {
             ));
         }
         let object = card(descriptor.clone());
-        assert!(!object.supports_decision_read_kwargs());
-        let mut explicit_default = card(descriptor.clone());
-        explicit_default.runtime_config.runtime_data.insert(
-            crate::decision::DECISION_READ_KWARGS.into(),
-            serde_json::json!(false),
-        );
-        assert_eq!(object.mdcsum(), explicit_default.mdcsum());
-        let mut options_card = card(descriptor.clone());
-        options_card.runtime_config.runtime_data.insert(
-            crate::decision::DECISION_READ_KWARGS.into(),
-            serde_json::json!(true),
-        );
-        assert!(options_card.supports_decision_read_kwargs());
-        assert_ne!(object.mdcsum(), options_card.mdcsum());
-        assert_eq!(
-            object.runtime_config.runtime_data[DECISION_WORKER_V1],
-            options_card.runtime_config.runtime_data[DECISION_WORKER_V1],
-        );
         let string = card(serde_json::json!(
             serde_json::to_string(&descriptor).unwrap()
         ));

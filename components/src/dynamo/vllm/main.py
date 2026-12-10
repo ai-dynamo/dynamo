@@ -31,11 +31,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
-from dynamo.common.decision import (
-    DECISION_READ_KWARGS,
-    DECISION_WORKER_V1,
-    DecisionWorkerCapabilities,
-)
+from dynamo.common.decision import DECISION_WORKER_V1, DecisionWorkerCapabilities
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
@@ -1116,11 +1112,9 @@ async def register_vllm_model(
             raise ValueError(
                 "canonical decisions require an aggregated worker without peers"
             )
-        capabilities = worker_decision_capabilities.copy()
-        if capabilities.pop("supports_read_kwargs", False):
-            # Keep the versioned descriptor readable by older frontends.
-            runtime_config.set_engine_specific(DECISION_READ_KWARGS, json.dumps(True))
-        runtime_config.set_engine_specific(DECISION_WORKER_V1, json.dumps(capabilities))
+        runtime_config.set_engine_specific(
+            DECISION_WORKER_V1, json.dumps(worker_decision_capabilities)
+        )
     else:
         publish_vllm_decision_capability(
             runtime_config,
