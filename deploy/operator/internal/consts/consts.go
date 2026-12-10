@@ -276,6 +276,7 @@ const (
 	MainContainerName            = "main"
 	RuntimeContainerName         = "runtime"
 	FrontendSidecarContainerName = "sidecar-frontend"
+	ProfilerContainerName        = "profiler"
 
 	RestartAnnotation = "nvidia.com/restartAt"
 

@@ -31,7 +31,8 @@
 //     v1beta1 Overrides.ProfilingJob pod fields.
 //   - v1alpha1-only spec fields are saved sparsely in annDGDRSpec.
 //   - v1beta1-only spec fields such as Hardware, Workload Concurrency/RequestRate,
-//     SLA E2ELatency, Overrides.DGD, Overrides.TrustRemoteCode, hub-only
+//     SLA E2ELatency, Overrides.DGD, Overrides.TrustRemoteCode,
+//     Overrides.OmitHuggingFaceTokenSecretRefs, hub-only
 //     ProfilingJob leaves, disabled Mocker, KVRouter, and SearchStrategy are
 //     saved sparsely in annDGDRSpec.
 //
@@ -817,6 +818,7 @@ func saveDGDRHubOnlyOverrides(src *v1beta1.OverridesSpec, save *v1beta1.DynamoGr
 		overrides.DGD = src.DGD.DeepCopy()
 	}
 	overrides.TrustRemoteCode = src.TrustRemoteCode
+	overrides.OmitHuggingFaceTokenSecretRefs = src.OmitHuggingFaceTokenSecretRefs
 	if profilingJob := dgdrHubOnlyProfilingJob(src.ProfilingJob); profilingJob != nil {
 		overrides.ProfilingJob = profilingJob
 	}
@@ -836,6 +838,7 @@ func restoreDGDRHubOnlyOverrides(restored *v1beta1.OverridesSpec, dst *v1beta1.D
 		dst.Overrides.DGD = restored.DGD.DeepCopy()
 	}
 	dst.Overrides.TrustRemoteCode = restored.TrustRemoteCode
+	dst.Overrides.OmitHuggingFaceTokenSecretRefs = restored.OmitHuggingFaceTokenSecretRefs
 	if restored.ProfilingJob != nil {
 		if dst.Overrides.ProfilingJob == nil {
 			dst.Overrides.ProfilingJob = restored.ProfilingJob.DeepCopy()

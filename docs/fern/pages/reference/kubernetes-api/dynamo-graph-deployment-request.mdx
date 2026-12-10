@@ -534,6 +534,9 @@ service.
 
     <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/runtime#RawExtension" target="_blank">runtime.RawExtension</a>
   </ParamField>
+  <ParamField path="omitHuggingFaceTokenSecretRefs" type="boolean" default="false">
+    Set to `true` when the model needs no Hugging Face credentials. The profiling Job and every generated DGD omit every `hf-token-secret` reference entirely, after overrides are applied, so their pods start without the Secret. Only use a profiler image that supports this option. When `false` or omitted, both keep referencing the Secret as required and their pods block until it exists. This field can only be set at creation: once the request enters the `Profiling` phase its spec is immutable, so changing the field requires deleting and recreating the DGDR.
+  </ParamField>
 </Indent>
 
 ## Planner

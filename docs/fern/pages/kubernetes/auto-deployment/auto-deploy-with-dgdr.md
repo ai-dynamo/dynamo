@@ -24,7 +24,7 @@ Before authoring a DGDR, make sure you have:
 - A Kubernetes cluster with the **Dynamo Platform installed**, including the operator and profiler. See the [Installation Guide](../installation/install-dynamo.md).
 - `kubectl` access to that cluster and a target namespace.
 - GPU nodes the operator can discover (via DCGM or node labels). The operator auto-detects SKU, VRAM, and GPU count; you can override any of these (see [Step 4](#set-hardware-and-handle-large-or-multinode-models)).
-- A **HuggingFace token secret** named `hf-token-secret` in the namespace for gated or rate-limited models — both the profiling job and the deployed pods use it.
+- A **HuggingFace token secret** named `hf-token-secret` in the namespace — only when the model needs a token to download (gated or private repositories, or anonymous downloads hitting rate limits); both the profiling job and the deployed pods use it. For models that download anonymously, skip the Secret by setting `spec.overrides.omitHuggingFaceTokenSecretRefs: true` instead (see [Step 1](#submit-a-minimal-dgdr)).
 - New to Dynamo on Kubernetes? Run one model end to end with the [Kubernetes Quickstart](../getting-started/quickstart.mdx) first.
 
 For SLA-driven autoscaling, also install [Prometheus](../installation/install-dynamo.md#kube-prometheus-stack) before creating the DGDR (see [Step 6](#enable-the-planner-for-runtime-autoscaling)).
@@ -66,7 +66,14 @@ metadata:
   name: qwen-small
 spec:
   model: Qwen/Qwen3-0.6B
+  overrides:
+    omitHuggingFaceTokenSecretRefs: true   # public model: no hf-token-secret needed
 ```
+
+`Qwen3-0.6B` is a public model, so the example opts out of the Hugging Face token Secret: the profiling job and the generated DGD omit every `hf-token-secret` reference, and their pods start without waiting for the Secret. When the field is omitted or `false`, both keep referencing the Secret as required and their pods block until it exists — that default is unchanged from earlier releases. Only enable the opt-in with a profiler image that supports it.
+
+> [!NOTE]
+> A DGDR's spec is immutable once it enters the `Profiling` phase. To change this field on a request that is already stuck in `Profiling` (for example, one submitted without the Secret), delete and recreate the DGDR.
 
 Apply it and watch the request progress through its phases:
 
@@ -200,6 +207,8 @@ kubectl create secret generic hf-token-secret \
   --from-literal=HF_TOKEN=<your-token> \
   -n <namespace>
 ```
+
+Models that download anonymously do not need this Secret — set `spec.overrides.omitHuggingFaceTokenSecretRefs: true` instead (see [Step 1](#submit-a-minimal-dgdr)).
 
 </Step>
 

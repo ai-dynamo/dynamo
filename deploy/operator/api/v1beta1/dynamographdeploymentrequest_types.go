@@ -331,6 +331,15 @@ type OverridesSpec struct {
 	// +kubebuilder:default=false
 	TrustRemoteCode bool `json:"trustRemoteCode,omitempty"`
 
+	// OmitHuggingFaceTokenSecretRefs removes every reference to the hf-token-secret
+	// Secret from the generated profiling Job and DynamoGraphDeployment after
+	// overrides are applied. Set this for public models that need no Hugging Face
+	// credentials. When false or omitted, both keep referencing the Secret as
+	// required and their pods block until it exists.
+	// +optional
+	// +kubebuilder:default=false
+	OmitHuggingFaceTokenSecretRefs bool `json:"omitHuggingFaceTokenSecretRefs,omitempty"`
+
 	// DGD provides a partial, versioned DynamoGraphDeployment override for the
 	// profiler-generated deployment. Set apiVersion to nvidia.com/v1alpha1 or
 	// nvidia.com/v1beta1 and kind to DynamoGraphDeployment.

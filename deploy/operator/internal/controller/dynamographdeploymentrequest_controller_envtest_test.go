@@ -53,6 +53,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+var (
+	hfTokenSecretRef = corev1.LocalObjectReference{Name: "hf-token-secret"}
+	keepConfigRef    = corev1.LocalObjectReference{Name: "keep-config"}
+)
+
 // writeFaultClient injects a one-shot DGDR apply conflict.
 type writeFaultClient struct {
 	client.Client
@@ -568,6 +573,15 @@ var _ = Describe("DynamoGraphDeploymentRequest Controller", func() {
 			Expect(profilerEnvNames).ShouldNot(HaveKey(EnvDGDOverrideToolPath))
 			Expect(job.Spec.Template.Spec.InitContainers).Should(BeEmpty())
 
+			profilerContainer := job.Spec.Template.Spec.Containers[0]
+			hfTokenEnv := findEnv(profilerContainer.Env, "HUGGING_FACE_HUB_TOKEN")
+			Expect(hfTokenEnv).ShouldNot(BeNil())
+			Expect(hfTokenEnv.ValueFrom).ShouldNot(BeNil())
+			Expect(hfTokenEnv.ValueFrom.SecretKeyRef).ShouldNot(BeNil())
+			Expect(hfTokenEnv.ValueFrom.SecretKeyRef.Name).Should(Equal("hf-token-secret"))
+			Expect(hfTokenEnv.ValueFrom.SecretKeyRef.Key).Should(Equal("HF_TOKEN"))
+			Expect(hfTokenEnv.ValueFrom.SecretKeyRef.Optional).Should(BeNil())
+
 			// Verify both alpha-only profiling fields were restored from the
 			// structural payload and used by the controller.
 			Expect(job.Spec.Template.Spec.Volumes).Should(ContainElement(
@@ -593,6 +607,236 @@ var _ = Describe("DynamoGraphDeploymentRequest Controller", func() {
 			))
 
 			// Clean up job
+			_ = k8sClient.Delete(ctx, job)
+		})
+
+		It("Should omit the Hugging Face token env for unauthenticated requests", func() {
+			ctx := context.Background()
+			dgdrName := "test-dgdr-unauthenticated"
+			namespace := envtestNamespace
+
+			dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
+				Name:      dgdrName,
+				Namespace: namespace,
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
+					Model:   "test-model",
+					Backend: "vllm",
+					Image:   "test-profiler:1.1.0",
+					Overrides: &nvidiacomv1beta1.OverridesSpec{
+						OmitHuggingFaceTokenSecretRefs: true,
+					},
+					Hardware: &nvidiacomv1beta1.HardwareSpec{
+						NumGPUsPerNode: ptr.To[int32](8),
+						GPUSKU:         nvidiacomv1beta1.GPUSKUTypeH100SXM,
+						VRAMMB:         new(81920.0),
+						TotalGPUs:      ptr.To[int32](128),
+					},
+					SLA: &nvidiacomv1beta1.SLASpec{
+						TTFT: new(100.0),
+						ITL:  new(1500.0),
+					},
+				},
+			}
+
+			Expect(k8sClient.Create(ctx, dgdr)).Should(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, dgdr) }()
+
+			// Reconcile twice: validation, then Pending -> Profiling
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				Name: dgdrName, Namespace: namespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{
+				Name: dgdrName, Namespace: namespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			// The profiling job must start without any hf-token-secret
+			// reference so the pod does not wait for a Secret that will
+			// never be needed.
+			Eventually(func() bool {
+				jobName := getProfilingJobName(dgdr)
+				job := &batchv1.Job{}
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, job)
+				return err == nil
+			}, timeout, interval).Should(BeTrue())
+
+			jobName := getProfilingJobName(dgdr)
+			job := &batchv1.Job{}
+			_ = k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, job)
+			profiler := findContainer(job.Spec.Template.Spec.Containers, ContainerNameProfiler)
+			Expect(profiler).ShouldNot(BeNil())
+			Expect(findEnv(profiler.Env, "HUGGING_FACE_HUB_TOKEN")).Should(BeNil())
+			// DGDR metadata env vars are still present for ownerReferences.
+			Expect(findEnv(profiler.Env, "DGDR_NAME")).Should(Equal(
+				&corev1.EnvVar{Name: "DGDR_NAME", Value: dgdrName},
+			))
+
+			_ = k8sClient.Delete(ctx, job)
+		})
+
+		It("Should strip hf-token-secret references reintroduced by the profiling job override", func() {
+			ctx := context.Background()
+			dgdrName := "test-dgdr-override-reintroduces-token"
+			namespace := envtestNamespace
+
+			dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
+				Name:      dgdrName,
+				Namespace: namespace,
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
+					Model:   "test-model",
+					Backend: "vllm",
+					Image:   "test-profiler:1.1.0",
+					Overrides: &nvidiacomv1beta1.OverridesSpec{
+						OmitHuggingFaceTokenSecretRefs: true,
+						ProfilingJob: &batchv1.JobSpec{
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									InitContainers: []corev1.Container{
+										{
+											Name:  "model-init",
+											Image: "busybox:latest",
+											EnvFrom: []corev1.EnvFromSource{
+												{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: hfTokenSecretRef}},
+											},
+										},
+									},
+									Containers: []corev1.Container{
+										{
+											Name: ContainerNameProfiler,
+											EnvFrom: []corev1.EnvFromSource{
+												{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: hfTokenSecretRef}},
+												{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: keepConfigRef}},
+											},
+											Env: []corev1.EnvVar{
+												{
+													Name: "HF_TOKEN",
+													ValueFrom: &corev1.EnvVarSource{
+														SecretKeyRef: &corev1.SecretKeySelector{
+															LocalObjectReference: hfTokenSecretRef,
+															Key:                  "HF_TOKEN",
+														},
+													},
+												},
+												{Name: "KEEP_ME", Value: "1"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					Hardware: &nvidiacomv1beta1.HardwareSpec{
+						NumGPUsPerNode: ptr.To[int32](8),
+						GPUSKU:         nvidiacomv1beta1.GPUSKUTypeH100SXM,
+						VRAMMB:         new(81920.0),
+						TotalGPUs:      ptr.To[int32](128),
+					},
+					SLA: &nvidiacomv1beta1.SLASpec{
+						TTFT: new(100.0),
+						ITL:  new(1500.0),
+					},
+				},
+			}
+
+			Expect(k8sClient.Create(ctx, dgdr)).Should(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, dgdr) }()
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				Name: dgdrName, Namespace: namespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{
+				Name: dgdrName, Namespace: namespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			jobName := getProfilingJobName(dgdr)
+			job := &batchv1.Job{}
+			Eventually(func() bool {
+				return k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, job) == nil
+			}, timeout, interval).Should(BeTrue())
+
+			profiler := findContainer(job.Spec.Template.Spec.Containers, ContainerNameProfiler)
+			Expect(profiler).ShouldNot(BeNil())
+			Expect(profiler.EnvFrom).Should(Equal([]corev1.EnvFromSource{
+				{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: keepConfigRef}},
+			}))
+			Expect(findEnv(profiler.Env, "HF_TOKEN")).Should(BeNil())
+			Expect(findEnv(profiler.Env, "KEEP_ME")).Should(Equal(&corev1.EnvVar{Name: "KEEP_ME", Value: "1"}))
+
+			initContainer := findContainer(job.Spec.Template.Spec.InitContainers, "model-init")
+			Expect(initContainer).ShouldNot(BeNil())
+			Expect(initContainer.EnvFrom).Should(BeEmpty())
+
+			_ = k8sClient.Delete(ctx, job)
+		})
+
+		It("Should keep profiling job override references when the credential opt-in is absent", func() {
+			ctx := context.Background()
+			dgdrName := "test-dgdr-override-keeps-token"
+			namespace := envtestNamespace
+
+			dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
+				Name:      dgdrName,
+				Namespace: namespace,
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
+					Model:   "test-model",
+					Backend: "vllm",
+					Image:   "test-profiler:1.1.0",
+					Overrides: &nvidiacomv1beta1.OverridesSpec{
+						ProfilingJob: &batchv1.JobSpec{
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									Containers: []corev1.Container{
+										{
+											Name: ContainerNameProfiler,
+											EnvFrom: []corev1.EnvFromSource{
+												{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: hfTokenSecretRef}},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					Hardware: &nvidiacomv1beta1.HardwareSpec{
+						NumGPUsPerNode: ptr.To[int32](8),
+						GPUSKU:         nvidiacomv1beta1.GPUSKUTypeH100SXM,
+						VRAMMB:         new(81920.0),
+						TotalGPUs:      ptr.To[int32](128),
+					},
+					SLA: &nvidiacomv1beta1.SLASpec{
+						TTFT: new(100.0),
+						ITL:  new(1500.0),
+					},
+				},
+			}
+
+			Expect(k8sClient.Create(ctx, dgdr)).Should(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, dgdr) }()
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				Name: dgdrName, Namespace: namespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{
+				Name: dgdrName, Namespace: namespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			jobName := getProfilingJobName(dgdr)
+			job := &batchv1.Job{}
+			Eventually(func() bool {
+				return k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, job) == nil
+			}, timeout, interval).Should(BeTrue())
+
+			profiler := findContainer(job.Spec.Template.Spec.Containers, ContainerNameProfiler)
+			Expect(profiler).ShouldNot(BeNil())
+			Expect(profiler.EnvFrom).Should(ContainElement(corev1.EnvFromSource{
+				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: hfTokenSecretRef},
+			}))
+
 			_ = k8sClient.Delete(ctx, job)
 		})
 
