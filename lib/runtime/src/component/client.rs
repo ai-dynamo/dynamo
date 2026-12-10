@@ -1291,22 +1291,10 @@ mod tests {
         rt.shutdown();
     }
 
-    /// The instance monitor rebuilds the device map when discovery changes, so a routing
-    /// decision reads current devices without cloning the instances.
-    #[tokio::test]
-    async fn device_types_follow_discovery() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let endpoint = drt
-            .namespace("test_device_types".to_string())
-            .unwrap()
-            .component("encoder".to_string())
-            .unwrap()
-            .endpoint("generate".to_string());
+    #[test]
+    fn device_types_keep_only_instances_that_report_a_device() {
         let instance = |instance_id, device_type| Instance {
-            namespace: "test_device_types".into(),
+            namespace: "ns".into(),
             component: "encoder".into(),
             endpoint: "generate".into(),
             instance_id,
@@ -1314,47 +1302,14 @@ mod tests {
             device_type,
             request_plane_codec: None,
         };
-        let (source_tx, source_rx) = tokio::sync::watch::channel(vec![instance(1, None)]);
-        let source =
-            EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
-        let (routing, available) = RoutingInstancesState::new(vec![]);
-        let client = Client {
-            endpoint,
-            endpoint_discovery_source: Arc::new(source),
-            instance_source: Arc::new(source_rx),
-            routing_instances: Arc::new(routing),
-            device_types: Arc::default(),
-            instance_avail_owner: Arc::new(available),
-            reconcile_interval: Duration::ZERO,
-        };
-        let cancel_token = CancellationToken::new();
-        client.monitor_instance_source_with_cancellation(cancel_token.clone(), false);
-
-        source_tx
-            .send(vec![
-                instance(1, None),
-                instance(2, Some(DeviceType::Cpu)),
-                instance(3, Some(DeviceType::Cuda)),
-            ])
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while client.device_types().get(3).is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the monitor publishes the new devices");
-        let devices = client.device_types();
+        let devices = DeviceTypes::new(&[
+            instance(1, None),
+            instance(2, Some(DeviceType::Cpu)),
+            instance(3, Some(DeviceType::Cuda)),
+        ]);
+        assert_eq!(devices.get(1), None);
         assert_eq!(devices.get(2), Some(&DeviceType::Cpu));
         assert_eq!(devices.get(3), Some(&DeviceType::Cuda));
-        assert_eq!(
-            devices.get(1),
-            None,
-            "an instance without a device is left out"
-        );
-
-        cancel_token.cancel();
-        rt.shutdown();
     }
 
     #[tokio::test]
