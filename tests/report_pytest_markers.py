@@ -292,6 +292,7 @@ STUB_MODULES = [
     "vllm.multimodal.image",
     "vllm.multimodal.inputs",
     "vllm.multimodal.media",
+    "vllm.multimodal.media.connector",
     "vllm.multimodal.media.image",
     "vllm.multimodal.parse",
     "vllm.multimodal.processing",

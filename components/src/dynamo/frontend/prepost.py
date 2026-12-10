@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
@@ -26,6 +27,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
 from vllm.renderers import ChatParams
@@ -75,10 +77,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@lru_cache(maxsize=1)
-def _chat_params_support_parallel_tool_calls() -> bool:
-    """vLLM 0.34.0 predates the parallel tool-call field on ChatParams."""
-    return any(field.name == "parallel_tool_calls" for field in fields(ChatParams))
+# vLLM 0.34.0 predates ChatParams.parallel_tool_calls. Remove at the vLLM 0.35 bump.
+_CHAT_PARAMS_SUPPORT_PARALLEL_TOOL_CALLS = (
+    "parallel_tool_calls" in inspect.signature(ChatParams).parameters
+)
 
 
 class _Renderer(Protocol):
@@ -1022,7 +1024,7 @@ def _prepare_request(
     )
     parallel_tool_options = (
         {"parallel_tool_calls": request_for_sampling.parallel_tool_calls is not False}
-        if _chat_params_support_parallel_tool_calls()
+        if _CHAT_PARAMS_SUPPORT_PARALLEL_TOOL_CALLS
         else {}
     )
     chat_params = ChatParams(
@@ -1038,7 +1040,9 @@ def _prepare_request(
             "tokenize": tokenize_in_template,
         },
         response_format=render_response_format,
-        media_io_kwargs=request_for_sampling.media_io_kwargs,
+        media_io_kwargs=merge_media_io_kwargs(
+            None, request_for_sampling.media_io_kwargs
+        ),
         mm_processor_kwargs=request_for_sampling.mm_processor_kwargs,
         tool_choice=(
             request_for_sampling.tool_choice if request_for_sampling.tools else None

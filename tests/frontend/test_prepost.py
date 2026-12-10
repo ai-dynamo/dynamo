@@ -2221,14 +2221,15 @@ def test_prepare_request_forwards_renderer_options(tokenizer):
             "tools": [{"type": "function", "function": {"name": "get_weather"}}],
             "tool_choice": "required",
             "parallel_tool_calls": False,
-            "media_io_kwargs": {"image": {"timeout": 7}},
+            "media_io_kwargs": {"video": {"device": "cuda", "num_frames": 8}},
             "mm_processor_kwargs": {"max_pixels": 4096},
         }
     )
     _, _, _, _, params = _prepare_request(
         request, tokenizer=tokenizer, tool_parser_class=None
     )
-    assert params.media_io_kwargs == {"image": {"timeout": 7}}
+    # vLLM's merge drops the video options it only accepts at startup.
+    assert params.media_io_kwargs == {"video": {"num_frames": 8}}
     assert params.mm_processor_kwargs == {"max_pixels": 4096}
     assert params.tool_choice == "required"
     if "parallel_tool_calls" in type(params).__dataclass_fields__:
