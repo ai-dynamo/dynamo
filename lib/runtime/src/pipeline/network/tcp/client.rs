@@ -28,10 +28,8 @@ use crate::pipeline::network::{
 };
 use anyhow::{Context, Result, anyhow as error}; // Import SinkExt to use the `send` method
 
-#[allow(dead_code)]
-pub struct TcpClient {
-    worker_id: String,
-}
+#[derive(Default)]
+pub struct TcpClient {}
 
 fn record_upstream_cancellation(context: &dyn AsyncEngineContext, signal: &'static str) {
     tracing::info!(
@@ -45,17 +43,9 @@ fn record_upstream_cancellation(context: &dyn AsyncEngineContext, signal: &'stat
     );
 }
 
-impl Default for TcpClient {
-    fn default() -> Self {
-        TcpClient {
-            worker_id: uuid::Uuid::new_v4().to_string(),
-        }
-    }
-}
-
 impl TcpClient {
-    pub fn new(worker_id: String) -> Self {
-        TcpClient { worker_id }
+    pub fn new(_worker_id: String) -> Self {
+        TcpClient {}
     }
 
     async fn connect(address: &str) -> std::io::Result<TcpStream> {

@@ -48,6 +48,20 @@ def test_report_check_reproduces_saved_bytes_and_rejects_modified_output(tmp_pat
         check_report(report, tmp_path)
 
 
+def test_the_browser_receipt_is_of_the_saved_pages():
+    receipt = json.loads((ROOT / "browser-validation.json").read_text())
+    assert receipt["exceptions"] == []
+    saved = {path.name for path in ROOT.glob("*.html")} - {"leaderboard.html"}
+    assert {check["page"] for check in receipt["checks"]} == saved
+    for check in receipt["checks"]:
+        assert check["status"] == "passed", check["page"]
+        digest = hashlib.sha256((ROOT / check["page"]).read_bytes()).hexdigest()
+        assert check["sha256"] == digest, (
+            f"{check['page']} was built after the browser check: "
+            "run check_browser.mjs again and commit browser-validation.json"
+        )
+
+
 def row(value, status="completed"):
     return {
         "status": status,

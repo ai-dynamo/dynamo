@@ -17,7 +17,6 @@ pub mod tcp;
 mod tombstones;
 pub mod velo_response;
 
-use crate::SystemHealth;
 use crate::error::{DynamoError, ErrorType};
 use crate::traits::DistributedRuntimeProvider;
 use std::sync::{Arc, OnceLock};
@@ -29,19 +28,17 @@ use codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType};
 use derive_builder::Builder;
 use futures::StreamExt;
 // io::Cursor, TryStreamExt
-use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider, ResponseStream};
+use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    AsyncTransportEngine, Context, Data, Error, ManyIn, ManyOut, PipelineError, PipelineIO,
-    SegmentSource, ServiceBackend, ServiceEngine, SingleIn, Source, context,
+    AsyncTransportEngine, Context, Data, Error, ManyOut, PipelineError, PipelineIO, SegmentSource,
+    ServiceEngine, SingleIn, context,
 };
 use crate::metrics::MetricsHierarchy;
-use crate::metrics::prometheus_names::work_handler;
 use crate::protocols::maybe_error::MaybeError;
 use crate::telemetry::LifecycleOperationRole;
 use ingress::push_handler::WorkHandlerMetrics;
-use prometheus::{CounterVec, Histogram, IntCounter, IntCounterVec, IntGauge};
 
 /// Shared default maximum TCP message size across request-plane components.
 pub(crate) const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
@@ -76,7 +73,7 @@ impl ResponsePlaneMode {
         Ok(*RESPONSE_PLANE_MODE.get_or_init(|| {
             if Self::default_change_applies(value.as_deref(), &tls_settings) {
                 tracing::warn!(
-                    "The default response plane changes from tcp to velo in Dynamo v1.10. \
+                    "The default response plane changes from tcp to velo in Dynamo v2.0.0. \
                      {DYN_RESPONSE_PLANE} is unset, so this process uses tcp. To keep tcp, \
                      set {DYN_RESPONSE_PLANE}=tcp (or --response-plane tcp) on frontends and \
                      workers; to switch now, set it to velo on both."
@@ -86,7 +83,7 @@ impl ResponsePlaneMode {
         }))
     }
 
-    /// Whether this process uses the tcp default that becomes velo in v1.10.
+    /// Whether this process uses the tcp default that becomes velo in v2.0.0.
     /// Under TLS the new default falls back to tcp, so nothing changes there.
     fn default_change_applies(value: Option<&str>, tls_settings: &[&str]) -> bool {
         value.is_none() && tls_settings.is_empty()
@@ -1547,6 +1544,7 @@ where
             .map_err(|_| anyhow::anyhow!("Ingress engine already set"))
     }
 
+    #[cfg(all(test, feature = "integration"))]
     pub(crate) fn set_quic_response_client_pool(
         &self,
         pool: Arc<quic_response::QuicResponseClientPool>,
