@@ -99,7 +99,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 <ParamField path="NIXL_TELEMETRY_ENABLE" type="string" default="n">
   Enables [NIXL](https://github.com/ai-dynamo/nixl) telemetry. NIXL metrics track KV cache and embedding data transfers and are populated only during disaggregated serving or multimodal embedding transfers.
 
-  In vLLM model workers with the `ai-dynamo` wheel installed, the `dynamo_nixl_telemetry` plugin unsets a false `NIXL_TELEMETRY_ENABLE`, sets `NIXL_TELEMETRY_EXPORTER` to `NOP`, and unsets `NIXL_TELEMETRY_DIR`. NIXL collects transfer statistics in-process without exporting them. An unset or true enable value is left unchanged.
+  In vLLM model workers with the `ai-dynamo` wheel installed, the `dynamo_nixl_telemetry` plugin unsets a false `NIXL_TELEMETRY_ENABLE`, sets `NIXL_TELEMETRY_EXPORTER` to `NOP`, and unsets `NIXL_TELEMETRY_DIR`. NIXL collects transfer statistics in-process without exporting them. An unset or true enable value is left unchanged, but the plugin can change the exporter; see `NIXL_TELEMETRY_EXPORTER`.
 
   If you set `VLLM_PLUGINS`, include `dynamo_nixl_telemetry`. Without it, Ray model actors keep the inherited false value. With NIXL 1.4, this can cause disaggregated inference to fail after a KV transfer.
 
@@ -121,21 +121,29 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   In vLLM workers, the `dynamo_nixl_telemetry` plugin replaces this value with `NOP` when `NIXL_TELEMETRY_ENABLE` is false. See the `NIXL_TELEMETRY_ENABLE` entry above.
 
+  When `NIXL_TELEMETRY_ENABLE` is true or unset, the plugin replaces `prometheus` with `prometheus_mp`, NIXL's multi-process exporter (NIXL 1.5.0 or later). Each vLLM rank builds its own NIXL agent. With `prometheus`, every rank tries to bind `NIXL_TELEMETRY_PROMETHEUS_PORT`, and NIXL runs each rank that loses the bind without telemetry, so vLLM fails every KV transfer on that rank. With `prometheus_mp`, one rank binds the port and serves the metrics of every rank, and each series carries a `pid` label for the process that wrote it. The ranks share a directory; see `NIXL_TELEMETRY_MULTIPROC_DIR`. With an older NIXL, the plugin leaves `prometheus` unchanged.
+
   **Operator preset:** `prometheus` on worker, prefill, and decode pods.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_PROMETHEUS_PORT" type="integer" default="9090 (NIXL fallback)">
-  Port for NIXL's Prometheus exporter — a separate port from the Dynamo metrics port. Each NIXL agent binds its own exporter, so every agent needs a port of its own; two agents pointed at the same port leave the second exporter unable to bind.
+  Port for NIXL's Prometheus exporter — a separate port from the Dynamo metrics port. With the `prometheus` exporter, each NIXL agent binds its own exporter, so every agent needs a port of its own; two agents pointed at the same port leave the second exporter unable to bind. With `prometheus_mp`, the agents that share a `NIXL_TELEMETRY_MULTIPROC_DIR` share this port.
 
   Give each worker a non-overlapping value when workers share a network namespace. Because each value is the base of an eight-port range (see below), `19090` for the prefill worker leaves `19098` as the next free base for the decode worker.
 
-  Within a single worker, treat this as the **base** of a range rather than one port. SGLang runs one scheduler process per node-local GPU and each builds its own NIXL agent, so Dynamo gives node-local rank *i* the port `base + i` and the operator declares the whole range on the pod as `nixl`, `nixl-1`, … so Prometheus scrapes every rank. Leave room for as many consecutive ports as the pod has GPUs (up to 8).
+  Within a single worker, treat this as the **base** of a range rather than one port. SGLang runs one scheduler process per node-local GPU and each builds its own NIXL agent, so Dynamo gives node-local rank *i* the port `base + i` and the operator declares the whole range on the pod as `nixl`, `nixl-1`, … so Prometheus scrapes every rank. Leave room for as many consecutive ports as the pod has GPUs (up to 8). A vLLM worker uses this one port for all of its ranks, through `prometheus_mp` (see `NIXL_TELEMETRY_EXPORTER`).
 
   Optional: with the exporter selected, NIXL binds a listener whether or not this is set. `19090` is Dynamo's convention rather than a NIXL default, and with this variable unset the exporter falls back to its own built-in `9090` — which is the `DYN_SYSTEM_PORT` operator preset, so set it explicitly to keep the two apart. A malformed or out-of-range value is not a fallback. NIXL 1.3.2 logs the exporter creation failure and continues without an exporter; NIXL 1.4.0 raises an error during agent construction. Dynamo's own port validation rejects these values before worker startup, independently of that version-specific NIXL behavior. NIXL accepts `0` as an ephemeral port, but Dynamo rejects it because that port cannot be declared or configured as a scrape target.
 
   Set a literal port between 1 and 65535, in decimal or hexadecimal (for example, `0x4a92` for `19090`). When reserving SGLang Prometheus rank ports, the operator rejects a value taken from `valueFrom`: it cannot resolve that value to declare the range as container ports.
 
   **Operator preset:** `19090` on worker, prefill, and decode pods.
+</ParamField>
+
+<ParamField path="NIXL_TELEMETRY_MULTIPROC_DIR" type="string">
+  Directory where every process behind one `prometheus_mp` endpoint writes its NIXL metrics. All ranks of a worker must use the same directory, on a local filesystem rather than NFS.
+
+  In vLLM workers, when the `dynamo_nixl_telemetry` plugin selects `prometheus_mp` and this variable is unset, each process uses `nixl-telemetry-<uid>-<port>` in the system temporary directory. Ranks that do not inherit each other's environment, such as Ray actors, still arrive at the same directory. If that path exists but is not a private directory owned by the worker's user, the process uses a new private directory instead and logs a warning: its KV transfers still succeed, but its metrics may not be served.
 </ParamField>
 
 ## OpenTelemetry (traces and logs)
