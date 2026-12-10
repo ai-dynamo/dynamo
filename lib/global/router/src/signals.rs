@@ -34,9 +34,9 @@ pub struct LoadReport {
     /// How many requests the pool's workers can run at once, as they report
     /// it. `None` if any worker has not.
     pub max_concurrency: Option<u64>,
-    /// Uncached prompt tokens waiting for or undergoing prefill across the
-    /// pool, as reported by its schedulers. `None` when the Relay has no
-    /// complete scheduler view.
+    /// Uncached prompt tokens waiting for or undergoing prefill across every
+    /// model the pool serves, as reported by its schedulers. `None` when the
+    /// Relay has no complete scheduler view.
     pub active_prefill_tokens: Option<u64>,
     /// How often the Relay reports.
     pub window: Duration,
@@ -46,7 +46,7 @@ pub struct LoadReport {
 /// resource that can run out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoolOccupancy {
-    /// The fuller of the two.
+    /// The fuller of `slots` and `kv`.
     pub load: f64,
     /// Requests in flight over the requests the pool can run at once.
     pub slots: f64,
@@ -54,9 +54,9 @@ pub struct PoolOccupancy {
     /// running request holds now, over the pool's KV blocks. `None` until
     /// the Relay has a complete KV view of the pool.
     pub kv: Option<f64>,
-    /// Uncached prompt tokens waiting for or undergoing prefill across the
-    /// pool, from the selected Relay report. `None` when the Relay has no
-    /// complete scheduler view.
+    /// Uncached prompt tokens waiting for or undergoing prefill across every
+    /// model the pool serves, from the selected Relay report. `None` when the
+    /// Relay has no complete scheduler view.
     pub active_prefill_tokens: Option<u64>,
 }
 

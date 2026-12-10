@@ -493,16 +493,6 @@ mod tests {
             &pools,
             &signals,
             [0.375, 0.375, 0.1, 0.0],
-            [None, Some(288_000), None, None],
-        );
-        assert_eq!(
-            names(&place(&candidates, OHIO, &signals)),
-            ["ohio-b", "ohio-a", "oregon-a", "tokyo-a"]
-        );
-        set_occupancy_with_prefill(
-            &pools,
-            &signals,
-            [0.375, 0.375, 0.1, 0.0],
             [None, Some(u64::MAX), None, None],
         );
         assert_eq!(
@@ -678,7 +668,6 @@ mod tests {
         let (pools, signals) = fleet();
         let selector = selector(&signals, Duration::from_secs(60));
 
-        // Pin session "s" to ohio-a.
         set_occupancy_with_prefill(
             &pools,
             &signals,

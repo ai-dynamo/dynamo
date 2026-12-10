@@ -247,9 +247,11 @@ fn pool_kv(update: &KvPoolLoadUpdate) -> Option<(u64, u64)> {
 }
 
 /// The uncached prompt tokens waiting for or undergoing prefill across the
-/// pool's producers. `None` unless every producer reports a `Complete` load
-/// view with `active_prefill_tokens` set: non-`Complete` views are degraded or
-/// unavailable, and missing data is not zero backlog.
+/// pool's producers (pool-wide across every model the pool serves, unlike
+/// `in_flight` and `generating`, which are per model). `None` unless every
+/// producer reports a `Complete` load view with `active_prefill_tokens` set:
+/// non-`Complete` views are degraded or unavailable, and missing data is not
+/// zero backlog.
 fn pool_active_prefill_tokens(update: &ServingLoadUpdate) -> Option<u64> {
     if update.pools.is_empty() {
         return None;
