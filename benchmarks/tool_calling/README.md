@@ -62,6 +62,20 @@ Use controls supported by your deployment. This argument affects **Custom only**
 Append `--dry-run` to plan both suites without sending requests or starting Docker.
 For options, use `python3 benchmarks/tool_calling/utils/run_verification.py --help`.
 
+### Gemma E4B example
+
+For the model and thinking controls used in our live H100 check, the equivalent
+command is below. Replace the endpoint and deployment revisions with your own.
+
+```bash
+python3 benchmarks/tool_calling/utils/run_verification.py \
+  --base-url http://127.0.0.1:18373/v1 \
+  --model google/gemma-4-E4B-it \
+  --runtime dynamo-vllm \
+  --deployment 'Dynamo 74ce9b3; gemma4 parsers; checkpoint 4ecc2ba; gemma4_tool.jinja' \
+  --request-contract-json '{"enabled":{"thinking":true},"disabled":{"thinking":false}}'
+```
+
 ### Model profiles
 
 Existing and new models use the same command. Selection follows the served model
