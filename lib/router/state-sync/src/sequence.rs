@@ -483,7 +483,7 @@ pub struct ReplicaIngress {
 }
 
 impl ReplicaIngress {
-    pub async fn start(self) {
+    pub async fn start(self) -> Result<()> {
         match self.inner {
             ReplicaIngressInner::Legacy {
                 endpoint,
@@ -520,25 +520,20 @@ impl ReplicaIngress {
                         "active-sequence event ingress unavailable; continuing with response-side cleanup"
                     );
                 }
+                Ok(())
             }
             ReplicaIngressInner::V2 {
                 ingress,
                 cancellation_token,
-            } => match ingress.start().await {
-                Ok(Some(handle)) => {
+            } => {
+                if let Some(handle) = ingress.start().await? {
                     tokio::spawn(async move {
                         cancellation_token.cancelled().await;
                         drop(handle);
                     });
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "active-sequence v2 replica sync unavailable; continuing with response-side cleanup"
-                    );
-                }
-            },
+                Ok(())
+            }
         }
     }
 }
@@ -586,13 +581,13 @@ enum BusReplicaKind {
 
 /// Guard owning the [`crate::replica_bus::EventPlaneSubjectBus`] and typed
 /// handle started by [`BusReplicaIngress::start`].
-pub struct BusReplicaHandle {
+struct BusReplicaHandle {
     bus: crate::replica_bus::EventPlaneSubjectBus,
     handle: BusReplicaKind,
 }
 
 impl BusReplicaHandle {
-    pub fn shutdown_now(&self) {
+    fn shutdown_now(&self) {
         match &self.handle {
             BusReplicaKind::Batch(h) => h.shutdown_now(),
             BusReplicaKind::Singleton(h) => h.shutdown_now(),
@@ -611,7 +606,7 @@ impl Drop for BusReplicaHandle {
 /// [`ReplicaIngress::start`]: callers wire all downstream consumers before
 /// starting transport delivery, and receive-only startup errors warn and
 /// continue with response-side cleanup.
-pub struct BusReplicaIngress {
+struct BusReplicaIngress {
     endpoint: Endpoint,
     publishes_outbound: bool,
     outbound_rx: Option<mpsc::Receiver<ActiveSequenceEvent>>,
@@ -620,7 +615,7 @@ pub struct BusReplicaIngress {
 }
 
 impl BusReplicaIngress {
-    pub async fn start(self) -> Result<Option<BusReplicaHandle>> {
+    async fn start(self) -> Result<Option<BusReplicaHandle>> {
         let transport_kind = self.endpoint.drt().default_event_transport_kind();
         let direct = direct_zmq::DirectZmqSequenceConfig::from_env();
         let use_direct = direct.should_use_direct(transport_kind);
@@ -695,6 +690,7 @@ impl BusReplicaIngress {
         };
 
         let forward_tx = self.inbound_tx;
+        let dropped_non_direct = std::sync::atomic::AtomicU64::new(0);
         let handle = match active_sequence_event_wire_format(transport_kind) {
             ActiveSequenceEventWireFormat::Batch => {
                 let policy = dynamo_state_sync_core::BatchPolicy::new(
@@ -725,10 +721,20 @@ impl BusReplicaIngress {
                                 return;
                             }
                             for item in batch.events {
-                                if forward_tx.try_send(item).is_err()
-                                    && let Some(m) = &metrics
-                                {
-                                    m.record_dropped_event();
+                                if forward_tx.try_send(item).is_err() {
+                                    if let Some(m) = &metrics {
+                                        m.record_dropped_event();
+                                    } else {
+                                        let total = dropped_non_direct
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                            + 1;
+                                        if total.is_power_of_two() {
+                                            tracing::warn!(
+                                                dropped_total = total,
+                                                "active-sequence inbound channel full; dropping event"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -757,20 +763,22 @@ impl BusReplicaIngress {
                     policy,
                     self.outbound_rx,
                     |events, buf| dynamo_state_sync_core::encode_msgpack_into(buf, &events[0]),
-                    move |event| match event {
-                        dynamo_state_sync_core::BatchedStateSyncEvent::Batch { batch, .. } => {
-                            if forward_tx.try_send(batch).is_err()
-                                && let Some(m) = &metrics
-                            {
-                                m.record_dropped_event();
+                    move |event| {
+                        if let dynamo_state_sync_core::BatchedStateSyncEvent::Batch {
+                            batch, ..
+                        } = event
+                            && forward_tx.try_send(batch).is_err()
+                        {
+                            let total = dropped_non_direct
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if total.is_power_of_two() {
+                                tracing::warn!(
+                                    dropped_total = total,
+                                    "active-sequence inbound channel full; dropping event"
+                                );
                             }
                         }
-                        dynamo_state_sync_core::BatchedStateSyncEvent::DecodeError { .. } => {
-                            if let Some(m) = &metrics {
-                                m.record_payload_decode_error();
-                            }
-                        }
-                        dynamo_state_sync_core::BatchedStateSyncEvent::SequenceGap { .. } => {}
                     },
                 )?;
                 BusReplicaKind::Singleton(h)
@@ -787,7 +795,7 @@ impl BusReplicaIngress {
 /// wire formats (ZMQ batch vs NATS singleton), two-phase deferred ingress
 /// startup, non-fatal receive-only startup, `DYN_ROUTER_ACTIVE_SEQUENCE_DIRECT_ZMQ`
 /// rollback, and direct-ZMQ `ActiveSequenceZmqIngressMetrics`.
-pub fn host_replica_channels_via_bus(
+fn host_replica_channels_via_bus(
     endpoint: &Endpoint,
     router_id: u64,
     publishes_outbound: bool,
@@ -1132,7 +1140,7 @@ mod tests {
         let (mut channels, ingress) =
             host_replica_channels(&endpoint, 99, false, cancel.child_token()).await?;
         assert!(channels.outbound.is_none());
-        ingress.start().await;
+        ingress.start().await?;
 
         let publisher = ActiveSequenceEventPublisher::for_endpoint(&endpoint, 16).await?;
         let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1178,7 +1186,7 @@ mod tests {
             .outbound
             .clone()
             .expect("publishing replica has an outbound sender");
-        ingress.start().await;
+        ingress.start().await?;
 
         let peer = ActiveSequenceEventPublisher::for_endpoint(&endpoint, 16).await?;
         let mut received = Vec::new();
@@ -1241,8 +1249,8 @@ mod tests {
             host_replica_channels(&endpoint_a, 1, false, cancel.child_token()).await?;
         let (mut channels_b, ingress_b) =
             host_replica_channels(&endpoint_b, 2, false, cancel.child_token()).await?;
-        ingress_a.start().await;
-        ingress_b.start().await;
+        ingress_a.start().await?;
+        ingress_b.start().await?;
 
         // Publish on both planes until each ingress has received something, so
         // B's silence about A cannot be blamed on B's subscription not being up.
@@ -1313,7 +1321,7 @@ mod tests {
 
                 let (mut legacy_ch, legacy_ingress) =
                     host_replica_channels(&endpoint, 1, true, cancel.clone()).await?;
-                legacy_ingress.start().await;
+                legacy_ingress.start().await?;
                 let (mut bus_ch, bus_ingress) =
                     host_replica_channels_via_bus(&endpoint, 2, true, cancel.clone());
                 let bus_handle = bus_ingress.start().await?.expect("publishing bus started");
@@ -1401,7 +1409,9 @@ mod tests {
                 .await
                 .expect("legacy and receive-only channels should decode bus batches");
 
-                drop(bus_handle);
+                // Closing the outbound sender (EOF) must unregister only the publisher
+                // while keeping inbound delivery alive on the retained BusReplicaHandle.
+                drop(bus_ch.outbound.take());
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     while distributed.discovery().list(query.clone()).await?.len() != 1 {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1409,8 +1419,28 @@ mod tests {
                     Ok::<_, anyhow::Error>(())
                 })
                 .await
-                .expect("dropping bus_handle must unregister its EventPublisher from discovery")?;
+                .expect("closing outbound sender must release EventPublisher on EOF")?;
 
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let _ = legacy_out.try_send(add_event("after-eof"));
+                        if let Ok(Some(ev)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(25),
+                            bus_ch.inbound_rx.recv(),
+                        )
+                        .await
+                            && ev.request_id == "after-eof"
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect(
+                    "retained BusReplicaHandle should still receive peer events after outbound EOF",
+                );
+
+                drop(bus_handle);
                 drop(recv_only_handle);
                 cancel.cancel();
                 distributed.shutdown();
@@ -1472,8 +1502,8 @@ mod tests {
                 assert!(matches!(ingress_a.inner, ReplicaIngressInner::V2 { .. }));
                 assert!(matches!(ingress_b.inner, ReplicaIngressInner::V2 { .. }));
 
-                ingress_a.start().await;
-                ingress_b.start().await;
+                ingress_a.start().await?;
+                ingress_b.start().await?;
 
                 let out_a = ch_a.outbound.as_ref().unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {

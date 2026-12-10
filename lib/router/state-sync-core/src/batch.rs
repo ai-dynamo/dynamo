@@ -212,6 +212,7 @@ async fn run_batcher<T, E>(
     let mut cancelled = false;
     loop {
         let first = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 cancelled = true;
                 break;
@@ -241,6 +242,7 @@ async fn run_batcher<T, E>(
             Ok(()) => match &publisher {
                 BatchPublisher::Async(async_pub) => {
                     let send_result = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => {
                             cancelled = true;
                             break;
@@ -248,7 +250,11 @@ async fn run_batcher<T, E>(
                         res = async_pub.publish_bytes(&scratch) => res,
                     };
                     match send_result {
-                        Ok(()) | Err(ReplicaPublishError::Closed) => {}
+                        Ok(()) => {}
+                        Err(ReplicaPublishError::Closed) => {
+                            cancelled |= cancel.is_cancelled();
+                            break;
+                        }
                         Err(error) => {
                             dropped_batches += 1;
                             if dropped_batches.is_power_of_two() {
@@ -265,7 +271,11 @@ async fn run_batcher<T, E>(
                 BatchPublisher::Sync(sync_pub) => {
                     let payload = bytes::Bytes::copy_from_slice(&scratch);
                     match sync_pub.try_publish(payload) {
-                        Ok(()) | Err(ReplicaPublishError::Closed) => {}
+                        Ok(()) => {}
+                        Err(ReplicaPublishError::Closed) => {
+                            cancelled |= cancel.is_cancelled();
+                            break;
+                        }
                         Err(error) => {
                             dropped_batches += 1;
                             if dropped_batches.is_power_of_two() {
@@ -480,10 +490,6 @@ where
 
     pub fn topic(&self) -> &str {
         &self.inner.topic
-    }
-
-    pub fn outbound_sender(&self) -> Option<mpsc::Sender<T>> {
-        self.outbound_tx.clone()
     }
 
     pub fn try_enqueue(&self, item: T) -> Result<(), ReplicaPublishError> {
