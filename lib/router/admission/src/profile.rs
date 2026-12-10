@@ -206,6 +206,10 @@ impl PolicyProfile {
         &self.classes[self.default_class_index]
     }
 
+    /// The same classes with nothing that can hold a request: no busy thresholds
+    /// (`decode_busy_threshold_frac` included), no queue limits, no `slo_ttft_ms`, and no
+    /// controlled delay. Class names, weights and order are kept, so a request's class still
+    /// resolves.
     pub fn without_queueing(mut self) -> Self {
         for class in &mut self.classes {
             class.busy_thresholds = BusyThresholds::default();

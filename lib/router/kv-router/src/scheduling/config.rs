@@ -552,6 +552,11 @@ pub struct KvRouterConfig {
     /// Optional startup-only YAML configuration for policy-class queues and custom worker selection.
     pub router_policy_config: Option<String>,
 
+    /// Makes this router's policy-class queue a pass-through while keeping the class names
+    /// resolvable: see `PolicyProfile::without_queueing`. Set for a decode set, whose
+    /// requests the prefill hop has already admitted.
+    ///
+    /// This process-local value is not serialized into worker model cards.
     #[serde(skip)]
     pub disable_queueing: bool,
 
