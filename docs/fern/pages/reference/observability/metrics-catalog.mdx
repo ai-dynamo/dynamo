@@ -379,13 +379,13 @@ The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total`
 | `unlearned_group_idx` | The event names only a group index, and no earlier store gave that group's kind. |
 | `partial_block` | A store smaller than the KV block size from a worker that has already stored a full block: the partial tail vLLM publishes with `--prefix-match-unit`. |
 | `checkpoint_unchanged` | Expected. A recurrent group's store or removal that neither completed a recurrent-state checkpoint nor broke a complete one. With several recurrent groups, every checkpoint filters all but one group's event. |
-| `recurrent_placeholder` | A declared checkpoint group's store (recurrent or sliding-window) with no block size. The engine does not publish self-describing recurrent events, so the Router gets no checkpoint. |
+| `recurrent_placeholder` | A declared checkpoint group's store (recurrent or sliding-window) with no block size. The engine does not publish self-describing checkpoint events, so the Router gets no checkpoint. |
 | `recurrent_block_size` | A declared checkpoint group's store whose block size is not the worker's KV block size, so it names no checkpoint the Router can match. |
 | `recurrent_duplicate_hash` | A malformed store of a declared checkpoint group: it repeats a block hash or names its own parent. |
 | `sliding_window_unknown` | A declared sliding-window group's store that gives no window size when no earlier store did, or gives a window of zero. The Router cannot tell which blocks are resume points. |
 | `sliding_window_lower_tier` | A lower-tier event of a declared group, from a worker whose sliding-window group's window is known. Window checkpoints are joined in the device tier only. |
 
-The four recurrent values appear only on workers that declare checkpoint groups: [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models), sliding-window checkpoints, or both. The two sliding-window values appear only on workers that declare sliding-window groups (`DYN_VLLM_SWA_KV_EVENTS` or `DYN_SGLANG_SWA_KV_EVENTS`). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
+The four recurrent values appear only on workers that declare checkpoint groups: [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models), sliding-window checkpoints ([vLLM](../backends/vllm-configuration.mdx#sliding-window-checkpoints), [SGLang](../backends/sglang-configuration.mdx#sliding-window-checkpoints)), or both. The two sliding-window values appear only on workers that declare sliding-window groups (`DYN_VLLM_SWA_KV_EVENTS` or `DYN_SGLANG_SWA_KV_EVENTS`). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
 
 ### Engine State
 
