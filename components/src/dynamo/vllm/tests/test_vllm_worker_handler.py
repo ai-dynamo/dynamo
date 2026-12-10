@@ -944,6 +944,9 @@ async def test_engine_data_uses_effective_engine_prompt(
         assert metadata["prompt_token_ids"] == engine_ids
         assert metadata["completion_token_ids"] == [11, 12]
         assert metadata["completion_logprobs"] == pytest.approx([-0.1, -0.2])
+        # The nvext opt-in alone must not emit the return_token_ids key: the two
+        # are independent in both directions.
+        assert "engine_prompt_token_ids" not in metadata
     else:
         assert "engine_data" not in chunks[-1]
 
@@ -962,6 +965,10 @@ async def test_return_prompt_token_ids_emits_engine_only_key(also_wants_engine_d
     use ``engine_data.prompt_token_ids`` for that, because that key is also
     filled from the request's unexpanded prompt, so the two must not be
     conflated: asking for one must never emit the other.
+
+    The two also ride different chunks. The nvext payload keeps its finish-chunk
+    placement; this key rides the first chunk, because a response the frontend
+    ends itself has no finish chunk to read.
     """
     input_ids = [1, 99, 2]
     engine_ids = [1, 99, 99, 99, 2]
@@ -1013,16 +1020,17 @@ async def test_return_prompt_token_ids_emits_engine_only_key(also_wants_engine_d
             request, MagicMock(), "req-engine-exact"
         )
     ]
-    # Never on an intermediate chunk, as with every other engine_data payload.
-    assert "engine_data" not in chunks[0]
-    metadata = chunks[-1]["engine_data"]
-    assert metadata["engine_prompt_token_ids"] == engine_ids
+    # On the FIRST chunk: the frontend may end a choice on a stop string vLLM
+    # never saw, and then no chunk of ours carries a finish_reason at all.
+    assert chunks[0]["engine_data"]["engine_prompt_token_ids"] == engine_ids
+    assert "engine_prompt_token_ids" not in chunks[-1].get(
+        "engine_data", {}
+    ), "once per request, not once per chunk"
 
-    # The nvext key rides the nvext opt-in and nothing else.
     if also_wants_engine_data:
-        assert metadata["prompt_token_ids"] == engine_ids
+        assert chunks[-1]["engine_data"]["prompt_token_ids"] == engine_ids
     else:
-        assert "prompt_token_ids" not in metadata
+        assert "prompt_token_ids" not in chunks[-1].get("engine_data", {})
 
 
 @pytest.mark.asyncio

@@ -3504,6 +3504,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             # the final chunk instead of reading res.prompt_logprobs there.
             prompt_logprobs_payload: Optional[list] = None
             engine_prompt_token_ids: Optional[list[int]] = None
+            engine_prompt_token_ids_sent = False
             async for res in gen:
                 # res is vllm's RequestOutput
                 if nvtx_stages.first_output_pending:
@@ -3600,6 +3601,25 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     if top_logprobs is not None:
                         out["top_logprobs"] = top_logprobs
 
+                    # Rides the FIRST chunk, not the finish chunk, for two
+                    # reasons. The frontend can end a choice itself on a `stop`
+                    # string it never forwarded to vLLM, and then no chunk of
+                    # ours ever carries a finish_reason for it to read. And after
+                    # a request migration the frontend appends the tokens it
+                    # already delivered to `token_ids`, so a retried attempt's
+                    # `res.prompt_token_ids` is prompt plus replay -- only the
+                    # first attempt's first chunk reports the prompt alone.
+                    # `mm_placeholders` rides the first chunk for the same reason.
+                    if (
+                        want_engine_prompt_token_ids
+                        and not engine_prompt_token_ids_sent
+                        and engine_prompt_token_ids is not None
+                    ):
+                        out.setdefault("engine_data", {})[
+                            "engine_prompt_token_ids"
+                        ] = list(engine_prompt_token_ids)
+                        engine_prompt_token_ids_sent = True
+
                     # The frontend retains prompt/cache metadata and counts output
                     # tokens itself. Send changes and final totals, not per-token usage.
                     if (
@@ -3616,23 +3636,15 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
                     if finish_reason:
                         out["finish_reason"] = normalized_finish_reason
-                        if engine_prompt_token_ids is not None:
-                            # Two keys, deliberately. `prompt_token_ids` is the
-                            # nvext engine_data payload and is also filled from
-                            # the REQUEST's (unexpanded) prompt elsewhere, so a
-                            # reader cannot tell whose sequence it holds.
-                            # `engine_prompt_token_ids` is only ever written
-                            # here, from the engine's own output, so the
-                            # frontend can publish it as engine-exact.
-                            engine_data_out = out.setdefault("engine_data", {})
-                            if want_engine_data:
-                                engine_data_out["prompt_token_ids"] = list(
-                                    engine_prompt_token_ids
-                                )
-                            if want_engine_prompt_token_ids:
-                                engine_data_out["engine_prompt_token_ids"] = list(
-                                    engine_prompt_token_ids
-                                )
+                        if want_engine_data and engine_prompt_token_ids is not None:
+                            # The nvext payload keeps its finish-chunk placement,
+                            # like every other `engine_data` key. It is a separate
+                            # key from the one above because it is ALSO filled
+                            # from the REQUEST's (unexpanded) prompt elsewhere, so
+                            # a reader cannot tell whose sequence it holds.
+                            out.setdefault("engine_data", {})[
+                                "prompt_token_ids"
+                            ] = list(engine_prompt_token_ids)
                         # With n > 1, later samples hit the prompt blocks earlier
                         # ones just cached, and vLLM keeps the first buffered
                         # sample's count when it merges outputs, so no sample's
