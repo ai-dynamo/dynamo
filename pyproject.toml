@@ -65,7 +65,7 @@ trtllm =[
 vllm = [
     "uvloop",
     "nixl[cu13]==1.5.2",
-    "vllm[flashinfer,runai,otel]==0.34.0",
+    "vllm[flashinfer,runai,otel]==0.35.0",
     # vllm-omni is not part of ai-dynamo[vllm]: container builds inherit the
     # framework stack from vllm/vllm-openai, and pip/uv dependency resolution
     # for omni can override the vLLM torch stack.
@@ -267,6 +267,9 @@ filterwarnings = [
     # without aborting deploy tests. Remove when the pinned release supports 1.36.
     # Upstream coverage: https://github.com/kr8s-org/kr8s/pull/744
     'default:^Kubernetes version v1\.36\.\d+ is not supported\. Supported versions for kr8s 0\.20\.13 are 1\.28 to 1\.34\.$:UserWarning:kr8s\._api$',
+    # kr8s 0.20.13 and nats-py 2.12.0 call asyncio.iscoroutinefunction, deprecated in Python 3.14.
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:kr8s",
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:nats",
     # chardet 6.x is pulled in transitively but requests 2.32.x only supports chardet <6;
     # charset_normalizer is used at runtime so the warning is benign.
     "ignore:.*doesn't match a supported version",
@@ -294,6 +297,8 @@ filterwarnings = [
     "ignore:.*unclosed event loop.*:ResourceWarning",
     # unraisable exception warnings
     "ignore:.*Exception ignored in.*:pytest.PytestUnraisableExceptionWarning",
+    # Python 3.14 rewords the same warnings as "Exception ignored while ...".
+    "ignore:.*Exception ignored while.*:pytest.PytestUnraisableExceptionWarning",
     # pynvml deprecation, temporary until upstream migrates to nvidia-ml-py
     "ignore:The pynvml package is deprecated.*:FutureWarning",
     # Dynamo's own KV events deprecation warning
