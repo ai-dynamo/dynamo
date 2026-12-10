@@ -40,7 +40,6 @@ use dynamo_runtime::transports::event_plane::MsgpackCodec;
 
 // for inter-router comms
 pub const ACTIVE_SEQUENCES_SUBJECT: &str = "active_sequences_events";
-pub const SEQUENCE_REPLICA_SYNC_V2_ENV: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
 
 fn sequence_replica_sync_v2_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
     match value {
@@ -51,7 +50,7 @@ fn sequence_replica_sync_v2_enabled_from(value: Option<&std::ffi::OsStr>) -> boo
                 Some(enabled) => enabled,
                 None => {
                     tracing::warn!(
-                        env = SEQUENCE_REPLICA_SYNC_V2_ENV,
+                        env = dynamo_env_names::router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
                         value = %text,
                         "invalid active-sequence replica sync v2 flag; defaulting to legacy path"
                     );
@@ -63,7 +62,9 @@ fn sequence_replica_sync_v2_enabled_from(value: Option<&std::ffi::OsStr>) -> boo
 }
 
 fn sequence_replica_sync_v2_enabled() -> bool {
-    sequence_replica_sync_v2_enabled_from(std::env::var_os(SEQUENCE_REPLICA_SYNC_V2_ENV).as_deref())
+    sequence_replica_sync_v2_enabled_from(
+        std::env::var_os(dynamo_env_names::router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2).as_deref(),
+    )
 }
 
 // Match the existing standalone replica-sync queue. Lifecycle callers enqueue without awaiting;
@@ -1446,7 +1447,10 @@ mod tests {
                 ("DYN_EVENT_PLANE", Some("zmq")),
                 ("DYN_ZMQ_BROKER_ENABLED", None::<&str>),
                 ("DYN_ZMQ_BROKER_URL", None::<&str>),
-                (SEQUENCE_REPLICA_SYNC_V2_ENV, Some("1")),
+                (
+                    dynamo_env_names::router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
+                    Some("1"),
+                ),
             ],
             async {
                 let runtime = dynamo_runtime::Runtime::from_current()?;

@@ -4226,6 +4226,7 @@ dependencies = [
  "blake3",
  "bytes",
  "dashmap",
+ "dynamo-env-names",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
