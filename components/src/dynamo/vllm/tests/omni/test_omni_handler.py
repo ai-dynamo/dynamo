@@ -980,7 +980,6 @@ class TestAggregatedAudioFollowsOutputKind:
         so it goes through the same streaming coercion a real request does.
         ``reuse_formatter`` keeps the formatter from a previous call, so a
         second request runs against the state the first one left behind.
-        ``stream_audio`` takes the per-chunk streaming path instead of buffering.
         """
         from contextlib import asynccontextmanager
 

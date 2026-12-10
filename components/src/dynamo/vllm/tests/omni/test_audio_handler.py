@@ -364,7 +364,7 @@ class TestEngineInputsFromAudio:
 
     @pytest.mark.asyncio
     async def test_generic_path_for_non_tts(self):
-        """Non-TTS model gets plain text prompt; a default request streams chunks."""
+        """Non-TTS model gets plain text prompt."""
         handler = _make_audio_handler()
         stage = MagicMock()
         stage.model_stage = "diffusion"
