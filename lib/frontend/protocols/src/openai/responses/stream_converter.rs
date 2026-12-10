@@ -3472,6 +3472,22 @@ mod tests {
     }
 
     #[test]
+    fn test_hidden_reasoning_after_visible_output_is_dropped() {
+        // Reasoning the client did not request must not close the open answer.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+
+        let _ = conv.process_chunk(&text_chunk("answer"));
+        let late_events = conv.process_chunk(&reasoning_chunk("out of order"));
+
+        assert!(late_events.is_empty());
+        assert!(
+            conv.completed_output()
+                .iter()
+                .all(|item| !matches!(item, OutputItem::Reasoning(_)))
+        );
+    }
+
+    #[test]
     fn test_identity_only_tool_call_is_emitted_and_finished() {
         let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
         let _ = conv.emit_start_events();

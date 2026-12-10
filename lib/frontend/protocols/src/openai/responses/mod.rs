@@ -2469,6 +2469,16 @@ mod tests {
     }
 
     #[test]
+    fn absent_chat_template_args_stay_absent() {
+        // Most requests carry none. The conversion must not invent an empty
+        // map, which `skip_serializing_if` would still send to the worker.
+        let nv_req: NvCreateChatCompletionRequest =
+            make_response_with_input("hi there").try_into().unwrap();
+
+        assert!(nv_req.chat_template_args.is_none());
+    }
+
+    #[test]
     fn test_into_chat_completion_preserves_omitted_max_output_tokens() {
         let mut response_req = make_response_with_input("hi there");
         response_req.inner.max_output_tokens = None;
