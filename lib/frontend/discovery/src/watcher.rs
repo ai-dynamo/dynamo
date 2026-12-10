@@ -4464,7 +4464,6 @@ request_classifier:
         card.worker_type = Some(WorkerType::Decode);
         assert_eq!(card.effective_worker_type(), WorkerType::Decode);
 
-        // A missing worker_type is keyed as aggregated, even with the Prefill bit.
         card.worker_type = None;
         card.model_type = ModelType::Prefill;
         assert_eq!(card.effective_worker_type(), WorkerType::Aggregated);

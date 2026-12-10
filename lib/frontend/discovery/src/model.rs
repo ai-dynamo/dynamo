@@ -2470,8 +2470,6 @@ mod tests {
 
     #[test]
     fn readiness_untyped_card_is_not_ready() {
-        // A live untyped card is not ready on its own, and it keeps an otherwise
-        // ready typed namespace not ready.
         let model = Model::new("llama".to_string());
         let (untyped, _tu) = make_worker_set_with_count("dynamo", "mdc-untyped", vec![3]);
         model.add_worker_set("dynamo:untyped".to_string(), untyped);

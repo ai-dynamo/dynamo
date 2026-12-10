@@ -379,7 +379,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the v1.2 model deployment card compatibility paths.** Frontends and the Pool Relay no longer read the top-level `context_length` key of a model deployment card, and workers no longer write it; the context length comes from `runtime_config.context_length`, then `architectural_max_context_length`. A card without a `worker_type` is no longer treated as a prefill worker because it sets `ModelType::Prefill`, and it no longer bypasses readiness gating: its namespace reports not ready on `GET /v1/models/{model}/ready`, and the Pool Relay reports it `UNAVAILABLE` and never sets `legacy_fallback_active`. Every worker in the supported upgrade window already writes both fields, so only older workers are affected.
 
-  > **Migrate:** Upgrade such workers, or register them with an explicit `worker_type`.
+  > **Migrate:** Upgrade such workers. Otherwise, register them with an explicit `worker_type` and move the engine limit from the top-level `context_length` into `runtime_config.context_length`; without it, the card's context length is `0`.
 
 <a id="v171"></a>
 
