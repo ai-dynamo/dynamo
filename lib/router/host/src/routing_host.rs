@@ -81,7 +81,6 @@ pub(crate) struct PrefillDispatch<M> {
     /// Early release for the prefill's scheduler booking, held by `stream`
     /// until prefill finishes. `None` when the routing policy books nothing.
     pub(crate) booking: Option<RequestAttemptRelease>,
-    pub(crate) prefill_worker: Option<WorkerWithDpRank>,
     pub(crate) backend_priority: Option<i32>,
 }
 
@@ -708,7 +707,6 @@ impl RoutingHost {
                     metadata,
                     stream,
                     booking: None,
-                    prefill_worker: None,
                     backend_priority: None,
                 })
             }

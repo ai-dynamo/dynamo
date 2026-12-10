@@ -686,9 +686,8 @@ impl RoutingHost {
                 CleanupBudget::default(),
             )
             .await?;
-        let prefill_worker = plan.worker();
         let backend_priority = plan.selection.backend_priority;
-        let metadata = match prepare(&mut request, route_target(prefill_worker)) {
+        let metadata = match prepare(&mut request, route_target(plan.worker())) {
             Ok(metadata) => metadata,
             Err(error) => {
                 plan.abort(Some(&error)).await;
@@ -701,7 +700,6 @@ impl RoutingHost {
             metadata,
             stream,
             booking,
-            prefill_worker: Some(prefill_worker),
             backend_priority,
         })
     }

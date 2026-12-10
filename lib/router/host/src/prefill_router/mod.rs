@@ -1051,10 +1051,11 @@ impl PrefillRouter {
                     &mut selected_prefill_worker,
                 )
                 .await?;
-            // Only a KV dispatch names its worker, and a binding without the classifier is
-            // not KV-routed: a lifecycle resumed there keeps the classified attempt's worker.
-            if let (Some(lc), Some(worker)) =
-                (request_lifecycle.as_mut(), dispatched.prefill_worker)
+            // A lifecycle resumed on a binding without the classifier keeps the classified
+            // attempt's worker.
+            if binding.owns_request_classifier
+                && let (Some(lc), Some(worker)) =
+                    (request_lifecycle.as_mut(), selected_prefill_worker)
             {
                 lc.sent(worker);
             }
@@ -1226,7 +1227,6 @@ impl PrefillRouter {
             metadata: prepared,
             stream,
             booking,
-            prefill_worker: _,
             backend_priority,
         } = dispatch;
         if let (Some(state), Some(booking)) = (request.migration_state.as_ref(), booking) {
