@@ -125,8 +125,7 @@ impl CalibrationTables {
                     "invalid prefill execution boundaries",
                 ));
             }
-            for &probe in std::iter::once(&ps[0]).chain(boundaries.iter()) {
-                let test_p = if probe == ps[0] { probe } else { probe + 1 };
+            for test_p in std::iter::once(ps[0]).chain(boundaries.iter().map(|b| b + 1)) {
                 self.predict_prefill_ms(test_p, self.prefill.d[0], false)?;
             }
         }
@@ -194,13 +193,12 @@ impl CalibrationTables {
 
     pub fn decode_cost_ms(&self, k: usize) -> f64 {
         let grid = &self.decode.grid;
-        let axis: Vec<usize> = grid.iter().map(|pt| pt.k).collect();
-        let (lo, hi, weight) = bracket(&axis, k, true).unwrap_or((0, 0, 0.0));
+        let (lo, hi, weight) = bracket_by(grid, k, true, |pt| pt.k).unwrap_or((0, 0, 0.0));
         let value = (1.0 - weight) * grid[lo].wall_ms + weight * grid[hi].wall_ms;
-        let outside = k < axis[0] || k > *axis.last().unwrap();
+        let outside = k < grid[0].k || k > grid.last().unwrap().k;
         if outside && (!value.is_finite() || value <= 0.0) {
-            if k < axis[0] {
-                grid[0].wall_ms * (k as f64 / axis[0] as f64)
+            if k < grid[0].k {
+                grid[0].wall_ms * (k as f64 / grid[0].k as f64)
             } else {
                 grid.last().unwrap().wall_ms
             }
@@ -296,16 +294,26 @@ fn bracket(
     x: usize,
     extrapolate: bool,
 ) -> Result<(usize, usize, f64), CalibrationError> {
-    if axis.is_empty() || (!extrapolate && (x < axis[0] || x > *axis.last().unwrap())) {
+    bracket_by(axis, x, extrapolate, |v| *v)
+}
+
+fn bracket_by<T>(
+    axis: &[T],
+    x: usize,
+    extrapolate: bool,
+    key: impl Fn(&T) -> usize,
+) -> Result<(usize, usize, f64), CalibrationError> {
+    if axis.is_empty() || (!extrapolate && (x < key(&axis[0]) || x > key(axis.last().unwrap()))) {
         return Err(CalibrationError::Invalid("value outside calibrated range"));
     }
     if axis.len() == 1 {
         return Ok((0, 0, 0.0));
     }
-    let idx = axis.partition_point(|&v| v <= x);
+    let idx = axis.partition_point(|v| key(v) <= x);
     let high = idx.clamp(1, axis.len() - 1);
     let low = high - 1;
-    let weight = (x as f64 - axis[low] as f64) / (axis[high] as f64 - axis[low] as f64);
+    let weight =
+        (x as f64 - key(&axis[low]) as f64) / (key(&axis[high]) as f64 - key(&axis[low]) as f64);
     Ok((low, high, weight))
 }
 
@@ -332,6 +340,13 @@ mod tests {
             ]
         }
     }"#;
+
+    #[test]
+    fn rejects_empty_regime_after_first_sample() {
+        let mut tables: CalibrationTables = serde_json::from_str(SAMPLE_JSON).unwrap();
+        tables.prefill.p_discontinuities = vec![64, 65];
+        assert!(tables.validate().is_err());
+    }
 
     #[test]
     fn interpolates_and_respects_prefill_discontinuity() {

@@ -3,8 +3,9 @@
 
 //! In-process Duru `LiveU` fairness accounting and candidate priority ordering.
 
+use super::history::IDLE_SESSION_TTL;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use tokio::time::Instant;
 
@@ -15,6 +16,8 @@ use super::calibration::CostModel;
 #[derive(Debug)]
 pub struct LiveU {
     capacity: f64,
+    idle_since: HashMap<String, Instant>,
+    idle: BTreeSet<(Instant, String)>,
     last: Option<Instant>,
     // root -> session -> number of queued or running inference requests
     root_active: HashMap<String, HashMap<String, usize>>,
@@ -25,7 +28,9 @@ pub struct LiveU {
 impl LiveU {
     pub fn new(capacity: f64) -> Self {
         Self {
-            capacity: capacity.max(1.0),
+            capacity,
+            idle_since: HashMap::new(),
+            idle: BTreeSet::new(),
             last: None,
             root_active: HashMap::new(),
             entitlement: HashMap::new(),
@@ -35,6 +40,16 @@ impl LiveU {
 
     /// Advance entitlement accumulation to `now` (monotonic clamp).
     pub fn advance(&mut self, now: Instant) {
+        while self
+            .idle
+            .first()
+            .is_some_and(|(end, _)| now.saturating_duration_since(*end) >= IDLE_SESSION_TTL)
+        {
+            let (_, root) = self.idle.pop_first().expect("checked first");
+            self.idle_since.remove(&root);
+            self.entitlement.remove(&root);
+            self.work.remove(&root);
+        }
         if let Some(last) = self.last {
             let dt = now.saturating_duration_since(last).as_secs_f64();
             if dt > 0.0 {
@@ -43,7 +58,10 @@ impl LiveU {
                     let share = self.capacity / active_roots as f64;
                     for (root, agents) in &self.root_active {
                         let delta = dt * (agents.len() as f64).min(share);
-                        *self.entitlement.entry(root.clone()).or_insert(0.0) += delta;
+                        *self
+                            .entitlement
+                            .get_mut(root)
+                            .expect("active root has entitlement") += delta;
                     }
                 }
             }
@@ -58,8 +76,21 @@ impl LiveU {
         }
     }
 
+    /// Settle the elapsed interval only if the rate changes. A drain can reuse
+    /// its ranking across dispatches without walking every active root again.
+    pub fn update_capacity(&mut self, capacity: f64, now: Instant) -> bool {
+        if self.capacity == capacity {
+            return false;
+        }
+        self.set_capacity(capacity, now);
+        true
+    }
+
     pub fn start_request(&mut self, root: &str, agent: &str, now: Instant) {
         self.advance(now);
+        if let Some(ended) = self.idle_since.remove(root) {
+            self.idle.remove(&(ended, root.to_owned()));
+        }
         let agents = self.root_active.entry(root.to_owned()).or_default();
         *agents.entry(agent.to_owned()).or_default() += 1;
         self.entitlement.entry(root.to_owned()).or_insert(0.0);
@@ -79,6 +110,8 @@ impl LiveU {
         }
         if agents.is_empty() {
             self.root_active.remove(root);
+            self.idle_since.insert(root.to_owned(), now);
+            self.idle.insert((now, root.to_owned()));
         }
     }
 
@@ -193,6 +226,22 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn fractional_entitlement_and_idle_expiry() {
+        let t = Instant::now();
+        let mut live = LiveU::new(0.5);
+        live.start_request("a", "a", t);
+        let end = t + Duration::from_secs(2);
+        live.record_work("a", 1.0, end);
+        live.finish_request("a", "a", end);
+        assert_eq!(live.measured("a"), Some(1.0));
+        live.start_request("b", "b", end);
+        live.advance(end + IDLE_SESSION_TTL);
+        assert!(!live.work.contains_key("a"));
+        assert!(!live.entitlement.contains_key("a"));
+        assert!(live.work.contains_key("b"));
+    }
 
     #[test]
     fn underserved_root_gets_higher_u_and_ranks_first() {
