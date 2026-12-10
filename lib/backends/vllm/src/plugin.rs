@@ -72,6 +72,16 @@ impl VllmParameters {
         options.structural_tag = structural_tag;
         Ok(())
     }
+
+    /// What [`VllmEngineOptions::validate`] refuses, checked when the registry resolves the
+    /// parameters and not only at connect. The direct host retries a factory's error on every
+    /// probe, so only an error from the provider fails startup.
+    fn validate(&self) -> Result<(), DynamoError> {
+        let endpoint = GrpcEndpoint::parse(UNRESOLVED_ENGINE_URL, "--grpc-endpoint")?;
+        let mut options = VllmEngineOptions::new(endpoint);
+        self.clone().apply(&mut options)?;
+        options.validate()
+    }
 }
 
 /// Register the `vllm` engine type for the sidecar host.
@@ -83,7 +93,11 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
     registry.register(
         ENGINE_TYPE,
         &[EngineHost::Sidecar],
-        Arc::new(|parameters: &EngineParameters| Ok(engine_factory(parameters.deserialize()?))),
+        Arc::new(|parameters: &EngineParameters| {
+            let parameters: VllmParameters = parameters.deserialize()?;
+            parameters.validate()?;
+            Ok(engine_factory(parameters))
+        }),
     )
 }
 
@@ -109,6 +123,8 @@ pub fn engine_factory(parameters: VllmParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
+
+    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 
     use super::*;
 
@@ -154,6 +170,25 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);
+    }
+
+    #[test]
+    fn the_registry_refuses_parameters_that_connect_would_refuse() {
+        let mut registry = EnginePluginRegistry::default();
+        register(&mut registry).unwrap();
+        let resolve = |json: &str| {
+            let parameters = EngineParameters::from_json(json).unwrap();
+            registry
+                .resolve(EngineHost::Sidecar, ENGINE_TYPE, &parameters)
+                .map(|_| ())
+        };
+        resolve(r#"{"http_endpoint": "http://worker.example:8000"}"#).unwrap();
+        // It passes serde as a string, and it is not an HTTP URL.
+        let error = resolve(r#"{"http_endpoint": "worker.example"}"#).unwrap_err();
+        assert!(
+            error.to_string().contains("--vllm-http-endpoint"),
+            "{error}"
+        );
     }
 
     #[test]

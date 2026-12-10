@@ -71,6 +71,16 @@ impl SglangParameters {
         }
         options.structural_tag = structural_tag;
     }
+
+    /// What [`SglangEngineOptions::validate`] refuses, checked when the registry resolves the
+    /// parameters and not only at connect. The direct host retries a factory's error on every
+    /// probe, so only an error from the provider fails startup.
+    fn validate(&self) -> Result<(), DynamoError> {
+        let endpoint = GrpcEndpoint::parse(UNRESOLVED_ENGINE_URL, "--engine-url")?;
+        let mut options = SglangEngineOptions::new(endpoint);
+        self.clone().apply(&mut options);
+        options.validate()
+    }
 }
 
 /// Register the `sglang` engine type for both hosts.
@@ -78,7 +88,11 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
     registry.register(
         ENGINE_TYPE,
         &[EngineHost::Direct, EngineHost::Sidecar],
-        Arc::new(|parameters: &EngineParameters| Ok(engine_factory(parameters.deserialize()?))),
+        Arc::new(|parameters: &EngineParameters| {
+            let parameters: SglangParameters = parameters.deserialize()?;
+            parameters.validate()?;
+            Ok(engine_factory(parameters))
+        }),
     )
 }
 
@@ -114,6 +128,8 @@ fn bootstrap_host_fallback(host: EngineHost) -> BootstrapHostFallback {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 
     use super::*;
 
@@ -175,6 +191,26 @@ mod tests {
                 .unwrap()
                 .bootstrap_host,
             Some("x".to_string())
+        );
+    }
+
+    #[test]
+    fn the_registry_refuses_parameters_that_connect_would_refuse() {
+        let mut registry = EnginePluginRegistry::default();
+        register(&mut registry).unwrap();
+        let resolve = |json: &str| {
+            let parameters = EngineParameters::from_json(json).unwrap();
+            registry
+                .resolve(EngineHost::Direct, ENGINE_TYPE, &parameters)
+                .map(|_| ())
+        };
+        resolve(r#"{}"#).unwrap();
+        // It passes serde, and the clock cannot represent it.
+        let error = resolve(r#"{"transport": {"startup_deadline_secs": 18446744073709551615}}"#)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("gRPC startup deadline"),
+            "{error}"
         );
     }
 

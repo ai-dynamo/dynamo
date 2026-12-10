@@ -84,6 +84,14 @@ impl TrtllmParameters {
         }
         options
     }
+
+    /// What [`TrtllmEngineOptions::validate`] refuses, checked when the registry resolves the
+    /// parameters and not only at connect. The direct host retries a factory's error on every
+    /// probe, so only an error from the provider fails startup.
+    fn validate(&self) -> Result<(), DynamoError> {
+        let endpoint = GrpcEndpoint::parse(UNRESOLVED_ENGINE_URL, "--grpc-endpoint")?;
+        self.clone().into_options(endpoint).validate()
+    }
 }
 
 /// Register the `trtllm` engine type for the sidecar host.
@@ -95,7 +103,11 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
     registry.register(
         ENGINE_TYPE,
         &[EngineHost::Sidecar],
-        Arc::new(|parameters: &EngineParameters| Ok(engine_factory(parameters.deserialize()?))),
+        Arc::new(|parameters: &EngineParameters| {
+            let parameters: TrtllmParameters = parameters.deserialize()?;
+            parameters.validate()?;
+            Ok(engine_factory(parameters))
+        }),
     )
 }
 
@@ -132,6 +144,8 @@ pub fn engine_factory(parameters: TrtllmParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
+
+    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 
     use super::*;
 
@@ -177,6 +191,28 @@ mod tests {
         // The engine allows remote media URLs unless a host turns them off.
         assert!(defaults.allow_remote_media_urls);
         assert!(rebuilt.allow_remote_media_urls);
+    }
+
+    #[test]
+    fn the_registry_refuses_parameters_that_connect_would_refuse() {
+        let mut registry = EnginePluginRegistry::default();
+        register(&mut registry).unwrap();
+        let resolve = |json: &str| {
+            let parameters = EngineParameters::from_json(json).unwrap();
+            registry
+                .resolve(EngineHost::Sidecar, ENGINE_TYPE, &parameters)
+                .map(|_| ())
+        };
+        resolve(r#"{"model_path": "org/model"}"#).unwrap();
+        // It passes serde as a string.
+        let error = resolve(r#"{"model_path": "org/model", "subagent_affinity_auth_key": ""}"#)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("subagent-affinity-auth-key must not be empty"),
+            "{error}"
+        );
     }
 
     #[test]

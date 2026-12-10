@@ -111,6 +111,13 @@ impl TritonParameters {
             worker: WorkerConfig::default(),
         })
     }
+
+    /// What [`TritonEngineOptions::validate`] refuses, checked when the registry resolves the
+    /// parameters and not only at connect. The direct host retries a factory's error on every
+    /// probe, so only an error from the provider fails startup.
+    fn validate(&self) -> Result<(), DynamoError> {
+        self.clone().into_options(UNRESOLVED_ENGINE_URL)?.validate()
+    }
 }
 
 /// Register the `triton` engine type for the sidecar host.
@@ -122,7 +129,11 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
     registry.register(
         ENGINE_TYPE,
         &[EngineHost::Sidecar],
-        Arc::new(|parameters: &EngineParameters| Ok(engine_factory(parameters.deserialize()?))),
+        Arc::new(|parameters: &EngineParameters| {
+            let parameters: TritonParameters = parameters.deserialize()?;
+            parameters.validate()?;
+            Ok(engine_factory(parameters))
+        }),
     )
 }
 
@@ -150,6 +161,8 @@ pub fn engine_factory(parameters: TritonParameters) -> EngineFactory {
 mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
+
+    use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
 
     use super::*;
 
@@ -216,6 +229,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_registry_refuses_parameters_that_connect_would_refuse() {
+        let mut registry = EnginePluginRegistry::default();
+        register(&mut registry).unwrap();
+        let resolve = |json: &str| {
+            let parameters = EngineParameters::from_json(json).unwrap();
+            registry
+                .resolve(EngineHost::Sidecar, ENGINE_TYPE, &parameters)
+                .map(|_| ())
+        };
+        resolve(r#"{"classify_models": ["a"], "embeddings_models": ["b"]}"#).unwrap();
+        // Each list passes serde; one model cannot be served through both.
+        let error =
+            resolve(r#"{"classify_models": ["a"], "embeddings_models": ["a"]}"#).unwrap_err();
+        assert!(error.to_string().contains("in both"), "{error}");
     }
 
     #[test]
