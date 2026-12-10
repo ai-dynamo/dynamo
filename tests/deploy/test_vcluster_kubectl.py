@@ -2944,7 +2944,7 @@ def test_watchdog_sends_no_sigkill_after_its_pid_starts_another_program(tmp_path
     directory = tmp_path / "lookalike"
     directory.mkdir()
     (directory / "port-forward").write_text(
-        "trap 'exec -a other /bin/bash -c \"trap \\\"\\\" TERM; /bin/sleep 600 & wait\"' TERM\n"
+        'trap \'exec -a other /bin/bash -c "trap \\"\\" TERM; /bin/sleep 600 & wait"\' TERM\n'
         "/bin/sleep 600 &\n"
         "while :; do wait; done\n"
     )
