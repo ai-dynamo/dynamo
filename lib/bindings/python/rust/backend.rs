@@ -1729,9 +1729,8 @@ fn forward_python_stream(
                 break Some(item);
             }
         };
-        // Released without the GIL, pyo3 defers the generator's decref to the
-        // next GIL acquisition, so a dropped generator would not be closed
-        // (and its `finally` would not run) until the next request.
+        // Drop under the GIL: otherwise pyo3 defers the decref, and a dropped
+        // generator's `finally` waits for the next request.
         tokio::task::spawn_blocking(move || Python::attach(|_| drop((items, unsent))));
     });
     Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))

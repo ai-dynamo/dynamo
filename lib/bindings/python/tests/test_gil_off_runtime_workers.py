@@ -273,9 +273,8 @@ async def test_gil_hold_does_not_stall_http_routes(
 FAILING_STREAMS = 8
 FAILING_ENDPOINT = "gil_fail_test.backend.generate"
 
-# Sends FAILING_STREAMS requests from a process with a GIL of its own and probes the serving
-# process's system `/live` until every stream has ended. Prints the probes and how each stream
-# ended.
+# Sends FAILING_STREAMS requests from a process with a GIL of its own, probes the serving
+# process's system `/live` until every stream ends, then prints the probes and the stream ends.
 FAILING_CLIENT_SCRIPT = textwrap.dedent(
     """
     import asyncio, http.client, json, sys, threading, time
