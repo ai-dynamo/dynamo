@@ -79,8 +79,6 @@ impl SourceIds {
 
 #[derive(Default)]
 pub(crate) struct NativeBlockIds {
-    // An empty entry still marks a canonical-ID source, so a stale candidate
-    // cannot fall back to sending its routing IDs to the engine.
     // A native-only tier allocates no alias table. Once initialized, a shared
     // edge may carry routing IDs even after its last translated owner leaves.
     sources: OnceLock<DashMap<KvTransferCandidateSource, SourceIds, FxBuildHasher>>,
@@ -145,10 +143,8 @@ impl NativeBlockIds {
     }
 
     fn clear(&self, source: KvTransferCandidateSource) {
-        if let Some(sources) = self.sources.get()
-            && let Some(mut ids) = sources.get_mut(&source)
-        {
-            *ids = SourceIds::default();
+        if let Some(sources) = self.sources.get() {
+            sources.remove(&source);
         }
     }
 
@@ -160,12 +156,9 @@ impl NativeBlockIds {
         let Some(sources) = self.sources.get() else {
             return;
         };
-        for mut source in sources.iter_mut() {
-            if matches!(source.key(), KvTransferCandidateSource::Worker(worker) if worker.worker_id == worker_id)
-            {
-                *source = SourceIds::default();
-            }
-        }
+        sources.retain(|source, _| {
+            !matches!(source, KvTransferCandidateSource::Worker(worker) if worker.worker_id == worker_id)
+        });
     }
 
     /// Returns whether this tier can contain routing IDs, even for an unknown source.
@@ -238,5 +231,72 @@ impl NativeBlockIds {
                 removed: Vec::new(),
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_sources_reclaims_entries_without_losing_the_routing_fence() {
+        let aliases = NativeBlockIds::default();
+        aliases.mark_routing_block_ids();
+        let sources = aliases.sources.get().unwrap();
+        let ranks = [
+            WorkerWithDpRank::new(1, 0),
+            WorkerWithDpRank::new(1, 1),
+            WorkerWithDpRank::new(2, 0),
+        ];
+        let owner = KvTransferCandidateSource::CacheOwner(
+            crate::residency::ResidencyOwnerKey::from_digest([3; 16]),
+        );
+        let mapping = BlockIdMapping {
+            native: ExternalSequenceBlockHash(10),
+            routing: ExternalSequenceBlockHash(20),
+        };
+        for source in ranks
+            .map(KvTransferCandidateSource::Worker)
+            .into_iter()
+            .chain([owner])
+        {
+            sources.entry(source).or_default().insert(&mapping);
+        }
+
+        aliases.remove_rank(ranks[0]);
+        assert_eq!(sources.len(), 3);
+        assert!(!sources.contains_key(&ranks[0].into()));
+        aliases.remove_worker(1);
+        assert_eq!(sources.len(), 2);
+        assert!(sources.contains_key(&ranks[2].into()));
+        assert!(sources.contains_key(&owner));
+        aliases.clear(owner);
+        assert_eq!(sources.len(), 1);
+        aliases.remove_worker(2);
+        assert!(sources.is_empty());
+
+        let mut translated = None;
+        assert!(aliases.resolve_into(ranks[0].into(), &[mapping.routing], &mut translated));
+        assert!(
+            translated.is_none(),
+            "retired routing IDs cannot become native hints"
+        );
+        let mut dump = [RouterEvent::new(
+            1,
+            KvCacheEvent {
+                event_id: 1,
+                dp_rank: 0,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: vec![],
+                }),
+            },
+        )];
+        aliases.attach_to_dump(&mut dump);
+        assert_eq!(
+            dump[0].block_id_mapping.as_deref(),
+            Some(&BlockIdMappingUpdate::default())
+        );
     }
 }

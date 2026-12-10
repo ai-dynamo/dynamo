@@ -3,6 +3,7 @@
 
 import asyncio
 import gc
+import inspect
 import json
 import weakref
 from contextlib import asynccontextmanager
@@ -21,7 +22,9 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 )
 from dynamo.common.multimodal import TransferRequest
 from dynamo.llm import HttpError
+from dynamo.sglang import _compat
 from dynamo.sglang.backend_args import DynamoSGLangConfig
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import (
     DecodeWorkerHandler,
     FrontendDecodedVideo,
@@ -557,14 +560,13 @@ async def test_aggregated_forwards_grouped_mm_hashes_in_sglang_item_order():
         DisaggregationMode.DECODE,
     ],
 )
-@pytest.mark.parametrize("labels_case", ["supported", "unsupported", "malformed"])
+@pytest.mark.parametrize(
+    "labels_case",
+    ["supported", "unsupported", "malformed", "namespace_missing", "events_disabled"],
+)
 async def test_handlers_forward_scoped_routing_labels(
-    mode, labels_case, unused_tcp_port
+    mode, labels_case, unused_tcp_port, monkeypatch
 ):
-    import inspect
-
-    from dynamo.sglang._compat import sglang_mm_routing_mode
-
     handler = (
         _new_prefill_handler()
         if mode == DisaggregationMode.PREFILL
@@ -590,10 +592,27 @@ async def test_handlers_forward_scoped_routing_labels(
             for name in accepted
         ]
     )
-    handler.engine = SimpleNamespace(async_generate=fake_async_generate)
-    handler._mm_routing_labels_supported = sglang_mm_routing_mode(
-        handler.engine, SimpleNamespace()
-    ).routing_labels
+    engine = SimpleNamespace(
+        async_generate=fake_async_generate,
+        tokenizer_manager=SimpleNamespace(mm_processor=object()),
+    )
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    monkeypatch.setattr(
+        _compat,
+        "BlockStored",
+        SimpleNamespace(
+            __struct_fields__=(
+                () if labels_case == "namespace_missing" else ("request_cache_salt",)
+            )
+        ),
+    )
+    handler.config.serving_mode = mode
+    handler.config.dynamo_args.max_output_tokens = None
+    handler.config.dynamo_args.use_sglang_tokenizer = False
+    handler.config.server_args.kv_events_config = (
+        None if labels_case == "events_disabled" else '{"format": "dynamo"}'
+    )
+    BaseWorkerHandler.__init__(handler, engine, handler.config)
     handler._mm_hashes_supported = False
     salt = "tenant-a"
     request = {

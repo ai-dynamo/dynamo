@@ -626,7 +626,7 @@ class BaseWorkerHandler(
             )
             self._mm_routing_labels_supported = sglang_mm_routing_mode(
                 engine, config.server_args
-            ).routing_labels
+            ).request_cache_scope
         else:
             # Encode-only workers (e.g. MultimodalEncodeWorkerHandler) don't
             # have an sgl.Engine.

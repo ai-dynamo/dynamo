@@ -5,6 +5,65 @@
 //! clears, mapping capacity and parent continuations.
 
 use super::*;
+use dynamo_kv_events::zmq_wire::{EventDedupFilter, EventDedupPolicy};
+
+#[test]
+fn unmapped_removals_and_dropped_stores_are_not_admitted() {
+    for policy in [EventDedupPolicy::RefCounted, EventDedupPolicy::SetLike] {
+        let mut normalizer = sglang_mm_normalizer().with_engine_mm_id_capacity(0);
+        let mut dedup = EventDedupFilter::new();
+        let wires = [
+            removed(&[E_T]),
+            stored(Some(E_T), &[block(E_IX, text(100), vec![])]),
+            stored(None, &[block(E_T, text(100), vec![])]),
+            removed(&[E_T, E_IX, E_KX]),
+        ];
+        for (i, wire) in wires.into_iter().enumerate() {
+            let event = run(&mut normalizer, A, i as u64 + 1, wire);
+            assert!(is_noop(&event), "case {i}");
+            assert!(event.block_id_mapping.is_none(), "case {i}");
+            assert!(dedup.admit(policy, event).is_none(), "case {i}");
+        }
+    }
+}
+
+#[test]
+fn removals_translate_only_aliases_resident_on_the_reported_tier() {
+    let mut normalizer = sglang_mm_normalizer();
+    let first = run(
+        &mut normalizer,
+        A,
+        1,
+        stored(None, &[block(E_T, text(100), vec![])]),
+    );
+    let canonical = store_data(&first).unwrap().blocks[0].block_hash.0;
+    let wrong_tier = run(&mut normalizer, A, 2, removed_on(&[E_T], Some("CPU")));
+    assert!(is_noop(&wrong_tier));
+    assert!(wrong_tier.block_id_mapping.is_none());
+
+    // An unlabeled image and its descendants never reached the index.
+    run(
+        &mut normalizer,
+        A,
+        3,
+        stored(None, &[block(E_IX, image(IMAGE_X, BLOCK), vec![])]),
+    );
+    let mixed = run(&mut normalizer, A, 4, removed(&[E_IX, E_T, E_KX]));
+    assert_eq!(removed_ids(&mixed), [canonical]);
+    assert_eq!(
+        mixed
+            .block_id_mapping
+            .unwrap()
+            .removed
+            .iter()
+            .map(|id| id.0)
+            .collect::<Vec<_>>(),
+        [E_T]
+    );
+    let repeated = run(&mut normalizer, A, 5, removed(&[E_T]));
+    assert!(is_noop(&repeated));
+    assert!(repeated.block_id_mapping.is_none());
+}
 
 /// Cross-worker alias scenario on any interface-driven index. Returns the
 /// [A, B] scores after both stores, after B evicts, and after A evicts.
@@ -324,7 +383,8 @@ fn storage_tier_replays_and_evictions_preserve_mapping_capacity() {
         );
         assert!(is_noop(&replay));
         let unknown = run(&mut normalizer, A, 4, removed_on(&[E_IX], Some("DISK")));
-        assert_eq!(removed_ids(&unknown), vec![E_IX]);
+        assert!(is_noop(&unknown));
+        assert!(unknown.block_id_mapping.is_none());
         let full = run(&mut normalizer, B, 1, image_store("GPU", E_IY, LABEL_V));
         assert!(is_noop(&full));
 

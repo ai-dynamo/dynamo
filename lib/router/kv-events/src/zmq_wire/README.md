@@ -92,6 +92,8 @@ The `engine_owned_mm_identity` flag enables conservative wide-pad exclusion.
 The independent, default-false `mm_request_cache_scope` flag enables span
 translation and canonical block IDs for sources that echo routing labels and
 `request_cache_salt`.
+Engine-owned sources ignore routing spans while `mm_request_cache_scope` is
+disabled. Those spans do not affect the hashes of retained text blocks.
 
 SGLang's `dynamo` format can also report `request_cache_salt`, the request
 namespace supplied to the engine, including one set by a proxy. Selection is by field

@@ -95,11 +95,6 @@ pub(super) struct EngineMmState {
     overflowed_workers: FxHashSet<WorkerWithDpRank>,
 }
 
-enum BlockIssue {
-    Unmapped,
-    InvalidSpan,
-}
-
 /// A store cached under SGLang's internal `sglang-mm-v1:` namespace, which
 /// no request reproduces, unless the caller's salt is that namespace.
 pub(super) fn has_unscoped_media(raw: &RawKvEvent) -> bool {
@@ -225,7 +220,7 @@ impl EngineMmState {
         // Spans are consumed here; leaving them would make conversion mix the
         // labels into the block hash, which the request side never does. Legacy
         // sources keep their multimodal infos.
-        let spans = if self.request_cache_scope {
+        let spans = if self.engine_owned || self.request_cache_scope {
             block_mm_infos.take()
         } else {
             None
@@ -244,27 +239,21 @@ impl EngineMmState {
                 // Conversion drops short blocks; nothing to classify here.
                 break;
             }
-            let result = if self.request_cache_scope && !eagle {
+            let valid = if self.request_cache_scope && !eagle {
                 let block_spans = spans
                     .as_ref()
                     .and_then(|spans| spans.get(block_idx))
                     .and_then(Option::as_ref);
                 rewrite_block(&mut token_ids[start..end], block_spans)
-            } else if token_ids[start..end]
-                .iter()
-                .any(|&token| self.is_multimodal(token))
-            {
-                // Legacy sources and Eagle windows carry no usable labels.
-                Err(BlockIssue::Unmapped)
             } else {
-                Ok(())
+                // Legacy sources and Eagle windows carry no usable labels.
+                !token_ids[start..end]
+                    .iter()
+                    .any(|&token| self.is_multimodal(token))
             };
-            match result {
-                Ok(_) => {}
-                Err(_) => {
-                    cut = Some(block_idx);
-                    break;
-                }
+            if !valid {
+                cut = Some(block_idx);
+                break;
             }
         }
 
@@ -296,7 +285,6 @@ impl EngineMmState {
         if !(self.request_cache_scope || self.translate_native_ids) {
             return true;
         }
-        let update = event.block_id_mapping.get_or_insert_with(Box::default);
         let KvCacheEventData::Stored(store) = &mut event.event.data else {
             return true;
         };
@@ -321,6 +309,7 @@ impl EngineMmState {
         let mut published = Vec::with_capacity(blocks.len());
         // Engine ids dropped with the rest of the store (relabel or full map).
         let mut dropped: Vec<u64> = Vec::new();
+        let mut stored = Vec::new();
         let mut remaining = blocks.into_iter();
         let tier_bit = tier_bit(tier);
 
@@ -368,7 +357,7 @@ impl EngineMmState {
                     }
                 }
             }
-            update.stored.push(BlockIdMapping {
+            stored.push(BlockIdMapping {
                 native: block.block_hash,
                 routing: ExternalSequenceBlockHash(dynamo_id),
             });
@@ -387,6 +376,12 @@ impl EngineMmState {
             self.exclude((worker, tier, engine_id));
         }
 
+        if !stored.is_empty() {
+            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
+                stored,
+                removed: Vec::new(),
+            }));
+        }
         if published.is_empty() {
             return false;
         }
@@ -404,20 +399,15 @@ impl EngineMmState {
         worker: WorkerWithDpRank,
         tier: StorageTier,
     ) {
-        if (self.request_cache_scope || self.translate_native_ids)
-            && let KvCacheEventData::Removed(remove) = &event.event.data
-        {
-            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
-                stored: Vec::new(),
-                removed: remove.block_hashes.clone(),
-            }));
-        }
-        if self.ids.is_empty() && self.excluded.is_empty() {
+        let translated = self.request_cache_scope || self.translate_native_ids;
+        if !translated && self.ids.is_empty() && self.excluded.is_empty() {
             return;
         }
         let KvCacheEventData::Removed(remove) = &mut event.event.data else {
             return;
         };
+        let mut removed = Vec::new();
+        let count = remove.block_hashes.len();
         remove.block_hashes.retain_mut(|hash| {
             let key = (worker, tier, hash.0);
             if self.excluded.remove(&key) {
@@ -425,6 +415,12 @@ impl EngineMmState {
             }
             match self.ids.get_mut(&(worker, hash.0)) {
                 Some(mapping) if mapping.tiers & tier_bit(tier) != 0 => {
+                    if translated {
+                        if removed.is_empty() {
+                            removed.reserve(count);
+                        }
+                        removed.push(*hash);
+                    }
                     let dynamo_id = mapping.dynamo_id;
                     mapping.tiers &= !tier_bit(tier);
                     self.mapped_residencies -= 1;
@@ -442,9 +438,15 @@ impl EngineMmState {
                     }
                     false
                 }
-                _ => true,
+                _ => !translated,
             }
         });
+        if !removed.is_empty() {
+            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
+                stored: Vec::new(),
+                removed,
+            }));
+        }
     }
 
     /// Forget all state for a worker after the engine cleared its cache.
@@ -487,32 +489,45 @@ impl EngineMmState {
 }
 
 /// Rewrite labeled spans in one block, rejecting any unmapped media tokens.
-fn rewrite_block(tokens: &mut [u32], info: Option<&BlockExtraInfo>) -> Result<(), BlockIssue> {
-    if info.is_none() {
-        return if tokens
+fn rewrite_block(tokens: &mut [u32], info: Option<&BlockExtraInfo>) -> bool {
+    let Some(info) = info else {
+        return !tokens
             .iter()
-            .any(|&token| u64::from(token) >= MM_PAD_SHIFT_VALUE)
+            .any(|&token| u64::from(token) >= MM_PAD_SHIFT_VALUE);
+    };
+    // Most media blocks contain one span and need no coverage allocation.
+    if let [object] = info.mm_objects.as_slice()
+        && let [(start, end)] = object.offsets.as_slice()
+    {
+        let (start, end) = (*start, *end);
+        if start >= end
+            || end > tokens.len()
+            || tokens[..start]
+                .iter()
+                .chain(&tokens[end..])
+                .any(|&token| u64::from(token) >= MM_PAD_SHIFT_VALUE)
+            || tokens[start..end]
+                .iter()
+                .any(|&token| u64::from(token) < MM_PAD_SHIFT_VALUE)
         {
-            Err(BlockIssue::Unmapped)
-        } else {
-            Ok(())
-        };
+            return false;
+        }
+        tokens[start..end].fill(pad_value_for_mm_hash(object.mm_hash));
+        return true;
     }
     let mut covered = vec![false; tokens.len()];
-    if let Some(info) = info {
-        for object in &info.mm_objects {
-            let pad = pad_value_for_mm_hash(object.mm_hash);
-            for &(start, end) in &object.offsets {
-                if start >= end || end > tokens.len() {
-                    return Err(BlockIssue::InvalidSpan);
+    for object in &info.mm_objects {
+        let pad = pad_value_for_mm_hash(object.mm_hash);
+        for &(start, end) in &object.offsets {
+            if start >= end || end > tokens.len() {
+                return false;
+            }
+            for position in start..end {
+                if covered[position] || u64::from(tokens[position]) < MM_PAD_SHIFT_VALUE {
+                    return false;
                 }
-                for position in start..end {
-                    if covered[position] || u64::from(tokens[position]) < MM_PAD_SHIFT_VALUE {
-                        return Err(BlockIssue::InvalidSpan);
-                    }
-                    tokens[position] = pad;
-                    covered[position] = true;
-                }
+                tokens[position] = pad;
+                covered[position] = true;
             }
         }
     }
@@ -520,8 +535,5 @@ fn rewrite_block(tokens: &mut [u32], info: Option<&BlockExtraInfo>) -> Result<()
         .iter()
         .zip(&covered)
         .any(|(&token, &covered)| !covered && u64::from(token) >= MM_PAD_SHIFT_VALUE);
-    if unmapped {
-        return Err(BlockIssue::Unmapped);
-    }
-    Ok(())
+    !unmapped
 }

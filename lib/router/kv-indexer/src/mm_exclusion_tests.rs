@@ -10,7 +10,7 @@
 
 use serde_json::{Value, json};
 
-use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, RouterEvent};
+use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
 use dynamo_kv_hashing::LocalBlockHash;
@@ -253,18 +253,11 @@ async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
             7,
             removed(&[E_IX, 4, 5, E_KX, E_T, 7, 6]),
         );
-        let mut expected = vec![4, 5, text_ids[1], text_ids[0], text_ids[2], text_ids[3]];
-        if capacity == 0 {
-            expected.insert(0, E_IX);
-        }
+        let expected = vec![text_ids[1], text_ids[0], text_ids[2], text_ids[3]];
         assert_eq!(removed_ids(&evict), expected);
         let event = router_event(A, &evict);
         assert_eq!(relay.apply_event(event.clone()).first_error(), None);
-        assert_eq!(
-            indexes.radix.apply_event(event.clone()),
-            Err(KvCacheEventError::BlockNotFound)
-        );
-        indexes.crtc.apply_event_and_wait(event).await.unwrap();
+        indexes.apply(A, &evict).await;
         assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
         assert_eq!(
             indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
@@ -429,31 +422,38 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
 /// only that rank's exclusions; another tier never held the excluded blocks.
 #[test]
 fn exclusions_are_scoped_to_worker_rank_and_tier() {
-    let mut normalizer = sglang_mm_normalizer();
-    let rank0 = WorkerWithDpRank::new(A, 0);
-    let rank1 = WorkerWithDpRank::new(A, 1);
-    let image_store = || {
-        stored(
-            None,
-            &[
-                block(E_T, text(100)),
-                block(E_IX, image(IMAGE_X, BLOCK)),
-                block(E_KX, text(300)),
-            ],
-        )
-    };
-    run_on(&mut normalizer, rank0, 1, image_store());
-    run_on(&mut normalizer, rank1, 1, image_store());
+    for scoped in [false, true] {
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(scoped);
+        let rank0 = WorkerWithDpRank::new(A, 0);
+        let rank1 = WorkerWithDpRank::new(A, 1);
+        let image_store = || {
+            stored(
+                None,
+                &[
+                    block(E_T, text(100)),
+                    block(E_IX, image(IMAGE_X, BLOCK)),
+                    block(E_KX, text(300)),
+                ],
+            )
+        };
+        run_on(&mut normalizer, rank0, 1, image_store());
+        run_on(&mut normalizer, rank1, 1, image_store());
 
-    let mut host_remove = removed(&[E_IX]);
-    host_remove["medium"] = json!("CPU_PINNED");
-    let host = run_on(&mut normalizer, rank0, 2, host_remove);
-    assert_eq!(removed_ids(&host), vec![E_IX]);
+        let mut host_remove = removed(&[E_IX]);
+        host_remove["medium"] = json!("CPU_PINNED");
+        let host = run_on(&mut normalizer, rank0, 2, host_remove);
+        assert_eq!(removed_ids(&host), if scoped { vec![] } else { vec![E_IX] });
 
-    let clear = run_on(&mut normalizer, rank0, 3, cleared());
-    assert!(matches!(clear.event.data, KvCacheEventData::Cleared));
-    let rank0_evict = run_on(&mut normalizer, rank0, 4, removed(&[E_IX, E_KX]));
-    assert_eq!(removed_ids(&rank0_evict), vec![E_IX, E_KX]);
-    let rank1_evict = run_on(&mut normalizer, rank1, 2, removed(&[E_IX, E_KX]));
-    assert!(removed_ids(&rank1_evict).is_empty());
+        let clear = run_on(&mut normalizer, rank0, 3, cleared());
+        assert!(matches!(clear.event.data, KvCacheEventData::Cleared));
+        let rank0_evict = run_on(&mut normalizer, rank0, 4, removed(&[E_IX, E_KX]));
+        assert_eq!(
+            removed_ids(&rank0_evict),
+            if scoped { vec![] } else { vec![E_IX, E_KX] }
+        );
+        let rank1_evict = run_on(&mut normalizer, rank1, 2, removed(&[E_IX, E_KX]));
+        assert!(removed_ids(&rank1_evict).is_empty());
+    }
 }

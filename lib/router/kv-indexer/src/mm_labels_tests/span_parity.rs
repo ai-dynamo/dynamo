@@ -5,9 +5,82 @@
 //! match what the frontend computes for the same request.
 
 use super::*;
+use serde_json::json;
 
 /// A named list of `(start, length, label)` spans for one block.
 type SpanCase = (&'static str, Vec<(u32, u32, u64)>);
+
+#[test]
+fn engine_owned_unscoped_text_ignores_routing_spans() {
+    for engine_owned in [false, true] {
+        let mut normalizer =
+            ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(engine_owned);
+        let event = run(
+            &mut normalizer,
+            A,
+            1,
+            stored(
+                None,
+                &[block(E_T, text(100), vec![(0, BLOCK as u32, LABEL_U)])],
+            ),
+        );
+        let actual = &store_data(&event).unwrap().blocks[0];
+        assert_eq!(actual.block_hash.0, E_T);
+        if engine_owned {
+            assert_eq!(actual.tokens_hash, request_hashes(&[text(100)])[0]);
+            assert!(actual.mm_extra_info.is_none());
+        } else {
+            assert!(
+                actual.mm_extra_info.is_some(),
+                "legacy metadata is retained"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_span_matches_multiple_spans_across_block_sizes() {
+    for size in [16, 128, 256] {
+        for defect in [None, Some("text inside"), Some("uncovered media")] {
+            let mut tokens = image(IMAGE_X, size);
+            tokens[0] = 42;
+            tokens[size - 1] = 43;
+            match defect {
+                Some("text inside") => tokens[3] = 44,
+                Some("uncovered media") => tokens[0] = IMAGE_X[0],
+                _ => {}
+            }
+            let spans = [
+                json!([[1, size - 2, format!("{LABEL_U:016x}")]]),
+                json!([
+                    [1, size / 2 - 1, format!("{LABEL_U:016x}")],
+                    [size / 2, size / 2 - 1, format!("{LABEL_U:016x}")]
+                ]),
+            ];
+            let events = spans.map(|spans| {
+                let mut normalizer = ZmqEventNormalizer::new(size as u32)
+                    .with_engine_owned_mm_identity(true)
+                    .with_mm_request_cache_scope(true);
+                run(
+                    &mut normalizer,
+                    A,
+                    1,
+                    json!({
+                        "type": "BlockStored", "block_hashes": [E_IX],
+                        "parent_block_hash": null, "token_ids": tokens,
+                        "block_size": size, "lora_id": null,
+                        "mm_routing_spans": [spans],
+                    }),
+                )
+            });
+            assert_eq!(
+                events[0].event.data, events[1].event.data,
+                "{size}, {defect:?}"
+            );
+            assert_eq!(store_data(&events[0]).is_some(), defect.is_none());
+        }
+    }
+}
 
 #[test]
 fn invalid_or_overflowing_labels_leave_media_unmapped() {
