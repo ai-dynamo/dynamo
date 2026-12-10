@@ -46,10 +46,10 @@ available on other instance families as well (see
 
 | Instance family                | GPU              | EFAs per node | Aggregate EFA bandwidth | Arch   |
 |-------------------------------|-----------------|--------------|------------------------|--------|
-| `p5.48xlarge` / `p5e.48xlarge` | 8× H100 / H200   | 32           | 3.2 Tbps               | x86_64 |
-| `p5en.48xlarge`               | 8× H200          | 32           | 3.2 Tbps               | x86_64 |
-| `p6-b200.48xlarge`            | 8× B200          | see EC2 docs | 3.2 Tbps               | x86_64 |
-| `p6-b300.48xlarge`            | 8× B300          | 16 (1 GPU : 2 EFAs) | see EC2 docs    | x86_64 |
+| `p5.48xlarge` / `p5e.48xlarge` | 8× H100 / H200   | 32 (4 per GPU) | 3.2 Tbps             | x86_64 |
+| `p5en.48xlarge`               | 8× H200          | 16 (2 per GPU) | 3.2 Tbps             | x86_64 |
+| `p6-b200.48xlarge`            | 8× B200          | 8 (1 per GPU)  | 3.2 Tbps             | x86_64 |
+| `p6-b300.48xlarge`            | 8× B300          | 16 (2 per GPU) | 6.4 Tbps             | x86_64 |
 | `g7e` (multi-GPU sizes)       | multiple GPUs per instance | see EC2 docs | see EC2 docs   | x86_64 |
 
 **Additional requirements beyond the device plugin setup:**
@@ -247,8 +247,9 @@ How it works:
   allocation where the GPU and all 4 EFAs report the same `pcieRoot`.
 
 For other GPU families, change the CEL expression and the EFA count to match the
-instance's GPU-to-EFA ratio. For example, `p6-b300.48xlarge` has 8 GPUs and 16 EFAs, a
-1:2 ratio, so use `count: 2`.
+instance's GPU-to-EFA ratio, shown in the table above. The template's `count: 4` is
+specific to `p5.48xlarge` and `p5e.48xlarge`. Use `count: 2` on `p5en.48xlarge` and
+`p6-b300.48xlarge` (2 EFAs per GPU) and `count: 1` on `p6-b200.48xlarge` (1 EFA per GPU).
 
 <Info>
 The 32-device-per-ResourceClaim limit means you cannot use `allocationMode: All`
