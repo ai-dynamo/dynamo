@@ -6,6 +6,7 @@ use crate::otlp::DEFAULT_OTLP_ENDPOINT;
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use jsonschema::{Draft, JSONSchema};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -455,8 +456,6 @@ fn distributed_context_creates_traceparent_with_stored_flags() {
         trace_flags: "00".to_string(),
         parent_id: None,
         tracestate: None,
-        start: None,
-        end: None,
         x_request_id: None,
         request_id: None,
     };
