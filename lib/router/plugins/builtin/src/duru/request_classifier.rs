@@ -78,11 +78,7 @@ impl DuruInnerState {
     }
 
     fn sync_expired_programs(&mut self, now: Instant) {
-        let expired = self.ta.expire_retained_programs_list(now);
-        if !expired.is_empty() {
-            for session_id in expired {
-                self.live_u.end_agent(&session_id, now);
-            }
+        if !self.ta.expire_retained_programs_list(now).is_empty() {
             self.invalidate_gate_cache();
         }
     }
@@ -147,19 +143,14 @@ impl SharedState {
         }
     }
 
-    fn resolve_root_id(&self, session: &SessionContext) -> String {
-        if let Some(header) = self.config.root_header.as_deref()
-            && let Some(values) = session.agent_headers().get(header)
-            && let Some(first) = values.iter().find(|value| !value.trim().is_empty())
-        {
-            return first.trim().to_owned();
-        }
-        if let Some(parent) = session.parent_session_id()
-            && !parent.trim().is_empty()
-        {
-            return parent.trim().to_owned();
-        }
-        session.session_id().to_owned()
+    fn explicit_root<'a>(&self, session: &'a SessionContext) -> Option<&'a str> {
+        let header = self.config.root_header.as_deref()?;
+        session
+            .agent_headers()
+            .get(header)?
+            .iter()
+            .map(|value| value.trim())
+            .find(|value| !value.is_empty())
     }
 }
 
@@ -210,7 +201,6 @@ impl RequestClassifier for DuruClassifier {
             );
         };
         let session_id = session.session_id().to_owned();
-        let root_id = self.inner.resolve_root_id(session);
         let session_final = session.session_final() == Some(true);
         let prompt_tokens = info.isl_tokens();
         let prompt_hashes = request
@@ -242,7 +232,10 @@ impl RequestClassifier for DuruClassifier {
                 self.inner.block_size,
                 now,
             );
-            inner.live_u.ensure_agent(&root_id, &session_id, now);
+            let root_id = inner
+                .history
+                .resolve_root_id(session, self.inner.explicit_root(session));
+            inner.live_u.start_request(&root_id, &session_id, now);
             let score = inner.live_u.effective_score(
                 &root_id,
                 prompt_tokens,
@@ -308,9 +301,9 @@ impl RequestClassifier for DuruClassifier {
                             meta.session_final,
                             now,
                         );
-                        if meta.session_final {
-                            inner.live_u.end_agent(&meta.session_id, now);
-                        }
+                        inner
+                            .live_u
+                            .finish_request(&meta.root_id, &meta.session_id, now);
                     }
                 }
                 ClassifyEvent::Aborted { request_id, .. } => {
@@ -341,9 +334,9 @@ impl RequestClassifier for DuruClassifier {
                             meta.session_final,
                             now,
                         );
-                        if meta.session_final {
-                            inner.live_u.end_agent(&meta.session_id, now);
-                        }
+                        inner
+                            .live_u
+                            .finish_request(&meta.root_id, &meta.session_id, now);
                     }
                 }
                 ClassifyEvent::Sent { .. } | ClassifyEvent::Responding { .. } | _ => {}
@@ -653,6 +646,104 @@ mod tests {
             let inner = classifier.inner.state.lock();
             assert_eq!(inner.requests["r2"].standalone_cached_tokens, 32);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn entitlement_counts_a_session_until_its_last_request_ends() {
+        let mut classifier = test_classifier(DuruConfig {
+            capacity_override: Some(4.0),
+            ..DuruConfig::default()
+        });
+        let session = SessionContext::new("agent".into(), None, None, None);
+        let request = |id| classify_request(32, Some(id), Some(session.clone()), None);
+        classify(&mut classifier, request("first")).unwrap();
+        classify(&mut classifier, request("queued")).unwrap();
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        classifier
+            .on_event(ClassifyEvent::Completed {
+                request_id: "first".into(),
+                worker: WorkerWithDpRank::new(1, 0),
+                context_tokens: Some(48),
+            })
+            .await;
+        let after_first = classifier
+            .inner
+            .state
+            .lock()
+            .live_u
+            .measured("agent")
+            .unwrap();
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        classifier
+            .on_event(ClassifyEvent::Aborted {
+                request_id: "queued".into(),
+                worker: None,
+                error: None,
+            })
+            .await;
+        // Both intervals count once, including the interval spent only in the queue.
+        let after_abort = classifier
+            .inner
+            .state
+            .lock()
+            .live_u
+            .measured("agent")
+            .unwrap();
+        assert_eq!(after_abort, 2.0 * after_first);
+
+        // The non-final session makes a tool call before it needs the model again.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        classify(&mut classifier, request("next")).unwrap();
+        assert_eq!(
+            classifier.inner.state.lock().live_u.measured("agent"),
+            Some(after_abort)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_sessions_inherit_the_stored_root_unless_an_explicit_root_is_supplied() {
+        let mut classifier = test_classifier(DuruConfig {
+            root_header: Some("x-root".into()),
+            ..DuruConfig::default()
+        });
+        let submit = |classifier: &mut DuruClassifier,
+                      id: &str,
+                      agent: &str,
+                      parent: Option<&str>,
+                      root: Option<&str>| {
+            let mut session =
+                SessionContext::new(agent.into(), parent.map(str::to_owned), None, None);
+            if let Some(root) = root {
+                session = session.with_agent_headers(Arc::new(
+                    [("x-root".to_owned(), vec![root.to_owned()])].into(),
+                ));
+            }
+            classify(
+                classifier,
+                classify_request(32, Some(id), Some(session), None),
+            )
+            .unwrap();
+            classifier.inner.state.lock().requests[id].root_id.clone()
+        };
+        assert_eq!(submit(&mut classifier, "a1", "A", None, None), "A");
+        assert_eq!(submit(&mut classifier, "b1", "B", Some("A"), None), "A");
+        classifier
+            .on_event(ClassifyEvent::Completed {
+                request_id: "b1".into(),
+                worker: WorkerWithDpRank::new(1, 0),
+                context_tokens: Some(48),
+            })
+            .await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(submit(&mut classifier, "c1", "C", Some("B"), None), "A");
+        assert_eq!(submit(&mut classifier, "c2", "C", None, None), "A");
+        assert_eq!(
+            submit(&mut classifier, "d1", "D", Some("C"), Some("other")),
+            "other"
+        );
+        assert_eq!(submit(&mut classifier, "e1", "E", Some("D"), None), "other");
     }
 
     #[test]
