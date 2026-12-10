@@ -2681,7 +2681,7 @@ class ResponsesStreamPayloadWithLogprobs(ResponsesStreamPayload):
         ), f"Expected 1 response.completed, got {len(completed)}"
         final = completed[0]["response"]
         assert final.get("top_logprobs") == top_logprobs, "top_logprobs echo mismatch"
-        final_entries = final["output"][0]["content"][0]["logprobs"]
+        final_entries = ResponsesPayload.message_item(final)["content"][0]["logprobs"]
         assert [lp["token"] for lp in final_entries] == done_tokens
         output_tokens = final["usage"]["output_tokens"]
         assert (
