@@ -38,6 +38,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 use pyo3_async_runtimes::TaskLocals;
 use pythonize::{depythonize, pythonize};
+use tracing::Instrument;
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
@@ -1726,19 +1727,22 @@ fn forward_python_stream(
     mut items: crate::engine::PyItemStream,
 ) -> BoxStream<'static, PyResult<Py<PyAny>>> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
-        let unsent = loop {
-            let Some(item) = items.next().await else {
-                break None;
+    tokio::spawn(
+        async move {
+            let unsent = loop {
+                let Some(item) = items.next().await else {
+                    break None;
+                };
+                if let Err(tokio::sync::mpsc::error::SendError(item)) = tx.send(item).await {
+                    break Some(item);
+                }
             };
-            if let Err(tokio::sync::mpsc::error::SendError(item)) = tx.send(item).await {
-                break Some(item);
-            }
-        };
-        // Drop under the GIL: otherwise pyo3 defers the decref, and a dropped
-        // generator's `finally` waits for the next request.
-        tokio::task::spawn_blocking(move || Python::attach(|_| drop((items, unsent))));
-    });
+            // Drop under the GIL: otherwise pyo3 defers the decref, and a dropped
+            // generator's `finally` waits for the next request.
+            tokio::task::spawn_blocking(move || Python::attach(|_| drop((items, unsent))));
+        }
+        .in_current_span(),
+    );
     Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
