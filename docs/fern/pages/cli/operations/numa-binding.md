@@ -351,19 +351,6 @@ For NIXL with UCX, a backend `device_list` can override `UCX_NET_DEVICES`; inspe
 config. `NCCL_IB_HCA` and `NCCL_SOCKET_IFNAME` configure NCCL only. See the
 [NIXL device override](https://github.com/ai-dynamo/nixl/blob/v1.5.0/src/plugins/ucx/ucx_utils.cpp#L480).
 
-If a UCX deployment needs TCP as well as RDMA, keep a reachable TCP interface eligible.
-For a single rank whose verified local HCA is `mlx5_0`, port `1`, and TCP interface is `eth0`:
-
-```bash
-export UCX_NET_DEVICES=mlx5_0:1,eth0
-export UCX_TLS=rc,cuda_ipc,cuda_copy,sm,self,tcp
-```
-
-Replace both device names for the worker. With vLLM's per-rank mapping, inherit only the TCP
-interface (`UCX_NET_DEVICES=eth0`) so vLLM can add each rank's HCA. `UCX_TLS` selects transports,
-not placement; this example also permits TCP payload fallback. Check UCX logs for the intended
-RDMA path. See [UCX transport controls](https://github.com/openucx/ucx/blob/v1.21.0/docs/source/faq.md#which-transports-does-ucx-use).
-
 ## Verify Effective Placement
 
 First test the policy in the container or scheduler task that launches the worker. For node `0`:
