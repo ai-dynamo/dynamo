@@ -1758,11 +1758,18 @@ class TestGenerateLocally:
         "error",
         [
             ValueError("invalid sampling bounds"),
+            ValueError(
+                "Gemma4 requests containing multiple multimodal input types are not supported."
+            ),
             NotImplementedError("unsupported input path"),
         ],
-        ids=["value-error", "not-implemented-error"],
+        ids=[
+            "value-error",
+            "gemma4-mixed-multimodal-value-error",
+            "not-implemented-error",
+        ],
     )
-    async def test_presubmit_validation_error_is_request_local(self, error):
+    async def test_presubmit_validation_error_raises_invalid_argument(self, error):
         handler = self._make_handler()
         handler.engine.llm.generate_async = MagicMock(side_effect=error)
         handler._initiate_shutdown = mock.AsyncMock()
@@ -1772,21 +1779,16 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(InvalidArgument) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert str(exc_info.value) == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_bind_compatible_presubmit_type_error_is_request_local(self):
+    async def test_bind_compatible_presubmit_type_error_raises_invalid_argument(self):
         handler = self._make_handler()
         error = TypeError("malformed inputs")
 
@@ -1811,17 +1813,12 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(InvalidArgument) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert str(exc_info.value) == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio

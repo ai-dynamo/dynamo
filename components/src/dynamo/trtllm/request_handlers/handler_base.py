@@ -1455,11 +1455,7 @@ class HandlerBase(BaseGenerativeHandler):
                     type(e).__name__,
                     error_msg,
                 )
-                yield {
-                    "finish_reason": {"error": error_msg},
-                    "token_ids": [],
-                }
-                return
+                raise InvalidArgument(error_msg) from e
 
             # Log the Dynamo-to-engine request-ID mapping exactly once per
             # request, immediately after submission. This is the only place the
