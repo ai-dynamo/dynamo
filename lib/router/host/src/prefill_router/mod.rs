@@ -823,8 +823,6 @@ fn park_or_abort_lifecycle(
     }
 }
 
-/// Reports one response item's tokens to the lifecycle: its output tokens, then the engine's
-/// context total when the item carries usage.
 fn observe_response_tokens(
     lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
     item: &Annotated<LLMEngineOutput>,
@@ -838,56 +836,79 @@ fn observe_response_tokens(
     }
 }
 
-/// Drives the classifier lifecycle from the decode response stream, as decode's own
-/// `monitor_response_stream` judges it: the stream completed only if it ended without an error
-/// item and without a terminal frame whose finish reason reports a failure.
+/// The decode response stream, driving the classifier lifecycle as decode's own
+/// `monitor_response_stream` judges a response: it completed only if the stream ended without
+/// an error item, without a terminal frame whose finish reason reports a failure, and without
+/// a stop.
+///
+/// A plain adapter, not a generator with a `select!`: this runs once per response item.
+struct LifecycleStream {
+    response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    context: Arc<dyn AsyncEngineContext>,
+    /// `None` once the lifecycle has ended.
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    migration_state: Option<MigrationState>,
+    /// Decode withholds a failed terminal frame until its stream ends, so one that is still
+    /// the last frame at the end of the stream ended the request.
+    failed_terminal: bool,
+}
+
+impl futures::Stream for LifecycleStream {
+    type Item = Annotated<LLMEngineOutput>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        // A failed item ended the lifecycle, and ends the stream with it.
+        let Some(lifecycle) = this.lifecycle.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let Some(item) = std::task::ready!(this.response_stream.poll_next_unpin(cx)) else {
+            // Decode ends its stream when the request is stopped, so a stop arrives here as
+            // the end of the stream and must not count as a completion.
+            let completed = !this.failed_terminal && !this.context.is_stopped();
+            if let Some(mut lifecycle) = this.lifecycle.take() {
+                if completed {
+                    lifecycle.complete();
+                } else {
+                    lifecycle.abort(None);
+                }
+            }
+            return std::task::Poll::Ready(None);
+        };
+        lifecycle.responding();
+        observe_response_tokens(lifecycle, &item);
+        match classify_response_item(&item) {
+            ResponseItemOutcome::Failed => park_or_abort_lifecycle(
+                this.lifecycle.take(),
+                this.migration_state.as_ref(),
+                item.error.as_ref().map(|error| error as _),
+            ),
+            ResponseItemOutcome::DrainableTerminal => this.failed_terminal = true,
+            ResponseItemOutcome::Healthy => this.failed_terminal = false,
+        }
+        std::task::Poll::Ready(Some(item))
+    }
+}
+
 fn observe_classifier_lifecycle(
-    mut response_stream: ManyOut<Annotated<LLMEngineOutput>>,
-    mut lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>,
+    response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>,
     migration_state: Option<MigrationState>,
 ) -> ManyOut<Annotated<LLMEngineOutput>> {
     let context = response_stream.context();
-    let stream_ctx = context.clone();
-    let wrapped = async_stream::stream! {
-        let stopped = stream_ctx.stopped();
-        tokio::pin!(stopped);
-        // Decode withholds a failed terminal frame until its stream ends, so one that is
-        // still the last frame at EOF ended the request.
-        let mut failed_terminal = false;
-        let completed = loop {
-            tokio::select! {
-                biased;
-                _ = &mut stopped => break false,
-                item = response_stream.next() => {
-                    let Some(item) = item else {
-                        break !failed_terminal;
-                    };
-                    lifecycle.responding();
-                    observe_response_tokens(&mut lifecycle, &item);
-                    match classify_response_item(&item) {
-                        ResponseItemOutcome::Failed => {
-                            park_or_abort_lifecycle(
-                                Some(lifecycle),
-                                migration_state.as_ref(),
-                                item.error.as_ref().map(|error| error as _),
-                            );
-                            yield item;
-                            return;
-                        }
-                        ResponseItemOutcome::DrainableTerminal => failed_terminal = true,
-                        ResponseItemOutcome::Healthy => failed_terminal = false,
-                    }
-                    yield item;
-                }
-            }
-        };
-        if completed {
-            lifecycle.complete();
-        } else {
-            lifecycle.abort(None);
-        }
-    };
-    ResponseStream::new(Box::pin(wrapped), context)
+    ResponseStream::new(
+        Box::pin(LifecycleStream {
+            response_stream,
+            context: context.clone(),
+            lifecycle: Some(lifecycle),
+            migration_state,
+            failed_terminal: false,
+        }),
+        context,
+    )
 }
 
 /// Attaches `lifecycle` to the attempt that produced `result`: a response stream drives it to

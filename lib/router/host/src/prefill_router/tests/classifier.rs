@@ -712,6 +712,55 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
     );
 }
 
+#[tokio::test]
+async fn request_stopped_during_decode_aborts_the_lifecycle() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
+    // Decode never produces its output: the stop below is what ends the stream.
+    let decode_dispatch = ScriptedDispatch::new(vec![decode_gated_response(
+        Arc::new(Notify::new()),
+        vec![40],
+    )]);
+    let fixture = DisaggFixture::new(
+        "test-prefill-cls-stop",
+        RouterMode::KV,
+        Box::new(RecordingClassifier {
+            events: tx,
+            backend_priority: None,
+            reject_with: None,
+        }),
+        prefill_dispatch,
+        decode_dispatch,
+    )
+    .await;
+
+    let stream = fixture
+        .run("req-stop", test_request(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    stream.context().stop_generating();
+    assert!(stream.collect::<Vec<_>>().await.is_empty());
+
+    // Decode ends its stream on the stop; that end is not a completion.
+    let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
+    for expected in [
+        ObservedEvent::Classify {
+            request_id: "req-stop".to_string(),
+        },
+        ObservedEvent::Sent {
+            request_id: "req-stop".to_string(),
+            worker: prefill_worker,
+        },
+        ObservedEvent::Aborted {
+            request_id: "req-stop".to_string(),
+            worker: Some(prefill_worker),
+            has_error: false,
+        },
+    ] {
+        assert_eq!(next_event(&mut rx).await, expected);
+    }
+}
+
 /// Moves every request to one policy class.
 struct ClassOverride(&'static str);
 
