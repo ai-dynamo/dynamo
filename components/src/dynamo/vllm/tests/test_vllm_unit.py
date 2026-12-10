@@ -387,18 +387,24 @@ def test_connector_to_kv_transfer_json_single():
 
 
 def test_connector_to_kv_transfer_json_multi():
-    """Test _connector_to_kv_transfer_json wraps multiple connectors in PdConnector."""
+    """Test _connector_to_kv_transfer_json wraps FlexKV+NIXL in PdConnector and LMCacheMP+NIXL in MultiConnector."""
     result = json.loads(
         _connector_to_kv_transfer_json(["lmcache", "nixl"], "kv_consumer")
     )
-    assert result["kv_connector"] == "PdConnector"
+    assert result["kv_connector"] == "MultiConnector"
     assert result["kv_role"] == "kv_both"
-    assert result["kv_connector_module_path"] == "dynamo.vllm.pd_connector"
+    assert "kv_connector_module_path" not in result
     nested = result["kv_connector_extra_config"]["connectors"]
     assert {c["kv_connector"]: c["kv_role"] for c in nested} == {
-        "LMCacheConnectorV1": "kv_both",
+        "LMCacheMPConnector": "kv_both",
         "NixlConnector": "kv_consumer",
     }
+
+    pd_result = json.loads(
+        _connector_to_kv_transfer_json(["flexkv", "nixl"], "kv_consumer")
+    )
+    assert pd_result["kv_connector"] == "PdConnector"
+    assert pd_result["kv_connector_module_path"] == "dynamo.vllm.pd_connector"
 
 
 def test_pd_connector_importable_from_module_path():
