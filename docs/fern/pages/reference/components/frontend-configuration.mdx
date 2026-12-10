@@ -907,12 +907,13 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: one of the engine plugins linked into the build. Dynamo ships
-  `sglang` and the experimental `policy-scheduler` described below. The default `sglang` connects
-  to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port`
-  and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend
-  does not serve an engine that reports it. An unknown type fails startup with the list of
-  accepted ones.
+  Engine type behind `--engine-url`: `sglang` or the experimental `policy-scheduler` described
+  below, which Dynamo ships, or an engine type that a custom image adds through the engine
+  catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
+  or later) started with `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to
+  cumulative output, and the frontend does not serve an engine that reports it. Direct mode does
+  not accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An
+  unknown type fails startup with the list of accepted ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
