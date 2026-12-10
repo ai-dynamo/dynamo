@@ -811,6 +811,21 @@ fn park_or_abort_lifecycle(
     }
 }
 
+/// Reports one response item's tokens to the lifecycle: its output tokens, then the engine's
+/// context total when the item carries usage.
+fn observe_response_tokens(
+    lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
+    item: &Annotated<LLMEngineOutput>,
+) {
+    let Some(data) = item.data.as_ref() else {
+        return;
+    };
+    lifecycle.observe_output_tokens(data.token_ids.len());
+    if let Some(usage) = data.completion_usage.as_ref() {
+        lifecycle.observe_context_tokens(usage.total_tokens as usize);
+    }
+}
+
 /// Drives the classifier lifecycle from the decode response stream, as decode's own
 /// `monitor_response_stream` judges it: the stream completed only if it ended without an error
 /// item and without a terminal frame whose finish reason reports a failure.
@@ -836,16 +851,7 @@ fn observe_classifier_lifecycle(
                         break !failed_terminal;
                     };
                     lifecycle.responding();
-                    if let Some(data) = item.data.as_ref() {
-                        lifecycle.observe_output_tokens(data.token_ids.len());
-                        if let Some(total_tokens) = data
-                            .completion_usage
-                            .as_ref()
-                            .map(|usage| usage.total_tokens as usize)
-                        {
-                            lifecycle.observe_context_tokens(total_tokens);
-                        }
-                    }
+                    observe_response_tokens(&mut lifecycle, &item);
                     match classify_response_item(&item) {
                         ResponseItemOutcome::Failed => {
                             park_or_abort_lifecycle(
@@ -1091,16 +1097,7 @@ impl PrefillRouter {
             PrefillOutcome::Terminal { output } => {
                 if let Some(mut lifecycle) = request_lifecycle {
                     lifecycle.responding();
-                    if let Some(data) = output.data.as_ref() {
-                        lifecycle.observe_output_tokens(data.token_ids.len());
-                        if let Some(total_tokens) = data
-                            .completion_usage
-                            .as_ref()
-                            .map(|usage| usage.total_tokens as usize)
-                        {
-                            lifecycle.observe_context_tokens(total_tokens);
-                        }
-                    }
+                    observe_response_tokens(&mut lifecycle, &output);
                     lifecycle.complete();
                 }
                 let output = strip_terminal_disaggregated_params(*output);
