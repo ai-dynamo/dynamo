@@ -58,8 +58,7 @@ pub use multimodal_embedding_cache::MultimodalEmbeddingCachePublisher;
 use sinks::EventPlanePublisher;
 pub use worker_metrics::WorkerMetricsPublisher;
 pub use worker_query_endpoint::{
-    KvStateAgentStatusCell, start_worker_kv_query_endpoint,
-    start_worker_kv_query_endpoint_with_status,
+    KvStateAgentStatusCell, start_worker_kv_query_endpoint_with_status,
 };
 use zmq_listener::start_zmq_listener;
 
@@ -571,12 +570,13 @@ impl KvEventPublisher {
             let publisher_id = event_publisher.publisher_id();
 
             let recovery_endpoint = if let Some(local_indexer) = local_indexer_clone.as_ref() {
-                match start_worker_kv_query_endpoint(
+                match start_worker_kv_query_endpoint_with_status(
                     component.clone(),
                     publisher_id,
                     worker_id,
                     dp_rank,
                     local_indexer.clone(),
+                    None,
                 )
                 .await
                 {
