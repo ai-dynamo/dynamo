@@ -5067,7 +5067,6 @@ func mpiSSHKeyDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 					}
 					entry.deployment = converted
 				}
-				entry.wantWebhookErrs = []string{entry.wantFieldErrors[0].Error()}
 				tests = append(tests, entry)
 			}
 		}
@@ -5139,9 +5138,6 @@ func mpiSSHKeyDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 							t.Fatal(err)
 						}
 						entry.oldDeployment, entry.deployment = previous, converted
-					}
-					for _, expected := range entry.wantFieldErrors {
-						entry.wantWebhookErrs = append(entry.wantWebhookErrs, expected.Error())
 					}
 					tests = append(tests, entry)
 				}
