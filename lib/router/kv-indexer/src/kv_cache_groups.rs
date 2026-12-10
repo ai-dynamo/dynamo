@@ -4094,6 +4094,7 @@ mod tests {
                         medium: medium.map(str::to_string),
                         lora_name: None,
                         cache_namespace: None,
+                        request_cache_salt: None,
                         block_mm_infos: None,
                         is_eagle: None,
                         group_idx: Some(group),

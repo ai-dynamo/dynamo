@@ -171,7 +171,7 @@ pub struct HttpAsyncEngine(pub PythonAsyncEngine);
 
 impl From<PythonAsyncEngine> for HttpAsyncEngine {
     fn from(engine: PythonAsyncEngine) -> Self {
-        Self(engine)
+        Self(engine.with_raw_entry_errors())
     }
 }
 

@@ -77,6 +77,13 @@ fn detect_has_context(generator: &Py<PyAny>) -> bool {
 /// item is either a `Py<PyAny>` frame or the `PyErr` the generator raised.
 pub(crate) type PyItemStream = Pin<Box<dyn Stream<Item = PyResult<Py<PyAny>>> + Send>>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum EntryErrorMode {
+    Classified,
+    // The HTTP adapter owns raw status handling and local startup diagnostics.
+    Raw,
+}
+
 /// Invoke the Python `generate` callable and convert the async generator it
 /// returns into a Rust [`Stream`] of `Py<PyAny>` items.
 ///
@@ -97,6 +104,7 @@ pub(crate) async fn invoke_generator<F, G>(
     to_python_input: F,
     to_python_kwargs: Option<G>,
     nvtx_key: Option<u64>,
+    entry_error_mode: EntryErrorMode,
 ) -> Result<PyItemStream>
 where
     F: FnOnce(Python) -> PyResult<Py<PyAny>> + Send + 'static,
@@ -107,7 +115,7 @@ where
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.invoke_generator", nvtx_key);
-        Python::attach(|py| {
+        Python::attach(|py| -> Result<PyItemStream> {
             let python_input = to_python_input(py)?;
 
             // The closure returns the FULL kwarg list rather than just the
@@ -125,10 +133,18 @@ where
                 }
                 // Legacy: no keyword arguments at all.
                 None => generator.call1(py, (python_input,)),
-            }?;
+            }
+            .map_err(|error| match entry_error_mode {
+                EntryErrorMode::Classified => Error::new(map_python_exception(error)),
+                EntryErrorMode::Raw => Error::new(error),
+            })?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());
-            demand_driven_python_stream(locals, gen_result.into_bound(py), nvtx_key)
+            Ok(demand_driven_python_stream(
+                locals,
+                gen_result.into_bound(py),
+                nvtx_key,
+            )?)
         })
     })
     .await
@@ -242,6 +258,11 @@ impl PythonAsyncEngine {
 }
 
 impl PythonAsyncEngine {
+    pub(crate) fn with_raw_entry_errors(mut self) -> Self {
+        self.0.entry_error_mode = EntryErrorMode::Raw;
+        self
+    }
+
     pub(crate) fn chat_engine(
         &self,
         runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
@@ -432,6 +453,7 @@ pub struct PythonServerStreamingEngine {
     generator: Arc<Py<PyAny>>,
     event_loop: Arc<Py<PyAny>>,
     has_context: bool,
+    entry_error_mode: EntryErrorMode,
 }
 
 impl PythonServerStreamingEngine {
@@ -447,6 +469,7 @@ impl PythonServerStreamingEngine {
             generator,
             event_loop,
             has_context,
+            entry_error_mode: EntryErrorMode::Classified,
         }
     }
 }
@@ -524,6 +547,7 @@ where
             }
         }),
         dynamo_runtime::nvtx::request_key(&id),
+        engine.entry_error_mode,
     )
     .await?;
 
@@ -1036,6 +1060,7 @@ impl AsyncEngine<ManyIn<PythonPayload>, ManyOut<PythonResponseItem>, Error>
                 }
             }),
             dynamo_runtime::nvtx::request_key(&request_id),
+            EntryErrorMode::Classified,
         )
         .await?;
 

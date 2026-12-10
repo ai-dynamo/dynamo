@@ -112,7 +112,7 @@ pub(crate) fn routed_engine_error_to_dynamo(py: Python<'_>, err: &PyErr) -> Opti
 /// `WorkerUnavailable` and `InvalidArgument` class that the generic [`crate::to_pyerr`] would drop,
 /// and any other classified error as a [`RoutedEngineError`].
 pub fn routed_error_to_pyerr(err: anyhow::Error) -> PyErr {
-    let Some(error) = find_dynamo_error(err.as_ref()) else {
+    let Some(error) = routed_dynamo_error(err.as_ref()) else {
         return crate::to_pyerr(err);
     };
     let draining = is_worker_draining(err.as_ref());
@@ -779,6 +779,20 @@ pub(crate) fn preserve_python_error_content(
     error
 }
 
+fn routed_dynamo_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DynamoError> {
+    let error = find_dynamo_error(error)?;
+    // A worker's refusal before its stream (an overload, say) arrives
+    // behind the transport error `pre_stream_failure_error` adds. Keep the
+    // worker's class, as the HTTP frontend does for the same chain.
+    Some(if error.reason().as_str() == "transport.cannot_connect" {
+        dynamo_error::http::find_canonical_error_in_chain(error).unwrap_or(error)
+    } else {
+        error
+    })
+}
+
 /// Raise a request the frontend rejected itself as a [`RoutedEngineError`], so the details
 /// in its `DynamoError` (a context-length limit and counts) reach the client. An
 /// `InvalidArgument` keeps only a message.
@@ -1400,6 +1414,59 @@ mod tests {
             public_invalid_argument_message(wrapped.as_ref()),
             Some("use --enable-multimodal".to_string())
         );
+    }
+
+    #[test]
+    fn routed_dynamo_error_unwraps_only_pre_stream_transport_wrapper() {
+        use dynamo_runtime::pipeline::network::StreamPrologueError;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+
+        let overload = DynamoError::builder()
+            .error_type(ErrorClass::Backend(BackendError::WorkerOverloaded))
+            .message("overloaded at handler entry")
+            .build();
+        let pre_stream = anyhow::Error::from(pre_stream_failure_error(StreamPrologueError::new(
+            "WorkerOverloaded: overloaded at handler entry",
+            overload.clone(),
+        )))
+        .context("routed pipeline failed");
+        let bare_connect = DynamoError::builder()
+            .error_type(ErrorClass::CannotConnect)
+            .cause(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            ))
+            .build();
+        let cancelled_cause = DynamoError::builder()
+            .error_type(ErrorClass::CannotConnect)
+            .cause(DynamoError::builder().class(ErrorClass::Cancelled).build())
+            .build();
+        let internal_outer = DynamoError::builder()
+            .class(ErrorClass::Internal)
+            .cause(overload)
+            .build();
+
+        for (case, err, expected_reason) in [
+            (
+                "pre-stream overload",
+                pre_stream.as_ref(),
+                "capacity.worker_overloaded",
+            ),
+            (
+                "bare connect",
+                &bare_connect as &(dyn std::error::Error + 'static),
+                "transport.cannot_connect",
+            ),
+            (
+                "cancelled cause",
+                &cancelled_cause,
+                "transport.cannot_connect",
+            ),
+            ("non-transport outer", &internal_outer, "runtime.internal"),
+        ] {
+            let resolved = routed_dynamo_error(err).expect(case);
+            assert_eq!(resolved.reason().as_str(), expected_reason, "{case}");
+        }
     }
 
     #[test]

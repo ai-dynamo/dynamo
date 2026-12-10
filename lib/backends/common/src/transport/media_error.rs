@@ -77,10 +77,11 @@ impl MediaErrorContext {
 fn is_media_fetch_error(engine: EngineFlavor, message: &str) -> bool {
     match engine {
         EngineFlavor::Vllm => {
-            // vLLM 0.33/0.34 chat/error.rs wraps the same llm-multimodal connector reports.
-            let Some(detail) = message.strip_prefix("multimodal preprocessing error: ") else {
-                return false;
-            };
+            // vLLM 0.35 forwards MediaConnectorError transparently; 0.33/0.34
+            // add this wrapper around the same connector-owned fetch signatures.
+            let detail = message
+                .strip_prefix("multimodal preprocessing error: ")
+                .unwrap_or(message);
             detail.starts_with("HTTP error while fetching media: ")
                 || (detail.starts_with("media host '")
                     && (detail.contains("' could not be resolved: ")
@@ -160,6 +161,34 @@ mod tests {
                 "multimodal preprocessing error: the fetch of https://media.invalid/a was redirected to http://10.0.0.1/a, which is refused: private",
             ),
             (
+                EngineFlavor::Vllm,
+                "HTTP error while fetching media: connection refused",
+            ),
+            (
+                EngineFlavor::Vllm,
+                "media host 'missing.invalid' could not be resolved: DNS failed",
+            ),
+            (
+                EngineFlavor::Vllm,
+                "media fetch of https://media.invalid/a timed out after 30s",
+            ),
+            (
+                EngineFlavor::Vllm,
+                "HTTP error while fetching media: HTTP status client error (404 Not Found)",
+            ),
+            (
+                EngineFlavor::Vllm,
+                "HTTP error while fetching media: HTTP status server error (503 Service Unavailable)",
+            ),
+            (
+                EngineFlavor::Vllm,
+                "media host 'private.invalid' resolves to 10.0.0.1, a private address",
+            ),
+            (
+                EngineFlavor::Vllm,
+                "the fetch of https://media.invalid/a was redirected to http://10.0.0.1/a, which is refused: private",
+            ),
+            (
                 EngineFlavor::Sglang,
                 "media fetch: GET https://media.invalid/a: Connection Failed: Connection refused",
             ),
@@ -209,6 +238,8 @@ mod tests {
                 "max_tokens must be positive",
                 "unsupported multimodal content: image_embeds",
                 "validation rejected literal media fetch: GET https://media.invalid/a: refused",
+                "validation rejected literal HTTP error while fetching media: refused",
+                "validation rejected literal media fetch of https://media.invalid/a timed out after 30s",
                 r#"{"message":"media fetch: GET https://media.invalid/a: refused"}"#,
                 "media[0].data_uri could not be loaded: bad inline input",
                 "media[-1].url could not be loaded: invalid index",

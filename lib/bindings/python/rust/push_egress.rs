@@ -764,6 +764,7 @@ impl PythonPushEngine {
                 ])
             }),
             dynamo_runtime::nvtx::request_key(context.id()),
+            engine::EntryErrorMode::Classified,
         )
         .await?;
 

@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicU32;
 
 use rmp_serde as rmps;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::event::{KvCacheEvent, KvCacheEventData, KvCacheRemoveData};
 use crate::placement::{Placement, PlacementEvent};
@@ -26,7 +27,8 @@ mod dedup_tests;
 mod deserialize;
 mod extra_keys;
 mod filter;
-mod mm_exclusion;
+mod mm_labels;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod trtllm;
@@ -41,6 +43,7 @@ pub use extra_keys::{
     DYNAMO_CACHE_SALT_PREFIX, extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace,
 };
 pub use filter::KvCacheSpecKind;
+pub use snapshot::ZmqNormalizerSnapshot;
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
     BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality, RawKvEvent,
@@ -75,7 +78,7 @@ fn empty_removal(event_id: u64, worker: WorkerWithDpRank, tier: StorageTier) -> 
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZmqEventNormalizer {
     kv_block_size: u32,
     /// Model's image placeholder token id, when MM-aware routing is active.
@@ -85,31 +88,36 @@ pub struct ZmqEventNormalizer {
     /// Model's video placeholder token id. When an event contains this token,
     /// image and video objects are normalized with modality-aware mapping.
     video_token_id: Option<u32>,
+    #[serde(skip)]
     warning_count: Arc<AtomicU32>,
     group_metadata: FxHashMap<(DpRank, u32), KvCacheGroupMetadata>,
     cache_namespaces: FxHashMap<(WorkerWithDpRank, u64), CacheNamespaceState>,
     /// Exclusion of multimodal values the request side cannot reproduce. See
-    /// `mm_exclusion` and [`Self::with_engine_owned_mm_identity`].
-    engine_mm: mm_exclusion::EngineMmState,
+    /// `mm_labels` and [`Self::with_engine_owned_mm_identity`].
+    engine_mm: mm_labels::EngineMmState,
     /// Workers that have published at least one full-size block. Once a worker
     /// has proven its block size matches, a smaller `BlockStored` event is a
     /// partial tail (vLLM `--prefix-match-unit` below the block size), not a
     /// misconfiguration, and is filtered quietly instead of warned about.
     full_block_workers: FxHashSet<WorkerWithDpRank>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     recurrent_groups: Option<Vec<u32>>,
     /// Which recurrent groups hold their state at a checkpoint hash: one bit
     /// per group of `recurrent_groups`, per storage tier. The engine reports
     /// each group on its own; a checkpoint is published only while every
     /// group is resident in one tier. See [`Self::join_recurrent_groups`].
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
     recurrent_presence: FxHashMap<(WorkerWithDpRank, u64), [u32; STORAGE_TIERS]>,
     /// Stores of one group at one hash and tier beyond the first, keyed by
     /// worker, hash, tier slot and group position. vLLM can cache one hash in
     /// several physical blocks and reports a removal for each, so the group
     /// stays resident until its last copy is removed. Few hashes have an
     /// entry. Unused when `idempotent_stores` is set.
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
     recurrent_copies: FxHashMap<(WorkerWithDpRank, u64, u8, u8), u32>,
     /// The source reports one removal per block however often it stored it,
     /// so repeated stores of a recurrent group are not counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     idempotent_stores: bool,
 }
 
@@ -124,13 +132,13 @@ fn tier_slot(tier: StorageTier) -> usize {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum CacheNamespaceState {
     Namespaced(Arc<str>),
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct KvCacheGroupMetadata {
     kind: KvCacheSpecKind,
     sliding_window: Option<u32>,
@@ -149,6 +157,7 @@ pub enum ZmqEventFilterReason {
     NonMainAttentionGroup,
     UnlearnedGroupIdx,
     PartialBlock,
+    UnscopedMultimodalRequest,
     /// A recurrent group's store or removal that neither completed a
     /// checkpoint nor broke a complete one. This is the normal fate of all but
     /// one group's event per checkpoint, not a fault.
@@ -180,6 +189,7 @@ impl ZmqEventFilterReason {
             Self::NonMainAttentionGroup => "non_main_attention_group",
             Self::UnlearnedGroupIdx => "unlearned_group_idx",
             Self::PartialBlock => "partial_block",
+            Self::UnscopedMultimodalRequest => "unscoped_multimodal_request",
             Self::CheckpointUnchanged => "checkpoint_unchanged",
             Self::RecurrentPlaceholder => "recurrent_placeholder",
             Self::RecurrentBlockSize => "recurrent_block_size",
@@ -197,7 +207,7 @@ impl ZmqEventNormalizer {
             warning_count: Arc::new(AtomicU32::new(0)),
             group_metadata: FxHashMap::default(),
             cache_namespaces: FxHashMap::default(),
-            engine_mm: mm_exclusion::EngineMmState::new(false),
+            engine_mm: mm_labels::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
             recurrent_groups: None,
             recurrent_presence: FxHashMap::default(),
@@ -214,7 +224,7 @@ impl ZmqEventNormalizer {
             warning_count,
             group_metadata: FxHashMap::default(),
             cache_namespaces: FxHashMap::default(),
-            engine_mm: mm_exclusion::EngineMmState::new(false),
+            engine_mm: mm_labels::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
             recurrent_groups: None,
             recurrent_presence: FxHashMap::default(),
@@ -250,21 +260,42 @@ impl ZmqEventNormalizer {
     }
 
     /// Mark this source as deriving multimodal pad values from engine
-    /// identities (sgl-project/sglang#43043): every event token at or above
-    /// `MM_PAD_SHIFT_VALUE` is excluded with the blocks chained after it.
-    /// Unflagged sources exclude only values that did not fit in `u32`.
+    /// identities (sgl-project/sglang#43043). Unmapped multimodal values and
+    /// their descendants are excluded. Unflagged sources exclude only values
+    /// that did not fit in `u32`.
     pub fn with_engine_owned_mm_identity(mut self, enabled: bool) -> Self {
-        self.engine_mm = mm_exclusion::EngineMmState::new(enabled);
+        self.engine_mm.engine_owned = enabled;
         self
+    }
+
+    /// Translate SGLang routing-label spans so every block of this source gets
+    /// a Dynamo canonical ID.
+    pub fn with_mm_request_cache_scope(mut self, enabled: bool) -> Self {
+        self.engine_mm.request_cache_scope = enabled;
+        self
+    }
+
+    /// Keep an existing index's routing IDs when this source now reports native
+    /// block IDs. Media filtering and namespace handling still follow this engine.
+    pub fn translate_native_block_ids(&mut self) {
+        self.engine_mm.translate_native_ids = true;
+    }
+
+    pub fn uses_routing_block_ids(&self) -> bool {
+        self.engine_mm.request_cache_scope || self.engine_mm.translate_native_ids
     }
 
     /// Bound the per-rank exclusion state. Past it a rank falls back to root stores until
     /// its cache is cleared; tests shrink it to exercise that path.
     pub fn with_engine_mm_excluded_capacity(mut self, excluded_capacity: usize) -> Self {
-        self.engine_mm = mm_exclusion::EngineMmState::with_excluded_capacity(
-            self.engine_mm.engine_owned(),
-            excluded_capacity,
-        );
+        self.engine_mm.excluded_capacity = excluded_capacity;
+        self
+    }
+
+    /// Bound mapped engine block residencies across tiers. A live mapping is
+    /// never evicted to admit another; new chains fall back to exclusion.
+    pub fn with_engine_mm_id_capacity(mut self, id_capacity: usize) -> Self {
+        self.engine_mm.id_capacity = id_capacity;
         self
     }
 
@@ -332,11 +363,9 @@ impl ZmqEventNormalizer {
         // Other events are then classified by medium:
         //  - Device / HostPinned (GPU, CPU offload #10368) stay on the normalizer
         //    path so their salted namespaces still propagate.
-        //  - Disk / External (STORAGE) are hash-only lower-tier events with no
-        //    extra_keys/cache_namespace, so framework events bypass the
-        //    normalizer without mutating per-group metadata or the
-        //    salted-namespace chain. KVCR still needs group classification
-        //    before the conversion bypass.
+        //  - Disk / External (STORAGE) framework events can be hash-only and
+        //    must not mutate per-group metadata or the salted namespace chain. KVCR
+        //    still needs group classification before the conversion bypass.
         //  - Unrecognized media (e.g. vLLM 0.26.0 FS/OBJ) fail closed here so the
         //    listener records an intentional filter. Bypassing to conversion,
         //    which drops them, would instead accept the event, burn a
@@ -359,6 +388,7 @@ impl ZmqEventNormalizer {
             match StorageTier::from_kv_medium(m) {
                 Some(StorageTier::Device | StorageTier::HostPinned) => {}
                 Some(_) if ownership == KvEventOwnership::Framework && !recurrent => {
+                    self.check_mm_namespace(&raw)?;
                     return Ok(raw);
                 }
                 Some(_) => is_lower_tier = true,
@@ -412,6 +442,7 @@ impl ZmqEventNormalizer {
                     return Err(ZmqEventFilterReason::RecurrentDuplicateHash);
                 }
             }
+            self.check_mm_namespace(&raw)?;
             // Recurrent-group events share positional hashes with the
             // attention group but are not part of its namespace chain: a
             // Mamba store or removal must not mark or delete attention
@@ -454,10 +485,21 @@ impl ZmqEventNormalizer {
             }
             _ => {}
         }
+
+        self.check_mm_namespace(&raw)?;
         if !is_lower_tier {
             self.propagate_cache_namespace(&mut raw, worker)?;
         }
         Ok(raw)
+    }
+
+    fn check_mm_namespace(&self, raw: &RawKvEvent) -> Result<(), ZmqEventFilterReason> {
+        if (self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope)
+            && mm_labels::has_unscoped_media(raw)
+        {
+            return Err(ZmqEventFilterReason::UnscopedMultimodalRequest);
+        }
+        Ok(())
     }
 
     pub fn normalize_preprocessed(
@@ -500,11 +542,12 @@ impl ZmqEventNormalizer {
         };
         // Engine-owned pads replace the placeholder tokens that vLLM-style
         // normalization rewrites, so only legacy sources use those ids.
-        let (image_token_id, video_token_id) = if self.engine_mm.engine_owned() {
-            (None, None)
-        } else {
-            (self.image_token_id, self.video_token_id)
-        };
+        let (image_token_id, video_token_id) =
+            if self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope {
+                (None, None)
+            } else {
+                (self.image_token_id, self.video_token_id)
+            };
         let convert = |raw| {
             convert_event(
                 raw,
@@ -523,11 +566,17 @@ impl ZmqEventNormalizer {
                 if !self.engine_mm.prepare_store(&mut raw, worker, tier) {
                     return Some(empty_removal(event_id, worker, tier));
                 }
-                convert(raw)
+                let mut event = convert(raw)?;
+                if !self.engine_mm.translate_store(&mut event, worker, tier) {
+                    event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+                        block_hashes: Vec::new(),
+                    });
+                }
+                Some(event)
             }
             RawKvEvent::BlockRemoved { .. } => {
                 let mut event = convert(raw)?;
-                self.engine_mm.filter_remove(&mut event, worker, tier);
+                self.engine_mm.translate_remove(&mut event, worker, tier);
                 Some(event)
             }
             RawKvEvent::AllBlocksCleared { .. } => {
@@ -618,8 +667,11 @@ impl ZmqEventNormalizer {
                 block_hashes,
                 parent_block_hash,
                 cache_namespace,
+                request_cache_salt,
                 ..
             } => {
+                let explicit_namespace = request_cache_salt.is_some();
+                let cache_namespace = request_cache_salt.as_mut().unwrap_or(cache_namespace);
                 if cache_namespace.as_deref() == Some("") {
                     *cache_namespace = None;
                 }
@@ -638,7 +690,9 @@ impl ZmqEventNormalizer {
                             _ => None,
                         })
                         .or_else(|| Some(Arc::from(namespace)))
-                } else if let Some(parent) = parent_block_hash.as_ref() {
+                } else if let Some(parent) =
+                    parent_block_hash.as_ref().filter(|_| !explicit_namespace)
+                {
                     match self.cache_namespaces.get(&(worker, (*parent).into_u64())) {
                         Some(CacheNamespaceState::Namespaced(namespace)) => {
                             *cache_namespace = Some(namespace.to_string());
