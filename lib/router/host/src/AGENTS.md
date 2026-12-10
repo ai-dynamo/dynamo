@@ -82,11 +82,14 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
 - A preview never books capacity and never creates an affinity binding.
 - Validate request-supplied worker pins only at initial selection. A pinned worker that
   disappears after a preview or at dispatch is a service failure, not a client error.
-- Aggregated routing owns its classifier lifecycle. In disaggregated P/D routing, the prefill
-  router owns `RequestClassifier` + `DispatchGate` when installed, emits `Sent(prefill_worker)`,
-  and hands the `RequestLifecycle` to decode's `RequestGuard` via `Context` so decode drives
-  `Responding` / `Completed` / `Aborted` (while a prefill hop without a classifier leaves any
-  parked decode lifecycle alone).
+- Aggregated routing owns its classifier lifecycle. In disaggregated P/D routing, a KV-routed
+  prefill binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the
+  request's `RequestLifecycle` from before prefill selection to the end of the decode response
+  stream: it emits `Sent(prefill_worker)` and drives `Responding` / `Completed` / `Aborted`
+  from the stream decode returns. Decode starts no lifecycle there. A prefill binding without
+  the classifier starts none and leaves a parked lifecycle alone.
+- What the bindings of one `PrefillRouter` share, as the classifier runtime, is scoped to the
+  router's cancellation token. A committed target cancels its build token when it retires.
 - Never drop a decode leg that carries staged KV before it reaches its worker, except when its
   cleanup budget runs out.
 - Fail closed while the prefill target is `Pending`. Pass through only when `Untargeted`.

@@ -1182,7 +1182,8 @@ impl KvRouter {
     }
 
     /// Attach a request classifier before placing this router into service.
-    /// Classifier lifecycles belong to decode/aggregated routing; prefill hops bypass them.
+    /// Classifier lifecycles belong to aggregated routing and, in disaggregated serving, to
+    /// the `PrefillRouter` in front of a prefill set's router.
     pub fn with_request_classifier(self, classifier: impl RequestClassifier) -> Result<Self> {
         self.install_request_classifier(Box::new(classifier))?;
         Ok(self)
