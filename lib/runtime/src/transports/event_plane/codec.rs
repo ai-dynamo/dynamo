@@ -124,7 +124,9 @@ impl MsgpackCodec {
             topic,
             payload,
         };
-        Ok(Bytes::from(rmp_serde::to_vec_named(&envelope)?))
+        let mut buf = Vec::with_capacity(96 + topic.len() + payload.len());
+        rmp_serde::encode::write_named(&mut buf, &envelope)?;
+        Ok(Bytes::from(buf))
     }
 
     pub fn decode_envelope(&self, bytes: &Bytes) -> Result<EventEnvelope> {

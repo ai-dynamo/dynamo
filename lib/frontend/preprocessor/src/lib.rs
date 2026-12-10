@@ -20,6 +20,8 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
+#[cfg(all(test, feature = "mm-routing"))]
+mod sglang_mm_prefix_tests;
 mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
