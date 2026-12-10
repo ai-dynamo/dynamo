@@ -119,6 +119,11 @@ class DgdPlannerComponentConfig(Component):
                         workingDir=f"{get_workspace_dir()}/components/src/dynamo/planner",
                         command=["python3", "-m", "dynamo.planner"],
                         args=[],
+                        # AISim in the planner can download data from Hugging Face;
+                        # optional, so a namespace without the secret still deploys.
+                        envFrom=[
+                            {"secretRef": {"name": "hf-token-secret", "optional": True}}
+                        ],
                     )
                 ]
             )
