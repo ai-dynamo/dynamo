@@ -239,6 +239,9 @@ impl WorkerRegistry {
         for (key, worker_id, dp_rank, record) in records {
             self.restore_listener(&key, worker_id, dp_rank, &record)
                 .await?;
+            record
+                .indexer()
+                .allow_recurrent_stores(WorkerWithDpRank::new(worker_id, dp_rank))?;
         }
         Ok(())
     }

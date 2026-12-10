@@ -731,6 +731,9 @@ impl WorkerRegistry {
         ));
         self.restore_listener(&key, instance_id, dp_rank, &record)
             .await?;
+        record
+            .indexer()
+            .allow_recurrent_stores(WorkerWithDpRank::new(instance_id, dp_rank))?;
         self.watermarks
             .insert((instance_id, dp_rank), record.watermark());
         // Start before the record is visible in the map, so a deregistration that finds the
@@ -1842,6 +1845,39 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn registering_a_reused_worker_rank_reopens_recurrent_ingress() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+
+        let registry = WorkerRegistry::new(2);
+        let publisher = TestPublisher::bind();
+        register_for_test(&registry, 1, 0, &publisher.endpoint, None).await;
+        // Retain the partition's indexer when the first worker is deregistered.
+        register_for_test(&registry, 2, 0, &publisher.endpoint, None).await;
+        let key = RoutingPartitionId::new("test-model", "default");
+        let indexer = registry.index().indexer(&key).unwrap();
+        let checkpoint = |id| {
+            store_event(1, 0, id, &[], &[id], StorageTier::Device).with_kv_cache_group(
+                KvCacheGroupTag {
+                    kind: KvCacheGroupKind::RecurrentCheckpoint,
+                },
+            )
+        };
+        indexer.try_apply_event(checkpoint(1)).await.unwrap();
+        assert_eq!(indexed_events(&indexer, 1, 0).await, 1);
+
+        registry
+            .deregister(1, "test-model", "default")
+            .await
+            .unwrap();
+        indexer.try_apply_event(checkpoint(2)).await.unwrap();
+        assert_eq!(indexed_events(&indexer, 1, 0).await, 0);
+
+        register_for_test(&registry, 1, 0, &publisher.endpoint, None).await;
+        indexer.try_apply_event(checkpoint(3)).await.unwrap();
+        assert_eq!(indexed_events(&indexer, 1, 0).await, 1);
     }
 
     /// Events of `worker_id`'s `dp_rank` the indexer holds, after everything queued so far.

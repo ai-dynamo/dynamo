@@ -444,6 +444,7 @@ mod tests {
             recovery_expected: HashMap::new(),
             kv_event_publishing_enabled: capabilities.into_iter().collect(),
             kv_event_source_mode: HashMap::new(),
+            recurrent_workers: Default::default(),
             sources,
         }
     }

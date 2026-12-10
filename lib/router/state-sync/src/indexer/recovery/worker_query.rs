@@ -13,6 +13,7 @@ use dynamo_kv_events::cursor::CursorState;
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_events::residency::ResetScope;
 use dynamo_kv_indexer::host::WorkerKvQueryResponse;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::component::{Component, Instance};
 use rand::Rng;
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -64,6 +65,7 @@ impl SourceBinding {
 struct SourceSlot {
     active: Option<Arc<SourceBinding>>,
     rank: RankState,
+    recurrent_layout: bool,
     /// The exact source whose acknowledged reset must complete before activation.
     pending_reset: Option<KvSourceId>,
     /// A protocol-faulted source remains ineligible until its exact identity changes.
@@ -263,30 +265,62 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
     }
 
     async fn reconcile_view(self: &Arc<Self>, view: KvSourceMembershipView) {
-        let mut expected: HashMap<RecoveryKey, KvSourceStatus> = view
+        let expected: HashMap<RecoveryKey, KvSourceStatus> = view
             .sources
             .into_iter()
             .map(|(worker, status)| ((worker.worker_id, worker.dp_rank), status))
             .collect();
-        let existing: Vec<_> = self.slots.iter().map(|entry| *entry.key()).collect();
-        for key in existing {
-            if !expected.contains_key(&key) {
-                self.remove_unexpected_key(key).await;
+        let departed: Vec<_> = self
+            .slots
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|key| !expected.contains_key(key))
+            .collect();
+        self.remove_unexpected_keys(departed).await;
+
+        // Publish a fleet's newly discovered layouts together, before any
+        // of its publishers can enter the index.
+        if !view.recurrent_workers.is_empty() {
+            let new_ranks: Vec<_> = expected
+                .iter()
+                .filter(|(key, status)| {
+                    view.recurrent_workers.contains(&key.0)
+                        && !matches!(status, KvSourceStatus::Suppressed)
+                        && !self.slots.contains_key(*key)
+                })
+                .map(|(&(worker_id, dp_rank), _)| WorkerWithDpRank::new(worker_id, dp_rank))
+                .collect();
+            self.target.declare_recurrent_ranks(&new_ranks);
+            for worker in new_ranks {
+                self.slots.insert(
+                    (worker.worker_id, worker.dp_rank),
+                    Arc::new(Mutex::new(SourceSlot {
+                        recurrent_layout: true,
+                        ..SourceSlot::default()
+                    })),
+                );
             }
         }
 
-        for (key, status) in expected.drain() {
-            self.reconcile_key(key, status).await;
+        for (key, status) in expected {
+            let recurrent = view.recurrent_workers.contains(&key.0);
+            self.reconcile_key(key, status, recurrent).await;
         }
     }
 
-    async fn reconcile_key(self: &Arc<Self>, key: RecoveryKey, status: KvSourceStatus) {
+    async fn reconcile_key(
+        self: &Arc<Self>,
+        key: RecoveryKey,
+        status: KvSourceStatus,
+        recurrent: bool,
+    ) {
         let slot_handle = self
             .slots
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(SourceSlot::default())))
             .clone();
         let mut slot = slot_handle.lock().await;
+        let worker = WorkerWithDpRank::new(key.0, key.1);
 
         if matches!(status, KvSourceStatus::Suppressed) {
             let deactivated = self.deactivate_locked(key, &mut slot).await;
@@ -297,6 +331,10 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                 tracing::error!(%error, worker_id = key.0, dp_rank = key.1, "Failed to clear legacy KV state while suppressing its source; reset remains pending");
                 return;
             }
+            if slot.recurrent_layout {
+                self.target.retire_recurrent_ranks(&[worker]).await;
+                slot.recurrent_layout = false;
+            }
             slot.rank = RankState::default();
             return;
         }
@@ -305,6 +343,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         if let (Some(active), Some(selected)) = (&slot.active, &selected)
             && active.source_id == selected.source_id()
             && slot.pending_reset.is_none()
+            && slot.recurrent_layout == recurrent
         {
             return;
         }
@@ -319,11 +358,24 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         }
         slot.rank = RankState::default();
 
+        if recurrent != slot.recurrent_layout {
+            if recurrent {
+                self.target.declare_recurrent_ranks(&[worker]);
+            } else {
+                self.target.retire_recurrent_ranks(&[worker]).await;
+            }
+            slot.recurrent_layout = recurrent;
+        }
+
         let Some(source) = selected else {
             return;
         };
         let source_id = source.source_id();
         if slot.rejected_source.as_ref() == Some(&source_id) {
+            return;
+        }
+        if !recurrent && let Err(error) = self.target.allow_recurrent_stores(worker) {
+            tracing::error!(%error, ?worker, "Failed to prepare recurrent event ingress");
             return;
         }
         slot.rejected_source = None;
@@ -388,14 +440,24 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
 
     async fn deactivate_all(self: &Arc<Self>) {
         let keys: Vec<_> = self.slots.iter().map(|entry| *entry.key()).collect();
-        for key in keys {
-            self.remove_unexpected_key(key).await;
-        }
+        self.remove_unexpected_keys(keys).await;
     }
 
-    async fn remove_unexpected_key(&self, key: RecoveryKey) {
+    async fn remove_unexpected_keys(&self, keys: Vec<RecoveryKey>) {
+        // Serialize the batch with source activation: old batches cannot
+        // relist a rank, and a replacement cannot start before retirement.
+        let mut retired = Vec::new();
+        for key in keys {
+            if self.remove_unexpected_key(key).await {
+                retired.push(WorkerWithDpRank::new(key.0, key.1));
+            }
+        }
+        self.target.retire_recurrent_ranks(&retired).await;
+    }
+
+    async fn remove_unexpected_key(&self, key: RecoveryKey) -> bool {
         let Some(slot_handle) = self.slots.get(&key).map(|entry| entry.clone()) else {
-            return;
+            return false;
         };
         let mut slot = slot_handle.lock().await;
         let deactivated = self.deactivate_locked(key, &mut slot).await;
@@ -404,11 +466,12 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             && let Err(error) = self.reset_rank_or_fence(key, &source_id, &mut slot).await
         {
             tracing::error!(%error, worker_id = key.0, dp_rank = key.1, "Failed to clear KV state for a worker removed from serving membership; retaining reset-pending slot");
-            return;
+            return false;
         }
         drop(slot);
         self.slots
-            .remove_if(&key, |_, current| Arc::ptr_eq(current, &slot_handle));
+            .remove_if(&key, |_, current| Arc::ptr_eq(current, &slot_handle))
+            .is_some()
     }
 
     async fn reset_rank(
@@ -458,6 +521,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
 
     pub(crate) async fn shutdown(self: &Arc<Self>) {
         self.cancellation_token.cancel();
+        let _sync = self.membership_sync.lock().await;
         self.deactivate_all().await;
     }
 
@@ -2492,6 +2556,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_departed_recurrent_rank_can_only_be_reopened_by_a_current_source() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+
+        let serving = EndpointId::from("test.router.generate");
+        let kv_endpoint = EndpointId::from("test.router.kv");
+        let worker = WorkerWithDpRank::new(42, 4);
+        let missing = WorkerWithDpRank::new(43, 0);
+        let active = |publisher| {
+            KvSourceStatus::ActiveLiveOnly(source_for(&kv_endpoint, worker, publisher, None))
+        };
+        let checkpoint = |id| {
+            store(id).with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            })
+        };
+        let mut initial = membership_view(
+            &serving,
+            &kv_endpoint,
+            [
+                (worker, KvSourceStatus::Missing),
+                (missing, KvSourceStatus::Missing),
+            ],
+        );
+        initial.recurrent_workers.insert(worker.worker_id);
+        initial.recurrent_workers.insert(missing.worker_id);
+        let (tx, rx) = watch::channel(initial);
+        let (_, indexer) = indexer();
+        let client = WorkerQueryClient::new_for_test(
+            indexer.clone(),
+            rx,
+            Arc::new(MockTransport::default()),
+        );
+        client.sync_membership().await;
+        let events = indexer.dump_events().await.unwrap();
+        for rank in [worker, missing] {
+            assert!(events.iter().any(|event| {
+                event.kv_cache_group.is_some()
+                    && event.worker_id == rank.worker_id
+                    && event.event.dp_rank == rank.dp_rank
+            }));
+        }
+
+        tx.send_modify(|view| {
+            view.sources.insert(worker, active(100));
+        });
+        client.sync_membership().await;
+        client
+            .handle_live_batch(100, vec![checkpoint(1), store(2)])
+            .await;
+        let events = indexer.dump_events().await.unwrap();
+        assert!(contains_block(&events, 1));
+        assert!(contains_block(&events, 2));
+
+        tx.send_replace(membership_view(&serving, &kv_endpoint, []));
+        client.sync_membership().await;
+        assert!(indexer.dump_events().await.unwrap().is_empty());
+        indexer.try_apply_event(checkpoint(3)).await.unwrap();
+        assert!(indexer.dump_events().await.unwrap().is_empty());
+
+        // An event-only replacement need not have advertised a layout yet.
+        tx.send_replace(membership_view(
+            &serving,
+            &kv_endpoint,
+            [(worker, active(205))],
+        ));
+        client.sync_membership().await;
+        client.handle_live_batch(100, vec![checkpoint(4)]).await;
+        client.handle_live_batch(205, vec![checkpoint(5)]).await;
+        let events = indexer.dump_events().await.unwrap();
+        assert!(contains_block(&events, 5));
+        assert!(!contains_block(&events, 3));
+        assert!(!contains_block(&events, 4));
+    }
+
+    #[tokio::test]
     async fn replacement_joins_old_recovery_before_rebinding() {
         let serving = EndpointId::from("test.router.generate");
         let kv_endpoint = EndpointId::from("test.router.kv");
@@ -3587,6 +3726,7 @@ mod tests {
             kv_event_publishing_enabled: HashMap::new(),
             kv_event_source_mode: HashMap::new(),
             recovery_expected: HashMap::new(),
+            recurrent_workers: Default::default(),
         }
     }
 

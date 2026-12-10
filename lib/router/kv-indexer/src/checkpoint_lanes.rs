@@ -34,6 +34,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::FxHashSet;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -51,7 +52,8 @@ enum Task {
     Declare(Vec<ResidencyOwner>),
     Clear(ResidencyOwner),
     RemoveWorker(WorkerId),
-    RemoveWorkerRank(WorkerWithDpRank),
+    RemoveWorkerRanks(Vec<WorkerWithDpRank>),
+    AllowWorkerRank(WorkerWithDpRank),
     /// Answered once the lane has applied everything queued before it.
     Barrier(oneshot::Sender<()>),
     /// Stops the lane until the test releases it or ends its thread.
@@ -105,6 +107,9 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
     // Tasks taken off the queue ahead of their turn, in the order they were
     // queued.
     let mut ahead: VecDeque<Task> = VecDeque::new();
+    // Keep only the identities of retired hybrid ranks. The layout and its
+    // checkpoints are gone, and a new declaration or source can reuse the rank.
+    let mut retired = FxHashSet::default();
     while let Some(task) = ahead.pop_front().or_else(|| queued.recv().ok()) {
         match task {
             Task::Event(event) => {
@@ -114,22 +119,53 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
                 // (`CheckpointLanes::admit_replayed`), and so do tasks that
                 // announce their owners at once. The owners that the queued
                 // events register go into the same snapshot. That
-                // registers them ahead of the tasks queued before their
-                // events: a removal among those tasks still unlists its
-                // owner, and the owner's next event registers it again.
-                table.apply_registering(&event, |owners| {
+                // registers them ahead of their events; a queued retirement
+                // still unlists its owner before any later store is applied.
+                table.apply_registering(&event, |owner| {
+                    let can_register = |owner: ResidencyOwner| {
+                        owner
+                            .as_worker()
+                            .is_none_or(|rank| !retired.contains(&rank))
+                    };
+                    if !can_register(owner) {
+                        return None;
+                    }
                     let room = REGISTRATION_LOOKAHEAD.saturating_sub(ahead.len());
                     ahead.extend(queued.try_iter().take(room));
-                    owners.extend(ahead.iter().filter_map(|task| match task {
-                        Task::Event(event) => registered_owner(event),
-                        _ => None,
-                    }));
+                    Some(
+                        ahead
+                            .iter()
+                            .filter_map(|task| match task {
+                                Task::Event(event) => registered_owner(event),
+                                _ => None,
+                            })
+                            .filter(|&owner| can_register(owner))
+                            .collect(),
+                    )
                 });
             }
-            Task::Declare(owners) => table.declare_layouts(&owners),
+            Task::Declare(owners) => {
+                for worker in owners.iter().filter_map(|owner| owner.as_worker()) {
+                    retired.remove(&worker);
+                }
+                table.declare_layouts(&owners);
+            }
             Task::Clear(owner) => table.clear_checkpoints(owner),
-            Task::RemoveWorker(worker_id) => table.remove_worker(worker_id),
-            Task::RemoveWorkerRank(worker) => table.remove_worker_rank(worker),
+            Task::RemoveWorker(worker_id) => table.remove_worker_with(worker_id, |worker| {
+                retired.insert(worker);
+            }),
+            Task::RemoveWorkerRanks(workers) => {
+                retired.extend(
+                    workers
+                        .iter()
+                        .copied()
+                        .filter(|&rank| table.is_hybrid(rank)),
+                );
+                table.remove_worker_ranks(&workers);
+            }
+            Task::AllowWorkerRank(worker) => {
+                retired.remove(&worker);
+            }
             Task::Barrier(applied) => {
                 // The waiter may have gone.
                 let _ = applied.send(());
@@ -229,6 +265,18 @@ impl CheckpointLanes {
 
     fn lane<'a>(&self, lanes: &'a [Lane], owner: ResidencyOwner) -> &'a Lane {
         &lanes[self.lane_index(owner)]
+    }
+
+    fn group_by_lane<T: Copy>(
+        &self,
+        items: &[T],
+        owner: impl Fn(T) -> ResidencyOwner,
+    ) -> Vec<Vec<T>> {
+        let mut grouped = vec![Vec::new(); self.lane_count];
+        for &item in items {
+            grouped[self.lane_index(owner(item))].push(item);
+        }
+        grouped
     }
 
     /// Queue the event's part in checkpoint presence.
@@ -337,10 +385,7 @@ impl CheckpointLanes {
             return;
         }
         let lanes = self.start();
-        let mut per_lane = vec![Vec::new(); lanes.len()];
-        for &owner in owners {
-            per_lane[self.lane_index(owner)].push(owner);
-        }
+        let per_lane = self.group_by_lane(owners, |owner| owner);
         for (index, (lane, owners)) in lanes.iter().zip(per_lane).enumerate() {
             if owners.is_empty() {
                 continue;
@@ -383,8 +428,37 @@ impl CheckpointLanes {
     ) -> Result<LaneBarrier, KvRouterError> {
         self.queue_with_barrier(
             ResidencyOwner::worker(worker),
-            Task::RemoveWorkerRank(worker),
+            Task::RemoveWorkerRanks(vec![worker]),
         )
+    }
+
+    /// Retire discovered ranks with one task and one barrier per lane.
+    pub(crate) fn remove_worker_ranks(
+        &self,
+        workers: &[WorkerWithDpRank],
+    ) -> Result<LaneBarrier, KvRouterError> {
+        let mut barrier = LaneBarrier::default();
+        if let Some(lanes) = self.started().filter(|_| !workers.is_empty()) {
+            let per_lane = self.group_by_lane(workers, ResidencyOwner::worker);
+            for (lane, ranks) in lanes
+                .iter()
+                .zip(per_lane)
+                .filter(|(_, ranks)| !ranks.is_empty())
+            {
+                lane.send(Task::RemoveWorkerRanks(ranks))?;
+                barrier.after(lane)?;
+            }
+        }
+        Ok(barrier)
+    }
+
+    /// Reopen a rank before a replacement source starts publishing.
+    pub(crate) fn allow_worker_rank(&self, worker: WorkerWithDpRank) -> Result<(), KvRouterError> {
+        if let Some(lanes) = self.started() {
+            self.lane(lanes, ResidencyOwner::worker(worker))
+                .send(Task::AllowWorkerRank(worker))?;
+        }
+        Ok(())
     }
 
     fn queue_with_barrier(
@@ -612,8 +686,8 @@ mod tests {
 
     /// A burst of first events registers its owners with one registry
     /// snapshot. The tasks are still applied in the order they were queued:
-    /// a removal unlists its worker, and the worker's next event registers
-    /// it again. A queued `Removed` event registers no owner.
+    /// a removal unlists its worker, and late stores cannot register it
+    /// again. A queued `Removed` event registers no owner.
     #[test]
     fn a_burst_of_first_events_registers_its_owners_with_one_snapshot() {
         // No lane starts: the test applies what it queues.
@@ -647,33 +721,32 @@ mod tests {
         apply(vec![
             Task::Event(tagged(event(late, stored(20)))),
             Task::Event(tagged(event(workers[0], removed(1)))),
-            Task::RemoveWorkerRank(workers[1]),
+            Task::RemoveWorkerRanks(vec![workers[1]]),
             Task::Event(tagged(event(workers[1], stored(21)))),
         ]);
         assert!(has_checkpoint(&lanes, late, 20));
         assert!(table.is_hybrid(workers[0]) && !has_checkpoint(&lanes, workers[0], 1));
-        assert!(table.is_hybrid(workers[1]) && !has_checkpoint(&lanes, workers[1], 2));
-        assert!(has_checkpoint(&lanes, workers[1], 21));
-        // The removal's snapshot, which the last registration replaced,
-        // lists the other eight.
-        assert_eq!(table.replaced_snapshot_workers(), Some(8));
+        assert!(!table.is_hybrid(workers[1]));
+        assert!(!has_checkpoint(&lanes, workers[1], 21));
+        // The removal replaced the snapshot that still listed the retired rank.
+        assert_eq!(table.replaced_snapshot_workers(), Some(9));
 
-        // An owner that is registered ahead of its own removal, which is
-        // queued before its events: the removal unlists it, and its event
-        // registers it again. Its two queued events name it once.
+        // Lookahead from another rank's first store must also skip a retired
+        // rank, even when there are several queued stores for it.
         let another = WorkerWithDpRank::new(10, 0);
         let fresh = WorkerWithDpRank::new(11, 0);
         apply(vec![
+            Task::Declare(vec![ResidencyOwner::worker(fresh)]),
+            Task::RemoveWorkerRanks(vec![fresh]),
             Task::Event(tagged(event(another, stored(30)))),
-            Task::RemoveWorkerRank(fresh),
             Task::Event(tagged(event(fresh, stored(31)))),
             Task::Event(tagged(event(fresh, stored(32)))),
         ]);
         assert!(has_checkpoint(&lanes, another, 30));
-        assert!(table.is_hybrid(fresh) && has_checkpoint(&lanes, fresh, 31));
-        assert!(has_checkpoint(&lanes, fresh, 32));
-        // The removal's snapshot lists the other ten.
-        assert_eq!(table.replaced_snapshot_workers(), Some(10));
+        assert!(!table.is_hybrid(fresh));
+        assert!(!has_checkpoint(&lanes, fresh, 31));
+        assert!(!has_checkpoint(&lanes, fresh, 32));
+        assert_eq!(table.replaced_snapshot_workers(), Some(8));
 
         // Only a store registers its owner. A removal of a worker the table
         // does not list, queued behind another worker's first store, does
@@ -836,11 +909,44 @@ mod tests {
         assert!(has_checkpoint(&lanes, sibling, 14));
 
         // A whole-worker removal reaches every rank through one lane.
+        lanes.declare(&[ResidencyOwner::worker(worker)]);
         consume(&lanes, tagged(event(worker, stored(15))));
         let removed = lanes.remove_worker(worker.worker_id).unwrap();
         removed.wait().await.unwrap();
         assert!(!lanes.table().is_hybrid(worker));
         assert!(!lanes.table().is_hybrid(sibling));
         assert!(!lanes.table().is_active());
+    }
+
+    #[tokio::test]
+    async fn a_late_store_cannot_register_a_removed_worker_again() {
+        let lanes = lanes(1);
+        let rank = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+        consume(&lanes, tagged(event(rank, stored(11))));
+        consume(&lanes, tagged(event(sibling, stored(12))));
+        lanes.remove_worker(7).unwrap().wait().await.unwrap();
+
+        consume(&lanes, tagged(event(rank, stored(13))));
+        lanes
+            .admit_replayed([tagged(event(sibling, stored(14)))])
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(!lanes.table().is_active());
+
+        lanes.declare(&[ResidencyOwner::worker(rank)]);
+        consume(&lanes, tagged(event(rank, stored(15))));
+        lanes.flush().await.unwrap();
+        assert!(has_checkpoint(&lanes, rank, 15));
+        assert!(!has_checkpoint(&lanes, rank, 13));
+        assert!(!lanes.table().is_hybrid(sibling));
+
+        lanes.allow_worker_rank(sibling).unwrap();
+        consume(&lanes, tagged(event(sibling, stored(16))));
+        lanes.flush().await.unwrap();
+        assert!(has_checkpoint(&lanes, sibling, 16));
+        assert!(!has_checkpoint(&lanes, sibling, 14));
     }
 }
