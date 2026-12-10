@@ -394,7 +394,6 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 	}
 }
 
-// recordDependencyStartupPod keeps the first observed UID for each application component.
 func recordDependencyStartupPod(t require.TestingT, pod *corev1.Pod, podIDs map[string]types.UID) {
 	component := pod.Labels[commonconsts.KubeLabelDynamoComponentType]
 	require.Contains(t, []nvidiacomv1beta1.ComponentType{nvidiacomv1beta1.ComponentTypeFrontend, nvidiacomv1beta1.ComponentTypeWorker},
