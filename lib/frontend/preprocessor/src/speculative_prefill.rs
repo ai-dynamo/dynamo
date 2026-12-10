@@ -688,6 +688,7 @@ mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -702,6 +703,7 @@ mod tests {
         };
 
         Annotated::from_data(NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "chatcmpl-test".to_string(),

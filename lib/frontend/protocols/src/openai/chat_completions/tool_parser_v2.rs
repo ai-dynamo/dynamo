@@ -963,6 +963,14 @@ where
                 let is_last = position == last;
                 let mut data = chat_response.clone();
                 data.inner.choices = vec![choice];
+                // One upstream chunk can fan out into several. The root
+                // `prompt_token_ids` stays on the FIRST child: vLLM emits it on a
+                // choice's first chunk, and cloning the whole envelope repeated it
+                // on every child, so a first chunk that split into reasoning plus
+                // content handed the same choice its prompt several times.
+                if position != 0 {
+                    data.prompt_token_ids = None;
+                }
                 data.message_boundary = boundaries.get(position).cloned().flatten();
                 if !is_last {
                     data.inner.usage = None;
@@ -1046,10 +1054,12 @@ mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         role: Some(Role::Assistant),

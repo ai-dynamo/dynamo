@@ -172,6 +172,9 @@ pub struct DeltaAggregator {
     nvext: Option<serde_json::Value>,
     /// Prompt logprobs captured from the terminal chunk.
     prompt_logprobs: Option<Arc<crate::worker::llm_backend::PromptLogprobs>>,
+    /// vLLM's root `prompt_token_ids`. Streaming emits it once per choice, and
+    /// the unary body carries a single copy, so the first one seen wins.
+    prompt_token_ids: Option<Vec<crate::types::TokenIdType>>,
 }
 
 /// Represents the accumulated state of a single chat choice during streaming aggregation.
@@ -188,6 +191,9 @@ struct DeltaChoice {
     model_eos: bool,
     /// Optional log probabilities for the chat choice.
     logprobs: Option<dynamo_protocols::types::ChatChoiceLogprobs>,
+    /// vLLM's per-choice `token_ids`. Each chunk carries its own delta, so the
+    /// unary body is their concatenation in arrival order.
+    token_ids: Option<Vec<crate::types::TokenIdType>>,
     // Tool-call chunks accumulated in the order they arrived from the stream,
     // keyed by `index` so chunks that carry only argument fragments can be
     // merged into the entry created by the initial (id + name) chunk.
@@ -444,6 +450,7 @@ impl DeltaAggregator {
             service_tier: None,
             nvext: None,
             prompt_logprobs: None,
+            prompt_token_ids: None,
         }
     }
 
@@ -578,6 +585,12 @@ impl DeltaAggregator {
                         aggregator.prompt_logprobs = Some(prompt_logprobs);
                     }
 
+                    if aggregator.prompt_token_ids.is_none()
+                        && let Some(prompt_token_ids) = delta.prompt_token_ids
+                    {
+                        aggregator.prompt_token_ids = Some(prompt_token_ids);
+                    }
+
                     // Aggregate choices incrementally.
                     for choice in delta.inner.choices {
                         let choice_role = choice.delta.role;
@@ -586,6 +599,7 @@ impl DeltaAggregator {
                                 .choices
                                 .entry(choice.index)
                                 .or_insert(DeltaChoice {
+                                    token_ids: None,
                                     index: choice.index,
                                     text: "".to_string(),
                                     role: choice_role,
@@ -615,6 +629,13 @@ impl DeltaAggregator {
                                     state_choice.content_parts.extend(parts.clone());
                                 }
                             }
+                        }
+
+                        if let Some(chunk_token_ids) = &choice.token_ids {
+                            state_choice
+                                .token_ids
+                                .get_or_insert_with(Vec::new)
+                                .extend_from_slice(chunk_token_ids);
                         }
 
                         if let Some(refusal) = &choice.delta.refusal {
@@ -1019,6 +1040,7 @@ impl DeltaAggregator {
 
         // Construct the final response object.
         let response = NvCreateChatCompletionResponse {
+            prompt_token_ids: aggregator.prompt_token_ids,
             // Without message phases only the score bookkeeping is kept, so a
             // Responses projection can still drop reasoning and tool-call scores.
             response_events: if aggregator.has_message_phases {
@@ -1088,6 +1110,7 @@ impl From<DeltaChoice> for dynamo_protocols::types::ChatChoice {
         };
 
         dynamo_protocols::types::ChatChoice {
+            token_ids: delta.token_ids,
             message: dynamo_protocols::types::ChatCompletionResponseMessage {
                 role: delta
                     .role
@@ -1632,6 +1655,7 @@ mod tests {
             }
         });
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
@@ -1639,6 +1663,7 @@ mod tests {
         };
 
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1685,12 +1710,14 @@ mod tests {
             reasoning_content: Some(reasoning_content.to_string()),
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1810,12 +1837,14 @@ mod tests {
             reasoning_content: Some("thinking".to_string()),
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta,
             finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1872,12 +1901,14 @@ mod tests {
             reasoning_content: None,
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -2429,6 +2460,70 @@ mod tests {
         assert_eq!(choice.message.role, dynamo_protocols::types::Role::User);
     }
 
+    /// Streaming carries per-chunk deltas on `choices[].token_ids`; the unary
+    /// body is their concatenation. The root prompt ids ride the first chunk,
+    /// so the aggregator keeps the first one it sees.
+    #[tokio::test]
+    async fn test_return_token_ids_aggregate_concatenates_choice_ids() {
+        let mut delta1 = create_test_delta(
+            0,
+            "Hello",
+            Some(dynamo_protocols::types::Role::Assistant),
+            None,
+            None,
+            None,
+        );
+        {
+            let d = delta1.data.as_mut().expect("delta data");
+            d.prompt_token_ids = Some(vec![1, 2, 3]);
+            d.inner.choices[0].token_ids = Some(vec![10, 11]);
+        }
+        let mut delta2 = create_test_delta(
+            0,
+            " world",
+            None,
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+            None,
+        );
+        {
+            let d = delta2.data.as_mut().expect("delta data");
+            d.inner.choices[0].token_ids = Some(vec![12]);
+        }
+
+        let response = DeltaAggregator::apply(
+            stream::iter(vec![delta1, delta2]),
+            ParsingOptions::default(),
+        )
+        .await
+        .expect("aggregation should succeed");
+
+        assert_eq!(response.prompt_token_ids, Some(vec![1, 2, 3]));
+        assert_eq!(response.inner.choices[0].token_ids, Some(vec![10, 11, 12]));
+    }
+
+    /// Without the opt-in nothing is set and the fields stay off the wire.
+    #[tokio::test]
+    async fn test_aggregate_without_return_token_ids_omits_fields() {
+        let delta = create_test_delta(
+            0,
+            "Hello",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+            None,
+        );
+        let response = DeltaAggregator::apply(stream::iter(vec![delta]), ParsingOptions::default())
+            .await
+            .expect("aggregation should succeed");
+
+        assert_eq!(response.prompt_token_ids, None);
+        assert_eq!(response.inner.choices[0].token_ids, None);
+        let body = serde_json::to_value(&response).expect("serialize");
+        assert!(body.get("prompt_token_ids").is_none());
+        assert!(body["choices"][0].get("token_ids").is_none());
+    }
+
     #[tokio::test]
     async fn test_multiple_deltas_merge_nvext_fields() {
         let mut annotated_delta1 = create_test_delta(
@@ -2507,6 +2602,7 @@ mod tests {
         // Create a delta with multiple choices
         // ALLOW: function_call is deprecated
         let data = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -2517,6 +2613,7 @@ mod tests {
                 system_fingerprint: None,
                 choices: vec![
                     dynamo_protocols::types::ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                             role: Some(dynamo_protocols::types::Role::Assistant),
@@ -2532,6 +2629,7 @@ mod tests {
                         logprobs: None,
                     },
                     dynamo_protocols::types::ChatChoiceStream {
+                        token_ids: None,
                         index: 1,
                         delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                             role: Some(dynamo_protocols::types::Role::Assistant),
@@ -4482,6 +4580,7 @@ mod tests {
         // `reasoning_content`. Fixed by removing skip_serializing_if from
         // ChatCompletionResponseMessage.content.
         let delta = DeltaChoice {
+            token_ids: None,
             index: 0,
             text: String::new(),
             role: Some(dynamo_protocols::types::Role::Assistant),

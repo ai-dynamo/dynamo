@@ -380,6 +380,7 @@ fn create_response_with_linear_probs(
         .collect();
 
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             content: Some(ChatCompletionMessageContent::Text(_content.to_string())),
@@ -397,6 +398,7 @@ fn create_response_with_linear_probs(
     };
 
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test_id".to_string(),
@@ -467,6 +469,7 @@ fn create_multi_choice_response(
                 .collect();
 
             ChatChoiceStream {
+                token_ids: None,
                 index: choice_idx as u32,
                 delta: ChatCompletionStreamResponseDelta {
                     content: Some(ChatCompletionMessageContent::Text("test".to_string())),
@@ -486,6 +489,7 @@ fn create_multi_choice_response(
         .collect();
 
     NvCreateChatCompletionStreamResponse {
+        prompt_token_ids: None,
         message_boundary: None,
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test_id".to_string(),

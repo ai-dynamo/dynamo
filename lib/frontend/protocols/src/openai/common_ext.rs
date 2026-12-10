@@ -45,6 +45,18 @@ pub struct CommonExt {
     #[builder(default, setter(strip_option))]
     pub include_stop_str_in_output: Option<bool>,
 
+    /// vLLM's `return_token_ids`: return the token ids alongside the generated
+    /// text. Chat puts `prompt_token_ids` at the response root and `token_ids`
+    /// on each choice; `/v1/completions` puts BOTH on each choice. In streaming,
+    /// `prompt_token_ids` rides the first chunk only and `token_ids` carries the
+    /// per-chunk delta. Matches vLLM's OpenAI server
+    /// (entrypoints/openai/{chat_completion,completion}/protocol.py).
+    ///
+    /// Flattened into both request types, so one field serves both endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option))]
+    pub return_token_ids: Option<bool>,
+
     /// Guided Decoding Options
     /// If specified, the output will be a JSON object. Can be a string, an object, or null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +206,93 @@ mod tests {
 
     use serde_json;
 
+    /// The pre-`return_token_ids` reader: the fields an older frontend or a
+    /// worker pulls back off this payload. Deliberately not
+    /// `deny_unknown_fields` -- tolerating an unknown key is the property the
+    /// new field rides on, and this pins it.
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct LegacyCommonExt {
+        #[serde(default)]
+        ignore_eos: Option<bool>,
+        #[serde(default)]
+        min_tokens: Option<u32>,
+        #[serde(default)]
+        skip_special_tokens: Option<bool>,
+    }
+
+    /// Cross-version: an older peer's payload reads into the new type, and the
+    /// new type's output reads back into the old shape.
+    #[test]
+    fn return_token_ids_is_compatible_in_both_directions() {
+        let old_shape = serde_json::json!({"ignore_eos": true, "min_tokens": 4});
+        let new: CommonExt = serde_json::from_value(old_shape.clone()).unwrap();
+        assert_eq!(new.ignore_eos, Some(true));
+        assert_eq!(
+            new.return_token_ids, None,
+            "an absent field must not acquire a value"
+        );
+
+        // A request that did not opt in is byte-identical on the wire, so a peer
+        // that rejects unknown fields sees nothing new until a client asks.
+        assert_eq!(serde_json::to_value(&new).unwrap(), old_shape);
+
+        // Populated: the older reader keeps every field it knows and ignores the
+        // one it does not.
+        let populated = CommonExt {
+            return_token_ids: Some(true),
+            ..new
+        };
+        let wire = serde_json::to_value(&populated).unwrap();
+        assert_eq!(wire["return_token_ids"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<LegacyCommonExt>(wire).unwrap(),
+            LegacyCommonExt {
+                ignore_eos: Some(true),
+                min_tokens: Some(4),
+                skip_special_tokens: None,
+            }
+        );
+    }
+
+    /// The field is flattened, so it reaches a worker at the ROOT of the request
+    /// it reads (`request["return_token_ids"]`), not under a `common` key.
+    #[test]
+    fn return_token_ids_rides_the_request_root() {
+        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+
+        let body = serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "return_token_ids": true
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(body).expect("request with the new field");
+        assert_eq!(request.common.return_token_ids, Some(true));
+
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["return_token_ids"], serde_json::json!(true));
+        assert!(
+            wire.get("common").is_none(),
+            "the field must stay flattened"
+        );
+
+        // An older frontend's request omits it, and the worker-facing wrapper
+        // still deserializes.
+        let old_body = serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let old: NvCreateChatCompletionRequest = serde_json::from_value(old_body).unwrap();
+        assert_eq!(old.common.return_token_ids, None);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("return_token_ids")
+                .is_none(),
+            "an un-opted request must not emit the key"
+        );
+    }
+
     #[test]
     fn test_validation_min_tokens() {
         // Test that min_tokens with 0 is valid
@@ -214,6 +313,7 @@ mod tests {
             prompt_logprobs: None,
             add_generation_prompt: None,
             continue_final_message: None,
+            return_token_ids: None,
         };
         assert!(common_ext.validate().is_ok());
     }

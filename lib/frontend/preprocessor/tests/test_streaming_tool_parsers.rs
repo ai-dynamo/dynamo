@@ -111,6 +111,7 @@ fn load_test_data(file_path: &str) -> TestData {
             .expect("Failed to parse choices");
 
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: id.clone(),
@@ -1409,6 +1410,7 @@ mod tests {
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                 role: Some(dynamo_protocols::types::Role::Assistant),
@@ -1424,6 +1426,7 @@ mod tests {
         Annotated {
             id: Some("test-kimi".to_string()),
             data: Some(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: "test-kimi".to_string(),
@@ -2191,6 +2194,7 @@ fn make_glm47_chunk(
         reasoning_content: None,
     };
     let choice = ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta,
         finish_reason,
@@ -2199,6 +2203,7 @@ fn make_glm47_chunk(
     Annotated {
         id: Some("id".to_string()),
         data: Some(NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "id".to_string(),
@@ -2407,6 +2412,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
     Annotated {
         id: Some("probe".to_string()),
         data: Some(NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "probe".to_string(),
@@ -2414,6 +2420,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
                 created: 0,
                 model: "m".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                         role: Some(dynamo_protocols::types::Role::Assistant),

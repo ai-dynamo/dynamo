@@ -301,6 +301,10 @@ impl<T: OpenAIOutputOptionsProvider> OutputOptionsProvider for T {
             formatted_prompt,
             return_tokens_as_token_ids,
             no_stop_trim: self.get_no_stop_trim(),
+            // Not an OpenAI sampling parameter: the preprocessor sets it from
+            // the request's `return_token_ids`, once it knows whether the
+            // prompt it rendered is the one the engine will receive.
+            return_prompt_token_ids: None,
         })
     }
 }

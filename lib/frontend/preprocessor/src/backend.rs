@@ -1819,7 +1819,7 @@ mod tests {
             })
         );
 
-        let options = DeltaGeneratorOptions::new(None, None, true, None);
+        let options = DeltaGeneratorOptions::new(None, None, None, true, None);
         let mut generator = DeltaGenerator::new(
             "test-model".to_string(),
             options,
@@ -1922,7 +1922,8 @@ mod tests {
         assert_eq!(output.tokens, vec![None; token_ids.len()]);
 
         for is_token_id_mode in [false, true] {
-            let options = DeltaGeneratorOptions::new(None, Some(is_token_id_mode), true, None);
+            let options =
+                DeltaGeneratorOptions::new(None, Some(is_token_id_mode), None, true, None);
             let mut generator =
                 DeltaGenerator::new("test-model".to_string(), options, "unicode".to_string());
             let response = generator.choice_from_postprocessor(output.clone()).unwrap();
@@ -2059,7 +2060,7 @@ mod tests {
             .extra_fields(vec!["completion_token_ids".to_string()])
             .build()
             .expect("valid nvext selection");
-        let options = DeltaGeneratorOptions::new(None, None, false, Some(&nvext));
+        let options = DeltaGeneratorOptions::new(None, None, None, false, Some(&nvext));
         let mut generator = DeltaGenerator::new(
             "test-model".to_string(),
             options,

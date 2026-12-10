@@ -502,6 +502,18 @@ pub fn resolve_request_priority(
 pub trait NvExtProvider {
     fn nvext(&self) -> Option<&NvExt>;
     fn raw_prompt(&self) -> Option<String>;
+
+    /// Whether the request needs the processed prompt retained on the tracker.
+    ///
+    /// vLLM's `return_token_ids` returns the prompt ids, but unlike
+    /// `nvext.extra_fields=["prompt_token_ids"]` it must NOT switch on the
+    /// matching `NvExtResponseFieldSelection` flag -- folding it into
+    /// extra_fields would emit `nvext.prompt_token_ids` to a client who never
+    /// asked for it. Defaulted so implementors outside chat/completions are
+    /// unaffected.
+    fn wants_prompt_token_ids(&self) -> bool {
+        false
+    }
     fn unsupported_fields(&self) -> Option<&std::collections::HashMap<String, serde_json::Value>> {
         None
     }
@@ -1893,7 +1905,7 @@ mod tests {
     -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
         use crate::request_state::tracker::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
-        tracker.set_prompt_token_ids(vec![101u32, 102, 103]);
+        tracker.set_prompt_token_ids(vec![101u32, 102, 103], true);
         tracker
     }
 
@@ -2098,6 +2110,32 @@ mod tests {
                 ..Default::default()
             })
             .expect("prompt_token_ids should emit on the final chunk");
+        assert_eq!(out.prompt_token_ids, Some(vec![101u32, 102, 103]));
+    }
+
+    /// The nvext spelling reports this stage's view of the prompt, expanded or
+    /// not, and must keep doing so: clients asking by that name rely on the
+    /// behaviour it shipped with. Only the vLLM `return_token_ids` root field
+    /// narrows to an engine-exact capture.
+    #[test]
+    fn build_response_nvext_prompt_token_ids_reports_an_unexpanded_capture() {
+        use crate::request_state::tracker::RequestTracker;
+        let selection = NvExtResponseFieldSelection {
+            prompt_token_ids: true,
+            ..Default::default()
+        };
+        let tracker = std::sync::Arc::new(RequestTracker::new());
+        tracker.set_prompt_token_ids(vec![101u32, 102, 103], false);
+        assert!(tracker.engine_exact_prompt_token_ids().is_none());
+
+        let finish_reason = FinishReason::Stop;
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                tracker: Some(&tracker),
+                finish_reason: Some(&finish_reason),
+                ..Default::default()
+            })
+            .expect("the nvext spelling still emits");
         assert_eq!(out.prompt_token_ids, Some(vec![101u32, 102, 103]));
     }
 
