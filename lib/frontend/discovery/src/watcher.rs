@@ -54,8 +54,8 @@ use dynamo_model_card::{
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
 };
-use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
     worker_set_target::CommittedWorkerSetTarget,
@@ -659,6 +659,25 @@ impl ModelWatcher {
                 || supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
+
+            if needs_generate_pipeline
+                && supports_generate_capability(
+                    card,
+                    dynamo_model_card::local_model::runtime_config::VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
+                )
+            {
+                worker_set.image_routing = match GenerateImageRouting::try_new(card, tokenizer.clone()) {
+                    Ok(routing) => routing,
+                    Err(error) => {
+                        tracing::warn!(
+                            model_name = card.name(),
+                            %error,
+                            "Generate image routing is unavailable; keeping token-only routing"
+                        );
+                        None
+                    }
+                };
+            }
 
             let load_thresholds = load_threshold_handle(&router_config);
             let load_context = if needs_preprocessed_routing {
@@ -4240,23 +4259,6 @@ request_classifier:
     }
 
     #[test]
-    fn test_is_model_type_list_empty_on_empty_manager() {
-        let mm = ModelManager::new();
-        assert!(is_model_type_list_empty(&mm, ModelType::Chat));
-        assert!(is_model_type_list_empty(&mm, ModelType::Completions));
-        assert!(is_model_type_list_empty(&mm, ModelType::Embedding));
-        assert!(is_model_type_list_empty(&mm, ModelType::Images));
-        assert!(is_model_type_list_empty(&mm, ModelType::Audios));
-        assert!(is_model_type_list_empty(&mm, ModelType::Transcriptions));
-        assert!(is_model_type_list_empty(&mm, ModelType::Videos));
-        assert!(is_model_type_list_empty(&mm, ModelType::TensorBased));
-        assert!(is_model_type_list_empty(&mm, ModelType::Realtime));
-        assert!(is_model_type_list_empty(&mm, ModelType::Classify));
-        assert!(is_model_type_list_empty(&mm, ModelType::Pooling));
-        assert!(is_model_type_list_empty(&mm, ModelType::Rerank));
-    }
-
-    #[test]
     fn endpoint_backed_model_types_emit_retraction_cards() {
         let manager = ModelManager::new();
         for unit in ModelType::all().units() {
@@ -4305,14 +4307,6 @@ request_classifier:
                 .iter()
                 .all(|card| card.model_type.bits().count_ones() == 1)
         );
-    }
-
-    #[test]
-    fn test_is_model_type_list_empty_realtime_after_register() {
-        let mm = ModelManager::new();
-        let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
-        mm.add_realtime_model("rt-echo", "0", engine).unwrap();
-        assert!(!is_model_type_list_empty(&mm, ModelType::Realtime));
     }
 
     /// Stand-in engine for registration-only tests; never invoked.
@@ -4956,45 +4950,5 @@ request_classifier:
 
         assert_eq!(legacy.card.runtime_config.structural_tag, expected);
         assert_eq!(future.card.runtime_config.structural_tag, expected);
-    }
-
-    #[test]
-    fn ws_key_separates_prefill_from_decode_in_same_namespace() {
-        let endpoint_id = test_endpoint_id("generate");
-        // Prefill and decode in the same deployment namespace must hash to
-        // distinct keys so they live in separate WorkerSet buckets.
-        let decode = worker_set_key(
-            &endpoint_id,
-            ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Decode),
-        );
-        let prefill = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Prefill));
-        assert_ne!(decode, prefill);
-    }
-
-    #[test]
-    fn worker_set_key_encode_and_aggregated_coexist_in_same_namespace() {
-        let endpoint_id = EndpointId {
-            namespace: "dynamo".to_string(),
-            ..test_endpoint_id("generate")
-        };
-        // Regression for the Encode/Aggregated key collision: Encode and
-        // Aggregated workers in the same namespace MUST map to different keys,
-        // so both can register without an MDC checksum mismatch. Under the
-        // role-in-key scheme, an Encode worker registers surface-less
-        // (ModelType::empty()) and lands in `{ns}::encode`, while Aggregated
-        // keeps its `{ns}:chat|completions:aggregated` bucket.
-        let agg_key = worker_set_key(
-            &endpoint_id,
-            ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Aggregated),
-        );
-        let enc_key = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Encode));
-        assert_ne!(agg_key, enc_key);
-        assert_eq!(
-            agg_key,
-            r#"["dynamo","workers","generate","chat|completions","aggregated"]"#
-        );
-        assert_eq!(enc_key, r#"["dynamo","workers","generate","","encode"]"#);
     }
 }

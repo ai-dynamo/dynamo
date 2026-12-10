@@ -382,7 +382,8 @@ impl WorkerSelectionPolicy {
                 let state = state.borrow();
                 state.filters.is_empty()
                     && state.scorers.is_empty()
-                    && WorkerInputs::ACTIVE_REQUESTS.contains(state.picker_declared_inputs)
+                    && (WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DEVICE)
+                        .contains(state.picker_declared_inputs)
             }
         }
     }
