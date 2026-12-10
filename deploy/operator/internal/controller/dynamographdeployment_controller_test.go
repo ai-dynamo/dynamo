@@ -3494,7 +3494,7 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 		wantEventCount int
 	}{
 		{
-			name: "removed topology constraints preserve the previous condition",
+			name: "removing the last topology constraint clears its warning",
 			dgd: betaDGD(t, &v1alpha1.DynamoGraphDeployment{
 				Name: "test", Namespace: "default",
 				Spec: v1alpha1.DynamoGraphDeploymentSpec{
@@ -3505,15 +3505,16 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 				Status: v1alpha1.DynamoGraphDeploymentStatus{
 					Conditions: []metav1.Condition{{
 						Type:   v1alpha1.ConditionTypeTopologyLevelsAvailable,
+						Status: metav1.ConditionFalse,
+						Reason: v1alpha1.ConditionReasonTopologyLevelsUnavailable,
+					}, {
+						Type:   "Ready",
 						Status: metav1.ConditionTrue,
-						Reason: v1alpha1.ConditionReasonAllTopologyLevelsAvailable,
+						Reason: "ResourcesReady",
 					}},
 				},
 			}),
-			groveEnabled:  true,
-			wantCondition: true,
-			wantStatus:    metav1.ConditionTrue,
-			wantReason:    v1alpha1.ConditionReasonAllTopologyLevelsAvailable,
+			groveEnabled: true,
 		},
 		{
 			name: "topology set, PCS has no topology condition - unknown",
@@ -3713,6 +3714,8 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 				}
 			}
 
+			g.Expect(meta.FindStatusCondition(programResult.Status.Conditions, "Ready")).
+				To(gomega.Equal(meta.FindStatusCondition(originalStatus.Conditions, "Ready")))
 			if !tt.wantCondition {
 				g.Expect(topoCond).To(gomega.BeNil(), "expected no TopologyLevelsAvailable condition")
 				return
