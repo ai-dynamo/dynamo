@@ -82,7 +82,8 @@ Three corrections tie the model to what the run measures:
   for and no worker is starting or draining. After a fleet change, the
   requests that were in flight belong to neither fleet, so no interval that
   begins within one residence time of the change (at most a minute) is
-  learned from.
+  learned from. For added workers the change is when they are ready, after
+  the cold start.
 - **Share of good requests.** A request is good when it holds both
   objectives, and requests differ from the mean of their interval. Two
   curves, one for TTFT and one for ITL, give the share of requests within the
@@ -103,7 +104,8 @@ exponentially weighted level, change-point detection and significant linear
 trends. With `burst_sigma` set, a change is taken before its bin is full once
 the arrivals so far are that many Poisson standard deviations (and at least
 eight requests) away from the level and differ from it by a factor of 1.8.
-Token lengths and cache-hit rates use smoothed observations.
+Token lengths and cache-hit rates use smoothed observations, each from its
+first one.
 
 ### Plan
 
@@ -127,7 +129,9 @@ exist it comes from the capacity model. `rho_scale` multiplies it: above one
 the controller gives up more good requests for a GPU-second, below one fewer.
 A change of fleet is charged against what it gains, 1.5 worker-seconds at
 `rho` for each worker added and 10 for each worker removed, and a fleet must
-score at least 5% better than the current one to replace it.
+score at least 5% better than the current one to replace it. Fleets are
+compared from the step at which workers ordered now are ready: until then
+the plan is the current fleet's whatever is ordered.
 
 With `target_margin` set the controller uses a constrained form instead: it
 takes the smallest fleet (the cheapest pair in disaggregated mode) whose
