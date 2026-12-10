@@ -21,8 +21,10 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::experimental::actions::PolicySessions;
 use crate::types::experimental::actions::{ActionFrame, ActionResponse};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
+use dynamo_frontend_protocols::experimental::policy::PolicyOperation;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
@@ -287,6 +289,26 @@ fn removed_model_cards(
 }
 
 impl ModelWatcher {
+    async fn action_router<T>(
+        &self,
+        client: &dynamo_runtime::component::Client,
+        config: &RouterConfig,
+        model: &str,
+        namespace: &str,
+    ) -> anyhow::Result<PushRouter<T, ActionResponse>>
+    where
+        T: dynamo_runtime::engine::Data + serde::Serialize,
+    {
+        let options = dynamo_router_host::plugins::push_router_options_for_policy(
+            &self.plugins,
+            WorkerType::Aggregated,
+            &config.kv_router_config,
+            model,
+            namespace,
+        )?;
+        PushRouter::from_client_with_options(client.clone(), config.router_mode, options).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: DistributedRuntime,
@@ -1154,22 +1176,24 @@ impl ModelWatcher {
             }
 
             if card.model_type.supports_actions() {
-                // `Text` is overloaded for Actions too; frames pass through opaque.
-                let options = dynamo_router_host::plugins::push_router_options_for_policy(
-                    &self.plugins,
-                    WorkerType::Aggregated,
-                    &router_config.kv_router_config,
-                    card.name(),
-                    &mcid.namespace,
-                )?;
-                let action_router =
-                    PushRouter::<ActionFrame, ActionResponse>::from_client_with_options(
-                        client.clone(),
-                        router_config.router_mode,
-                        options,
-                    )
-                    .await?;
-                worker_set.action_engine = Some(Arc::new(action_router));
+                let config = router_config.as_ref();
+                let name = card.name();
+                let ns = &mcid.namespace;
+                worker_set.action_engine = Some(
+                    if self
+                        .drt
+                        .direct_dispatch::<PolicyOperation, ActionResponse>()
+                        .is_some()
+                    {
+                        let router = self.action_router(&client, config, name, ns).await?;
+                        Arc::new(PolicySessions(Arc::new(router)))
+                    } else {
+                        Arc::new(
+                            self.action_router::<ActionFrame>(&client, config, name, ns)
+                                .await?,
+                        )
+                    },
+                );
             }
 
             if card.model_type.is_empty() {

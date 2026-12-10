@@ -14,7 +14,9 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::experimental::actions::{
+    ActionEngine, ActionFrame, ActionResponse, PolicyOperation,
+};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
     LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
@@ -23,7 +25,7 @@ use dynamo_backend_common::{
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
-use dynamo_discovery::{ModelManager, ModelManagerError, ModelWatcher};
+use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
@@ -33,7 +35,7 @@ use dynamo_runtime::discovery::DiscoveryQuery;
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::pipeline::{
-    AsyncEngineContextProvider, Context, ManyIn, ManyOut, RequestStream, ResponseStream,
+    AsyncEngineContextProvider, Context, ManyOut, RequestStream, ResponseStream, SingleIn,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
@@ -600,28 +602,42 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
 }
 
+fn policy_config() -> EngineConfig {
+    EngineConfig {
+        model: "policy".to_owned(),
+        ..EngineConfig::default()
+    }
+}
+
+fn metadata() -> ActionFrame {
+    ActionFrame::binary(vec![0x80])
+}
+
+fn policy_reply(frame: ActionFrame, context: Context<()>) -> ManyOut<ActionResponse> {
+    ResponseStream::new(
+        Box::pin(futures::stream::iter([ActionResponse::from_data(frame)])),
+        context.context(),
+    )
+}
+
 struct EchoPolicy;
 
 #[async_trait]
 impl ActionEngine for EchoPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        Ok(EngineConfig {
-            model: "policy".to_string(),
-            ..EngineConfig::default()
-        })
+        Ok(policy_config())
     }
 
     async fn generate(
         &self,
-        frames: ManyIn<ActionFrame>,
+        input: SingleIn<PolicyOperation>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let context = frames.context();
-        let (frames, _) = frames.into_parts();
-        let frames = frames.take().expect("a session's frames are taken once");
-        Ok(ResponseStream::new(
-            Box::pin(frames.map(ActionResponse::from_data)),
-            context,
-        ))
+        let (op, context) = input.into_parts();
+        let frame = match op {
+            PolicyOperation::Metadata => metadata(),
+            PolicyOperation::Predict(obs) => ActionFrame::binary(obs.observation),
+        };
+        Ok(policy_reply(frame, context))
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -631,24 +647,27 @@ impl ActionEngine for EchoPolicy {
 
 struct RefusingPolicy {
     refusal: ErrorType,
-    sessions: Arc<AtomicUsize>,
+    predictions: Arc<AtomicUsize>,
 }
 
 #[async_trait]
 impl ActionEngine for RefusingPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        Ok(EngineConfig {
-            model: "policy".to_string(),
-            ..EngineConfig::default()
-        })
+        Ok(policy_config())
     }
 
     async fn generate(
         &self,
-        _frames: ManyIn<ActionFrame>,
+        input: SingleIn<PolicyOperation>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        self.sessions.fetch_add(1, Ordering::SeqCst);
-        Err(error(self.refusal, "policy refused the session"))
+        let (op, context) = input.into_parts();
+        match op {
+            PolicyOperation::Metadata => Ok(policy_reply(metadata(), context)),
+            PolicyOperation::Predict(_) => {
+                self.predictions.fetch_add(1, Ordering::SeqCst);
+                Err(error(self.refusal, "policy refused the prediction"))
+            }
+        }
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -745,55 +764,47 @@ async fn watch_hosted_policies_in_with_router(
     drt
 }
 
-/// Open a session with the one policy registered, the way the frontend does, and send
-/// it `frames`. `None` until discovery has the policy.
-async fn open_policy_session(
+/// Wait for the card and the worker to reach the frontend, then consume the handshake.
+async fn connect_policy(
     manager: &ModelManager,
-    frames: Vec<ActionFrame>,
-) -> Option<Result<ManyOut<ActionResponse>, dynamo_runtime::pipeline::Error>> {
-    let policy = match manager.select_action_engine(None) {
-        Ok(policy) => policy,
-        Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
-            return None;
+) -> (
+    tokio::sync::mpsc::Sender<ActionFrame>,
+    ManyOut<ActionResponse>,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let input = Context::new(RequestStream::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )));
+            if let Ok(policy) = manager.select_action_engine(None)
+                && let Ok(mut replies) = policy.generate(input).await
+            {
+                assert_eq!(replies.next().await.unwrap().0.data.unwrap(), metadata());
+                return (tx, replies);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Err(error) => panic!("{error}"),
-    };
-    let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(frames))));
-    Some(policy.generate(input).await)
+    })
+    .await
+    .expect("the hosted policy must serve its handshake")
 }
 
 #[tokio::test]
 async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     let (drt, manager) =
         watch_hosted_policies("direct-action-policy", &[A], |_| Arc::new(EchoPolicy)).await;
-
-    let frames = vec![
-        ActionFrame::binary(vec![0xc1, 0xff]),
-        ActionFrame::text("observation"),
+    let (tx, replies) = connect_policy(&manager).await;
+    let observations = [
+        ActionFrame::binary(vec![0x80]),
+        ActionFrame::binary(vec![0x81, 0xa1, b'k', 1]),
     ];
-    // The policy's card and its endpoint instance reach the catalog and the router
-    // separately, so wait for both.
-    let session = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match open_policy_session(&manager, frames.clone()).await {
-                Some(Ok(session)) => break session,
-                // The router's own error for "not yet" has no type to match.
-                Some(Err(error)) => assert!(
-                    error.to_string().contains("No workers available"),
-                    "{error}"
-                ),
-                None => {}
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the hosted policy must be served");
-    let echoed: Vec<ActionFrame> = session
-        .map(|response| response.0.data.expect("an echoed frame"))
-        .collect()
-        .await;
-    assert_eq!(echoed, frames);
+    for frame in &observations {
+        tx.send(frame.clone()).await.unwrap();
+    }
+    drop(tx);
+    let echoed: Vec<_> = replies.map(|reply| reply.0.data.unwrap()).collect().await;
+    assert_eq!(echoed, observations);
     drt.shutdown();
 }
 
@@ -825,6 +836,8 @@ async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
     let echoed = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok((mut socket, _)) = tokio_tungstenite::connect_async(&url).await
+                && let Some(Ok(Message::Binary(handshake))) = socket.next().await
+                && handshake == metadata().data
                 && socket
                     .send(Message::Binary(observation.clone().into()))
                     .await
@@ -845,14 +858,11 @@ async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
     let _ = server.await;
 }
 
-/// How many of `sessions` further sessions the router sends to a policy that fails to
-/// open every session with `refusal`, once it has sent it one. A second policy serves
-/// the same model and echoes, so round-robin alternates between the two unless the
-/// router passes the refusing one over.
-async fn sessions_sent_to_a_refusing_policy(
+/// Keep the frontend connection open while the router encounters a failing worker.
+async fn predictions_sent_to_a_refusing_policy(
     namespace: &str,
     refusal: BackendError,
-    sessions: usize,
+    predictions: usize,
 ) -> usize {
     let sent = Arc::new(AtomicUsize::new(0));
     let counter = sent.clone();
@@ -860,7 +870,7 @@ async fn sessions_sent_to_a_refusing_policy(
         if url == A {
             Arc::new(RefusingPolicy {
                 refusal: ErrorType::Backend(refusal),
-                sessions: counter.clone(),
+                predictions: counter.clone(),
             })
         } else {
             Arc::new(EchoPolicy)
@@ -868,22 +878,28 @@ async fn sessions_sent_to_a_refusing_policy(
     })
     .await;
 
-    // Until the router has sent a session to each policy.
-    let mut echoed = false;
+    let (tx, mut replies) = connect_policy(&manager).await;
+    let observation = ActionFrame::binary(vec![0x81, 0xa1, b'k', 1]);
+    let unavailable = ActionFrame::text("policy scheduler: unavailable");
     tokio::time::timeout(Duration::from_secs(30), async {
-        while sent.load(Ordering::SeqCst) == 0 || !echoed {
-            if let Some(Ok(_)) = open_policy_session(&manager, Vec::new()).await {
-                echoed = true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut saw_error = false;
+        let mut saw_echo = false;
+        while !saw_error || !saw_echo {
+            tx.send(observation.clone()).await.unwrap();
+            let reply = replies.next().await.unwrap().0.data.unwrap();
+            assert!(reply == observation || reply == unavailable, "{reply:?}");
+            saw_error |= reply == unavailable;
+            saw_echo |= reply == observation;
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the router must reach both policies");
+    .expect("one replica must reject and the other must serve a prediction");
 
     let before = sent.load(Ordering::SeqCst);
-    for _ in 0..sessions {
-        let _ = open_policy_session(&manager, Vec::new()).await;
+    for _ in 0..predictions {
+        tx.send(observation.clone()).await.unwrap();
+        replies.next().await.unwrap().0.data.unwrap();
     }
     drt.shutdown();
     sent.load(Ordering::SeqCst) - before
@@ -924,19 +940,17 @@ async fn in_a_process_that_inhibits(name: &str) -> bool {
     true
 }
 
-/// The router's own reaction to what the direct dispatch reports for a session a policy
-/// fails to open. A connection timeout is the policy being down: the router sends it no
-/// further session while it is inhibited.
+/// After a connection timeout the router inhibits the worker for subsequent predictions.
 #[tokio::test]
-async fn the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session() {
+async fn the_router_passes_over_a_hosted_policy_that_times_out_on_a_prediction() {
     if in_a_process_that_inhibits(
-        "the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session",
+        "the_router_passes_over_a_hosted_policy_that_times_out_on_a_prediction",
     )
     .await
     {
         return;
     }
-    let sent = sessions_sent_to_a_refusing_policy(
+    let sent = predictions_sent_to_a_refusing_policy(
         "direct-action-timeout",
         BackendError::ConnectionTimeout,
         8,
@@ -945,12 +959,15 @@ async fn the_router_passes_over_a_hosted_policy_that_times_out_opening_a_session
     assert_eq!(sent, 0);
 }
 
-/// A cancelled session is not the policy being down: the router keeps it in rotation.
+/// A worker that cancels one prediction stays in rotation.
 #[tokio::test]
-async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_session() {
-    let sent =
-        sessions_sent_to_a_refusing_policy("direct-action-cancelled", BackendError::Cancelled, 8)
-            .await;
+async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_prediction() {
+    let sent = predictions_sent_to_a_refusing_policy(
+        "direct-action-cancelled",
+        BackendError::Cancelled,
+        8,
+    )
+    .await;
     assert!(sent > 0, "the policy must stay in rotation");
 }
 
@@ -962,25 +979,19 @@ struct AdvisoryEchoPolicy {
 #[async_trait]
 impl ActionEngine for AdvisoryEchoPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        Ok(EngineConfig {
-            model: "policy".to_string(),
-            ..EngineConfig::default()
-        })
+        Ok(policy_config())
     }
 
     async fn generate(
         &self,
-        frames: ManyIn<ActionFrame>,
+        input: SingleIn<PolicyOperation>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let context = frames.context();
-        let (frames, _) = frames.into_parts();
-        let frames = frames.take().expect("a session's frames are taken once");
-        let label = self.label;
-        let out = futures::stream::once(futures::future::ready(ActionResponse::from_data(
-            ActionFrame::text(label),
-        )))
-        .chain(frames.map(ActionResponse::from_data));
-        Ok(ResponseStream::new(Box::pin(out), context))
+        let (op, context) = input.into_parts();
+        let frame = match op {
+            PolicyOperation::Metadata => metadata(),
+            PolicyOperation::Predict(_) => ActionFrame::binary(self.label.as_bytes()),
+        };
+        Ok(policy_reply(frame, context))
     }
 
     fn advisory_load_handle(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
@@ -1102,58 +1113,66 @@ worker_selection:
     .await
     .expect("both action policies must register");
 
-    let pick_label = |manager: &Arc<ModelManager>| {
-        let manager = manager.clone();
-        async move {
-            let policy = manager.select_action_engine(None).unwrap();
-            let input = Context::new(RequestStream::new(Box::pin(futures::stream::empty())));
-            let mut stream = policy.generate(input).await.unwrap();
-            let hello = stream.next().await.unwrap().0.data.unwrap();
-            String::from_utf8(hello.data.to_vec()).unwrap()
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (tx, mut replies) = connect_policy(&manager).await;
+
+        // Both frame formats follow the current estimate on the same connection.
+        let tagged = rmp_serde::to_vec(&(
+            "predict/1",
+            "request",
+            "robot",
+            "episode",
+            1u64,
+            Some(100u32),
+            bytes::Bytes::from_static(&[0x80]),
+        ))
+        .unwrap();
+        for (a, b, expected) in [(10, 300, "A"), (250, 15, "B")] {
+            load_a.store(a, Ordering::Relaxed);
+            load_b.store(b, Ordering::Relaxed);
+            for frame in [
+                ActionFrame::binary(vec![0x80]),
+                ActionFrame::binary(tagged.clone()),
+            ] {
+                tx.send(frame).await.unwrap();
+                let reply = replies.next().await.unwrap().0.data.unwrap();
+                assert_eq!(reply.data.as_ref(), expected.as_bytes());
+            }
         }
-    };
-
-    // B has lower estimated_finish_ms (15 vs 250).
-    for _ in 0..4 {
-        assert_eq!(pick_label(&manager).await, "B");
-    }
-
-    // Flip advisory load: A is now 10 ms, B is 300 ms.
-    load_a.store(10, Ordering::Relaxed);
-    load_b.store(300, Ordering::Relaxed);
-    for _ in 0..4 {
-        assert_eq!(pick_label(&manager).await, "A");
-    }
-
+    })
+    .await
+    .expect("predictions on the open session must finish");
     drt.shutdown();
 }
 
-struct NamedEchoPolicy {
+struct BlockingPolicy {
+    started: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    release: Arc<Notify>,
     label: &'static str,
 }
 
 #[async_trait]
-impl ActionEngine for NamedEchoPolicy {
+impl ActionEngine for BlockingPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        Ok(EngineConfig {
-            model: "policy".to_string(),
-            ..EngineConfig::default()
-        })
+        Ok(policy_config())
     }
 
     async fn generate(
         &self,
-        frames: ManyIn<ActionFrame>,
+        input: SingleIn<PolicyOperation>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let context = frames.context();
-        let (frames, _) = frames.into_parts();
-        let frames = frames.take().expect("a session's frames are taken once");
-        let label = self.label;
-        let out = futures::stream::once(futures::future::ready(ActionResponse::from_data(
-            ActionFrame::text(label),
-        )))
-        .chain(frames.map(ActionResponse::from_data));
-        Ok(ResponseStream::new(Box::pin(out), context))
+        let (op, context) = input.into_parts();
+        let frame = match op {
+            PolicyOperation::Metadata => metadata(),
+            PolicyOperation::Predict(obs) => {
+                if obs.observation.as_ref() == [0x80] {
+                    self.started.send(self.label).unwrap();
+                    self.release.notified().await;
+                }
+                ActionFrame::binary(self.label.as_bytes())
+            }
+        };
+        Ok(policy_reply(frame, context))
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -1162,101 +1181,60 @@ impl ActionEngine for NamedEchoPolicy {
 }
 
 #[tokio::test]
-async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session_closes() {
+async fn least_loaded_routes_predictions_to_the_idle_worker() {
+    let namespace = "direct-action-least-loaded";
     let router_config = RouterConfig {
         router_mode: dynamo_runtime::pipeline::RouterMode::LeastLoaded,
         ..RouterConfig::default()
     };
-    let (drt, manager) = watch_hosted_policies_with_router(
-        "direct-action-least-loaded",
-        &[A, B],
-        router_config,
-        |url| {
-            Arc::new(NamedEchoPolicy {
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let (drt, manager) =
+        watch_hosted_policies_with_router(namespace, &[A, B], router_config, move |url| {
+            Arc::new(BlockingPolicy {
                 label: if url == A { "A" } else { "B" },
+                started: started.clone(),
+                release: gate.clone(),
             })
-        },
-    )
-    .await;
+        })
+        .await;
 
-    let open = |manager: &Arc<ModelManager>| {
-        let manager = manager.clone();
-        async move {
-            let (tx, rx) = tokio::sync::mpsc::channel::<ActionFrame>(4);
-            let policy = manager.select_action_engine(None).ok()?;
-            let input = Context::new(RequestStream::new(Box::pin(
-                tokio_stream::wrappers::ReceiverStream::new(rx),
-            )));
-            match policy.generate(input).await {
-                Ok(mut stream) => {
-                    let hello = stream.next().await.unwrap().0.data.unwrap();
-                    let label = String::from_utf8(hello.data.to_vec()).unwrap();
-                    Some((label, tx, stream))
-                }
-                Err(_) => None,
-            }
-        }
-    };
-
-    // Wait until both replicas are admitted so least-loaded sees both.
+    let (first, mut first_replies) = connect_policy(&manager).await;
+    let (second, mut second_replies) = connect_policy(&manager).await;
     tokio::time::timeout(Duration::from_secs(30), async {
+        first.send(ActionFrame::binary(vec![0x80])).await.unwrap();
+        let held = tokio::spawn(async move { first_replies.next().await.unwrap().0.data.unwrap() });
+        let busy = running.recv().await.unwrap();
+        let idle = if busy == "A" { "B" } else { "A" };
+        // One replica may still be joining discovery. Keep the prediction in flight
+        // until both are visible, then verify successive predictions use the idle replica.
+        let observation = ActionFrame::binary(vec![0x81, 0xa1, b'k', 1]);
         loop {
-            if drt
-                .discovery()
-                .list(DiscoveryQuery::Endpoint {
-                    namespace: "direct-action-least-loaded".to_string(),
-                    component: "backend".to_string(),
-                    endpoint: "generate".to_string(),
-                })
-                .await
-                .unwrap()
-                .len()
-                == 2
-                && manager.select_action_engine(None).is_ok()
-            {
+            second.send(observation.clone()).await.unwrap();
+            let reply = second_replies.next().await.unwrap().0.data.unwrap();
+            if reply.data.as_ref() == idle.as_bytes() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        second.send(observation).await.unwrap();
+        assert_eq!(
+            second_replies
+                .next()
+                .await
+                .unwrap()
+                .0
+                .data
+                .unwrap()
+                .data
+                .as_ref(),
+            idle.as_bytes()
+        );
+        release.notify_one();
+        assert_eq!(held.await.unwrap().data.as_ref(), busy.as_bytes());
     })
     .await
-    .expect("both direct action policies must register");
-
-    let (first_label, tx1, mut s1) = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(session) = open(&manager).await {
-                break session;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("first session must open");
-
-    // Exchange frames on session 1 so occupancy stays held across the session, not just handshake.
-    tx1.send(ActionFrame::text("ping")).await.unwrap();
-    let echoed = s1.next().await.unwrap().0.data.unwrap();
-    assert_eq!(echoed.data.as_ref(), b"ping");
-
-    // While session 1 is open, session 2 must land on the other replica.
-    let (second_label, tx2, s2) = open(&manager).await.expect("second session must open");
-    assert_ne!(
-        first_label, second_label,
-        "least-loaded must place the second session on the idle replica"
-    );
-
-    // Dropping session 2 frees `second_label`, so session 3 must pick `second_label` again.
-    drop(tx2);
-    drop(s2);
-    let (third_label, tx3, s3) = open(&manager).await.expect("third session must open");
-    assert_eq!(
-        third_label, second_label,
-        "after session 2 closes, least-loaded must reuse the newly idle replica"
-    );
-
-    drop(tx1);
-    drop(s1);
-    drop(tx3);
-    drop(s3);
+    .expect("the idle replica must serve while the first prediction is running");
     drt.shutdown();
 }

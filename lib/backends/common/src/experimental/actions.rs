@@ -1,64 +1,40 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engines that serve robot action policies: one bidirectional stream of opaque frames per
-//! client session.
+//! Direct action engines serving OpenPI metadata and prediction operations.
 
 use std::sync::{Arc, atomic::AtomicU64};
 
 use async_trait::async_trait;
-use dynamo_runtime::pipeline::{ManyIn, ManyOut};
+use dynamo_runtime::pipeline::{ManyOut, SingleIn};
 
-pub use dynamo_frontend_protocols::types::experimental::actions::{
+pub use dynamo_frontend_protocols::experimental::actions::{
     ActionFrame, ActionFrameKind, ActionResponse,
 };
+
+pub use dynamo_frontend_protocols::experimental::policy::{
+    PolicyObservation, PolicyOperation, policy_replies, tagged_policy_reply,
+};
+pub use dynamo_model_card::local_model::runtime_config::OPENPI_PREDICTION_CONTRACT;
 
 use crate::engine::EngineConfig;
 use crate::error::DynamoError;
 
-/// An engine that serves action-policy sessions. The engine owns the session protocol:
-/// the host relays the client's frames to [`generate`](Self::generate) and the frames it
-/// yields back to the client, and never decodes them.
-///
-/// The lifecycle methods keep the contract of the [`LLMEngine`](crate::LLMEngine) methods
-/// of the same name. Today only the direct-mode host serves these engines; see
-/// [`crate::direct`].
-///
-/// A frontend routes sessions to action engines under `--router-mode round-robin`,
-/// `random`, or `least-loaded`. Under any other router mode, discovery rejects the
-/// engine's model card and logs why: the policy is then not served, although the
-/// direct-mode host has started the engine and reports it as serving. The host does
-/// not override the frontend's router mode, so a frontend that hosts action engines
-/// must refuse the other modes when it starts.
+/// A direct action-policy engine. The frontend routes each operation independently.
 #[async_trait]
 pub trait ActionEngine: Send + Sync + 'static {
     /// Start the engine, or check that it serves, and return what it serves. See
     /// [`LLMEngine::start`](crate::LLMEngine::start).
     async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;
 
-    /// Serve one client session. `frames` yields the client's frames until it closes;
-    /// the returned stream yields the engine's frames until the session ends.
+    /// Serve one metadata or prediction request and return a stream containing one action frame.
+    /// Use the request context for the response stream. Fail once cleanup starts.
     ///
-    /// It must fail once [`cleanup`](Self::cleanup) has begun: a session the host was
-    /// already opening when it withdrew the engine can still arrive after that.
-    ///
-    /// Type the error it returns, because the router acts on that type. It stops sending
-    /// new sessions to the engine for a while for a `Backend` error of `CannotConnect`,
-    /// `Disconnected`, `ConnectionTimeout`, `ResponseTimeout`, `EngineShutdown` or
-    /// `StreamIncomplete`, and for an error with no classification: `Backend(Unknown)`,
-    /// one built with `DynamoError::msg`, or one converted from a plain
-    /// `std::error::Error`. For `Backend(WorkerOverloaded)` it passes the engine over for
-    /// about a second. `Backend(Cancelled)` is the session's own end and leaves the
-    /// engine in routing. Any other error is passed on as it is, `Internal` included,
-    /// which is also what a builder given no type builds.
-    ///
-    /// Only those `Backend` types are read this way, so build the error with this
-    /// crate's `error` constructors. The same failure typed with a canonical class, such
-    /// as `Unavailable` with the reason `backend.cannot_connect`, is passed on as it is
-    /// and leaves the engine in routing.
+    /// Build errors with [`crate::error`] so the router can distinguish a failed
+    /// worker from an overloaded worker or a cancelled request.
     async fn generate(
         &self,
-        frames: ManyIn<ActionFrame>,
+        input: SingleIn<PolicyOperation>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError>;
 
     /// Resolves once the engine can no longer serve. Default: never resolves. See
@@ -77,10 +53,6 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// Release all engine resources. Called exactly once; must be null-safe against
     /// partial state and idempotent. See [`LLMEngine::cleanup`](crate::LLMEngine::cleanup).
     ///
-    /// It must also end every session that is still open. By now the host has stopped
-    /// routing new sessions to the engine, but it does not track the streams
-    /// [`generate`](Self::generate) returned, so only the engine can end them. One
-    /// session can still reach `generate` after this call starts, which no later
-    /// `cleanup` would end; `generate` must refuse it.
+    /// Cancel in-flight operations and refuse requests that arrive after cleanup starts.
     async fn cleanup(&self) -> Result<(), DynamoError>;
 }
