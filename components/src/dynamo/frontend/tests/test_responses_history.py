@@ -223,6 +223,7 @@ def test_selected_deferred_tool_is_eager_and_replay_names_match(tokenizer, eager
     assert request == before
 
 
+@pytest.mark.vllm
 @pytest.mark.parametrize("metadata", ["native_tools", "history_phases"])
 def test_native_renderer_tokenizer_skips_template_lookup(metadata):
     # Mistral and Ergo tokenizers render messages themselves: they have no
