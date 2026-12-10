@@ -1110,7 +1110,6 @@ async def test_multimodal_decode_preserves_position_metadata_without_embeddings(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
-@pytest.mark.parametrize("through_handler", [False, True])
 @pytest.mark.parametrize(
     ("is_decode", "status", "message", "migrates"),
     [
@@ -1121,7 +1120,7 @@ async def test_multimodal_decode_preserves_position_metadata_without_embeddings(
     ],
 )
 async def test_multimodal_transfer_abort_preserves_migration(
-    monkeypatch, through_handler, is_decode, status, message, migrates
+    monkeypatch, is_decode, status, message, migrates
 ):
     async def engine_stream():
         yield {
@@ -1140,24 +1139,19 @@ async def test_multimodal_transfer_abort_preserves_migration(
             engine_stream(), is_disaggregated_decode=is_decode
         )
 
-    if through_handler:
-        handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
-        handler.serving_mode = (
-            DisaggregationMode.DECODE if is_decode else DisaggregationMode.AGGREGATED
-        )
-        monkeypatch.setattr(
-            handler, "_validate_and_parse_request", lambda request: request
-        )
+    handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
+    handler.serving_mode = (
+        DisaggregationMode.DECODE if is_decode else DisaggregationMode.AGGREGATED
+    )
+    monkeypatch.setattr(handler, "_validate_and_parse_request", lambda request: request)
 
-        async def generate(request, end_ttft, **kwargs):
-            async for output in process_stream():
-                yield output
+    async def generate(request, end_ttft, **kwargs):
+        async for output in process_stream():
+            yield output
 
-        monkeypatch.setattr(handler, "_generate_disaggregated", generate)
-        monkeypatch.setattr(handler, "_generate_aggregated", generate)
-        stream = handler.generate({}, _FakeContext("req"))
-    else:
-        stream = process_stream()
+    monkeypatch.setattr(handler, "_generate_disaggregated", generate)
+    monkeypatch.setattr(handler, "_generate_aggregated", generate)
+    stream = handler.generate({}, _FakeContext("req"))
 
     if migrates:
         with pytest.raises(KvTransferFailed, match="Decode transfer failed"):
