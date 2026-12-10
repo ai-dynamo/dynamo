@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument
 
 if not torch.cuda.is_available():
     pytest.skip(
@@ -1769,7 +1769,7 @@ class TestGenerateLocally:
             "not-implemented-error",
         ],
     )
-    async def test_presubmit_validation_error_raises_invalid_argument(self, error):
+    async def test_presubmit_validation_error_raises_http_400(self, error):
         handler = self._make_handler()
         handler.engine.llm.generate_async = MagicMock(side_effect=error)
         handler._initiate_shutdown = mock.AsyncMock()
@@ -1779,16 +1779,17 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        with pytest.raises(InvalidArgument) as exc_info:
+        with pytest.raises(HttpError) as exc_info:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == str(error)
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_bind_compatible_presubmit_type_error_raises_invalid_argument(self):
+    async def test_bind_compatible_presubmit_type_error_raises_http_400(self):
         handler = self._make_handler()
         error = TypeError("malformed inputs")
 
@@ -1813,11 +1814,12 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        with pytest.raises(InvalidArgument) as exc_info:
+        with pytest.raises(HttpError) as exc_info:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == str(error)
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
