@@ -3422,3 +3422,22 @@ def test_step_time_cap_stops_an_attempt_and_its_children(tmp_path):
     assert code == 124, err
     assert elapsed < 6
     assert not running
+
+
+@needs_gnu_timeout
+def test_signal_between_the_fork_and_the_traps_still_stops_the_attempt(tmp_path):
+    # Once kubectl runs, the DEBUG trap sends TERM to the attempt's shell,
+    # which started timeout but has no traps that know its pid yet.
+    script = (
+        "set -T\n"
+        """trap '[[ "$BASH_COMMAND" != "pid=\\$!" ]] || { """
+        """until [[ -s "$WORK/kubectl.pid" ]]; do sleep 0.05; done; """
+        """: > "$WORK/signalled"; kill -TERM "$BASHPID"; }' DEBUG\n"""
+        'source "$1"; CI_RETRY_DELAYS=(); retry_kubectl get ns'
+    )
+    code, _, err, elapsed, running = run_leaving_kubectl(tmp_path, "hang", script)
+
+    assert (tmp_path / "work/signalled").exists()
+    assert code != 0, err
+    assert elapsed < 6
+    assert not running

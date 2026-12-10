@@ -124,13 +124,19 @@ _ci_retry_init() {
 # The command keeps this shell's stdin. Call this only in the subshells of
 # retry_kubectl and retry_helm: it resets their TERM, INT and HUP traps.
 _ci_retry_bounded() {
-    local seconds="$1" pid status=0
+    local seconds="$1" pid status=0 signal="" code=""
     shift
+    # A signal that comes before the traps below know the pid is noted here,
+    # and stops the group once they do.
+    trap 'signal=TERM code=143' TERM
+    trap 'signal=INT code=130' INT
+    trap 'signal=HUP code=129' HUP
     timeout --kill-after="${CI_RETRY_KILL_SECONDS}s" "${seconds}s" "$@" 0<&0 &
     pid=$!
     trap "_ci_retry_stop ${pid} TERM 143" TERM
     trap "_ci_retry_stop ${pid} INT 130" INT
     trap "_ci_retry_stop ${pid} HUP 129" HUP
+    [[ -z "${signal}" ]] || _ci_retry_stop "${pid}" "${signal}" "${code}"
     # Without the redirect, bash reports a killed timeout with a "Killed" line.
     wait "${pid}" 2>/dev/null || status=$?
     trap - TERM INT HUP
