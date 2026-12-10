@@ -333,9 +333,13 @@ Each engine emits per-iteration `ForwardPassMetrics` via ZMQ -> FpmEventRelay ->
 - **queued_requests**: queued prefill/decode load for TTFT/ITL simulation
 - Heartbeats (wall_time=0) are not added as regression observations, but they update moving averages and their `queued_requests` still count as queued load.
 
+A worker with several data-parallel ranks publishes one frame per rank, and the frames of one engine iteration reach the planner at slightly different times. On each load tick the planner reads every rank at the newest `iteration_id` that all ranks of the worker have reported, and each rank's latest frame when there is none.
+
 The vLLM scheduler suppresses empty heartbeats while requests remain in its running or waiting queues, a scheduled batch still awaits output processing, or the parent scheduler reports pending connector work. This includes finished requests retained for connector cleanup and pending KV or encoder-cache pushes. Nonempty heartbeats carry the latest queue snapshot. The scheduler reuses completed-pass snapshots and limits extra queue scans to once per heartbeat interval, plus when an empty snapshot first gains waiting work. That transition scan ensures a new long pass reports waiting load; later steps reuse it. Counts can lag changes between snapshots. All mutable queue traversal stays on the scheduler thread.
 
-This is a partial fix for scheduler-visible work. It does not establish EngineCore idleness across input-queue work, data-parallel dummy execution, or independent timing and result lifecycles. Suppressing a new empty heartbeat does not invalidate an idle frame already cached by Planner. Those lifecycles, cached-frame handling, and the Rust publishers used by TensorRT-LLM and the mocker need follow-up work. Heartbeats do not prove end-to-end autoscaling correctness.
+This is a partial fix for scheduler-visible work. It does not establish EngineCore idleness across input-queue work, data-parallel dummy execution, or independent timing and result lifecycles. Suppressing a new empty heartbeat does not invalidate an idle frame already cached by Planner. Those lifecycles, cached-frame handling, and the Rust publisher's own heartbeat need follow-up work. Heartbeats do not prove end-to-end autoscaling correctness.
+
+The Rust publisher, which the mocker and TensorRT-LLM workers use, sends an empty heartbeat after one second without a pass, also during a pass that takes longer. TensorRT-LLM 1.4.0rc5 and later exports its own heartbeat once per second, only while every attention-DP rank is idle. When a TensorRT-LLM worker receives the first one, the Rust publisher stops its own heartbeat. One case remains: while the engine reports queued work for some ranks and sends nothing for a rank without work, the Rust publisher keeps that rank's heartbeat.
 
 ### Diagnostics
 
@@ -455,6 +459,114 @@ In aggregated mode (`mode: agg`), engines handle both prefill and decode via chu
   `T_decode_only` and `T_mixed` are the estimated durations of a pass without and with prefill work. `s` is the share of the decode passes sampled over the last 24 load ticks that also carried prefill. A load tick samples the last completed pass of each engine. The formula gives the mean over decode passes when `s` is the share of time that the engines spend in passes with prefill. The sampled `s` is a share of passes, and it equals that share of time only when passes of one kind come in runs. On average the estimate is therefore at or below the mean inter-token latency. It gets closer as runs of passes with prefill get longer, for example when prompts are prefilled over several passes. When each pass with prefill is followed by a pass without, it is lower, so the Planner scales down sooner than the measured ITL justifies. Only load ticks are sampled: when the performance model is rebuilt, for example after an engine limit changes, the window starts empty. The scale-down check scales `s` by the consolidation factor, because each remaining replica takes more prefill work. The `worst_case` estimate does not scale its prefill work, so in a pool of few replicas the `expected` estimate of this check can be the higher of the two. The estimate falls back to `worst_case` while no decode pass has been sampled in the window, or while the performance model has no positive estimate of a duration that the formula needs.
 
 <a id="retune-experimental-simulation-only"></a>
+
+## Burst Scaling (Experimental)
+
+`burst_scaling` adds opt-in rules to both scaling loops. They read the frontend's Prometheus
+series through one signal layer, `LiveSignals`, which a live Planner and replay fill from different
+sources. With every option off, the rules below are not evaluated and no series is read.
+
+### Signals
+
+The rules use only what a deployment's Prometheus holds for the frontend, per model:
+
+| Series | Used as |
+|---|---|
+| `dynamo_frontend_requests_started_total` | Request rate over a window; rolling peak of that rate |
+| `dynamo_frontend_time_to_first_token_seconds` (buckets) | Share of requests with a TTFT above a bucket edge |
+| `dynamo_frontend_inter_token_latency_seconds` (`_sum`, `_count`) | Mean ITL |
+| `dynamo_frontend_input_sequence_tokens` (buckets, `_sum`, `_count`), `dynamo_frontend_output_sequence_tokens` (`_sum`, `_count`) | Mean request shape; share of requests above an input length |
+
+Time is cut into scrape intervals. A window is a whole number of scrapes that ends at the newest
+scrape that is `signals.lag_scrapes` old, and a rule sees per-scrape increments: nothing finer, no
+per-request timestamps or latencies. A request rate needs two scrapes and a histogram share three,
+which the config validation enforces for every enabled option.
+
+- **Live.** Each tick, the Planner sends one range query for the raw cumulative series at the
+  scrape grid, computes the increments per series with counter resets taken into account, and sums
+  them over the frontend pods. The first read backfills `signals.backfill_seconds`. A series adds
+  only what it gained since its previous sample: its first sample sets the level, so a frontend
+  that is older than the Prometheus history does not enter as one burst, and an increase across
+  missing scrapes is spread evenly over them. Bucket edges come from the `le` labels; a pod whose
+  edges differ from the majority is left out of that histogram, counts included, with a warning.
+  The series are fed up to the newest scrape that holds a sample of the model. When a query fails
+  or returns no sample of the model, the clock still advances, and once the newest data is older
+  than `signals.max_staleness_seconds` every rule that reads the series stands down. A utilization
+  that `sla_feedback` calibrated stays in force meanwhile and is not updated.
+- **Replay.** The replay adapter emulates the same series from the simulator: request counts and
+  output lengths from each tick's traffic, and TTFT, ITL, and input-length histograms from the
+  completion feedback of the replay telemetry, binned at the frontend's default bucket edges and
+  delayed by the same lag. Replay learns of a request when it completes, and dates its TTFT and
+  input length at its first token, where the frontend observes both. A request that decodes for
+  longer than a window plus the scrape lag therefore enters a scrape that the window no longer
+  covers: with the default 20-second `observed_latency_window_seconds`, the TTFT of a request
+  that decodes for more than 25 seconds never reaches `observed_latency` in replay, while a live
+  Planner sees it one scrape after the first token.
+
+The signal layer keeps the scrapes of the longest window a rule reads, and at least one hour.
+
+### Throughput Loop
+
+- **`peak_demand`** replaces the demand in [Step 4](#step-4-proposal-and-lower-bound) by
+  max(predicted demand, peak of the rolling short-window request rate). The prediction is
+  unchanged.
+- **`sla_feedback`** replaces `throughput_target_utilization` in the replica formula by a
+  calibrated value. Each throughput tick lowers it by a factor when the observed TTFT miss share
+  or mean ITL is above its threshold, and raises it by a step after consecutive good ticks. A tick
+  during which replicas were still starting does not lower it, and by default it never rises above
+  the configured utilization.
+
+### Load Loop
+
+The load loop's [scaling decision](#scaling-decisions) has two points that the options replace:
+
+| Decision | Without options | With options |
+|---|---|---|
+| Scale up? | Every engine's estimate is above the target | That, or `observed_latency` fires |
+| Scale down allowed? | Yes, subject to the [gates](#scale-down-gates-and-cooldown) | `scale_down_floor`: only if one replica fewer still serves the recent peak rate |
+
+The per-replica capacity is the modeled capacity times `sizing_utilization`, and no more than a
+learned capacity that is in force. The modeled capacity is the rate the last throughput tick sized
+the pool with; when the throughput loop has not sized the pool, it is the performance model's rate
+for the mean request shape of the last `request_shape_window_seconds`. When no rate meets the SLA
+for that shape and `throughput_require_eligible_capacity` is set, there is no modeled capacity:
+`scale_down_floor` then relies on a learned capacity alone, and the upper bound of
+`observed_latency` does not apply.
+
+The feedforward step-down of [`throughput_mode: feedforward`](#feedforward-mode) is subject to
+`scale_down_floor` too: its target is raised to the smallest pool that still serves the recent
+peak rate.
+
+`observed_latency` evaluates the pool that serves the latency: TTFT for the prefill pool (or the
+aggregated pool), ITL for the decode pool (or the aggregated pool). When no engine reports an
+estimate, the observed latency alone decides the scale-up. It does not fire until the window it
+reads starts after the pool's ready count last changed: one window plus the scrape lag, and
+longer while the Prometheus reader is behind. Its guards:
+
+- **Feasibility.** `estimate_idle_prefill_time` asks the performance model for the prefill time of
+  one request on an idle engine. The rule evaluates it at the bucket edges of the input-length
+  histogram over the window of the TTFT miss share; the frontend observes a request's input length
+  and TTFT together, so both histograms hold the same requests. Above the first edge at which that
+  time reaches the TTFT bound, no pool size meets the target, and the share of requests above that
+  edge is subtracted from the miss share. When the mean input length is itself that long, misses
+  are counted above the first TTFT bucket edge at or above idle prefill time + `ttft_ms`. The
+  verdict is reused for 30 seconds.
+- **Learned capacity.** A trigger at `n` ready replicas records `margin × peak rate / n` per pool
+  for `learned_capacity_hold_seconds`. `scale_down_floor` uses the smaller of the modeled capacity
+  and the lowest recorded rate whose hold has not ended; a later, higher rate does not extend the
+  hold of a lower one.
+- **Effect check.** A trigger whose scale-up the load decision emits records its excess over the
+  threshold; one that a cooldown, a starting replica, or the GPU budget holds records nothing.
+  When the added replicas serve, an excess that dropped by less than `effect_check_gain` at an
+  unchanged request rate is a strike; `effect_check_strikes` strikes disable the trigger for that
+  pool and latency. A settled window with too few requests to judge ends the episode: the recorded
+  excess is dropped and the strikes start over.
+- **Upper bound.** The trigger stops at `ceil(peak rate / (modeled capacity ×
+  observed_latency_min_utilization))` replicas.
+
+Replay records what the rules computed on a tick under `burst_scaling` in that tick's record:
+the peak demand, the calibrated utilization, the trigger's observed values (`observed_ttft`,
+`observed_itl`), and a refused scale-down.
 
 ## Retune (Experimental)
 
@@ -741,7 +853,8 @@ request trace, and its error names the AISimulate setting.
 1. **Adjustment interval vs scaling latency**: If a plugin interval is shorter than the time to scale, later ticks may observe an in-progress transition and hold rather than stacking new replica changes.
 2. **Average-based prediction**: Throughput-based scaling uses average ISL/OSL, which may not represent bimodal or heavy-tailed distributions well.
 3. **Local Planner scope**: Each local Planner instance directly manages one DGD. Use GlobalPlanner for shared GPU budgets and coordination across multiple DGDs.
-4. **Retune is experimental**: executor `local` runs only in simulation; see the retune [limitations](aisimulate-planner-replay.mdx#limitations). Executor `dgdr` runs on a live Planner with the limitations in [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md#limitations).
+4. **Burst scaling is experimental**: the options are validated in replay; on a live Planner only unit tests cover the Prometheus reader. They cannot be combined with retune or changed at runtime. See [Burst Scaling](#burst-scaling-experimental).
+5. **Retune is experimental**: executor `local` runs only in simulation; see the retune [limitations](aisimulate-planner-replay.mdx#limitations). Executor `dgdr` runs on a live Planner with the limitations in [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md#limitations).
 
 ## Future Work
 
@@ -765,6 +878,10 @@ request trace, and its error names the AISimulate setting.
 | `components/src/dynamo/planner/monitoring/` | Prometheus, diagnostics reports, live dashboard, and worker metadata. |
 | `components/src/dynamo/planner/connectors/` | K8s, virtual, global-planner, and remote connector implementations. |
 | `components/src/dynamo/planner/config/` | PlannerConfig schema, defaults, backend component names, and profiling bootstrap specs. |
+| `components/src/dynamo/planner/core/burst_scaling.py` | `burst_scaling` rules: the decision hooks of both loops and the guards of the observed-latency trigger. |
+| `components/src/dynamo/planner/core/live_signals.py` | Scrape-binned request counters and histograms, and the window queries the rules use. |
+| `components/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
+| `components/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |
 | `components/src/dynamo/planner/retune/controller.py` | `RetuneController`: window schedule, candidate checks, sweep launch and harvest, and scoring decisions. |
 | `components/src/dynamo/planner/retune/sweep.py` | Sweep worker processes, candidate replays, scoring, and the load-predictor pre-sweep. |
 | `components/src/dynamo/planner/retune/window.py` | Request-trace window and history reader for sweeps. |

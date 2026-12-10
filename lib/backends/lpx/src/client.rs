@@ -3,12 +3,15 @@
 
 //! Thin client for an LPX engine's OpenEngine gRPC services (`openengine.v1`).
 
+use tonic_v14 as tonic;
+
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
+use dynamo_backend_common::transport::v14::GrpcChannelPool;
 use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
 };
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tonic::transport::Channel;
@@ -16,8 +19,9 @@ use tonic::transport::Channel;
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_backend_common::transport::{
-    is_broken_stream, protocol_error, status_to_dynamo, stream_status_to_dynamo,
+pub(crate) use dynamo_backend_common::transport::protocol_error;
+pub(crate) use dynamo_backend_common::transport::v14::{
+    is_broken_stream, status_to_dynamo, stream_status_to_dynamo,
 };
 
 use crate::pb;

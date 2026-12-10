@@ -68,13 +68,13 @@ export interface Release {
   enterprise?: string;
 }
 
-export const CURRENT_VERSION = "v1.7.0";
-export const CURRENT_DATE = "Nov 23, 2026";
-export const CURRENT_TAG = "1.7.0";
-export const CURRENT_WHEEL = "1.7.0";
+export const CURRENT_VERSION = "v1.7.1";
+export const CURRENT_DATE = "Dec 3, 2026";
+export const CURRENT_TAG = "1.7.1";
+export const CURRENT_WHEEL = "1.7.1";
 
 export const MAIN_TOT: BackendPins = {
-  sglang: "0.5.23",
+  sglang: "1.0.0",
   trtllm: "1.4.0rc5",
   vllm: "0.34.0",
   nixlSglang: "1.5.2",
@@ -85,6 +85,19 @@ export const MAIN_TOT: BackendPins = {
 const GH = "https://github.com/ai-dynamo/dynamo/releases/tag/";
 
 export const RELEASES: Release[] = [
+  {
+    version: "v1.7.1",
+    notesHref: "/dynamo/dev/reference/releases/v1-7-0#v171",
+    date: "Dec 3, 2026",
+    kind: "patch",
+    github: `${GH}v1.7.1`,
+    enterprise: "Dec 3, 2026",
+    docs: "https://docs.nvidia.com/dynamo",
+    pins: { sglang: "0.5.23", trtllm: "1.4.0rc2", vllm: "0.33.0", nixlSglang: "1.5.2", nixlTrtllm: "1.5.2", nixlVllm: "1.5.0" },
+    ucx: "1.22.x",
+    delta:
+      "Patch release. The Frontend keeps the body length and trailers on tracked responses, so an oversized audio upload returns HTTP 413 instead of a connection error; the migration metrics report the Frontend limit and count each permitted retry once; the Operator keeps old prefill workers until the new generation can serve; adds DYN_LORA_S3_TLS_INSECURE for S3-compatible LoRA endpoints with private-CA certificates; caps transformers below 5.25.0; moves to the published AISim 0.14.0; moves vllm-runtime-enterprise to the 20261201 certified NIM vLLM base image. Backend pins are unchanged from v1.7.0.",
+  },
   {
     version: "v1.7.0",
     notesHref: "/dynamo/dev/reference/releases/v1-7-0",
@@ -472,6 +485,9 @@ export interface CudaRow {
 }
 
 export const CUDA_HISTORY: CudaRow[] = [
+  { version: "1.7.1", backend: "SGLang", toolkit: "13.0", minDriver: "580.xx+" },
+  { version: "1.7.1", backend: "TensorRT-LLM", toolkit: "13.1", minDriver: "580.xx+" },
+  { version: "1.7.1", backend: "vLLM", toolkit: "13.0", minDriver: "580.xx+" },
   { version: "1.7.0", backend: "SGLang", toolkit: "13.0", minDriver: "580.xx+" },
   { version: "1.7.0", backend: "TensorRT-LLM", toolkit: "13.1", minDriver: "580.xx+" },
   { version: "1.7.0", backend: "vLLM", toolkit: "13.0", minDriver: "580.xx+" },
@@ -737,8 +753,8 @@ export const ARTIFACTS: Artifact[] = [
     meta: "vLLM v0.33.0 · CUDA 13.0 · AMD64/ARM64",
     href: `${NGC_C}/vllm-runtime/tags`,
     tags: [
-      { label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0" },
-      { label: "1.7.0-efa", clipboard: "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0-efa", variant: "experimental" },
+      { label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1" },
+      { label: "1.7.1-efa", clipboard: "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1-efa", variant: "experimental" },
     ],
   },
   {
@@ -749,8 +765,8 @@ export const ARTIFACTS: Artifact[] = [
     meta: "SGLang v0.5.23 · CUDA 13.0 · AMD64/ARM64",
     href: `${NGC_C}/sglang-runtime/tags`,
     tags: [
-      { label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0" },
-      { label: "1.7.0-efa", clipboard: "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0-efa", variant: "experimental" },
+      { label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1" },
+      { label: "1.7.1-efa", clipboard: "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1-efa", variant: "experimental" },
     ],
   },
   {
@@ -761,8 +777,8 @@ export const ARTIFACTS: Artifact[] = [
     meta: "TRT-LLM v1.4.0rc2 · CUDA 13.1 · AMD64/ARM64",
     href: `${NGC_C}/tensorrtllm-runtime/tags`,
     tags: [
-      { label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.0" },
-      { label: "1.7.0-efa", clipboard: "nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.0-efa", variant: "experimental" },
+      { label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1" },
+      { label: "1.7.1-efa", clipboard: "nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1-efa", variant: "experimental" },
     ],
   },
   {
@@ -772,7 +788,7 @@ export const ARTIFACTS: Artifact[] = [
     description: "OpenAI-compatible API gateway with Endpoint Prediction Protocol (EPP)",
     meta: "AMD64/ARM64",
     href: `${NGC_C}/dynamo-frontend/tags`,
-    tags: [{ label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.0" }],
+    tags: [{ label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1" }],
   },
   {
     category: "container",
@@ -781,7 +797,7 @@ export const ARTIFACTS: Artifact[] = [
     description: "Standalone Planner used by Profiler jobs and Planner pods",
     meta: "AMD64/ARM64",
     href: `${NGC_C}/dynamo-planner/tags`,
-    tags: [{ label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0" }],
+    tags: [{ label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.1" }],
   },
   {
     category: "container",
@@ -790,7 +806,7 @@ export const ARTIFACTS: Artifact[] = [
     description: "Operator that manages Dynamo deployments and CRDs",
     meta: "AMD64/ARM64",
     href: `${NGC_C}/kubernetes-operator/tags`,
-    tags: [{ label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/kubernetes-operator:1.7.0" }],
+    tags: [{ label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/kubernetes-operator:1.7.1" }],
   },
   {
     category: "container",
@@ -800,36 +816,36 @@ export const ARTIFACTS: Artifact[] = [
     meta: "CPU-only · AMD64/ARM64",
     href: `${NGC_C}/dynamo-sidecar/tags`,
     badge: "Experimental",
-    tags: [{ label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.0" }],
+    tags: [{ label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.1" }],
   },
   {
     category: "wheel",
     name: "ai-dynamo",
     description: "Main package with backend integrations (vLLM, SGLang, TRT-LLM)",
     meta: "Python 3.11–3.12 · Linux (glibc v2.28+)",
-    href: "https://pypi.org/project/ai-dynamo/1.7.0/",
-    tags: [{ label: "uv pip install ai-dynamo==1.7.0", clipboard: "uv pip install ai-dynamo==1.7.0" }],
+    href: "https://pypi.org/project/ai-dynamo/1.7.1/",
+    tags: [{ label: "uv pip install ai-dynamo==1.7.1", clipboard: "uv pip install ai-dynamo==1.7.1" }],
   },
   {
     category: "wheel",
     name: "ai-dynamo-runtime",
     description: "Core Python bindings for the Dynamo runtime",
     meta: "Python 3.11–3.12 · Linux (glibc v2.28+)",
-    href: "https://pypi.org/project/ai-dynamo-runtime/1.7.0/",
+    href: "https://pypi.org/project/ai-dynamo-runtime/1.7.1/",
     tags: [
-      { label: "uv pip install ai-dynamo-runtime==1.7.0", clipboard: "uv pip install ai-dynamo-runtime==1.7.0" },
+      { label: "uv pip install ai-dynamo-runtime==1.7.1", clipboard: "uv pip install ai-dynamo-runtime==1.7.1" },
     ],
   },
   {
     category: "helm",
     name: "dynamo-platform",
     description: "Platform services (etcd, NATS) and the Dynamo Operator for a Dynamo cluster",
-    href: "https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.7.0.tgz",
+    href: "https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.7.1.tgz",
     tags: [
       {
-        label: "helm install · dynamo-platform 1.7.0",
+        label: "helm install · dynamo-platform 1.7.1",
         clipboard:
-          "helm install dynamo-platform https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.7.0.tgz",
+          "helm install dynamo-platform https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-1.7.1.tgz",
       },
     ],
   },
@@ -838,16 +854,16 @@ export const ARTIFACTS: Artifact[] = [
     name: "dynamo-runtime",
     description: "Core distributed runtime library",
     meta: "MSRV Rust v1.88",
-    href: "https://crates.io/crates/dynamo-runtime/1.7.0",
-    tags: [{ label: "cargo add dynamo-runtime@1.7.0", clipboard: "cargo add dynamo-runtime@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-runtime/1.7.1",
+    tags: [{ label: "cargo add dynamo-runtime@1.7.1", clipboard: "cargo add dynamo-runtime@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-llm",
     description: "LLM inference engine",
     meta: "MSRV Rust v1.95",
-    href: "https://crates.io/crates/dynamo-llm/1.7.0",
-    tags: [{ label: "cargo add dynamo-llm@1.7.0", clipboard: "cargo add dynamo-llm@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-llm/1.7.1",
+    tags: [{ label: "cargo add dynamo-llm@1.7.1", clipboard: "cargo add dynamo-llm@1.7.1" }],
   },
   {
     category: "crate",
@@ -881,8 +897,8 @@ export const ARTIFACTS: Artifact[] = [
     name: "dynamo-memory",
     description: "Memory management utilities",
     meta: "MSRV Rust v1.88",
-    href: "https://crates.io/crates/dynamo-memory/1.7.0",
-    tags: [{ label: "cargo add dynamo-memory@1.7.0", clipboard: "cargo add dynamo-memory@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-memory/1.7.1",
+    tags: [{ label: "cargo add dynamo-memory@1.7.1", clipboard: "cargo add dynamo-memory@1.7.1" }],
   },
   {
     category: "crate",
@@ -898,8 +914,8 @@ export const ARTIFACTS: Artifact[] = [
     name: "dynamo-tokens",
     description: "Tokenizer bindings for LLM inference",
     meta: "MSRV Rust v1.85",
-    href: "https://crates.io/crates/dynamo-tokens/1.7.0",
-    tags: [{ label: "cargo add dynamo-tokens@1.7.0", clipboard: "cargo add dynamo-tokens@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-tokens/1.7.1",
+    tags: [{ label: "cargo add dynamo-tokens@1.7.1", clipboard: "cargo add dynamo-tokens@1.7.1" }],
   },
   {
     category: "crate",
@@ -915,56 +931,56 @@ export const ARTIFACTS: Artifact[] = [
     name: "dynamo-mocker",
     description: "Inference engine simulator for benchmarking",
     meta: "MSRV Rust v1.88",
-    href: "https://crates.io/crates/dynamo-mocker/1.7.0",
-    tags: [{ label: "cargo add dynamo-mocker@1.7.0", clipboard: "cargo add dynamo-mocker@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-mocker/1.7.1",
+    tags: [{ label: "cargo add dynamo-mocker@1.7.1", clipboard: "cargo add dynamo-mocker@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-kv-router",
     description: "KV-aware request routing library",
     meta: "MSRV Rust v1.88",
-    href: "https://crates.io/crates/dynamo-kv-router/1.7.0",
-    tags: [{ label: "cargo add dynamo-kv-router@1.7.0", clipboard: "cargo add dynamo-kv-router@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-kv-router/1.7.1",
+    tags: [{ label: "cargo add dynamo-kv-router@1.7.1", clipboard: "cargo add dynamo-kv-router@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-kv-hashing",
     description: "Request-to-lineage-hash contract for KV cache identity",
     meta: "MSRV Rust v1.85",
-    href: "https://crates.io/crates/dynamo-kv-hashing/1.7.0",
-    tags: [{ label: "cargo add dynamo-kv-hashing@1.7.0", clipboard: "cargo add dynamo-kv-hashing@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-kv-hashing/1.7.1",
+    tags: [{ label: "cargo add dynamo-kv-hashing@1.7.1", clipboard: "cargo add dynamo-kv-hashing@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-data-gen",
     description: "Schemas and primitives for Dynamo data generation and replay traces",
     meta: "MSRV Rust v1.85",
-    href: "https://crates.io/crates/dynamo-data-gen/1.7.0",
-    tags: [{ label: "cargo add dynamo-data-gen@1.7.0", clipboard: "cargo add dynamo-data-gen@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-data-gen/1.7.1",
+    tags: [{ label: "cargo add dynamo-data-gen@1.7.1", clipboard: "cargo add dynamo-data-gen@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-rl",
     description: "Dynamo RL worker discovery API",
     meta: "MSRV Rust v1.88",
-    href: "https://crates.io/crates/dynamo-rl/1.7.0",
-    tags: [{ label: "cargo add dynamo-rl@1.7.0", clipboard: "cargo add dynamo-rl@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-rl/1.7.1",
+    tags: [{ label: "cargo add dynamo-rl@1.7.1", clipboard: "cargo add dynamo-rl@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-bench",
     description: "Lightweight HTTP benchmarks for Dynamo endpoints",
     meta: "MSRV Rust v1.88",
-    href: "https://crates.io/crates/dynamo-bench/1.7.0",
-    tags: [{ label: "cargo add dynamo-bench@1.7.0", clipboard: "cargo add dynamo-bench@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-bench/1.7.1",
+    tags: [{ label: "cargo add dynamo-bench@1.7.1", clipboard: "cargo add dynamo-bench@1.7.1" }],
   },
   {
     category: "crate",
     name: "dynamo-truthy",
     description: "Canonical truthy/falsy boolean flag parsing",
     meta: "MSRV Rust v1.85",
-    href: "https://crates.io/crates/dynamo-truthy/1.7.0",
-    tags: [{ label: "cargo add dynamo-truthy@1.7.0", clipboard: "cargo add dynamo-truthy@1.7.0" }],
+    href: "https://crates.io/crates/dynamo-truthy/1.7.1",
+    tags: [{ label: "cargo add dynamo-truthy@1.7.1", clipboard: "cargo add dynamo-truthy@1.7.1" }],
   },
   {
     category: "crate",
@@ -1759,6 +1775,7 @@ export interface ReleaseStats {
    published 930/603/896, missing in both directions, so it cannot be trusted
    to fill the rest. Leave them absent unless a method reproduces all three. */
 export const RELEASE_STATS: Record<string, ReleaseStats> = {
+  "v1.7.1": { breaking: 0, knownIssues: 0 },
   "v1.7.0": { prs: 763, contributors: 150, firstTimers: 38, breaking: 40, knownIssues: 25 },
   "v1.6.2": { breaking: 0, knownIssues: 0 },
   "v1.6.1": { breaking: 1, knownIssues: 0 },

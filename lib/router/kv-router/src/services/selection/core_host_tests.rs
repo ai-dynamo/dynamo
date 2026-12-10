@@ -108,9 +108,11 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         kv_transfer_enforcement: None,
         kv_transfer_preferred_weight: None,
         router_hint_worker_type: None,
+        router_hint_native_ids_worker_type: None,
         router_hint_source_control_endpoints: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
+        mm_request_cache_scope: None,
         idempotent_stores: None,
     }
 }
@@ -342,6 +344,7 @@ async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
     let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
     core.upsert_worker(WorkerRequest {
         engine_owned_mm_identity: Some(true),
+        mm_request_cache_scope: Some(true),
         ..worker_with_kv_events(1)
     })
     .await
@@ -352,6 +355,22 @@ async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
         listed[0]["listeners"]["0"]["engine_owned_mm_identity"],
         true
     );
+    assert_eq!(listed[0]["listeners"]["0"]["mm_request_cache_scope"], true);
+    core.patch_worker(
+        1,
+        serde_json::from_value(serde_json::json!({
+            "mm_request_cache_scope": false
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let listed = serde_json::to_value(ingress.listeners().expect("attached").list()).unwrap();
+    assert_eq!(
+        listed[0]["listeners"]["0"]["engine_owned_mm_identity"],
+        true
+    );
+    assert_eq!(listed[0]["listeners"]["0"]["mm_request_cache_scope"], false);
     core.shutdown();
 }
 
@@ -433,6 +452,7 @@ async fn equivalent_mm_identity_defaults_preserve_cached_overlap() {
     for (capability, expected_overlap) in [(Some(false), 4), (None, 4), (Some(true), 0)] {
         core.upsert_worker(WorkerRequest {
             engine_owned_mm_identity: capability,
+            mm_request_cache_scope: capability,
             ..worker_with_kv_events(1)
         })
         .await

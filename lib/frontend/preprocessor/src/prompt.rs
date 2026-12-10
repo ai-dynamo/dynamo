@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use dynamo_runtime::config::{environment_names::llm as env_llm, parse_bool_opt};
+use dynamo_runtime::error::{DynamoError, ErrorType};
 
 use dynamo_renderer::{
     ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
@@ -170,6 +171,74 @@ fn token_end(s: &str) -> Option<usize> {
             if end == 0 { None } else { Some(end) }
         }
     }
+}
+
+fn escaped_tool_text_buffer(size: Option<usize>) -> Result<String> {
+    let allocation_error = || {
+        DynamoError::builder()
+            .error_type(ErrorType::Internal)
+            .message("Could not reserve memory for escaped tool output")
+            .build()
+    };
+    let mut buffer = String::new();
+    buffer
+        .try_reserve_exact(size.ok_or_else(allocation_error)?)
+        .map_err(|_| allocation_error())?;
+    Ok(buffer)
+}
+
+/// Encode binary NULs only in tool result text. In affected strings, quote existing
+/// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
+pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Result<bool> {
+    use serde_json::Value;
+
+    fn escape(text: &mut String) -> Result<bool> {
+        if !text.contains('\0') {
+            return Ok(false);
+        }
+
+        let size = text.bytes().try_fold(text.len(), |size, byte| {
+            size.checked_add(match byte {
+                0 => 5,
+                b'\\' => 1,
+                _ => 0,
+            })
+        });
+        let mut printable = escaped_tool_text_buffer(size)?;
+        let mut start = 0;
+        for (at, matched) in text.match_indices(['\\', '\0']) {
+            printable.push_str(&text[start..at]);
+            printable.push_str(if matched == "\\" { r"\\" } else { r"\u0000" });
+            start = at + 1;
+        }
+        printable.push_str(&text[start..]);
+        *text = printable;
+        Ok(true)
+    }
+
+    let Some(messages) = messages.as_array_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for message in messages {
+        if message["role"] != "tool" {
+            continue;
+        }
+        match message.get_mut("content") {
+            Some(Value::String(text)) => changed |= escape(text)?,
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if part["type"] == "text"
+                        && let Some(Value::String(text)) = part.get_mut("text")
+                    {
+                        changed |= escape(text)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
 }
 
 /// Parse `tool_calls[*].function.arguments` from JSON string to object before
@@ -669,6 +738,27 @@ mod tests {
     use super::normalize_tool_call_arguments;
 
     #[test]
+    fn tool_text_allocation_failures_are_internal() {
+        use anyhow::Context;
+        use dynamo_error::http::{
+            ClientErrorAction, find_canonical_error_in_chain, http_action_for_error,
+        };
+
+        for size in [None, Some(usize::MAX)] {
+            let error = super::escaped_tool_text_buffer(size)
+                .context("Failed to apply prompt template")
+                .unwrap_err();
+            let error = find_canonical_error_in_chain(error.as_ref()).unwrap();
+            assert!(error.public_message().is_none());
+            assert!(matches!(
+                http_action_for_error(error),
+                ClientErrorAction::Respond { status, public_message: "Internal server error" }
+                    if status.as_u16() == 500
+            ));
+        }
+    }
+
+    #[test]
     fn chat_allowed_tools_renders_catalog_and_constrains_generation_to_subset() {
         use dynamo_frontend_protocols::openai::{
             chat_completions::allowed_tools::AllowedToolsRequest, tools::get_json_schema_from_tools,
@@ -1111,5 +1201,54 @@ mod tests {
         assert!(segments[0].allow_special);
         assert_eq!(segments[1].text, "hello world");
         assert!(!segments[1].allow_special);
+    }
+
+    #[test]
+    fn hf_jinja_supports_developer_role_and_compact_sorted_tojson() {
+        use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+        use dynamo_renderer::{ChatTemplate, ContextMixins, PromptFormatter};
+
+        let template_json = serde_json::json!({
+            "chat_template": concat!(
+                "{%- for m in messages -%}",
+                "{%- if m.role == \"system\" -%}<|message_system|>{{ m.content }}<|end_message|>",
+                "{%- elif m.role == \"user\" -%}<|message_user|>{{ m.content }}<|end_message|>",
+                "{%- else -%}{{ raise_exception(\"Unknown message role: \" + m.role) }}",
+                "{%- endif -%}",
+                "{%- endfor -%}",
+                "{%- if tools -%}",
+                "<|tools|>{{ tools | tojson(sort_keys=true, separators=(\",\", \":\")) }}",
+                "{%- endif -%}"
+            )
+        });
+        let config: ChatTemplate = serde_json::from_value(template_json).unwrap();
+        let PromptFormatter::OAI(formatter) =
+            PromptFormatter::from_parts(config, ContextMixins::default(), false).unwrap();
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "thinkingmachines/Inkling-2-Mini",
+            "messages": [
+                {"role": "developer", "content": "Follow schema."},
+                {"role": "user", "content": "Hi"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Find item",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }]
+        }))
+        .unwrap();
+
+        let rendered = formatter.render_prompt(&request).unwrap();
+        assert_eq!(
+            rendered.as_str(),
+            concat!(
+                "<|message_system|>Follow schema.<|end_message|><|message_user|>Hi<|end_message|>",
+                r#"<|tools|>[{"function":{"description":"Find item","name":"lookup","parameters":{"properties":{},"type":"object"}},"type":"function"}]"#
+            )
+        );
     }
 }

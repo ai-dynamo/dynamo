@@ -374,6 +374,8 @@ deploy:
 
 dgdr:
   - '.github/workflows/shared-dgdr-deploy-test.yml'
+  # Builds the -aisim-data image that the DGDR deploy tests run.
+  - 'container/deps/fetch_aisim_data.py'
   - 'components/src/dynamo/aisimulate/output/dgdr_run/**'
   - 'tests/conftest.py'
   - 'tests/deploy/conftest.py'
@@ -542,6 +544,9 @@ rust:
   # changes.
   - 'lib/bindings/python/codegen/templates/prometheus_names.py.template'
   - 'lib/bindings/python/src/dynamo/prometheus_names.py'
+  # Compiled into the sidecar testkit's schema-release parity test
+  # (lib/sidecar/testkit/tests/trtllm_encoder.rs).
+  - 'lib/sidecar/trtllm/launch/disagg_multimodal_e_pd.sh'
   # Router crate files. Their markdown docs do not need the Rust jobs.
   - 'lib/router/**'
   - '!lib/router/**/*.md'

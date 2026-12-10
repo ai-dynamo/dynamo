@@ -4,9 +4,9 @@
 use anyhow::Error;
 use async_stream::stream;
 use base64::Engine as _;
+use dynamo_discovery::types::openai::audios::OpenAIAudiosStreamingEngine;
+use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_error::http::HttpError;
-use dynamo_frontend_protocols::types::openai::audios::OpenAIAudiosStreamingEngine;
-use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_frontend_protocols::{
     Annotated,
     codec::SseLineCodec,
@@ -672,6 +672,72 @@ fn inc_counter(
 ) {
     let index = compute_index(&endpoint, &request_type, &status);
     expected[index] += 1;
+}
+
+#[tokio::test]
+async fn test_zstd_chat_request_body() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let card = ModelDeploymentCard::with_name_only("foo");
+    service
+        .model_manager()
+        .add_chat_completions_model("foo", card.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let json = br#"{"model":"foo","messages":[{"role":"user","content":"Hello"}],"max_tokens":3}"#;
+    let compressed = zstd::stream::encode_all(json.as_slice(), 0).unwrap();
+    for encoding in ["zstd", "Zstd"] {
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("content-encoding", encoding)
+            .body(compressed.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let response: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(response["model"], "foo");
+    }
+
+    // Valid JSON padded past the decoded limit. Generate the padding as a stream.
+    use std::io::Read as _;
+    let limit = dynamo_http_server::request::get_body_limit();
+    let padded_json = json
+        .as_slice()
+        .chain(std::io::repeat(b' ').take(limit as u64));
+    let oversized = zstd::stream::encode_all(padded_json, 0).unwrap();
+    assert!(oversized.len() < limit);
+    let response = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    token.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[allow(deprecated)]
@@ -1689,7 +1755,6 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .port(port)
         .enable_chat_endpoints(true)
         .enable_responses_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .build()
         .unwrap();
     let state = service.state_clone();
@@ -2382,7 +2447,6 @@ async fn start_anthropic_first_event_service(
     let service = HttpService::builder()
         .port(port)
         .enable_chat_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
         .build()
         .unwrap();
@@ -2623,6 +2687,44 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
         DELAYED_ERROR_MODEL,
         &Endpoint::AnthropicMessages,
         &RequestType::Stream,
+        &Status::Error,
+        &ErrorType::Cancelled,
+        1,
+    )
+    .await;
+
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
+/// A non-streaming response assembled after the client hung up is never
+/// delivered, so it is metered as a cancellation, as chat and Responses do.
+#[tokio::test]
+async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
+    let engine = Arc::new(SilentEngine::new(OnKill::EndStream));
+    let (port, metrics, cancel_token, task) =
+        start_anthropic_first_event_service(engine.clone()).await;
+
+    let mut body = anthropic_stream_body();
+    body["stream"] = serde_json::json!(false);
+    let request_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .json(&body)
+            .send()
+            .await
+    });
+
+    engine.wait_for_started().await;
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    engine.wait_for_cancellation().await;
+
+    wait_for_counter(
+        &metrics,
+        DELAYED_ERROR_MODEL,
+        &Endpoint::AnthropicMessages,
+        &RequestType::Unary,
         &Status::Error,
         &ErrorType::Cancelled,
         1,
@@ -3463,6 +3565,81 @@ impl
     }
 }
 
+#[tokio::test]
+async fn test_completion_stop_token_overflow_is_metered() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_cmpl_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let card = ModelDeploymentCard::with_name_only("foo");
+    state
+        .manager()
+        .add_completions_model("foo", card.mdcsum(), Arc::new(AlwaysFailEngine {}))
+        .unwrap();
+    let metrics = state.metrics_clone();
+    let registry = Registry::new();
+    metrics.register(&registry).unwrap();
+
+    let cancel = CancellationToken::new();
+    let task = service.spawn_with_listener(cancel.clone(), listener).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    for streaming in [false, true] {
+        for (index, prompt) in [serde_json::json!("hi"), serde_json::json!(["hi", "bye"])]
+            .into_iter()
+            .enumerate()
+        {
+            let response = client
+                .post(format!("http://localhost:{port}/v1/completions"))
+                .json(&serde_json::json!({
+                    "model": "foo",
+                    "prompt": prompt,
+                    "stream": streaming,
+                    "stop": (0..20).collect::<Vec<u32>>(),
+                    "stop_token_ids": (100..120).collect::<Vec<u32>>()
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("Maximum of 32 stop token IDs allowed, got 40")
+            );
+            compare_counter(
+                &metrics,
+                "foo",
+                &Endpoint::Completions,
+                &if streaming {
+                    RequestType::Stream
+                } else {
+                    RequestType::Unary
+                },
+                &Status::Error,
+                &ErrorType::Validation,
+                (index + 1) as u64,
+            );
+        }
+    }
+
+    cancel.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// A request rejected by handler-local validation must still be counted in
 /// `requests_total` with `error_type=validation`, like `chat_completions`.
 /// Validating before the inflight guard would drop these 400s from metrics
@@ -3622,9 +3799,9 @@ async fn test_pooling_family_validation_errors_are_metered() {
 // (back to a hardcoded generic 500) fails the 400 test below.
 // =============================================================================
 
+use dynamo_discovery::types::openai::images::OpenAIImagesStreamingEngine;
 use dynamo_frontend_protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
 use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
-use dynamo_frontend_protocols::types::openai::images::OpenAIImagesStreamingEngine;
 
 /// Images engine whose stream carries a single error annotation, emulating a
 /// worker that raised during generation (Annotated::from_err on the wire).
@@ -3691,6 +3868,62 @@ async fn post_images_generation(port: u16) -> reqwest::Response {
         .send()
         .await
         .unwrap()
+}
+
+struct LargeImageEngine;
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateImageRequest>, ManyOut<Annotated<NvImagesResponse>>, Error>
+    for LargeImageEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateImageRequest>,
+    ) -> Result<ManyOut<Annotated<NvImagesResponse>>, Error> {
+        let (_, context) = request.transfer(());
+        let response = large_image_response();
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::iter([Annotated::from_data(response)])),
+            context.context(),
+        ))
+    }
+}
+
+fn large_image_response() -> NvImagesResponse {
+    use dynamo_frontend_protocols::openai::images::ImageData;
+
+    let mut response = NvImagesResponse::empty();
+    response.created = 1;
+    response.data.push(ImageData {
+        b64_json: Some("aZ09".repeat(32 * 1024)),
+        revised_prompt: None,
+        url: None,
+    });
+    response
+}
+
+#[tokio::test]
+async fn test_images_large_response_preserves_content_length_and_json() {
+    let (port, cancel, task) = start_images_service(Arc::new(LargeImageEngine)).await;
+    timeout(std::time::Duration::from_secs(5), async {
+        let response = post_images_generation(port).await;
+        let expected = serde_json::to_vec(&large_image_response()).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.headers()["content-length"],
+            expected.len().to_string()
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// Images engine that must not receive a request. The frontend rejects the
@@ -4318,7 +4551,6 @@ async fn check_reject_media_openai(status: StatusCode) {
 async fn check_reject_media_anthropic(status: StatusCode) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
-        .enable_anthropic_endpoints(true)
         .media_rejection(
             dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
                 .unwrap(),
@@ -4549,7 +4781,6 @@ impl ImageOmissionService {
             .host("127.0.0.1")
             .enable_chat_endpoints(true)
             .enable_responses_endpoints(true)
-            .enable_anthropic_endpoints(true)
             .build()
             .unwrap();
         let state = service.state_clone();

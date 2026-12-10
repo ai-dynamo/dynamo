@@ -212,6 +212,7 @@ impl JsonlGzipRequestTraceSink {
                 flush_interval: Duration::from_millis(policy.file_flush_interval_ms.max(1)),
                 roll_uncompressed_bytes: policy.file_roll_bytes,
                 roll_lines: policy.file_roll_lines,
+                roll_interval: policy.file_roll_interval_secs.map(Duration::from_secs),
                 max_segments: None,
             },
         )
@@ -851,6 +852,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: Some(1),
+                roll_interval: None,
                 max_segments: None,
             },
         )
@@ -889,6 +891,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: None,
             },
         )
@@ -961,6 +964,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: None,
             },
         )

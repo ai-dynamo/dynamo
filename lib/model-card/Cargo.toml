@@ -22,6 +22,7 @@ dynamo-kv-hints = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-kv-router = { workspace = true }
 dynamo-lora = { workspace = true }
+dynamo-model-card-types = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
@@ -30,7 +31,6 @@ dynamo-slot-tracker = { workspace = true }
 
 # published
 dynamo-parsers = { workspace = true }
-dynamo-parsers-v2 = { workspace = true }
 dynamo-renderer = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 
@@ -55,7 +55,6 @@ uuid = { workspace = true }
 validator = { workspace = true }
 
 bitflags = { version = "2.4", features = ["serde"] }
-half = { version = "2", features = ["serde", "num-traits"] }
 json-five = { version = "0.3" }
 tokenizers = { version = "0.23.2", default-features = false, features = [
   "onig",

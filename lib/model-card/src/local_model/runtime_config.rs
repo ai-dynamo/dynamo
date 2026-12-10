@@ -12,18 +12,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use validator::{Validate, ValidationError};
 
 use dynamo_kv_hints::{
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+    KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvHintTransferWorkerMetadata, KvTransferEnforcement,
 };
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
 use dynamo_slot_tracker::host::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 
-use crate::parser_family::unified_family_names;
+use crate::parser_family::{ConfiguredParsers, unified_family_names};
 use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
 
-/// Re-export from parsers crate so that `ModelRuntimeConfig` can use it
-/// directly without type duplication.
-pub use dynamo_parsers::tool_calling::StructuralTagSchemaMode;
+/// The structural-tag types live in `dynamo-model-card-types`, so the frontend
+/// protocols name them without the runtime; they keep their path here.
+pub use dynamo_model_card_types::structural_tag::{
+    StructuralTagConfig, StructuralTagMode, StructuralTagReasoningBoundary,
+    StructuralTagSchemaMode, StructuralTagScope, default_exclude_tools_when_tool_choice_none,
+};
 
 // Reserve a topology namespace so generated taints can be rebuilt without touching caller taints.
 pub const TOPOLOGY_TAINT_PREFIX: &str = "dynamo.topology/";
@@ -111,74 +115,6 @@ pub fn topology_taint(domain: &str, value: &str) -> String {
     format!("{TOPOLOGY_TAINT_PREFIX}{domain}={value}")
 }
 
-/// Controls when structural tags are activated based on `tool_choice`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTagScope {
-    #[default]
-    Auto,
-    Always,
-}
-
-/// Legacy structural-tag enablement field used by older frontends.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTagMode {
-    #[default]
-    Off,
-    On,
-}
-
-/// Controls which layer owns a reasoning boundary before structural-tag output.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StructuralTagReasoningBoundary {
-    /// Follow the reasoning-boundary policy advertised by the inference backend.
-    #[default]
-    Auto,
-    /// Include reasoning and its closing marker in the structural tag.
-    StructuralTag,
-    /// Let the inference backend activate a suffix-only structural tag after reasoning.
-    Backend,
-}
-
-/// Structural-tag guided-decoding policy for tool-calling requests.
-///
-/// Presence enables structural tags; absence disables operator-controlled tags.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
-pub struct StructuralTagConfig {
-    pub scope: StructuralTagScope,
-    pub schema: StructuralTagSchemaMode,
-    pub allow_tool_calls_with_structured_output: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exclude_special_tokens: Option<bool>,
-    pub reasoning_boundary: StructuralTagReasoningBoundary,
-    pub tool_arguments_any_order: bool,
-}
-
-impl StructuralTagConfig {
-    pub fn from_value_strict(value: serde_json::Value) -> serde_json::Result<Self> {
-        const FIELDS: &[&str] = &[
-            "scope",
-            "schema",
-            "allow_tool_calls_with_structured_output",
-            "exclude_special_tokens",
-            "reasoning_boundary",
-            "tool_arguments_any_order",
-        ];
-
-        if let Some(object) = value.as_object() {
-            for field in object.keys() {
-                if !FIELDS.contains(&field.as_str()) {
-                    return Err(serde::de::Error::unknown_field(field, FIELDS));
-                }
-            }
-        }
-        serde_json::from_value(value)
-    }
-}
-
 pub const ENV_TOKENIZER_BACKEND: &str = "DYN_TOKENIZER";
 pub const ENV_TOKENIZER_FALLBACK: &str = "DYN_TOKENIZER_FALLBACK";
 
@@ -241,6 +177,9 @@ pub const VLLM_CAUSAL_DECISION_V1: &str = "vllm_causal_decision_v1";
 /// Both prefill and decode workers must advertise this versioned capability.
 /// Absence is conservative and leaves remote prefill cancellation disabled.
 pub const DISAGG_PREFILL_CANCEL_ANYTIME_V1: &str = "disagg_prefill_cancel_anytime_v1";
+
+/// Worker-advertised support for applying EBNF to the complete assistant turn.
+pub const SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY: &str = "sglang_ebnf_full_assistant";
 
 /// Tokenizer backend used by the Rust preprocessor for BPE tokenizer.json models.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -496,10 +435,6 @@ const fn default_local_indexer() -> bool {
     true
 }
 
-pub const fn default_exclude_tools_when_tool_choice_none() -> bool {
-    true
-}
-
 const fn default_eagle() -> bool {
     false
 }
@@ -571,12 +506,18 @@ impl ModelRuntimeConfig {
         )
     }
 
+    /// The tool-call and reasoning parsers this worker is configured with.
+    pub fn configured_parsers(&self) -> ConfiguredParsers<'_> {
+        ConfiguredParsers {
+            tool_call_parser: self.tool_call_parser.as_deref(),
+            reasoning_parser: self.reasoning_parser.as_deref(),
+        }
+    }
+
     /// Whether the configured grammar can replay distinct Responses phases.
     pub fn preserves_response_message_phases(&self) -> bool {
-        crate::parser_family::configured_family(
-            self.tool_call_parser.as_deref(),
-            self.reasoning_parser.as_deref(),
-        ) == Some("muse_spark")
+        self.configured_parsers()
+            .preserves_response_message_phases()
     }
 
     /// Normalize older wire fields into the current policy and project it back for older readers
@@ -618,6 +559,14 @@ impl ModelRuntimeConfig {
         self.runtime_flag_enabled(capability)
     }
 
+    /// This worker needs a router that resolves a routing chain to source-native block IDs.
+    pub fn router_hint_requires_native_block_ids(&self) -> bool {
+        self.runtime_data
+            .get(KV_HINT_TRANSFER_CAPABILITY_KEY)
+            .and_then(serde_json::Value::as_str)
+            == Some(KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1)
+    }
+
     fn kv_hint_transfer_endpoint_for_dp_rank(&self, dp_rank: u32) -> Option<&str> {
         let dp_rank = dp_rank.to_string();
         let endpoint = self
@@ -657,7 +606,9 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
         &self,
         dp_rank: u32,
     ) -> Option<KvHintTransferWorkerMetadata<'_>> {
-        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY) {
+        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY)
+            && !self.router_hint_requires_native_block_ids()
+        {
             return None;
         }
 
@@ -1370,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_hint_transfer_support_requires_explicit_true() {
+    fn kv_hint_transfer_support_negotiates_native_ids() {
         use dynamo_scheduler::host::WorkerConfigLike;
 
         let mut config = ModelRuntimeConfig::default();
@@ -1414,6 +1365,23 @@ mod tests {
                 .unwrap()
                 .worker_type,
             "prefill"
+        );
+
+        config
+            .set_engine_specific(
+                KV_HINT_TRANSFER_CAPABILITY_KEY,
+                KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+            )
+            .unwrap();
+        // Released frontends used the generic boolean capability check.
+        assert!(!config.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY));
+        assert!(config.router_hint_requires_native_block_ids());
+        assert_eq!(
+            config
+                .kv_hint_transfer_metadata_for_dp_rank(0)
+                .unwrap()
+                .source_control_endpoint,
+            Some("tcp://127.0.0.1:23280")
         );
 
         config

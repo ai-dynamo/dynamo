@@ -37,19 +37,24 @@ use dynamo_runtime::error::{DynamoError, ErrorClass};
 
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS as BACKEND_STREAM_TIMEOUT_ENV;
 
-/// Read the backend stream inactivity timeout from the environment.
-/// Returns `None` if unset or zero (timeout disabled).
+/// Read the transport inactivity timeout. Unset and zero disable it.
+pub(super) fn backend_stream_inactivity() -> Option<Duration> {
+    std::env::var(BACKEND_STREAM_TIMEOUT_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+}
+
+/// Read the HTTP body monitor's inactivity timeout.
 ///
 /// The HTTP-layer timeout uses a 2x multiplier over the configured value so that
 /// the request-plane timeout in `push_router` (which uses the raw value) always
 /// fires first and triggers `report_instance_down()` for worker quarantine.
 /// This layer is strictly a safety net for gauge cleanup.
 pub fn backend_stream_timeout() -> Option<Duration> {
-    std::env::var(BACKEND_STREAM_TIMEOUT_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&secs| secs > 0)
-        .map(|secs| Duration::from_secs(secs.saturating_mul(2)))
+    backend_stream_inactivity()
+        .map(|timeout| Duration::from_secs(timeout.as_secs().saturating_mul(2)))
 }
 
 /// One-shot application error reported by an SSE producer.
@@ -263,14 +268,15 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
     };
     let message =
         public_message_for(error, Protocol::OpenAi).unwrap_or_else(|| message.to_string());
-    let error_type = if status == dynamo_error::http::overload_status_code() {
+    let error_type = if error.class() == dynamo_runtime::error::ErrorClass::CapacityExhausted {
         "service_unavailable"
     } else {
         match status {
             StatusCode::BAD_REQUEST
             | StatusCode::CONFLICT
             | StatusCode::PAYLOAD_TOO_LARGE
-            | StatusCode::UNSUPPORTED_MEDIA_TYPE => "invalid_request_error",
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
             StatusCode::UNAUTHORIZED => "authentication_error",
             StatusCode::FORBIDDEN => "permission_error",
             StatusCode::NOT_FOUND => "not_found_error",
@@ -291,7 +297,7 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
     })
     .to_string();
     (
-        crate::http::service::openai::metric_error_type_for_class(error.class()),
+        crate::http::service::openai::semantic_error_metric(error),
         body,
     )
 }
@@ -1180,6 +1186,66 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn invalid_request_stream_error_uses_class_status_and_validation_type() {
+        let error: DynamoError = serde_json::from_value(serde_json::json!({
+            "class": "InvalidRequest",
+            "error_type": "InvalidArgument",
+            "reason": "request.invalid_argument",
+            "diagnostic": "private token=secret",
+        }))
+        .unwrap();
+        let (_, body) = openai_semantic_stream_error(&error);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(!body.to_string().contains("secret"));
+    }
+
+    fn single_test_succeeded(output: &std::process::Output) -> bool {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+    }
+
+    #[test]
+    fn invalid_request_stream_error_remains_validation_when_overload_status_is_400() {
+        const ISOLATED: &str = "DYNAMO_TEST_VALIDATION_STATUS_COLLISION";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::disconnect::tests::invalid_request_stream_error_remains_validation_when_overload_status_is_400"])
+                .env(ISOLATED, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "400")
+                .output()
+                .unwrap();
+            assert!(
+                single_test_succeeded(&output),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        for (class, reason, expected) in [
+            (
+                dynamo_runtime::error::ErrorClass::InvalidRequest,
+                dynamo_runtime::error::ErrorReason::new("request.invalid_argument").unwrap(),
+                "invalid_request_error",
+            ),
+            (
+                dynamo_runtime::error::ErrorClass::CapacityExhausted,
+                dynamo_runtime::error::ErrorReason::new("capacity.exhausted").unwrap(),
+                "service_unavailable",
+            ),
+        ] {
+            let error = DynamoError::builder().class(class).reason(reason).build();
+            let (_, body) = openai_semantic_stream_error(&error);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["code"], 400);
+            assert_eq!(body["error"]["type"], expected);
+        }
     }
 
     #[test]
