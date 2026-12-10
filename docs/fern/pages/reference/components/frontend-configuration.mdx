@@ -939,11 +939,15 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
   The server sends MessagePack metadata first. A stock client can send an observation map
   and receive the policy's packed action. To supply scheduling fields, send a MessagePack
-  array containing `["predict/1", request_id, robot, episode, tick, remaining_ms, observation]`.
+  array containing
+  `["predict/1", request_id, robot, episode, tick, remaining_ms, observation, client_rtt_ms, replan_interval_ms]`.
   Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
   budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
-  observation. A request with no budget, which includes every stock request, fails with
-  `deadline_exceeded` when the scheduler has not replied within 30 seconds.
+  observation. The last two elements are optional: the round-trip latency the client measured
+  and the robot's replan period, each an unsigned integer of milliseconds or nil. Omit both, or
+  only the last. The frontend forwards them to the scheduler as it received them. A request
+  with no budget, which includes every stock request, fails with `deadline_exceeded` when the
+  scheduler has not replied within 30 seconds.
   The reply is `["result/1", request_id, status, action]`. Status is `ok`,
   `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
   error reply has an empty action. A stock client instead receives a text frame naming the
