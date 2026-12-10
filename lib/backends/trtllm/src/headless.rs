@@ -174,6 +174,7 @@ pub(crate) async fn relay(
                     expected_rank: Some(rank),
                     liveness: heartbeat_timeout.map(|timeout| (rank, timeout)),
                     engine_owned_mm_identity: false,
+                    mm_request_cache_scope: false,
                     idempotent_stores,
                     recurrent_groups: None,
                     recovery: None,

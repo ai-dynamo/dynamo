@@ -999,6 +999,22 @@ impl RequestGuard {
         true
     }
 
+    /// The stream was stopped. If the prefill hop marked the stop as one
+    /// Migration will retry, park the classifier lifecycle for that retry, as
+    /// for a migratable worker failure, and return `true`. Only a stream that
+    /// owns the lifecycle takes the mark; any other stop is a cancel.
+    pub(super) async fn release_for_retry_after_stop(&mut self) -> bool {
+        if self.cleanup.request_lifecycle_mut().is_none()
+            || !self
+                .migration_state
+                .as_ref()
+                .is_some_and(|state| state.take_stop_for_retry())
+        {
+            return false;
+        }
+        self.release_for_retry().await
+    }
+
     /// Count a worker report once, even if the stream subsequently fails or is cancelled.
     fn capture_kv_worker_hit(&mut self, item: &Annotated<LLMEngineOutput>) {
         let Some(kv) = self.kv_hit.as_mut() else {

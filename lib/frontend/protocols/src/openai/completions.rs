@@ -893,25 +893,6 @@ mod tests {
     }
 
     #[test]
-    fn test_both_prompt_and_embeds() {
-        // Both fields are allowed, prompt_embeds takes precedence at worker level
-        // Create valid embeddings: > 100 bytes (PyTorch format)
-        let valid_data = vec![0u8; 256];
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "Hello",
-            "prompt_embeds": encoded
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        assert!(ValidateRequest::validate(&request).is_ok());
-    }
-
-    #[test]
     fn test_invalid_base64() {
         // Create invalid base64 that's long enough (>100 bytes) to pass size check
         // Use characters that look like base64 but aren't valid

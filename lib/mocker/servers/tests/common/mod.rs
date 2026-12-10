@@ -88,6 +88,7 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32, evict: bo
             liveness: None,
             expected_rank: None,
             engine_owned_mm_identity: false,
+            mm_request_cache_scope: false,
             idempotent_stores: false,
             recurrent_groups: None,
             recovery: None,

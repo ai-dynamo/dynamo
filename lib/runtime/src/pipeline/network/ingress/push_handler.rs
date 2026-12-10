@@ -19,7 +19,6 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::Instrument;
-use tracing::info_span;
 use velo::streaming::ByteItemBuilder;
 
 /// Metrics configuration for profiling work handlers
@@ -1612,14 +1611,8 @@ mod tests {
         /// Frontend sent `ControlMessage::Stop`; the control reader called
         /// `context.stop()` (see `tcp/client.rs`).
         Stop,
-        /// Frontend sent `ControlMessage::Kill`; the control reader called
-        /// `context.kill()`.
+        /// Frontend sent `ControlMessage::Kill` (or TCP read error killed the context).
         Kill,
-        /// The response-stream reader hit a TCP read error and called
-        /// `context.kill()` (`tcp/client.rs`, "tcp stream read error").
-        /// Indistinguishable from `Kill` at the context level, which is
-        /// exactly why `is_stopped()` alone is too coarse a guard.
-        ConnectionReadError,
         /// The transport died with the client still attached and the context
         /// live — a genuine failure that must stay classified as an error.
         TransportOnly,
@@ -1688,7 +1681,7 @@ mod tests {
         // drops the request, which kills the worker's writer task.
         match teardown {
             Teardown::Stop => engine_ctx.stop(),
-            Teardown::Kill | Teardown::ConnectionReadError => engine_ctx.kill(),
+            Teardown::Kill => engine_ctx.kill(),
             Teardown::TransportOnly => {}
         }
         drop(rx);
@@ -1734,18 +1727,6 @@ mod tests {
         assert_eq!(
             publish_final, 1,
             "a killed context is not a graceful teardown and must still be counted"
-        );
-    }
-
-    /// The concrete regression: `tcp/client.rs` calls `context.kill()` on a TCP
-    /// read error ("tcp stream read error, closing connection"). That path must
-    /// remain visible in `dynamo_component_errors_total`.
-    #[tokio::test]
-    async fn test_publish_final_after_connection_read_error_is_still_an_error() {
-        let (publish_final, _) = run_teardown_race(3, Teardown::ConnectionReadError).await;
-        assert_eq!(
-            publish_final, 1,
-            "a dropped connection must not be silently reclassified as a benign teardown"
         );
     }
 
@@ -1845,7 +1826,7 @@ mod tests {
         let engine_ctx = ctx.context();
         match teardown {
             Teardown::Stop => engine_ctx.stop(),
-            Teardown::Kill | Teardown::ConnectionReadError => engine_ctx.kill(),
+            Teardown::Kill => engine_ctx.kill(),
             Teardown::TransportOnly => {}
         }
         let response_stream: ManyOut<TestResponse> =

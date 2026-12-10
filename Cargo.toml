@@ -10,6 +10,7 @@ members = [
     "lib/telemetry",
     "lib/frontend/preprocessor",
     "lib/router/state-sync",
+    "lib/router/state-sync-core",
     "lib/router/host",
     "lib/frontend/discovery",
     "lib/global/pool-relay",
@@ -22,6 +23,7 @@ members = [
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
+    "lib/ft-controller",
     "lib/router/kv-hashing",
     "lib/mocker",
     "lib/mocker/engine",
@@ -54,6 +56,8 @@ members = [
     "lib/backends/trtllm",
     "lib/backends/lpx",
     "lib/backends/triton",
+    "lib/backends/plugins/builtin",
+    "lib/backends/plugins/catalog",
     "examples/router/custom-policy-example/soft-pin-repin",
     "examples/router/custom-policy-example/simple-filter-score-pick",
     "examples/router/custom-policy-example/catalog",
@@ -124,6 +128,7 @@ dynamo-model-card-types = { path = "lib/model-card-types", version = "1.9.0" }
 dynamo-telemetry = { path = "lib/telemetry", version = "1.9.0" }
 dynamo-preprocessor = { path = "lib/frontend/preprocessor", version = "1.9.0" }
 dynamo-state-sync = { path = "lib/router/state-sync", version = "1.9.0" }
+dynamo-state-sync-core = { path = "lib/router/state-sync-core", version = "1.9.0" }
 dynamo-router-host = { path = "lib/router/host", version = "1.9.0" }
 dynamo-discovery = { path = "lib/frontend/discovery", version = "1.9.0" }
 dynamo-pool-relay = { path = "lib/global/pool-relay", version = "1.9.0" }
@@ -156,6 +161,8 @@ dynamo-parsers = { version = "=12.0.2" }
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
 dynamo-parsers-v2 = { version = "=0.10.17" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
+dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
+dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.9.0" }
 dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.9.0" }
 dynamo-sidecar-common = { path = "lib/sidecar/common", version = "1.9.0" }

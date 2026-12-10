@@ -836,6 +836,23 @@ def _response_format_after_reasoning(
     }
 
 
+def _resolve_vllm_chat_template(
+    tokenizer: TokenizerLike,
+    chat_template: str | None,
+    tools: list[dict[str, Any]] | None,
+    *,
+    model_config: ModelConfig | None,
+) -> str | None:
+    if model_config is None and chat_template is None:
+        try:
+            return tokenizer.get_chat_template(None, tools=tools)
+        except Exception:
+            return None
+    return resolve_chat_template(
+        tokenizer, chat_template, tools, model_config=model_config
+    )
+
+
 def _prepare_request(
     request: dict[str, Any] | ChatCompletionRequest,
     *,
@@ -875,7 +892,7 @@ def _prepare_request(
     ):
         # Resolve using the legacy function view so variant/override precedence
         # is unchanged, then switch the whole in-process view together.
-        resolved_responses_template = resolve_chat_template(
+        resolved_responses_template = _resolve_vllm_chat_template(
             tokenizer,
             request.get("chat_template"),
             request.get("tools"),
@@ -1007,7 +1024,7 @@ def _prepare_request(
         resolved_responses_template or request_for_sampling.chat_template,
         request.get("responses_history_phases") if isinstance(request, dict) else None,
         lambda: resolved_responses_template
-        or resolve_chat_template(
+        or _resolve_vllm_chat_template(
             tokenizer,
             request_for_sampling.chat_template,
             tool_dicts,

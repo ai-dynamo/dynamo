@@ -65,7 +65,6 @@ spec:
   - name: Frontend
     type: frontend
     replicas: 1
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         containers:
@@ -73,12 +72,11 @@ spec:
         - name: main
           # 1.4.0 or newer: the 1.3.0 router fails a disaggregated request
           # whose one-token prefill stops on EOS or a stop match.
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20261113-b43cd4a
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
 
   - name: TRTLLMPrefillWorker
     type: prefill
     replicas: 1
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         volumes:
@@ -92,7 +90,7 @@ spec:
             sizeLimit: 10Gi
         containers:
         - name: main
-          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131
+          image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
           # Readiness via the OpenEngine Control.Health RPC, which reports the
           # engine's own state rather than just a connectable socket.
           # The pinned engine ships OpenEngine bindings under tensorrt_llm,
@@ -193,7 +191,7 @@ spec:
         # Dynamo runtime starts first and receives discovery env and probes.
         # Replace this nightly image with a matching release when available.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime-nightly:20261113-b43cd4a
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>
           restartPolicy: Always
           command:
           - python3
@@ -216,7 +214,6 @@ spec:
   - name: TRTLLMDecodeWorker
     type: decode
     replicas: 1
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         volumes:
@@ -229,7 +226,7 @@ spec:
             sizeLimit: 10Gi
         containers:
         - name: main
-          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131
+          image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
           startupProbe:
             exec:
               command: *engineReadyCommand
@@ -291,7 +288,7 @@ spec:
           - /config/config.yaml
         initContainers:
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime-nightly:20261113-b43cd4a
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>
           restartPolicy: Always
           command:
           - python3

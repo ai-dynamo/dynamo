@@ -313,8 +313,18 @@ impl ModelRuntimeConfig {
         Ok(dict.into())
     }
 
-    fn get_engine_specific(&self, key: &str) -> PyResult<Option<String>> {
-        self.inner.get_engine_specific(key).map_err(to_pyerr)
+    /// The value stored under `key` as a Python object, or `None` when the key
+    /// is not set.
+    fn get_engine_specific(&self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
+        self.inner
+            .runtime_data
+            .get(key)
+            .map(|value| {
+                pythonize::pythonize(py, value)
+                    .map(Bound::unbind)
+                    .map_err(to_pyerr)
+            })
+            .transpose()
     }
 
     #[pyo3(signature = (structural_tag=None))]
