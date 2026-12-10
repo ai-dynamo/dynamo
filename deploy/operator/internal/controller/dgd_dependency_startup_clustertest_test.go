@@ -171,12 +171,12 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 						ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/live", Port: intstr.FromString("http")}},
 						PeriodSeconds: 10, TimeoutSeconds: 1, FailureThreshold: 30,
 					}
-					// In the etcd case, recover the dependency while the frontend is still pending.
+				}
+				if componentType == nvidiacomv1beta1.ComponentTypeWorker {
+					// Delay the worker so the frontend exercises the etcd outage with its startup probe.
 					if dependency.name == "etcd" {
 						component.PodTemplate.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: dependencyEndpointGate}}
 					}
-				}
-				if componentType == nvidiacomv1beta1.ComponentTypeWorker {
 					component.PodTemplate.Spec.Containers[0].Command = []string{"python3"}
 					component.PodTemplate.Spec.Containers[0].Args = []string{"-m", "dynamo.mocker", "--model-path", modelPath, "--model-name", "mock-llama"}
 				}
@@ -212,6 +212,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			podIDs := make(map[string]types.UID)
 			var earliestStart time.Time
 			var firstPod string
+			var firstComponent string
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				pods := &corev1.PodList{}
 				require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
@@ -219,6 +220,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 
 				earliestStart = time.Time{}
 				firstPod = ""
+				firstComponent = ""
 				for _, pod := range pods.Items {
 					recordDependencyStartupPod(c, &pod, podIDs)
 					if len(pod.Status.ContainerStatuses) == 0 {
@@ -231,10 +233,15 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					if status.State.Running != nil && (firstPod == "" || status.State.Running.StartedAt.Time.Before(earliestStart)) {
 						earliestStart = status.State.Running.StartedAt.Time
 						firstPod = pod.Name
+						firstComponent = pod.Labels[commonconsts.KubeLabelDynamoComponentType]
 					}
 				}
 				require.NotEmpty(c, firstPod)
 			}, 2*time.Minute, time.Second)
+
+			if dependency.name == "etcd" {
+				require.Equal(t, string(nvidiacomv1beta1.ComponentTypeFrontend), firstComponent, "the frontend must drive etcd recovery")
+			}
 
 			t.Log("Keep the dependency unavailable for 60 seconds from the first container start and observe its retry")
 			const (
@@ -320,23 +327,23 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			}, time.Until(endpointReadyBy), time.Second, "publish the %s endpoint with time left for a startup retry", dependency.name)
 
 			if dependency.name == "etcd" {
-				t.Log("Release the pending frontend only after the etcd endpoint is ready")
-				var frontend corev1.Pod
+				t.Log("Release the pending worker only after the etcd endpoint is ready")
+				var worker corev1.Pod
 				require.EventuallyWithT(t, func(c *assert.CollectT) {
 					pods := &corev1.PodList{}
 					require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), client.MatchingLabels{
 						commonconsts.KubeLabelDynamoGraphDeploymentName: dgd.Name,
-						commonconsts.KubeLabelDynamoComponentType:       string(nvidiacomv1beta1.ComponentTypeFrontend),
+						commonconsts.KubeLabelDynamoComponentType:       string(nvidiacomv1beta1.ComponentTypeWorker),
 					}))
 					require.Len(c, pods.Items, 1)
-					frontend = pods.Items[0]
-					recordDependencyStartupPod(c, &frontend, podIDs)
+					worker = pods.Items[0]
+					recordDependencyStartupPod(c, &worker, podIDs)
 				}, 2*time.Minute, time.Second)
-				require.Equal(t, []corev1.PodSchedulingGate{{Name: dependencyEndpointGate}}, frontend.Spec.SchedulingGates)
-				require.Empty(t, frontend.Spec.NodeName)
-				beforeRelease := frontend.DeepCopy()
-				frontend.Spec.SchedulingGates = nil
-				require.NoError(t, env.Client().Patch(ctx, &frontend, client.MergeFrom(beforeRelease)))
+				require.Equal(t, []corev1.PodSchedulingGate{{Name: dependencyEndpointGate}}, worker.Spec.SchedulingGates)
+				require.Empty(t, worker.Spec.NodeName)
+				beforeRelease := worker.DeepCopy()
+				worker.Spec.SchedulingGates = nil
+				require.NoError(t, env.Client().Patch(ctx, &worker, client.MergeFrom(beforeRelease)))
 			}
 
 			t.Log("Wait for both application Pods to become ready with no restarts")
