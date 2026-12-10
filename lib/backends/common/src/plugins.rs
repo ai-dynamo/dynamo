@@ -206,6 +206,17 @@ impl EngineProviderError {
     }
 }
 
+/// A provider refuses parameters with the error its engine's `validate` gives.
+impl From<DynamoError> for EngineProviderError {
+    fn from(error: DynamoError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+/// A well-formed engine address for a provider to validate its parameters with, before any
+/// target exists. An engine's options need an address, and their `validate` does not dial it.
+pub const UNRESOLVED_ENGINE_URL: &str = "http://localhost:1";
+
 /// An error from engine registration or startup resolution.
 #[derive(Debug, Error)]
 #[non_exhaustive]

@@ -25,6 +25,10 @@ from dynamo.sglang.protocol import (
     DisaggSglangMultimodalRequest,
     SglangMultimodalRequest,
 )
+from dynamo.sglang.request_handlers.completion_usage import (
+    TerminalReasoningUsage,
+    sglang_completion_usage,
+)
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
@@ -238,6 +242,7 @@ class StreamProcessor:
         nvtx_stages: Any = _nvtx.NO_STAGES,
         *,
         is_disaggregated_decode: bool = False,
+        num_choices: int = 1,
     ) -> AsyncIterator[str]:
         """Process SGLang stream output.
 
@@ -245,6 +250,7 @@ class StreamProcessor:
         containing only new tokens since the last output. We pass these through directly.
         """
         received_output = False
+        reasoning_usage = TerminalReasoningUsage(num_choices)
         try:
             async for res in stream_source:
                 if not received_output:
@@ -253,7 +259,8 @@ class StreamProcessor:
                 try:
                     # With stream_output=True, output_ids contains only new tokens (disjoint)
                     output_ids = res.get("output_ids", [])
-                    finish_reason = res.get("meta_info", {}).get("finish_reason")
+                    meta_info = res.get("meta_info", {})
+                    finish_reason = meta_info.get("finish_reason")
 
                     # Empty, non-final chunks can happen during scheduler idle ticks.
                     # Keep waiting for the next chunk.
@@ -284,6 +291,12 @@ class StreamProcessor:
                                 "finished": True,
                             }
                         )
+                        if output["finish_reason"] in ("stop", "length"):
+                            totals = reasoning_usage.record(output["index"], meta_info)
+                            if totals is not None and (
+                                usage := sglang_completion_usage(meta_info, totals)
+                            ):
+                                output["completion_usage"] = usage
 
                     yield json.dumps(output)
 
@@ -678,7 +691,10 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
         first_token = True
         try:
             async for output in StreamProcessor.process_sglang_stream(
-                decode_stream, nvtx_stages, is_disaggregated_decode=True
+                decode_stream,
+                nvtx_stages,
+                is_disaggregated_decode=True,
+                num_choices=sampling_params.get("n") or 1,
             ):
                 if first_token:
                     end_ttft()
@@ -757,7 +773,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             first_token = True
             try:
                 async for output in StreamProcessor.process_sglang_stream(
-                    agg_stream, nvtx_stages
+                    agg_stream, nvtx_stages, num_choices=sampling_params.get("n") or 1
                 ):
                     if first_token:
                         if tensor_id is not None:
