@@ -9,8 +9,7 @@ BFCL**, then generates scores, a PR summary, and a report archive.
 - Python **3.11+**, Git, and a client that can reach the endpoint.
 - A Linux Docker host with a running daemon, host networking, and pull access to
   the pinned BFCL evaluator image. Custom runs in Python; BFCL runs in Docker.
-- The exact served model ID from `GET /v1/models`, plus the deployed Dynamo image
-  or commit, parser version, and checkpoint/template revisions.
+- The exact served model ID from `GET /v1/models`.
 
 The client needs no GPU or local Dynamo installation. The verifier sends requests
 to your deployment; it does not deploy or change the server.
@@ -44,37 +43,35 @@ Replace the placeholders with your running deployment's values:
 python3 benchmarks/tool_calling/utils/run_verification.py \
   --base-url 'http://<host>:<port>/v1' \
   --model '<exact-served-model-id>' \
-  --runtime dynamo-vllm \
-  --deployment '<Dynamo image/commit; parser version; checkpoint and template revisions>'
+  --runtime dynamo-vllm
 ```
 
 The command records the verifier commit and deployment inputs, runs both suites,
 and prints the results directory, summary, and archive paths. It attempts BFCL
-even if Custom fails. Each run uses a fresh temporary directory; use
-`--output-dir /path/to/empty-directory` to choose where results are kept.
-
+even if Custom fails. Each run uses a fresh temporary directory.
 `--runtime` labels the report; it does not select the server implementation.
-The selected model profile supplies request defaults. If your template needs
-different thinking controls, add, for example,
-`--request-contract-json '{"enabled":{"enable_thinking":true},"disabled":{"enable_thinking":false}}'`.
-Use controls supported by your deployment. This argument affects **Custom only**.
-
-Append `--dry-run` to plan both suites without sending requests or starting Docker.
-For options, use `python3 benchmarks/tool_calling/utils/run_verification.py --help`.
 
 ### Gemma E4B example
 
-For the model and thinking controls used in our live H100 check, the equivalent
-command is below. Replace the endpoint and deployment revisions with your own.
+For Gemma E4B, the model used in our live H100 check, use the command below.
+Replace the endpoint with your running Gemma deployment's URL.
 
 ```bash
 python3 benchmarks/tool_calling/utils/run_verification.py \
   --base-url http://127.0.0.1:18373/v1 \
   --model google/gemma-4-E4B-it \
-  --runtime dynamo-vllm \
-  --deployment 'Dynamo 74ce9b3; gemma4 parsers; checkpoint 4ecc2ba; gemma4_tool.jinja' \
-  --request-contract-json '{"enabled":{"thinking":true},"disabled":{"thinking":false}}'
+  --runtime dynamo-vllm
 ```
+
+### Optional settings
+
+- `--output-dir PATH`: use a chosen empty results directory.
+- `--deployment TEXT`: add build/parser/checkpoint details to the PR summary;
+  omitted details are marked `not recorded`.
+- `--request-contract-json JSON`: override the selected profile's template
+  controls for **Custom only**. Normally omit it to use the profile defaults.
+- `--dry-run`: plan both suites without requests or Docker.
+- `--help`: show all arguments.
 
 ### Model profiles
 

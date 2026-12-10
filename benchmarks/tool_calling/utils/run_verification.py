@@ -287,7 +287,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--runtime", required=True)
-    parser.add_argument("--deployment", required=True)
+    parser.add_argument(
+        "--deployment",
+        default="not recorded",
+        help="Optional build/parser/checkpoint details for the PR summary",
+    )
     parser.add_argument("--request-contract-json", default="{}")
     parser.add_argument(
         "--output-dir",

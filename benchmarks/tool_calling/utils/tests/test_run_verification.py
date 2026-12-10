@@ -106,17 +106,23 @@ def fake_suites(monkeypatch):
     return install
 
 
+@pytest.mark.parametrize("include_metadata", [True, False])
 def test_complete_execution_retains_failure_verdict_and_shareable_evidence(
-    tmp_path, fake_suites
+    tmp_path, fake_suites, include_metadata
 ):
     output = tmp_path / "verification"
     calls = fake_suites({"custom": _result("custom"), "bfcl": _result("bfcl")})
 
-    assert report.main(_arguments(output)) == 0
+    arguments = _arguments(output)
+    if not include_metadata:
+        position = arguments.index("--deployment")
+        del arguments[position : position + 2]
+    assert report.main(arguments) == 0
     assert calls == ["custom", "bfcl"]
     context = json.loads((output / "run-context.json").read_text())
     assert context["verifier_commit"] == VERIFIER_COMMIT
-    assert context["deployment"] == DEPLOYMENT
+    assert context["deployment"] == (DEPLOYMENT if include_metadata else "not recorded")
+    assert context["request_contract"] == {}
     summary = (output / "pr-summary.md").read_text()
     assert "89.58%" in summary
     assert "76.00%" in summary
