@@ -5,8 +5,10 @@ title: NUMA Binding
 subtitle: Place frontend threads, GPU workers, host memory, and KV-transfer NICs near each other
 ---
 
-Non-uniform memory access (NUMA) binding keeps NVIDIA Dynamo's CPU work and host memory close to
-the GPUs they serve. Pay particular attention to placement on **GB200 and GB300 systems**. In
+Non-uniform memory access (NUMA) binding keeps CPU work and host memory close to the GPUs and
+NICs that use them. Locality matters for the NVIDIA Dynamo frontend's HTTP handling and
+tokenization, and for each inference engine's scheduler, kernel launches, and pinned host
+buffers. Pay particular attention to placement on **GB200 and GB300 systems**. In
 NVL72 compute trays, each Grace CPU connects to two GPUs over cache-coherent NVLink-C2C.
 Threads and host buffers on the other Grace's NUMA node are remote to those GPUs. When GPU
 high-bandwidth memory (HBM) is exposed to the operating system, a process without explicit NUMA
@@ -30,27 +32,28 @@ apt-get install -y --no-install-recommends numactl libnuma1 iproute2 util-linux 
 rm -rf /var/lib/apt/lists/*
 ```
 
-These packages provide `numactl`, `numastat`, `ip`, `lscpu`, `taskset`, and `ps`. UCX libraries
+These packages provide `numactl`, `numastat`, `ip`, `taskset`, and `ps`. UCX libraries
 alone do not provide the optional `ucx_info` diagnostic.
 
 ## Choose CPU and Memory Placement
 
-Inside the worker's container or scheduler allocation, find the CPUs and host-memory nodes
-closest to each GPU:
+Inside the worker's container or scheduler allocation, show the CPUs and NUMA node closest to
+each GPU:
 
 ```bash
-numactl --hardware
-lscpu --extended=CPU,NODE,SOCKET,CORE
 nvidia-smi topo -m
-nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv
 ```
 
-Match GPU UUIDs or PCI addresses to the engine's `CUDA_VISIBLE_DEVICES` order before building
-per-GPU mappings. `nvidia-smi -i` uses physical NVML indices, UUIDs, or PCI addresses, not positions
-in that CUDA list. GPU IDs need not follow socket order; a socket can have several NUMA nodes.
-For physical GPU `0`, `nvidia-smi topo -C -i 0` reports the nearest CPU node and
-`nvidia-smi topo -M -i 0` reports the nearest memory node. Use a CPU-bearing node for CPU binding;
-GPU HBM may appear as a memory-only node.
+For each GPU row, `CPU Affinity` lists the GPU's local CPU cores and `NUMA Affinity` gives its
+local NUMA node; bind that GPU's worker there. On GB200 and GB300, GPU HBM can also appear as a
+memory-only NUMA node; bind to the `NUMA Affinity` node, not the HBM node. The listed CPUs can
+include CPUs outside a container's or job's allocation; `numactl --show` lists the CPUs and nodes
+the current process may use.
+
+`topo -m` numbers GPUs as `nvidia-smi` does, while engines' per-GPU options follow the order of
+`CUDA_VISIBLE_DEVICES`. Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` so numeric entries use the same
+numbering; with `CUDA_VISIBLE_DEVICES=2,3`, the engine's first GPU is row `GPU2`. GPU numbers
+need not follow socket order, and a socket can have several NUMA nodes.
 
 Apply the selected placement with `numactl` before starting the process:
 
@@ -104,6 +107,24 @@ with `--http-host IP_ADDRESS` or `DYN_HTTP_HOST`. A specific listen IP disables 
 access unless it is the loopback address; point clients and health checks at the selected IP.
 Address selection does not bind a physical NIC or change routing and interrupt placement. See
 [Frontend HTTP and Networking](../../reference/components/frontend-configuration.mdx#http-and-networking).
+
+### Run One Frontend per NUMA Node
+
+For larger deployments with several frontends, run one frontend per CPU-bearing NUMA node on each
+host, typically two. Bind each to its node, give each its own `--http-port`, and add both to the
+load balancer:
+
+```bash
+numactl --cpunodebind=0 --preferred=0 python3 -m dynamo.frontend --http-port 8000 &
+numactl --cpunodebind=1 --preferred=1 python3 -m dynamo.frontend --http-port 8001
+```
+
+Replace `0` and `1` with the host's CPU-bearing nodes. If the client NIC is on one node only, the
+other frontend reaches it across nodes; that costs some locality, but the second frontend still
+adds capacity. If both nodes have client NICs, give each frontend the address on its own node, as
+described above. With KV routing, see
+[Serving Multiple Router Replicas](../../developer-guide/knowledge-base/modular-components/router/router-operations.md#serving-multiple-router-replicas)
+for sharing active load between frontends.
 
 ## Bind vLLM Workers
 
@@ -189,8 +210,9 @@ omit the explicit node mapping.
 
 If binding fails entirely, SGLang warns and skips it by default. `SGLANG_CRASH_ON_NUMA_BIND_FAILURE=1`
 raises on binding failures, but accepts a successful weaker policy and does not catch discovery skips.
-An explicit V2 node mapping forces an attempt. Check `Mems_allowed_list` and `numa_maps` after
-startup; the flag does not guarantee strict memory placement.
+An explicit V2 node mapping forces an attempt. After startup, check `numa_maps` and `numastat -p`
+as described in [Verify Effective Placement](#verify-effective-placement); the flag does not
+guarantee strict memory placement.
 
 **NIC:** Follow [Select Local NICs for RDMA KV Transfer](#select-local-nics-for-rdma-kv-transfer)
 for per-GPU Mooncake device mapping or NIXL/UCX selection, according to the transfer backend.
@@ -212,60 +234,53 @@ To keep native affinity off CPUs reserved for co-located services, list them in
 fewer than eight CPUs would remain. These semantics apply to TensorRT-LLM `1.4.0rc5`; see
 [`configure_cpu_affinity`](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/llmapi/utils.py#L794-L865).
 
+Native affinity converts each rank's CUDA device to an `nvidia-smi` GPU index by reading its
+numeric `CUDA_VISIBLE_DEVICES` entry; without one, it uses the CUDA device number as is. Keep the
+entries numeric and set `CUDA_DEVICE_ORDER=PCI_BUS_ID` so CUDA numbers GPUs as `nvidia-smi` does;
+with UUIDs, `TLLM_NUMA_AWARE_WORKER_AFFINITY=1` can pin a rank to another GPU's CPUs.
+
 ### Host-Memory Placement
 
 Native CPU affinity does not set a memory policy. The normal `python3 -m dynamo.trtllm` launch
-spawns MPI workers internally with one inherited memory policy and no per-rank `numactl` hook.
-For different policies per rank, use an external launcher with the wrapper **before**
+spawns MPI workers internally with one inherited memory policy. When all of a worker's GPUs share
+one NUMA node, such as TP1 or TP2 on one Grace CPU, or up to TP4 on one x86 socket of an
+eight-GPU server, prefix that launch with `numactl`; no `mpirun` or wrapper is needed:
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export TLLM_NUMA_AWARE_WORKER_AFFINITY=1
+numactl --preferred=0 \
+  python3 -m dynamo.trtllm \
+  --model Qwen/Qwen3-8B \
+  --tensor-parallel-size 2
+```
+
+Replace `0` with the GPUs' NUMA node from `nvidia-smi topo -m`. Setting
+`TLLM_NUMA_AWARE_WORKER_AFFINITY=1` gives each worker its GPU's CPUs whatever CPU mask MPI starts
+it with.
+
+When a worker's GPUs span NUMA nodes, the normal launch has no per-rank `numactl` hook. Use an
+external launcher with a rank wrapper **before**
 [`trtllm-llmapi-launch`](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/llmapi/trtllm-llmapi-launch).
 Calling `mpirun` directly on `python3 -m dynamo.trtllm` does not select that launch mode.
-
-For one host with four allocated GPUs, export their numeric **GPU indices**, as `nvidia-smi`
-reports them, as `CUDA_VISIBLE_DEVICES` in the same order for every rank. Also set
-`CUDA_DEVICE_ORDER=PCI_BUS_ID` so CUDA numbers GPUs in PCI bus order, as `nvidia-smi` does.
-TensorRT-LLM maps only numeric entries to the GPU whose CPUs it selects; with UUIDs,
-`TLLM_NUMA_AWARE_WORKER_AFFINITY=1` can pin a rank to another GPU's CPUs. Save this wrapper as
-`trtllm-numa-rank.sh`:
+Save this wrapper as `trtllm-numa-rank.sh`:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${OMPI_COMM_WORLD_RANK:?Run this wrapper under mpirun}"
-: "${CUDA_VISIBLE_DEVICES:?Set the allocated GPU indices}"
-[[ "${CUDA_DEVICE_ORDER:-}" == PCI_BUS_ID ]] || {
-    echo "Set CUDA_DEVICE_ORDER=PCI_BUS_ID" >&2
-    exit 2
-}
-IFS=',' read -r -a devices <<< "${CUDA_VISIBLE_DEVICES}"
-[[ "${#devices[@]}" -eq 4 ]] || {
-    echo "This example requires four allocated GPU indices" >&2
-    exit 2
-}
-
-gpu_index=$((OMPI_COMM_WORLD_RANK % ${#devices[@]}))
-gpu="${devices[gpu_index]}"
-[[ "${gpu}" =~ ^[0-9]+$ ]] || {
-    echo "CUDA_VISIBLE_DEVICES entry ${gpu} is not a numeric GPU index" >&2
-    exit 2
-}
-pci_bus_id="$(nvidia-smi -i "${gpu}" --query-gpu=pci.bus_id --format=csv,noheader)"
-pci_bus_id="${pci_bus_id,,}"
-printf -v pci_bus_id '%04x:%s' "0x${pci_bus_id%%:*}" "${pci_bus_id#*:}"
-numa_node="$(cat "/sys/bus/pci/devices/${pci_bus_id}/numa_node")"
-[[ "${numa_node}" =~ ^[0-9]+$ ]] &&
-    [[ -n "$(cat "/sys/devices/system/node/node${numa_node}/cpulist")" ]] || {
-        echo "GPU ${gpu} has no usable CPU NUMA node" >&2
-        exit 2
-    }
-
+NODES=(0 0 1 1)
+node="${NODES[${OMPI_COMM_WORLD_LOCAL_RANK:?Run this wrapper under mpirun}]}"
 export TLLM_NUMA_AWARE_WORKER_AFFINITY=1
-exec numactl --preferred="${numa_node}" "$@"
+exec numactl --preferred="${node}" "$@"
 ```
 
-The wrapper follows TensorRT-LLM's [global-rank device mapping](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/executor/base_worker.py#L173-L184)
-and normalizes `00000000:9D:00.0` to `0000:9d:00.0`. Unknown or CPU-less NUMA nodes stop the launch;
-supply an inspected CPU-node mapping on those systems. Launch with Open MPI rebinding disabled:
+`NODES` lists the NUMA node of each GPU in `CUDA_VISIBLE_DEVICES` order, from `nvidia-smi topo -m`.
+Indexing it by local rank matches TensorRT-LLM's
+[global-rank device mapping](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/executor/base_worker.py#L173-L184)
+when ranks fill each host in order. To look up the node instead of listing it,
+`nvidia-smi topo -C -i <gpu>` reports the NUMA node of the CPU closest to that GPU.
+Launch with Open MPI rebinding disabled:
 
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -285,10 +300,10 @@ mpirun -n 4 --bind-to none \
   --tensor-parallel-size 4
 ```
 
-Replace `0,1,2,3` with the allocated GPU indices. Replace `--preferred` with `--membind` for strict
-local memory. Check that the allocation permits
-the selected nodes and verify every rank's placement after startup. For multiple hosts, validate
-the global-rank modulo mapping and visible-device order on each host.
+Replace `0,1,2,3` with the allocated GPU indices, and `NODES` with their NUMA nodes. Replace
+`--preferred` with `--membind` for strict local memory. Check that the allocation permits the
+selected nodes and verify every rank's placement after startup. For multiple hosts, check that
+`NODES` and the visible-device order hold on each host.
 
 ### Optional Early CPU Binding
 
@@ -296,7 +311,7 @@ To also place CPU work before Python starts, replace the wrapper's final two lin
 
 ```bash
 export TLLM_NUMA_AWARE_WORKER_AFFINITY=0
-exec numactl --cpunodebind="${numa_node}" --preferred="${numa_node}" "$@"
+exec numactl --cpunodebind="${node}" --preferred="${node}" "$@"
 ```
 
 Keep the Open MPI settings above so MPI does not replace the launch mask. Native affinity in
