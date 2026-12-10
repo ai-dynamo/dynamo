@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -67,31 +68,50 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Start reconciliation and verify the legacy workers remain unsuffixed")
 	startGroveWorkerHashSuffixTestController(t, env)
-	key := types.NamespacedName{Name: dgd.Name, Namespace: dgd.Namespace}
-	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
-	current.SetName(key.Name)
-	current.SetNamespace(key.Namespace)
-	require.NoError(t, updateTestObject(ctx, env.Client(), current, func(current *nvidiacomv1beta1.DynamoGraphDeployment) error {
+	key := client.ObjectKeyFromObject(dgd)
+	attempts := 0
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, key, current); err != nil {
+			return err
+		}
+
+		// Invalidate the first read with a write to the status subresource.
+		attempts++
+		if attempts == 1 {
+			concurrent := current.DeepCopy()
+			concurrent.Status.Placement = &nvidiacomv1beta1.PlacementStatus{Score: new(0.5)}
+			require.NoError(t, env.Client().Status().Patch(ctx, concurrent, client.MergeFrom(current)))
+			require.NotEqual(t, current.ResourceVersion, concurrent.ResourceVersion)
+		}
+
 		if current.Annotations == nil {
 			current.Annotations = make(map[string]string)
 		}
 		current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
-		return nil
+		return env.Client().Update(ctx, current)
 	}))
+	require.GreaterOrEqual(t, attempts, 2)
 	waitForGroveWorkerHashSuffixes(t, ctx, env, dgd, "")
 
 	t.Log("Read the baseline DGD and wait for its worker hash commit")
+	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 	require.NoError(t, env.Client().Get(ctx, key, current))
 	initialWorkerHash, err := dynamo.ComputeDGDWorkersSpecHash(current)
 	require.NoError(t, err)
 	waitForGroveWorkerHash(t, ctx, env, current, initialWorkerHash)
 
 	t.Log("Apply a frontend-only update")
-	require.NoError(t, updateTestObject(ctx, env.Client(), current, func(current *nvidiacomv1beta1.DynamoGraphDeployment) error {
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, key, current); err != nil {
+			return err
+		}
+
 		frontend := current.GetComponentByName("frontend")
 		frontend.PodTemplate.Spec.Containers[0].Env = append(frontend.PodTemplate.Spec.Containers[0].Env,
 			corev1.EnvVar{Name: "FRONTEND_CONFIG_REVISION", Value: "2"})
-		return nil
+		return env.Client().Update(ctx, current)
 	}))
 
 	t.Log("Verify the frontend update preserves the legacy worker hash state")
@@ -101,10 +121,15 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 	waitForGroveWorkerHash(t, ctx, env, current, initialWorkerHash)
 
 	t.Log("Apply a worker update and verify it starts the suffix migration")
-	require.NoError(t, updateTestObject(ctx, env.Client(), current, func(current *nvidiacomv1beta1.DynamoGraphDeployment) error {
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, key, current); err != nil {
+			return err
+		}
+
 		prefill := current.GetComponentByName("prefill")
 		prefill.PodTemplate.Spec.Containers[0].Env[0].Value = "8192"
-		return nil
+		return env.Client().Update(ctx, current)
 	}))
 	t.Log("Read the updated DGD and wait for its PCS suffix and hash commit")
 	require.NoError(t, env.Client().Get(ctx, key, current))

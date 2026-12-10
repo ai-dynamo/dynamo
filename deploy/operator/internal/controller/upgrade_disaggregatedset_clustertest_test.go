@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
@@ -85,11 +86,17 @@ func testUpgradeDisaggregatedSetReplay(t *testing.T) {
 		var workloads disaggregatedsetv1.DisaggregatedSetList
 		require.NoError(t, env.Client().List(t.Context(), &workloads, client.InNamespace(namespace)))
 		require.Len(t, workloads.Items, 1)
-		err := updateTestObject(t.Context(), env.Client(), &workloads.Items[0], func(invalid *disaggregatedsetv1.DisaggregatedSet) error {
+		key := client.ObjectKeyFromObject(&workloads.Items[0])
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			invalid := &disaggregatedsetv1.DisaggregatedSet{}
+			if err := env.Client().Get(t.Context(), key, invalid); err != nil {
+				return err
+			}
+
 			invalid.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{
 				MaxSurge: intstr.FromInt(0), MaxUnavailable: intstr.FromInt(0),
 			}
-			return nil
+			return env.Client().Update(t.Context(), invalid)
 		})
 		require.ErrorContains(t, err, "vdisaggregatedset.kb.io")
 

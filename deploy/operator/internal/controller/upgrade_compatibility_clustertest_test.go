@@ -22,7 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // upgradeCompatibilityHooks adds scenario-specific checks to the shared
@@ -131,9 +133,14 @@ func testUpgradeMissingOriginAfterTakeover(t *testing.T, env *clusterenv.TestEnv
 	require.ErrorContains(t, upgradeSafetyError(false, after, changed), "historical origin changed")
 
 	t.Log("A valid worker edit still reaches the requested Grove generation and keeps origin absent")
-	current := getOnlyClusterDGD(t, t.Context(), env.Client(), namespace)
+	key := client.ObjectKeyFromObject(getOnlyClusterDGD(t, t.Context(), env.Client(), namespace))
 	var desiredHash string
-	require.NoError(t, updateTestObject(t.Context(), env.Client(), current, func(current *nvidiacomv1beta1.DynamoGraphDeployment) error {
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(t.Context(), key, current); err != nil {
+			return err
+		}
+
 		oldHash := current.Annotations[consts.AnnotationCurrentWorkerHashV2]
 		for i := range current.Spec.Components {
 			if current.Spec.Components[i].ComponentName == "worker" {
@@ -146,7 +153,7 @@ func testUpgradeMissingOriginAfterTakeover(t *testing.T, env *clusterenv.TestEnv
 		desiredHash, err = dynamo.ComputeDGDWorkersSpecHash(current)
 		require.NoError(t, err)
 		require.NotEqual(t, oldHash, desiredHash)
-		return nil
+		return env.Client().Update(t.Context(), current)
 	}))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		live := getOnlyClusterDGD(t, t.Context(), env.Client(), namespace)
