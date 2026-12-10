@@ -76,9 +76,11 @@ Pin each request to a worker as in [Check It Works](kvcr-kubernetes-sglang.md#ch
 
    `kvcr-services` logs `guard_promoted ... recovered_blocks=<n>`.
 
-3. Wait 75 seconds, so that the router has removed worker A, then send `guard.json` to worker B. `cached_tokens` is positive: B fetched the blocks from worker A's Guard.
+3. Wait 75 seconds, so that the router has removed worker A. Check that worker A is still down: `kubectl get pod -n "$NAMESPACE" <worker-a-pod>` shows it not Ready. If it is Ready again, B can fetch from A directly, so start over with a new prompt.
 
-4. After worker A is Ready again, send `guard.json` to it. `cached_tokens` is positive, served from its own pool.
+4. Send `guard.json` to worker B. `cached_tokens` is positive. To confirm that the blocks came from worker A's Guard and not from B's own cache, add `"enable_telemetry": true` to the extra config before you deploy; B's log then shows `kvcr_transfer_blocks[remote_deliver]` increase.
+
+5. After worker A is Ready again, send `guard.json` to it. `cached_tokens` is positive, served from its own pool.
 
 ## Limits
 

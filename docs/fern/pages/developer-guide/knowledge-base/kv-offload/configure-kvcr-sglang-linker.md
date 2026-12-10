@@ -115,7 +115,7 @@ Stop both workers from [Start Two Workers](#start-two-workers) first: the Guard 
 
    For worker 1, use `CUDA_VISIBLE_DEVICES=1`, `DYN_SYSTEM_PORT=9201`, events port `23001`, `"control_port": 26801`, `"nixl_port": 20501`, and `"guard_index": 1`.
 
-4. To check recovery, create `guard.json` with a new prompt that neither worker has seen, send it to worker 0, wait 15 seconds, and stop worker 0's engine (`nvidia-smi` shows its PID; `kill -9 <pid>`). The Guard service logs `guard_promoted ... recovered_blocks=<n>`. Send `guard.json` to worker 1: `cached_tokens` is positive, even after the router has removed worker 0, so worker 1 loaded the prefix from worker 0's Guard pool. Restart worker 0 with the same command; it reattaches and serves the prompt from its pool.
+4. To check recovery, create `guard.json` with a new prompt that neither worker has seen, send it to worker 0, wait 15 seconds, and stop worker 0's engine (`nvidia-smi` shows its PID; `kill -9 <pid>`). The Guard service logs `guard_promoted ... recovered_blocks=<n>`. Send `guard.json` to worker 1: `cached_tokens` is positive, even after the router has removed worker 0, so worker 1 loaded the prefix from worker 0's Guard pool. With `"enable_telemetry": true`, worker 1's log confirms it: `kvcr_transfer_blocks[remote_deliver]` increases. Restart worker 0 with the same command; it reattaches and serves the prompt from its pool.
 
 ## Settings
 
