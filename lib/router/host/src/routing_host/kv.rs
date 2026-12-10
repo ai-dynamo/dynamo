@@ -687,6 +687,7 @@ impl RoutingHost {
             )
             .await?;
         let backend_priority = plan.selection.backend_priority;
+        let policy_class = plan.selection.policy_class.clone();
         let metadata = match prepare(&mut request, route_target(plan.worker())) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -701,6 +702,7 @@ impl RoutingHost {
             stream,
             booking,
             backend_priority,
+            policy_class,
         })
     }
 }

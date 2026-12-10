@@ -92,9 +92,19 @@ pub(crate) fn prefill_routing(
         });
     };
 
+    let mut advertised_kv = advertised.kv_router_config;
+    if advertised_kv.router_policy_config.is_none()
+        && let Some(decode_kv) = decode.kv_router_config
+        && decode_kv.router_policy_config.is_some()
+    {
+        advertised_kv.router_policy_config = decode_kv.router_policy_config;
+        if let Some(cached) = decode_kv.policy_config_cache.into_inner() {
+            let _ = advertised_kv.policy_config_cache.set(cached);
+        }
+    }
     Ok(PrefillRouting {
         router_mode: advertised.router_mode,
-        kv_router_config: Some(without_block_tracking(advertised.kv_router_config)?),
+        kv_router_config: Some(without_block_tracking(advertised_kv)?),
         session_affinity_ttl: advertised
             .session_affinity_ttl_secs
             .map(Duration::from_secs),

@@ -92,7 +92,7 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   decode, so decode never resumes it. Only a binding with the classifier reports its worker
   to the lifecycle.
 - What the bindings of one `PrefillRouter` share, as the classifier runtime, is scoped to the
-  router's cancellation token. A committed target cancels its build token when it retires.
+  router's cancellation token.
 - Never drop a decode leg that carries staged KV before it reaches its worker, except when its
   cleanup budget runs out.
 - Fail closed while the prefill target is `Pending`. Pass through only when `Untargeted`.

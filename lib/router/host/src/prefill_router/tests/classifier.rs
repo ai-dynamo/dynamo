@@ -519,7 +519,13 @@ impl DisaggFixture {
         }
         // An activated binding shares the runtime it installs with its router.
         if let Some(runtime) = classifier_runtime {
-            assert!(prefill_router.classifier_runtime.set(runtime).is_ok());
+            assert!(
+                prefill_router
+                    .classifier_runtime
+                    .lock()
+                    .replace((Arc::new(std::sync::atomic::AtomicU32::new(16)), runtime))
+                    .is_none()
+            );
         }
         prefill_router.binding.store(Some(Arc::new(PrefillBinding {
             target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
@@ -563,8 +569,12 @@ impl DisaggFixture {
         assert!(
             self.prefill_router
                 .classifier_runtime
-                .set(runtime.clone())
-                .is_ok()
+                .lock()
+                .replace((
+                    Arc::new(std::sync::atomic::AtomicU32::new(16)),
+                    runtime.clone()
+                ))
+                .is_none()
         );
         runtime
     }

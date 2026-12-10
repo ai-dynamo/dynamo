@@ -406,6 +406,10 @@ where
         let backend_priority = classified_request
             .as_ref()
             .and_then(ClassifyRequest::backend_priority);
+        let policy_class = classified_request
+            .as_ref()
+            .and_then(ClassifyRequest::policy_class)
+            .map(str::to_owned);
         let lifecycle_lease = self
             .queue
             .new_request_lifecycle_lease(request.mode.lifecycle_request_id());
@@ -446,6 +450,7 @@ where
                 response,
                 attempt,
                 backend_priority,
+                policy_class,
             },
             booking,
         ))

@@ -82,6 +82,7 @@ pub(crate) struct PrefillDispatch<M> {
     /// until prefill finishes. `None` when the routing policy books nothing.
     pub(crate) booking: Option<RequestAttemptRelease>,
     pub(crate) backend_priority: Option<i32>,
+    pub(crate) policy_class: Option<String>,
 }
 
 pub(crate) fn is_cancelled(error: &Error) -> bool {
@@ -708,6 +709,7 @@ impl RoutingHost {
                     stream,
                     booking: None,
                     backend_priority: None,
+                    policy_class: None,
                 })
             }
         }

@@ -146,7 +146,7 @@ impl RouterPluginBuilder {
         )
     }
 
-    pub fn build_request_classifier_runtime(
+    pub(crate) fn build_request_classifier_runtime(
         &self,
         context: dynamo_kv_router::plugins::request_classifier::RequestClassifierContext,
         shutdown: tokio_util::sync::CancellationToken,

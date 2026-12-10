@@ -612,6 +612,7 @@ pub struct AdmittedFindBestMatchOutcome {
     pub(crate) advisory_load: Option<dynamo_scheduler::host::AdvisoryWorkerLoad>,
     /// Set by the request classifier; replaces the request's `priority` on dispatch.
     pub(crate) backend_priority: Option<i32>,
+    pub(crate) policy_class: Option<String>,
 }
 
 impl AdmittedFindBestMatchOutcome {
@@ -1202,26 +1203,30 @@ impl KvRouter {
         Ok(())
     }
 
+    pub(crate) fn worker_infos_from_configs(
+        configs: &HashMap<WorkerId, ModelRuntimeConfig>,
+    ) -> Vec<WorkerInfo> {
+        configs
+            .iter()
+            .flat_map(|(&worker_id, config)| {
+                let start = config.data_parallel_start_rank();
+                let end = start.saturating_add(config.data_parallel_size());
+                (start..end)
+                    .map(move |rank| WorkerInfo::of(WorkerWithDpRank::new(worker_id, rank), config))
+            })
+            .collect()
+    }
+
     /// Cached per-rank capacity and registration state for this router's classifier.
     pub fn request_classifier_context(&self) -> RequestClassifierContext {
         let workers = self.workers_with_configs.clone();
         RequestClassifierContext::new(self.block_size, move || {
-            workers
-                .borrow()
-                .iter()
-                .flat_map(|(&worker_id, config)| {
-                    let start = config.data_parallel_start_rank();
-                    let end = start.saturating_add(config.data_parallel_size());
-                    (start..end).map(move |rank| {
-                        WorkerInfo::of(WorkerWithDpRank::new(worker_id, rank), config)
-                    })
-                })
-                .collect()
+            Self::worker_infos_from_configs(&workers.borrow())
         })
     }
 
     /// Attach a shared request classifier runtime before placing this router into service.
-    pub fn install_request_classifier_runtime(
+    pub(crate) fn install_request_classifier_runtime(
         &self,
         runtime: Arc<dynamo_admission::RequestClassifierRuntime>,
     ) -> Result<()> {
@@ -1703,6 +1708,7 @@ impl KvRouter {
                     booking: None,
                     advisory_load: None,
                     backend_priority: None,
+                    policy_class: None,
                 });
             }
             Err(SelectionError::Scheduler(error)) => return Err(map_scheduler_error(error)),
@@ -1722,6 +1728,7 @@ impl KvRouter {
             shared_cache_hits,
             booking,
             backend_priority,
+            policy_class,
             ..
         } = selected;
         if update_states && is_admitted_routing && booking.is_none() {
@@ -1860,6 +1867,7 @@ impl KvRouter {
             booking,
             advisory_load,
             backend_priority,
+            policy_class,
         })
     }
 

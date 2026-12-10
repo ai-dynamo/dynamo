@@ -275,6 +275,15 @@ pub(crate) const BYPASS_REMOTE_PREFILL_ANNOTATION: &str = "x-bypass-remote-prefi
 /// Client-visible logprobs should not be placed in `disaggregated_params`,
 /// which is an engine-owned KV handoff contract rather than a public response
 /// channel.
+type SharedClassifierRuntime = Arc<
+    Mutex<
+        Option<(
+            Arc<std::sync::atomic::AtomicU32>,
+            Arc<dynamo_admission::RequestClassifierRuntime>,
+        )>,
+    >,
+>;
+
 pub struct PrefillRouter {
     binding: ArcSwapOption<PrefillBinding>,
     handoff_needs_prefill: AtomicBool,
@@ -291,7 +300,7 @@ pub struct PrefillRouter {
     /// The frontend's router configuration enables request queueing. A KV-routed prefill
     /// target whose card advertises a configuration without it is logged.
     queueing_configured: bool,
-    classifier_runtime: Arc<OnceLock<Arc<dynamo_admission::RequestClassifierRuntime>>>,
+    classifier_runtime: SharedClassifierRuntime,
     classifier_workers:
         Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
@@ -346,7 +355,7 @@ struct PrefillBuildContext {
     admission_configured: bool,
     /// [`PrefillRouter::queueing_configured`].
     queueing_configured: bool,
-    classifier_runtime: Arc<OnceLock<Arc<dynamo_admission::RequestClassifierRuntime>>>,
+    classifier_runtime: SharedClassifierRuntime,
     classifier_workers:
         Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
@@ -354,7 +363,8 @@ struct PrefillBuildContext {
     session_affinity_mode: SessionAffinityMode,
     model_name: String,
     load_thresholds: dynamo_state_sync::load::LoadThresholdHandle,
-    /// Scoped to this one build: a committed target cancels it when the target retires.
+    /// Scoped to this one build: `with_admitted_instances_and_cancellation` cancels it when
+    /// a committed target retires.
     parent_token: CancellationToken,
     /// The prefill router's own token. What bindings share, as the classifier runtime, must
     /// stop with the router and not with the target that first built it.
@@ -789,6 +799,7 @@ struct RemotePrefill {
     topology_constraints: Option<RoutingConstraints>,
     completion: Option<PrefillTask>,
     backend_priority: Option<i32>,
+    policy_class: Option<String>,
 }
 
 /// `migration_state` is the request's, or `None` when the request may not be replayed.
@@ -831,10 +842,10 @@ fn observe_response_tokens(
 /// item and without a terminal frame whose finish reason reports a failure.
 fn observe_classifier_lifecycle(
     mut response_stream: ManyOut<Annotated<LLMEngineOutput>>,
-    context: Arc<dyn AsyncEngineContext>,
     mut lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>,
     migration_state: Option<MigrationState>,
 ) -> ManyOut<Annotated<LLMEngineOutput>> {
+    let context = response_stream.context();
     let stream_ctx = context.clone();
     let wrapped = async_stream::stream! {
         let stopped = stream_ctx.stopped();
@@ -882,14 +893,13 @@ fn observe_classifier_lifecycle(
 /// its end, and a dispatch that failed parks or aborts it.
 fn drive_lifecycle(
     result: Result<ManyOut<Annotated<LLMEngineOutput>>>,
-    context: Arc<dyn AsyncEngineContext>,
     lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
     migration_state: Option<MigrationState>,
 ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
     match result {
         Ok(response_stream) => Ok(match lifecycle {
             Some(lifecycle) => {
-                observe_classifier_lifecycle(response_stream, context, lifecycle, migration_state)
+                observe_classifier_lifecycle(response_stream, lifecycle, migration_state)
             }
             None => response_stream,
         }),
@@ -911,7 +921,9 @@ impl PrefillRouter {
         &self,
         request: &PreprocessedRequest,
     ) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
-        self.classifier_runtime.get()?;
+        if self.classifier_runtime.lock().is_none() {
+            return None;
+        }
         request.migration_state.as_ref()?.take_request_lifecycle()
     }
 
@@ -950,10 +962,8 @@ impl PrefillRouter {
             .migration_state
             .clone()
             .filter(|_| crate::lora_routing::allows_replay(&request));
-        let context = request.context();
         drive_lifecycle(
             next.generate(request).await,
-            context,
             Some(lifecycle),
             migration_state,
         )
@@ -968,7 +978,7 @@ impl PrefillRouter {
         passthrough_phase: RequestPhase,
         requires_prefill: bool,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-        let (mut req, context) = request.into_parts();
+        let (mut req, mut context) = request.into_parts();
         let engine_ctx = context.context();
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
@@ -1066,6 +1076,7 @@ impl PrefillRouter {
             topology_constraints,
             completion,
             backend_priority,
+            policy_class,
         } = match prefill_result {
             Ok(remote) => remote,
             Err(error) => {
@@ -1098,7 +1109,21 @@ impl PrefillRouter {
                 if let Some(mut lifecycle) = request_lifecycle {
                     lifecycle.responding();
                     observe_response_tokens(&mut lifecycle, &output);
-                    lifecycle.complete();
+                    match classify_response_item(&output) {
+                        ResponseItemOutcome::Failed => {
+                            park_or_abort_lifecycle(
+                                Some(lifecycle),
+                                migration_state.as_ref(),
+                                output.error.as_ref().map(|error| error as _),
+                            );
+                        }
+                        ResponseItemOutcome::DrainableTerminal => {
+                            lifecycle.abort(None);
+                        }
+                        ResponseItemOutcome::Healthy => {
+                            lifecycle.complete();
+                        }
+                    }
                 }
                 let output = strip_terminal_disaggregated_params(*output);
                 return Ok(ResponseStream::new(
@@ -1126,6 +1151,9 @@ impl PrefillRouter {
         if let Some(priority) = backend_priority {
             decode_req.routing_mut().priority = Some(priority);
         }
+        if let Some(policy_class) = policy_class {
+            context.insert_metadata("policy-class", policy_class);
+        }
         if let Some(topology_constraints) = topology_constraints {
             merge_decode_topology_constraints(&mut decode_req, topology_constraints);
         }
@@ -1150,7 +1178,7 @@ impl PrefillRouter {
                 completion
                     .forward_decode(
                         decode,
-                        engine_ctx.clone(),
+                        engine_ctx,
                         output,
                         (handoff != EncoderHandoff::MustConsume).then_some(prefill_engine_ctx),
                     )
@@ -1158,12 +1186,7 @@ impl PrefillRouter {
             }
             None => decode.await,
         };
-        drive_lifecycle(
-            decode_result,
-            engine_ctx,
-            request_lifecycle,
-            migration_state,
-        )
+        drive_lifecycle(decode_result, request_lifecycle, migration_state)
     }
 
     async fn dispatch_prefill(
@@ -1221,6 +1244,7 @@ impl PrefillRouter {
             stream,
             booking,
             backend_priority,
+            policy_class,
         } = dispatch;
         if let (Some(state), Some(booking)) = (request.migration_state.as_ref(), booking) {
             state.store_prefill_release(Box::new(booking));
@@ -1268,6 +1292,7 @@ impl PrefillRouter {
             topology_constraints: prepared.topology_constraints,
             completion,
             backend_priority,
+            policy_class,
         })
     }
 }

@@ -179,7 +179,7 @@ impl PrefillRouter {
             plugins: None,
             admission_configured: false,
             queueing_configured: false,
-            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
+            classifier_runtime: Arc::new(parking_lot::Mutex::new(None)),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -327,7 +327,7 @@ impl PrefillRouter {
             plugins,
             admission_configured,
             queueing_configured,
-            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
+            classifier_runtime: Arc::new(parking_lot::Mutex::new(None)),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
@@ -477,6 +477,7 @@ impl PrefillRouter {
         );
 
         let mut owns_request_classifier = false;
+        let mut pending_classifier_commit = None;
         let router = if prefill_router_mode.is_kv_routing() {
             if let (Some(plugins), Some(config)) =
                 (&context.plugins, routing.kv_router_config.as_ref())
@@ -494,6 +495,20 @@ impl PrefillRouter {
                      advertises its own router configuration, which replaces the frontend's \
                      and enables no queueing: the frontend's queue thresholds do not apply \
                      to requests through this prefill target"
+                );
+            }
+            if routing.is_advertised
+                && let Some(config) = routing.kv_router_config.as_ref()
+                && config
+                    .policy_profile(Some(&context.model_name))
+                    .is_ok_and(|profile| profile.has_decode_busy_threshold())
+            {
+                tracing::warn!(
+                    model = %context.model_name,
+                    %endpoint_id,
+                    "`decode_busy_threshold_frac` is set in the prefill router policy but \
+                     is not enforced in disaggregated serving: the prefill router tracks no \
+                     decode load"
                 );
             }
             // Create KV chooser using the endpoint (this is a prefill router)
@@ -516,43 +531,41 @@ impl PrefillRouter {
             if let Some(plugins) = &context.plugins
                 && plugins.has_request_classifier()
             {
-                *context.classifier_workers.write() = Some(kv_chooser.workers_with_configs.clone());
-                let runtime = Arc::clone(context.classifier_runtime.get_or_init(|| {
-                    let workers_slot = Arc::clone(&context.classifier_workers);
-                    let classifier_ctx =
-                        dynamo_kv_router::plugins::request_classifier::RequestClassifierContext::new(
-                            kv_chooser.block_size(),
-                            move || {
-                                use dynamo_scheduler::host::{WorkerConfigLike, WorkerInfoExt};
-                                let Some(watch) = workers_slot.read().clone() else {
-                                    return Vec::new();
-                                };
-                                watch
-                                    .borrow()
-                                    .iter()
-                                    .flat_map(|(&worker_id, config)| {
-                                        let start = config.data_parallel_start_rank();
-                                        let end = start.saturating_add(config.data_parallel_size());
-                                        (start..end).map(move |rank| {
-                                            dynamo_kv_router::plugins::WorkerInfo::of(
-                                                dynamo_router_protocol::worker::WorkerWithDpRank::new(
-                                                    worker_id, rank,
-                                                ),
-                                                config,
-                                            )
-                                        })
-                                    })
-                                    .collect()
-                            },
-                        );
-                    plugins
-                        .build_request_classifier_runtime(
-                            classifier_ctx,
-                            context.router_token.child_token(),
-                        )
-                        .expect("has_request_classifier guarantees factory")
-                }));
-                kv_chooser.install_request_classifier_runtime(runtime)?;
+                let block_size = kv_chooser.block_size();
+                let (block_size_cell, runtime) = {
+                    let existing = context.classifier_runtime.lock();
+                    if let Some((cell, runtime)) = existing.as_ref() {
+                        (Arc::clone(cell), Arc::clone(runtime))
+                    } else {
+                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(block_size));
+                        let workers_slot = Arc::clone(&context.classifier_workers);
+                        let classifier_ctx =
+                            dynamo_kv_router::plugins::request_classifier::RequestClassifierContext::with_dynamic_block_size(
+                                Arc::clone(&cell),
+                                move || {
+                                    let guard = workers_slot.read();
+                                    let Some(watch) = guard.as_ref() else {
+                                        return Vec::new();
+                                    };
+                                    crate::KvRouter::worker_infos_from_configs(&watch.borrow())
+                                },
+                            );
+                        let runtime = plugins
+                            .build_request_classifier_runtime(
+                                classifier_ctx,
+                                context.router_token.child_token(),
+                            )
+                            .expect("has_request_classifier guarantees factory");
+                        (cell, runtime)
+                    }
+                };
+                kv_chooser.install_request_classifier_runtime(Arc::clone(&runtime))?;
+                pending_classifier_commit = Some((
+                    block_size,
+                    block_size_cell,
+                    runtime,
+                    kv_chooser.workers_with_configs.clone(),
+                ));
                 owns_request_classifier = true;
             }
 
@@ -604,6 +617,11 @@ impl PrefillRouter {
             )
         };
 
+        if let Some((block_size, block_size_cell, runtime, workers)) = pending_classifier_commit {
+            block_size_cell.store(block_size, Ordering::Release);
+            *context.classifier_workers.write() = Some(workers);
+            *context.classifier_runtime.lock() = Some((block_size_cell, runtime));
+        }
         Ok(PrefillBinding {
             target_id,
             endpoint_id,
