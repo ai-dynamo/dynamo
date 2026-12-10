@@ -144,41 +144,37 @@ func testClusterEnvironment(t *testing.T) {
 
 			t.Log("Swap only the authored frontend or standalone env order, without changing worker intent")
 			key := client.ObjectKeyFromObject(root)
-			require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				var object client.Object
-				var containers []corev1.Container
-				if graph {
+			if graph {
+				require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 					dgd := &api.DynamoGraphDeployment{}
 					if err := env.Client().Get(t.Context(), key, dgd); err != nil {
 						return err
 					}
-					object = dgd
-					containers = dgd.GetComponentByName("frontend").PodTemplate.Spec.Containers
-				} else {
+
+					container := &dgd.GetComponentByName("frontend").PodTemplate.Spec.Containers[0]
+					require.Equal(t, "main", container.Name)
+					require.GreaterOrEqual(t, len(container.Env), 2)
+					require.Equal(t, "B", container.Env[0].Name)
+					require.Equal(t, "A", container.Env[1].Name)
+					container.Env[0], container.Env[1] = container.Env[1], container.Env[0]
+					return env.Client().Update(t.Context(), dgd)
+				}))
+			} else {
+				require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 					dcd := &api.DynamoComponentDeployment{}
 					if err := env.Client().Get(t.Context(), key, dcd); err != nil {
 						return err
 					}
-					object = dcd
-					containers = dcd.Spec.PodTemplate.Spec.Containers
-				}
 
-				require.Equal(t, "main", containers[0].Name)
-				variables := containers[0].Env
-				first, second := -1, -1
-				for i, variable := range variables {
-					switch variable.Name {
-					case "A":
-						first = i
-					case "B":
-						second = i
-					}
-				}
-				require.NotEqual(t, -1, first, "missing A binding")
-				require.NotEqual(t, -1, second, "missing B binding")
-				variables[first], variables[second] = variables[second], variables[first]
-				return env.Client().Update(t.Context(), object)
-			}))
+					container := &dcd.Spec.PodTemplate.Spec.Containers[0]
+					require.Equal(t, "main", container.Name)
+					require.GreaterOrEqual(t, len(container.Env), 2)
+					require.Equal(t, "B", container.Env[0].Name)
+					require.Equal(t, "A", container.Env[1].Name)
+					container.Env[0], container.Env[1] = container.Env[1], container.Env[0]
+					return env.Client().Update(t.Context(), dcd)
+				}))
+			}
 			if ordered {
 				want[0], want[1] = want[1], want[0]
 			}
