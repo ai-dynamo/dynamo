@@ -194,15 +194,10 @@ impl WorkerRegistry {
     }
 
     #[cfg(feature = "peer-recovery")]
-    pub(super) fn ensure_recovery_can_start(
+    pub(super) fn validate_recovery_block_ids(
         &self,
         incoming_routing_ids: impl Fn(&RoutingPartitionId) -> bool,
     ) -> Result<()> {
-        // The caller holds lifecycle. An earlier removal may already have
-        // deleted its listener record but still be waiting to reset the index.
-        if self.has_worker_operations() {
-            anyhow::bail!("KV peer recovery cannot overlap worker registration or removal");
-        }
         if *self.ready_rx().borrow()
             && self.workers.iter().any(|entry| {
                 incoming_routing_ids(&entry.key)

@@ -54,6 +54,7 @@ enum Task {
     RemoveWorker(WorkerId),
     RemoveWorkerRanks(Vec<WorkerWithDpRank>),
     AllowWorkerRank(WorkerWithDpRank),
+    RetiredRanks(oneshot::Sender<FxHashSet<WorkerWithDpRank>>),
     /// Answered once the lane has applied everything queued before it.
     Barrier(oneshot::Sender<()>),
     /// Stops the lane until the test releases it or ends its thread.
@@ -165,6 +166,9 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
             }
             Task::AllowWorkerRank(worker) => {
                 retired.remove(&worker);
+            }
+            Task::RetiredRanks(reply) => {
+                let _ = reply.send(retired.clone());
             }
             Task::Barrier(applied) => {
                 // The waiter may have gone.
@@ -324,6 +328,23 @@ impl CheckpointLanes {
             queued = barrier.after(lane);
         }
         (None, queued.map(|()| barrier))
+    }
+
+    pub(crate) async fn retired_worker_ranks(
+        &self,
+    ) -> Result<FxHashSet<WorkerWithDpRank>, KvRouterError> {
+        let lanes = self.started().unwrap_or_default();
+        let mut replies = Vec::with_capacity(lanes.len());
+        for lane in lanes {
+            let (reply, ranks) = oneshot::channel();
+            lane.send(Task::RetiredRanks(reply))?;
+            replies.push((ranks, &lane.exited));
+        }
+        let mut retired = FxHashSet::default();
+        for (ranks, exited) in replies {
+            retired.extend(await_lane_reply(ranks, exited).await?);
+        }
+        Ok(retired)
     }
 
     /// Queue the tagged events of a replayed dump. The barrier completes

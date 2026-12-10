@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::ConcurrentRadixTreeCompressed;
@@ -733,6 +734,18 @@ impl Indexer {
             lower_tier.checkpoint_lanes().allow_worker_rank(worker)?;
         }
         Ok(())
+    }
+
+    /// Read the ranks a peer dump must skip while listener registration and retirement are excluded.
+    pub async fn retired_recurrent_ranks(
+        &self,
+    ) -> Result<FxHashSet<WorkerWithDpRank>, KvRouterError> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.checkpoint_lanes().retired_worker_ranks().await
+            }
+            Self::Remote { .. } | Self::None => Ok(FxHashSet::default()),
+        }
     }
 
     /// Queue the event's part in recurrent checkpoint presence on the
