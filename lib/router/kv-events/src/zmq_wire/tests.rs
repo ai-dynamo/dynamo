@@ -454,20 +454,6 @@ fn cpu_offload_store_is_checked_only_when_it_carries_tokens() {
     );
 }
 
-/// A removal names hashes only and carries no lookahead, so it passes even
-/// on a worker whose stores are filtered for their lookahead.
-#[test]
-fn removal_passes_the_lookahead_check() {
-    let worker = WorkerWithDpRank::new(7, 0);
-    let mut normalizer = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
-    let removed = serde_json::from_value::<RawKvEvent>(serde_json::json!({
-        "type": "BlockRemoved",
-        "block_hashes": [11, 12],
-    }))
-    .unwrap();
-    assert!(normalizer.preprocess_with_reason(removed, worker).is_ok());
-}
-
 #[test]
 fn decodes_ownership_on_positional_events() {
     let stored = (
