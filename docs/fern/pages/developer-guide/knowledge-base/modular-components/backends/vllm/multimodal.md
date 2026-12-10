@@ -553,7 +553,7 @@ python launch/realtime_audio_client.py --session-type transcription \
   --url ws://localhost:8000/v1/realtime --model Qwen/Qwen3-ASR-1.7B
 ```
 
-The session accepts 24 kHz PCM16 input, which the worker resamples to 16 kHz with `scipy`. The official Dynamo vLLM runtime images already include `scipy`; in custom or minimal environments without it, the session returns an empty transcript while the worker log shows `ModuleNotFoundError: No module named 'scipy'`. Install it in such environments with:
+The session accepts 24 kHz PCM16 input, which the worker resamples to 16 kHz with `scipy`. The official Dynamo vLLM runtime images already include `scipy`; in custom or minimal environments without it, realtime streaming sessions that resample audio can fail or stall while the worker log shows `ModuleNotFoundError: No module named 'scipy'`. Install it in such environments with:
 
 ```bash
 pip install 'scipy>=1.14,<2'

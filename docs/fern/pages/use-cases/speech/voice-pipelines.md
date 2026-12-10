@@ -133,8 +133,8 @@ RUN python -m dynamo.common.utils.install_media_decoders vllm
 ```
 
 In custom or minimal images built without `scipy`, also install `scipy>=1.14,<2`
-for `agg_asr_realtime.yaml` (without it, each streaming session ends with an
-empty transcript).
+for `agg_asr_realtime.yaml`. Without it, realtime streaming sessions that
+resample audio can fail or stall instead of returning a transcript.
 
 See [Additional Media Decoders](../image-understanding/additional-media-decoders.md#kubernetes)
 for what the installer changes.
