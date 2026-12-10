@@ -496,7 +496,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     pytest.mark.post_merge,
                 ],
                 timeout_s=600,
-                env={"DYN_CHAT_PROCESSOR": "vllm"},
                 tests=[MmCase(payload=make_audio_payload(["Hester", "Pynne"]))],
             ),
         },

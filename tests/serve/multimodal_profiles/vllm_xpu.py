@@ -284,7 +284,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 ],
                 timeout_s=600,
                 gpu_marker="xpu_1",
-                env={"DYN_CHAT_PROCESSOR": "vllm"},
                 tests=[MmCase(payload=make_audio_payload(["Hester", "Pynne"]))],
             ),
         },
