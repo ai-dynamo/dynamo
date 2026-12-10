@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::PushRouter;
 use crate::{
-    component::{Endpoint, Instance},
+    component::Instance,
     discovery::EndpointInstanceId,
     engine::{AsyncEngine, Data},
     error::{DynamoError, ErrorType},
@@ -23,12 +23,6 @@ pub(super) enum TransportFallback<'a> {
     Allow,
     Deny,
     Within(&'a HashSet<u64>),
-}
-
-pub(super) async fn addressed_router(
-    endpoint: &Endpoint,
-) -> anyhow::Result<Arc<AddressedPushRouter>> {
-    AddressedPushRouter::from_runtime_provider(endpoint).await
 }
 
 /// The default final hop: the request plane, except for instances that
@@ -235,6 +229,7 @@ mod tests {
 
     use crate::{
         DistributedRuntime, Runtime,
+        component::Endpoint,
         distributed::DistributedConfig,
         error::match_error_chain,
         pipeline::{

@@ -748,10 +748,6 @@ impl Drop for EventPublisher {
 /// Event subscriber for a specific topic.
 pub struct EventSubscriber {
     stream: EventStream,
-    #[allow(dead_code)]
-    scope: EventScope,
-    #[allow(dead_code)]
-    topic: String,
     codec: Arc<Codec>,
 }
 
@@ -980,8 +976,6 @@ impl EventSubscriber {
 
         Ok(Self {
             stream: Box::pin(stream),
-            scope,
-            topic,
             codec,
         })
     }

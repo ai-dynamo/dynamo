@@ -6,11 +6,6 @@
 //! This module provides a way to run a task in a runtime.
 //!
 
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-};
-
 pub use anyhow::{Error, Result};
 pub use async_trait::async_trait;
 pub use tokio::task::JoinHandle;
