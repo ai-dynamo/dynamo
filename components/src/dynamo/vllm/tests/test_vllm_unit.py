@@ -2426,9 +2426,7 @@ class TestPoolingWorkerPrefixCachingDefault:
     attention groups") that bare `vllm serve` runs fine.
     """
 
-    @pytest.mark.parametrize(
-        "role", ["embedding_worker", "classify_worker", "transcription_worker"]
-    )
+    @pytest.mark.parametrize("role", ["embedding_worker", "classify_worker"])
     def test_pooling_family_defaults_to_disabled(self, role):
         dynamo_cfg = _make_dynamo_config(**{role: True})
         engine_cfg = _make_engine_config_with_runner(
@@ -2439,9 +2437,7 @@ class TestPoolingWorkerPrefixCachingDefault:
 
         assert engine_cfg.enable_prefix_caching is False
 
-    @pytest.mark.parametrize(
-        "role", ["embedding_worker", "classify_worker", "transcription_worker"]
-    )
+    @pytest.mark.parametrize("role", ["embedding_worker", "classify_worker"])
     def test_explicit_enable_is_preserved(self, role):
         dynamo_cfg = _make_dynamo_config(**{role: True})
         engine_cfg = _make_engine_config_with_runner(
@@ -2455,6 +2451,24 @@ class TestPoolingWorkerPrefixCachingDefault:
     def test_generative_worker_still_defaults_to_enabled(self):
         dynamo_cfg = _make_dynamo_config()
         engine_cfg = _make_engine_config_with_runner(enable_prefix_caching=None)
+
+        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+        assert engine_cfg.enable_prefix_caching is True
+
+
+class TestTranscriptionWorkerPrefixCachingDefault:
+    def test_transcription_defaults_to_disabled(self):
+        dynamo_cfg = _make_dynamo_config(transcription_worker=True)
+        engine_cfg = _make_engine_config_with_runner(enable_prefix_caching=None)
+
+        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+        assert engine_cfg.enable_prefix_caching is False
+
+    def test_explicit_enable_is_preserved(self):
+        dynamo_cfg = _make_dynamo_config(transcription_worker=True)
+        engine_cfg = _make_engine_config_with_runner(enable_prefix_caching=True)
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
 

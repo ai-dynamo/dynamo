@@ -105,6 +105,14 @@ def test_throughput_additions_appended_in_order():
     )
 
 
+def test_load_state_list_has_no_duplicates():
+    assert len(LOAD_DECISION_STATES) == len(set(LOAD_DECISION_STATES))
+
+
+def test_throughput_state_list_has_no_duplicates():
+    assert len(THROUGHPUT_DECISION_STATES) == len(set(THROUGHPUT_DECISION_STATES))
+
+
 def test_all_current_states_settable_end_to_end():
     """Defence-in-depth: each state in both lists must be settable on
     a freshly-constructed Enum gauge. Catches cases where a state name

@@ -216,7 +216,8 @@ def _generated_images(count: int, size: tuple[int, int] = (8, 8)) -> list:
 
 class TestDiffusionFormatterImage:
     @pytest.mark.asyncio
-    async def test_b64_outputs_report_decoded_encoding_and_size(self):
+    @pytest.mark.parametrize("response_format", ["b64_json", None])
+    async def test_b64_outputs_report_decoded_encoding_and_size(self, response_format):
         from dynamo.common.utils.output_modalities import RequestType
 
         f = _make_diffusion_formatter()
@@ -229,7 +230,7 @@ class TestDiffusionFormatterImage:
             images,
             "req-formats",
             request_type=RequestType.IMAGE_GENERATION,
-            response_format="b64_json",
+            response_format=response_format,
             output_format="png",
         )
 
@@ -1561,6 +1562,7 @@ class TestOutputFormatter:
             stage, "req-1", request_type=RequestType.AUDIO_GENERATION, **self._FULL_CTX
         )
         assert chunk["status"] == "completed"
+        assert base64.b64decode(chunk["data"][0]["b64_json"]).startswith(b"RIFF")
 
     @pytest.mark.asyncio
     async def test_unknown_type_returns_none(self):
@@ -1644,11 +1646,11 @@ class TestAudioFormatterOutputFormat:
     async def test_audio_data_carries_output_format_b64_path(self):
         f = self._make_formatter()
         mm = self._make_mm_output()
-        with patch.object(f, "_encode_audio", return_value=(b"bytes", "audio/flac")):
-            result = await f.format(
-                mm, "r3", response_format="b64_json", output_format="flac"
-            )
+        result = await f.format(
+            mm, "r3", response_format="b64_json", output_format="flac"
+        )
         assert result["data"][0]["output_format"] == "flac"
+        assert base64.b64decode(result["data"][0]["b64_json"]).startswith(b"fLaC")
 
     @pytest.mark.asyncio
     async def test_audio_data_carries_output_format_url_path(self):

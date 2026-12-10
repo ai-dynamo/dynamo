@@ -4,7 +4,7 @@
 """Unit tests for SGLang processor components.
 
 Tests for preprocessing, sampling parameter projection, finish reason mapping,
-incremental detokenization, error handling, and deprecation warnings.
+incremental detokenization, and error handling.
 
 Parallels test_vllm_unit.py for the vLLM backend.
 """
@@ -3424,6 +3424,23 @@ class TestChatTemplateErrors:
 
 class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preprocessing (multi-turn assistant tool_calls, role handling)
     """Test end-to-end preprocessing with a real tokenizer."""
+
+    def test_legacy_guided_constraints_reject_conflicts(self, tokenizer):
+        with pytest.raises(
+            InvalidArgument,
+            match="Only one guided-decoding constraint can be set; received:",
+        ):
+            preprocess_chat_request(
+                {
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "guided_json": {"type": "object"},
+                    "guided_regex": "a+",
+                },
+                tokenizer=tokenizer,
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            )
 
     def test_legacy_guided_constraint_matching_forced_tool_is_allowed(self, tokenizer):
         """An explicit constraint identical to the generated one displaces nothing.
