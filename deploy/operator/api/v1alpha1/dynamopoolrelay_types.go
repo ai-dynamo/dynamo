@@ -40,19 +40,20 @@ type DynamoPoolRelaySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	Replicas *int32 `json:"replicas,omitempty"`
 
-	// GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a
-	// Global Discovery Service, so that Global Routers send it requests. Unset, the
-	// operator sets no registration env. Set, it reserves the env names that the
-	// "Deploy the Pool Relay" guide lists.
+	// GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a
+	// Global Discovery Service and its Global Routers, so that the routers send it
+	// requests. Unset, the operator sets no registration env. Set, it reserves the env
+	// names that the "Deploy the Pool Relay" guide lists.
 	// +optional
 	GlobalDiscovery *DynamoPoolRelayGlobalDiscovery `json:"globalDiscovery,omitempty"`
 }
 
-// DynamoPoolRelayGlobalDiscovery says where the pool registers and where Global
-// Routers send its requests.
+// DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
+// connects to, and where Global Routers send its requests.
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, isURL(f) && url(f).getScheme() in ['http', 'https'] && size(url(f).getHostname()) > 0)",message="each frontend must be an absolute HTTP(S) URL with a hostname",fieldPath=".frontends"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.contains(','))",message="frontends must not contain a comma, which separates them in the Relay's settings",fieldPath=".frontends"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.matches('^[A-Za-z][-+.A-Za-z0-9]*://[^/?#]*@'))",message="frontends must not contain user information, such as credentials",fieldPath=".frontends"
+// +kubebuilder:validation:XValidation:rule="has(self.region) == has(self.frontends)",message="region and frontends must be set together"
 type DynamoPoolRelayGlobalDiscovery struct {
 	// URL is the root of the Global Discovery Service: an absolute HTTP(S) URL
 	// with a host and no user information, such as credentials, made only of the
@@ -65,21 +66,24 @@ type DynamoPoolRelayGlobalDiscovery struct {
 	URL string `json:"url"`
 
 	// Region is the region that the pool registers in, in the format of the
-	// topology.kubernetes.io/region label value. The Global Discovery Service
-	// lists the pool in this region.
-	// +required
+	// topology.kubernetes.io/region label value. Set it together with frontends. Only
+	// a Global Discovery Service run with --pool-discovery registrations reads it; one
+	// that finds pools through MCS places each pool by its cluster instead (see that
+	// service's --cluster-region).
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`
-	Region string `json:"region"`
+	Region string `json:"region,omitempty"`
 
-	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
-	// requests to, each absolute, with a host and no user information, made only
-	// of the characters that RFC 3986 allows in a URL, and with no comma. Only a
-	// Global Discovery Service that takes pools from registrations, rather than
-	// from MCS, needs them.
+	// Frontends are the HTTP(S) URLs that Global Routers send the pool's requests
+	// to, each absolute, with a host and no user information, made only of the
+	// characters that RFC 3986 allows in a URL, and with no comma. Set them
+	// together with region; like it, only a Global Discovery Service run with
+	// --pool-discovery registrations reads them.
 	// +optional
 	// +listType=set
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MaxLength=512
 	// +kubebuilder:validation:items:Pattern=`^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`
