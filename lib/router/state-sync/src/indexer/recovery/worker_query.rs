@@ -1852,9 +1852,10 @@ mod tests {
         Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
         client.sync_membership().await;
         transport.query_started.notified().await;
-        client
-            .handle_live_batch(100, vec![clear_for(worker, 1)])
-            .await;
+        let mut clear = clear_for(worker, 1);
+        // A legacy clear without a residency domain resets the entire rank.
+        clear.residency_domain = dynamo_kv_events::residency::WireResidencyDomain::Missing;
+        client.handle_live_batch(100, vec![clear]).await;
         assert!(transport.query_dropped.load(Ordering::SeqCst));
         tokio::time::timeout(
             Duration::from_secs(1),
@@ -2362,11 +2363,12 @@ mod tests {
         // The slow gap reaches the worker while the snapshot is still in flight.
         let gap_target = source(&kv_endpoint, 1).recovery_target.unwrap();
         let mut slow_gap =
-            Box::pin(client.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1));
+            Box::pin(client.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1, None));
         assert!(futures::poll!(&mut slow_gap).is_pending());
         assert!(futures::poll!(Box::pin(transport.slow_started.notified())).is_ready());
 
-        let gap = client.fetch_recovery_response((2, 0), healthy_target.clone(), Some(7), None, 1);
+        let gap =
+            client.fetch_recovery_response((2, 0), healthy_target.clone(), Some(7), None, 1, None);
         tokio::pin!(gap);
         assert!(futures::poll!(&mut gap).is_pending());
         drop(slow_gap);
