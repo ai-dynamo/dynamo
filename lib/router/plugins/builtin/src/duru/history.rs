@@ -12,12 +12,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use dynamo_kv_router::plugins::request_classifier::SessionContext;
 use tokio::time::Instant;
 
 const IDLE_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 struct SessionEntry {
+    root_id: Option<String>,
+    closing: bool,
     blocks: HashSet<u64>,
     active: usize,
     last_end: Option<Instant>,
@@ -59,6 +62,33 @@ impl SessionBlockHistory {
             .min(prompt_tokens.saturating_sub(1))
     }
 
+    pub fn resolve_root_id(
+        &mut self,
+        session: &SessionContext,
+        explicit_root: Option<&str>,
+    ) -> String {
+        let session_id = session.session_id();
+        let parent = session
+            .parent_session_id()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let stored_root = |id: &str| self.sessions.get(id)?.root_id.as_deref();
+        let root_id = explicit_root
+            .or_else(|| stored_root(session_id))
+            .or_else(|| parent.and_then(stored_root))
+            .or(parent)
+            .unwrap_or(session_id)
+            .to_owned();
+        let entry = self
+            .sessions
+            .get_mut(session_id)
+            .expect("begin_turn registered this session");
+        if entry.root_id.as_ref() != Some(&root_id) {
+            entry.root_id = Some(root_id.clone());
+        }
+        root_id
+    }
+
     /// Record the canonical block hashes materialized during a turn (prompt + streamed output)
     /// and release the turn's active reference.
     pub fn finish_turn(
@@ -79,7 +109,8 @@ impl SessionBlockHistory {
             if entry.active == 0 {
                 entry.last_end = Some(now);
             }
-            if session_final && entry.active == 0 {
+            entry.closing |= session_final;
+            if entry.closing && entry.active == 0 {
                 self.sessions.remove(session_id);
             }
         }

@@ -16,8 +16,8 @@ use super::calibration::CostModel;
 pub struct LiveU {
     capacity: f64,
     last: Option<Instant>,
-    agent_root: HashMap<String, String>,
-    root_active: HashMap<String, usize>,
+    // root -> session -> number of queued or running inference requests
+    root_active: HashMap<String, HashMap<String, usize>>,
     entitlement: HashMap<String, f64>,
     work: HashMap<String, f64>,
 }
@@ -27,7 +27,6 @@ impl LiveU {
         Self {
             capacity: capacity.max(1.0),
             last: None,
-            agent_root: HashMap::new(),
             root_active: HashMap::new(),
             entitlement: HashMap::new(),
             work: HashMap::new(),
@@ -39,18 +38,12 @@ impl LiveU {
         if let Some(last) = self.last {
             let dt = now.saturating_duration_since(last).as_secs_f64();
             if dt > 0.0 {
-                let active_roots = self
-                    .root_active
-                    .values()
-                    .filter(|&&count| count > 0)
-                    .count();
+                let active_roots = self.root_active.len();
                 if active_roots > 0 {
                     let share = self.capacity / active_roots as f64;
-                    for (root, &count) in &self.root_active {
-                        if count > 0 {
-                            let delta = dt * (count as f64).min(share);
-                            *self.entitlement.entry(root.clone()).or_insert(0.0) += delta;
-                        }
+                    for (root, agents) in &self.root_active {
+                        let delta = dt * (agents.len() as f64).min(share);
+                        *self.entitlement.entry(root.clone()).or_insert(0.0) += delta;
                     }
                 }
             }
@@ -65,27 +58,27 @@ impl LiveU {
         }
     }
 
-    pub fn ensure_agent(&mut self, root: &str, agent: &str, now: Instant) {
+    pub fn start_request(&mut self, root: &str, agent: &str, now: Instant) {
         self.advance(now);
-        if self.agent_root.contains_key(agent) {
-            return;
-        }
-        self.agent_root.insert(agent.to_owned(), root.to_owned());
-        *self.root_active.entry(root.to_owned()).or_insert(0) += 1;
+        let agents = self.root_active.entry(root.to_owned()).or_default();
+        *agents.entry(agent.to_owned()).or_default() += 1;
         self.entitlement.entry(root.to_owned()).or_insert(0.0);
         self.work.entry(root.to_owned()).or_insert(0.0);
     }
 
-    pub fn end_agent(&mut self, agent: &str, now: Instant) {
+    pub fn finish_request(&mut self, root: &str, agent: &str, now: Instant) {
         self.advance(now);
-        let Some(root) = self.agent_root.remove(agent) else {
+        let Some(agents) = self.root_active.get_mut(root) else {
             return;
         };
-        if let Some(count) = self.root_active.get_mut(&root) {
-            *count = count.saturating_sub(1);
+        if let Some(count) = agents.get_mut(agent) {
+            *count -= 1;
             if *count == 0 {
-                self.root_active.remove(&root);
+                agents.remove(agent);
             }
+        }
+        if agents.is_empty() {
+            self.root_active.remove(root);
         }
     }
 
@@ -138,15 +131,8 @@ impl LiveU {
         if !alpha.is_finite() || alpha <= 0.0 {
             return None;
         }
-        let count = self.root_active.get(root).copied().unwrap_or(0);
-        if count == 0 {
-            return None;
-        }
-        let active_roots = self.root_active.values().filter(|&&c| c > 0).count();
-        if active_roots == 0 {
-            return None;
-        }
-        let rate = (count as f64).min(self.capacity / active_roots as f64);
+        let count = self.root_active.get(root)?.len();
+        let rate = (count as f64).min(self.capacity / self.root_active.len() as f64);
         if !rate.is_finite() || rate <= 0.0 {
             return None;
         }
@@ -212,8 +198,8 @@ mod tests {
     fn underserved_root_gets_higher_u_and_ranks_first() {
         let t0 = Instant::now();
         let mut live = LiveU::new(1.0);
-        live.ensure_agent("heavy", "s-heavy", t0);
-        live.ensure_agent("light", "s-light", t0);
+        live.start_request("heavy", "s-heavy", t0);
+        live.start_request("light", "s-light", t0);
 
         let t1 = t0 + Duration::from_secs(10);
         live.record_work("heavy", 8.0, t1);
@@ -235,7 +221,7 @@ mod tests {
     fn zero_work_root_uses_next_five_lookahead() {
         let t0 = Instant::now();
         let mut live = LiveU::new(1.0);
-        live.ensure_agent("fresh", "s-fresh", t0);
+        live.start_request("fresh", "s-fresh", t0);
         live.advance(t0 + Duration::from_secs(2));
 
         let model = CostModel::LinearFallback {
