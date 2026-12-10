@@ -16,8 +16,8 @@ use crate::controller::{MAX_DURATION, Settings};
 use crate::decision::Policy;
 
 /// How often a standing problem (ranks that never answer while forming, and
-/// ranks that are dead or unreachable while no survivor reports a fault) is
-/// logged again.
+/// ranks that are dead or unreachable while no survivor's fault has started
+/// the recovery deadline) is logged again.
 pub const REMIND_EVERY: Duration = Duration::from_secs(30);
 
 /// One decider per vLLM fault-tolerance world. Watches every rank's front
@@ -76,6 +76,7 @@ pub struct Cli {
     pub unreachable_grace: Duration,
 
     /// Wake survivors still healthy this long after a fault is suspected.
+    /// With --pause-survivors, also the gap between two pauses of one rank.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "2s")]
     pub wake_after: Duration,
 
@@ -100,17 +101,38 @@ pub struct Cli {
     pub round_timeout: Option<Duration>,
 
     /// Escalate when the world is not recovered this long after the first
-    /// survivor fault, which is when vLLM's own recovery clock starts. A
+    /// survivor fault: a survivor's first report that is not healthy, a
+    /// little before vLLM's own recovery clock starts at its unhealthy. A
     /// rank that reports dead is no survivor, even if it reported a fault
-    /// first. Keep it under vLLM's engine_recovery_timeout_sec (120 s). A
-    /// fault that clears before any round, with no rank that reported dead,
-    /// stops it; the next fault starts it again.
+    /// first. A survivor that --pause-survivors paused counts only from its
+    /// unhealthy: its diagnosing comes from the pause and can last a whole
+    /// stuck step. Keep it under vLLM's engine_recovery_timeout_sec (120 s by
+    /// default). A fault that clears before any round, with no rank that
+    /// reported dead, stops it; the next fault starts it again.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "110s")]
     pub recovery_deadline: Duration,
 
     /// Send {"abort": true} with retry rounds. vLLM 0.34.0 ignores it.
     #[arg(long)]
     pub retry_abort: bool,
+
+    /// Send vLLM's pause order, instead of a wake, to survivors still
+    /// healthy once the pause trigger holds: a rank answered dead in this
+    /// incident, or a survivor answers diagnosing or unhealthy, and every
+    /// survivor answers its status polls. A paused idle survivor is ready for
+    /// a round within about 1 s, instead of after the collective timeout that
+    /// a wake leads to (vLLM's --cpu-distributed-timeout-seconds; 1800 s when
+    /// it is not set). Busy survivors gain nothing, and on
+    /// vLLM main neither does any incident after the first scale_down, as
+    /// survivors then keep stepping. Every rank needs a vLLM build with
+    /// vllm-project/vllm#65200 (likely v0.36.0 or later): after the first
+    /// HTTP 400 answer to a pause, no rank gets a pause for the rest of the
+    /// run, and survivors are woken instead. A rank still healthy
+    /// --wake-after after a pause gets another one, up to 3 per incident,
+    /// and is then woken. By default vLLM aborts the unfinished requests of a
+    /// paused engine. Not yet run on GPUs.
+    #[arg(long)]
+    pub pause_survivors: bool,
 
     /// Directory for the controller epoch and the last round record.
     #[arg(long, required_unless_present = "dry_run")]
@@ -126,9 +148,9 @@ pub struct Cli {
     #[arg(long, value_parser = humantime::parse_duration, default_value = "30s")]
     pub escalate_timeout: Duration,
 
-    /// Log decisions only: send no wake or order, run no escalation command,
-    /// write no state. Prints FT_CONTROLLER_WOULD_ESCALATE where it would
-    /// escalate and goes on watching.
+    /// Log decisions only: send no wake, pause or order, run no escalation
+    /// command, write no state. Prints FT_CONTROLLER_WOULD_ESCALATE where it
+    /// would escalate and goes on watching.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -241,6 +263,7 @@ impl Cli {
                 wake_max_gap: self.wake_max_gap,
                 max_rounds: self.max_rounds,
                 recovery_deadline: self.recovery_deadline,
+                pause_survivors: self.pause_survivors,
             },
             round_timeout: self.round_timeout,
             retry_abort: self.retry_abort,
@@ -507,6 +530,15 @@ mod tests {
         ])
         .unwrap();
         assert!(scaled.members().is_ok());
+    }
+
+    #[test]
+    fn pause_survivors_is_off_by_default() {
+        let off = parse(&["--rank", "0=http://a:1"]).unwrap();
+        assert!(!off.settings().policy.pause_survivors);
+        let on = parse(&["--rank", "0=http://a:1", "--pause-survivors"]).unwrap();
+        assert!(on.members().is_ok());
+        assert!(on.settings().policy.pause_survivors);
     }
 
     #[test]

@@ -41,8 +41,12 @@ controller polls once per `--call-timeout`.
    an answer the controller cannot read. That is no fault report, and never
    proof that the rank is dead: a network fault looks the same.
 3. **Start the clock.** The recovery deadline (`--recovery-deadline`) runs
-   from the first survivor that reports anything but `healthy`, the moment
-   vLLM's own recovery clock (`engine_recovery_timeout_sec`, 120 s) starts.
+   from the first survivor that reports anything but `healthy`. vLLM's own
+   recovery clock (`engine_recovery_timeout_sec`, 120 s by default) starts
+   a little later, when that survivor reports `unhealthy`. A survivor that
+   `--pause-survivors` paused is the exception: its `diagnosing` comes from
+   the pause and can last a whole stuck step, so it counts only from its
+   `unhealthy` (see Pause).
    An unreachable rank never starts it, and neither does a rank that
    reports `dead`, even if it reported `diagnosing` or `unhealthy` on its
    way: it is no survivor. While no survivor reports a fault,
@@ -68,10 +72,14 @@ controller polls once per `--call-timeout`.
    tiny completion (`POST {base}/v1/completions`, model from
    `GET {base}/v1/models`, `max_tokens` 1, short timeout, result ignored).
    The gap between wakes of one rank doubles up to `--wake-max-gap` and
-   stays there while the fault lasts.
+   stays there while the fault lasts. With `--pause-survivors`, survivors
+   still `healthy` get vLLM's `pause` order instead, at once, while the
+   pause trigger holds (see Pause).
 5. **Decide.**
    - No fault report from vLLM (say, only some ranks are unreachable):
-     nothing but the wakes.
+     nothing but the wakes. With `--pause-survivors`, a rank's `dead`
+     answer while every survivor answers its polls brings pauses instead
+     (see Pause); lost contact alone never does.
    - vLLM reports a fault while a rank has been unreachable for
      `--unreachable-grace`: escalate, and send no round. Nothing proves
      that rank dead, so no round can recover the world without it; until
@@ -164,7 +172,8 @@ run on GPUs only with the Python front end (vLLM 0.34.0, 4 × H100), never
 with the Rust one. For the Rust one, the automated tests use a fake front
 end that follows vllm#69913 at fbaf15596d, and a separate manual CPU run
 drove the controller against #69913's real Rust front end, with mock
-engines behind it.
+engines behind it. `--pause-survivors` (vllm#65200) has not run on GPUs at
+all: only the fake front end tests it.
 
 - **Python** (`vllm serve`, the default).
 - **Rust** (`VLLM_USE_RUST_FRONTEND=1 vllm serve`). It serves the
@@ -190,6 +199,7 @@ What the controller sees from each:
 | Routes and bodies | FT status and apply, `/v1/models`, `/v1/completions` | The same |
 | After `202 Accepted` | Marks the order `recovering` a moment later, in a background task | Has already marked it |
 | A malformed order | 400, `{"error": {"message": ..., "type": "Bad Request", ...}}` | 400, the same with `"type": "BadRequestError"`; also refuses a non-boolean `abort` |
+| `pause` (vllm#65200) | 400 `Invalid instruction: 'pause'.` (vLLM 0.35.0 too); vLLM main with #65200 answers 202 | 400, the same message |
 | Fault tolerance off | 404 on the FT routes | 404 |
 | Elastic-EP gate | 503 `{"error": ...}` on every route but `/health` and `/is_scaling_elastic_ep` while a resize runs or once the rank is retired | None: the resize routes answer 501 |
 | `/health` while faulted | 200 | 200 |
@@ -259,6 +269,81 @@ reads `/health`.
   `scale_down` then redistributes experts, possibly reloading them from
   disk. Measure a real round before setting `--round-timeout`.
 
+## Pause (`--pause-survivors`)
+
+vLLM main has a third order, `pause` (vllm#65200). vLLM 0.34.0 and 0.35.0 do
+not have it; a release with it is likely v0.36.0 or later. The controller
+sends it only with `--pause-survivors`, which is off by default. Turn it on
+only when every rank runs a vLLM build with #65200. This option has not run
+on GPUs: only the fake front end of the tests drives it.
+
+- **What vLLM does.** A `healthy` engine that gets `pause` stops taking
+  requests and reports `diagnosing` at once. Once its current step ends, it
+  reports `unhealthy` with `fault_info` `FaultTolerancePause`, ready for a
+  round. An idle engine should get there within about 1 s (inferred from
+  vLLM's code, not measured), instead of after the collective timeout that
+  a wake leads to (vLLM's `--cpu-distributed-timeout-seconds`, for example
+  30 s; PyTorch's 1800 s when it is not set). A pause does not interrupt a
+  step that is already running: a busy engine stuck on a dead peer still
+  waits for that timeout, then reports its real fault. By default
+  (`request_failure_policy` `fail`) the engine aborts all its unfinished
+  requests, queued ones too.
+- **Who gains.** Idle survivors, as long as no `scale_down` has removed a
+  rank since the world started. After a `scale_down`, vLLM main keeps the
+  survivors stepping all the time, so in later incidents they meet the dead
+  peer in a running step, as busy survivors do, and a pause gains nothing.
+- **When: the pause trigger.** A rank answered `dead` in this incident, or a
+  survivor answers `diagnosing` or `unhealthy`; and every survivor answers
+  its status polls, and none works on a recovery. Then every survivor still
+  `healthy` gets a pause at once, without waiting `--wake-after`. On lost
+  contact or an unknown status alone, survivors are woken as without the
+  option.
+- **Not a round.** A pause is not recorded in the state directory and does
+  not count toward `--max-rounds`. Its request id is
+  `<world>-e<epoch>-p<n>-<8 random hex>`, with its own counter, so no id is
+  sent twice and pauses use up no round numbers. vLLM answers 202 before it
+  handles a pause, and records nothing about it, so the controller learns
+  only from status polls whether a pause took.
+- **Again, then a wake.** vLLM shows an accepted pause within one status
+  poll. A rank still `healthy` `--wake-after` after a pause gets another
+  one, at most 3 per incident; after the third, it is woken as usual. With
+  the defaults that is pauses at 0 s, 2 s and 4 s, then wakes from 6 s.
+- **A refusal turns pauses off.** A front end without #65200 answers 400
+  `Invalid instruction: 'pause'.`. After the first HTTP 400 answer to a
+  pause, whatever its body, the controller sends no pause to any rank for
+  the rest of its run, and wakes survivors instead. A round waits for every
+  survivor, so pausing only some of them gains nothing, while their
+  recovery clocks would start early. Any other answer, such as a 408 or
+  429 from a gateway in front of the rank, or no answer at all, counts as
+  a pause that may not have arrived.
+- **Recovery deadline.** A paused survivor's `diagnosing` comes from the
+  pause, so it does not start `--recovery-deadline`; its `unhealthy` does,
+  which is also when vLLM's own clock starts. So a busy survivor's stuck
+  step starts no deadline by itself. A survivor counts as paused once this
+  controller process sent it a pause in this incident (in a dry run, once
+  it would have), even one its front end refused. Any other fault report,
+  such as the `unhealthy` of an idle survivor whose pause took, still
+  starts the deadline, which can then run out while a paused survivor is
+  still `diagnosing`. While no survivor's report has started
+  the deadline, the controller escalates only on other evidence, such as a
+  rank that stays unreachable for `--unreachable-grace`; once the incident
+  has lasted `--recovery-deadline`, it logs an error every 30 s that names
+  the paused survivors still `diagnosing`.
+- **No pause while no round can follow.** A restarted controller that has
+  not confirmed the last round that removed ranks wakes survivors instead
+  (see Restarts).
+- **Small costs.** The controller waits for each batch of pauses, up to
+  `--call-timeout` while a front end hangs, so a poll can start that much
+  late; each rank is in at most 3 batches per incident. A pause that loses
+  a race (the engine stopped being `healthy` after the poll) makes vLLM log
+  an ERROR such as `cannot pause: status is ...`. It does no harm.
+- **What vLLM's own tests cover.** A pause of idle survivors before a
+  `scale_down` of rank 0, whose data-parallel coordinator they kill along
+  with its worker; and a pause followed by `retry` with no dead rank. No
+  vLLM test covers a pause before a `scale_down` of another rank while its
+  coordinator runs, a round whose survivors mix paused and real faults, or
+  a second incident after a `scale_down`.
+
 ## Usage
 
 ```bash
@@ -293,6 +378,7 @@ and so on.
 | `--round-timeout` | none | Escalate if a round has not ended after this; by default it may run until the recovery deadline |
 | `--recovery-deadline` | `110s` | Escalate if not recovered this long after the first survivor fault |
 | `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
+| `--pause-survivors` | off | Send vLLM's `pause` order instead of a wake to healthy survivors while the pause trigger holds; every rank needs vllm#65200 (likely vLLM v0.36.0 or later); not yet run on GPUs (see Pause) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
 | `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating |
 | `--escalate-timeout` | `30s` | Kill the escalation command and its process group after this |
@@ -335,6 +421,12 @@ at most one day.
   took effect; it then sets `recovered` (a dry run writes nothing). After an
   escalation (`escalated` is true) the supervisor restarts the whole world,
   so any `--rank` list is accepted and the store is back on the lowest rank.
+  Pauses are not recorded: a survivor that a pause stopped reports
+  `unhealthy`, and a restarted controller treats it like any other
+  `unhealthy` survivor. But a survivor still `diagnosing` from an earlier
+  controller's pause counts as not paused: its `diagnosing` starts
+  `--recovery-deadline` at once, which can run out, and escalate, before
+  its stuck step ends.
   To protect a world that was restarted some other way, delete
   `<world>.round.json` first; the epoch file keeps request ids unique.
 - **Escalation fails closed.** The controller logs at error level, marks the
@@ -349,8 +441,10 @@ at most one day.
   in vLLM errors are escaped.
 - **Dry run.** Where it would escalate, a dry run prints
   `FT_CONTROLLER_WOULD_ESCALATE world=... reason=...`, does not exit, and
-  watches again once every rank is healthy. As it sends no wakes, idle
-  survivors never notice a fault, so a dry run often ends on the deadline.
+  watches again once every rank is healthy. As it sends no wakes or pauses,
+  idle survivors never notice a fault, so a dry run often ends on the
+  deadline. It logs the pauses it would send, at most 3 per rank and
+  incident, as a real run sends.
 - **Exit codes.** 0 after SIGINT or SIGTERM, 1 when the controller itself
   fails (for example an unreadable state directory), 2 for bad arguments or
   a world that contradicts them (an engine id that is not its rank, a
@@ -369,14 +463,15 @@ at most one day.
   `total_s` from the first evidence to recovered.
 - **Logs** are structured `tracing` events on stderr, inside an
   `ft_controller{world=...}` span, with a `phase` field (`forming`, `watch`,
-  `detect`, `wake`, `decide`, `round`, `recovered`, `escalate`), the request
-  id and elapsed times. Rank state changes are logged once per change.
+  `detect`, `wake`, `pause`, `decide`, `round`, `recovered`, `escalate`), the
+  request id and elapsed times. Rank state changes are logged once per
+  change.
 
 ## Design
 
 | Module | Contents |
 |--------|----------|
-| `decision` | The host-neutral decision core: `decide` turns per-rank observations into `Wait`, `Wake`, `Cleared`, `Retry`, `ScaleDown` or `Escalate`; `judge_round` judges a round in flight; `check_identity` checks an engine id. No I/O, no clock reads |
+| `decision` | The host-neutral decision core: `decide` turns per-rank observations into `Wait`, `Wake`, `Pause`, `Cleared`, `Retry`, `ScaleDown` or `Escalate`; `judge_round` judges a round in flight; `check_identity` checks an engine id. No I/O, no clock reads |
 | `engine` | `EngineFt` (status, apply, wake) and its HTTP implementation |
 | `round` | `RoundStore` (epoch and round records) with file and memory implementations; request ids |
 | `escalate` | `Escalator` and the `--escalate-cmd` implementation |
@@ -441,5 +536,23 @@ be re-checked whenever #69913 changes (the spans to re-read are listed at
 `FrontEnd` in `tests/common/mod.rs`). The fake records every controller
 mistake it can see, including an order that removes a rank whose front end
 never reported `dead`, and an order sent while an earlier one may still
-start. `tests/binary.rs` runs the binary itself. Timeouts are scaled down
-to milliseconds, so the whole suite runs in a few seconds.
+start. The front end also plays vLLM main with vllm#65200: the Python one of
+0.34.0 plus `pause`, read from #65200 by hand, and the check that `abort`
+is a boolean, which vLLM 0.35.0 added. The other two refuse `pause` with
+400. A test must allow pauses (`expect_pauses`); otherwise the fake
+records any pause as a mistake. So the tests without `--pause-survivors`
+show that the controller then sends no pause, and the tests that turn it
+on without allowing pauses show that it sends none on lost contact, after
+an unconfirmed removal, or in a dry run. The step in which an
+engine meets the dead peer can be made to hang (`wake_hang` for a woken
+idle engine, `stuck_step` for a busy one), as a stand-in for the collective
+timeout. So a test shows that a paused idle world recovers without that
+wait, and another that a paused survivor stuck in such a step starts the
+deadline only at its real fault. vLLM main handles a pause after its 202
+answer, so a status poll can still show the rank `healthy`: a test lets
+every pause reach its engine only after one more poll, and the controller
+sends no second pause. Another test has a gateway answer a pause with 429:
+the controller sends a new pause, and pauses stay on.
+`tests/binary.rs` runs the binary itself.
+Timeouts are scaled down to milliseconds, so the whole suite runs in a few
+seconds.

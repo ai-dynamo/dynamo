@@ -9,7 +9,9 @@
 //! on where they differ: the Rust one marks an order `recovering` before it
 //! answers 202 and the Python one after, so a round is judged from status
 //! polls only; and their 400 bodies name the error differently, so any 4xx
-//! is a refusal, whatever its body.
+//! is a refusal, whatever its body. vLLM main also answers a `pause`
+//! (vllm#65200) 202, whatever the engine then does, so a pause, like a
+//! round, is judged from status polls only.
 
 use std::time::Duration;
 
@@ -27,7 +29,7 @@ pub enum ApplyError {
     #[error("refused with HTTP {status}: {body}")]
     Refused { status: u16, body: String },
     /// No usable answer (transport error, timeout, redirect or 5xx). The
-    /// order may or may not have arrived; it is never resent.
+    /// order may or may not have arrived; a round's order is never resent.
     #[error("no answer: {0}")]
     NoAnswer(String),
 }
@@ -38,7 +40,9 @@ pub trait EngineFt: Send + Sync {
     /// One status poll, reduced to the front end's single engine.
     async fn status(&self) -> Result<EngineReport>;
     /// Sends one recovery order. Callers never call this twice for a round,
-    /// and implementations must not retry it.
+    /// and implementations must not retry it. A pause is an order of its
+    /// own: one that may not have arrived is followed by a new pause with a
+    /// new request id, never resent.
     async fn apply(&self, order: &ApplyRequest) -> Result<(), ApplyError>;
     /// Sends one tiny request so an idle engine runs a step and notices a dead
     /// peer. Its answer does not matter.
@@ -208,7 +212,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::protocol::Instruction;
+    use crate::protocol::{Instruction, pause_order};
 
     /// vllm#69913 at fbaf15596d, `rust/src/server/src/routes/fault_tolerance.rs:129-135`;
     /// vLLM 0.34.0 answers the same.
@@ -244,15 +248,16 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        let order = |request_id: &str| ApplyRequest {
-            instruction: Instruction::Retry,
+        let retry = ApplyRequest {
+            instruction: Instruction::Retry.into(),
             params: json!({}),
-            request_id: request_id.to_string(),
+            request_id: "accepted".to_string(),
         };
 
-        engine.apply(&order("accepted")).await.unwrap();
+        engine.apply(&retry).await.unwrap();
+        // Both 400 bodies answer a pause, which neither front end knows.
         for (request_id, expected) in [("rust", RUST_400), ("python", PYTHON_400)] {
-            match engine.apply(&order(request_id)).await {
+            match engine.apply(&pause_order(request_id.to_string())).await {
                 Err(ApplyError::Refused { status: 400, body }) => assert_eq!(body, expected),
                 other => panic!("{request_id}: {other:?}"),
             }
@@ -345,7 +350,7 @@ mod tests {
 
         // A 307 would resend the order and its body to the new location.
         let order = ApplyRequest {
-            instruction: Instruction::Retry,
+            instruction: Instruction::Retry.into(),
             params: serde_json::json!({}),
             request_id: "w-e1-r1-0000beef".to_string(),
         };

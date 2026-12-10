@@ -3,13 +3,15 @@
 
 //! A fake vLLM world for the integration tests: one axum front end per rank
 //! serving vLLM's fault-tolerance routes, as the Python front end of vLLM
-//! 0.34.0 or the Rust front end of vllm#69913 does ([`FrontEnd`]), plus a
-//! controller harness.
+//! 0.34.0, the Rust front end of vllm#69913, or the Python front end of vLLM
+//! main with vllm#65200 does ([`FrontEnd`]), plus a controller harness.
 //!
 //! The engine side follows vLLM 0.34.0 (`core_client.py`,
 //! `engine_core_sentinel.py`):
 //! - A busy engine notices a dead peer by itself; an idle one only when a
 //!   request runs (a wake). Noticing goes `diagnosing`, then `unhealthy`.
+//!   The step that meets the dead peer can be made to hang first, as vLLM's
+//!   collective timeout does ([`Timing::wake_hang`], [`Timing::stuck_step`]).
 //! - The front end keeps `ft_state`, `last_ft_request_id` and `ft_error` for
 //!   the last order. Every status the engine pushes replaces that entry and
 //!   drops them, so after a successful round only `healthy` is left.
@@ -45,7 +47,8 @@
 //!   before the mark ([`FakeWorld::late_marks`]). By default the fake marks
 //!   at once, as #69913 does.
 //! - Their 400 bodies differ in `type`, and only #69913 refuses a
-//!   non-boolean `abort`. Their 404 bodies differ.
+//!   non-boolean `abort` (vLLM main does too, as 0.35.0 does:
+//!   [`FrontEnd::PythonPr65200`]). Their 404 bodies differ.
 //!
 //! The controller reads none of those bodies on its recovery paths, so a
 //! recovery test run in both modes shows that the controller works with
@@ -53,12 +56,35 @@
 //! and inference while faulted (503 in both) are not modelled: the
 //! controller reads neither.
 //!
+//! vLLM main adds a third order, `pause` (vllm#65200). Only
+//! [`FrontEnd::PythonPr65200`] knows it; the other two refuse it with 400
+//! `Invalid instruction: 'pause'.`, as vLLM 0.35.0 does too. A pause is no
+//! round, so the fake keeps it apart from the orders ([`FakeWorld::pauses`]):
+//! - Only a `healthy` engine takes it: vLLM checks the status and nothing
+//!   else. It reports `diagnosing` at once and, `detect_delay` later,
+//!   `unhealthy` with `fault_info` `FaultTolerancePause`. A pause does not
+//!   cut short a step stuck on the dead peer: that engine reports the real
+//!   fault when the step ends. A pause any other engine gets changes
+//!   nothing.
+//! - The front end answers 202 whatever happens, and records nothing. It
+//!   handles the pause after that answer: the fake does so at once, or with
+//!   [`FakeWorld::late_marks`] only after one more status poll, which still
+//!   shows the engine `healthy`.
+//! - Something in front of the front end, such as a gateway, can answer a
+//!   pause itself ([`FakeWorld::answer_next_pause_with`]): that pause never
+//!   arrives.
+//!
 //! Every controller mistake the fake can see (a reused request id, an order
 //! to a rank that is not a survivor or is unreachable, an order that removes
 //! a rank whose front end never reported `dead`, orders that differ between
 //! ranks, a missing store address, an order while another is in flight or
 //! while an earlier order may still start, an order the front end refuses
-//! as malformed) is recorded in [`FakeWorld::violations`].
+//! as malformed; a pause in a test that expects none
+//! ([`FakeWorld::expect_pauses`]), to a rank that is not a survivor, before
+//! any front end has reported a fault, with params, or while a round may
+//! still run at the rank) is recorded in [`FakeWorld::violations`]. A pause
+//! that an older front end refuses is no mistake in a test that expects
+//! pauses: the controller may try.
 
 #![allow(dead_code)]
 
@@ -93,6 +119,12 @@ pub const SCALING: &str = "The model is currently scaling. Please try again late
 /// vLLM's 503 error from a retired data-parallel rank.
 pub const RETIRED: &str = "This data-parallel rank has been retired and is awaiting shutdown.";
 
+/// The `fault_info` of an engine that met a dead peer.
+pub const PEER_FAILURE: &str = "EPPeerFailure";
+
+/// The `fault_info` of an engine that a pause stopped (vllm#65200).
+pub const PAUSED: &str = "FaultTolerancePause";
+
 /// The vLLM front end a rank runs. Sources: vLLM v0.34.0, and vllm#69913 at
 /// fbaf15596d (`rust/src/...` paths below).
 ///
@@ -120,6 +152,14 @@ pub enum FrontEnd {
     /// (`server/src/routes/fault_tolerance.rs:127`,
     /// `engine-core-client/src/client/imp.rs:409-438,511-519`).
     RustPr69913,
+    /// `vllm serve` from vLLM main with vllm#65200 (merge commit
+    /// 31e19466055f): the 0.34.0 mode plus the `pause` order
+    /// (`v1/fault_tolerance/utils.py`, `handle_fault` in
+    /// `v1/engine/core_client.py`, `pause` in `engine_core_sentinel.py`),
+    /// and the check that `abort` is a boolean, which vLLM 0.35.0 added
+    /// (`entrypoints/serve/fault_tolerance/api_router.py:32-33`). Nothing
+    /// else that changed in main since 0.34.0 is modelled.
+    PythonPr65200,
 }
 
 pub fn ms(millis: u64) -> Duration {
@@ -147,6 +187,14 @@ pub struct Timing {
     pub recovery_delay: Duration,
     /// How long `diagnosing` lasts once an engine notices a fault.
     pub detect_delay: Duration,
+    /// How long a woken idle engine's step hangs on the dead peer before
+    /// the engine notices the fault (vLLM: the collective timeout,
+    /// `--cpu-distributed-timeout-seconds`, 1800 s when it is not set). Zero
+    /// by default.
+    pub wake_hang: Duration,
+    /// The same for a busy engine's step, which a pause cannot cut short.
+    /// Zero by default.
+    pub stuck_step: Duration,
 }
 
 impl Default for Timing {
@@ -155,6 +203,8 @@ impl Default for Timing {
             checkin_timeout: ms(300),
             recovery_delay: ms(50),
             detect_delay: ms(20),
+            wake_hang: Duration::ZERO,
+            stuck_step: Duration::ZERO,
         }
     }
 }
@@ -197,6 +247,18 @@ pub struct Wake {
     pub at: Instant,
 }
 
+/// A pause as one front end received it.
+#[derive(Clone, Debug)]
+pub struct Pause {
+    pub rank: u32,
+    pub request_id: String,
+    pub at: Instant,
+    /// The front end does not know `pause` and answered 400.
+    pub refused: bool,
+    /// The engine took it: it was `healthy` and does not ignore pauses.
+    pub took: bool,
+}
+
 /// The front end's record of the last order it handled.
 #[derive(Clone, Debug)]
 struct Ft {
@@ -209,6 +271,22 @@ struct Engine {
     status: Status,
     /// Kept by the front end; dropped by every status push.
     ft: Option<Ft>,
+    /// Reported while `unhealthy`: [`PEER_FAILURE`], or [`PAUSED`] once a
+    /// pause stopped the engine. Kept after a recovery, so a test can read
+    /// how the last fault was reported.
+    fault_info: &'static str,
+    /// A step that meets the dead peer hangs and has not failed yet (see
+    /// [`World::meet_fault`]). A pause shows `diagnosing` at once, but cannot
+    /// stop the engine before the step ends.
+    stuck: bool,
+    /// vLLM main only: the front end answers a pause with 202, but the
+    /// engine never pauses.
+    ignores_pauses: bool,
+    /// The front end does not know `pause` and refuses it with HTTP 400.
+    refuses_pause: bool,
+    /// Something in front of the front end answers the next pause with this
+    /// HTTP status, so that pause never arrives.
+    next_pause_answer: Option<u16>,
     /// Serves no traffic, so it notices a dead peer only when woken.
     idle: bool,
     /// The front end does not answer (process gone, or the controller's
@@ -234,8 +312,8 @@ struct Engine {
     /// Every request id this rank received, across world restarts.
     request_ids: BTreeSet<String>,
     polls: u64,
-    /// Orders answered with 202 that the front end has not handed to its
-    /// engine yet (see [`FakeWorld::late_marks`]).
+    /// Orders and pauses answered with 202 that the front end has not handed
+    /// to its engine yet (see [`FakeWorld::late_marks`]).
     held: Vec<PendingOrder>,
 }
 
@@ -244,6 +322,11 @@ impl Engine {
         Self {
             status: Status::Healthy,
             ft: None,
+            fault_info: PEER_FAILURE,
+            stuck: false,
+            ignores_pauses: false,
+            refuses_pause: false,
+            next_pause_answer: None,
             idle: false,
             unreachable: false,
             gate: None,
@@ -307,6 +390,14 @@ struct World {
     first_order: HashMap<String, (String, Value)>,
     orders: Vec<Order>,
     wakes: Vec<Wake>,
+    /// Pauses are no orders: they never show in `orders`.
+    pauses: Vec<Pause>,
+    /// See [`FakeWorld::expect_pauses`].
+    expect_pauses: bool,
+    /// Some front end has served a status other than `healthy` since the
+    /// world was last all healthy: vLLM itself reported a fault. The
+    /// controller may pause only after that, never on lost contact alone.
+    fault_served: bool,
     violations: Vec<String>,
     /// Some round carried a store address.
     store_carried: bool,
@@ -352,6 +443,9 @@ impl FakeWorld {
             first_order: HashMap::new(),
             orders: Vec::new(),
             wakes: Vec::new(),
+            pauses: Vec::new(),
+            expect_pauses: false,
+            fault_served: false,
             violations: Vec::new(),
             store_carried: false,
             store_ports: BTreeMap::new(),
@@ -390,12 +484,10 @@ impl FakeWorld {
     /// The rank's process dies: its front end stops answering, and the
     /// survivors run into the fault.
     pub fn kill(&self, rank: u32) {
-        {
-            let mut world = self.lock();
-            world.engines.get_mut(&rank).unwrap().unreachable = true;
-            world.faulted = true;
-        }
-        self.busy_engines_notice();
+        let mut world = self.lock();
+        world.engines.get_mut(&rank).unwrap().unreachable = true;
+        world.faulted = true;
+        self.busy_engines_notice(world);
     }
 
     /// The controller loses contact with the rank, which keeps working: no
@@ -415,7 +507,7 @@ impl FakeWorld {
     /// notices faults. #69913 has no such gate.
     pub fn answer_503(&self, rank: u32, error: Option<&'static str>) {
         let mut world = self.lock();
-        assert_eq!(world.front_end, FrontEnd::Python034);
+        assert_ne!(world.front_end, FrontEnd::RustPr69913);
         world.engines.get_mut(&rank).unwrap().gate = error;
     }
 
@@ -427,18 +519,17 @@ impl FakeWorld {
 
     /// The rank's engine dies; its front end reports `dead`.
     pub fn engine_dies(&self, rank: u32) {
-        {
-            let mut world = self.lock();
-            world.engines.get_mut(&rank).unwrap().push(Status::Dead);
-            world.faulted = true;
-        }
-        self.busy_engines_notice();
+        let mut world = self.lock();
+        world.engines.get_mut(&rank).unwrap().push(Status::Dead);
+        world.faulted = true;
+        self.busy_engines_notice(world);
     }
 
     /// A fault every engine sees while nobody dies.
     pub fn transient_fault(&self) {
-        self.lock().faulted = true;
-        self.busy_engines_notice();
+        let mut world = self.lock();
+        world.faulted = true;
+        self.busy_engines_notice(world);
     }
 
     /// The supervisor restarts the whole world: every rank is back, healthy,
@@ -447,10 +538,14 @@ impl FakeWorld {
         let mut world = self.lock();
         world.members = (0..world.ranks).collect();
         world.faulted = false;
+        world.fault_served = false;
         world.store_carried = false;
         world.store_ports.clear();
         for engine in world.engines.values_mut() {
             engine.push(Status::Healthy);
+            engine.fault_info = PEER_FAILURE;
+            engine.stuck = false;
+            engine.ignores_pauses = false;
             engine.unreachable = false;
             engine.gate = None;
             engine.served_dead = false;
@@ -458,6 +553,7 @@ impl FakeWorld {
             engine.die_on_order = false;
             engine.drop_next_order = false;
             engine.delay_next_order = None;
+            engine.next_pause_answer = None;
             engine.pending = None;
         }
     }
@@ -478,15 +574,17 @@ impl FakeWorld {
     /// and its `recovering` mark, as it can behind a `BaseHTTPMiddleware`
     /// (inferred; see the README's Front ends). The front end then hands
     /// each order to its engine only once it has answered one more status
-    /// poll, so the controller always meets that window.
+    /// poll, so the controller always meets that window. vLLM main handles
+    /// a pause after its 202 too, so a pause then also reaches its engine
+    /// only after that poll, which still shows the engine `healthy`.
     pub fn late_marks(&self) {
         let mut world = self.lock();
-        assert_eq!(world.front_end, FrontEnd::Python034);
+        assert_ne!(world.front_end, FrontEnd::RustPr69913);
         world.late_marks = true;
     }
 
-    /// Status polls answered while their front end held an order it had
-    /// already answered with 202 (see [`FakeWorld::late_marks`]).
+    /// Status polls answered while their front end held an order or a pause
+    /// it had already answered with 202 (see [`FakeWorld::late_marks`]).
     pub fn stale_polls(&self) -> u64 {
         self.lock().stale_polls
     }
@@ -506,7 +604,7 @@ impl FakeWorld {
     /// an order before it answers 202.
     pub fn drop_next_order(&self, rank: u32) {
         let mut world = self.lock();
-        assert_eq!(world.front_end, FrontEnd::Python034);
+        assert_ne!(world.front_end, FrontEnd::RustPr69913);
         world.engines.get_mut(&rank).unwrap().drop_next_order = true;
     }
 
@@ -515,8 +613,57 @@ impl FakeWorld {
     /// Python front end only: #69913 marks an order before it answers 202.
     pub fn delay_next_order(&self, rank: u32, delay: Duration) {
         let mut world = self.lock();
-        assert_eq!(world.front_end, FrontEnd::Python034);
+        assert_ne!(world.front_end, FrontEnd::RustPr69913);
         world.engines.get_mut(&rank).unwrap().delay_next_order = Some(delay);
+    }
+
+    /// Pauses are allowed in this test. Off by default: then any pause is a
+    /// violation, even one that a front end refuses. So the tests without
+    /// `--pause-survivors` show that the controller then sends none, and the
+    /// tests that turn it on but do not call this show that it sends none in
+    /// their case (lost contact, an unconfirmed removal, a dry run).
+    pub fn expect_pauses(&self) {
+        self.lock().expect_pauses = true;
+    }
+
+    /// vLLM main only: the rank's front end answers a pause with 202, but its
+    /// engine never pauses, as when the pause fails after the answer (vLLM
+    /// records nothing then).
+    pub fn ignore_pauses(&self, rank: u32) {
+        let mut world = self.lock();
+        assert_eq!(world.front_end, FrontEnd::PythonPr65200);
+        world.engines.get_mut(&rank).unwrap().ignores_pauses = true;
+    }
+
+    /// The rank's front end does not know `pause` and refuses it with HTTP
+    /// 400, as vLLM 0.35.0 does: a world of mixed vLLM versions.
+    pub fn refuse_pause(&self, rank: u32) {
+        self.engine(rank, |engine| engine.refuses_pause = true);
+    }
+
+    /// Something in front of the rank's front end, such as a gateway,
+    /// answers the rank's next pause with HTTP `status` (say 429), so that
+    /// pause never arrives.
+    pub fn answer_next_pause_with(&self, rank: u32, status: u16) {
+        self.engine(rank, |engine| engine.next_pause_answer = Some(status));
+    }
+
+    pub fn pauses(&self) -> Vec<Pause> {
+        self.lock().pauses.clone()
+    }
+
+    pub fn pauses_of(&self, rank: u32) -> Vec<Pause> {
+        self.lock()
+            .pauses
+            .iter()
+            .filter(|pause| pause.rank == rank)
+            .cloned()
+            .collect()
+    }
+
+    /// The `fault_info` the rank reported in its last fault.
+    pub fn fault_info(&self, rank: u32) -> &'static str {
+        self.lock().engines[&rank].fault_info
     }
 
     /// When the rank's part of round `request_id` failed in `run_round`, if
@@ -558,44 +705,75 @@ impl FakeWorld {
         self.lock().engines[&rank].polls
     }
 
-    fn busy_engines_notice(&self) {
-        let busy: Vec<u32> = {
-            let world = self.lock();
-            world
-                .members
-                .iter()
-                .copied()
-                .filter(|rank| {
-                    let engine = &world.engines[rank];
-                    !engine.idle && !engine.unreachable && engine.status == Status::Healthy
-                })
-                .collect()
-        };
-        for rank in busy {
-            notice(&self.world, rank);
+    /// Every busy engine that is still healthy runs into the fault in its
+    /// current step ([`World::meet_fault`]). The steps start under the lock
+    /// that made the fault, so no status poll sees the fault without them.
+    fn busy_engines_notice(&self, mut world: MutexGuard<'_, World>) {
+        let hang = world.timing.stuck_step;
+        let busy: Vec<u32> = world
+            .members
+            .iter()
+            .copied()
+            .filter(|rank| {
+                let engine = &world.engines[rank];
+                !engine.idle && !engine.unreachable && engine.status == Status::Healthy
+            })
+            .collect();
+        let started: Vec<u32> = busy
+            .into_iter()
+            .filter(|&rank| world.meet_fault(rank, hang))
+            .collect();
+        drop(world);
+        for rank in started {
+            notice(&self.world, rank, hang);
         }
     }
 }
 
-/// The engine runs a step that touches the dead peer: `diagnosing`, then
-/// `unhealthy`.
-fn notice(world: &Shared, rank: u32) {
+/// Finishes the step that [`World::meet_fault`] started: once it has hung
+/// for `hang` (vLLM: the collective timeout), the engine reports
+/// `diagnosing`, and `detect_delay` later `unhealthy`. A pause during the
+/// hang shows `diagnosing` at once, but the engine stops only when the step
+/// ends, and then reports the real fault.
+fn notice(world: &Shared, rank: u32, hang: Duration) {
     let world = world.clone();
     tokio::spawn(async move {
-        let delay = {
+        if !hang.is_zero() {
+            tokio::time::sleep(hang).await;
             let mut world = world.lock().unwrap();
-            let delay = world.timing.detect_delay;
             let engine = world.engines.get_mut(&rank).unwrap();
-            if engine.status != Status::Healthy || engine.unreachable {
+            // A restart in the meantime cleared `stuck`.
+            if !std::mem::take(&mut engine.stuck)
+                || engine.unreachable
+                || !matches!(engine.status, Status::Healthy | Status::Diagnosing)
+            {
                 return;
             }
+            engine.fault_info = PEER_FAILURE;
             engine.push(Status::Diagnosing);
-            delay
-        };
+        }
+        let delay = world.lock().unwrap().timing.detect_delay;
         tokio::time::sleep(delay).await;
         let mut world = world.lock().unwrap();
         let engine = world.engines.get_mut(&rank).unwrap();
         if engine.status == Status::Diagnosing {
+            engine.push(Status::Unhealthy);
+        }
+    });
+}
+
+/// A paused engine that is not stuck in a step stops at once: it reports
+/// `unhealthy` with [`PAUSED`] `detect_delay` after the pause (vLLM: after
+/// its pending GPU work).
+fn settle_pause(world: &Shared, rank: u32) {
+    let world = world.clone();
+    tokio::spawn(async move {
+        let delay = world.lock().unwrap().timing.detect_delay;
+        tokio::time::sleep(delay).await;
+        let mut world = world.lock().unwrap();
+        let engine = world.engines.get_mut(&rank).unwrap();
+        if engine.status == Status::Diagnosing {
+            engine.fault_info = PAUSED;
             engine.push(Status::Unhealthy);
         }
     });
@@ -612,7 +790,7 @@ async fn hang_if_unreachable(front: &Front) {
 /// axum's empty one (Rust).
 fn not_found(front_end: FrontEnd) -> Response {
     match front_end {
-        FrontEnd::Python034 => {
+        FrontEnd::Python034 | FrontEnd::PythonPr65200 => {
             (StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))).into_response()
         }
         FrontEnd::RustPr69913 => StatusCode::NOT_FOUND.into_response(),
@@ -643,7 +821,7 @@ async fn status(State(front): State<Front>) -> Response {
     }
     let mut entry = json!({"id": front.rank, "status": engine.status.as_str()});
     if engine.status == Status::Unhealthy {
-        entry["fault_info"] = json!("EPPeerFailure");
+        entry["fault_info"] = json!(engine.fault_info);
     }
     if let Some(ft) = &engine.ft {
         entry["ft_state"] = json!(ft.state);
@@ -652,23 +830,31 @@ async fn status(State(front): State<Front>) -> Response {
             entry["ft_error"] = json!(error);
         }
     }
+    let served_fault = engine.status != Status::Healthy;
     let held = std::mem::take(&mut engine.held);
     world.stale_polls += u64::from(!held.is_empty());
-    // This answer still shows the rank as it was before the held orders;
-    // only now does the front end hand them to its engine.
-    let taken: Vec<(PendingOrder, Take)> = held
-        .into_iter()
-        .map(|order| {
+    world.fault_served |= served_fault;
+    // This answer still shows the rank as it was before the held orders and
+    // pauses; only now does the front end hand them to its engine.
+    let mut settles = false;
+    let mut taken: Vec<(PendingOrder, Take)> = Vec::new();
+    for order in held {
+        if order.instruction == "pause" {
+            settles |= world.pause(front.rank, &order.request_id, &order.params);
+        } else {
             let take = world.receive(
                 front.rank,
                 &order.request_id,
                 &order.instruction,
                 &order.params,
             );
-            (order, take)
-        })
-        .collect();
+            taken.push((order, take));
+        }
+    }
     drop(world);
+    if settles {
+        settle_pause(&front.world, front.rank);
+    }
     for (order, take) in taken {
         run_order(&front.world, front.rank, order, take);
     }
@@ -686,7 +872,7 @@ async fn models(State(front): State<Front>) -> Json<Value> {
 
 async fn completions(State(front): State<Front>, Json(body): Json<Value>) -> Json<Value> {
     hang_if_unreachable(&front).await;
-    let faulted = {
+    let hang = {
         let mut world = front.world.lock().unwrap();
         if body["model"] != "fake-model" || body["max_tokens"] != 1 {
             world
@@ -697,10 +883,12 @@ async fn completions(State(front): State<Front>, Json(body): Json<Value>) -> Jso
             rank: front.rank,
             at: Instant::now(),
         });
-        world.faulted
+        // The step that runs this request meets the dead peer.
+        let hang = world.timing.wake_hang;
+        (world.faulted && world.meet_fault(front.rank, hang)).then_some(hang)
     };
-    if faulted {
-        notice(&front.world, front.rank);
+    if let Some(hang) = hang {
+        notice(&front.world, front.rank, hang);
     }
     Json(json!({
         "id": "cmpl-fake",
@@ -713,11 +901,14 @@ async fn completions(State(front): State<Front>, Json(body): Json<Value>) -> Jso
 /// Why a front end refuses an order body, in its own words. Python 0.34.0
 /// (`entrypoints/serve/fault_tolerance/api_router.py:20-35`) and #69913
 /// (`server/src/routes/fault_tolerance.rs:25-107`) give the same messages
-/// for a string instruction; only #69913 also checks `abort`. For other
-/// JSON instructions, which the controller cannot send, both differ from
-/// the fake: they treat any falsy value (`false`, `0`, `[]`, `{}`) as
-/// missing, and Python prints the value with `str()`.
-fn malformed(front_end: FrontEnd, body: &Value) -> Option<String> {
+/// for a string instruction. vLLM 0.34.0 is the only front end that takes
+/// a non-boolean `abort`: #69913 refuses it, and so does vLLM main, as
+/// vLLM 0.35.0 does (`entrypoints/serve/fault_tolerance/api_router.py:32-33`).
+/// For other JSON instructions, which the controller cannot send, all differ
+/// from the fake: they treat any falsy value (`false`, `0`, `[]`, `{}`) as
+/// missing, and Python prints the value with `str()`. `knows_pause`: the
+/// front end has vllm#65200.
+fn malformed(front_end: FrontEnd, knows_pause: bool, body: &Value) -> Option<String> {
     let Some(body) = body.as_object() else {
         return Some("Request body must be a JSON object.".to_string());
     };
@@ -726,9 +917,13 @@ fn malformed(front_end: FrontEnd, body: &Value) -> Option<String> {
         Some(Value::String(text)) if text.is_empty() => {
             return Some("'instruction' is required.".to_string());
         }
-        // Both allow only these (Python `v1/fault_tolerance/utils.py:10`,
-        // #69913 `engine-core-client/src/protocol/fault_tolerance.rs:24`).
-        Some(Value::String(text)) if matches!(text.as_str(), "retry" | "scale_down") => {}
+        // Python 0.34.0 and #69913 allow only `retry` and `scale_down`
+        // (Python `v1/fault_tolerance/utils.py:10`, #69913
+        // `engine-core-client/src/protocol/fault_tolerance.rs:24`); vLLM main
+        // with vllm#65200 also allows `pause` (the same Python file).
+        Some(Value::String(text))
+            if matches!(text.as_str(), "retry" | "scale_down")
+                || (knows_pause && text == "pause") => {}
         Some(Value::String(text)) => return Some(format!("Invalid instruction: '{text}'.")),
         Some(other) => return Some(format!("Invalid instruction: '{other}'.")),
     }
@@ -737,7 +932,7 @@ fn malformed(front_end: FrontEnd, body: &Value) -> Option<String> {
         Some(Value::Object(params)) => Some(params),
         Some(_) => return Some("'params' must be an object.".to_string()),
     };
-    if front_end == FrontEnd::RustPr69913
+    if front_end != FrontEnd::Python034
         && params
             .and_then(|params| params.get("abort"))
             .is_some_and(|abort| !abort.is_boolean())
@@ -755,7 +950,7 @@ fn malformed(front_end: FrontEnd, body: &Value) -> Option<String> {
 /// #69913 names an error class (`server/src/error.rs:74-79`).
 fn bad_request(front_end: FrontEnd, message: &str) -> Response {
     let kind = match front_end {
-        FrontEnd::Python034 => "Bad Request",
+        FrontEnd::Python034 | FrontEnd::PythonPr65200 => "Bad Request",
         FrontEnd::RustPr69913 => "BadRequestError",
     };
     let body = json!({"error": {"message": message, "type": kind, "param": null, "code": 400}});
@@ -783,14 +978,47 @@ async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> Response 
     };
     let order = {
         let mut world = front.world.lock().unwrap();
+        if order.instruction == "pause" {
+            let answer = world
+                .engines
+                .get_mut(&rank)
+                .unwrap()
+                .next_pause_answer
+                .take();
+            if let Some(code) = answer {
+                // Answered in front of the front end: the pause never arrives.
+                world.pause_not_delivered(rank, &request_id, false);
+                return StatusCode::from_u16(code).unwrap().into_response();
+            }
+        }
         if !world.ft_routes {
             return not_found(world.front_end);
         }
-        if let Some(message) = malformed(world.front_end, &body) {
-            world
-                .violations
-                .push(format!("order {body} refused as malformed: {message}"));
+        let knows_pause = world.knows_pause(rank);
+        if let Some(message) = malformed(world.front_end, knows_pause, &body) {
+            if order.instruction == "pause" && !knows_pause {
+                world.pause_not_delivered(rank, &request_id, true);
+            } else {
+                world
+                    .violations
+                    .push(format!("order {body} refused as malformed: {message}"));
+            }
             return bad_request(world.front_end, &message);
+        }
+        if order.instruction == "pause" {
+            // A pause is no round: it never reaches `receive` or `start`.
+            // vLLM main handles it after the 202 too, so with late marks the
+            // next status answer hands it on (see `status`).
+            if world.late_marks {
+                world.engines.get_mut(&rank).unwrap().held.push(order);
+                return accepted(&request_id);
+            }
+            let settles = world.pause(rank, &request_id, &order.params);
+            drop(world);
+            if settles {
+                settle_pause(&front.world, rank);
+            }
+            return accepted(&request_id);
         }
         if world.late_marks {
             // Handed on by the next status answer (see `status`).
@@ -804,13 +1032,17 @@ async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> Response 
     if let Some((order, take)) = order {
         run_order(&front.world, rank, order, take);
     }
-    // The same body in both front ends (Python `api_router.py:70-77`,
-    // #69913 `server/src/routes/fault_tolerance.rs:129-135`).
-    let accepted = json!({
+    accepted(&request_id)
+}
+
+/// The 202 to an order or a pause: the same body in both front ends (Python
+/// `api_router.py:70-77`, #69913 `server/src/routes/fault_tolerance.rs:129-135`).
+fn accepted(request_id: &str) -> Response {
+    let body = json!({
         "message": "Request accepted; poll /v1/fault_tolerance/status for updates.",
         "request_id": request_id,
     });
-    (StatusCode::ACCEPTED, Json(accepted)).into_response()
+    (StatusCode::ACCEPTED, Json(body)).into_response()
 }
 
 /// An order a front end has answered with 202.
@@ -1027,6 +1259,115 @@ impl World {
             .unwrap()
             .set_ft("failed", id, Some(error));
     }
+
+    /// The rank's engine runs a step that touches the dead peer, if it is
+    /// healthy and in no such step yet. With no `hang` it reports
+    /// `diagnosing` at once; otherwise the step hangs that long first. True
+    /// when [`notice`] must finish the step.
+    fn meet_fault(&mut self, rank: u32, hang: Duration) -> bool {
+        let engine = self.engines.get_mut(&rank).unwrap();
+        if engine.status != Status::Healthy || engine.unreachable || engine.stuck {
+            return false;
+        }
+        if hang.is_zero() {
+            engine.fault_info = PEER_FAILURE;
+            engine.push(Status::Diagnosing);
+        } else {
+            engine.stuck = true;
+        }
+        true
+    }
+
+    /// The rank's front end knows `pause` (vllm#65200).
+    fn knows_pause(&self, rank: u32) -> bool {
+        self.front_end == FrontEnd::PythonPr65200 && !self.engines[&rank].refuses_pause
+    }
+
+    /// The checks every pause gets, whether its front end knows `pause` or
+    /// not.
+    fn check_pause(&mut self, rank: u32, id: &str) {
+        if !self.expect_pauses {
+            self.violations.push(format!(
+                "pause {id} sent to rank {rank} in a test that expects none"
+            ));
+        }
+        // One set per rank for rounds and pauses alike.
+        if !self
+            .engines
+            .get_mut(&rank)
+            .unwrap()
+            .request_ids
+            .insert(id.to_string())
+        {
+            self.violations
+                .push(format!("request id {id} reused at rank {rank}"));
+        }
+    }
+
+    /// A pause that never reached the engine: a front end without `pause`
+    /// refused it with 400 (`refused`), or something in front of the front
+    /// end answered it ([`FakeWorld::answer_next_pause_with`]). No mistake by
+    /// itself: the controller cannot tell old front ends from new ones
+    /// without trying.
+    fn pause_not_delivered(&mut self, rank: u32, id: &str, refused: bool) {
+        self.check_pause(rank, id);
+        self.pauses.push(Pause {
+            rank,
+            request_id: id.to_string(),
+            at: Instant::now(),
+            refused,
+            took: false,
+        });
+    }
+
+    /// A front end with vllm#65200 answers a pause with 202, whatever the
+    /// engine then does. vLLM's rule: only a `healthy` engine takes it, and
+    /// reports `diagnosing` at once; nothing else changes, and nothing is
+    /// recorded for the status route. Checks the pause for controller
+    /// mistakes. True when the engine then stops by itself (see
+    /// [`settle_pause`]); false when it took no pause or is stuck in a step
+    /// (see [`notice`]).
+    fn pause(&mut self, rank: u32, id: &str, params: &Value) -> bool {
+        self.check_pause(rank, id);
+        if !self.members.contains(&rank) {
+            self.violations.push(format!(
+                "pause {id} sent to rank {rank}, which is not a survivor"
+            ));
+        }
+        if !self.fault_served {
+            self.violations.push(format!(
+                "pause {id} sent to rank {rank} while no front end has reported a fault"
+            ));
+        }
+        if *params != json!({}) {
+            self.violations
+                .push(format!("pause {id} carries params {params}"));
+        }
+        let engine = &self.engines[&rank];
+        let round = engine
+            .in_flight()
+            .or(engine.pending.as_deref())
+            .map(str::to_string);
+        if let Some(round) = round {
+            self.violations.push(format!(
+                "pause {id} sent to rank {rank} while round {round} may still run there"
+            ));
+        }
+        let engine = self.engines.get_mut(&rank).unwrap();
+        let took = engine.status == Status::Healthy && !engine.ignores_pauses;
+        if took {
+            engine.push(Status::Diagnosing);
+        }
+        let settles = took && !engine.stuck;
+        self.pauses.push(Pause {
+            rank,
+            request_id: id.to_string(),
+            at: Instant::now(),
+            refused: false,
+            took,
+        });
+        settles
+    }
 }
 
 /// How an engine's part of a round starts.
@@ -1141,6 +1482,7 @@ async fn run_round(world: Shared, rank: u32, id: String, instruction: String, pa
         .all(|member| world.engines[member].status == Status::Healthy);
     if all_healthy {
         world.faulted = false;
+        world.fault_served = false;
     }
 }
 
@@ -1156,6 +1498,7 @@ pub fn settings(world: &str) -> Settings {
             wake_max_gap: ms(400),
             max_rounds: 3,
             recovery_deadline: Duration::from_secs(5),
+            pause_survivors: false,
         },
         round_timeout: None,
         retry_abort: false,
@@ -1212,12 +1555,40 @@ impl Running {
         settings: Settings,
         rounds: Arc<dyn RoundStore>,
     ) -> Self {
+        Self::start_timed(fake, ranks, settings, rounds, ms(250))
+    }
+
+    /// Like [`Running::start`], but each call to a front end may take 5 s
+    /// instead of 250 ms. For tests in which every front end keeps
+    /// answering: a slow answer on a busy machine then only delays a step.
+    /// With 250 ms it would count as lost contact, which turns pausing off
+    /// for that step and can wake a survivor that the test expects paused,
+    /// or it would hide a pause's answer from the controller. The grace of
+    /// [`settings`] (400 ms) no longer covers a call that times out, so a
+    /// front end that stopped answering would count as lost at once.
+    pub fn start_patient(
+        fake: &FakeWorld,
+        settings: Settings,
+        rounds: Arc<dyn RoundStore>,
+    ) -> Self {
+        let patient = Duration::from_secs(5);
+        Self::start_timed(fake, fake.members(), settings, rounds, patient)
+    }
+
+    fn start_timed(
+        fake: &FakeWorld,
+        ranks: impl IntoIterator<Item = u32>,
+        settings: Settings,
+        rounds: Arc<dyn RoundStore>,
+        call_timeout: Duration,
+    ) -> Self {
         let client = http_client().unwrap();
         let ranks = ranks
             .into_iter()
             .map(|rank| {
                 let url = fake.url(rank).parse().unwrap();
-                let engine = HttpEngine::new(client.clone(), &url, ms(250), ms(250)).unwrap();
+                let engine =
+                    HttpEngine::new(client.clone(), &url, call_timeout, call_timeout).unwrap();
                 let member = Rank {
                     engine: Arc::new(engine),
                     store_host: store_host(rank),
@@ -1292,14 +1663,24 @@ impl Running {
         .await;
     }
 
-    /// Dry run: waits until the controller would escalate.
-    pub async fn would_escalate(&mut self) -> String {
-        self.next_matching(|event| match event {
-            Event::WouldEscalate(reason) => Some(reason),
-            Event::RoundSent(record) => panic!("dry run sent round {}", record.request_id),
-            _ => None,
-        })
-        .await
+    /// Dry run: waits until the controller would escalate. Returns why, and
+    /// the ranks it would have paused on the way, once per pause. A round or
+    /// a pause that a dry run sends fails the test.
+    pub async fn would_escalate(&mut self) -> (String, Vec<u32>) {
+        let mut paused = Vec::new();
+        let reason = self
+            .next_matching(|event| match event {
+                Event::WouldPause(ranks) => {
+                    paused.extend(ranks);
+                    None
+                }
+                Event::WouldEscalate(reason) => Some(reason),
+                Event::RoundSent(record) => panic!("dry run sent round {}", record.request_id),
+                Event::Paused(ranks) => panic!("dry run paused ranks {ranks:?}"),
+                _ => None,
+            })
+            .await;
+        (reason, paused)
     }
 
     /// Waits for the controller to end by itself; returns what `run` did.

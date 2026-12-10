@@ -8,6 +8,10 @@
 //! see stale check-ins. Ids are therefore `<world>-e<epoch>-r<seq>-<8 hex>`:
 //! the epoch grows every time the controller starts, the sequence number
 //! every round, and the random suffix guards against a lost state directory.
+//!
+//! A pause (vllm#65200) is no round and is never recorded. Its ids have their
+//! own counter and letter, `<world>-e<epoch>-p<n>-<8 hex>`, so no id is sent
+//! twice and pauses never use up round numbers.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -64,6 +68,11 @@ pub struct RoundRecord {
 /// A request id that no other round of any controller epoch uses.
 pub fn request_id(world: &str, epoch: u64, seq: u64) -> String {
     format!("{world}-e{epoch}-r{seq}-{:08x}", rand::random::<u32>())
+}
+
+/// The request id of the `n`-th batch of pauses of a controller epoch.
+pub fn pause_id(world: &str, epoch: u64, n: u64) -> String {
+    format!("{world}-e{epoch}-p{n}-{:08x}", rand::random::<u32>())
 }
 
 /// RFC 3339 UTC timestamp with millisecond precision.
@@ -302,6 +311,16 @@ mod tests {
         let suffix = id.strip_prefix("world-a-e3-r12-").expect(&id);
         assert_eq!(suffix.len(), 8);
         assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn pause_ids_are_unlike_round_ids() {
+        let id = pause_id("world-a", 3, 7);
+        let suffix = id.strip_prefix("world-a-e3-p7-").expect(&id);
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        // The letter keeps a pause id apart from any round's.
+        assert!(request_id("world-a", 3, 7).starts_with("world-a-e3-r7-"));
     }
 
     #[test]
