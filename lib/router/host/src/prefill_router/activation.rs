@@ -176,6 +176,7 @@ impl PrefillRouter {
             target_tx: None,
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: None,
+            plugins: None,
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
@@ -213,6 +214,84 @@ impl PrefillRouter {
         parent_token: tokio_util::sync::CancellationToken,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     ) -> Arc<Self> {
+        Self::new_inner(
+            activation_rx,
+            provider,
+            decode_router_mode,
+            decode_supports_prefill_cancellation,
+            kv_cache_block_size,
+            kv_router_config,
+            selection_policy,
+            None,
+            prefill_load_estimator,
+            session_affinity_ttl_secs,
+            session_affinity_mode,
+            model_name,
+            namespace,
+            load_thresholds,
+            parent_token,
+            task_guard,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_plugins(
+        activation_rx: Option<oneshot::Receiver<Endpoint>>,
+        provider: Arc<dyn PrefillEndpointProvider>,
+        decode_router_mode: RouterMode,
+        decode_supports_prefill_cancellation: bool,
+        kv_cache_block_size: u32,
+        kv_router_config: Option<KvRouterConfig>,
+        plugins: crate::plugins::RouterPluginBuilder,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        session_affinity_ttl_secs: Option<u64>,
+        session_affinity_mode: SessionAffinityMode,
+        model_name: String,
+        namespace: String,
+        load_thresholds: LoadThresholdHandle,
+        parent_token: tokio_util::sync::CancellationToken,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    ) -> Arc<Self> {
+        let selection_policy = plugins.selection_policy();
+        Self::new_inner(
+            activation_rx,
+            provider,
+            decode_router_mode,
+            decode_supports_prefill_cancellation,
+            kv_cache_block_size,
+            kv_router_config,
+            selection_policy,
+            Some(plugins),
+            prefill_load_estimator,
+            session_affinity_ttl_secs,
+            session_affinity_mode,
+            model_name,
+            namespace,
+            load_thresholds,
+            parent_token,
+            task_guard,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn new_inner(
+        activation_rx: Option<oneshot::Receiver<Endpoint>>,
+        provider: Arc<dyn PrefillEndpointProvider>,
+        decode_router_mode: RouterMode,
+        decode_supports_prefill_cancellation: bool,
+        kv_cache_block_size: u32,
+        kv_router_config: Option<KvRouterConfig>,
+        selection_policy: SelectionPolicySource,
+        plugins: Option<crate::plugins::RouterPluginBuilder>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        session_affinity_ttl_secs: Option<u64>,
+        session_affinity_mode: SessionAffinityMode,
+        model_name: String,
+        namespace: String,
+        load_thresholds: LoadThresholdHandle,
+        parent_token: tokio_util::sync::CancellationToken,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    ) -> Arc<Self> {
         let cancel_token = parent_token.child_token();
         let (target_tx, target_rx) = watch::channel(None);
         let conditional_disagg_policy = make_conditional_disagg_policy(
@@ -236,6 +315,7 @@ impl PrefillRouter {
             target_tx: Some(target_tx),
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: Some(selection_policy),
+            plugins,
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
@@ -374,6 +454,11 @@ impl PrefillRouter {
         );
 
         let router = if prefill_router_mode.is_kv_routing() {
+            if let (Some(plugins), Some(config)) =
+                (&context.plugins, routing.kv_router_config.as_ref())
+            {
+                plugins.validate_config(config)?;
+            }
             // Create KV chooser using the endpoint (this is a prefill router)
             let kv_chooser = context
                 .provider
@@ -391,6 +476,9 @@ impl PrefillRouter {
                     cancellation_token: load_context.cancellation_token(),
                 })
                 .await?;
+            if let Some(plugins) = &context.plugins {
+                plugins.install(&kv_chooser)?;
+            }
 
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
@@ -535,6 +623,7 @@ impl PrefillRouter {
                     .selection_policy
                     .clone()
                     .expect("enabled prefill router has a selection policy"),
+                plugins: router_ref.plugins.clone(),
                 prefill_load_estimator: router_ref.prefill_load_estimator.clone(),
                 session_affinity_ttl: router_ref.session_affinity_ttl,
                 session_affinity_mode: router_ref.session_affinity_mode,

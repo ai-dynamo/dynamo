@@ -521,6 +521,10 @@ where
         installed
     }
 
+    pub fn has_request_classifier(&self) -> bool {
+        self.request_classifier.get().is_some()
+    }
+
     /// Start the installed classifier's lifecycle for `request_id`; `None` when no
     /// classifier is installed.
     pub fn begin_request_lifecycle(

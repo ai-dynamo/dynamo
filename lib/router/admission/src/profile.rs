@@ -206,6 +206,18 @@ impl PolicyProfile {
         &self.classes[self.default_class_index]
     }
 
+    pub fn without_queueing(mut self) -> Self {
+        for class in &mut self.classes {
+            class.busy_thresholds = BusyThresholds::default();
+            class.request_queue_limit_per_worker = None;
+            class.raw_isl_token_queue_limit_per_worker = None;
+            class.cached_token_queue_limit_per_worker = None;
+            class.slo_ttft_ms = None;
+            class.controlled_delay = false;
+        }
+        self
+    }
+
     /// Resolves a requested class name to its queue. An omitted name selects the default
     /// class; a name that matches no configured class is an error.
     pub fn resolve_class_index(
@@ -246,6 +258,34 @@ mod tests {
             raw_isl_token_queue_limit_per_worker: None,
             cached_token_queue_limit_per_worker: None,
         }
+    }
+
+    #[test]
+    fn without_queueing_preserves_class_names_and_clears_thresholds() {
+        let mut interactive = class("interactive");
+        interactive.busy_thresholds = BusyThresholds::default()
+            .with_prefill_busy_threshold_frac(Some(0.5))
+            .with_decode_busy_threshold_frac(Some(0.8));
+        interactive.request_queue_limit_per_worker = Some(4);
+        interactive.slo_ttft_ms = std::num::NonZeroU32::new(500);
+        interactive.controlled_delay = true;
+
+        let batch = class("batch");
+        let profile =
+            PolicyProfile::from_classes(vec![interactive, batch], Some("interactive")).unwrap();
+        let passthrough = profile.without_queueing();
+
+        assert_eq!(passthrough.resolve_class_index(Some("interactive")), Ok(0));
+        assert_eq!(passthrough.resolve_class_index(Some("batch")), Ok(1));
+        assert!(
+            passthrough
+                .classes()
+                .iter()
+                .all(|class| !class.queueing_enabled()
+                    && class.request_queue_limit_per_worker.is_none()
+                    && class.slo_ttft_ms.is_none()
+                    && !class.controlled_delay)
+        );
     }
 
     #[test]

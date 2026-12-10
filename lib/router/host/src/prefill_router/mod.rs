@@ -36,7 +36,10 @@ use dynamo_frontend_protocols::response_merge::{
 };
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    request_state::tracker::RequestPhase,
+    request_state::{
+        migration::{RequestLifecycleHandoff, owned_abort_error},
+        tracker::RequestPhase,
+    },
     worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
         preprocessor::{BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, TraceLink},
@@ -278,6 +281,7 @@ pub struct PrefillRouter {
     /// installed after the frontend constructs its one decode `RoutingHost`.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
+    plugins: Option<crate::plugins::RouterPluginBuilder>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
     cancel_token: CancellationToken,
@@ -322,6 +326,7 @@ struct PrefillBuildContext {
     /// Fallback mode for the prefill hop when the prefill card advertises none.
     decode_router_mode: RouterMode,
     selection_policy: SelectionPolicySource,
+    plugins: Option<crate::plugins::RouterPluginBuilder>,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     session_affinity_ttl: Option<std::time::Duration>,
     session_affinity_mode: SessionAffinityMode,
@@ -757,6 +762,8 @@ struct RemotePrefill {
     outcome: PrefillOutcome,
     topology_constraints: Option<RoutingConstraints>,
     completion: Option<PrefillTask>,
+    request_lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    backend_priority: Option<i32>,
 }
 
 impl PrefillRouter {
@@ -812,6 +819,8 @@ impl PrefillRouter {
             outcome,
             topology_constraints,
             completion,
+            request_lifecycle,
+            backend_priority,
         } = async {
             let dispatched = self
                 .dispatch_prefill(prefill_context, &binding, handoff, engine_ctx.clone())
@@ -824,6 +833,20 @@ impl PrefillRouter {
 
         let outcome = match outcome {
             PrefillOutcome::Terminal { output } => {
+                if let Some(mut lifecycle) = request_lifecycle {
+                    lifecycle.responding();
+                    if let Some(data) = output.data.as_ref() {
+                        lifecycle.observe_output_tokens(data.token_ids.len());
+                        if let Some(total_tokens) = data
+                            .completion_usage
+                            .as_ref()
+                            .map(|usage| usage.total_tokens as usize)
+                        {
+                            lifecycle.observe_context_tokens(total_tokens);
+                        }
+                    }
+                    lifecycle.complete();
+                }
                 let output = strip_terminal_disaggregated_params(*output);
                 return Ok(ResponseStream::new(
                     Box::pin(stream::once(async move { output })),
@@ -847,6 +870,12 @@ impl PrefillRouter {
             let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
         let mut decode_req = into_decode_request(req, outcome);
+        if let Some(lifecycle) = request_lifecycle {
+            decode_req.request_lifecycle = Some(RequestLifecycleHandoff::new(lifecycle));
+        }
+        if let Some(priority) = backend_priority {
+            decode_req.routing_mut().priority = Some(priority);
+        }
         if let Some(topology_constraints) = topology_constraints {
             merge_decode_topology_constraints(&mut decode_req, topology_constraints);
         }
@@ -930,52 +959,77 @@ impl PrefillRouter {
             metadata: prepared,
             stream,
             booking,
+            mut request_lifecycle,
+            backend_priority,
         } = dispatch;
         if let (Some(state), Some(booking)) = (request.migration_state.as_ref(), booking) {
             state.store_prefill_release(Box::new(booking));
         }
         let tracker = request.tracker.clone();
-        let (outcome, completion) = if let Some(bootstrap_info) = prepared.bootstrap_info {
-            let completion = self.spawn_prefill_task(stream, tracker, prefill_phase_barrier);
-            (
-                PrefillOutcome::Bootstrap {
-                    bootstrap_info,
-                    worker_id: prepared.worker_id,
-                    prefill_dp_rank: prepared.prefill_dp_rank,
-                },
-                Some(completion),
-            )
-        } else {
-            drop(prefill_phase_barrier);
-            match Self::consume_prefill_stream(stream, tracker, self.task_guard.clone()).await? {
-                PrefillCompletion::Handoff {
-                    result,
-                    worker_link,
-                    completion,
-                } => {
-                    let outcome = match extract_bootstrap_info(&result.disaggregated_params) {
-                        Some(bootstrap_info) => PrefillOutcome::Bootstrap {
-                            bootstrap_info,
-                            worker_id: prepared.worker_id,
-                            prefill_dp_rank: prepared.prefill_dp_rank,
-                        },
-                        None => PrefillOutcome::Completed {
-                            result,
-                            worker_id: prepared.worker_id,
-                            worker_link,
-                        },
+        let (outcome, completion) =
+            if let Some(bootstrap_info) = prepared.bootstrap_info {
+                let completion = self.spawn_prefill_task(stream, tracker, prefill_phase_barrier);
+                (
+                    PrefillOutcome::Bootstrap {
+                        bootstrap_info,
+                        worker_id: prepared.worker_id,
+                        prefill_dp_rank: prepared.prefill_dp_rank,
+                    },
+                    Some(completion),
+                )
+            } else {
+                drop(prefill_phase_barrier);
+                let consumed =
+                    match Self::consume_prefill_stream(stream, tracker, self.task_guard.clone())
+                        .await
+                    {
+                        Ok(consumed) => consumed,
+                        Err(error) => {
+                            if let Some(mut lifecycle) = request_lifecycle.take() {
+                                if crate::migration::is_migratable(&error)
+                                    && crate::lora_routing::allows_replay(request)
+                                    && let Some(state) = request.migration_state.as_ref()
+                                {
+                                    lifecycle.prepare_retry();
+                                    state.store_request_lifecycle(lifecycle);
+                                } else {
+                                    lifecycle.abort(Some(owned_abort_error(&error)));
+                                }
+                            }
+                            return Err(error.into());
+                        }
                     };
-                    (outcome, completion)
+                match consumed {
+                    PrefillCompletion::Handoff {
+                        result,
+                        worker_link,
+                        completion,
+                    } => {
+                        let outcome = match extract_bootstrap_info(&result.disaggregated_params) {
+                            Some(bootstrap_info) => PrefillOutcome::Bootstrap {
+                                bootstrap_info,
+                                worker_id: prepared.worker_id,
+                                prefill_dp_rank: prepared.prefill_dp_rank,
+                            },
+                            None => PrefillOutcome::Completed {
+                                result,
+                                worker_id: prepared.worker_id,
+                                worker_link,
+                            },
+                        };
+                        (outcome, completion)
+                    }
+                    PrefillCompletion::Terminal { output } => {
+                        (PrefillOutcome::Terminal { output }, None)
+                    }
                 }
-                PrefillCompletion::Terminal { output } => {
-                    (PrefillOutcome::Terminal { output }, None)
-                }
-            }
-        };
+            };
         Ok(RemotePrefill {
             outcome,
             topology_constraints: prepared.topology_constraints,
             completion,
+            request_lifecycle,
+            backend_priority,
         })
     }
 }
@@ -1010,6 +1064,7 @@ pub(crate) use tests::epd::reject_stale_media_plan;
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod classifier;
     pub(super) mod epd;
 
     use super::*;

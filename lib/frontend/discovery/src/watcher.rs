@@ -702,34 +702,67 @@ impl ModelWatcher {
             // Create the KV router whenever any routed pipeline will be built.
             // Python chat factories receive a Rust-routed engine, so they also
             // need the shared chooser in KV mode.
+            let is_decode_set =
+                effective_worker_type(card.worker_type, card.model_type) == WorkerType::Decode;
             let kv_chooser =
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
-                    let mut chooser = self
-                        .manager
-                        .kv_chooser_for_with_plugins_and_client(
-                            load_context
-                                .as_ref()
-                                .expect("routing load context must exist")
-                                .client()
-                                .clone(),
-                            card.kv_cache_block_size,
-                            &self.plugins,
-                            Some(router_config.kv_router_config.clone()),
-                            self.prefill_load_estimator.clone(),
-                            card.worker_type,
-                            WORKER_TYPE_DECODE, // This is the decode router
-                            Some(card.display_name.clone()),
-                            card.runtime_config.enable_eagle,
-                            load_context
-                                .as_ref()
-                                .expect("routing load context must exist")
-                                .scheduler_load_sender(),
-                            load_context
-                                .as_ref()
-                                .expect("routing load context must exist")
-                                .cancellation_token(),
-                        )
-                        .await?;
+                    let mut chooser = if is_decode_set {
+                        self.plugins
+                            .validate_config(&router_config.kv_router_config)?;
+                        let mut decode_kv_config = router_config.kv_router_config.clone();
+                        decode_kv_config.disable_queueing = true;
+                        self.manager
+                            .kv_chooser_for_with_policy_and_client(
+                                load_context
+                                    .as_ref()
+                                    .expect("routing load context must exist")
+                                    .client()
+                                    .clone(),
+                                card.kv_cache_block_size,
+                                self.plugins.selection_policy(),
+                                Some(decode_kv_config),
+                                self.prefill_load_estimator.clone(),
+                                card.worker_type,
+                                WORKER_TYPE_DECODE, // This is the decode router
+                                Some(card.display_name.clone()),
+                                card.runtime_config.enable_eagle,
+                                load_context
+                                    .as_ref()
+                                    .expect("routing load context must exist")
+                                    .scheduler_load_sender(),
+                                load_context
+                                    .as_ref()
+                                    .expect("routing load context must exist")
+                                    .cancellation_token(),
+                            )
+                            .await?
+                    } else {
+                        self.manager
+                            .kv_chooser_for_with_plugins_and_client(
+                                load_context
+                                    .as_ref()
+                                    .expect("routing load context must exist")
+                                    .client()
+                                    .clone(),
+                                card.kv_cache_block_size,
+                                &self.plugins,
+                                Some(router_config.kv_router_config.clone()),
+                                self.prefill_load_estimator.clone(),
+                                card.worker_type,
+                                WORKER_TYPE_DECODE, // This is the decode router
+                                Some(card.display_name.clone()),
+                                card.runtime_config.enable_eagle,
+                                load_context
+                                    .as_ref()
+                                    .expect("routing load context must exist")
+                                    .scheduler_load_sender(),
+                                load_context
+                                    .as_ref()
+                                    .expect("routing load context must exist")
+                                    .cancellation_token(),
+                            )
+                            .await?
+                    };
                     Arc::get_mut(&mut chooser)
                         .expect("new KV chooser must have one owner")
                         .set_teardown_task_guard(allocator_trim.clone());
@@ -742,15 +775,13 @@ impl ModelWatcher {
             // P/D rendezvous. Aggregated and Encode endpoints are independent
             // serving leaves and must not claim or perturb that pairing.
             let model_name = card.name().to_string();
-            let prefill_chooser = if needs_preprocessed_routing
-                && effective_worker_type(card.worker_type, card.model_type) == WorkerType::Decode
-            {
+            let prefill_chooser = if needs_preprocessed_routing && is_decode_set {
                 let mut prefill_config = router_config.kv_router_config.clone();
                 prefill_config.router_track_active_blocks = false;
 
                 // Fallback only: a prefill worker that declares its own
                 // `router_config` overrides this at activation time.
-                Some(PrefillRouter::new_with_selection_policy(
+                Some(PrefillRouter::new_with_plugins(
                     None,
                     self.manager.clone(),
                     router_config.router_mode,
@@ -758,7 +789,7 @@ impl ModelWatcher {
                         .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
                     card.kv_cache_block_size,
                     Some(prefill_config),
-                    self.plugins.selection_policy(),
+                    self.plugins.clone(),
                     self.prefill_load_estimator.clone(),
                     router_config.session_affinity_ttl_secs,
                     router_config.session_affinity_mode,

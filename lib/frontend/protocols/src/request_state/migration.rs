@@ -34,6 +34,26 @@ pub trait PrefillBookingRelease: std::fmt::Debug + Send + Sync {
     fn release(&self) -> futures::future::BoxFuture<'_, ()>;
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RequestLifecycleHandoff {
+    inner: Arc<Mutex<Option<Box<RequestLifecycle>>>>,
+}
+
+impl RequestLifecycleHandoff {
+    pub fn new(lifecycle: Box<RequestLifecycle>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(lifecycle))),
+        }
+    }
+
+    pub fn take(&self) -> Option<Box<RequestLifecycle>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// Frontend-local state shared by every attempt from one migration manager.
 /// The selected router records a failed worker before the error is exposed;
 /// later attempts use the accumulated set as an attempt-local exclusion.

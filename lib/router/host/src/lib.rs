@@ -1219,6 +1219,10 @@ impl KvRouter {
         })
     }
 
+    pub(crate) fn has_request_classifier(&self) -> bool {
+        self.selection.scheduler().has_request_classifier()
+    }
+
     pub(crate) fn begin_request_lifecycle(
         &self,
         request_id: &str,

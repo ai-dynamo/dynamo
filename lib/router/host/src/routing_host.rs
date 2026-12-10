@@ -81,6 +81,8 @@ pub(crate) struct PrefillDispatch<M> {
     /// Early release for the prefill's scheduler booking, held by `stream`
     /// until prefill finishes. `None` when the routing policy books nothing.
     pub(crate) booking: Option<RequestAttemptRelease>,
+    pub(crate) request_lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    pub(crate) backend_priority: Option<i32>,
 }
 
 pub(crate) fn is_cancelled(error: &Error) -> bool {
@@ -706,6 +708,8 @@ impl RoutingHost {
                     metadata,
                     stream,
                     booking: None,
+                    request_lifecycle: None,
+                    backend_priority: None,
                 })
             }
         }

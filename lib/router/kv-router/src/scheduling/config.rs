@@ -552,6 +552,9 @@ pub struct KvRouterConfig {
     /// Optional startup-only YAML configuration for policy-class queues and custom worker selection.
     pub router_policy_config: Option<String>,
 
+    #[serde(skip)]
+    pub disable_queueing: bool,
+
     /// Optional prefill worker-selection instance override.
     ///
     /// This process-local value is not serialized into worker model cards.
@@ -681,6 +684,7 @@ impl Default for KvRouterConfig {
             router_approximate_cache_policy: ApproximateCachePolicyKind::default(),
             router_queue_threshold: None,
             router_policy_config: None,
+            disable_queueing: false,
             router_prefill_policy: None,
             router_decode_policy: None,
             policy_model_name: None,
@@ -746,6 +750,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             router_approximate_cache_policy: ApproximateCachePolicyKind::default(),
             router_queue_threshold: compat.router_queue_threshold,
             router_policy_config: compat.router_policy_config,
+            disable_queueing: false,
             router_prefill_policy: None,
             router_decode_policy: None,
             policy_model_name: None,
@@ -902,17 +907,22 @@ impl KvRouterConfig {
         model_name: Option<&str>,
     ) -> Result<super::policy_config::PolicyProfile, super::policy_config::RouterPolicyConfigError>
     {
-        let Some(policy_config) = self.loaded_policy_config()? else {
-            return Ok(super::policy_config::PolicyProfile::synthetic(
+        let profile = match self.loaded_policy_config()? {
+            None => super::policy_config::PolicyProfile::synthetic(
                 self.router_queue_threshold,
                 self.router_queue_policy,
-            ));
+            ),
+            Some(policy_config) => policy_config.resolve_profile(
+                model_name,
+                self.router_queue_threshold,
+                self.router_queue_policy,
+            ),
         };
-        Ok(policy_config.resolve_profile(
-            model_name,
-            self.router_queue_threshold,
-            self.router_queue_policy,
-        ))
+        Ok(if self.disable_queueing {
+            profile.without_queueing()
+        } else {
+            profile
+        })
     }
 
     /// Return the custom worker-selection configuration from `router_policy_config`, if any.
@@ -1156,6 +1166,9 @@ impl KvRouterConfig {
         const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
         const PREFILL_LOAD_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+        if self.disable_queueing {
+            return DEFAULT_RECHECK_INTERVAL;
+        }
         // `validate` parses router_policy_config at startup. Preserve the old
         // conservative behavior if this helper is called before validation, but do
         // not treat a worker-selection-only document as a queue policy profile.
@@ -2608,5 +2621,19 @@ models:
         };
         // With a threshold set, queueing is enabled
         assert!(with_threshold.queueing_enabled(None).unwrap());
+    }
+
+    #[test]
+    fn disable_queueing_clears_thresholds_and_preserves_classes() {
+        let with_threshold = KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            disable_queueing: true,
+            ..Default::default()
+        };
+        assert!(!with_threshold.queueing_enabled(None).unwrap());
+        assert_eq!(
+            with_threshold.router_queue_recheck_interval(),
+            Duration::from_secs(60)
+        );
     }
 }
