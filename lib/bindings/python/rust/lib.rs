@@ -465,6 +465,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TransportType>()?;
     m.add_class::<AsyncResponseStream>()?;
     m.add_class::<PyAsyncRequestStream>()?;
+    m.add_class::<RuntimeConfigWatch>()?;
     m.add_class::<llm::entrypoint::EntrypointArgs>()?;
     m.add_class::<llm::frontend_routes::PyFrontendRoute>()?;
     m.add_class::<llm::frontend_routes::PyFrontendResponse>()?;
@@ -2371,6 +2372,18 @@ impl Client {
         })
     }
 
+    /// Watch the runtime config of each instance of this endpoint: an async
+    /// iterator of `{instance_id: ModelRuntimeConfig}` maps, one per change.
+    fn watch_runtime_configs(&self) -> RuntimeConfigWatch {
+        RuntimeConfigWatch {
+            state: Arc::new(RuntimeConfigWatchState {
+                endpoint: self.endpoint.clone(),
+                lifecycle: self.endpoint.drt().primary_token().child_token(),
+                watch: tokio::sync::OnceCell::new(),
+            }),
+        }
+    }
+
     /// Issue a request to the endpoint using the default routing strategy.
     #[pyo3(signature = (request, annotated=DEFAULT_ANNOTATED_SETTING, context=None))]
     fn generate<'p>(
@@ -2739,6 +2752,78 @@ impl PyAsyncRequestStream {
                 Some(pyobj) => Ok(pyobj),
                 None => Err(PyStopAsyncIteration::new_err("Request stream exhausted")),
             }
+        })
+    }
+}
+
+/// The async iterator `Client.watch_runtime_configs()` returns. It reads
+/// `runtime_config_watch`, the watch the router reads, and yields its map each
+/// time the map changes. The watch starts on the first `__anext__` and stops
+/// when the runtime shuts down, or once this object and every pending
+/// `__anext__` are gone.
+#[pyclass]
+pub(crate) struct RuntimeConfigWatch {
+    state: Arc<RuntimeConfigWatchState>,
+}
+
+struct RuntimeConfigWatchState {
+    endpoint: rs::component::Endpoint,
+    /// Bounds the watch's background tasks; cancelled on drop.
+    lifecycle: rs::CancellationToken,
+    watch: tokio::sync::OnceCell<Mutex<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>,
+}
+
+impl Drop for RuntimeConfigWatchState {
+    fn drop(&mut self) {
+        self.lifecycle.cancel();
+    }
+}
+
+#[pymethods]
+impl RuntimeConfigWatch {
+    /// Required by the `AsyncIterator` protocol.
+    #[pyo3(name = "__aiter__")]
+    fn aiter(slf: PyRef<Self>, py: Python) -> PyResult<Py<PyAny>> {
+        slf.into_py_any(py)
+    }
+
+    /// Required by the `AsyncIterator` protocol. Resolves to the next map once
+    /// it differs from the last one returned, or raises `StopAsyncIteration`
+    /// when the watch has stopped.
+    #[pyo3(name = "__anext__")]
+    fn next<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let state = self.state.clone();
+        crate::future_into_py(py, async move {
+            let watch = state
+                .watch
+                .get_or_try_init(|| async {
+                    dynamo_state_sync::runtime_configs::runtime_config_watch(
+                        &state.endpoint,
+                        state.lifecycle.clone(),
+                    )
+                    .await
+                    .map(Mutex::new)
+                })
+                .await
+                .map_err(to_pyerr)?;
+            let mut watch = watch.lock().await;
+            if watch.changed().await.is_err() {
+                return Err(PyStopAsyncIteration::new_err(
+                    "Runtime config watch stopped",
+                ));
+            }
+            Ok(watch
+                .borrow_and_update()
+                .iter()
+                .map(|(instance_id, config)| {
+                    (
+                        *instance_id,
+                        ModelRuntimeConfig {
+                            inner: config.clone(),
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>())
         })
     }
 }

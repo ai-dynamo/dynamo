@@ -330,6 +330,15 @@ class PyAsyncRequestStream:
     def __aiter__(self) -> "PyAsyncRequestStream": ...
     async def __anext__(self) -> JsonLike: ...
 
+class RuntimeConfigWatch:
+    """
+    The async iterator ``Client.watch_runtime_configs()`` returns. Each item
+    maps instance ID to ``ModelRuntimeConfig``; see that method.
+    """
+
+    def __aiter__(self) -> "RuntimeConfigWatch": ...
+    async def __anext__(self) -> Dict[int, "ModelRuntimeConfig"]: ...
+
 class TransportType:
     """
     A read-only view of an instance's transport, wrapping the runtime
@@ -425,6 +434,32 @@ class Client:
         """
         Wait until at least min_count instances have MDC runtime_data containing the
         given string value, and return their sorted instance IDs.
+        """
+        ...
+
+    def watch_runtime_configs(self) -> RuntimeConfigWatch:
+        """
+        Watch the runtime config of each instance of this endpoint.
+
+        Returns an async iterator. Each item is a dict from instance ID to the
+        ``ModelRuntimeConfig`` that instance registered with its model. It
+        holds every instance that is available on the endpoint and has
+        registered a base model; LoRA adapter registrations are left out. This
+        is the same set the router reads. A new item comes after the dict
+        changes: an instance joins or leaves, or its config changes, for
+        example its taints. Changes close together can arrive as one item.
+
+        Instances that are already running arrive in the first items, possibly
+        over several of them. While no instance has registered, no item comes.
+        Each config is a copy: changing it does not change what the instance
+        published.
+
+        The watch stops when the runtime shuts down, or once the iterator is
+        deleted and no ``anext`` call on it is pending::
+
+            async for configs in client.watch_runtime_configs():
+                for instance_id, config in configs.items():
+                    address = config.get_engine_specific("side_channel")
         """
         ...
 
@@ -1095,7 +1130,11 @@ class ModelRuntimeConfig:
         ...
 
     def get_engine_specific(self, key: str) -> Any | None:
-        """Get an engine-specific runtime configuration value"""
+        """
+        Get an engine-specific runtime configuration value: the JSON value
+        stored under ``key`` as a Python object (str, int, float, bool, list,
+        dict or None), or None when the key is not set.
+        """
         ...
 
     def set_structural_tag(self, structural_tag: dict[str, Any] | None) -> None:
