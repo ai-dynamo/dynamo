@@ -24,7 +24,7 @@ Before authoring a DGDR, make sure you have:
 - A Kubernetes cluster with the **Dynamo Platform installed**, including the operator and profiler. See the [Installation Guide](../installation/install-dynamo.md).
 - `kubectl` access to that cluster and a target namespace.
 - GPU nodes the operator can discover (via DCGM or node labels). The operator auto-detects SKU, VRAM, and GPU count; you can override any of these (see [Step 4](#set-hardware-and-handle-large-or-multinode-models)).
-- A **HuggingFace token secret** named `hf-token-secret` in the namespace for gated or rate-limited models — both the profiling job and the deployed pods use it.
+- The [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) in the Request namespace. The profiling Job requires `hf-token-secret` with key `HF_TOKEN`. An empty value is sufficient for public models that are accessible anonymously.
 - New to Dynamo on Kubernetes? Run one model end to end with the [Kubernetes Quickstart](../getting-started/quickstart.mdx) first.
 
 For SLA-driven autoscaling, also install [Prometheus](../installation/install-dynamo.md#kube-prometheus-stack) before creating the DGDR (see [Step 6](#enable-the-planner-for-runtime-autoscaling)).
@@ -193,13 +193,8 @@ The operator mounts the PVC read-only into the profiling job and passes it throu
 
 **Setup:** create a `ReadWriteMany` PVC ([Installation Guide — Shared Storage](../installation/install-dynamo.md#shared-storage-for-model-caching)), run a one-time download Job to populate it, then reference it here. See the [Model Storage Overview](../installation/model-storage/overview.md) to choose a storage backend.
 
-For gated models, create the token secret the profiler and pods read automatically:
-
-```bash
-kubectl create secret generic hf-token-secret \
-  --from-literal=HF_TOKEN=<your-token> \
-  -n <namespace>
-```
+For gated models, create the [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials)
+that the profiler and generated deployment read.
 
 </Step>
 

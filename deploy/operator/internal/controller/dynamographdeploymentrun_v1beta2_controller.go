@@ -19,6 +19,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/aisimulate"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dgdrrunpublisher"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/runtimeversion"
@@ -58,6 +59,7 @@ const (
 	dgdrRunDynamoVersionKey        = "dynamo-version"
 	dgdrRunSnapshotPathKey         = "snapshot-path"
 	dgdrRunImagePullSecretsKey     = "image-pull-secrets.json"
+	dgdrRunDefaultHFTokenKey       = "default-hf-token"
 	dgdrRunInputMountPath          = "/etc/aisimulate"
 	dgdrRunInputPath               = dgdrRunInputMountPath + "/" + dgdrRunInputKey
 	dgdrRunSnapshotPath            = "/var/run/aisimulate/output"
@@ -925,6 +927,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileInput(
 	execution := dgdrRunExecution{
 		SnapshotPath:        dgdrRunSnapshotPath,
 		PlannerImage:        r.PlannerImage,
+		DefaultHFToken:      true,
 		PlannerPullPolicy:   corev1.PullIfNotPresent,
 		PublisherImage:      r.OperatorImage,
 		PublisherPullPolicy: r.OperatorImagePullPolicy,
@@ -979,6 +982,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) reconcileInput(
 			dgdrRunDynamoVersionKey:       execution.DynamoVersion,
 			dgdrRunSnapshotPathKey:        execution.SnapshotPath,
 			dgdrRunImagePullSecretsKey:    string(pullSecrets),
+			dgdrRunDefaultHFTokenKey:      strconv.FormatBool(execution.DefaultHFToken),
 		},
 	}
 	desired := configMap
@@ -1089,6 +1093,7 @@ type dgdrRunExecution struct {
 	DynamoVersion       string
 	ImagePullSecrets    []corev1.LocalObjectReference
 	Input               *runtime.RawExtension
+	DefaultHFToken      bool
 }
 
 func dgdrRunDynamoVersion(plannerImage, dynamoVersion string) (string, error) {
@@ -1152,6 +1157,7 @@ func dgdrRunExecutionFromConfigMap(configMap *corev1.ConfigMap) (dgdrRunExecutio
 		PublisherPullPolicy: corev1.PullPolicy(configMap.Data[dgdrRunPublisherPullPolicyKey]),
 		DynamoVersion:       configMap.Data[dgdrRunDynamoVersionKey],
 		SnapshotPath:        configMap.Data[dgdrRunSnapshotPathKey],
+		DefaultHFToken:      configMap.Data[dgdrRunDefaultHFTokenKey] == "true",
 	}
 	for key, value := range map[string]string{
 		dgdrRunPlannerImageKey:        execution.PlannerImage,
@@ -1261,7 +1267,7 @@ func validateDGDRRunPlannerContainer(
 		!apiequality.Semantic.DeepEqual(planner.Args, dgdrRunSweeperArgs(execution.SnapshotPath)) {
 		return errors.New("planner command or arguments differ")
 	}
-	if len(planner.Env) != 0 || len(planner.EnvFrom) != 0 {
+	if !apiequality.Semantic.DeepEqual(planner.Env, execution.sweeperEnv()) || len(planner.EnvFrom) != 0 {
 		return errors.New("planner environment differs")
 	}
 	if planner.Lifecycle != nil {
@@ -1509,6 +1515,7 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) buildJob(
 							ImagePullPolicy: execution.PlannerPullPolicy,
 							Command:         dgdrRunSweeperCommand(),
 							Args:            dgdrRunSweeperArgs(execution.SnapshotPath),
+							Env:             execution.sweeperEnv(),
 							SecurityContext: sweeperSecurityContext,
 							VolumeMounts:    dgdrRunSweeperVolumeMounts(run, execution.SnapshotPath),
 						},
@@ -1529,6 +1536,14 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) buildJob(
 		},
 	}
 	return job
+}
+
+// sweeperEnv preserves the environment of executions frozen before the default token was added.
+func (execution dgdrRunExecution) sweeperEnv() []corev1.EnvVar {
+	if !execution.DefaultHFToken {
+		return nil
+	}
+	return []corev1.EnvVar{common.HuggingFaceTokenEnv()}
 }
 
 func dgdrRunSweeperCommand() []string {

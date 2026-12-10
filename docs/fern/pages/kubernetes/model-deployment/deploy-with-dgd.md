@@ -70,7 +70,7 @@ export NAMESPACE=your-namespace
 export HF_TOKEN=hf_xxxxxxxx                 # your HuggingFace token
 ```
 
-Gated or rate-limited models need the token as a Secret in your namespace. Create it once from `$HF_TOKEN`:
+For gated or rate-limited models, create the [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) in your namespace. If you have the token in `$HF_TOKEN`, use the following command.
 
 ```bash
 kubectl create secret generic hf-token-secret \

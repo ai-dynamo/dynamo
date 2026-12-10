@@ -40,6 +40,23 @@ Helm also supplies the matching operator image for the Run publisher. With a cus
 command, set `--operator-image` before preparing new Run executions. Omitting it does not prevent
 manager startup; see [v1beta2 availability](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#v1beta2-availability).
 
+## Authenticate to Hugging Face
+
+For a gated model or to authenticate dataset downloads, create the
+[Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials)
+in the Request namespace before you start the search.
+
+New Run Jobs read `hf-token-secret` key `HF_TOKEN` as an optional environment variable
+in the AISimulate container. If the Secret or key is missing, AISimulate can make
+anonymous requests. The publisher has its own Kubernetes credentials.
+
+When a generated Candidate's container template uses `hf-token-secret`, Dynamo
+renders that same optional `HF_TOKEN` key reference in the Candidate DGD. If a
+container needs other keys from the Secret, give those keys their own references
+in a [DGD override](#customize-the-candidate-dgd). Before creating a DGD in
+another namespace, provision its credential there as well. Existing Run Jobs
+and published Candidates keep their original configuration.
+
 ## Create a Search
 
 The following Request pins the hardware topology, so admission does not need cluster discovery:
