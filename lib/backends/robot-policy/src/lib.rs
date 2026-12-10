@@ -46,9 +46,6 @@ const UNBUDGETED_PREDICT_TIMEOUT: Duration = Duration::from_secs(30);
 /// connection when the ping is not answered within the timeout.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
-// Sized for 1-16 MiB camera observation frames without stalling on default 64 KiB HTTP/2 windows.
-const HTTP2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
-const HTTP2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
 const MAX_PENDING_PER_SESSION: usize = 4;
 /// WebSocket close code 1012, Service Restart.
 const REPLICA_STOPPED: u16 = 1012;
@@ -112,9 +109,6 @@ impl PolicyReplica {
         // the shared transport, which rejects a loopback socket connected to itself.
         let channel = lazy_channel(endpoint, |endpoint| {
             endpoint
-                .tcp_nodelay(true)
-                .initial_stream_window_size(Some(HTTP2_STREAM_WINDOW))
-                .initial_connection_window_size(Some(HTTP2_CONN_WINDOW))
                 .connect_timeout(PROBE_TIMEOUT)
                 // A host that vanishes sends no FIN or RST. Fail its calls in flight and
                 // reconnect, instead of waiting for TCP to give up on the connection.
