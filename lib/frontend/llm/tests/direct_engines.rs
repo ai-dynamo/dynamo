@@ -694,39 +694,16 @@ async fn watch_hosted_policies(
     urls: &[&str],
     policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
 ) -> (DistributedRuntime, Arc<ModelManager>) {
-    watch_hosted_policies_with_router(namespace, urls, RouterConfig::default(), policy).await
-}
-
-async fn watch_hosted_policies_with_router(
-    namespace: &str,
-    urls: &[&str],
-    router_config: RouterConfig,
-    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
-) -> (DistributedRuntime, Arc<ModelManager>) {
     let manager = Arc::new(ModelManager::new());
-    let drt = watch_hosted_policies_in_with_router(
-        manager.clone(),
-        namespace,
-        urls,
-        router_config,
-        policy,
-    )
-    .await;
+    let router_config = RouterConfig::default();
+    let drt =
+        watch_hosted_policies_in(manager.clone(), namespace, urls, router_config, policy).await;
     (drt, manager)
 }
 
-/// [`watch_hosted_policies`] into a catalog the caller owns, such as an HTTP service's.
+/// [`watch_hosted_policies`] into a catalog the caller owns, such as an HTTP service's, under
+/// the frontend router settings the caller gives.
 async fn watch_hosted_policies_in(
-    manager: Arc<ModelManager>,
-    namespace: &str,
-    urls: &[&str],
-    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
-) -> DistributedRuntime {
-    watch_hosted_policies_in_with_router(manager, namespace, urls, RouterConfig::default(), policy)
-        .await
-}
-
-async fn watch_hosted_policies_in_with_router(
     manager: Arc<ModelManager>,
     namespace: &str,
     urls: &[&str],
@@ -842,9 +819,13 @@ async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
         .enable_model_endpoint(EndpointType::Actions, true)
         .unwrap();
     let manager = service.state().manager_clone();
-    let drt = watch_hosted_policies_in(manager, "direct-openpi-route", &[A], |_| {
-        Arc::new(EchoPolicy)
-    })
+    let drt = watch_hosted_policies_in(
+        manager,
+        "direct-openpi-route",
+        &[A],
+        RouterConfig::default(),
+        |_| Arc::new(EchoPolicy),
+    )
     .await;
     let shutdown = CancellationToken::new();
     let server = service
@@ -1026,7 +1007,9 @@ async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session
         router_mode: dynamo_runtime::pipeline::RouterMode::LeastLoaded,
         ..RouterConfig::default()
     };
-    let (drt, manager) = watch_hosted_policies_with_router(
+    let manager = Arc::new(ModelManager::new());
+    let drt = watch_hosted_policies_in(
+        manager.clone(),
         "direct-action-least-loaded",
         &[A, B],
         router_config,
