@@ -1626,6 +1626,28 @@ class VllmProcessor:
                     )
 
 
+def _create_output_processor(
+    tokenizer: TokenizerLike | None, stream_interval: int
+) -> OutputProcessor:
+    """Construct the output processor with statistics disabled.
+
+    Args:
+        tokenizer: Tokenizer for output decoding, or None for token-only output.
+        stream_interval: Number of generated tokens between stream updates.
+
+    Returns:
+        An output processor using the installed vLLM statistics parameter.
+    """
+    stats_parameter = (
+        "collect_stats"
+        if "collect_stats" in inspect.signature(OutputProcessor).parameters
+        else "log_stats"
+    )
+    return OutputProcessor(
+        tokenizer, stream_interval=stream_interval, **{stats_parameter: False}
+    )
+
+
 class EngineFactory:
     def __init__(
         self,
@@ -1755,11 +1777,7 @@ class EngineFactory:
                         stream_interval,
                     )
 
-        output_processor = OutputProcessor(
-            tokenizer,
-            log_stats=False,
-            stream_interval=stream_interval,
-        )
+        output_processor = _create_output_processor(tokenizer, stream_interval)
         logger.info("vLLM OutputProcessor stream_interval=%d", stream_interval)
 
         tool_parser_name = self.flags.tool_call_parser or mdc.runtime_config().get(
