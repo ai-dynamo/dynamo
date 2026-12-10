@@ -120,7 +120,7 @@ Successful consumption adds no cleanup wait.
 |---|---|---|---|---|
 | Aggregated | `RoutingHost` of the aggregated set | KV or builtin | Yes (KV) | Owns the request's classifier lifecycle. |
 | Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter`; the queue is a pass-through | Yes (KV) | Selects, books and dispatches. `ModelWatcher` builds its `KvRouter` without the classifier, so it starts no classifier lifecycle: `PrefillRouter` drives `Responding` / `Completed` / `Aborted` from this stage's response stream. |
-| Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | A KV-routed binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the request's `RequestLifecycle`; see [Classifier ownership](#classifier-ownership-in-disaggregated-serving). A binding without the classifier starts no lifecycle and leaves a parked one alone. |
+| Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | A KV-routed binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the request's `RequestLifecycle`; see [Classifier ownership](#classifier-ownership-in-disaggregated-serving). A binding without the classifier starts no lifecycle; `PrefillRouter` still resumes one that a classified attempt parked. |
 | Encode | `EncoderRouter` | Round-robin `PushRouter`; no `KvRouter` | No | Optional consumers fall back inline; consumers declaring `requires_encoder_result` fail closed. |
 
 ### Classifier ownership in disaggregated serving
@@ -137,13 +137,15 @@ Successful consumption adds no cleanup wait.
   error that migration can retry parks the lifecycle instead. A prefill that finishes the
   whole request completes the lifecycle directly.
 - Every event names the prefill worker, also while a decode worker streams the response. The
-  classifier's worker view and its gate's targets are prefill workers. The exception is a
-  retry that passes through because the prefill target went away between attempts. A
-  KV-routed decode host resumes the parked lifecycle and reports its own worker from `Sent`
-  on. A decode host that is not KV-routed never takes the lifecycle, so it stays parked in
-  `migration_state` and gets no event from that attempt. `Migration` aborts it with the cause
-  when the request fails. Otherwise it is dropped with the request and emits `Aborted` with no
-  cause, also after a response that completed.
+  classifier's worker view and its gate's targets are prefill workers.
+- A retry is not classified again, and `PrefillRouter` resumes its parked lifecycle on
+  whatever path the retry takes, so decode never resumes it. Only a binding with the
+  classifier reports a worker. With no prefill target the retry passes through to decode. On
+  a binding without the classifier it runs that binding's prefill hop, which is not
+  KV-routed: every KV-routed binding of a router that parked a lifecycle has the classifier.
+  Either retry reports no `Sent` or `Responding`, and its `Completed` or `Aborted` names the
+  worker of the classified attempt. If that attempt failed before it selected a worker, there
+  is no worker to name and a completed retry reports `Aborted` with no cause.
 - Two states classify and queue nothing, and `PrefillRouter` logs both: no prefill target
   (the request passes through to decode), and a prefill target that is not KV-routed.
 - `decode_busy_threshold_frac` is enforced by neither hop: the decode queue is a pass-through
@@ -182,7 +184,8 @@ Successful consumption adds no cleanup wait.
 A prefill binding that owns the request classifier suppresses the bypass, unless the decode
 router has a classifier of its own: a bypassed request would skip classification and the
 dispatch gate. `PrefillRouter` warns once per activation when conditional disaggregation is
-enabled but suppressed.
+enabled but suppressed. A retry that carries a parked classifier lifecycle is not bypassed
+either, on any binding: `PrefillRouter` resumes the lifecycle on the remote prefill path.
 
 Encoder handoffs that require Prefill, or lack producer release support, cannot bypass
 an active Prefill pool. Raw media stays on Prefill after an optional Encode failure or when

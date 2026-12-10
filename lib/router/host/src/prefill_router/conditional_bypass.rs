@@ -112,6 +112,16 @@ impl PrefillRouter {
             return Ok(None);
         }
 
+        // A retry of a request the prefill hop classified carries that attempt's lifecycle.
+        // This router resumes it on the prefill path; a bypass would hand it to decode.
+        if self.has_parked_lifecycle(request) {
+            tracing::debug!(
+                request_id,
+                "Skipping conditional disagg because the request resumes a classifier lifecycle"
+            );
+            return Ok(None);
+        }
+
         if request
             .routing
             .as_ref()

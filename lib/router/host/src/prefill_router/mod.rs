@@ -495,7 +495,7 @@ impl
             && self.binding_for_request(&req)?.is_none()
         {
             self.validate_passthrough(&req, requires_prefill)?;
-            return next.generate(context.map(|_| req)).await;
+            return self.pass_through(next, context.map(|_| req)).await;
         }
 
         crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
@@ -868,7 +868,87 @@ fn observe_classifier_lifecycle(
     ResponseStream::new(Box::pin(wrapped), context)
 }
 
+/// Attaches `lifecycle` to the attempt that produced `result`: a response stream drives it to
+/// its end, and a dispatch that failed parks or aborts it.
+fn drive_lifecycle(
+    result: Result<ManyOut<Annotated<LLMEngineOutput>>>,
+    context: Arc<dyn AsyncEngineContext>,
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    migration_state: Option<MigrationState>,
+) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+    match result {
+        Ok(response_stream) => Ok(match lifecycle {
+            Some(lifecycle) => {
+                observe_classifier_lifecycle(response_stream, context, lifecycle, migration_state)
+            }
+            None => response_stream,
+        }),
+        Err(error) => {
+            park_or_abort_lifecycle(lifecycle, migration_state.as_ref(), error.as_ref());
+            Err(error)
+        }
+    }
+}
+
 impl PrefillRouter {
+    /// Takes the lifecycle that a classified attempt of `request` parked for its retry.
+    ///
+    /// The router that classified a request owns its lifecycle until the request ends, so it
+    /// resumes a parked one on every later attempt, also on an attempt it does not classify.
+    /// A router that never installed the classifier parked nothing: a lifecycle in
+    /// `migration_state` is then the decode or aggregated host's, and stays there.
+    fn take_parked_lifecycle(
+        &self,
+        request: &PreprocessedRequest,
+    ) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
+        self.classifier_runtime.get()?;
+        request.migration_state.as_ref()?.take_request_lifecycle()
+    }
+
+    /// Whether a classified attempt of `request` parked a lifecycle for this router.
+    pub(super) fn has_parked_lifecycle(&self, request: &PreprocessedRequest) -> bool {
+        // `MigrationState` hands a lifecycle out only by taking it, so put it straight back.
+        let Some(lifecycle) = self.take_parked_lifecycle(request) else {
+            return false;
+        };
+        if let Some(state) = request.migration_state.as_ref() {
+            state.store_request_lifecycle(lifecycle);
+        }
+        true
+    }
+
+    /// Sends `request` to decode with no prefill hop: there is no prefill target.
+    ///
+    /// Nothing classifies the request here. A retry of a request that an earlier attempt
+    /// classified still carries that attempt's lifecycle, and this router drives it from the
+    /// response stream as on the prefill path, so decode never resumes it. The attempt
+    /// selects no prefill worker and reports no `Sent` or `Responding`; the terminal event
+    /// names the worker of the classified attempt.
+    async fn pass_through(
+        &self,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+        let Some(mut lifecycle) = self.take_parked_lifecycle(&request) else {
+            return next.generate(request).await;
+        };
+        lifecycle.observe_context_tokens(request.expanded_prompt_token_count());
+        if let Some(tracker) = request.tracker.as_ref() {
+            tracker.set_classifier_progress(lifecycle.progress_updater());
+        }
+        let migration_state = request
+            .migration_state
+            .clone()
+            .filter(|_| crate::lora_routing::allows_replay(&request));
+        let context = request.context();
+        drive_lifecycle(
+            next.generate(request).await,
+            context,
+            Some(lifecycle),
+            migration_state,
+        )
+    }
+
     pub(super) async fn prefill_and_decode(
         &self,
         request: SingleIn<PreprocessedRequest>,
@@ -903,7 +983,7 @@ impl PrefillRouter {
             {
                 let _permit = tracker.set_phase(passthrough_phase).await;
             }
-            return next.generate(context.map(|_| req)).await;
+            return self.pass_through(next, context.map(|_| req)).await;
         };
         if binding.prefill_router_mode.is_direct_routing()
             && req
@@ -919,7 +999,8 @@ impl PrefillRouter {
         }
 
         // Only a binding whose router has the classifier classifies the request, so only
-        // such a binding starts a lifecycle for it.
+        // such a binding starts a lifecycle for it and reports its prefill worker. A
+        // lifecycle that an earlier attempt parked is resumed on any binding.
         let classifier_runtime = binding
             .owns_request_classifier
             .then(|| binding.router.kv_router_if_enabled())
@@ -930,17 +1011,16 @@ impl PrefillRouter {
         // state, unless the request may not be replayed. Read only with a lifecycle, and
         // captured here because `req` moves into the decode request.
         let mut migration_state = None;
-        if let Some(runtime) = classifier_runtime {
-            let mut lifecycle = match req
-                .migration_state
-                .as_ref()
-                .and_then(MigrationState::take_request_lifecycle)
-            {
-                Some(parked) => parked,
-                None => Box::new(runtime.begin_request(engine_ctx.id()).map_err(|error| {
-                    classifier_failure_response(engine_ctx.id(), &error.into())
-                })?),
-            };
+        let lifecycle = match (self.take_parked_lifecycle(&req), classifier_runtime) {
+            (Some(parked), _) => Some(parked),
+            (None, Some(runtime)) => {
+                Some(Box::new(runtime.begin_request(engine_ctx.id()).map_err(
+                    |error| classifier_failure_response(engine_ctx.id(), &error.into()),
+                )?))
+            }
+            (None, None) => None,
+        };
+        if let Some(mut lifecycle) = lifecycle {
             lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
             tracker.set_classifier_progress(lifecycle.progress_updater());
             request_lifecycle = Some(lifecycle);
@@ -961,6 +1041,8 @@ impl PrefillRouter {
                     &mut selected_prefill_worker,
                 )
                 .await?;
+            // Only a KV dispatch names its worker, and a binding without the classifier is
+            // not KV-routed: a lifecycle resumed there keeps the classified attempt's worker.
             if let (Some(lc), Some(worker)) =
                 (request_lifecycle.as_mut(), dispatched.prefill_worker)
             {
@@ -979,7 +1061,9 @@ impl PrefillRouter {
             Ok(remote) => remote,
             Err(error) => {
                 if let Some(mut lc) = request_lifecycle.take() {
-                    if let Some(worker) = selected_prefill_worker {
+                    if binding.owns_request_classifier
+                        && let Some(worker) = selected_prefill_worker
+                    {
                         lc.selected(worker);
                     }
                     if let Some(classifier_error) = classification_failure(&error) {
@@ -1070,25 +1154,12 @@ impl PrefillRouter {
             }
             None => decode.await,
         };
-        match decode_result {
-            Ok(response_stream) => Ok(match request_lifecycle {
-                Some(lifecycle) => observe_classifier_lifecycle(
-                    response_stream,
-                    engine_ctx,
-                    lifecycle,
-                    migration_state,
-                ),
-                None => response_stream,
-            }),
-            Err(error) => {
-                park_or_abort_lifecycle(
-                    request_lifecycle,
-                    migration_state.as_ref(),
-                    error.as_ref(),
-                );
-                Err(error)
-            }
-        }
+        drive_lifecycle(
+            decode_result,
+            engine_ctx,
+            request_lifecycle,
+            migration_state,
+        )
     }
 
     async fn dispatch_prefill(

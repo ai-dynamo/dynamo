@@ -274,6 +274,9 @@ struct PrefillWiring {
     /// The prefill router's own config; `Some` also connects the decode host, as
     /// conditional disaggregation needs.
     router_config: Option<KvRouterConfig>,
+    /// The prefill binding's router mode; `None` is KV. Only a KV-routed binding can have
+    /// the classifier.
+    prefill_mode: Option<RouterMode>,
 }
 
 impl DisaggFixture {
@@ -331,37 +334,58 @@ impl DisaggFixture {
             router_track_output_blocks: false,
             ..Default::default()
         };
-        let prefill_chooser = KvRouter::new(
-            prefill_ep.clone(),
-            prefill_client.clone(),
-            prefill_workers,
-            None,
-            16,
-            SelectionPolicySource::Registry,
-            Some(prefill_config),
-            None,
-            "prefill",
-            None,
-            false,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let prefill_mode = wiring.prefill_mode.unwrap_or(RouterMode::KV);
         let owns_request_classifier = wiring.classifier.is_some();
-        if let Some(classifier) = wiring.classifier {
-            prefill_chooser
-                .install_request_classifier(classifier)
-                .unwrap();
-        }
-        let prefill_host = Arc::new(
-            RoutingHost::builder(prefill_client, RouterMode::KV)
+        let (prefill_host, classifier_runtime) = if prefill_mode == RouterMode::KV {
+            let prefill_chooser = KvRouter::new(
+                prefill_ep.clone(),
+                prefill_client.clone(),
+                prefill_workers,
+                None,
+                16,
+                SelectionPolicySource::Registry,
+                Some(prefill_config),
+                None,
+                "prefill",
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if let Some(classifier) = wiring.classifier {
+                prefill_chooser
+                    .install_request_classifier(classifier)
+                    .unwrap();
+            }
+            let classifier_runtime = prefill_chooser.request_classifier_runtime();
+            let host = RoutingHost::builder(prefill_client, RouterMode::KV)
                 .kv_router(Arc::new(prefill_chooser))
                 .dispatch(prefill_dispatch as LlmDispatch)
                 .build()
                 .await
-                .unwrap(),
-        );
+                .unwrap();
+            (Arc::new(host), classifier_runtime)
+        } else {
+            assert!(!owns_request_classifier);
+            let load_context = RoutingLoadContext::start(
+                prefill_client.clone(),
+                RouterLoadSource::Prefill,
+                LoadThresholdHandle::new(Default::default()),
+                &distributed.child_token(),
+                None,
+            )
+            .await
+            .unwrap();
+            let host = RoutingHost::builder(prefill_client, prefill_mode)
+                .load_context(load_context)
+                .dispatch(prefill_dispatch as LlmDispatch)
+                .build()
+                .await
+                .unwrap();
+            (Arc::new(host), None)
+        };
 
         let decode_ep_for = |drt: &DistributedRuntime| {
             drt.namespace(namespace)
@@ -493,11 +517,15 @@ impl DisaggFixture {
                 .set_decode_routing_host(decode_host.clone())
                 .unwrap();
         }
+        // An activated binding shares the runtime it installs with its router.
+        if let Some(runtime) = classifier_runtime {
+            assert!(prefill_router.classifier_runtime.set(runtime).is_ok());
+        }
         prefill_router.binding.store(Some(Arc::new(PrefillBinding {
             target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
             endpoint_id: prefill_ep.id(),
             router: prefill_host,
-            prefill_router_mode: RouterMode::KV,
+            prefill_router_mode: prefill_mode,
             encoder_result_requires_prefill: false,
             owns_request_classifier,
         })));
@@ -1095,6 +1123,182 @@ async fn binding_without_the_classifier_starts_no_lifecycle() {
             worker,
         }
     );
+}
+
+/// A lifecycle as a classified attempt leaves it for its retry: sent to `worker`, then parked
+/// in the request's migration state.
+fn park_sent_lifecycle(
+    runtime: &Arc<dynamo_admission::RequestClassifierRuntime>,
+    request_id: &str,
+    worker: WorkerWithDpRank,
+) -> MigrationState {
+    let mut lifecycle = Box::new(runtime.begin_request(request_id).unwrap());
+    lifecycle.sent(worker);
+    lifecycle.prepare_retry();
+    let state = MigrationState::default();
+    state.store_request_lifecycle(lifecycle);
+    state
+}
+
+#[tokio::test]
+async fn retry_without_a_prefill_target_completes_the_parked_lifecycle() {
+    for (namespace, decode_mode) in [
+        ("test-prefill-cls-retry-untargeted-kv", RouterMode::KV),
+        (
+            "test-prefill-cls-retry-untargeted-rr",
+            RouterMode::RoundRobin,
+        ),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prefill_dispatch = ScriptedDispatch::new(vec![]);
+        let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![70, 71])]);
+        let fixture = DisaggFixture::with_wiring(
+            namespace,
+            decode_mode,
+            PrefillWiring::default(),
+            prefill_dispatch.clone(),
+            decode_dispatch.clone(),
+        )
+        .await;
+        let runtime = dynamo_admission::RequestClassifierRuntime::new(
+            Box::new(RecordingClassifier {
+                events: tx,
+                backend_priority: None,
+                reject_with: None,
+            }),
+            CancellationToken::new(),
+        );
+        assert!(
+            fixture
+                .prefill_router
+                .classifier_runtime
+                .set(runtime.clone())
+                .is_ok()
+        );
+        let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
+        let state = park_sent_lifecycle(&runtime, "req-untargeted", prefill_worker);
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Sent {
+                request_id: "req-untargeted".to_string(),
+                worker: prefill_worker,
+            }
+        );
+
+        // The prefill target went away between the attempts, so the retry passes through.
+        fixture.prefill_router.binding.store(None);
+        fixture
+            .prefill_router
+            .lifecycle
+            .store(PrefillLifecycleState::Unavailable as u8, Ordering::Release);
+        let mut retry = test_request(vec![1, 2, 3]);
+        retry.migration_state = Some(state);
+        let stream = fixture.run("req-untargeted", retry).await.unwrap();
+        assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+        assert_eq!(prefill_dispatch.calls(), 0);
+        assert_eq!(decode_dispatch.calls(), 1);
+
+        // No decode worker is reported, and the request ends as it did.
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Completed {
+                request_id: "req-untargeted".to_string(),
+                worker: prefill_worker,
+                context_tokens: Some(5),
+            },
+            "{decode_mode:?} decode"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retry_on_a_binding_without_the_classifier_keeps_the_classified_attempts_worker() {
+    // A prefill target that is not KV-routed replaced the one that classified the request.
+    for (namespace, router_config, prefill_fails) in [
+        ("test-prefill-cls-retry-unowned", None, false),
+        // With conditional disaggregation on, the retry must also not be bypassed to decode.
+        (
+            "test-prefill-cls-retry-unowned-bypass",
+            Some(always_bypass()),
+            false,
+        ),
+        ("test-prefill-cls-retry-unowned-fails", None, true),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prefill_dispatch = ScriptedDispatch::new(vec![if prefill_fails {
+            error_response(
+                DynamoError::builder()
+                    .error_type(ErrorType::InvalidArgument)
+                    .message("bad prefill request")
+                    .build(),
+            )
+        } else {
+            prefill_handoff_response()
+        }]);
+        let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![80, 81])]);
+        let fixture = DisaggFixture::with_wiring(
+            namespace,
+            RouterMode::KV,
+            PrefillWiring {
+                router_config,
+                prefill_mode: Some(RouterMode::RoundRobin),
+                ..Default::default()
+            },
+            prefill_dispatch.clone(),
+            decode_dispatch.clone(),
+        )
+        .await;
+        let runtime = dynamo_admission::RequestClassifierRuntime::new(
+            Box::new(RecordingClassifier {
+                events: tx,
+                backend_priority: None,
+                reject_with: None,
+            }),
+            CancellationToken::new(),
+        );
+        assert!(
+            fixture
+                .prefill_router
+                .classifier_runtime
+                .set(runtime.clone())
+                .is_ok()
+        );
+        // A worker of the retired target, not the one this binding dispatches to.
+        let classified_worker = WorkerWithDpRank::new(fixture.prefill_worker_id.wrapping_add(1), 0);
+        let state = park_sent_lifecycle(&runtime, "req-unowned-retry", classified_worker);
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Sent {
+                request_id: "req-unowned-retry".to_string(),
+                worker: classified_worker,
+            }
+        );
+
+        let mut retry = test_request(vec![1, 2, 3]);
+        retry.migration_state = Some(state);
+        let result = fixture.run("req-unowned-retry", retry).await;
+        assert_eq!(prefill_dispatch.calls(), 1, "{namespace}");
+
+        // The retry reports no worker of its own: the next event is the terminal one.
+        let expected = if prefill_fails {
+            assert!(result.is_err());
+            assert_eq!(decode_dispatch.calls(), 0);
+            ObservedEvent::Aborted {
+                request_id: "req-unowned-retry".to_string(),
+                worker: Some(classified_worker),
+                has_error: true,
+            }
+        } else {
+            assert_eq!(result.unwrap().collect::<Vec<_>>().await.len(), 1);
+            assert_eq!(decode_dispatch.calls(), 1);
+            ObservedEvent::Completed {
+                request_id: "req-unowned-retry".to_string(),
+                worker: classified_worker,
+                context_tokens: Some(5),
+            }
+        };
+        assert_eq!(next_event(&mut rx).await, expected, "{namespace}");
+    }
 }
 
 #[tokio::test]

@@ -87,7 +87,10 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   request's `RequestLifecycle` from before prefill selection to the end of the decode response
   stream: it emits `Sent(prefill_worker)` and drives `Responding` / `Completed` / `Aborted`
   from the stream decode returns. Decode starts no lifecycle there. A prefill binding without
-  the classifier starts none and leaves a parked lifecycle alone.
+  the classifier starts none. `PrefillRouter` resumes a lifecycle that a classified attempt
+  parked on every later attempt, a pass-through included, and does not bypass such a retry to
+  decode, so decode never resumes it. Only a binding with the classifier reports its worker
+  to the lifecycle.
 - What the bindings of one `PrefillRouter` share, as the classifier runtime, is scoped to the
   router's cancellation token. A committed target cancels its build token when it retires.
 - Never drop a decode leg that carries staged KV before it reaches its worker, except when its
