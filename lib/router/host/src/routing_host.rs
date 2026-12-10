@@ -283,7 +283,6 @@ enum RoutingPolicy {
     Kv(Arc<KvRouter>),
     Hosted(HostedWorkerPicker),
     Direct,
-    DeviceAwareWeighted,
 }
 
 struct HostedSelection {
@@ -292,13 +291,6 @@ struct HostedSelection {
     occupancy_reservation: Option<dynamo_runtime::pipeline::OccupancyReservation>,
     candidate_count: usize,
     selected_occupancy: Option<u64>,
-    device_aware_telemetry: Option<DeviceAwareTelemetry>,
-}
-
-struct DeviceAwareTelemetry {
-    is_cpu: bool,
-    embedding_cache_hit: bool,
-    request_cache_keys: usize,
 }
 
 /// Owns request routing from worker selection through response cleanup.
@@ -408,7 +400,6 @@ impl RoutingHost {
             RoutingPolicy::Kv(chooser) => chooser.required_worker_inputs(),
             RoutingPolicy::Hosted(picker) => picker.inputs(),
             RoutingPolicy::Direct => WorkerInputs::NONE,
-            RoutingPolicy::DeviceAwareWeighted => WorkerInputs::ACTIVE_REQUESTS,
         }
     }
 
@@ -434,9 +425,7 @@ impl RoutingHost {
     pub(crate) fn kv_router_if_enabled(&self) -> Option<&Arc<KvRouter>> {
         match &self.policy {
             RoutingPolicy::Kv(chooser) => Some(chooser),
-            RoutingPolicy::Hosted(_)
-            | RoutingPolicy::Direct
-            | RoutingPolicy::DeviceAwareWeighted => None,
+            RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => None,
         }
     }
 
@@ -447,16 +436,19 @@ impl RoutingHost {
                 None => self
                     .inner
                     .with_selectable_worker_ids(|ids| {
-                        picker.select(
+                        let device_type = self.inner.device_type_lookup();
+                        let devices =
+                            |worker_id| device_type(worker_id).map(crate::plugins::worker_device);
+                        picker.select_with_devices(
                             ids,
                             None,
+                            &devices,
                             &HostedSelectionRequest::new(0).with_preview(true),
                         )
                     })
                     .ok()
                     .and_then(Result::ok),
             },
-            RoutingPolicy::DeviceAwareWeighted => self.inner.peek_next_worker(),
             RoutingPolicy::Direct => None,
             RoutingPolicy::Kv(_) => None,
         }
@@ -665,10 +657,7 @@ impl RoutingHost {
             .await?;
         if self.session_affinity_mode == SessionAffinityMode::Soft
             && explicit.is_none()
-            && matches!(
-                &self.policy,
-                RoutingPolicy::Hosted(_) | RoutingPolicy::DeviceAwareWeighted
-            )
+            && matches!(&self.policy, RoutingPolicy::Hosted(_))
             && operation
                 .target()
                 .is_some_and(|target| !self.inner.client.is_instance_discovered(target.worker_id))
@@ -704,9 +693,7 @@ impl RoutingHost {
     {
         match &self.policy {
             RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
-            RoutingPolicy::Hosted(_)
-            | RoutingPolicy::Direct
-            | RoutingPolicy::DeviceAwareWeighted => {
+            RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => {
                 let (metadata, stream) = self
                     .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
                     .await?;

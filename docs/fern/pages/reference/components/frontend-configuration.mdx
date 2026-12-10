@@ -206,7 +206,8 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
 
 <ParamField path="DYN_ENCODER_CUDA_TO_CPU_RATIO" type="integer" default="8">
   Environment only. For `--router-mode device-aware-weighted`, the throughput of one non-CPU worker
-  relative to one CPU worker. Values below `1` fall back to the default.
+  relative to one CPU worker, as a positive integer. An unset, non-integer, or zero value uses the
+  default. The router reads it at startup.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_WORKER_SELECTION_POLICY" type="string" default="null">
@@ -644,6 +645,7 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `round-robin` | One shared rotation over the eligible workers. |
 | `random` | A uniformly random eligible worker. |
 | `least-loaded` | The eligible worker with the fewest active requests; ties break at random. |
+| `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. Select it with `--router-mode device-aware-weighted`; naming it under `worker_selection` fails at startup, because the KV path supplies no worker devices. See [Device-Aware Weighted Routing](../../developer-guide/knowledge-base/modular-components/router/routing-concepts.md#device-aware-weighted-routing). |
 | `dynamo-default-cost-fn` | The default cost model with tunable parameters. |
 | `kvcr` | The default cost model plus credit, at `shared_cache_multiplier`, for blocks a worker could copy from a peer through a KV fetch hint. |
 | `thunderagent` | Follows the paired ThunderAgent classifier's worker and rank choice, else the least-loaded worker. |
