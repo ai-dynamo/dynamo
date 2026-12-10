@@ -33,6 +33,18 @@ pub struct AffinitySnapshot {
 pub trait SessionAffinity: Send + Sync {
     async fn lookup(&self, key: &AffinityKey) -> Result<AffinitySnapshot, AffinityError>;
 
+    /// The live pin of each key in `keys`, in order.
+    async fn lookup_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Option<PoolId>>, AffinityError> {
+        let mut pools = Vec::with_capacity(keys.len());
+        for key in keys {
+            pools.push(self.lookup(key).await?.pool);
+        }
+        Ok(pools)
+    }
+
     /// Record a selection and refresh idle expiration if `observed` still holds.
     ///
     /// An implementation may return [`WriteOutcome::Applied`] without
@@ -110,6 +122,18 @@ impl SessionAffinity for StoreBackedSessionAffinity {
             expires_at: live.then_some(binding.expires_at),
             expected: Expected::Revision(binding.revision),
         })
+    }
+
+    async fn lookup_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Option<PoolId>>, AffinityError> {
+        let bindings = self.store.read_many(keys).await?;
+        let now = unix_now()?.as_secs();
+        Ok(bindings
+            .into_iter()
+            .map(|binding| Some(binding.filter(|binding| binding.expires_at > now)?.pool))
+            .collect())
     }
 
     async fn bind(

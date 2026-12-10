@@ -646,10 +646,11 @@ async fn forwards_the_request_as_sent() {
     assert!(!seen[0].contains_key("transfer-encoding"));
 }
 
-/// Records the session and tenant each request carried, and routes round robin.
+/// Records the session, prefix count, and tenant each request carried, and
+/// routes round robin.
 #[derive(Default)]
 struct SessionRecorder {
-    sessions: Mutex<Vec<Option<String>>>,
+    sessions: Mutex<Vec<(Option<String>, usize)>>,
     tenants: Mutex<Vec<String>>,
     inner: RoundRobinSelector,
 }
@@ -662,9 +663,16 @@ impl PoolSelector for SessionRecorder {
         candidates: &[&'a Pool],
     ) -> Option<PoolTarget<'a>> {
         let session = request.session.map(str::to_owned);
-        self.sessions.lock().unwrap().push(session);
+        self.sessions
+            .lock()
+            .unwrap()
+            .push((session, request.prefix.len()));
         self.tenants.lock().unwrap().push(request.tenant.to_owned());
         self.inner.select(request, candidates).await
+    }
+
+    fn uses_sessions(&self) -> bool {
+        true
     }
 }
 
@@ -676,17 +684,43 @@ async fn the_selector_sees_the_session() {
     let in_flight = Arc::new(InFlightTracker::new());
     let global = global_frontend_with(vec![blue], recorder.clone(), in_flight).await;
 
-    for session in [Some("session-123"), None] {
+    for header in [
+        Some(("x-dynamo-session-id", "session-123")),
+        Some(("x-claude-code-session-id", "claude-456")),
+        None,
+    ] {
         let mut request = client()
             .post(global.server.url.join("v1/chat/completions").unwrap())
             .json(&chat(MODEL, "hi", false));
-        if let Some(session) = session {
-            request = request.header("x-dynamo-session-id", session);
+        if let Some((name, session)) = header {
+            request = request.header(name, session);
         }
         ok_json(request.send().await.unwrap()).await;
     }
+    // On other routes the same fields are not a conversation.
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (route, body) in [
+        ("v1/embeddings", json!({"model": MODEL, "input": "hi"})),
+        (
+            "v1/messages/count_tokens",
+            json!({"model": MODEL, "messages": messages}),
+        ),
+    ] {
+        post(&global.server.url, route, &body).await;
+    }
+    // Without a session, the selector gets a conversation's prefix keys
+    // instead.
     let sessions = recorder.sessions.lock().unwrap();
-    assert_eq!(*sessions, [Some("session-123".to_owned()), None]);
+    assert_eq!(
+        *sessions,
+        [
+            (Some("session-123".to_owned()), 0),
+            (Some("claude-456".to_owned()), 0),
+            (None, 1),
+            (None, 0),
+            (None, 0),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -773,6 +807,8 @@ async fn independent_frontends_share_session_affinity() {
             .unwrap();
         assert_eq!(ok_json(response).await["pool"], "blue");
     }
+    // A headerless request starts a derived session on green, and its next turn
+    // stays on green even when it arrives at the other frontend.
     let response = client()
         .post(globals[1].server.url.join("v1/chat/completions").unwrap())
         .json(&chat(MODEL, "hi", false))
@@ -780,7 +816,32 @@ async fn independent_frontends_share_session_affinity() {
         .await
         .unwrap();
     assert_eq!(ok_json(response).await["pool"], "green");
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.len(), 2);
+    let follow_up = json!({
+        "model": MODEL,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "next"},
+        ],
+    });
+    let response = client()
+        .post(globals[0].server.url.join("v1/chat/completions").unwrap())
+        .json(&follow_up)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_json(response).await["pool"], "green");
+    assert_eq!(store.len(), 3);
+    // A request with neither a session header nor input pins nothing.
+    let response = client()
+        .post(globals[1].server.url.join("v1/chat/completions").unwrap())
+        .json(&json!({"model": MODEL}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_json(response).await["pool"], "green");
+    assert_eq!(store.len(), 3);
 }
 
 #[tokio::test]
@@ -1344,6 +1405,7 @@ async fn a_failover_does_not_move_the_session_pin() {
 
     // Blue, in the Global Frontend's region, is busy for its first request.
     let busy = Arc::new(AtomicBool::new(true));
+    let busy_again = busy.clone();
     let blue_server = pool_frontend(axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(move || {
@@ -1398,6 +1460,31 @@ async fn a_failover_does_not_move_the_session_pin() {
     assert_eq!(served, ["green", "blue"]);
     assert_eq!(stats.misses.load(Ordering::Relaxed), 1);
     assert_eq!(stats.hits.load(Ordering::Relaxed), 1);
+
+    // The same holds for a session derived from the input: blue is busy for
+    // a conversation's first turn, and its next turn still goes to blue.
+    busy_again.store(true, Ordering::Relaxed);
+    let turns = [
+        json!([{"role": "user", "content": "hi"}]),
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "next"},
+        ]),
+    ];
+    let mut served = Vec::new();
+    for messages in turns {
+        let response = client()
+            .post(global.server.url.join("v1/chat/completions").unwrap())
+            .json(&json!({"model": MODEL, "messages": messages}))
+            .send()
+            .await
+            .unwrap();
+        served.push(ok_json(response).await["pool"].clone());
+    }
+    assert_eq!(served, ["green", "blue"]);
+    assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
+    assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
 }
 
 /// Routes round robin for its first selection and finds no pool after that,

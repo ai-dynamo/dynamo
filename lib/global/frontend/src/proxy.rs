@@ -3,9 +3,10 @@
 
 //! The Global Frontend's HTTP server. Each `POST /v1/...` request goes, as
 //! received, to the same route on the pool frontend its selector picks, and
-//! the pool's response comes back as sent. Only the request's `model` is
-//! read; the pool frontend validates, preprocesses, and formats everything
-//! else exactly as for a request sent to it directly.
+//! the pool's response comes back as sent. Only the request's `model`, and
+//! for a request whose headers name no session its input, are read; the pool
+//! frontend validates, preprocesses, and formats everything exactly as for a
+//! request sent to it directly.
 
 use std::io;
 use std::pin::pin;
@@ -18,10 +19,10 @@ use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
+use dynamo_frontend_protocols::nvext::session_affinity_from_headers;
 use dynamo_global_router::affinity::tenant_id;
 use dynamo_global_router::{
-    InFlightTracker, Pool, PoolSelector, RoutingRequest, SelectionCoreSelector,
+    InFlightTracker, Pool, PoolSelector, RequestInput, RoutingRequest, SelectionCoreSelector,
 };
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
@@ -31,6 +32,7 @@ use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::value::RawValue;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -80,6 +82,15 @@ impl Default for Failover {
 enum Selector {
     Pool(Arc<dyn PoolSelector>),
     SelectionCore(Arc<SelectionCoreSelector>),
+}
+
+impl Selector {
+    fn uses_sessions(&self) -> bool {
+        match self {
+            Self::Pool(selector) => selector.uses_sessions(),
+            Self::SelectionCore(_) => false,
+        }
+    }
 }
 
 /// The Global Frontend's routes over the pools `pools` publishes.
@@ -220,10 +231,30 @@ fn body_limit() -> usize {
         * 1024
 }
 
-/// The one field read from a request.
+/// Routes whose input is a conversation, which a later request may continue.
+const CONVERSATION_ROUTES: [&str; 3] = ["/v1/chat/completions", "/v1/messages", "/v1/responses"];
+
+/// The fields read from a request: its model, and the fields that hold its
+/// input (see [`RequestInput`]), borrowed from the body.
 #[derive(Deserialize)]
-struct Model {
+struct Request<'a> {
     model: String,
+    #[serde(borrow)]
+    system: Option<&'a RawValue>,
+    #[serde(borrow)]
+    messages: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+}
+
+impl<'a> Request<'a> {
+    fn input(&self) -> RequestInput<'a> {
+        RequestInput {
+            system: self.system,
+            messages: self.messages,
+            input: self.input,
+        }
+    }
 }
 
 async fn forward(
@@ -235,11 +266,13 @@ async fn forward(
 ) -> Response {
     let received = Instant::now();
     let metrics = &proxy.metrics;
-    let Ok(Model { model }) = serde_json::from_slice(&body) else {
+    let Ok(request) = serde_json::from_slice::<Request>(&body) else {
         metrics.rejected(error_type::VALIDATION);
         let message = "the request body must be a JSON object with a string `model`";
         return error(StatusCode::BAD_REQUEST, message.to_owned());
     };
+    let input = request.input();
+    let model = request.model;
     let snapshot = proxy.pools.borrow().clone();
     let mut candidates = snapshot.pools_for(&model).collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -252,8 +285,15 @@ async fn forward(
     remove_hop_headers(&mut headers);
     headers.remove(header::HOST);
     headers.insert(header::CONTENT_LENGTH, body.len().into());
-    // Cloned, because the last attempt moves `headers` into its send.
-    let session = headers.get(HEADER_DYNAMO_SESSION_ID).cloned();
+    let session = session_affinity_from_headers(&headers);
+    // Without a named session, a conversation's input shows which request
+    // this one continues.
+    let prefix = match session {
+        None if proxy.selector.uses_sessions() && CONVERSATION_ROUTES.contains(&uri.path()) => {
+            input.prefix_keys(&model)
+        }
+        _ => Vec::new(),
+    };
     // Selection happens before the pool authorizes the request, so a session
     // binding is not an admission decision and the Global Frontend does not
     // validate the credential. Keying on a digest of it is what keeps two
@@ -265,19 +305,20 @@ async fn forward(
             .and_then(|credential| credential.to_str().ok()),
     );
     let request = RoutingRequest::new(&model)
-        .with_session(session.as_ref().and_then(|session| session.to_str().ok()))
+        .with_session(session.as_ref().map(|session| session.as_str()))
+        .with_prefix(&prefix)
         .with_tenant(&tenant);
     let mut failovers = 0;
     // The previous attempt's failure, passed through if no other pool is
     // chosen.
     let mut failed = None;
     let (pool, upstream, in_flight) = loop {
-        // A retry is selected without the session, so that a failover does
-        // not move the session to the pool it falls back to, and as a retry,
-        // so that it does not take round robin's turn.
+        // A retry is selected without the session or prefix, so that a
+        // failover does not move the session to the pool it falls back to,
+        // and as a retry, so that it does not take round robin's turn.
         let request = match failed {
             None => request,
-            Some(_) => request.with_session(None).with_retry(true),
+            Some(_) => request.with_session(None).with_prefix(&[]).with_retry(true),
         };
         let selecting = Instant::now();
         let selected = match &proxy.selector {
@@ -603,19 +644,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_model_is_read() {
-        let model = |body: &str| {
-            serde_json::from_slice::<Model>(body.as_bytes())
-                .ok()
-                .map(|Model { model }| model)
-        };
-        assert_eq!(
-            model(r#"{"messages":[{"role":"user","content":"hi"}],"model":"qwen","stream":true}"#)
-                .as_deref(),
-            Some("qwen")
-        );
+    fn only_the_model_and_input_are_read() {
+        let read = |body: &'static str| serde_json::from_slice::<Request>(body.as_bytes()).ok();
+        let request =
+            read(r#"{"messages":[{"role":"user","content":"hi"}],"model":"qwen","stream":true}"#)
+                .unwrap();
+        assert_eq!(request.model, "qwen");
+        assert_eq!(request.input().prefix_keys("qwen").len(), 1);
+        // The input is not checked here: a request without usable input is
+        // still forwarded.
+        let request = read(r#"{"model":"qwen","messages":{"role":"user"},"input":7}"#).unwrap();
+        assert!(request.input().prefix_keys("qwen").is_empty());
         for body in [r#"{"messages":[]}"#, r#"{"model":7}"#, "[]", "not json"] {
-            assert_eq!(model(body), None, "{body}");
+            assert!(read(body).is_none(), "{body}");
         }
     }
 }

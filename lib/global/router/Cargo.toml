@@ -24,6 +24,8 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

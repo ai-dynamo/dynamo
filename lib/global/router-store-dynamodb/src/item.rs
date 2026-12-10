@@ -39,6 +39,12 @@ pub(crate) fn key(key: &AffinityKey) -> Item {
     ])
 }
 
+/// The key attributes of a stored item or of a key to read.
+pub(crate) fn key_pair(item: &Item) -> Option<(&str, &str)> {
+    let attribute = |name| Some(item.get(name)?.as_s().ok()?.as_str());
+    Some((attribute("itemHashKey")?, attribute("sortKey")?))
+}
+
 pub(crate) fn encode(affinity_key: &AffinityKey, binding: &AffinityBinding) -> Item {
     let mut item = key(affinity_key);
     item.extend([

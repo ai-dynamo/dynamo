@@ -11,10 +11,16 @@ use dynamo_global_common::PoolId;
 use tokio::time::Instant;
 
 use super::stats::AffinityStats;
-use super::{AffinityError, AffinityKey, SessionAffinity, WriteOutcome};
+use super::{
+    AffinityError, AffinityKey, AffinitySnapshot, Expected, SessionAffinity, WriteOutcome,
+};
 use crate::Pool;
 use crate::selector::{Cursors, PoolSelector, PoolTarget, RoutingRequest, reachable, target};
 use crate::signals::PoolSignals;
+
+/// How many of a request's input prefixes, deepest first, are looked up. A
+/// conversation's previous turn is a few messages back.
+const MAX_PREFIX_LOOKUPS: usize = 16;
 
 /// Scope and budget for best-effort affinity. The scope and policy must match
 /// across replicas that share bindings, independent of their AWS region.
@@ -144,7 +150,12 @@ impl Breaker {
 
 /// Keeps a session on its selected pool, moving only for substantially more
 /// headroom. New sessions start in the nearest region. Affinity never overrides
-/// candidate eligibility, and requests without a session do not access it.
+/// candidate eligibility.
+///
+/// A request's session is the one it names. A request that names none continues
+/// the session of an earlier request whose whole input its own input begins
+/// with, or starts one (see [`crate::RequestInput::prefix_keys`]). Requests
+/// with neither a session ID nor input do not access storage.
 ///
 /// Storage failures or deadline expiry leave the request on the best candidate
 /// selected so far, and repeated failures take storage out of the path until a
@@ -234,19 +245,56 @@ impl PoolSelector for AffinitySelector {
     ) -> Option<PoolTarget<'a>> {
         let placed = place(candidates, &self.region, &self.signals);
         let mut choice = headroom(&placed, placed.first(), self.headroom_factor)?;
-        if let Some(session) = request.session {
+        if request.session.is_some() || !request.prefix.is_empty() {
             if !self.breaker.admit() {
                 self.stats.skipped.fetch_add(1, Ordering::Relaxed);
                 return target(&self.frontends, choice.pool);
             }
-            let key = AffinityKey {
+            let key_for = |session: String| AffinityKey {
                 scope: self.scope.clone(),
                 tenant: request.tenant.to_owned(),
                 policy: self.policy.clone(),
                 model: request.model.to_owned(),
-                session: session.to_owned(),
+                session,
             };
             let update = async {
+                let Some(session) = request.session else {
+                    let Some((last, earlier)) = request.prefix.split_last() else {
+                        return Ok(());
+                    };
+                    // Only an earlier request's whole input counts, never this
+                    // request's own: identical first turns are each placed anew.
+                    let probes = earlier
+                        .iter()
+                        .rev()
+                        .take(MAX_PREFIX_LOOKUPS)
+                        .map(|key| key_for(key.session_id()))
+                        .collect::<Vec<_>>();
+                    let pools = self.affinity.lookup_many(&probes).await?;
+                    let pinned = pools.iter().flatten().find_map(|pool| {
+                        placed.iter().find(|candidate| candidate.pool.id == *pool)
+                    });
+                    let counter = if pinned.is_some() {
+                        &self.stats.hits
+                    } else {
+                        &self.stats.misses
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let followed = pinned.or(placed.first());
+                    if let Some(best) = headroom(&placed, followed, self.headroom_factor) {
+                        choice = best;
+                    }
+                    // This request's own input was not read, so its pin is
+                    // written whatever is there.
+                    let unread = AffinitySnapshot {
+                        expected: Expected::Any,
+                        ..AffinitySnapshot::default()
+                    };
+                    let key = key_for(last.session_id());
+                    self.affinity.bind(&key, &unread, &choice.pool.id).await?;
+                    return Ok(());
+                };
+                let key = key_for(session.to_owned());
                 // At most one retry for a regional conditional-write conflict.
                 for _ in 0..2 {
                     // A failed lookup propagates before any binding write.
@@ -306,6 +354,10 @@ impl PoolSelector for AffinitySelector {
             }
         }
         target(&self.frontends, choice.pool)
+    }
+
+    fn uses_sessions(&self) -> bool {
+        true
     }
 }
 
@@ -383,7 +435,10 @@ mod tests {
     use crate::signals::{LoadReport, RelaySource};
 
     use super::*;
-    use crate::affinity::{InMemoryAffinityStore, StoreBackedSessionAffinity};
+    use crate::affinity::{
+        AffinityBinding, AffinityStore, InMemoryAffinityStore, StoreBackedSessionAffinity,
+    };
+    use crate::prefix_key::PrefixKey;
 
     const OHIO: &str = "us-east-2";
     const OREGON: &str = "us-west-2";
@@ -480,10 +535,26 @@ mod tests {
     }
 
     async fn pick(selector: &AffinitySelector, pools: &[Pool], session: Option<&str>) -> String {
+        pick_with(selector, pools, session, &[]).await
+    }
+
+    async fn pick_with(
+        selector: &AffinitySelector,
+        pools: &[Pool],
+        session: Option<&str>,
+        prefix: &[PrefixKey],
+    ) -> String {
         let candidates = pools.iter().collect::<Vec<_>>();
-        let request = RoutingRequest::new("qwen").with_session(session);
+        let request = RoutingRequest::new("qwen")
+            .with_session(session)
+            .with_prefix(prefix);
         let target = selector.select(&request, &candidates).await.unwrap();
         target.frontend.host_str().unwrap().to_owned()
+    }
+
+    /// Stand-ins for the keys of a conversation's input prefixes.
+    fn keys(prefixes: &[u64]) -> Vec<PrefixKey> {
+        prefixes.iter().copied().map(PrefixKey).collect()
     }
 
     #[tokio::test]
@@ -543,13 +614,131 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_without_a_session_are_placed_but_not_pinned() {
+    async fn requests_without_a_session_or_input_are_placed_but_not_pinned() {
         let (pools, signals) = fleet();
-        let selector = selector(&signals, Duration::from_secs(60));
+        let store = Arc::new(InMemoryAffinityStore::default());
+        let selector = AffinitySelector::new(
+            signals.clone(),
+            OHIO.into(),
+            2.0,
+            Arc::new(
+                StoreBackedSessionAffinity::new(store.clone(), Duration::from_secs(60)).unwrap(),
+            ),
+            AffinityConfig::default(),
+        );
         set_occupancy(&pools, &signals, [0.5, 0.3, 0.9, 0.0]);
         assert_eq!(pick(&selector, &pools, None).await, "ohio-b");
         set_occupancy(&pools, &signals, [0.9, 0.9, 0.9, 0.0]);
         assert_eq!(pick(&selector, &pools, None).await, "tokyo-a");
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_continues_another_stays_on_its_pool() {
+        let (pools, signals) = fleet();
+        let selector = selector(&signals, Duration::from_secs(60));
+        let first = keys(&[1, 2]);
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(pick_with(&selector, &pools, None, &first).await, "ohio-a");
+
+        // Ohio-b is now emptier, but not by twice the room.
+        set_occupancy(&pools, &signals, [0.5, 0.1, 0.5, 0.5]);
+        let second = keys(&[1, 2, 3, 4]);
+        assert_eq!(pick_with(&selector, &pools, None, &second).await, "ohio-a");
+        // A request that continues neither is placed, and so is one that
+        // repeats the first request's input rather than continuing it.
+        assert_eq!(
+            pick_with(&selector, &pools, None, &keys(&[1, 5])).await,
+            "ohio-b"
+        );
+        assert_eq!(pick_with(&selector, &pools, None, &first).await, "ohio-b");
+    }
+
+    /// Counts the reads of one key and of several.
+    #[derive(Default)]
+    struct Reads {
+        inner: InMemoryAffinityStore,
+        single: AtomicU64,
+        batched: AtomicU64,
+    }
+
+    #[async_trait]
+    impl AffinityStore for Reads {
+        async fn read(&self, key: &AffinityKey) -> Result<Option<AffinityBinding>, AffinityError> {
+            self.single.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(key).await
+        }
+
+        async fn read_many(
+            &self,
+            keys: &[AffinityKey],
+        ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
+            self.batched.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_many(keys).await
+        }
+
+        async fn compare_exchange(
+            &self,
+            key: &AffinityKey,
+            expected: &Expected,
+            binding: &AffinityBinding,
+        ) -> Result<WriteOutcome, AffinityError> {
+            self.inner.compare_exchange(key, expected, binding).await
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixes_are_probed_in_one_read_within_the_tenant() {
+        let (pools, signals) = fleet();
+        let store = Arc::new(Reads::default());
+        let selector = AffinitySelector::new(
+            signals.clone(),
+            OHIO.into(),
+            2.0,
+            Arc::new(
+                StoreBackedSessionAffinity::new(store.clone(), Duration::from_secs(60)).unwrap(),
+            ),
+            AffinityConfig::default(),
+        );
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(
+            pick_with(&selector, &pools, None, &keys(&[1, 2])).await,
+            "ohio-a"
+        );
+        set_occupancy(&pools, &signals, [0.5, 0.1, 0.5, 0.5]);
+        let second = keys(&[1, 2, 3, 4]);
+        assert_eq!(pick_with(&selector, &pools, None, &second).await, "ohio-a");
+        assert_eq!(store.batched.load(Ordering::Relaxed), 2);
+        assert_eq!(store.single.load(Ordering::Relaxed), 0);
+
+        // Another tenant sending the same input does not follow that pin.
+        let candidates = pools.iter().collect::<Vec<_>>();
+        let request = RoutingRequest::new("qwen")
+            .with_prefix(&second)
+            .with_tenant("another");
+        let target = selector.select(&request, &candidates).await.unwrap();
+        assert_eq!(target.frontend.host_str().unwrap(), "ohio-b");
+    }
+
+    #[tokio::test]
+    async fn a_named_session_outranks_the_input() {
+        let (pools, signals) = fleet();
+        let selector = selector(&signals, Duration::from_secs(60));
+        set_occupancy(&pools, &signals, [0.5, 0.1, 0.5, 0.5]);
+        assert_eq!(pick(&selector, &pools, Some("s")).await, "ohio-b");
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(
+            pick_with(&selector, &pools, None, &keys(&[1, 2])).await,
+            "ohio-a"
+        );
+
+        set_occupancy(&pools, &signals, [0.3, 0.3, 0.5, 0.5]);
+        let second = keys(&[1, 2, 3, 4]);
+        assert_eq!(
+            pick_with(&selector, &pools, Some("s"), &second).await,
+            "ohio-b"
+        );
+        assert_eq!(pick_with(&selector, &pools, None, &second).await, "ohio-a");
     }
 
     #[tokio::test]

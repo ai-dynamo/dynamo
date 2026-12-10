@@ -149,6 +149,15 @@ impl AffinityStore for CachedAffinityStore {
         Ok(binding)
     }
 
+    /// Goes straight to the store. Probes are mostly absent keys read once,
+    /// so caching them would only take room from sessions.
+    async fn read_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
+        self.inner.read_many(keys).await
+    }
+
     async fn compare_exchange(
         &self,
         key: &AffinityKey,
@@ -157,8 +166,12 @@ impl AffinityStore for CachedAffinityStore {
     ) -> Result<WriteOutcome, AffinityError> {
         match self.inner.compare_exchange(key, expected, binding).await {
             // This replica now knows the record exactly, revision included.
+            // A write that read nothing is not read back through the cache
+            // either, so it is not kept.
             Ok(WriteOutcome::Applied) => {
-                self.remember(key, Some(binding.clone()));
+                if *expected != Expected::Any {
+                    self.remember(key, Some(binding.clone()));
+                }
                 Ok(WriteOutcome::Applied)
             }
             // Someone else holds the record; whatever we cached is wrong, so
@@ -407,6 +420,28 @@ mod tests {
             cache.read(&key()).await,
             Err(AffinityError::InvalidRecord(_))
         ));
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probes_and_unconditional_writes_bypass_the_cache() {
+        let store = Counting::new();
+        let cache = cache(store.clone(), Duration::from_secs(60));
+        let keys = ["a", "b"].map(|session| AffinityKey {
+            session: session.into(),
+            ..key()
+        });
+        cache
+            .compare_exchange(&keys[0], &Expected::Any, &binding("rev"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let read = cache.read_many(&keys).await.unwrap();
+            assert_eq!(read[0].as_ref().unwrap().revision, "rev");
+            assert!(read[1].is_none());
+        }
+        // Both reads reached the store, and nothing was kept.
+        assert_eq!(store.reads.load(Ordering::Relaxed), 4);
         assert!(cache.is_empty());
     }
 }

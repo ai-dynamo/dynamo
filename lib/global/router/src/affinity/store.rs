@@ -48,6 +48,10 @@ pub enum Expected {
     /// read and `Absent` never matches a present item. Concurrent repairs are
     /// last-writer-wins, which is within what soft affinity already allows.
     Unreadable,
+    /// Whatever is there, or absent. Used when writing a derived prefix pin
+    /// without reading it first, so an expired or repeated prefix is updated
+    /// in place without a round trip.
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,25 @@ pub enum AffinityError {
 #[async_trait]
 pub trait AffinityStore: Send + Sync {
     async fn read(&self, key: &AffinityKey) -> Result<Option<AffinityBinding>, AffinityError>;
+
+    /// Reads each key in `keys`, in order, for a caller that writes none of
+    /// them back. A record that cannot be decoded reads as absent, since
+    /// there is nothing to repair. A remote store overrides this with one
+    /// round trip.
+    async fn read_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
+        let mut bindings = Vec::with_capacity(keys.len());
+        for key in keys {
+            bindings.push(match self.read(key).await {
+                Ok(binding) => binding,
+                Err(AffinityError::InvalidRecord(_)) => None,
+                Err(error) => return Err(error),
+            });
+        }
+        Ok(bindings)
+    }
 
     /// Applies `binding` only if the stored record still matches `expected`.
     /// A store must not silently convert an expired item into an absent item.

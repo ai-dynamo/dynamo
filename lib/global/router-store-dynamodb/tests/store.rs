@@ -345,3 +345,42 @@ async fn independent_selectors_and_restarts_reuse_persisted_bindings() {
     );
     table.delete().await;
 }
+
+#[tokio::test]
+#[ignore = "requires DynamoDB Local at DYNAMODB_LOCAL_ENDPOINT"]
+async fn read_many_returns_present_and_absent_keys_in_order() {
+    let table = Table::create().await;
+    let store = table.store();
+    let k1 = AffinityKey {
+        session: "\u{1}px:0000000000000001".into(),
+        ..key()
+    };
+    let k2 = AffinityKey {
+        session: "\u{1}px:0000000000000002".into(),
+        ..key()
+    };
+    let k3 = AffinityKey {
+        session: "\u{1}px:0000000000000003".into(),
+        ..key()
+    };
+    let b1 = binding("east", "rev-1");
+    let b3 = binding("west", "rev-3");
+    assert_eq!(
+        store
+            .compare_exchange(&k1, &Expected::Any, &b1)
+            .await
+            .unwrap(),
+        WriteOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .compare_exchange(&k3, &Expected::Any, &b3)
+            .await
+            .unwrap(),
+        WriteOutcome::Applied
+    );
+
+    let read = store.read_many(&[k1, k2, k3]).await.unwrap();
+    assert_eq!(read, [Some(b1), None, Some(b3)]);
+    table.delete().await;
+}

@@ -6,7 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Global Frontend
 
 An HTTP entry point that forwards requests to configured or discovered Dynamo pool
-frontends. It reads only each request's `model` and passes the request and the
+frontends. It reads each request's `model`, and under `affinity` the input of a
+request that names no session, and passes the request and the
 pool's response through as they are; the pool frontend owns validation,
 preprocessing, generation, and the response format. Pool identity types live
 in `dynamo-global-common`, and pool selection in `dynamo-global-router`.
@@ -53,14 +54,26 @@ the session is reused. It compares pools by how full they are against their own
 capacity: the fuller of their request slots (requests in flight over the
 requests their workers can run at once) and their KV blocks. So pools of any
 speed or size compare. A request goes to its session's pool, or, for a new
-session or a request without a session ID, to the least full pool in the
-nearest region. It goes elsewhere only when another pool has more than
-`--headroom-factor` (default 2) times that pool's spare capacity, choosing the
-nearest such pool, or when that pool is full, choosing the nearest pool with any
-room. The session's pin moves with it. Pins expire after
-`--session-idle-secs` (default 1800) without a request, and are held in this
-process unless `--affinity-store dynamodb` shares them (see
+session, to the least full pool in the nearest region. It goes elsewhere only
+when another pool has more than `--headroom-factor` (default 2) times that
+pool's spare capacity, choosing the nearest such pool, or when that pool is
+full, choosing the nearest pool with any room. The session's pin moves with it.
+Pins expire after `--session-idle-secs` (default 1800) without a request, and
+are held in this process unless `--affinity-store dynamodb` shares them (see
 [Session affinity storage](#session-affinity-storage)).
+
+A request's session is the one its headers name: `x-dynamo-session-id`, or a
+coding agent's own header: Claude Code's `x-claude-code-session-id` (sent with
+it, a subagent's `x-claude-code-agent-id` names the session instead), Codex's
+`thread-id`, or OpenCode's `x-session-id`.
+A request to `/v1/chat/completions`, `/v1/messages` or `/v1/responses` that
+names none continues the session of an earlier request whose whole input its
+own input begins with, as a conversation's next turn does.
+The input is the text of Anthropic's `system`, then each item of `messages` or
+of the Responses `input` (a string `input` being a user message). Field order,
+cache breakpoints, and reasoning do not count, so a client may change them in
+messages it sends again. A request that continues none, such as a
+conversation's first turn, starts a session.
 
 `affinity` needs `--region`, matching the pool's region (the cluster name for
 explicit pools). It reads each pool's load from the pool's PoolRelay, given per pool
@@ -140,6 +153,10 @@ undecodable row is repaired, and once the pin is past half its idle window
 turns of a conversation only read, and parallel requests of one session, such
 as concurrent tool calls, do not conflict with each other.
 
+A request that names no session costs more: it reads up to 16 of its input's
+prefixes in one `BatchGetItem`, and writes an item for its own input every
+time. Those reads are not cached.
+
 Reads are cached in this process for `--affinity-cache-ttl-ms` (default 1000,
 0 to disable) across at most `--affinity-cache-entries` sessions (default
 100000), so a busy session reads the table about once per TTL rather than once
@@ -152,8 +169,10 @@ loses its conditional write and is re-read.
 
 Provision the table yourself; the frontend never creates it. It needs a string
 partition key `itemHashKey`, a string sort key `sortKey`, and TTL enabled on
-`expiresAt`. On-demand capacity suits the access pattern: one `GetItem` per
-cache miss, and a `PutItem` only when a binding changes or needs a refresh.
+`expiresAt`. On-demand capacity suits the access pattern: for a named session,
+one `GetItem` per cache miss, and a `PutItem` only when a binding changes or
+needs a refresh; for a request that names none, one `BatchGetItem` and one
+`PutItem`.
 
 A Global Table (MREC) uses exactly this schema, and its pins are soft: last
 writer wins between regions. Conditional writes serialize against the
@@ -208,7 +227,7 @@ The frontend's role needs only item access on the table:
 ```json
 {
   "Effect": "Allow",
-  "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+  "Action": ["dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:PutItem"],
   "Resource": "arn:aws:dynamodb:<region>:<account>:table/dynamo-global-affinity"
 }
 ```
