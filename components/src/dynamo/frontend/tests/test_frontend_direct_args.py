@@ -146,8 +146,8 @@ def test_policy_scheduler_rejects_other_router_modes() -> None:
 def test_policy_scheduler_rejects_a_model_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Each replica is served under the name its scheduler reports. The flag used to pin
-    # that name, so ignoring it would drop the check without a word.
+    # Each replica is served under the name its scheduler reports, so the flag would be
+    # ignored. Refusing it tells the operator.
     policy_scheduler = [
         "--direct",
         "--direct-backend",
