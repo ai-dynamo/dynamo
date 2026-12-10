@@ -538,17 +538,16 @@ impl PrefillRouter {
                     } else {
                         let cell = Arc::new(std::sync::atomic::AtomicU32::new(block_size));
                         let workers_slot = Arc::clone(&context.classifier_workers);
-                        let classifier_ctx =
-                            dynamo_kv_router::plugins::request_classifier::RequestClassifierContext::with_dynamic_block_size(
-                                Arc::clone(&cell),
-                                move || {
-                                    let guard = workers_slot.read();
-                                    let Some(watch) = guard.as_ref() else {
-                                        return Vec::new();
-                                    };
-                                    crate::KvRouter::worker_infos_from_configs(&watch.borrow())
-                                },
-                            );
+                        let classifier_ctx = dynamo_admission::host::request_classifier_context(
+                            Arc::clone(&cell),
+                            move || {
+                                let guard = workers_slot.read();
+                                let Some(watch) = guard.as_ref() else {
+                                    return Vec::new();
+                                };
+                                crate::KvRouter::worker_infos_from_configs(&watch.borrow())
+                            },
+                        );
                         let runtime = plugins
                             .build_request_classifier_runtime(
                                 classifier_ctx,
@@ -1366,17 +1365,26 @@ mod tests {
         // The frontend's plugin bundle carries a request classifier, as `ModelWatcher` hands
         // it to the prefill router of a decode set.
         let classifiers_built = Arc::new(AtomicUsize::new(0));
+        let classifier_context = Arc::new(parking_lot::Mutex::new(None));
         let plugins = crate::plugins::RouterPluginBuilder::new(
             dynamo_kv_router::plugins::host::RouterPlugins::default().with_request_classifier(
                 Arc::new({
                     let classifiers_built = classifiers_built.clone();
-                    move |_context| {
+                    let classifier_context = classifier_context.clone();
+                    move |context| {
                         classifiers_built.fetch_add(1, Ordering::Relaxed);
+                        *classifier_context.lock() = Some(context);
                         Box::new(PassThroughClassifier)
                     }
                 }),
             ),
         );
+        let classifier_block_size = || {
+            classifier_context
+                .lock()
+                .as_ref()
+                .map(|context| context.block_size())
+        };
         let router = PrefillRouter::new_with_plugins(
             None,
             Arc::new(TestEndpointProvider::default()),
@@ -1406,6 +1414,7 @@ mod tests {
                 .expect("a KV prefill binding installs the configured classifier")
         };
         let retired_classifier = classifier_runtime(&router.binding().unwrap());
+        assert_eq!(classifier_block_size(), Some(64));
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[0]]))
@@ -1524,6 +1533,8 @@ mod tests {
             &retired_classifier
         ));
         assert_eq!(classifiers_built.load(Ordering::Relaxed), 1);
+        // The one classifier reads the block size of the binding that serves now.
+        assert_eq!(classifier_block_size(), Some(32));
         assert_eq!(
             router
                 .binding()

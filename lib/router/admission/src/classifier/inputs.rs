@@ -20,11 +20,11 @@ impl RequestClassifierContext {
         block_size: u32,
         workers: impl Fn() -> Vec<WorkerInfo> + Send + Sync + 'static,
     ) -> Self {
-        Self::with_dynamic_block_size(Arc::new(AtomicU32::new(block_size)), workers)
+        Self::with_shared_block_size(Arc::new(AtomicU32::new(block_size)), workers)
     }
 
-    /// Context whose `block_size` updates atomically when the backing pool is rebuilt.
-    pub fn with_dynamic_block_size(
+    /// The host's constructor: see `host::request_classifier_context`.
+    pub(crate) fn with_shared_block_size(
         block_size: Arc<AtomicU32>,
         workers: impl Fn() -> Vec<WorkerInfo> + Send + Sync + 'static,
     ) -> Self {
@@ -34,6 +34,9 @@ impl RequestClassifierContext {
         }
     }
 
+    /// The KV block size of the workers this context reports. A host that keeps one
+    /// classifier while its worker pool is rebuilt changes it, so read it where it is used,
+    /// not once when the classifier is built.
     pub fn block_size(&self) -> u32 {
         self.block_size.load(Ordering::Acquire)
     }

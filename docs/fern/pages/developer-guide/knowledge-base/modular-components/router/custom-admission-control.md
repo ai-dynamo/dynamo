@@ -227,7 +227,7 @@ The factory receives a `RequestClassifierContext` with router-wide information:
 
 | Accessor | Meaning |
 |---|---|
-| `block_size()` | Tokens per KV block |
+| `block_size()` | Tokens per KV block. It can change when a disaggregated prefill worker set is replaced, so read it where you use it, not once in the factory |
 | `workers()` | Registered worker ranks from cached discovery information, updated as worker registrations change |
 
 Each entry returned by `workers()` is the same `WorkerInfo` that [worker-selection plugins](custom-worker-selection.mdx) read:

@@ -126,9 +126,10 @@ Successful consumption adds no cleanup wait.
 ### Classifier ownership in disaggregated serving
 
 - `PrefillRouter` installs the classifier on each KV-routed prefill binding. The bindings of
-  one `PrefillRouter` share one classifier runtime while the block size is unchanged, so the
-  classifier keeps its state when the prefill target is rebuilt. The runtime is scoped to the
-  router's cancellation token.
+  one `PrefillRouter` share one classifier runtime, so the classifier keeps its state when the
+  prefill target is rebuilt. Its context reports the workers and the block size of the
+  binding that activated last; a classifier reads `block_size()` where it uses it. The runtime
+  is scoped to the router's cancellation token.
 - `PrefillRouter` starts the lifecycle, or resumes the one a failed attempt parked in
   `migration_state`, before prefill selection. The prefill scheduler classifies, queues and
   gates the request. `PrefillRouter` then emits `Sent(prefill_worker)` and judges the decode

@@ -496,6 +496,15 @@ pub fn request_progress(context_tokens: usize) -> RequestProgress {
     dynamo_admission::host::request_progress(context_tokens).0
 }
 
+/// A classifier context whose block size the test changes by storing to `block_size`, as a
+/// host does that keeps one classifier while its worker pool is rebuilt with another size.
+pub fn request_classifier_context(
+    block_size: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    workers: impl Fn() -> Vec<crate::plugins::WorkerInfo> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    dynamo_admission::host::request_classifier_context(block_size, workers)
+}
+
 /// A progress reading paired with its host-side updater, for tests that advance a request's
 /// observed context tokens while it is in flight.
 pub fn request_progress_pair(context_tokens: usize) -> (RequestProgress, RequestProgressUpdater) {
