@@ -674,6 +674,72 @@ fn inc_counter(
     expected[index] += 1;
 }
 
+#[tokio::test]
+async fn test_zstd_chat_request_body() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let card = ModelDeploymentCard::with_name_only("foo");
+    service
+        .model_manager()
+        .add_chat_completions_model("foo", card.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let json = br#"{"model":"foo","messages":[{"role":"user","content":"Hello"}],"max_tokens":3}"#;
+    let compressed = zstd::stream::encode_all(json.as_slice(), 0).unwrap();
+    for encoding in ["zstd", "Zstd"] {
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("content-encoding", encoding)
+            .body(compressed.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let response: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(response["model"], "foo");
+    }
+
+    // Valid JSON padded past the decoded limit. Generate the padding as a stream.
+    use std::io::Read as _;
+    let limit = dynamo_http_server::request::get_body_limit();
+    let padded_json = json
+        .as_slice()
+        .chain(std::io::repeat(b' ').take(limit as u64));
+    let oversized = zstd::stream::encode_all(padded_json, 0).unwrap();
+    assert!(oversized.len() < limit);
+    let response = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    token.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[allow(deprecated)]
 #[tokio::test]
 async fn test_http_service() {
@@ -1371,8 +1437,7 @@ async fn test_enabled_batch_api_routes_are_documented_and_return_not_implemented
 // upstream async-openai migration. They depended on the forked
 // dynamo_protocols::config and http::client modules which no longer exist.
 // TODO: Rewrite these tests using the upstream async-openai client.
-#[tokio::test]
-async fn test_client_disconnect_cancellation_unary() {
+async fn check_client_disconnect_cancellation(stream: bool) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .enable_chat_endpoints(true)
@@ -1413,7 +1478,7 @@ async fn test_client_disconnect_cancellation_unary() {
     let request = dynamo_protocols::types::CreateChatCompletionRequestArgs::default()
         .model("slow-model")
         .messages(vec![message])
-        .stream(false) // Test unary response
+        .stream(stream)
         .build()
         .expect("Failed to build request");
 
@@ -1435,72 +1500,11 @@ async fn test_client_disconnect_cancellation_unary() {
 }
 
 #[tokio::test]
-async fn test_client_disconnect_cancellation_streaming() {
+async fn test_client_disconnect_cancellation() {
     dynamo_runtime::logging::init();
-
-    let (listener, port) = bind_random_port().await;
-    let service = HttpService::builder()
-        .enable_chat_endpoints(true)
-        .enable_cmpl_endpoints(true)
-        .port(port)
-        .build()
-        .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
-
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-
-    // Start the service
-    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
-
-    // Wait for service to be ready
-    wait_for_service_ready(port).await;
-
-    // Create a long-running engine (10 seconds)
-    let card = ModelDeploymentCard::with_name_only("slow-stream-model");
-    let long_running_engine = Arc::new(LongRunningEngine::new(10_000));
-    manager
-        .add_chat_completions_model(
-            "slow-stream-model",
-            card.mdcsum(),
-            long_running_engine.clone(),
-        )
-        .unwrap();
-
-    let client = reqwest::Client::new();
-
-    let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
-        dynamo_protocols::types::ChatCompletionRequestUserMessage {
-            content: dynamo_protocols::types::ChatCompletionRequestUserMessageContent::Text(
-                "This will stream for a long time".to_string(),
-            ),
-            name: None,
-        },
-    );
-
-    let request = dynamo_protocols::types::CreateChatCompletionRequestArgs::default()
-        .model("slow-stream-model")
-        .messages(vec![message])
-        .stream(true) // Test streaming response
-        .build()
-        .expect("Failed to build request");
-
-    let request_task = tokio::spawn(async move {
-        client
-            .post(format!("http://localhost:{}/v1/chat/completions", port))
-            .json(&request)
-            .send()
-            .await
-    });
-
-    long_running_engine.wait_for_started().await;
-    request_task.abort();
-    assert!(request_task.await.unwrap_err().is_cancelled());
-    long_running_engine.wait_for_cancellation().await;
-
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    for stream in [false, true] {
+        check_client_disconnect_cancellation(stream).await;
+    }
 }
 
 #[tokio::test]
@@ -2631,6 +2635,44 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
     task.await.unwrap();
 }
 
+/// A non-streaming response assembled after the client hung up is never
+/// delivered, so it is metered as a cancellation, as chat and Responses do.
+#[tokio::test]
+async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
+    let engine = Arc::new(SilentEngine::new(OnKill::EndStream));
+    let (port, metrics, cancel_token, task) =
+        start_anthropic_first_event_service(engine.clone()).await;
+
+    let mut body = anthropic_stream_body();
+    body["stream"] = serde_json::json!(false);
+    let request_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .json(&body)
+            .send()
+            .await
+    });
+
+    engine.wait_for_started().await;
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    engine.wait_for_cancellation().await;
+
+    wait_for_counter(
+        &metrics,
+        DELAYED_ERROR_MODEL,
+        &Endpoint::AnthropicMessages,
+        &RequestType::Unary,
+        &Status::Error,
+        &ErrorType::Cancelled,
+        1,
+    )
+    .await;
+
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
 /// A disconnect during the pre-commit wait is one disconnect, metered as a
 /// cancellation, whatever the backend does with the kill.
 ///
@@ -2726,17 +2768,9 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
 
 #[tokio::test]
 async fn test_disconnect_during_pre_commit_wait_is_recorded_once() {
-    assert_pre_commit_disconnect_is_recorded_once(OnKill::StayPending).await;
-}
-
-#[tokio::test]
-async fn test_disconnect_during_pre_commit_wait_is_recorded_once_when_backend_ends_on_kill() {
-    assert_pre_commit_disconnect_is_recorded_once(OnKill::EndStream).await;
-}
-
-#[tokio::test]
-async fn test_disconnect_during_pre_commit_wait_is_recorded_once_when_backend_fails_on_kill() {
-    assert_pre_commit_disconnect_is_recorded_once(OnKill::FailStream).await;
+    for on_kill in [OnKill::StayPending, OnKill::EndStream, OnKill::FailStream] {
+        assert_pre_commit_disconnect_is_recorded_once(on_kill).await;
+    }
 }
 
 const BATCH_FAILING_PROMPT: &str = "fail-before-first-event";
@@ -3766,6 +3800,62 @@ async fn post_images_generation(port: u16) -> reqwest::Response {
         .unwrap()
 }
 
+struct LargeImageEngine;
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateImageRequest>, ManyOut<Annotated<NvImagesResponse>>, Error>
+    for LargeImageEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateImageRequest>,
+    ) -> Result<ManyOut<Annotated<NvImagesResponse>>, Error> {
+        let (_, context) = request.transfer(());
+        let response = large_image_response();
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::iter([Annotated::from_data(response)])),
+            context.context(),
+        ))
+    }
+}
+
+fn large_image_response() -> NvImagesResponse {
+    use dynamo_frontend_protocols::openai::images::ImageData;
+
+    let mut response = NvImagesResponse::empty();
+    response.created = 1;
+    response.data.push(ImageData {
+        b64_json: Some("aZ09".repeat(32 * 1024)),
+        revised_prompt: None,
+        url: None,
+    });
+    response
+}
+
+#[tokio::test]
+async fn test_images_large_response_preserves_content_length_and_json() {
+    let (port, cancel, task) = start_images_service(Arc::new(LargeImageEngine)).await;
+    timeout(std::time::Duration::from_secs(5), async {
+        let response = post_images_generation(port).await;
+        let expected = serde_json::to_vec(&large_image_response()).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.headers()["content-length"],
+            expected.len().to_string()
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Images engine that must not receive a request. The frontend rejects the
 /// request before dispatch. A call to `generate` is a test failure.
 struct UncalledImagesEngine {}
@@ -4105,13 +4195,10 @@ mod zero_top_logprobs {
     }
 
     #[tokio::test]
-    async fn nonstreaming_top_zero_preserves_chosen_logprobs() {
-        run_case(false).await;
-    }
-
-    #[tokio::test]
-    async fn streaming_top_zero_preserves_chosen_logprobs() {
-        run_case(true).await;
+    async fn top_zero_preserves_chosen_logprobs() {
+        for stream in [false, true] {
+            run_case(stream).await;
+        }
     }
 }
 
@@ -4528,27 +4615,14 @@ async fn check_reject_media_anthropic(status: StatusCode) {
 }
 
 #[tokio::test]
-async fn test_reject_media_refuses_streaming_request_before_routing() {
-    check_reject_media_openai(StatusCode::TOO_MANY_REQUESTS).await;
-}
-
-#[tokio::test]
-async fn test_reject_media_preserves_openai_422() {
-    check_reject_media_openai(StatusCode::UNPROCESSABLE_ENTITY).await;
-}
-
-#[tokio::test]
-async fn test_reject_media_refuses_text_only_images_anthropic() {
-    check_reject_media_anthropic(StatusCode::TOO_MANY_REQUESTS).await;
-}
-
-#[tokio::test]
-async fn test_reject_media_preserves_anthropic_422() {
-    check_reject_media_anthropic(StatusCode::UNPROCESSABLE_ENTITY).await;
-}
-
-#[tokio::test]
-async fn test_reject_media_preserves_anthropic_default_415() {
+async fn test_reject_media_refuses_before_routing() {
+    for s in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    ] {
+        check_reject_media_openai(s).await;
+        check_reject_media_anthropic(s).await;
+    }
     check_reject_media_anthropic(StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
 }
 

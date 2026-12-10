@@ -1,6 +1,6 @@
 # lib/frontend/discovery
 
-`dynamo-discovery` owns the frontend's model catalog (`ModelWatcher`, `ModelDiscoveryController`, `ModelManager`, `Model`, `WorkerSet`, `pipeline`) and its catalog-started neighbors (`shared_cache`, `lora`, `chat_input`, `engines`). `types` holds the engine type of each API, which needs the runtime and so stays out of `dynamo-frontend-protocols`. Read [`src/AGENTS.md`](src/AGENTS.md) before changing WorkerSet admission, succession, or readiness.
+`dynamo-discovery` owns the frontend's model catalog (`ModelWatcher`, `ModelDiscoveryController`, `ModelManager`, `Model`, `WorkerSet`, `pipeline`) and its catalog-started neighbors (`shared_cache`, `lora`, `chat_input`, `engines`). `types` holds the engine type of each API, which needs the runtime and so stays out of `dynamo-frontend-protocols`. `experimental` holds the engine types of experimental APIs (today `actions`), which have no compatibility guarantee, one file per API; `types::experimental` re-exports them. See [`lib/frontend/protocols/AGENTS.md`](../protocols/AGENTS.md). Read [`src/AGENTS.md`](src/AGENTS.md) before changing WorkerSet admission, succession, or readiness.
 
 ## Rules
 

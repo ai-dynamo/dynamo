@@ -21,9 +21,21 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 ## v1.8.0 - Upcoming
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed legacy in-process LMCache (`LMCacheConnectorV1`) support on vLLM CUDA** ([#20224](https://github.com/ai-dynamo/dynamo/issues/20224)). Upstream LMCache `0.5.8` removed the in-process adapter in favor of the standalone multiprocess `lmcache server` (`LMCacheMPConnector`), and vLLM `0.35` ships Python 3.14 where `lmcache==0.5.6` is unavailable. The legacy CUDA launch scripts (`agg_lmcache.sh`, `agg_lmcache_multiproc.sh`, `disagg_lmcache.sh`) have been removed.
+
+  > **Migrate:** Use `LMCacheMPConnector` with `lmcache server` (local: `examples/backends/vllm/launch/agg_lmcache_mp.sh`; Kubernetes: [Deploy LMCache MP](../../../kubernetes/kv-cache-offloading/lmcache.mdx)) for shared or multi-tier offloading, or vLLM's built-in `OffloadingConnector` for single-worker local CPU offloading.
+
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **The `tcp` default response plane** ([#20271](https://github.com/ai-dynamo/dynamo/pull/20271)). Dynamo v2.0.0 makes `velo` the default response plane. In v1.8 and v1.9, a frontend or worker started with neither `--response-plane` nor `DYN_RESPONSE_PLANE` set still uses `tcp` and logs a warning at startup. A process with any `DYN_TCP_TLS_*` path set or `DYN_TCP_TLS_INSECURE` true stays on `tcp` after the change, because Velo has no TLS, and does not warn.
+
+  > **Migrate:** To keep `tcp`, set `DYN_RESPONSE_PLANE=tcp` (or pass `--response-plane tcp`) on frontends and workers. To switch before v2.0.0, set `DYN_RESPONSE_PLANE=velo` (or pass `--response-plane velo`) on both.
+
 <span className="dynref-badge dynref-badge--amber">Deprecated</span> **Anthropic Messages API enablement options** ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025)). The frontend serves the Anthropic Messages API by default for chat models. The `DYN_ENABLE_ANTHROPIC_API` environment variable, `--enable-anthropic-api` and `--no-enable-anthropic-api` flags, and `EntrypointArgs(enable_anthropic_api=...)` Python keyword are accepted for compatibility but have no effect in v1.8. Setting `DYN_ENABLE_ANTHROPIC_API=0` no longer disables the API. These options warn on use and are scheduled for removal in v1.9.
 
   > **Migrate:** Unset `DYN_ENABLE_ANTHROPIC_API` and remove the flags or keyword from launch commands and Python callers. No replacement setting is needed.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Prometheus labels for discovery instance IDs now use lowercase hexadecimal.** This affects `worker_id` on frontend per-worker gauges and runtime-backed Planner per-engine gauges, and the `router_worker_id` and `router_id` labels ([#19460](https://github.com/ai-dynamo/dynamo/pull/19460)).
+
+  > **Migrate:** Update exact-match selectors in dashboards and alerts. For worker 123, change `worker_id="123"` to `worker_id="7b"`. During a rolling upgrade, scope per-worker queries to one exporter version because the same digit-only label can identify different workers. See [Metric Labels](../../observability/metric-labels.mdx#runtime-injected-labels).
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend rejects `--router-policy-config` combined with a `--router-mode` other than `kv`.** A policy file now selects each role's worker-selection policy without `--router-mode kv`. Previously, a policy file passed with `round-robin`, `random`, `least-loaded`, `direct`, or `device-aware-weighted` was silently ignored, and so was a policy file passed with no `--router-mode`: that frontend ran `round-robin` and now routes by the file. `--router-mode kv` still works, with or without a policy file.
 
@@ -275,6 +287,18 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Update `DYN_LOG` filters from `dynamo_llm::mocker=<level>` to `dynamo_mocker_engine=<level>`, and import moved Rust items directly from their owner crates above. `dynamo-llm` does not re-export them.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend host owns the model catalog, the request metrics, and the system routes for every input.** The HTTP, KServe gRPC, and interactive text frontends now start through one host in `dynamo-llm` that discovers models, builds the routers, registers the frontend metrics, serves `/health`, `/live`, and `/metrics`, and drains requests in flight on shutdown. For a client, the HTTP frontend changes only in when a model route is on (see the table). The KServe gRPC frontend no longer starts an HTTP service with every model route disabled: the host serves its system routes on `--grpc-metrics-port`.
+
+| Area | Before | Now |
+| :---- | :---- | :---- |
+| KServe gRPC frontend, `/metrics` | The model configuration and migration metrics were not populated, and the `dynamo_router_*` metrics were not registered | Served, as on the HTTP frontend |
+| KServe gRPC frontend, `--grpc-metrics-port` | Also answered `/v1/models` (the discovered models), `/openapi.json`, and `/docs` | Serves `/health`, `/live`, and `/metrics` |
+| KServe gRPC frontend, shutdown | Stopped accepting connections and waited for open streams | Reports not ready and rejects new inference RPCs while it drains. An open stream ends when the drain starts if it is idle, and after its current response if not. RPCs still running after `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` (default 5 s) are cancelled, then it stops |
+| HTTP frontend, which model routes are on | A route turned on when a registered model card named its model type | A route is on while a registered model has an engine for it |
+| HTTP frontend given a TLS certificate or key file that is missing or invalid | A missing file failed after the trace sinks had started; an unreadable or invalid file failed after discovery had started | Fails before the trace sinks, discovery, or any listener starts |
+
+  > **Migrate:** A probe that read `/v1/models` on the KServe gRPC metrics port uses `/health` on that port. The model list is no longer served there; check a model by name with the gRPC `ModelReady` or `ModelMetadata` call. The TLS flags still apply to the HTTP frontend's own port only; the KServe gRPC metrics port stays plain HTTP.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.
@@ -344,6 +368,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | `protocols::ActiveLoad` | Not re-exported, because `dynamo-state-sync`, which defines it, depends on `dynamo-kv-router`. Import `dynamo_state_sync::load::ActiveLoad`. |
 
   > **Migrate:** Delete the import. If the code depended on one of these for behavior, the `Reason` column names what owns it now; otherwise there is nothing to port.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **`IndexerQueryRequest` has a new public field, `max_reusable_blocks`** ([#16875](https://github.com/ai-dynamo/dynamo/pull/16875)). The Router sets it on every query whose prompt token length it knows, and the indexer applies it only to the workers of a hybrid model (attention plus recurrent state). Rust code that builds the request with a struct literal that lists every field no longer compiles, including through the `dynamo_kv_router` alias. The wire format is unchanged for existing clients: the field is optional, and a sender omits it when it is unset.
+
+  > **Migrate:** End the struct literal with `..Default::default()`, or set `max_reusable_blocks: None`.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Control-token spellings in chat request text tokenize as text by default** ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159)). With `--dyn-chat-processor dynamo`, Jinja chat templates treat recognized control-token spellings in messages, tool definitions, and `response_format` values as ordinary text. Templates can still interpret markers they read from assistant history. Dynamo rejects rendered chat prompts containing NUL bytes before tokenization.
 
