@@ -1299,7 +1299,7 @@ from dynamo.planner.reconfiguration import PlannerReconfiguration
 PlannerReconfiguration(planner: NativePlannerBase) -> None
 ```
 
-[`components/src/dynamo/planner/reconfiguration.py#L410`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L410)
+[`components/src/dynamo/planner/reconfiguration.py#L413`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L413)
 
 **Public methods**
 
@@ -1311,7 +1311,7 @@ __init__(planner: NativePlannerBase) -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L411)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L414)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-get-config">get_config</h4>
 
@@ -1321,7 +1321,7 @@ get_config() -> dict[str, Any]
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L421)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L424)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-submit">submit</h4>
 
@@ -1331,7 +1331,7 @@ submit(request: ReconfigureRequest) -> dict[str, Any]
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L437)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L440)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-apply-decision">apply_decision</h4>
 
@@ -1347,7 +1347,7 @@ decision's ``observations`` and tracked past its deadline, and the
 decision dropped (``ConfigurationConflict``) when another update
 activates first. Raises on any failure; nothing changes then.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L526)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L529)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-get-operation">get_operation</h4>
 
@@ -1357,7 +1357,7 @@ get_operation(operation_id: str) -> dict[str, Any] | None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L636)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L639)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-handle-request">handle_request</h4>
 
@@ -1367,7 +1367,7 @@ handle_request(request: dict[str, Any]) -> dict[str, Any]
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L640)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L643)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-register">register</h4>
 
@@ -1377,7 +1377,7 @@ register(runtime: DistributedRuntime) -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L670)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L673)
 
 <h4 id="api-dynamo-planner-reconfiguration-plannerreconfiguration-close">close</h4>
 
@@ -1387,7 +1387,7 @@ close() -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L682)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L685)
 </Accordion>
 
 <Accordion id="api-dynamo-planner-core-state-machine-plannerscalingstate" title="PlannerScalingState (class)">
@@ -1410,7 +1410,7 @@ Builtin orchestrator plugins use this class directly as their private
 shared core while the remaining cross-plugin state is being split into
 explicit pipeline artifacts.
 
-[`components/src/dynamo/planner/core/state_machine.py#L79`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L79)
+[`components/src/dynamo/planner/core/state_machine.py#L81`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L81)
 
 **Public methods**
 
@@ -1422,7 +1422,7 @@ __init__(config: PlannerConfig, capabilities: Optional[WorkerCapabilities] = Non
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L92)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L94)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-update-capabilities">update_capabilities</h4>
 
@@ -1432,7 +1432,7 @@ update_capabilities(capabilities: WorkerCapabilities) -> None
 
 Replace the current worker capabilities.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L207)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L214)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-load-benchmark-fpms">load_benchmark_fpms</h4>
 
@@ -1442,7 +1442,7 @@ load_benchmark_fpms(prefill_fpms: Optional[list[ForwardPassMetrics]] = None, dec
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L230)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L237)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-begin-tick">begin_tick</h4>
 
@@ -1452,7 +1452,7 @@ begin_tick() -> None
 
 Reset per-tick diagnostics before builtin plugins run.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L251)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L258)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-reset-throughput-lower-bounds">reset_throughput_lower_bounds</h4>
 
@@ -1466,7 +1466,7 @@ For a planner whose throughput scaling turns off at runtime: load
 scaling would otherwise stay floored at a target nothing updates.
 The feedforward state goes with the bounds.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L255)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L262)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-reset-load-gates">reset_load_gates</h4>
 
@@ -1476,7 +1476,7 @@ reset_load_gates() -> None
 
 Forget the state of the load gates, for a planner whose load scaling turns on at runtime: it describes the load ticks before it went off. The grace of the "no request flow" warning counts from here.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L274)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L281)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-observe-clock">observe_clock</h4>
 
@@ -1486,7 +1486,7 @@ observe_clock(now_s: float) -> None
 
 Set the planner clock of the current tick (simulated time in replay).
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L288)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L295)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-observe-request-flow">observe_request_flow</h4>
 
@@ -1496,7 +1496,7 @@ observe_request_flow(now_s: float, duration_s: float, arrivals: float, completio
 
 Feed the requests that arrived and completed in the interval of ``duration_s`` ending at ``now_s``.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L294)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L301)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-observe-request-duration">observe_request_duration</h4>
 
@@ -1506,7 +1506,7 @@ observe_request_duration(duration_s: float, count: float) -> None
 
 Feed the mean duration of ``count`` requests that just completed.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L301)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L308)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-recent-request-flow">recent_request_flow</h4>
 
@@ -1516,7 +1516,7 @@ recent_request_flow() -> Optional[tuple[float, float]]
 
 ``(arrivals, completions)`` over the request-flow window; None when unknown.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L305)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L312)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-observe-worker-counts">observe_worker_counts</h4>
 
@@ -1526,7 +1526,7 @@ observe_worker_counts(counts: WorkerCounts) -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L312)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L319)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-observe-fpm">observe_fpm</h4>
 
@@ -1536,7 +1536,7 @@ observe_fpm(obs: FpmObservations) -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L315)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L322)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-observe-runtime-metadata">observe_runtime_metadata</h4>
 
@@ -1546,7 +1546,7 @@ observe_runtime_metadata(*, kv_hit_rate: Optional[float] = None, accept_length: 
 
 Update last-value runtime metadata without touching prediction history.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L320)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L327)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-install-regressions">install_regressions</h4>
 
@@ -1556,7 +1556,7 @@ install_regressions(*, prefill: Optional[PlannerEnginePerfModel] = None, decode:
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L331)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L338)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-advance-load">advance_load</h4>
 
@@ -1566,7 +1566,7 @@ advance_load(obs: FpmObservations, *, predicted_kv_hit_rate: Optional[float] = N
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L345)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L352)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-advance-throughput-from-prediction">advance_throughput_from_prediction</h4>
 
@@ -1580,7 +1580,7 @@ The PREDICT plugin owns load prediction history. This method consumes
 only explicit prediction output so PROPOSE never re-runs prediction or
 depends on hidden predictor state.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L479)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L487)
 
 <h4 id="api-dynamo-planner-core-state-machine-plannerscalingstate-diagnostics">diagnostics</h4>
 
@@ -1590,7 +1590,7 @@ diagnostics() -> TickDiagnostics
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L537)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/state_machine.py#L550)
 </Accordion>
 
 <Accordion id="api-dynamo-planner-core-types-pooltrafficdemand" title="PoolTrafficDemand (class)">
@@ -2280,7 +2280,7 @@ a spec, P4 or DGD change. A runtime change of an inherited ``ttft_ms`` or
 until such a rebuild, which would then apply the new SLA and, through its
 new fingerprint, reset the persisted retune state.
 
-[`components/src/dynamo/planner/reconfiguration.py#L246`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L246)
+[`components/src/dynamo/planner/reconfiguration.py#L249`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L249)
 </Accordion>
 
 <Accordion id="api-dynamo-planner-core-batch-policy-plan-batch-schedule" title="plan_batch_schedule (function)">
@@ -2318,7 +2318,7 @@ one when throughput scaling turns on, when a predictor field changes, or
 when ``throughput_adjustment_interval_seconds`` changes: the interval is
 the predictor's step and the bucket length of its history.
 
-[`components/src/dynamo/planner/reconfiguration.py#L280`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L280)
+[`components/src/dynamo/planner/reconfiguration.py#L283`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L283)
 </Accordion>
 
 <Accordion id="api-dynamo-planner-reconfiguration-prepare-predictor" title="prepare_predictor (function)">
@@ -2336,7 +2336,7 @@ prepare_predictor(config: PlannerConfig, capabilities: WorkerCapabilities, obser
 has too few effective points, so a predictor is never swapped in cold by
 accident.
 
-[`components/src/dynamo/planner/reconfiguration.py#L301`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L301)
+[`components/src/dynamo/planner/reconfiguration.py#L304`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L304)
 </Accordion>
 
 <Accordion id="api-dynamo-planner-reconfiguration-runtime-candidate-errors" title="runtime_candidate_errors (function)">
@@ -2350,7 +2350,7 @@ from dynamo.planner.reconfiguration import runtime_candidate_errors
 runtime_candidate_errors(candidate: PlannerConfig, capabilities: WorkerCapabilities) -> list[str]
 ```
 
-[`components/src/dynamo/planner/reconfiguration.py#L230`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L230)
+[`components/src/dynamo/planner/reconfiguration.py#L233`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L233)
 </Accordion>
 
 <Accordion id="api-dynamo-planner-reconfiguration-runtime-configuration-errors" title="runtime_configuration_errors (function)">
@@ -2368,5 +2368,5 @@ Checks budget ordering, the GPU footprint of the minimum endpoints against
 ``max_gpu_budget`` and, when ``power_budget`` is set and per-replica watts
 are known, their power footprint. An empty list means the values fit.
 
-[`components/src/dynamo/planner/reconfiguration.py#L157`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L157)
+[`components/src/dynamo/planner/reconfiguration.py#L160`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/reconfiguration.py#L160)
 </Accordion>
