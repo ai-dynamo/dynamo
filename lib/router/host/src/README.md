@@ -117,8 +117,8 @@ Successful consumption adds no cleanup wait.
 | Stage | Router | Selection | Books | Notes |
 |---|---|---|---|---|
 | Aggregated | `RoutingHost` of the aggregated set | KV or builtin | Yes (KV) | Owns the request's classifier lifecycle. |
-| Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter` | Yes (KV) | Owns the request's classifier lifecycle. |
-| Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | Never starts the classifier; a prefill retry must leave a parked decode lifecycle alone. |
+| Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter` (pass-through queue in disagg) | Yes (KV) | Drives `Responding` / `Completed` / `Aborted` on the classifier lifecycle handed off from Prefill (or owns it when no classifier is installed on Prefill). |
+| Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | In disagg, owns `RequestClassifier` + `DispatchGate`, emits `Sent(prefill_worker)`, and hands `RequestLifecycle` to Decode via `Context` (completing directly on 1-token terminal EOS). When no classifier is installed on Prefill, leaves any parked decode lifecycle alone. |
 | Encode | `EncoderRouter` | Round-robin `PushRouter`; no `KvRouter` | No | Optional consumers fall back inline; consumers declaring `requires_encoder_result` fail closed. |
 
 ### Prefill hop

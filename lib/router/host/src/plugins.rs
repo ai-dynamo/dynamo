@@ -87,14 +87,38 @@ pub fn push_router_options<T, U>() -> PushRouterOptions<T, U> {
 }
 
 /// Carries configured plugins through the host's shared router construction.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RouterPluginBuilder {
     plugins: RouterPlugins,
+    install_request_classifier: bool,
+}
+
+impl Default for RouterPluginBuilder {
+    fn default() -> Self {
+        Self {
+            plugins: RouterPlugins::default(),
+            install_request_classifier: true,
+        }
+    }
 }
 
 impl RouterPluginBuilder {
     pub fn new(plugins: RouterPlugins) -> Self {
-        Self { plugins }
+        Self {
+            plugins,
+            install_request_classifier: true,
+        }
+    }
+
+    pub fn has_request_classifier(&self) -> bool {
+        self.install_request_classifier && self.plugins.request_classifier().is_some()
+    }
+
+    pub fn without_request_classifier(&self) -> Self {
+        Self {
+            plugins: self.plugins.clone(),
+            install_request_classifier: false,
+        }
     }
 
     pub fn validate_config(
@@ -123,7 +147,9 @@ impl RouterPluginBuilder {
     }
 
     pub fn install(&self, router: &KvRouter) -> anyhow::Result<()> {
-        if let Some(factory) = self.plugins.request_classifier() {
+        if self.install_request_classifier
+            && let Some(factory) = self.plugins.request_classifier()
+        {
             router.install_request_classifier(factory(router.request_classifier_context()))?;
         }
         Ok(())

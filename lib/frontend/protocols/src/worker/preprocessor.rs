@@ -398,10 +398,6 @@ pub struct PreprocessedRequest {
     #[serde(skip)]
     pub migration_state: Option<MigrationState>,
 
-    #[builder(default)]
-    #[serde(skip)]
-    pub request_lifecycle: Option<crate::request_state::migration::RequestLifecycleHandoff>,
-
     /// Updates the engine-native body for a migration retry. On a pipeline
     /// built with `Migration::requiring_continuation`, a request without one
     /// does not migrate. Frontend-only.

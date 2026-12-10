@@ -139,16 +139,14 @@ impl RoutingHost {
                     .as_ref()
                     .and_then(|state| state.take_request_lifecycle())
             }
-            RequestPhase::Decode | RequestPhase::Aggregated => request
-                .request_lifecycle
-                .as_ref()
-                .and_then(|handoff| handoff.take())
-                .or_else(|| {
+            RequestPhase::Decode | RequestPhase::Aggregated => {
+                take_handoff_request_lifecycle(request).or_else(|| {
                     request
                         .migration_state
                         .as_ref()
                         .and_then(|state| state.take_request_lifecycle())
-                }),
+                })
+            }
         };
         if lifecycle.is_none() {
             lifecycle = self
@@ -169,19 +167,7 @@ impl RoutingHost {
                             classifier_error,
                         ));
                     }
-                    if crate::migration::is_migratable(error.as_ref())
-                        && crate::lora_routing::allows_replay(request)
-                        && let Some(state) = request.migration_state.as_ref()
-                    {
-                        lifecycle.prepare_retry();
-                        state.store_request_lifecycle(lifecycle);
-                    } else {
-                        lifecycle.abort(Some(
-                            dynamo_frontend_protocols::request_state::migration::owned_abort_error(
-                                error.as_ref(),
-                            ),
-                        ));
-                    }
+                    park_or_abort_request_lifecycle(Some(lifecycle), request, error.as_ref());
                 }
                 return Err(error);
             }
@@ -709,21 +695,11 @@ impl RoutingHost {
         let metadata = match prepare(&mut request, route_target(prefill_worker)) {
             Ok(metadata) => metadata,
             Err(error) => {
-                if let Some(mut lifecycle) = request_lifecycle.take() {
-                    if crate::migration::is_migratable(error.as_ref())
-                        && crate::lora_routing::allows_replay(&request)
-                        && let Some(state) = request.migration_state.as_ref()
-                    {
-                        lifecycle.prepare_retry();
-                        state.store_request_lifecycle(lifecycle);
-                    } else {
-                        lifecycle.abort(Some(
-                            dynamo_frontend_protocols::request_state::migration::owned_abort_error(
-                                error.as_ref(),
-                            ),
-                        ));
-                    }
-                }
+                park_or_abort_request_lifecycle(
+                    request_lifecycle.take(),
+                    request.content(),
+                    error.as_ref(),
+                );
                 plan.abort(Some(&error)).await;
                 return Err(error);
             }
@@ -742,11 +718,7 @@ impl RoutingHost {
                         lifecycle.prepare_retry();
                         state.store_request_lifecycle(lifecycle);
                     } else {
-                        lifecycle.abort(Some(
-                            dynamo_frontend_protocols::request_state::migration::owned_abort_error(
-                                error.as_ref(),
-                            ),
-                        ));
+                        lifecycle.abort(Some(owned_abort_error(error.as_ref())));
                     }
                 }
                 return Err(error);

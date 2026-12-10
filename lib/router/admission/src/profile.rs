@@ -267,6 +267,8 @@ mod tests {
             .with_prefill_busy_threshold_frac(Some(0.5))
             .with_decode_busy_threshold_frac(Some(0.8));
         interactive.request_queue_limit_per_worker = Some(4);
+        interactive.raw_isl_token_queue_limit_per_worker = Some(100);
+        interactive.cached_token_queue_limit_per_worker = Some(0);
         interactive.slo_ttft_ms = std::num::NonZeroU32::new(500);
         interactive.controlled_delay = true;
 
@@ -282,7 +284,10 @@ mod tests {
                 .classes()
                 .iter()
                 .all(|class| !class.queueing_enabled()
+                    && !class.never_queues()
                     && class.request_queue_limit_per_worker.is_none()
+                    && class.raw_isl_token_queue_limit_per_worker.is_none()
+                    && class.cached_token_queue_limit_per_worker.is_none()
                     && class.slo_ttft_ms.is_none()
                     && !class.controlled_delay)
         );

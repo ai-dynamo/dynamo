@@ -75,6 +75,54 @@ const OUTPUT_REPLAY_CONSUMER_RUNTIME_KEY: &str = "output_replay_consumer";
 /// Bounds the wait for a worker's trailing typed error after a terminal frame.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) const PREFILL_REQUEST_LIFECYCLE_CONTEXT_KEY: &str = "prefill_request_lifecycle_handoff";
+
+#[derive(Debug, Clone)]
+pub(crate) struct RequestLifecycleHandoff {
+    inner: Arc<parking_lot::Mutex<Option<Box<dynamo_scheduler::host::RequestLifecycle>>>>,
+}
+
+impl RequestLifecycleHandoff {
+    pub(crate) fn new(lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>) -> Self {
+        Self {
+            inner: Arc::new(parking_lot::Mutex::new(Some(lifecycle))),
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
+        self.inner.lock().take()
+    }
+}
+
+pub(crate) fn take_handoff_request_lifecycle(
+    request: &SingleIn<PreprocessedRequest>,
+) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
+    request
+        .get_optional::<RequestLifecycleHandoff>(PREFILL_REQUEST_LIFECYCLE_CONTEXT_KEY)
+        .ok()
+        .flatten()
+        .and_then(|handoff| handoff.take())
+}
+
+pub(crate) fn park_or_abort_request_lifecycle(
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    request: &PreprocessedRequest,
+    error: &AbortCause,
+) {
+    let Some(mut lifecycle) = lifecycle else {
+        return;
+    };
+    if crate::migration::is_migratable(error)
+        && crate::lora_routing::allows_replay(request)
+        && let Some(state) = request.migration_state.as_ref()
+    {
+        lifecycle.prepare_retry();
+        state.store_request_lifecycle(lifecycle);
+    } else {
+        lifecycle.abort(Some(owned_abort_error(error)));
+    }
+}
+
 pub(crate) struct PrefillDispatch<M> {
     pub(crate) metadata: M,
     pub(crate) stream: ManyOut<Annotated<LLMEngineOutput>>,

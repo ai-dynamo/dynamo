@@ -367,7 +367,6 @@ impl RequestScope {
 
             // Set after this point, by the router and the operators around it.
             migration_state: _,
-            request_lifecycle: _,
             staged_kv_cleanup: _,
             router_config_override: _,
             prefill_result: _,

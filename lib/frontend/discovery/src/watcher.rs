@@ -706,63 +706,32 @@ impl ModelWatcher {
                 effective_worker_type(card.worker_type, card.model_type) == WorkerType::Decode;
             let kv_chooser =
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
-                    let mut chooser = if is_decode_set {
-                        self.plugins
-                            .validate_config(&router_config.kv_router_config)?;
-                        let mut decode_kv_config = router_config.kv_router_config.clone();
-                        decode_kv_config.disable_queueing = true;
-                        self.manager
-                            .kv_chooser_for_with_policy_and_client(
-                                load_context
-                                    .as_ref()
-                                    .expect("routing load context must exist")
-                                    .client()
-                                    .clone(),
-                                card.kv_cache_block_size,
-                                self.plugins.selection_policy(),
-                                Some(decode_kv_config),
-                                self.prefill_load_estimator.clone(),
-                                card.worker_type,
-                                WORKER_TYPE_DECODE, // This is the decode router
-                                Some(card.display_name.clone()),
-                                card.runtime_config.enable_eagle,
-                                load_context
-                                    .as_ref()
-                                    .expect("routing load context must exist")
-                                    .scheduler_load_sender(),
-                                load_context
-                                    .as_ref()
-                                    .expect("routing load context must exist")
-                                    .cancellation_token(),
-                            )
-                            .await?
+                    let mut chooser_config = router_config.kv_router_config.clone();
+                    let chooser_plugins = if is_decode_set {
+                        chooser_config.disable_queueing = true;
+                        self.plugins.without_request_classifier()
                     } else {
-                        self.manager
-                            .kv_chooser_for_with_plugins_and_client(
-                                load_context
-                                    .as_ref()
-                                    .expect("routing load context must exist")
-                                    .client()
-                                    .clone(),
-                                card.kv_cache_block_size,
-                                &self.plugins,
-                                Some(router_config.kv_router_config.clone()),
-                                self.prefill_load_estimator.clone(),
-                                card.worker_type,
-                                WORKER_TYPE_DECODE, // This is the decode router
-                                Some(card.display_name.clone()),
-                                card.runtime_config.enable_eagle,
-                                load_context
-                                    .as_ref()
-                                    .expect("routing load context must exist")
-                                    .scheduler_load_sender(),
-                                load_context
-                                    .as_ref()
-                                    .expect("routing load context must exist")
-                                    .cancellation_token(),
-                            )
-                            .await?
+                        self.plugins.clone()
                     };
+                    let load_ctx = load_context
+                        .as_ref()
+                        .expect("routing load context must exist");
+                    let mut chooser = self
+                        .manager
+                        .kv_chooser_for_with_plugins_and_client(
+                            load_ctx.client().clone(),
+                            card.kv_cache_block_size,
+                            &chooser_plugins,
+                            Some(chooser_config),
+                            self.prefill_load_estimator.clone(),
+                            card.worker_type,
+                            WORKER_TYPE_DECODE, // This is the decode router
+                            Some(card.display_name.clone()),
+                            card.runtime_config.enable_eagle,
+                            load_ctx.scheduler_load_sender(),
+                            load_ctx.cancellation_token(),
+                        )
+                        .await?;
                     Arc::get_mut(&mut chooser)
                         .expect("new KV chooser must have one owner")
                         .set_teardown_task_guard(allocator_trim.clone());

@@ -48,6 +48,8 @@ enum ObservedEvent {
     },
     Aborted {
         request_id: String,
+        worker: Option<WorkerWithDpRank>,
+        has_error: bool,
     },
 }
 
@@ -92,7 +94,15 @@ impl RequestClassifier for RecordingClassifier {
                 worker,
                 context_tokens,
             },
-            ClassifyEvent::Aborted { request_id, .. } => ObservedEvent::Aborted { request_id },
+            ClassifyEvent::Aborted {
+                request_id,
+                worker,
+                error,
+            } => ObservedEvent::Aborted {
+                request_id,
+                worker,
+                has_error: error.is_some(),
+            },
             _ => return,
         };
         let _ = self.events.send(observed);
@@ -507,6 +517,7 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
     // and its stream is still open.
     assert_eq!(prefill_dispatch.calls(), 1);
     assert_eq!(decode_dispatch.calls(), 1);
+    assert_eq!(*prefill_dispatch.priorities.lock(), vec![Some(7)]);
     assert_eq!(*decode_dispatch.priorities.lock(), vec![Some(7)]);
 
     let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
@@ -595,7 +606,9 @@ async fn prefill_classifier_rejection_prevents_prefill_and_decode_dispatch() {
     assert_eq!(
         next_event(&mut rx).await,
         ObservedEvent::Aborted {
-            request_id: "req-reject".to_string()
+            request_id: "req-reject".to_string(),
+            worker: None,
+            has_error: true,
         }
     );
 }
@@ -655,7 +668,7 @@ async fn prefill_classifier_terminal_one_token_prefill_completes_lifecycle() {
         ObservedEvent::Completed {
             request_id: "req-term".to_string(),
             worker: prefill_worker,
-            context_tokens: Some(1),
+            context_tokens: Some(4),
         }
     );
 }
@@ -701,10 +714,13 @@ async fn prefill_failure_aborts_classifier_lifecycle_without_migration() {
             request_id: "req-fail".to_string()
         }
     );
+    let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
     assert_eq!(
         next_event(&mut rx).await,
         ObservedEvent::Aborted {
-            request_id: "req-fail".to_string()
+            request_id: "req-fail".to_string(),
+            worker: Some(prefill_worker),
+            has_error: true,
         }
     );
 }
@@ -879,9 +895,10 @@ worker_selection:
     prefill_chooser
         .install_request_classifier(classifier)
         .unwrap();
+    let prefill_chooser = Arc::new(prefill_chooser);
     let prefill_host = Arc::new(
         RoutingHost::builder(prefill_client, RouterMode::KV)
-            .kv_router(Arc::new(prefill_chooser))
+            .kv_router(prefill_chooser.clone())
             .dispatch(prefill_dispatch.clone() as LlmDispatch)
             .build()
             .await
@@ -1003,8 +1020,14 @@ worker_selection:
         outputs.len()
     });
 
-    // Give Turn 2 time to hit Prefill's classifier + queue; it must stay gated.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait deterministically until Turn 2 is queued in Prefill's scheduler behind the gate.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while prefill_chooser.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 2 should enqueue behind ThunderAgent DispatchGate");
     assert_eq!(
         prefill_dispatch.calls(),
         1,
@@ -1025,4 +1048,174 @@ worker_selection:
     assert_eq!(turn2_count, 1);
     assert_eq!(prefill_dispatch.calls(), 2);
     assert_eq!(decode_dispatch.calls(), 2);
+}
+
+#[tokio::test]
+async fn kv_prefill_classifier_with_round_robin_decode_completes_on_decode_eof() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let decode_release = Arc::new(Notify::new());
+    let prefill_dispatch = Arc::new(ScriptedDispatch::new(vec![prefill_handoff_response()]));
+    let decode_dispatch = Arc::new(ScriptedDispatch::new(vec![decode_gated_response(
+        decode_release.clone(),
+        vec![30, 31],
+    )]));
+
+    let runtime = Runtime::from_current().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let distributed = shared_drt(runtime.clone(), store.path()).await;
+    let decode_drt = shared_drt(runtime.clone(), store.path()).await;
+
+    let prefill_ep = distributed
+        .namespace("test-kv-prefill-rr-decode")
+        .unwrap()
+        .component("prefill")
+        .unwrap()
+        .endpoint("generate");
+    let prefill_client = prefill_ep.client().await.unwrap();
+    prefill_ep.register_endpoint_instance().await.unwrap();
+    let prefill_worker_id = prefill_client.wait_for_instances().await.unwrap()[0].id();
+    let (_prefill_workers_tx, prefill_workers) = watch::channel(HashMap::from([(
+        prefill_worker_id,
+        ModelRuntimeConfig::default(),
+    )]));
+    let prefill_chooser = KvRouter::new(
+        prefill_ep.clone(),
+        prefill_client.clone(),
+        prefill_workers,
+        None,
+        16,
+        SelectionPolicySource::Registry,
+        Some(default_prefill_config()),
+        None,
+        "prefill",
+        None,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    prefill_chooser
+        .install_request_classifier(Box::new(RecordingClassifier {
+            events: tx,
+            backend_priority: None,
+            reject_with: None,
+        }))
+        .unwrap();
+    let prefill_host = Arc::new(
+        RoutingHost::builder(prefill_client, RouterMode::KV)
+            .kv_router(Arc::new(prefill_chooser))
+            .dispatch(prefill_dispatch.clone() as LlmDispatch)
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let decode_ep_for = |drt: &DistributedRuntime| {
+        drt.namespace("test-kv-prefill-rr-decode")
+            .unwrap()
+            .component("decode")
+            .unwrap()
+            .endpoint("generate")
+    };
+    decode_ep_for(&decode_drt)
+        .register_endpoint_instance()
+        .await
+        .unwrap();
+    let decode_client = decode_ep_for(&distributed).client().await.unwrap();
+    decode_client.wait_for_instances().await.unwrap();
+    let decode_load_context = dynamo_state_sync::load::RoutingLoadContext::start(
+        decode_client.clone(),
+        dynamo_state_sync::load::RouterLoadSource::Decode,
+        LoadThresholdHandle::new(Default::default()),
+        &distributed.child_token(),
+        None,
+    )
+    .await
+    .unwrap();
+    let decode_host = Arc::new(
+        RoutingHost::builder(decode_client, RouterMode::RoundRobin)
+            .load_context(decode_load_context)
+            .dispatch(decode_dispatch.clone() as LlmDispatch)
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let (_activation_tx, activation_rx) = oneshot::channel();
+    let prefill_router = PrefillRouter::new_with_selection_policy(
+        Some(activation_rx),
+        Arc::new(TestEndpointProvider::default()),
+        RouterMode::RoundRobin,
+        false,
+        16,
+        None,
+        SelectionPolicySource::Registry,
+        None,
+        None,
+        SessionAffinityMode::Hard,
+        "model".to_string(),
+        "test-kv-prefill-rr-decode".to_string(),
+        LoadThresholdHandle::new(Default::default()),
+        CancellationToken::new(),
+        None,
+    );
+    prefill_router.binding.store(Some(Arc::new(PrefillBinding {
+        target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
+        endpoint_id: prefill_ep.id(),
+        router: prefill_host,
+        prefill_router_mode: RouterMode::KV,
+        encoder_result_requires_prefill: false,
+    })));
+    prefill_router
+        .lifecycle
+        .store(PrefillLifecycleState::Active as u8, Ordering::Release);
+
+    let stream = prefill_router
+        .generate(
+            Context::with_id_and_metadata(
+                test_request(vec![1, 2, 3]),
+                "rr-req-1".to_string(),
+                Default::default(),
+            ),
+            decode_host,
+        )
+        .await
+        .unwrap();
+
+    let prefill_worker = WorkerWithDpRank::new(prefill_worker_id, 0);
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Classify {
+            request_id: "rr-req-1".to_string()
+        }
+    );
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Sent {
+            request_id: "rr-req-1".to_string(),
+            worker: prefill_worker,
+        }
+    );
+
+    // Must NOT have prematurely aborted when decode_req was dispatched to RoundRobin decode.
+    decode_release.notify_one();
+    let outputs: Vec<_> = stream.collect().await;
+    assert_eq!(outputs.len(), 1);
+
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Responding {
+            request_id: "rr-req-1".to_string(),
+            worker: prefill_worker,
+        }
+    );
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Completed {
+            request_id: "rr-req-1".to_string(),
+            worker: prefill_worker,
+            context_tokens: Some(5),
+        }
+    );
 }

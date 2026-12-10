@@ -85,6 +85,28 @@ impl PrefillRouter {
             return Ok(None);
         }
 
+        // When prefill owns a request classifier / dispatch gate and decode does
+        // not, bypassing remote prefill directly onto an unclassified decode host
+        // would skip classification and gating.
+        let prefill_has_classifier = self
+            .plugins
+            .as_ref()
+            .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier)
+            || self.binding().is_some_and(|binding| {
+                binding
+                    .router
+                    .kv_router_if_enabled()
+                    .is_some_and(|kv| kv.has_request_classifier())
+            });
+        let decode_has_classifier = self
+            .decode_routing_host
+            .get()
+            .and_then(|host| host.kv_router_if_enabled())
+            .is_some_and(|kv| kv.has_request_classifier());
+        if prefill_has_classifier && !decode_has_classifier {
+            return Ok(None);
+        }
+
         if request
             .routing
             .as_ref()

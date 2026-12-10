@@ -2625,15 +2625,49 @@ models:
 
     #[test]
     fn disable_queueing_clears_thresholds_and_preserves_classes() {
-        let with_threshold = KvRouterConfig {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            r#"
+default_policy_class: interactive
+policy_classes:
+  - name: interactive
+    quantum: 1
+    queue_policy: edf
+    slo_ttft_ms: 500
+    controlled_delay: true
+    prefill_busy_threshold_frac: 0.5
+  - name: batch
+    quantum: 1
+    queue_policy: fcfs
+    prefill_busy_threshold_frac: 0.8
+"#,
+        )
+        .unwrap();
+
+        let enabled = KvRouterConfig {
             router_queue_threshold: Some(0.5),
-            disable_queueing: true,
+            router_prefill_load_model: RouterPrefillLoadModel::Ais,
+            router_policy_config: Some(policy_file.path().display().to_string()),
             ..Default::default()
         };
-        assert!(!with_threshold.queueing_enabled(None).unwrap());
+        assert!(enabled.queueing_enabled(None).unwrap());
         assert_eq!(
-            with_threshold.router_queue_recheck_interval(),
+            enabled.router_queue_recheck_interval(),
+            Duration::from_millis(100)
+        );
+
+        let disabled = KvRouterConfig {
+            disable_queueing: true,
+            ..enabled
+        };
+        assert!(!disabled.queueing_enabled(None).unwrap());
+        assert_eq!(
+            disabled.router_queue_recheck_interval(),
             Duration::from_secs(60)
         );
+        let profile = disabled.policy_profile(None).unwrap();
+        assert_eq!(profile.resolve_class_index(Some("interactive")), Ok(0));
+        assert_eq!(profile.resolve_class_index(Some("batch")), Ok(1));
     }
 }
