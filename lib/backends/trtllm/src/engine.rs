@@ -93,7 +93,7 @@ pub struct TrtllmEngine {
     connection: OnceCell<(TrtllmClient, ModelInfo)>,
     /// The native identity an image EPD role checked at discovery; `start`
     /// refuses a different engine.
-    encoder_identity: OnceCell<pb::ServerInfo>,
+    native_identity: OnceCell<pb::ServerInfo>,
     started: OnceCell<()>,
     routing: OnceCell<RoutingState>,
     supervision: RoutingSupervision,
@@ -213,7 +213,7 @@ impl TrtllmEngine {
             route_to_encoder: false,
             epd_decode: false,
             connection: OnceCell::new(),
-            encoder_identity: OnceCell::new(),
+            native_identity: OnceCell::new(),
             started: OnceCell::new(),
             routing: OnceCell::new(),
             supervision: RoutingSupervision::PRODUCTION,
@@ -384,7 +384,7 @@ impl TrtllmEngine {
                     "sidecar role does not match native encoder role",
                 ));
             }
-            self.encoder_identity
+            self.native_identity
                 .set(server)
                 .map_err(|_| client::engine_shutdown(ALREADY_STARTED))?;
         }
@@ -416,7 +416,7 @@ impl LLMEngine for TrtllmEngine {
                         "generation sidecars cannot use an encoder-only OpenEngine server",
                     ));
                 }
-                if self.encoder_identity.get().is_some_and(|expected| {
+                if self.native_identity.get().is_some_and(|expected| {
                     expected.instance_id != server.instance_id
                         || expected.engine_role != server.engine_role
                         || expected.schema_release != server.schema_release
