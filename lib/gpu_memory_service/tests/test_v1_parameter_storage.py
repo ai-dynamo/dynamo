@@ -19,6 +19,7 @@ import torch
 from gpu_memory_service.v1.client.mapping import LocalMapping
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
+    unused_live_blocks,
 )
 
 pytestmark = [
@@ -198,3 +199,30 @@ def test_storage_across_an_unmapped_gap_is_not_gms_owned() -> None:
 
     assert int(model.buffer.untyped_storage()._cdata) == original_storage
     assert accounting == (0, 0)
+
+
+def test_unused_live_blocks_lists_blocks_without_a_tensor() -> None:
+    model = torch.nn.Module()
+    model.weight = torch.nn.Parameter(torch.zeros(4))
+    weight_block = model.weight.untyped_storage().data_ptr()
+    pool = type(
+        "Pool",
+        (),
+        {
+            "snapshot": lambda self: [
+                {
+                    "blocks": [
+                        {
+                            "address": weight_block,
+                            "size": 16,
+                            "state": "active_allocated",
+                        },
+                        {"address": 0x1000, "size": 512, "state": "active_allocated"},
+                        {"address": 0x1200, "size": 512, "state": "inactive"},
+                    ]
+                }
+            ]
+        },
+    )()
+
+    assert unused_live_blocks(pool, (model,)) == [(0x1000, 512)]
