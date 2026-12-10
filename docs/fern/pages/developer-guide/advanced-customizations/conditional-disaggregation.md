@@ -20,6 +20,8 @@ python -m dynamo.frontend \
     --router-conditional-disagg
 ```
 
+A [request classifier](../knowledge-base/modular-components/router/custom-admission-control.md) runs on the prefill hop in disaggregated serving. While one is installed there, the router does not bypass remote prefill, because a bypassed request would skip classification, and the Frontend logs a warning when the prefill router activates.
+
 Tune the policy with `--router-conditional-disagg-config`. For example:
 
 ```bash

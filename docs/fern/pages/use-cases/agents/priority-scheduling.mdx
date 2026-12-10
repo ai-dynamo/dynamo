@@ -118,7 +118,7 @@ request_classifier:
 - Each frontend learns on its own and starts from scratch when it restarts. The first requests use a fixed prior of 400 tokens.
 - Long replies wait longer. Bound that wait with the engine's own starvation control, if it has one.
 
-The classifier takes no parameters. It runs on aggregated and decode routing with the embedded KV router.
+The classifier takes no parameters. It runs with the embedded KV router, on aggregated routing and on the prefill hop of disaggregated serving.
 
 ## Check That It Works
 
