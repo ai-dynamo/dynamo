@@ -22,6 +22,7 @@ members = [
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
+    "lib/ft-controller",
     "lib/router/kv-hashing",
     "lib/mocker",
     "lib/mocker/engine",
@@ -54,6 +55,8 @@ members = [
     "lib/backends/trtllm",
     "lib/backends/lpx",
     "lib/backends/triton",
+    "lib/backends/plugins/builtin",
+    "lib/backends/plugins/catalog",
     "examples/router/custom-policy-example/soft-pin-repin",
     "examples/router/custom-policy-example/simple-filter-score-pick",
     "examples/router/custom-policy-example/catalog",
@@ -156,6 +159,8 @@ dynamo-parsers = { version = "=12.0.2" }
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
 dynamo-parsers-v2 = { version = "=0.10.17" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
+dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
+dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.9.0" }
 dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.9.0" }
 dynamo-sidecar-common = { path = "lib/sidecar/common", version = "1.9.0" }

@@ -320,6 +320,10 @@ impl SglangEngine {
             );
             return Ok(None);
         }
+        let refusals = native
+            .iter()
+            .map(|http| http.refuse_language_only(deadline));
+        futures::future::try_join_all(refusals).await?;
         Ok(Some(native))
     }
 }

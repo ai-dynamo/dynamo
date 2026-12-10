@@ -16,6 +16,7 @@ use dynamo_backend_common::{
     direct::{DirectEngineFactory, DirectEngineSpec},
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
+    plugins::EngineBuild,
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
@@ -317,7 +318,13 @@ pub fn direct_pool(
             served_model_name: Some(model.clone()),
             ..Default::default()
         };
-        async move { Ok((EngineKind::Action(Arc::new(policy)), config)) }.boxed()
+        async move {
+            Ok(EngineBuild::one(
+                EngineKind::Action(Arc::new(policy)),
+                config,
+            ))
+        }
+        .boxed()
     });
     Ok((vec![pool], factory))
 }

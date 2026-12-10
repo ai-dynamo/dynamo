@@ -2248,9 +2248,9 @@ async fn apply_recovery_response(
                     }
                 }
             }
-            for event in events {
-                indexer.try_apply_event(event).await?;
-            }
+            // As a rank replacement does: the snapshot's recurrent
+            // checkpoints are applied before the cursor is taken.
+            indexer.replay_dump(events).await?;
             Ok(receipt.recovered_through_cursor.max(last_event_id))
         }
         WorkerKvQueryResponse::Events {

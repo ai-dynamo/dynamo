@@ -49,7 +49,9 @@ native list are still coalesced. With a positive timeout, the tail may remain
 pending across native lists until the deadline or another flush condition.
 Attention and recurrent checkpoint mutations wait in separate lanes that share
 the deadline: an output from one lane restarts the timer only when the other
-lane is empty, so neither lane's tail waits longer than the timeout.
+lane is empty. The deadline triggers a flush; it is not a maximum wait. The
+processor checks it after each native list and while it is idle, not while it
+publishes an output, so a tail can wait the timeout plus one publication.
 
 `EventDedupFilter` is applied during flush. Stores update refcounts and still pass
 through. Removes only pass through when the refcount for a block reaches zero;

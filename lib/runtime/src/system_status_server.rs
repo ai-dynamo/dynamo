@@ -7,12 +7,7 @@
 #[cfg(test)]
 mod probe_tests;
 
-use crate::config::HealthStatus;
-use crate::config::environment_names::logging as env_logging;
-use crate::config::environment_names::runtime::canary as env_canary;
-use crate::config::environment_names::runtime::system as env_system;
 use crate::metrics::MetricsHierarchy;
-use crate::traits::DistributedRuntimeProvider;
 use crate::utils::ip_resolver::{
     DefaultIpResolver, IpResolutionError, IpResolver, resolve_advertise_ip_for_bind,
 };
@@ -22,16 +17,15 @@ use axum::{
     extract::{Json, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post},
+    routing::{any, delete, get},
     serve::Listener,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -832,8 +826,6 @@ async fn call_lora_endpoint(
     endpoint_name: &str,
     request_body: serde_json::Value,
 ) -> anyhow::Result<LoraResponse> {
-    use crate::engine::AsyncEngine;
-
     tracing::debug!("Calling LoRA endpoint: '{endpoint_name}'");
 
     // 1. Legacy local registry (in-process call only).
@@ -1318,8 +1310,10 @@ mod tests {
 #[cfg(all(test, feature = "integration"))]
 mod integration_tests {
     use super::*;
+    use crate::config::HealthStatus;
     use crate::config::environment_names::logging as env_logging;
     use crate::config::environment_names::runtime::canary as env_canary;
+    use crate::config::environment_names::runtime::system as env_system;
     use crate::distributed::distributed_test_utils::create_test_drt_async;
     use crate::metrics::MetricsHierarchy;
     use anyhow::Result;
@@ -1638,7 +1632,10 @@ mod integration_tests {
                 let component = namespace.component("comp1234").unwrap();
 
                 // Create a simple test handler
-                use crate::pipeline::{async_trait, network::Ingress, AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, SingleIn};
+                use crate::pipeline::{
+                    AsyncEngine, AsyncEngineContextProvider, ManyOut, SingleIn, async_trait,
+                    network::Ingress,
+                };
                 use crate::protocols::annotated::Annotated;
 
                 struct TestHandler;
@@ -1778,7 +1775,7 @@ mod integration_tests {
                     .socket_addr;
 
                 use crate::pipeline::{
-                    AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, SingleIn, async_trait,
+                    AsyncEngine, AsyncEngineContextProvider, ManyOut, SingleIn, async_trait,
                     network::Ingress,
                 };
                 use crate::protocols::annotated::Annotated;

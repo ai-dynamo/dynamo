@@ -153,6 +153,7 @@ impl RoutingOccupancyState {
         self.decrement_locked(worker_id, counter);
     }
 
+    #[cfg(test)]
     pub(crate) fn decrement(&self, worker_id: u64) {
         let _admission = self.admission_lock.lock();
         let counter = self.counts.get(&worker_id).map(|entry| entry.clone());

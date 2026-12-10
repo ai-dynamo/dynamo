@@ -177,6 +177,11 @@ on:
         required: false
         type: string
         default: ''
+      aisim_data_image:
+        description: 'Planner only. Also push <image>-aisim-data, the planner image plus the AISim op-latency tables, for the DGDR deploy tests. CI only, never published.'
+        required: false
+        type: boolean
+        default: false
     secrets:
       AWS_DEFAULT_REGION:
         required: true
@@ -701,6 +706,35 @@ jobs:
             -f container/Dockerfile.test \
             --build-arg BASE_IMAGE="${IMAGE_URI}" \
             "${TEST_TAG_ARGS[@]}" .
+      # CI only: the DGDR deploy tests run this image, so their pods do not
+      # download the AISim op-latency tables from Hugging Face. See the
+      # planner_aisim_data stage in container/Dockerfile.test. If this step
+      # fails, a rerun of this job builds it again, and the cache mount keeps
+      # the files that are already downloaded.
+      - name: Build and Push AISim Data Image
+        if: ${{ inputs.aisim_data_image && inputs.target == 'planner' && inputs.push_image && !inputs.compliance_only }}
+        # Keep a slow Hugging Face download within the job's own time limit.
+        timeout-minutes: 20
+        shell: bash
+        env:
+          IMAGE_URI: ${{ steps.calculate-target-tag.outputs.image_uri }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          SECRET_ARGS=()
+          if [ -n "${HF_TOKEN:+set}" ]; then
+            SECRET_ARGS+=(--secret id=hf-token,env=HF_TOKEN)
+          fi
+          docker buildx build \
+            --progress=plain \
+            --push \
+            "${SECRET_ARGS[@]}" \
+            --platform linux/amd64 \
+            --target planner_aisim_data \
+            -f container/Dockerfile.test \
+            --build-arg BASE_IMAGE="${IMAGE_URI}" \
+            -t "${IMAGE_URI}-aisim-data" . \
+            || { echo "::error::The AISim data image failed to build, so the DGDR deploy tests cannot copy it."; exit 1; }
       - name: Show summary
         shell: bash
         if: ${{ inputs.push_image == 'true' && inputs.show_summary == 'true' }}

@@ -53,7 +53,7 @@ RUN for cmd in mcs-registry mcs-controller mcs-admin; do \
                 -o /out/${cmd} ./cmd/${cmd} || exit 1; \
     done
 
-FROM nvcr.io/nvidia/distroless/go:v4.2.1
+FROM nvcr.io/nvidia/distroless/go:v4.2.5
 WORKDIR /
 COPY --from=builder /out/mcs-registry /out/mcs-controller /out/mcs-admin /
 COPY config/crd/bases /opt/global-discovery-mcs/crds/

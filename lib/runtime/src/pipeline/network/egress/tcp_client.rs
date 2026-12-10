@@ -354,11 +354,8 @@ impl Drop for ConnectingGuard<'_> {
 /// - Reader task uses framed codec, pops response_tx from SegQueue
 /// - FIFO ordering: writer pushes ALL response_txs AFTER write_all succeeds
 struct TcpConnection {
-    addr: SocketAddr,
     /// Lock-free queue for callers to submit requests
     submit_queue: Arc<SegQueue<PendingRequest>>,
-    /// Lock-free queue for writer→reader response_tx handoff
-    response_queue: Arc<SegQueue<oneshot::Sender<Result<Bytes>>>>,
     /// Notify to wake writer when submit_queue transitions from empty
     writer_notify: Arc<tokio::sync::Notify>,
     /// Writer task handle for cleanup
@@ -568,9 +565,7 @@ impl TcpConnection {
         };
 
         Ok(Self {
-            addr,
             submit_queue,
-            response_queue,
             writer_notify,
             writer_handle: Arc::new(writer_handle),
             reader_handle: Arc::new(reader_handle),

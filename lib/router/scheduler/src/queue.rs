@@ -774,7 +774,9 @@ impl<
             selector,
             prefill_load_estimator,
             head_refresher: overlap_scores_refresh.zip(overlap_refresh_after).map(
-                |(refresher, after)| HeadRefresher::new(refresher, after, Arc::clone(&actor_wake)),
+                |(refresher, after)| {
+                    HeadRefresher::new(refresher, after, Arc::clone(&actor_wake), block_size)
+                },
             ),
             eligibility: eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
@@ -6773,6 +6775,7 @@ mod tests {
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
             Duration::from_secs(10),
             Arc::clone(&actor.capacity_updates),
+            actor.block_size,
         ));
         let mut responses = Vec::new();
         for session in ["first", "second"] {
@@ -6819,6 +6822,7 @@ mod tests {
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
             Duration::from_secs(10),
             Arc::clone(&actor.capacity_updates),
+            actor.block_size,
         ));
         let (waiting, mut waiting_rx) = make_request("waiting", 64);
         enqueue_refreshable(&queue, &mut actor, waiting);
@@ -7986,6 +7990,7 @@ mod tests {
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
             after,
             Arc::clone(&actor.capacity_updates),
+            actor.block_size,
         ));
         for worker in 0..workers {
             let (active, mut active_rx) = make_request(&format!("active-{worker}"), 64);
@@ -8042,6 +8047,61 @@ mod tests {
         actor.handle_update(None);
         waiting_rx.try_recv().unwrap().unwrap();
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+        free_requests(&slots, &["waiting"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// A refresh carries the engine's reusable-block limit for the request's prompt, so a
+    /// hybrid worker's refreshed score is capped as its first one was.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refresh_carries_the_request_s_reusable_block_limit() {
+        struct LimitRecorder(std::sync::Mutex<Vec<Option<usize>>>);
+
+        #[async_trait]
+        impl OverlapScoresRefresh for LimitRecorder {
+            async fn refresh(
+                &self,
+                _block_hashes: &[LocalBlockHash],
+                _retain_kv_transfer_chain: bool,
+            ) -> Option<RefreshedOverlap> {
+                self.0.lock().unwrap().push(None);
+                Some(RefreshedOverlap::default())
+            }
+
+            async fn refresh_with_limit(
+                &self,
+                _block_hashes: &[LocalBlockHash],
+                _retain_kv_transfer_chain: bool,
+                max_reusable_blocks: Option<usize>,
+            ) -> Option<RefreshedOverlap> {
+                self.0.lock().unwrap().push(max_reusable_blocks);
+                Some(RefreshedOverlap::default())
+            }
+        }
+
+        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+        let (mut actor, _) = full_actor_with_refresher(&queue, &slots, 1, Duration::from_nanos(1));
+        let recorder = Arc::new(LimitRecorder(Default::default()));
+        actor.head_refresher = Some(HeadRefresher::new(
+            Arc::clone(&recorder) as Arc<dyn OverlapScoresRefresh>,
+            Duration::from_nanos(1),
+            Arc::clone(&actor.capacity_updates),
+            actor.block_size,
+        ));
+        let (waiting, mut waiting_rx) = make_request("waiting", 64);
+        enqueue_refreshable(&queue, &mut actor, waiting);
+        tokio::time::advance(Duration::from_millis(1)).await;
+
+        free_requests(&slots, &["active-0"]);
+        actor.handle_update(Some(RecheckScope::Capacity));
+        tokio::task::yield_now().await;
+        // 64 prompt tokens in 16-token blocks: the engine computes the last token itself, so
+        // it can reuse three blocks.
+        assert_eq!(*recorder.0.lock().unwrap(), [Some(3)]);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        actor.handle_update(None);
+        waiting_rx.try_recv().unwrap().unwrap();
         free_requests(&slots, &["waiting"]);
         slots.assert_completely_drained(decay_now());
     }

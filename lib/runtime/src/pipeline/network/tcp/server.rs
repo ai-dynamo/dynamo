@@ -1,15 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+use socket2::SockRef;
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
-    os::fd::{AsFd, FromRawFd},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 
 /// Bound best-effort worker notification after a response handshake is cancelled.
@@ -49,9 +47,6 @@ use anyhow::{Result, anyhow as error};
 
 pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
 
-#[allow(dead_code)]
-type ResponseType = TwoPartMessage;
-
 #[derive(Debug, Serialize, Deserialize, Clone, Builder, Default)]
 pub struct ServerOptions {
     #[builder(default = "0")]
@@ -84,7 +79,6 @@ pub struct TcpStreamServer {
 //     rx: mpsc::Receiver<ResponseType>,
 // }
 
-#[allow(dead_code)]
 struct RequestedSendConnection {
     context: Arc<dyn AsyncEngineContext>,
     connection: oneshot::Sender<Result<StreamSender, StreamPrologueError>>,
@@ -1300,7 +1294,6 @@ async fn tcp_listener(
                             // received a control message
                             if !header.is_empty() {
                                 match process_control_message(header) {
-                                    Ok(ControlAction::Continue) => {}
                                     Ok(ControlAction::Shutdown) => {
                                         if !data.is_empty() {
                                             // Sentinel-with-data is a protocol
@@ -1400,7 +1393,6 @@ async fn tcp_listener(
 }
 
 enum ControlAction {
-    Continue,
     Shutdown,
 }
 
@@ -1432,6 +1424,7 @@ mod tests {
     use crate::pipeline::network::tombstones::TOMBSTONE_TTL;
     use crate::tls_utils::test_certs::self_signed_pair;
     use crate::utils::ip_resolver::test_support::{ProbeOutcome, StubResolver};
+    use std::net::IpAddr;
     use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
 

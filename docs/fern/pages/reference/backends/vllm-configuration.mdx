@@ -80,12 +80,13 @@ If workers do not publish KV events, configure the frontend with `--no-router-kv
 
 ### Recurrent-state checkpoints for hybrid models
 
-**Experimental.** A hybrid model (attention plus recurrent state, such as Qwen3.5) can resume a cached prefix only where the engine still holds a recurrent-state checkpoint. To publish those checkpoints, set `DYN_VLLM_RECURRENT_KV_EVENTS=1` on the worker. The Router records which worker holds which checkpoint. The setting is read from the environment only and has no CLI flag.
+**Experimental.** A hybrid model (attention plus recurrent state, such as Qwen3.5) can resume a cached prefix only where the engine still holds a recurrent-state checkpoint. To publish those checkpoints, set `DYN_VLLM_RECURRENT_KV_EVENTS=1` on the worker. The Router records which worker holds which checkpoint and credits the worker's cached prefix only up to one. The setting is read from the environment only and has no CLI flag.
 
 - The worker must publish KV events: `--enable-prefix-caching`, and `--kv-events-config` with `enable_kv_cache_events` set to `true`. A worker of a hybrid model that sets the variable without them fails at startup.
 - Every attention and recurrent cache group must use the indexer's block size. Prefix caching must be on, and vLLM's `mamba_cache_mode` must be `align`, with no context parallelism and no speculative decoding. Other layouts fail at startup.
 - If `--kv-transfer-config` is set, its connector must be `OffloadingConnector` (CPU offload) with `self_describing_kv_events=true` and `blocks_per_chunk=1`. Any other connector fails at startup. That includes `NixlConnector`, so the setting cannot be used with disaggregated serving yet.
 - Workers attached through the state agent reject the setting.
+- The worker's local indexer must stay on. It is on by default, and `dynamo.vllm` has no flag or environment variable that turns it off. A worker built in code with `enable_local_indexer=False` fails at startup with `Recurrent KV events require the local recovery indexer`.
 - A worker of a dense model, and any worker with the setting off, publishes attention events only.
 
 ## Native KV transfer configuration

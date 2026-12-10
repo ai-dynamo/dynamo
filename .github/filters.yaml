@@ -374,6 +374,8 @@ deploy:
 
 dgdr:
   - '.github/workflows/shared-dgdr-deploy-test.yml'
+  # Builds the -aisim-data image that the DGDR deploy tests run.
+  - 'container/deps/fetch_aisim_data.py'
   - 'components/src/dynamo/aisimulate/output/dgdr_run/**'
   - 'tests/conftest.py'
   - 'tests/deploy/conftest.py'

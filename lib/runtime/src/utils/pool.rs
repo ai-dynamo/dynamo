@@ -184,7 +184,6 @@ impl<T: Returnable> Deref for SharedPoolItem<T> {
 /// Standard pool implementation
 pub struct Pool<T: Returnable> {
     state: Arc<PoolState<T>>,
-    capacity: usize,
 }
 
 struct PoolState<T: Returnable> {
@@ -203,7 +202,6 @@ impl<T: Returnable> ReturnHandle<T> for PoolState<T> {
 impl<T: Returnable> Pool<T> {
     /// Create a new pool with the given initial elements
     pub fn new(initial_elements: Vec<PoolValue<T>>) -> Self {
-        let capacity = initial_elements.len();
         let pool = initial_elements
             .into_iter()
             .collect::<VecDeque<PoolValue<T>>>();
@@ -213,7 +211,7 @@ impl<T: Returnable> Pool<T> {
             available: Arc::new(Notify::new()),
         });
 
-        Self { state, capacity }
+        Self { state }
     }
 
     /// Create a new pool with initial boxed elements
@@ -234,12 +232,14 @@ impl<T: Returnable> Pool<T> {
         Self::new(initial_values)
     }
 
+    #[cfg(test)]
     async fn try_acquire(&self) -> Option<PoolItem<T>> {
         let mut pool = self.state.pool.lock().unwrap();
         pool.pop_front()
             .map(|value| PoolItem::new(value, self.state.clone()))
     }
 
+    #[cfg(test)]
     async fn acquire(&self) -> PoolItem<T> {
         loop {
             if let Some(guard) = self.try_acquire().await {
@@ -247,14 +247,6 @@ impl<T: Returnable> Pool<T> {
             }
             self.state.available.notified().await;
         }
-    }
-
-    fn notify_return(&self) {
-        self.state.available.notify_one();
-    }
-
-    fn capacity(&self) -> usize {
-        self.capacity
     }
 }
 
@@ -264,7 +256,6 @@ impl<T: Returnable> Clone for Pool<T> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
-            capacity: self.capacity,
         }
     }
 }

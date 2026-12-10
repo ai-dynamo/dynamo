@@ -654,12 +654,23 @@ impl Node {
         let edge_len = state.edge.len();
         let walk_len = edge_len.min(input.sequence.len() - input.seq_pos);
 
+        // The child lookup already matched the first block hash.
         let mut edge_match_len = 1;
         for i in 1..walk_len {
             if state.edge[i].0 != input.sequence.at(input.seq_pos + i) {
                 break;
             }
             edge_match_len += 1;
+        }
+        // One call per edge, with the matched blocks as a slice.
+        if let Some(observer) = input.observer.as_deref_mut() {
+            observer.observe_edge(crate::MatchEdge {
+                full_workers: &state.full_edge_workers,
+                worker_cutoffs: &state.worker_cutoffs,
+                first_node: input.first_node,
+                first_position: input.seq_pos + 1,
+                blocks: &state.edge[..edge_match_len],
+            });
         }
 
         let edge_hash_at = |depth: usize| -> ExternalSequenceBlockHash {

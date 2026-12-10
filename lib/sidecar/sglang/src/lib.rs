@@ -5,11 +5,12 @@
 //!
 //! Hosts [`dynamo_sglang::SglangEngine`] in a Dynamo worker beside an
 //! out-of-process SGLang engine: it parses the sidecar's command line into
-//! [`dynamo_sglang::SglangEngineOptions`] and connects the engine once the
+//! [`dynamo_sglang::SglangEngineOptions`], and builds the engine with the
+//! `sglang` plugin's factory, with those settings as its parameters, once the
 //! shared sidecar runner has started probes and connected the runtime.
 
 use clap::{CommandFactory, FromArgMatches};
-use dynamo_sglang::SglangEngine;
+use dynamo_sglang::plugin::{self, SglangParameters};
 use dynamo_sidecar_common::SidecarStartupError;
 
 use args::Args;
@@ -41,9 +42,11 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
         .map_err(SidecarStartupError::from)?;
     let options = args.engine_options();
     options.validate().map_err(SidecarStartupError::from)?;
-    dynamo_sidecar_common::run((
-        options.worker.runtime.clone(),
-        SglangEngine::connect(options),
+    let factory = plugin::engine_factory(SglangParameters::from_options(&options));
+    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+        factory,
+        options.endpoint.as_str(),
+        options.worker,
     ))
 }
 

@@ -536,6 +536,9 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
+    /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
+    pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
         /// Master switch. Truthy values persist locally produced FPM events.
@@ -1128,6 +1131,7 @@ mod tests {
             llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY,
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
+            llm::DYN_FPM_PUBLISH_MODE,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,

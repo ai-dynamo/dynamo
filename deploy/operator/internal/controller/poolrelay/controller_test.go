@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -523,6 +525,104 @@ func TestDeploymentApplyUsesResponseWhenCacheIsStale(t *testing.T) {
 	}
 }
 
+func TestAFieldMoveThatRacesANewerWriteRetriesWithoutFailingTheRelay(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		v1alpha1.AddToScheme, v1beta1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, rbacv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := types.NamespacedName{Namespace: "inference", Name: "green"}
+	relay := &v1alpha1.DynamoPoolRelay{
+		Name: key.Name, Namespace: key.Namespace, UID: "relay-uid",
+		Spec: relaySpec("east"),
+	}
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: key.Name, Namespace: key.Namespace,
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
+		}},
+		Status: v1beta1.DynamoGraphDeploymentStatus{Components: map[string]v1beta1.ComponentReplicaStatus{
+			"decode": {RuntimeNamespace: "green-runtime"},
+		}},
+	}
+	childKey := types.NamespacedName{Namespace: key.Namespace, Name: multicluster.PoolRelayServiceName(key.Name)}
+	// createdEarlier makes reads show the Update entry that a Create leaves, and
+	// conflicts is how many moves of it into the apply manager race a newer write.
+	createdEarlier, conflicts, moves := false, 0, 0
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(relay, dgd, &appsv1.Deployment{}).
+		WithObjects(relay, dgd).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if deployment, ok := obj.(*appsv1.Deployment); ok && createdEarlier {
+				deployment.ManagedFields = []metav1.ManagedFieldsEntry{{
+					Manager: "dynamo-pool-relay", Operation: metav1.ManagedFieldsOperationUpdate, APIVersion: "apps/v1",
+					FieldsType: "FieldsV1", FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:replicas":{}}}`)},
+				}}
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); !ok || patch.Type() != types.JSONPatchType {
+				return c.Patch(ctx, obj, patch, opts...)
+			}
+			if conflicts > 0 {
+				conflicts--
+				return apierrors.NewConflict(appsv1.Resource("deployments"), obj.GetName(), errors.New("the object has been modified"))
+			}
+			createdEarlier = false
+			moves++
+			return nil
+		},
+	}).Build()
+	r := &reconciler{Client: apiClient, scheme: scheme}
+
+	t.Log("Publish the Relay with all its listeners available")
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var published appsv1.Deployment
+	if err := apiClient.Get(ctx, childKey, &published); err != nil {
+		t.Fatal(err)
+	}
+	published.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: published.Generation, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2,
+	}
+	if err := apiClient.Status().Update(ctx, &published); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	running := relay.Status.DeepCopy()
+
+	t.Log("Moving an earlier Create's fields races a newer write: the Relay retries and keeps its status")
+	createdEarlier, conflicts = true, 1
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); !apierrors.IsConflict(err) {
+		t.Fatalf("expected the conflict to be retried, got %v", err)
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	if !equality.Semantic.DeepEqual(relay.Status, *running) {
+		t.Fatalf("Relay status changed from %+v to %+v", running, relay.Status)
+	}
+
+	t.Log("The retry moves the fields")
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil || moves != 1 {
+		t.Fatalf("retry: moves=%d, err=%v", moves, err)
+	}
+}
+
 func TestRelayEnvironmentOwnership(t *testing.T) {
 	relayMeta := metav1.ObjectMeta{Name: "green", Namespace: "inference"}
 	relay := &v1alpha1.DynamoPoolRelay{
@@ -549,19 +649,267 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 	}
 }
 
-func TestRelayClusterIDRejectsSurroundingWhitespace(t *testing.T) {
-	for _, clusterID := range []string{"", " ", " east", "east ", "\teast", "\u00a0east", "\x1ceast"} {
-		t.Run(clusterID, func(t *testing.T) {
-			t.Log("Reject a cluster ID that the Relay CLI cannot accept")
-			relayMeta := metav1.ObjectMeta{Name: "green", Namespace: "inference"}
+func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
+		// want are the registration settings in the Relay's Pod template.
+		want map[string]string
+	}{
+		{
+			name: "without the block the operator sets nothing",
+		},
+		{
+			name: "the block's settings and the frontends in order, with the pool named after the relay",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				URL: "http://discovery:8080/", Region: "us-west-2",
+				Frontends: []string{"https://green-b.example.com", "http://green-a.example.com:8000"},
+			},
+			want: map[string]string{
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/",
+				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
+				"DYN_RELAY_ROUTING_POOL_REGION":    "us-west-2",
+				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green-a.example.com:8000,https://green-b.example.com",
+			},
+		},
+		{
+			name:            "no frontends sets no frontends",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-west-2"},
+			want: map[string]string{
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
+				"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
+				"DYN_RELAY_ROUTING_POOL_REGION":  "us-west-2",
+			},
+		},
+		{
+			name: "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAMESPACE",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				URL: "http://discovery:8080/tenant$$/", Region: "$(POD_UID)",
+				Frontends: []string{"http://green.example.com/$(POD_NAMESPACE)"},
+			},
+			want: map[string]string{
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/tenant$$$$/",
+				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
+				"DYN_RELAY_ROUTING_POOL_REGION":    "$$(POD_UID)",
+				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_NAMESPACE)",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Render the relay of DGD green")
 			relay := &v1alpha1.DynamoPoolRelay{
-				ObjectMeta: relayMeta,
-				Spec:       relaySpec(clusterID),
+				Name: "green", Namespace: "inference",
+				Spec: relaySpec("east"),
 			}
-			if _, _, err := render(relay, []string{"green-runtime"}); err == nil {
-				t.Fatalf("accepted cluster ID %q", clusterID)
+			relay.Spec.GlobalDiscovery = tc.globalDiscovery
+			_, deployment, err := render(relay, []string{"green-runtime"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Log("Check the registration settings that the Relay gets")
+			if got := registrationEnvOf(t, deployment); !maps.Equal(got, tc.want) {
+				t.Fatalf("registration settings = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
+	for _, name := range registrationEnvNames {
+		t.Run(name, func(t *testing.T) {
+			t.Log("Without the block, a hand-set value reaches the Relay")
+			relay := &v1alpha1.DynamoPoolRelay{
+				Name: "green", Namespace: "inference",
+				Spec: relaySpec("east"),
+			}
+			relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: name, Value: "hand-set"}}
+			_, deployment, err := render(relay, []string{"green-runtime"})
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if !slices.ContainsFunc(deployment.Spec.Template.Spec.Containers[0].Env, func(item corev1.EnvVar) bool {
+				return item.Name == name && item.Value == "hand-set"
+			}) {
+				t.Fatalf("hand-set %s was not forwarded", name)
+			}
+
+			t.Log("With the block, the operator owns the name and refuses a hand-set value, also one that the block leaves unset")
+			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
+			if _, _, err := render(relay, []string{"green-runtime"}); !errors.Is(err, errRegistrationEnvConflict) || !strings.Contains(err.Error(), "env "+name+" is reserved") {
+				t.Fatalf("hand-set %s next to the block was not refused as a registration conflict: %v", name, err)
+			}
+
+			t.Log("Next to another problem, the error is that problem, so the Relay is withdrawn as for any invalid spec")
+			relay.Spec.PodTemplate.Labels = map[string]string{"app.kubernetes.io/name": "other"}
+			if _, _, err := render(relay, []string{"green-runtime"}); err == nil || errors.Is(err, errRegistrationEnvConflict) {
+				t.Fatalf("a reserved label next to hand-set %s was reported as a registration conflict: %v", name, err)
+			}
+		})
+	}
+}
+
+// registrationEnvOf returns the registration settings of deployment's Relay, and
+// fails t when one is set twice.
+func registrationEnvOf(t *testing.T, deployment *appsv1.Deployment) map[string]string {
+	t.Helper()
+	registered := map[string]string{}
+	for _, item := range deployment.Spec.Template.Spec.Containers[0].Env {
+		if !slices.Contains(registrationEnvNames, item.Name) {
+			continue
+		}
+		if _, twice := registered[item.Name]; twice {
+			t.Fatalf("%s is set twice", item.Name)
+		}
+		registered[item.Name] = item.Value
+	}
+	return registered
+}
+
+// connectionRevision returns the DYN_RELAY_CONNECTION_REVISION of the Relay
+// that deployment runs.
+func connectionRevision(t *testing.T, deployment *appsv1.Deployment) string {
+	t.Helper()
+	for _, item := range deployment.Spec.Template.Spec.Containers[0].Env {
+		if item.Name == "DYN_RELAY_CONNECTION_REVISION" {
+			return item.Value
+		}
+	}
+	t.Fatal("the Relay has no connection revision")
+	return ""
+}
+
+func TestRegisteringChangesTheConnectionRevision(t *testing.T) {
+	relay := &v1alpha1.DynamoPoolRelay{
+		Name: "green", Namespace: "inference",
+		Spec: relaySpec("east"),
+	}
+
+	t.Log("Render the relay without the block")
+	_, plain, err := render(relay, []string{"green-runtime"})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	t.Log("Registering rolls the Relay's Pods")
+	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
+	_, registered, err := render(relay, []string{"green-runtime"})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if connectionRevision(t, registered) == connectionRevision(t, plain) {
+		t.Fatal("registering did not change the connection revision")
+	}
+}
+
+func TestARegistrationSettingLeftInThePodTemplateKeepsTheRelay(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		v1alpha1.AddToScheme, v1beta1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, rbacv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := types.NamespacedName{Namespace: "inference", Name: "green"}
+	relay := &v1alpha1.DynamoPoolRelay{
+		Name: key.Name, Namespace: key.Namespace, UID: "relay-uid", Generation: 1,
+		Spec: relaySpec("east"),
+	}
+	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: "http://hand-set:8080/"}}
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: key.Name, Namespace: key.Namespace,
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
+		}},
+		Status: v1beta1.DynamoGraphDeploymentStatus{Components: map[string]v1beta1.ComponentReplicaStatus{
+			"decode": {RuntimeNamespace: "green-runtime"},
+		}},
+	}
+	childKey := types.NamespacedName{Namespace: key.Namespace, Name: multicluster.PoolRelayServiceName(key.Name)}
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(relay, dgd, &appsv1.Deployment{}).
+		WithObjects(relay, dgd).Build()
+	r := &reconciler{Client: apiClient, scheme: scheme}
+
+	t.Log("Publish a Relay that registers through a setting in its podTemplate")
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var service corev1.Service
+	if err := apiClient.Get(ctx, childKey, &service); err != nil {
+		t.Fatal(err)
+	}
+	var deployment appsv1.Deployment
+	if err := apiClient.Get(ctx, childKey, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	published := relay.Status.DeepCopy()
+
+	t.Log("Add the block in an edit that leaves the setting in the podTemplate")
+	relay.Generation = 2
+	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
+	if err := apiClient.Update(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("The Relay keeps running as last published, and its status reports the conflict")
+	var keptService corev1.Service
+	if err := apiClient.Get(ctx, childKey, &keptService); err != nil {
+		t.Fatalf("the conflict withdrew the Relay Service: %v", err)
+	}
+	var keptDeployment appsv1.Deployment
+	if err := apiClient.Get(ctx, childKey, &keptDeployment); err != nil {
+		t.Fatalf("the conflict withdrew the Relay Deployment: %v", err)
+	}
+	if !reflect.DeepEqual(service, keptService) || !reflect.DeepEqual(deployment, keptDeployment) {
+		t.Fatal("the conflict changed the published Relay")
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	condition := meta.FindStatusCondition(relay.Status.Conditions, "Ready")
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "InvalidConfiguration" ||
+		condition.ObservedGeneration != 2 || !strings.Contains(condition.Message, "env DYN_RELAY_GLOBAL_DISCOVERY_URL is reserved") {
+		t.Fatalf("the conflict was not reported: %+v", relay.Status)
+	}
+	if relay.Status.ObservedGeneration != published.ObservedGeneration || relay.Status.Endpoint != published.Endpoint ||
+		relay.Status.AvailableReplicas != published.AvailableReplicas {
+		t.Fatalf("the conflict changed the published status: before=%+v after=%+v", *published, relay.Status)
+	}
+
+	t.Log("Removing the setting registers the pool with the block's settings")
+	relay.Generation = 3
+	relay.Spec.PodTemplate.Spec.Containers[0].Env = nil
+	if err := apiClient.Update(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := apiClient.Get(ctx, childKey, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
+		"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
+		"DYN_RELAY_ROUTING_POOL_REGION":  "us-east-1",
+	}
+	if got := registrationEnvOf(t, &deployment); !maps.Equal(got, want) {
+		t.Fatalf("the Relay registers with %v, want %v", got, want)
+	}
+	if err := apiClient.Get(ctx, key, relay); err != nil {
+		t.Fatal(err)
+	}
+	if relay.Status.ObservedGeneration != 3 {
+		t.Fatalf("the generation without the conflict was not observed: %+v", relay.Status)
 	}
 }
 

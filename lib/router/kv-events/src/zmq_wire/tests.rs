@@ -2562,17 +2562,37 @@ fn default_mode_filters_recurrent_groups_on_every_medium() {
     );
 }
 
+/// A recurrent store that names its own parent, or repeats a hash, is
+/// filtered with a reason of its own. The listener takes an event id only for
+/// an event that passes this step, so the store leaves no id gap. A
+/// well-formed store of the same hash still reaches the join.
 #[test]
-fn malformed_checkpoint_keeps_its_allocated_event_id_as_a_noop() {
-    let raw: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&serde_json::json!({"type":"BlockStored", "block_hashes":[11], "parent_block_hash":11, "token_ids":[], "block_size":4, "group_idx":0, "kv_cache_spec_kind":"mamba"})).unwrap()).unwrap();
-    let mut normalizer = ZmqEventNormalizer::new(4).with_recurrent_groups(Some(vec![0]));
+fn malformed_checkpoint_store_is_filtered_before_it_takes_an_event_id() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0]));
+    let payload = serde_json::json!({"type":"BlockStored", "block_hashes":[11], "parent_block_hash":11, "token_ids":[], "block_size":2, "group_idx":0, "kv_cache_spec_kind":"mamba"});
+    let own_parent: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+    for malformed in [own_parent, recurrent_store(0, &[11, 12, 11], None)] {
+        assert_eq!(
+            normalizer.preprocess_with_reason(malformed, worker).err(),
+            Some(ZmqEventFilterReason::RecurrentDuplicateHash)
+        );
+    }
+    assert_eq!(
+        ZmqEventFilterReason::RecurrentDuplicateHash.as_label(),
+        "recurrent_duplicate_hash"
+    );
+    // The malformed stores left no group resident, so the first well-formed
+    // store of the one declared group completes the checkpoint.
+    assert!(normalizer.recurrent_presence.is_empty());
     let event = normalizer
-        .normalize(raw, 77, WorkerWithDpRank::new(7, 0))
+        .normalize(recurrent_store(0, &[11], None), 77, worker)
         .unwrap();
     assert_eq!(event.event.event_id, 77);
-    assert!(
-        matches!(&event.event.data, KvCacheEventData::Removed(data) if data.block_hashes.is_empty())
-    );
+    let KvCacheEventData::Stored(data) = &event.event.data else {
+        panic!("a well-formed store completes the checkpoint");
+    };
+    assert_eq!(data.blocks.len(), 1);
 }
 
 /// vLLM's CPU offload tier publishes a HostPinned placeholder with the same hash,

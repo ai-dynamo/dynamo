@@ -57,6 +57,7 @@ use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use crate::plugins::EngineBuild;
 use crate::worker::{
     EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
     validate_llm_model_input,
@@ -92,10 +93,12 @@ pub struct DirectEngineSpec {
 /// `Worker` does not: the engine must bound them itself (the sidecar
 /// transports return `startup_timeout` errors). One that never returns leaves
 /// its engine unregistered and never probed again.
+///
+/// The host serves exactly one engine per spec. A build of several engines, of
+/// none, or of a node that serves no engine is a configuration error: it is
+/// logged and the spec is not probed again.
 pub type DirectEngineFactory = Arc<
-    dyn Fn(&DirectEngineSpec) -> BoxFuture<'static, Result<(EngineKind, WorkerConfig), DynamoError>>
-        + Send
-        + Sync,
+    dyn Fn(&DirectEngineSpec) -> BoxFuture<'static, Result<EngineBuild, DynamoError>> + Send + Sync,
 >;
 
 /// Frontend settings an engine factory applies to every engine it builds.
@@ -523,7 +526,10 @@ impl DirectEngineHost {
         loop {
             let hosted = loop {
                 let probe = match (self.factory)(&self.spec).await {
-                    Ok((engine, config)) => self.start(engine, &config).await,
+                    Ok(build) => match single_engine(build) {
+                        Ok((engine, config)) => self.start(engine, &config).await,
+                        Err(rejected) => Err(ProbeError::NotRegistered(rejected)),
+                    },
                     Err(build_error) => Err(ProbeError::NotServing(build_error)),
                 };
                 match probe {
@@ -709,6 +715,26 @@ fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<
         EngineKind::Raw(_) => Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
             "a RawEngine is not served in direct mode",
+        )),
+    }
+}
+
+/// The one engine a spec's build serves. The direct host registers one engine
+/// per spec, so a build of several engines, of none, or of a node that serves
+/// no engine is a configuration error.
+fn single_engine(build: EngineBuild) -> Result<(EngineKind, WorkerConfig), DynamoError> {
+    let rejected =
+        |message: String| error(ErrorType::Backend(BackendError::InvalidArgument), message);
+    match build {
+        EngineBuild::Engines(mut engines) if engines.len() == 1 => Ok(engines.remove(0)),
+        EngineBuild::Engines(engines) => Err(rejected(format!(
+            "direct mode serves one engine per --engine-url; this one built {}",
+            engines.len()
+        ))),
+        EngineBuild::Node(_) => Err(rejected(
+            "this --engine-url is a node that serves no engine, such as a follower of a \
+             multi-node engine; list only the engine's leader"
+                .to_string(),
         )),
     }
 }
@@ -972,7 +998,11 @@ mod tests {
             let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
                 state: state.clone(),
             });
-            futures::future::ready(Ok((EngineKind::Llm(engine), config.clone()))).boxed()
+            futures::future::ready(Ok(EngineBuild::one(
+                EngineKind::Llm(engine),
+                config.clone(),
+            )))
+            .boxed()
         })
     }
 
@@ -1826,8 +1856,11 @@ mod tests {
                 state: factory_state.clone(),
                 refusal: None,
             });
-            futures::future::ready(Ok((EngineKind::Action(engine), WorkerConfig::default())))
-                .boxed()
+            futures::future::ready(Ok(EngineBuild::one(
+                EngineKind::Action(engine),
+                WorkerConfig::default(),
+            )))
+            .boxed()
         });
         let dispatch =
             serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
@@ -1934,5 +1967,28 @@ mod tests {
             let rejected = validate_direct_engine(&engine, config).unwrap_err();
             assert!(is_configuration_error(&rejected), "{rejected}");
         }
+    }
+
+    #[test]
+    fn a_build_that_is_not_one_engine_is_a_configuration_error() {
+        let node = EngineBuild::Node(Box::new(|_, _| async { Ok(()) }.boxed()));
+        for build in [EngineBuild::Engines(Vec::new()), node] {
+            let Err(rejected) = single_engine(build) else {
+                panic!("only a build of one engine is served");
+            };
+            assert!(is_configuration_error(&rejected), "{rejected}");
+        }
+        let two = || {
+            let engine: Arc<dyn ActionEngine> = Arc::new(FakeActionEngine {
+                state: Arc::default(),
+                refusal: None,
+            });
+            (EngineKind::Action(engine), WorkerConfig::default())
+        };
+        let Err(rejected) = single_engine(EngineBuild::Engines(vec![two(), two()])) else {
+            panic!("a build of two engines is not served");
+        };
+        assert!(rejected.to_string().contains("built 2"), "{rejected}");
+        assert!(single_engine(EngineBuild::Engines(vec![two()])).is_ok());
     }
 }

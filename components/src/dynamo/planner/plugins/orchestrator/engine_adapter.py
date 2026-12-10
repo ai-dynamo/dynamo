@@ -525,6 +525,12 @@ class OrchestratorEngineAdapter:
     def plugins_bootstrapped(self) -> bool:
         return self._plugins_bootstrapped
 
+    def attach_live_signals(self, signals: Any) -> None:
+        """Hand the scaling state the frontend series the host feeds
+        (``core/live_signals.py``) for the ``burst_scaling`` options; None
+        detaches them."""
+        self._scaling_state.live_signals = signals
+
     def _builtin_registrations(self) -> dict[str, dict[str, Any]]:
         """``register_internal`` arguments (without the instance) of every
         builtin the current scaling policy runs, keyed by builtin name."""

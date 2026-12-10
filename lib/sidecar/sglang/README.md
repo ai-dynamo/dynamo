@@ -31,6 +31,7 @@ server. See the [sidecar overview](../README.md) for installation.
 | Attention DP (`--attn-dp-size N`) | Yes, one sidecar per node |
 | Replica DP (`--dp-size N`) | Aggregated and decode; SGLang's Rust server rejects it for prefill |
 | Image, video, and audio input | Yes, as URLs |
+| Native encoder disaggregation (E/PD, `--language-only`) | No; the sidecar refuses to start when every listener's native HTTP port is ready and `/server_info` reports `language_only: true`. It starts anyway if `/server_info` is unreadable or an HTTP port is absent (see [support notes](../SUPPORT_NOTES.md#sglang)) |
 
 SGLang's Rust server runs one listener per DP rank: listener `k` on a node
 binds `--port + k` and `--grpc-port + k`, so keep the two ports at least the
@@ -68,9 +69,7 @@ curl -s localhost:8000/v1/chat/completions \
 
 ## Deploy on Kubernetes
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../README.md#docker). The `hf-token-secret` references are
-optional; create the Secret only for gated or private models.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the SGLang image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). The `hf-token-secret` references are optional; create the Secret only for gated or private models.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 

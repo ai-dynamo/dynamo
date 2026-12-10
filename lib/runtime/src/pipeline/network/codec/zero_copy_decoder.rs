@@ -297,7 +297,6 @@ impl std::fmt::Debug for TcpRequestMessageZeroCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn test_resolve_shrink_message_size_edge_cases() {

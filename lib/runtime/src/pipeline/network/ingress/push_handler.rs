@@ -19,7 +19,6 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::Instrument;
-use tracing::info_span;
 use velo::streaming::ByteItemBuilder;
 
 /// Metrics configuration for profiling work handlers

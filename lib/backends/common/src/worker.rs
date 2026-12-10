@@ -503,6 +503,13 @@ impl Worker {
         Self::with_engine(EngineKind::Raw(engine), config)
     }
 
+    /// Build a `Worker` for an engine of any kind, as an engine plugin's factory returns it.
+    /// [`run`](Self::run) and [`run_with_drt`](Self::run_with_drt) reject a kind the `Worker`
+    /// does not serve.
+    pub fn from_kind(engine: EngineKind, config: WorkerConfig) -> Self {
+        Self::with_engine(engine, config)
+    }
+
     fn with_engine(engine: EngineKind, config: WorkerConfig) -> Self {
         Self {
             engine,
@@ -2500,6 +2507,28 @@ mod tests {
         }
     }
 
+    /// Minimal `ActionEngine` for validation tests — never started/served.
+    struct ValidationActionMock;
+
+    #[async_trait]
+    impl ActionEngine for ValidationActionMock {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            unreachable!("not used in validation tests")
+        }
+        async fn generate(
+            &self,
+            _frames: dynamo_runtime::pipeline::ManyIn<crate::experimental::actions::ActionFrame>,
+        ) -> Result<
+            dynamo_runtime::pipeline::ManyOut<crate::experimental::actions::ActionResponse>,
+            DynamoError,
+        > {
+            unreachable!("not used in validation tests")
+        }
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+    }
+
     fn llm_kind() -> EngineKind {
         let (engine, _) = StateMockEngine::new(false);
         EngineKind::Llm(engine)
@@ -2646,6 +2675,25 @@ mod tests {
             e.error_type(),
             ErrorType::Backend(BackendError::InvalidArgument)
         );
+    }
+
+    // `from_kind` takes any kind, as an engine plugin's factory returns it; `run` refuses the
+    // one a `Worker` does not serve before it starts anything.
+    #[tokio::test]
+    async fn a_worker_built_from_an_action_engine_is_rejected_by_run() {
+        let worker = Worker::from_kind(
+            EngineKind::Action(Arc::new(ValidationActionMock)),
+            WorkerConfig::default(),
+        );
+        let e = worker
+            .run(Runtime::from_current().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(e.to_string().contains("direct mode only"), "{e}");
     }
 
     #[tokio::test]

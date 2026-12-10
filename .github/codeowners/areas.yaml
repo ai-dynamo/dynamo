@@ -233,6 +233,7 @@ areas:
   - examples/custom_backend/
   - lib/backends/common/
   - lib/backends/common/examples/
+  - lib/backends/plugins/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
   - lib/sidecar/SUPPORT_NOTES.md
@@ -313,6 +314,7 @@ areas:
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
   path_globs:
+  - lib/ft-controller/
   - tests/fault_tolerance/
   - tests/fault_tolerance/cancellation/
   - tests/fault_tolerance/deploy/

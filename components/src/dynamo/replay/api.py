@@ -543,6 +543,42 @@ def _add_agentic_model_projection(
     }
 
 
+def _with_planner_telemetry(replay_kwargs: dict[str, Any], adapter) -> dict[str, Any]:
+    """Add the telemetry sampling a Planner's ``burst_scaling`` options read.
+
+    They emulate the frontend's latency histograms from the completion
+    feedback of the replay telemetry. A caller that configured telemetry
+    keeps its sinks and sampling interval; the Planner's callback is chained
+    after the caller's. A scaling policy without ``telemetry_request`` asks
+    for nothing.
+    """
+    telemetry_request = getattr(adapter, "telemetry_request", None)
+    request = telemetry_request() if telemetry_request is not None else None
+    if request is None:
+        return replay_kwargs
+    callback, interval_ms = request
+    kwargs = dict(replay_kwargs)
+    if "telemetry_sample_interval_ms" not in kwargs:
+        kwargs.update(
+            capture_telemetry=False,
+            telemetry_sample_interval_ms=interval_ms,
+            telemetry_callback=callback,
+            telemetry_jsonl_path=None,
+        )
+        return kwargs
+    caller_callback = kwargs.get("telemetry_callback")
+    if caller_callback is None:
+        kwargs["telemetry_callback"] = callback
+    else:
+
+        def chained(sample: dict[str, Any]) -> None:
+            caller_callback(sample)
+            callback(sample)
+
+        kwargs["telemetry_callback"] = chained
+    return kwargs
+
+
 def _telemetry_kwargs(options: TelemetryOptions | None) -> dict[str, Any]:
     if options is None:
         return {}
@@ -664,7 +700,9 @@ def run_traffic_replay(
         )
     return _run_with_planner(
         lambda adapter: _run_mocker_offline_replay(
-            traffic, **native_kwargs, scaling_policy=adapter
+            traffic,
+            **_with_planner_telemetry(native_kwargs, adapter),
+            scaling_policy=adapter,
         ),
         planner_config=planner_config,
         extra_engine_args=extra_engine_args,
@@ -939,7 +977,9 @@ def run_trace_replay(
         )
         return _run_with_planner(
             lambda adapter: _run_mocker_trace_replay(
-                trace_files, **replay_kwargs, scaling_policy=adapter
+                trace_files,
+                **_with_planner_telemetry(replay_kwargs, adapter),
+                scaling_policy=adapter,
             ),
             planner_config=planner_config,
             extra_engine_args=extra_engine_args,
@@ -1117,7 +1157,7 @@ def run_synthetic_trace_replay(
                 input_tokens,
                 output_tokens,
                 request_count,
-                **replay_kwargs,
+                **_with_planner_telemetry(replay_kwargs, adapter),
                 scaling_policy=adapter,
             ),
             planner_config=planner_config,

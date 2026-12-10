@@ -18,7 +18,7 @@ use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 #[cfg(feature = "metrics")]
 use dynamo_kv_indexer::KvIndexerMetrics;
-use dynamo_kv_indexer::TieredMatchDetails;
+use dynamo_kv_indexer::{LowerTierQueryOptions, TieredMatchDetails, max_reusable_blocks};
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::default_routing_group;
@@ -303,12 +303,24 @@ fn build_score_response(tiered: &TieredMatchDetails, block_size: u32) -> ScoreRe
 
 /// Run a tiered query and serialize the result, returning the appropriate
 /// HTTP status. Shared between `/query` and `/query_by_hash`.
+///
+/// `max_reusable_blocks` is the most blocks the engine can reuse for the
+/// prompt, for a caller that knows the prompt's length. It caps hybrid
+/// workers only.
 async fn run_tiered_query(
     indexer: &Indexer,
     block_hashes: Vec<LocalBlockHash>,
     block_size: u32,
+    max_reusable_blocks: Option<usize>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match indexer.find_tiered_matches(block_hashes).await {
+    match indexer
+        .find_tiered_matches_with_limit(
+            block_hashes,
+            LowerTierQueryOptions::default(),
+            max_reusable_blocks,
+        )
+        .await
+    {
         Ok(tiered) => (
             StatusCode::OK,
             Json(serde_json::json!(build_score_response(&tiered, block_size))),
@@ -350,7 +362,11 @@ async fn query(State(state): State<Arc<AppState>>, Json(req): Json<QueryRequest>
             ..Default::default()
         },
     );
-    let (status, json) = run_tiered_query(&indexer, block_hashes, block_size).await;
+    // The engine computes the prompt's final token, so it reuses no block
+    // that holds it.
+    let reusable_limit = max_reusable_blocks(req.token_ids.len(), block_size);
+    let (status, json) =
+        run_tiered_query(&indexer, block_hashes, block_size, Some(reusable_limit)).await;
     let mut resp = (status, json).into_response();
     resp.extensions_mut().insert(AccessLogModel(model));
     resp
@@ -397,7 +413,8 @@ async fn query_by_hash(
         .iter()
         .map(|h| LocalBlockHash(*h as u64))
         .collect();
-    let (status, json) = run_tiered_query(&indexer, block_hashes, block_size).await;
+    // Block hashes do not give the prompt's length, so there is no limit.
+    let (status, json) = run_tiered_query(&indexer, block_hashes, block_size, None).await;
     let mut resp = (status, json).into_response();
     resp.extensions_mut().insert(AccessLogModel(model));
     resp

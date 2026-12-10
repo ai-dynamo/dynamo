@@ -117,15 +117,15 @@
 pub mod client;
 pub mod server;
 
-pub mod test_utils;
+#[cfg(test)]
+pub(crate) mod test_utils;
 
 use super::ControlMessage;
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 use super::{
-    ConnectionInfo, PendingConnections, RegisteredStream, ResponseService, ResponseStreamPrologue,
-    StreamOptions, StreamReceiver, StreamSender, StreamType, codec::TwoPartCodec,
+    ConnectionInfo, PendingConnections, RegisteredStream, StreamOptions, StreamReceiver,
+    StreamSender, StreamType, codec::TwoPartCodec,
 };
 
 const TCP_TRANSPORT: &str = "tcp_server";
@@ -232,6 +232,7 @@ struct CallHomeHandshake {
 #[cfg(test)]
 mod tests {
     use crate::engine::AsyncEngineContextProvider;
+    use crate::pipeline::network::ResponseService;
 
     use super::*;
     use crate::pipeline::Context;

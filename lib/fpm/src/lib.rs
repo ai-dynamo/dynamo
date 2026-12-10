@@ -11,6 +11,9 @@
 //! `dynamo_backend_common::kv_publisher::KvEventPublisher`, but is much simpler:
 //! no event transformation, no batching, no local indexer — just raw byte relay.
 
+mod publish_policy;
+
+use publish_policy::{Frame, PublishPolicy};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -131,13 +134,19 @@ impl FpmEventRelay {
 
         let trace = rt.block_on(init_fpm_trace(component));
         let progress = EngineProgress::new(&endpoint);
+        let policy = PublishPolicy::from_env();
 
         let publisher =
             rt.block_on(async { EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await })?;
 
-        rt.spawn(async move {
-            Self::relay_loop(zmq_endpoint, publisher, cancel_clone, trace, progress).await;
-        });
+        rt.spawn(Self::relay_loop(
+            zmq_endpoint,
+            publisher,
+            cancel_clone,
+            trace,
+            progress,
+            policy,
+        ));
 
         Ok(Self { cancel })
     }
@@ -153,6 +162,7 @@ impl FpmEventRelay {
         cancel: CancellationToken,
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
+        mut policy: PublishPolicy,
     ) {
         let socket = match connect_sub_socket(&zmq_endpoint, None).await {
             Ok(socket) => socket,
@@ -180,10 +190,17 @@ impl FpmEventRelay {
                                 let payload = bytes::Bytes::from(frames.swap_remove(2));
                                 // Before the publish, so a slow event plane does not
                                 // delay this frame's signal to the health check.
-                                progress.note_frame(&payload);
+                                let frame = if policy.is_on_change() {
+                                    Frame::from_relay(&payload)
+                                } else {
+                                    None
+                                };
+                                progress.note_frame(&payload, frame.as_ref());
                                 tap_relay_fpm(&payload, trace.as_ref());
-                                if let Err(e) = publisher.publish_bytes_ref(&payload).await {
-                                    tracing::warn!("FPM relay: event plane publish failed: {e}");
+                                if policy.should_publish(frame.as_ref())
+                                    && let Err(error) = policy.publish(frame, publisher.publish_bytes_ref(&payload)).await
+                                {
+                                    tracing::warn!(%error, "FPM relay: event plane publish failed");
                                 }
                             } else {
                                 tracing::warn!(
@@ -258,11 +275,15 @@ impl EngineProgress {
     }
 
     /// Report a relayed frame if it is a completed forward pass.
-    fn note_frame(&mut self, payload: &[u8]) {
+    fn note_frame(&mut self, payload: &[u8], frame: Option<&Frame>) {
         if !self.enabled {
             return;
         }
-        match is_completed_pass(payload) {
+        let completed = match frame {
+            Some(frame) => Ok(frame.wall_time > 0.0),
+            None => is_completed_pass(payload),
+        };
+        match completed {
             Ok(true) => self.note(),
             Ok(false) => {}
             Err(error) => {
@@ -451,6 +472,7 @@ impl FpmDirectPublisher {
         let publisher = EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?;
         let trace = init_fpm_trace(component).await;
         let mut progress = EngineProgress::new(&endpoint);
+        let mut policy = PublishPolicy::from_env();
 
         // Shared channel: per-dp_rank tasks send snapshots here. A single publisher task
         // serializes them into a reusable buffer and preserves event-plane publish ordering.
@@ -471,6 +493,11 @@ impl FpmDirectPublisher {
                                 if pending.snapshot.wall_time_secs > 0.0 {
                                     progress.note();
                                 }
+                                let frame = policy.is_on_change().then(|| Frame::from_direct(&pending));
+                                let publish = policy.should_publish(frame.as_ref());
+                                if !publish && trace.is_none() {
+                                    continue;
+                                }
                                 match serialize_fpm_into(
                                     &mut payload,
                                     &pending.snapshot,
@@ -481,8 +508,10 @@ impl FpmDirectPublisher {
                                 ) {
                                     Ok(()) => {
                                         tap_direct_fpm(&payload, trace.as_ref());
-                                        if let Err(e) = publisher.publish_bytes_ref(&payload).await {
-                                            tracing::warn!("FPM direct publisher: event plane publish failed: {e}");
+                                        if publish
+                                            && let Err(error) = policy.publish(frame, publisher.publish_bytes_ref(&payload)).await
+                                        {
+                                            tracing::warn!(%error, "FPM direct publisher: event plane publish failed");
                                         }
                                     }
                                     Err(e) => {

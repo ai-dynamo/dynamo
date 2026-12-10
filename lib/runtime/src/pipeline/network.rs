@@ -17,7 +17,6 @@ pub mod tcp;
 mod tombstones;
 pub mod velo_response;
 
-use crate::SystemHealth;
 use crate::error::{DynamoError, ErrorType};
 use crate::traits::DistributedRuntimeProvider;
 use std::sync::{Arc, OnceLock};
@@ -29,19 +28,17 @@ use codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType};
 use derive_builder::Builder;
 use futures::StreamExt;
 // io::Cursor, TryStreamExt
-use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider, ResponseStream};
+use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    AsyncTransportEngine, Context, Data, Error, ManyIn, ManyOut, PipelineError, PipelineIO,
-    SegmentSource, ServiceBackend, ServiceEngine, SingleIn, Source, context,
+    AsyncTransportEngine, Context, Data, Error, ManyOut, PipelineError, PipelineIO, SegmentSource,
+    ServiceEngine, SingleIn, context,
 };
 use crate::metrics::MetricsHierarchy;
-use crate::metrics::prometheus_names::work_handler;
 use crate::protocols::maybe_error::MaybeError;
 use crate::telemetry::LifecycleOperationRole;
 use ingress::push_handler::WorkHandlerMetrics;
-use prometheus::{CounterVec, Histogram, IntCounter, IntCounterVec, IntGauge};
 
 /// Shared default maximum TCP message size across request-plane components.
 pub(crate) const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
@@ -1547,6 +1544,7 @@ where
             .map_err(|_| anyhow::anyhow!("Ingress engine already set"))
     }
 
+    #[cfg(all(test, feature = "integration"))]
     pub(crate) fn set_quic_response_client_pool(
         &self,
         pool: Arc<quic_response::QuicResponseClientPool>,

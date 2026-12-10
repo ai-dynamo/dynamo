@@ -75,6 +75,16 @@ dist/
 # Rust
 target/
 
+# Uncompiled source and test folders are not needed in runtime images.
+# deploy/operator and deploy/global-discovery-mcs use component-scoped build
+# contexts, and Rust CI runs on the host checkout. Keep deploy/operator fixtures
+# for in-container tests, but omit Go manifests from the root build context.
+deploy/**/go.mod
+deploy/**/go.sum
+deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade/
+deploy/global-discovery-mcs/
+lib/runtime/examples/
+
 # IDE/Editor
 .idea/
 *.swp

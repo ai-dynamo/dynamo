@@ -5,9 +5,9 @@ title: Forward Pass Metrics Trace Reference
 subtitle: Configuration, topology support, file rotation, and the dynamo.fpm.trace.v1 schema
 ---
 
-Forward Pass Metrics (FPM) tracing persists finalized FPM payloads immediately before the Rust
-publication path sends them to the event plane. Persistence does not replace or reroute event-plane
-publication.
+Forward Pass Metrics (FPM) tracing receives every finalized FPM payload before the worker applies
+its [event-plane publication policy](environment-variables.mdx#forward-pass-metrics-publication).
+The trace capture mode independently controls which records Dynamo writes to disk.
 
 ## Configuration
 
@@ -38,7 +38,7 @@ precedence when set. It cannot add a missing Dynamo relay to an unsupported topo
 | SGLang (`python -m dynamo.sglang`) | Embedding or dedicated multimodal encoder | Not supported; Dynamo warns and does not auto-enable FPM |
 | SGLang (`python -m dynamo.sglang`) | Image diffusion, video generation, or snapshot mode | Not supported |
 | TensorRT-LLM (`python -m dynamo.trtllm`) | Aggregated, prefill, or decode | Supported; also enables the engine's `enable_iter_perf_stats`. `--publish-metrics` enables FPM too, since it turns the same statistics on |
-| Mocker | Direct-publisher path | Persistence supported; forward-pass metrics are always published |
+| Mocker | Direct-publisher path | Persistence supported. The mocker always generates forward-pass metrics. |
 
 For vLLM, an explicit `DYN_FORWARDPASS_METRIC_PORT` wins; otherwise trace activation uses port
 `20380`. SGLang uses its existing per-worker IPC endpoint. TensorRT-LLM publishes in-process, so
