@@ -26,7 +26,7 @@ from dynamo.common.model_taints import register_model_taint_route
 from dynamo.common.rl import first_endpoint_response, register_rl_routes
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
-from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.env import runtime_lora_enabled
 from dynamo.common.utils.prometheus import (
     LLMBackendMetrics,
     register_embedding_cache_metrics,
@@ -1832,7 +1832,7 @@ class WorkerFactory:
     ) -> None:
         """Create the appropriate worker based on config flags."""
 
-        if env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED") and (
+        if runtime_lora_enabled() and (
             config.realtime
             or config.transcription_worker
             or config.embedding_worker

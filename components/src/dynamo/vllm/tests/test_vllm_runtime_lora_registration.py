@@ -35,7 +35,7 @@ def registration(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "register_model", register)
     monkeypatch.setattr(protocol, "get_lora_manager", manager)
     monkeypatch.setenv("DYN_LORA_ENABLED", "true")
-    monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
+    monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", " ON ")
     for name in (
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_structural_tag_backend",
@@ -95,7 +95,9 @@ def registration(monkeypatch, tmp_path):
     }.items():
         setattr(config, name, value)
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=1024), lora_config=None
+        additional_config={},
+        model_config=SimpleNamespace(max_model_len=1024),
+        lora_config=None,
     )
     return main, register, manager, config, vllm_config
 

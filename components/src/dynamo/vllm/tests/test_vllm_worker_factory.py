@@ -1074,7 +1074,7 @@ class TestCreate:
     async def test_runtime_lora_rejects_unsupported_surface_before_engine_setup(
         self, factory: WorkerFactory, monkeypatch, settings
     ) -> None:
-        monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
+        monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", " ON ")
         config = _make_config(**settings)
 
         with pytest.raises(RuntimeLoRAConfigurationError, match="tokenized chat"):

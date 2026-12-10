@@ -38,7 +38,7 @@ from dynamo.common.snapshot.restore_context import (
     parse_snapshot_restore_runtime_config,
     refresh_snapshot_restore_config,
 )
-from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.env import env_bool, runtime_lora_enabled
 from dynamo.common.utils.graceful_shutdown import install_signal_handlers
 from dynamo.common.utils.prometheus import (
     EMBEDDING_CACHE_METRIC_PREFIX,
@@ -1067,7 +1067,7 @@ async def register_vllm_model(
         needs: Peer worker types required to serve traffic, in DNF form
             (list of alternative AND-sets).
     """
-    if env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED"):
+    if runtime_lora_enabled():
         # ModelType flags do not expose Python equality or bitwise membership.
         generate_types = {
             str(ModelType.Chat),

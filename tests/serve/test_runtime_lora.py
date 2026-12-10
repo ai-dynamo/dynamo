@@ -56,7 +56,7 @@ def runtime_lora_server(tmp_path, dynamo_dynamic_ports, predownload_models):
         **os.environ,
         "DYN_FILE_KV": str(tmp_path / "discovery"),
         "DYN_LORA_ENABLED": "true",
-        "DYN_LORA_RUNTIME_LOAD_ENABLED": "true",
+        "DYN_LORA_RUNTIME_LOAD_ENABLED": " ON ",
         "DYN_LORA_DOWNLOADER_PLUGIN": "tests.serve.runtime_lora_plugin:OfflineResolver",
         "DYN_LORA_ALLOWED_SCHEMES": "wandb-artifact",
         "DYN_LORA_PATH": str(cache),
