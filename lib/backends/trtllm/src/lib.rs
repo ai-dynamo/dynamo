@@ -26,6 +26,7 @@ mod engine;
 mod headless;
 mod model;
 mod node;
+pub mod plugin;
 
 /// OpenEngine's gRPC types from the `openengine` crate, re-exported for the
 /// LPX engine and the Mocker server.

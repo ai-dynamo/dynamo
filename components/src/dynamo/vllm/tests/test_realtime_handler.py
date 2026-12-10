@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,9 +20,21 @@ from dynamo.vllm.realtime.factories import (
     _HELD_REQUEST,
     HeldTextRequest,
     _HeldRequestEngine,
+    build_realtime_text_factories,
 )
+from dynamo.vllm.realtime.handlers.qwen3_asr import Qwen3ASRTranscriber
 from dynamo.vllm.realtime.handlers.text import _TextPrefill, _TextTurn
 from dynamo.vllm.realtime.handlers.text_utils import _text_prompt
+from dynamo.vllm.realtime.handlers.transcription import _Turn
+
+try:
+    from vllm import SamplingParams
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+except ImportError as exc:
+    pytest.skip(
+        f"vLLM text serving dependencies not available: {exc}", allow_module_level=True
+    )
 
 pytestmark = [
     pytest.mark.unit,
@@ -39,6 +52,9 @@ class _Context:
         self.stopped = False
         self.killed = False
         self._stop_waiters: list[asyncio.Future[bool]] = []
+
+    def id(self) -> str:
+        return "ctx-test"
 
     def is_stopped(self) -> bool:
         return self.stopped
@@ -1948,6 +1964,270 @@ def test_native_transcription_emits_before_commit_and_feeds_tokens_back():
     assert events[-1]["usage"]["output_tokens"] == 4
 
 
+_QWEN_TEMPLATE = [100, 101]
+_QWEN_GUESS = 900
+_QWEN_EOS = 999
+_QWEN_CLIP_SECONDS = 13
+
+
+class _QwenTokenizer:
+    def encode(self, text, *, truncation=None, add_special_tokens=True):
+        del text, truncation, add_special_tokens
+        return list(_QWEN_TEMPLATE)
+
+    def decode(self, token_ids, *, skip_special_tokens=False):
+        del skip_special_tokens
+        names = {_QWEN_GUESS: "guess ", _QWEN_EOS: "<eos>"}
+        return "".join(names.get(token, f"w{token} ") for token in token_ids)
+
+
+class _QwenEngine:
+    """Generates words within the token budget; guesses the clip's last two."""
+
+    def __init__(
+        self, *, words_per_second: int = 2, clip_seconds: int = _QWEN_CLIP_SECONDS
+    ) -> None:
+        self.prompts: list = []
+        self.request_ids: list[str] = []
+        self.words_per_second = words_per_second
+        self.clip_seconds = clip_seconds
+
+    async def generate(self, *, prompt, sampling_params, request_id):
+        self.prompts.append(prompt)
+        self.request_ids.append(request_id)
+        if not isinstance(prompt, dict):
+            # vLLM StreamingInput path: one resumable request per turn.
+            async for _ in prompt:
+                pass
+            return
+        seconds = len(prompt["multi_modal_data"]["audio"]) / 16_000
+        words = list(range(1, round(seconds * self.words_per_second) + 1))
+        if round(seconds) < self.clip_seconds:
+            words[-2:] = [_QWEN_GUESS, _QWEN_GUESS]
+        prefix = prompt["prompt_token_ids"][len(_QWEN_TEMPLATE) :]
+        tokens = words[len(prefix) :] + [_QWEN_EOS]
+        truncated = len(tokens) > sampling_params.max_tokens
+        yield SimpleNamespace(
+            prompt_token_ids=prompt["prompt_token_ids"],
+            outputs=[
+                SimpleNamespace(
+                    token_ids=tokens[: sampling_params.max_tokens],
+                    finish_reason="length" if truncated else "stop",
+                    stop_reason=None,
+                )
+            ],
+        )
+
+
+def _realtime_serving(monkeypatch, model_cls):
+    async def render_cmpl_async(prompts):
+        return prompts
+
+    async def transcribe_realtime(audio_stream, input_stream):
+        del input_stream
+        async for audio in audio_stream:
+            yield {"prompt_token_ids": _QWEN_TEMPLATE, "multi_modal_data": audio}
+
+    serving = SimpleNamespace(
+        model_cls=model_cls,
+        model_config=SimpleNamespace(is_encoder_decoder=False),
+        renderer=SimpleNamespace(
+            get_tokenizer=_QwenTokenizer, render_cmpl_async=render_cmpl_async
+        ),
+        transcribe_realtime=transcribe_realtime,
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.realtime.handlers.transcription.build_realtime_serving",
+        lambda **_: serving,
+    )
+    return serving
+
+
+def _qwen_realtime_cls():
+    qwen = pytest.importorskip("vllm.model_executor.models.qwen3_asr_realtime")
+
+    class QwenRealtime(qwen.Qwen3ASRRealtimeGeneration):
+        @classmethod
+        def get_speech_to_text_config(cls, model_config, task_type):
+            del model_config, task_type
+            return SimpleNamespace(sample_rate=16_000)
+
+    return QwenRealtime
+
+
+def _seconds_of_pcm(seconds: int) -> list[dict]:
+    pcm = base64.b64encode(np.ones(24_000, dtype=np.int16).tobytes()).decode()
+    return [{"type": "input_audio_buffer.append", "audio": pcm}] * seconds
+
+
+async def _drive_qwen_turn(handler) -> list[dict]:
+    deltas = asyncio.Queue()
+
+    async def request_stream():
+        yield {"type": "session.update", "session": _session()}
+        for seconds, wait_for_delta in ((6, False), (6, True), (1, True)):
+            if wait_for_delta:
+                await deltas.get()
+            for event in _seconds_of_pcm(seconds):
+                yield event
+        yield {"type": "input_audio_buffer.commit"}
+
+    events = []
+    async for event in handler.generate(request_stream(), _Context()):
+        events.append(event)
+        if event["type"] == "conversation.item.input_audio_transcription.delta":
+            deltas.put_nowait(event)
+    return events
+
+
+def test_qwen_transcription_decodes_accumulated_audio_as_one_user_turn(monkeypatch):
+    _realtime_serving(monkeypatch, _qwen_realtime_cls())
+    engine = _QwenEngine()
+    handler = RealtimeTranscriptionHandler.from_engine(
+        engine_client=engine, model_name=MODEL, model_path=MODEL
+    )
+
+    asyncio.run(asyncio.wait_for(_drive_qwen_turn(handler), timeout=5))
+
+    # Each request is a plain prompt with one audio item: all audio so far,
+    # never per-segment prompts appended to an earlier conversation.
+    assert len(engine.prompts) >= 3
+    assert all(isinstance(prompt, dict) for prompt in engine.prompts)
+    lengths = [len(prompt["multi_modal_data"]["audio"]) for prompt in engine.prompts]
+    assert lengths == sorted(set(lengths))
+    assert lengths[-1] == _QWEN_CLIP_SECONDS * 16_000
+    for prompt in engine.prompts:
+        token_ids = prompt["prompt_token_ids"]
+        assert token_ids[: len(_QWEN_TEMPLATE)] == _QWEN_TEMPLATE
+        # The assistant prefix holds only heard words, never a rolled-back
+        # guess or an end-of-sequence token.
+        prefix = token_ids[len(_QWEN_TEMPLATE) :]
+        assert prefix == list(range(1, len(prefix) + 1))
+    assert len(set(engine.request_ids)) == len(engine.request_ids)
+
+
+def test_qwen_transcription_deltas_only_grow_and_join_to_transcript(monkeypatch):
+    _realtime_serving(monkeypatch, _qwen_realtime_cls())
+    engine = _QwenEngine()
+    handler = RealtimeTranscriptionHandler.from_engine(
+        engine_client=engine, model_name=MODEL, model_path=MODEL
+    )
+
+    events = asyncio.run(asyncio.wait_for(_drive_qwen_turn(handler), timeout=5))
+
+    types = [event["type"] for event in events]
+    deltas = [
+        event["delta"]
+        for event in events
+        if event["type"] == "conversation.item.input_audio_transcription.delta"
+    ]
+    expected = "".join(f"w{word} " for word in range(1, _QWEN_CLIP_SECONDS * 2 + 1))
+    assert types.index(
+        "conversation.item.input_audio_transcription.delta"
+    ) < types.index("input_audio_buffer.committed")
+    assert events[-1]["type"] == "conversation.item.input_audio_transcription.completed"
+    assert events[-1]["transcript"] == expected
+    assert "".join(deltas) == expected
+    usage = events[-1]["usage"]
+    assert usage["output_tokens"] == _QWEN_CLIP_SECONDS * 2
+    # The last prompt's committed transcript prefix is text, not audio.
+    last_prompt = engine.prompts[-1]["prompt_token_ids"]
+    prefix_tokens = len(last_prompt) - len(_QWEN_TEMPLATE)
+    assert prefix_tokens > 0
+    assert usage["input_tokens"] == len(last_prompt)
+    assert usage["input_token_details"] == {
+        "audio_tokens": len(_QWEN_TEMPLATE),
+        "text_tokens": prefix_tokens,
+    }
+    assert len({event["item_id"] for event in events if "item_id" in event}) == 1
+
+
+@pytest.mark.parametrize("words_per_second", [12, 13])
+def test_qwen_final_pass_reserves_uncommitted_tokens(words_per_second):
+    engine = _QwenEngine(words_per_second=words_per_second, clip_seconds=10)
+    tokenizer = _QwenTokenizer()
+
+    async def render_prompt(audio, prefix):
+        return {
+            "prompt_token_ids": _QWEN_TEMPLATE + prefix,
+            "multi_modal_data": {"audio": audio},
+        }
+
+    transcriber = Qwen3ASRTranscriber(
+        engine_client=engine,
+        render_prompt=render_prompt,
+        decode=tokenizer.decode,
+        sampling_params=lambda max_tokens: SimpleNamespace(max_tokens=max_tokens),
+        sample_rate=16_000,
+        max_tokens_per_segment=64,
+    )
+
+    async def drive():
+        turn = _Turn(input_rate=16_000, model_sample_rate=16_000)
+        turn.audio.put_nowait(np.ones(5 * 16_000, dtype=np.float32))
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(transcriber.run_turn(turn, _Context()))
+            first_delta = await turn.events.get()
+            # Queue the final interval and commit together before the next pass.
+            turn.audio.put_nowait(np.ones(5 * 16_000, dtype=np.float32))
+            turn.audio.put_nowait(None)
+        events = [first_delta]
+        while not turn.events.empty():
+            events.append(turn.events.get_nowait())
+        return events
+
+    events = asyncio.run(asyncio.wait_for(drive(), timeout=5))
+
+    assert len(engine.prompts) == 2
+    assert events[0]["type"] == "conversation.item.input_audio_transcription.delta"
+    if words_per_second == 12:
+        expected = "".join(f"w{word} " for word in range(1, 121))
+        assert (
+            events[-1]["type"]
+            == "conversation.item.input_audio_transcription.completed"
+        )
+        assert events[-1]["transcript"] == expected
+        assert events[-1]["usage"]["output_tokens"] == 120
+        assert "".join(event.get("delta", "") for event in events) == expected
+    else:
+        assert (
+            events[-1]["type"] == "conversation.item.input_audio_transcription.failed"
+        )
+        assert not any(
+            event["type"] == "conversation.item.input_audio_transcription.completed"
+            for event in events
+        )
+
+
+def test_qwen_transcription_failure_logs_request_id(monkeypatch, caplog):
+    _realtime_serving(monkeypatch, _qwen_realtime_cls())
+    engine = _QwenEngine()
+
+    async def fail(**kwargs):
+        raise RuntimeError("engine down")
+        yield
+
+    engine.generate = fail
+    handler = RealtimeTranscriptionHandler.from_engine(
+        engine_client=engine, model_name=MODEL, model_path=MODEL
+    )
+
+    async def request_stream():
+        yield {"type": "session.update", "session": _session()}
+        for event in _seconds_of_pcm(6):
+            yield event
+        yield {"type": "input_audio_buffer.commit"}
+
+    async def drive():
+        return [event async for event in handler.generate(request_stream(), _Context())]
+
+    with caplog.at_level(logging.ERROR):
+        events = asyncio.run(asyncio.wait_for(drive(), timeout=5))
+
+    assert events[-1]["type"] == "conversation.item.input_audio_transcription.failed"
+    assert any("ctx-test" in message for message in caplog.messages)
+
+
 @pytest.mark.parametrize("operation", ["create_chat_completion", "render_chat_request"])
 def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
@@ -2005,6 +2285,69 @@ def test_text_serving_preserves_error_message(monkeypatch, caplog, operation):
         assert caplog.messages == [
             f"realtime text prefill disabled for this turn: {message}"
         ]
+
+
+@pytest.mark.parametrize(
+    ("requested", "defaults", "expected"),
+    [
+        (None, {}, True),
+        (None, {"skip_special_tokens": False}, False),
+        (True, {"skip_special_tokens": False}, True),
+        (False, {}, False),
+    ],
+)
+def test_text_prefill_resolves_skip_special_tokens_for_engine_core(
+    monkeypatch, requested, defaults, expected
+):
+    def serving_init(self, **kwargs):
+        self.default_sampling_params = defaults
+
+    async def render_chat_request(self, request):
+        return None, [{"prompt_token_ids": [1, 2, 3]}]
+
+    monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
+    monkeypatch.setattr(OpenAIServingChat, "render_chat_request", render_chat_request)
+    monkeypatch.setattr(
+        "vllm.renderers.online_renderer.OnlineRenderer", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.realtime.factories._build_models", lambda **kwargs: None
+    )
+
+    async def generate(prompt, **kwargs):
+        async for _ in prompt:
+            pass
+        yield
+
+    async def abort(request_id):
+        pass
+
+    engine = SimpleNamespace(
+        model_config=None, renderer=None, generate=generate, abort=abort
+    )
+    _, prefill_text = build_realtime_text_factories(
+        engine_client=engine,
+        model_name=TEXT_MODEL,
+        model_path=TEXT_MODEL,
+        chat_template_path=None,
+    )
+
+    async def updates():
+        yield "Hello there"
+
+    async def prefill():
+        options = {} if requested is None else {"skip_special_tokens": requested}
+        held = await prefill_text([], updates(), options)
+        assert held is not None
+        await held.close()
+        return held.prefill_params
+
+    params = asyncio.run(prefill())
+
+    decoded = MsgpackDecoder(SamplingParams).decode(MsgpackEncoder().encode(params))
+    assert params.skip_special_tokens is expected
+    assert decoded.skip_special_tokens is expected
+    assert decoded.spaces_between_special_tokens is params.spaces_between_special_tokens
 
 
 def test_text_factories_configure_tool_and_reasoning_parsers(monkeypatch):

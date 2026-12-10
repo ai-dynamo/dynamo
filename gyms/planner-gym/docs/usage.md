@@ -13,7 +13,9 @@ limitations, see the [Planner Gym README](../README.md).
 
 A suite references independent Match Configs, so each case can select its own
 topology, engines, policy roster, workload and SLO. Paths resolve from the suite
-file; case IDs must be unique and safe as directory names.
+file; case IDs must be unique and safe as directory names. The Autoscaling
+Gym's 60 cases are one such suite, `configs/60traces/suite.yaml`; see
+[the 60-case inventory](traces-60.md).
 
 ```yaml
 schema_version: 1
@@ -110,6 +112,23 @@ Summary mode omits request capture and uses native aggregates. With an ITL
 constraint it requires `short_output_itl: skip`; explicit windows require
 memory or JSONL. Truncated request capture fails scoring.
 
+`backend.replay.planner_details: false` drops the per-tick planner diagnostics
+and charts of a run, which a long trace does not need in memory. Scaling and
+lifecycle events are kept for scoring either way. The default is `true`.
+
+`backend.worker_limits` (`min_total`, `max_total`) bounds the total number of
+workers across the pools. With it, every autoscaler is held to the
+whole-worker fleets that fit these limits, the pool bounds and
+`backend.gpu_budget`: a request for another fleet is moved to the nearest
+feasible one and recorded in the run's `worker-limit-decisions.jsonl`.
+Starting and draining workers then count against the budget, so a scale-up
+waits for GPUs that are still draining, and a pool's maximum may be larger
+than the budget alone would allow. Each fleet admitted on the way is itself
+feasible: a reduction is applied only as far as `min_total` allows until the
+growth it makes room for can start, and a rebalance that no feasible step can
+begin is held at the current fleet. Without `worker_limits` a match is
+unchanged: the budget bounds the target fleet only.
+
 `fail` preserves the default AIPerf-style treatment of undefined ITL for a
 one-token output; `skip` matches native replay for that case. Failed requests
 still fail, and zero-token outputs cannot satisfy token-latency constraints.
@@ -118,8 +137,13 @@ The optional measurement window selects arrivals in `[start_s, end_s)` on the
 replay clock after trace preparation and arrival speedup. Their eventual
 outcomes include drain completions. Goodput and provisioned GPU-hours use the
 same interval; starting and draining workers count until removed. Static fleets
-may extend through a final idle tail. Dynamic windows cannot extend past replay
-termination, because subsequent controller actions have not been simulated.
+may extend through a final idle tail. By default a dynamic window cannot extend
+past replay termination, because subsequent controller actions have not been
+simulated. Setting `idle_tail_policy: hold_final` in the window is the explicit
+exception: the scorer accepts such a window and charges the last provisioned
+fleet until the window ends. The replay still stops where it did, so no further
+controller decision is simulated, and the report records the policy and the
+length of the tail under `measurement`.
 Original replay totals and full-replay latency context remain in the report.
 
 ## Preserve trace time while changing request count
@@ -476,6 +500,10 @@ directly. Reactive and KEDA configs include explicit `min_*`/`max_*` replica
 bounds; KEDA also exposes thresholds, tolerance, and stabilization windows.
 Omitted adapter settings are expanded to their effective defaults in the
 resolved config, and maximum fleets are checked against `gpu_budget`.
+Two further entry types are documented separately: `type: mpc` selects the
+[Dynamo-MPC controller](mpc.md), and `type: jev` with `provider: self_hosted`
+selects the [Dynamo-Agent](dynamo-agent.md). Both consume replay
+telemetry, so they require `backend.replay.telemetry_sample_interval_s: 5`.
 `metrics.rank_by` chooses the leaderboard order; `metrics.include` selects the
 reported context columns. Publication supports console, JSON, and standalone
 HTML destinations, with raw diagnostics under `publish.artifact_root`:
@@ -828,7 +856,7 @@ the three built-in profiles.
 | --- | --- |
 | `autoscaling_arena.workloads` | Workload registry, axes, and trace materialization |
 | `autoscaling_arena.datasets` | Generic Dynamo request-trace validation and shard discovery |
-| `autoscaling_arena.adapters` | Static, reactive, and KEDA/HPA policy adapters |
+| `autoscaling_arena.adapters` | Static, reactive, KEDA/HPA, Jev/Dynamo-Agent, and Dynamo-MPC policy adapters |
 | `autoscaling_arena.runners.sims` | One DynoSim match via `run_arena_replay()` |
 | `autoscaling_arena.runners.real` | Endpoint loading, AIPerf execution, and result parsing |
 | `autoscaling_arena.scorecard` | SLO goodput, efficiency, and stability metrics |

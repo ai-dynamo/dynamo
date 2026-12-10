@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Configure Planner
-subtitle: Find where each Planner setting is documented, and configure the performance model and periodic retune.
+subtitle: Find where each Planner setting is documented, and configure the performance model, burst scaling, and periodic retune.
 ---
 
 Deploy with [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
@@ -59,6 +59,7 @@ a separate profile-data ConfigMap; see the [Profiler Guide](../profiler/profiler
 | Pipeline cadence, tick deadlines, or external plugins | [Scheduling and plugin pipeline reference](../../../../reference/components/planner-configuration.mdx#scheduling-and-plugin-pipeline) and [Runtime Pipeline](planner-design.md#runtime-pipeline) |
 | Metrics, diagnostics reports, missing inputs, or runtime floor and budget changes | [Planner Operations](planner-operations.md) |
 | Backend requirements and scale-down limitations | [Current Limitations](planner-operations.md#current-limitations) |
+| Scaling for bursts, rate steps, and mixed prompt lengths | [Burst Scaling](#burst-scaling-experimental) on this page |
 | Router and Planner parameters, retuned from served traffic | [Periodic Retune](#periodic-retune-experimental) on this page |
 | Several DGDs, a shared GPU budget, or one endpoint over multiple pools | [Global Planner Guide](global-planner-guide.md) |
 
@@ -148,6 +149,86 @@ spec:
 > `ais_perf_model entry for prefill: tp=1 conflicts with selected deployment tp=2`.
 > Leave `ais_perf_model` unset to let the profiler write it. For the full rule, see
 > [`ais_perf_model` in the DynamoGraphDeploymentRequest reference](../../../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#performance-model-and-pre-deployment-sweeping).
+
+## Burst Scaling (Experimental)
+
+> [!WARNING]
+> **Experimental.** The options were developed and compared in planner-in-the-loop replay. On a
+> live Planner the Prometheus reader is covered by unit tests only: run with `advisory: true`
+> first, and compare the recommendations with the replica counts the deployment needed.
+
+The throughput loop sizes each pool for the mean request rate of its interval, and the load loop
+reacts to the engines' own latency estimates. Neither sees a burst that is shorter than its
+interval, and an estimate can stay below the target while the latency users observe misses it.
+`burst_scaling` adds the frontend's request counters and latency histograms, read from Prometheus
+once per scrape, as a second source of evidence for both loops. Every option is off by default; a
+config without `burst_scaling` scales exactly as before.
+
+| Symptom | Option | What it changes |
+|---|---|---|
+| The pool is sized for the interval mean, and bursts inside the interval miss the SLA | `throughput.peak_demand` | Throughput sizing uses the peak of the short-window request rate when it is above the predicted demand |
+| The performance model overestimates what a replica sustains within the SLA | `throughput.sla_feedback` | The utilization that throughput sizing plans for is lowered while the frontend observes misses |
+| The load loop scales a pool down between bursts and the next burst misses the SLA | `load.scale_down_floor` | A scale-down is refused unless the smaller pool still serves the recent peak rate |
+| Observed TTFT or ITL misses the SLA while the engines' estimates stay below it | `load.observed_latency` | The observed latency triggers a scale-up too |
+
+`load.observed_latency` comes with four guards, each on by default once the option is on:
+
+- **Feasibility.** A request whose prefill alone takes longer than `ttft_ms` on an idle engine
+  misses the target at any pool size. The Planner estimates the share of such requests from the
+  buckets of the input-length histogram, with the performance model's prefill time at each bucket
+  edge, and subtracts it from the miss share. It is an estimate over buckets, not a classification
+  of single requests. When the mean input length is itself that long, misses are counted against
+  idle prefill time + `ttft_ms` instead, so a growing queue still scales the pool.
+- **Learned capacity.** When the observed latency triggers at `n` replicas, the Planner remembers
+  the request rate per replica that missed the target, and for 30 minutes a scale-down does not
+  count on more than that. Without it, a performance model that overestimates
+  the capacity makes the pool oscillate: the observed latency scales it up, and the scale-down
+  check returns it to the size that missed.
+- **Effect check.** When two scale-ups in a row do not reduce the observed excess, the trigger is
+  disabled for 30 minutes and the Planner logs a warning.
+- **Upper bound.** The trigger does not take a pool above twice the replicas the performance
+  model asks for at the recent peak rate (`observed_latency_min_utilization: 0.5`).
+
+This configuration enables the options of both loops that add capacity for bursts:
+
+```yaml
+mode: disagg
+optimization_target: sla
+ttft_ms: 500
+itl_ms: 50
+enable_throughput_scaling: true
+enable_load_scaling: true
+throughput_target_utilization: 0.85
+burst_scaling:
+  throughput:
+    peak_demand: true
+  load:
+    scale_down_floor: true
+    observed_latency: true
+```
+
+The options trade GPUs for SLA attainment: they add replicas for the peaks, and the learned
+capacity keeps them while a pool is close to its limit. Replay a recorded trace with and without
+them to see both sides before you enable them; see
+[Replay Burst Scaling](aisimulate-planner-replay.mdx#replay-burst-scaling).
+
+Requirements and limits:
+
+- `optimization_target: sla`, `throughput_metrics_source: frontend`, and a performance model for
+  the options that need a per-replica capacity (`scale_down_floor`, the feasibility guard, and the
+  upper bound). Without the capacity those options stand down one by one.
+- The frontend's histogram buckets set what can be observed. A TTFT miss is counted from the
+  largest bucket edge that is not above `ttft_ms`, so choose `ttft_ms` at or just above an edge.
+- Prometheus must scrape the frontend at `signals.scrape_interval_seconds`. When Prometheus returns
+  nothing newer than `signals.max_staleness_seconds`, the options stand down until samples arrive;
+  a utilization that `sla_feedback` calibrated stays in force meanwhile.
+- The section is fixed at startup, and a config that enables an option cannot use `retune`.
+
+| Next | Guide |
+|---|---|
+| Understand the series, the windows, and each rule | [Planner Design](planner-design.md#burst-scaling-experimental) |
+| Look up every field and default | [`burst_scaling` reference](../../../../reference/components/planner-configuration.mdx#burst-scaling-experimental) |
+| Compare the options on a recorded trace | [Replay Burst Scaling](aisimulate-planner-replay.mdx#replay-burst-scaling) |
 
 ## Periodic Retune (Experimental)
 

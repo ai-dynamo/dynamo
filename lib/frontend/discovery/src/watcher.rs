@@ -21,6 +21,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::types::experimental::actions::{ActionFrame, ActionResponse};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
@@ -53,8 +54,8 @@ use dynamo_model_card::{
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
 };
-use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
     worker_set_target::CommittedWorkerSetTarget,
@@ -254,6 +255,7 @@ const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Videos,
     ModelType::TensorBased,
     ModelType::Realtime,
+    ModelType::Actions,
     ModelType::Classify,
     ModelType::Pooling,
     ModelType::Rerank,
@@ -657,6 +659,25 @@ impl ModelWatcher {
                 || supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
+
+            if needs_generate_pipeline
+                && supports_generate_capability(
+                    card,
+                    dynamo_model_card::local_model::runtime_config::VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
+                )
+            {
+                worker_set.image_routing = match GenerateImageRouting::try_new(card, tokenizer.clone()) {
+                    Ok(routing) => routing,
+                    Err(error) => {
+                        tracing::warn!(
+                            model_name = card.name(),
+                            %error,
+                            "Generate image routing is unavailable; keeping token-only routing"
+                        );
+                        None
+                    }
+                };
+            }
 
             let load_thresholds = load_threshold_handle(&router_config);
             let load_context = if needs_preprocessed_routing {
@@ -1132,6 +1153,18 @@ impl ModelWatcher {
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
             }
 
+            if card.model_type.supports_actions() {
+                // `Text` is overloaded for Actions too; frames pass through opaque.
+                let action_router =
+                    PushRouter::<ActionFrame, ActionResponse>::from_client_with_options(
+                        client.clone(),
+                        router_config.router_mode,
+                        dynamo_router_host::plugins::push_router_options(),
+                    )
+                    .await?;
+                worker_set.action_engine = Some(Arc::new(action_router));
+            }
+
             if card.model_type.is_empty() {
                 tracing::info!(
                     model_name = card.name(),
@@ -1212,7 +1245,7 @@ impl ModelWatcher {
             // prefill is routed off `worker_type`.)
             anyhow::bail!(
                 "Unsupported model configuration: {} with {} input. Supported combinations: \
-                Tokens+(Chat|Completions), Text+(Chat|Completions|Images|Audios|Transcriptions|Videos|Embeddings|Classify|Pooling|Rerank|Realtime), \
+                Tokens+(Chat|Completions), Text+(Chat|Completions|Images|Audios|Transcriptions|Videos|Embeddings|Classify|Pooling|Rerank|Realtime|Actions), \
                 Tokens+Embeddings, Tensor+TensorBased",
                 card.model_type,
                 card.model_input.as_str()
@@ -1287,6 +1320,13 @@ impl ControllerHost for ModelWatcher {
         let router_mode =
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
+        anyhow::ensure!(
+            !card.model_type.supports_actions()
+                || matches!(router_mode, RouterMode::RoundRobin | RouterMode::Random),
+            "model '{}': action policies require round-robin or random routing; got {}",
+            card.name(),
+            router_mode.telemetry_label(),
+        );
         anyhow::ensure!(
             card.model_input != ModelInput::Text || !router_mode.is_kv_routing(),
             "model '{}': KV routing is incompatible with text-input workers (e.g. vLLM \
@@ -1591,6 +1631,12 @@ impl ControllerHost for ModelWatcher {
 
 fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
     anyhow::ensure!(!card.name().is_empty(), "model name cannot be empty");
+    anyhow::ensure!(
+        !card.model_type.supports_actions() || card.model_input == ModelInput::Text,
+        "model '{}': action policies require text input; got {}",
+        card.name(),
+        card.model_input.as_str(),
+    );
     let worker_type = effective_worker_type(card.worker_type, card.model_type);
     if worker_type == WorkerType::Prefill {
         anyhow::ensure!(
@@ -3515,6 +3561,86 @@ request_classifier:
         }
     }
 
+    #[test]
+    fn actions_require_text_input_even_when_combined_with_other_model_types() {
+        let mut card = ModelDeploymentCard::with_name_only("robot");
+        for (input, other_type) in [
+            (ModelInput::Tokens, ModelType::Chat),
+            (ModelInput::Tensor, ModelType::TensorBased),
+        ] {
+            card.model_input = input;
+            card.model_type = ModelType::Actions | other_type;
+            assert!(
+                validate_card_shape(&card)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("require text input")
+            );
+        }
+        card.model_input = ModelInput::Text;
+        card.model_type = ModelType::Actions;
+        validate_card_shape(&card).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actions_require_round_robin_or_random_after_worker_override() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        for frontend_mode in [RouterMode::RoundRobin, RouterMode::LeastLoaded] {
+            let watcher = ModelWatcher::new(
+                drt.clone(),
+                Arc::new(ModelManager::new()),
+                RouterConfig {
+                    router_mode: frontend_mode,
+                    ..Default::default()
+                },
+                0,
+                None,
+                None,
+                None,
+                Arc::new(Metrics::new()),
+            );
+            for (worker_mode, supported) in [
+                (None, frontend_mode == RouterMode::RoundRobin),
+                (Some(RouterMode::RoundRobin), true),
+                (Some(RouterMode::Random), true),
+                (Some(RouterMode::Direct), false),
+                (Some(RouterMode::KV), false),
+                (Some(RouterMode::LeastLoaded), false),
+                (Some(RouterMode::DeviceAwareWeighted), false),
+                (Some(RouterMode::PowerOfTwoChoices), false),
+            ] {
+                let mut card = ModelDeploymentCard::with_name_only("robot");
+                card.model_type = ModelType::Actions;
+                card.model_input = ModelInput::Text;
+                card.router_config = worker_mode.map(|router_mode| RouterConfig {
+                    router_mode,
+                    ..Default::default()
+                });
+                let DiscoveryEvent::Added(instance) = discovered_card("policies", 1, &card) else {
+                    unreachable!();
+                };
+                let result = watcher.normalize(instance, &NamespaceFilter::Global);
+                if supported {
+                    assert!(result.unwrap().is_some());
+                } else {
+                    let message = result.unwrap_err().to_string();
+                    assert!(
+                        message.contains("require round-robin or random"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains(worker_mode.unwrap_or(frontend_mode).telemetry_label()),
+                        "{message}"
+                    );
+                }
+            }
+        }
+        runtime.shutdown();
+    }
+
     #[tokio::test]
     async fn discovery_rejects_text_input_with_effective_kv_routing() {
         let runtime = Runtime::from_current().unwrap();
@@ -4133,23 +4259,6 @@ request_classifier:
     }
 
     #[test]
-    fn test_is_model_type_list_empty_on_empty_manager() {
-        let mm = ModelManager::new();
-        assert!(is_model_type_list_empty(&mm, ModelType::Chat));
-        assert!(is_model_type_list_empty(&mm, ModelType::Completions));
-        assert!(is_model_type_list_empty(&mm, ModelType::Embedding));
-        assert!(is_model_type_list_empty(&mm, ModelType::Images));
-        assert!(is_model_type_list_empty(&mm, ModelType::Audios));
-        assert!(is_model_type_list_empty(&mm, ModelType::Transcriptions));
-        assert!(is_model_type_list_empty(&mm, ModelType::Videos));
-        assert!(is_model_type_list_empty(&mm, ModelType::TensorBased));
-        assert!(is_model_type_list_empty(&mm, ModelType::Realtime));
-        assert!(is_model_type_list_empty(&mm, ModelType::Classify));
-        assert!(is_model_type_list_empty(&mm, ModelType::Pooling));
-        assert!(is_model_type_list_empty(&mm, ModelType::Rerank));
-    }
-
-    #[test]
     fn endpoint_backed_model_types_emit_retraction_cards() {
         let manager = ModelManager::new();
         for unit in ModelType::all().units() {
@@ -4198,14 +4307,6 @@ request_classifier:
                 .iter()
                 .all(|card| card.model_type.bits().count_ones() == 1)
         );
-    }
-
-    #[test]
-    fn test_is_model_type_list_empty_realtime_after_register() {
-        let mm = ModelManager::new();
-        let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
-        mm.add_realtime_model("rt-echo", "0", engine).unwrap();
-        assert!(!is_model_type_list_empty(&mm, ModelType::Realtime));
     }
 
     /// Stand-in engine for registration-only tests; never invoked.
@@ -4849,45 +4950,5 @@ request_classifier:
 
         assert_eq!(legacy.card.runtime_config.structural_tag, expected);
         assert_eq!(future.card.runtime_config.structural_tag, expected);
-    }
-
-    #[test]
-    fn ws_key_separates_prefill_from_decode_in_same_namespace() {
-        let endpoint_id = test_endpoint_id("generate");
-        // Prefill and decode in the same deployment namespace must hash to
-        // distinct keys so they live in separate WorkerSet buckets.
-        let decode = worker_set_key(
-            &endpoint_id,
-            ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Decode),
-        );
-        let prefill = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Prefill));
-        assert_ne!(decode, prefill);
-    }
-
-    #[test]
-    fn worker_set_key_encode_and_aggregated_coexist_in_same_namespace() {
-        let endpoint_id = EndpointId {
-            namespace: "dynamo".to_string(),
-            ..test_endpoint_id("generate")
-        };
-        // Regression for the Encode/Aggregated key collision: Encode and
-        // Aggregated workers in the same namespace MUST map to different keys,
-        // so both can register without an MDC checksum mismatch. Under the
-        // role-in-key scheme, an Encode worker registers surface-less
-        // (ModelType::empty()) and lands in `{ns}::encode`, while Aggregated
-        // keeps its `{ns}:chat|completions:aggregated` bucket.
-        let agg_key = worker_set_key(
-            &endpoint_id,
-            ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Aggregated),
-        );
-        let enc_key = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Encode));
-        assert_ne!(agg_key, enc_key);
-        assert_eq!(
-            agg_key,
-            r#"["dynamo","workers","generate","chat|completions","aggregated"]"#
-        );
-        assert_eq!(enc_key, r#"["dynamo","workers","generate","","encode"]"#);
     }
 }

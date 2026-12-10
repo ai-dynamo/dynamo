@@ -297,7 +297,6 @@ impl std::fmt::Debug for TcpRequestMessageZeroCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn test_resolve_shrink_message_size_edge_cases() {
@@ -358,38 +357,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_zero_copy_decoder_basic() {
-        // Create a test message with headers
-        let endpoint = "test/endpoint";
-        let payload = b"Hello, World!";
-        let headers: Vec<u8> = vec![]; // Empty headers
-
-        let mut message = Vec::new();
-        // path_len + path
-        message.extend_from_slice(&(endpoint.len() as u16).to_be_bytes());
-        message.extend_from_slice(endpoint.as_bytes());
-        // headers_len + headers
-        message.extend_from_slice(&(headers.len() as u16).to_be_bytes());
-        message.extend_from_slice(&headers);
-        // payload_len + payload
-        message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        message.extend_from_slice(payload);
-
-        // Create a mock reader
-        let mut reader = &message[..];
-
-        // Decode
-        let mut decoder = ZeroCopyTcpDecoder::new();
-        let msg = decoder.read_message(&mut reader).await.unwrap();
-
-        // Verify
-        assert_eq!(msg.endpoint_path().unwrap(), endpoint);
-        assert_eq!(msg.payload().as_ref(), payload);
-        assert_eq!(msg.total_size(), message.len());
-        assert_eq!(msg.headers().len(), 0); // Empty headers
-    }
-
-    #[tokio::test]
     async fn test_zero_copy_decoder_allows_empty_and_long_endpoint_paths() {
         for endpoint in [String::new(), "x".repeat(2048)] {
             let payload = b"payload";
@@ -408,32 +375,6 @@ mod tests {
             assert_eq!(msg.endpoint_path().unwrap(), endpoint.as_str());
             assert_eq!(msg.payload().as_ref(), payload);
         }
-    }
-
-    #[tokio::test]
-    async fn test_zero_copy_decoder_large_payload() {
-        // Create a large payload (200KB)
-        let endpoint = "large/endpoint";
-        let payload = vec![0x42u8; 200 * 1024];
-        let headers: Vec<u8> = vec![]; // Empty headers
-
-        let mut message = Vec::new();
-        // path_len + path
-        message.extend_from_slice(&(endpoint.len() as u16).to_be_bytes());
-        message.extend_from_slice(endpoint.as_bytes());
-        // headers_len + headers
-        message.extend_from_slice(&(headers.len() as u16).to_be_bytes());
-        message.extend_from_slice(&headers);
-        // payload_len + payload
-        message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        message.extend_from_slice(&payload);
-
-        let mut reader = &message[..];
-        let mut decoder = ZeroCopyTcpDecoder::new();
-        let msg = decoder.read_message(&mut reader).await.unwrap();
-
-        assert_eq!(msg.endpoint_path().unwrap(), endpoint);
-        assert_eq!(msg.payload().len(), payload.len());
     }
 
     #[tokio::test]

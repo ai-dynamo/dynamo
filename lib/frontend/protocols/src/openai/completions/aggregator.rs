@@ -330,10 +330,6 @@ mod tests {
             choice.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Length)
         );
-        assert_eq!(
-            choice.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Length)
-        );
         assert!(choice.logprobs.is_none());
     }
 
@@ -462,18 +458,10 @@ mod tests {
             choice0.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Stop)
         );
-        assert_eq!(
-            choice0.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Stop)
-        );
 
         let choice1 = &response.inner.choices[1];
         assert_eq!(choice1.index, 1);
         assert_eq!(choice1.text, "Choice 1".to_string());
-        assert_eq!(
-            choice1.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Stop)
-        );
         assert_eq!(
             choice1.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Stop)

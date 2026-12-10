@@ -117,10 +117,11 @@ link no catalog and reject a configured policy type at startup.
 | `round-robin` | One shared rotation over the eligible workers. |
 | `random` | A uniform random eligible worker. |
 | `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
+| `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. Select it with `--router-mode device-aware-weighted`. The KV path supplies no worker devices, so naming it under `worker_selection` fails at startup. See [Device-Aware Weighted Routing](routing-concepts.md#device-aware-weighted-routing). |
 | `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
-| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then device-KV prefix overlap. Prefers the worker holding the largest prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce it exactly. |
+| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then prefix overlap on device and in host-pinned (CPU offload) memory. Prefers the worker holding the largest weighted prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce its thresholds exactly. Host-pinned blocks count at the router-wide host cache weight (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `host_cache_hit_weight` under the `router` section; default `0.75`). Set it to `0.0` for device-only ranking. Unlike the default policy, this policy doesn't accept `host_cache_hit_weight` in its own `parameters`; setting it there fails at startup. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
 Name the policy type under each worker role in the same YAML file that `--router-policy-config`
@@ -224,8 +225,7 @@ Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The 
 #### Tune a Policy
 
 A role's policy may carry a `parameters` mapping that the policy itself validates at startup.
-Omitting it keeps every default, so a bare `dynamo-two-tier-cost-fn` reproduces the experimental
-router exactly. Add any subset to tune it:
+Omitting it keeps every default. Add any subset to tune it:
 
 ```yaml
 worker_selection:
@@ -239,7 +239,7 @@ worker_selection:
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `cache_threshold` | `0.5` | Fraction of the request's blocks that must be device-resident on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
+| `cache_threshold` | `0.5` | Fraction of the request's blocks that must be cached, as weighted overlap, on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
 | `balance_abs_threshold` | `32` | Minimum active-request spread before the load tier applies. |
 | `balance_rel_threshold` | `1.1` | Minimum ratio of largest to smallest active-request count before the load tier applies. Must be at least `1.0`. |
 
@@ -247,7 +247,7 @@ Both load gates must hold before the load tier displaces the cache tier. Paramet
 startup, so an out-of-range value or an unknown key fails the process immediately, naming the key,
 rather than being silently ignored. It selects the least-loaded worker once the active-request spread is greater than 32 and the
 largest count is more than 1.1 times the smallest; otherwise it prefers the worker holding the
-largest device-KV overlap when that overlap covers more than 50% of the request's blocks.
+largest weighted overlap when that overlap covers more than 50% of the request's blocks.
 
 `dynamo-sticky-min-load` accepts two parameters:
 
@@ -264,7 +264,7 @@ largest device-KV overlap when that overlap covers more than 50% of the request'
 | `max_idle_secs` | `14400` | Seconds a session binding may go unused before it is dropped. Must be greater than `0`. |
 | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
 
-Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 65,536 bindings and ignores session IDs longer than 256 bytes; requests that cannot be bound go to the least-loaded worker.
+Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes. Requests that cannot be bound go to the least-loaded worker.
 
 #### Override the Selection
 
@@ -487,7 +487,7 @@ bucketing: to keep separate queues for cached and uncached traffic, give each
 queue its own class and select it upstream or with a
 [custom request classifier](custom-admission-control.md).
 
-For `--router-mode device-aware-weighted`, set `DYN_ENCODER_CUDA_TO_CPU_RATIO` to the approximate throughput ratio of one non-CPU worker relative to one CPU worker. The default is `8`.
+For `--router-mode device-aware-weighted`, set `DYN_ENCODER_CUDA_TO_CPU_RATIO` to the approximate throughput ratio of one non-CPU worker relative to one CPU worker, as a positive integer. The default is `8`; an unset, non-integer, or zero value also uses `8`. The router reads it when it starts.
 
 ## Session Affinity
 
@@ -505,7 +505,7 @@ without the TTL option provides session identity but does not enable router affi
 
 Each session holds one entry in an affinity table until it has been idle for the TTL. A
 frontend keeps one table per worker set it routes to, including the prefill set in
-disaggregated serving, and each table holds at most `65536` entries by default. A request that
+disaggregated serving, and each table holds at most 131,072 entries by default. A request that
 would start a new session past that limit fails as resource exhausted (HTTP 529 by default)
 until an idle session expires. To admit more concurrent sessions, such as one per
 reinforcement-learning rollout, set `--router-session-affinity-max-entries` or
@@ -750,6 +750,8 @@ traffic. Mixed epochs are not detected.
 Without this setting, an event-driven router depends entirely on engine KV events to learn which worker now holds which prefix. That works for steady-state traffic, but creates a race when many sibling requests arrive in a single batch — for example, 16 problems × 4 samples each with a shared system prompt, or any parallel-sampling / best-of-N workload. No engine has emitted a "block stored" event yet, so the router scores every sibling with zero overlap and round-robins them across workers. The prefix then gets prefilled on every worker instead of being reused.
 
 Setting `--router-predicted-ttl-secs 5` makes the router record each routing decision into a secondary, short-TTL approximate indexer. When the next sibling is scored, the router queries both indexers and takes the per-worker max overlap, so siblings see the first sibling's prefix immediately and pin to the same worker. The primary event-driven indexer is untouched — engines compute their sequence hashes with salts and cryptographic digests the router cannot reproduce, so inserting router-computed hashes into the primary would key the same physical block under two different hashes and pollute the tree. Running the two trees in parallel sidesteps that entirely; the side tree has a short TTL and its entries simply expire once the primary takes over.
+
+For a hybrid model (attention plus recurrent state), the router credits a worker only up to a recurrent-state checkpoint that the worker holds. With `--router-predicted-ttl-secs` set, a routing decision also predicts a checkpoint at the last full block of the routed prompt on the chosen worker, for the same TTL. A continuation of that prompt is credited up to that block before the worker's checkpoint event arrives. So is a repeat of it, unless the prompt ends exactly at a block boundary: the engine's prefix lookup leaves out the final prompt token, so that repeat can reuse one block less, and it gets no predicted credit. A sibling that shares only a shorter prefix, such as a system prompt, gets no predicted credit on a hybrid worker: it is credited up to the worker's confirmed checkpoint. The same holds for a query that a remote indexer answers.
 
 Do not combine this setting with `--no-router-kv-events`, including when the approximate primary is remote: approximate mode already inserts on routing decisions by construction, and running a second approximate side indexer is redundant. With `--use-remote-indexer` and KV events enabled, the side indexer remains local to the consumer router while the remote indexer remains the shared primary view. If a router also serves an indexer for other routers, the side indexer is still local only; it is never served or consumed as the remote primary.
 

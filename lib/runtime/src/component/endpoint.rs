@@ -15,7 +15,6 @@ use crate::{
     distributed::RequestPlaneMode,
     pipeline::network::{
         PushWorkHandler, RequestPlanePayloadCodec, ResponsePlaneMode, get_tcp_max_message_size,
-        ingress::push_endpoint::PushEndpoint,
     },
     protocols::EndpointId,
     traits::DistributedRuntimeProvider,

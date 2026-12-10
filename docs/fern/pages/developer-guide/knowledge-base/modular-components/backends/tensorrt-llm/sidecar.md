@@ -7,10 +7,6 @@ title: TensorRT-LLM Sidecar
 subtitle: Run Dynamo beside a TensorRT-LLM engine through its OpenEngine gRPC API.
 ---
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-trtllm-sidecar` connects a Dynamo worker to TensorRT-LLM's OpenEngine
 gRPC server. See [Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
 for the architecture.
@@ -20,8 +16,9 @@ for the architecture.
 > which carries the latest gRPC server updates. Nightly builds are the
 > `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-> The standalone sidecar examples use
-> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007` for the native engine.
+> The standalone sidecar examples and the deployment manifests are validated with
+> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`. Use it as the
+> TensorRT-LLM `<tag>` in the manifests.
 
 ## Launch Locally
 
@@ -49,9 +46,7 @@ For image encoder disaggregation (E+PD and E+P+D), see the
 See [`lib/sidecar/trtllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging) and create the `hf-token-secret`
-Secret that the manifest reads.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../../../concepts/system-architecture/sidecar-backends.md#container-packaging), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifest reads.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \

@@ -31,7 +31,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
+use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData};
 use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::residency::{ResidencyDomain, ResidencyOwner, StorageTier};
 use dynamo_kv_events::zmq_wire::{
@@ -40,7 +40,6 @@ use dynamo_kv_events::zmq_wire::{
 use dynamo_kv_indexer::host::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, KvIndexerMetrics, KvStateAgentIdentity,
     KvStateAgentStatus, KvStateAttachmentStatus, KvStateProtocolVersion, LocalKvIndexer,
-    RouterHintSourceMetadata,
 };
 use dynamo_router_protocol::identity::{CacheOwnerId, StableDpSlotId};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -68,7 +67,7 @@ use dynamo_state_sync::{
     membership::kv_state_agent::{
         KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
         KvStateAttachmentAdvertisement, KvStateIngressProtocol, KvStateSourceAdvertisement,
-        attachment_record_id,
+        RouterHintAdvertisement, attachment_record_id,
     },
 };
 
@@ -101,7 +100,7 @@ pub fn resolve_stable_dp_slot_id(explicit_slot: &str) -> Result<StableDpSlotId> 
 pub struct KvStateAgentSlotConfig {
     pub cache_owner_id: CacheOwnerId,
     pub global_dp_rank: u32,
-    pub router_hint_source: Option<RouterHintSourceMetadata>,
+    pub router_hint_source: RouterHintAdvertisement,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +110,7 @@ pub struct KvStateAgentVllmSource {
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
+    pub mm_request_cache_scope: bool,
     pub ingress_protocol: KvStateIngressProtocol,
 }
 
@@ -120,6 +120,7 @@ impl KvStateAgentVllmSource {
             .with_image_token_id(self.image_token_id)
             .with_video_token_id(self.video_token_id)
             .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
+            .with_mm_request_cache_scope(self.mm_request_cache_scope)
     }
 }
 
@@ -645,6 +646,10 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         let mut coalescer = PlacementEventCoalescer::new(DEFAULT_MAX_BATCH_BLOCKS);
         let mut coalesced = Vec::with_capacity(placement_events.len());
         for placement_event in placement_events {
+            if matches!(placement_event.event.data, KvCacheEventData::Cleared) {
+                coalesced.extend(coalescer.clear(placement_event).into_iter().flatten());
+                continue;
+            }
             let exact_owner = match placement_event.placement.residency_domain {
                 ResidencyDomain::Worker => ResidencyOwner::Worker(attachment_worker),
                 ResidencyDomain::CacheOwner => {
@@ -655,25 +660,20 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 exact_owner,
                 self.identity.cache_owner_id,
                 placement_event.placement.tier,
+                placement_event.placement.kv_cache_group,
             );
             coalesced.extend(coalescer.push(key, placement_event).into_iter().flatten());
         }
-        coalesced.extend(coalescer.flush());
+        while let Some(event) = coalescer.flush() {
+            coalesced.push(event);
+        }
         let event_worker_id = attachment_worker.worker_id;
         let mut output = Vec::with_capacity(coalesced.len());
         let mut cleared_domains = Vec::new();
         let mut failed_barrier = None;
 
         for placement_event in coalesced {
-            let domain = placement_event.placement.residency_domain;
-            let dedup_policy = match domain {
-                ResidencyDomain::Worker => worker_dedup_policy,
-                // This state agent creates CacheOwner events only from KVCR ownership.
-                ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
-            };
-            let session_id = placement_event.session_id;
-            let mut event = placement_event.event;
-            if event.dp_rank != self.slot_dp_rank {
+            if placement_event.event.dp_rank != self.slot_dp_rank {
                 self.fail_source(
                     self.attachment
                         .as_ref()
@@ -683,40 +683,23 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 );
                 anyhow::bail!(
                     "ingress rank {} does not match stable slot rank {}",
-                    event.dp_rank,
+                    placement_event.event.dp_rank,
                     self.slot_dp_rank
                 );
             }
-            let tier = placement_event.placement.tier;
-            event.data = match event.data {
-                KvCacheEventData::Removed(data) => {
-                    let Some(filtered) = self.dedup.filter_remove_in_domain(
-                        event.dp_rank,
-                        tier,
-                        domain,
-                        dedup_policy,
-                        data,
-                    ) else {
-                        continue;
-                    };
-                    KvCacheEventData::Removed(filtered)
-                }
-                KvCacheEventData::Stored(data) => {
-                    self.dedup.track_store_in_domain(
-                        event.dp_rank,
-                        tier,
-                        domain,
-                        dedup_policy,
-                        &data,
-                    );
-                    KvCacheEventData::Stored(data)
-                }
-                KvCacheEventData::Cleared => {
-                    self.dedup
-                        .clear_rank_domain(event.dp_rank, domain, dedup_policy);
-                    KvCacheEventData::Cleared
-                }
+            let dedup_policy = match placement_event.placement.residency_domain {
+                ResidencyDomain::Worker => worker_dedup_policy,
+                // This state agent creates CacheOwner events only from KVCR ownership.
+                ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
             };
+            let Some(placement_event) = self.dedup.admit(dedup_policy, placement_event) else {
+                continue;
+            };
+            let domain = placement_event.placement.residency_domain;
+            let mut router_event = placement_event
+                .into_router_event_for_worker(event_worker_id)
+                .with_state_source(self.identity.cache_owner_id);
+            let mut event = router_event.event;
             event.event_id = self.next_outbound_id;
             let Some(next_outbound_id) = self.next_outbound_id.checked_add(1) else {
                 self.fail_source(
@@ -730,22 +713,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             };
             self.next_outbound_id = next_outbound_id;
 
-            let mut router_event = match domain {
-                ResidencyDomain::Worker => RouterEvent::with_residency_domain(
-                    event_worker_id,
-                    event,
-                    tier,
-                    ResidencyDomain::Worker,
-                )
-                .with_state_source(self.identity.cache_owner_id),
-                ResidencyDomain::CacheOwner => RouterEvent::with_cache_owner(
-                    event_worker_id,
-                    event,
-                    tier,
-                    self.identity.cache_owner_id,
-                ),
-            };
-            router_event.session_id = session_id;
+            router_event.event = event;
             // NOTE: Stored/Removed intentionally use the legacy lossy contract: queue
             // admission and one best-effort publish, with no completion acknowledgement.
             // Cleared is stronger and completes every affected tier before publication.
@@ -819,6 +787,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             owner: dynamo_kv_events::placement::PlacementOwner::LocalWorker(worker),
             tier: StorageTier::Device,
             residency_domain: domain,
+            kv_cache_group: None,
         };
         self.apply_and_publish_chunk(vec![PlacementEvent::new(
             placement,
@@ -1594,14 +1563,7 @@ async fn unregister_required(
 }
 
 fn event_block_count(events: &[PlacementEvent]) -> usize {
-    events
-        .iter()
-        .map(|event| match &event.event.data {
-            KvCacheEventData::Stored(data) => data.blocks.len(),
-            KvCacheEventData::Removed(data) => data.block_hashes.len(),
-            KvCacheEventData::Cleared => 0,
-        })
-        .sum()
+    events.iter().map(PlacementEvent::block_count).sum()
 }
 
 struct VllmListener {
@@ -1873,7 +1835,12 @@ fn normalize_raw_batch(
             Ok(raw_event) => raw_event,
             Err(
                 ZmqEventFilterReason::NonMainAttentionKind
-                | ZmqEventFilterReason::NonMainAttentionGroup,
+                | ZmqEventFilterReason::NonMainAttentionGroup
+                | ZmqEventFilterReason::UnscopedMultimodalRequest
+                | ZmqEventFilterReason::CheckpointUnchanged
+                | ZmqEventFilterReason::RecurrentPlaceholder
+                | ZmqEventFilterReason::RecurrentBlockSize
+                | ZmqEventFilterReason::RecurrentDuplicateHash,
             ) => continue,
             Err(reason) if ownership == KvEventOwnership::Kvcr => {
                 tracing::warn!(?reason, "KVCR event enrichment failed");
@@ -1974,7 +1941,9 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use dynamo_kv_events::event::{KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData};
+    use dynamo_kv_events::event::{
+        KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
+    };
     use dynamo_kv_events::placement::{Placement, PlacementOwner};
     use dynamo_kv_events::zmq_wire::{BlockHashValue, RawKvEvent};
     use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
@@ -2071,6 +2040,7 @@ mod tests {
                 owner: PlacementOwner::LocalWorker(worker),
                 tier: StorageTier::HostPinned,
                 residency_domain: domain,
+                kv_cache_group: None,
             },
             KvCacheEvent {
                 event_id: 0,
@@ -2125,6 +2095,7 @@ mod tests {
             medium: medium.map(str::to_owned),
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: Some(false),
             group_idx: None,
@@ -2139,13 +2110,16 @@ mod tests {
     #[test]
     fn sglang_source_applies_mm_exclusion_to_framework_and_cache_owner() {
         let worker = WorkerWithDpRank::new(17, 0);
-        for engine_owned_mm_identity in [false, true] {
+        for (engine_owned_mm_identity, mm_request_cache_scope) in
+            [(false, false), (true, false), (true, true)]
+        {
             let source = KvStateAgentVllmSource {
                 endpoint: String::new(),
                 topic: String::new(),
                 image_token_id: None,
                 video_token_id: None,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
                 ingress_protocol: KvStateIngressProtocol::SglangHiCacheV1,
             };
             let mut events = vec![
@@ -2186,6 +2160,43 @@ mod tests {
     }
 
     #[test]
+    fn unscoped_sglang_store_keeps_the_cache_owner_available() {
+        let worker = WorkerWithDpRank::new(17, 0);
+        for medium in ["CPU", "STORAGE"] {
+            let unscoped = serde_json::from_value(serde_json::json!({
+                "type": "BlockStored", "block_hashes": [101], "token_ids": [10, 11, 12, 13],
+                "block_size": 4, "medium": medium, "ownership": "kvcr",
+                "cache_salt": "sglang-mm-v1:image", "request_cache_salt": null
+            }))
+            .unwrap();
+            let mut owner = ZmqEventNormalizer::new(4)
+                .with_engine_owned_mm_identity(true)
+                .with_mm_request_cache_scope(true);
+            let normalized = normalize_raw_batch(
+                vec![unscoped, raw_store(Some(medium), Some("kvcr"), 102)],
+                worker,
+                4,
+                KvStateIngressProtocol::SglangHiCacheV1,
+                &mut ZmqEventNormalizer::new(4),
+                &mut owner,
+            );
+            assert_eq!(normalized.source_fault, None);
+            assert_eq!(normalized.cache_owner_fault, None);
+            let [event] = normalized.events.as_slice() else {
+                panic!("expected only the subsequent valid store on {medium}");
+            };
+            assert_eq!(
+                event.placement.residency_domain,
+                ResidencyDomain::CacheOwner
+            );
+            assert_eq!(
+                event.block_id_mapping.as_ref().unwrap().stored[0].native,
+                ExternalSequenceBlockHash(102)
+            );
+        }
+    }
+
+    #[test]
     fn hybrid_cache_owner_projection_keeps_full_attention() {
         let worker = WorkerWithDpRank::new(17, 0);
         for (medium, kind) in ["CPU", "STORAGE"]
@@ -2217,11 +2228,16 @@ mod tests {
                 &mut ZmqEventNormalizer::new(4),
                 &mut ZmqEventNormalizer::new(4),
             );
-            assert_eq!(normalized.cache_owner_fault, None);
-            assert_eq!(normalized.events.len(), 1);
+            assert_eq!(normalized.cache_owner_fault, None, "{medium} {kind}");
             assert_eq!(
                 normalized.events[0].placement.residency_domain,
                 ResidencyDomain::CacheOwner
+            );
+            assert_eq!(normalized.events[0].placement.kv_cache_group, None);
+            assert_eq!(
+                normalized.events.len(),
+                1,
+                "{medium} {kind}: recurrent publishing is default-off"
             );
         }
     }
