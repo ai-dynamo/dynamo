@@ -190,7 +190,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		{name: "LeaderWorkerSet of a DCD scaled to zero is scaled down", multinode: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
 		{name: "missing Deployment of a DCD scaled to zero needs no scale-down", replicas: 0},
 		{name: "Deployment above a DCD that still wants replicas is scaled down and keeps failing", replicas: 1, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
-		{name: "Deployment of a DCD that wants replicas keeps failing", replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "Deployment below a DCD that wants replicas is not scaled up", replicas: 1, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 0},
 		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
 		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
 	}
