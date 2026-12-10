@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any
@@ -143,6 +144,14 @@ class RuntimeLoRACoordinator:
                 or RuntimeLoRASettings.from_engine_args(handler.engine_args)
             )
             if self._runtime_enabled
+            else None
+        )
+        self._validation_executor = (
+            ThreadPoolExecutor(
+                max_workers=self._settings.max_concurrent_resolutions,
+                thread_name_prefix="dynamo-lora-validation",
+            )
+            if self._settings is not None
             else None
         )
 
@@ -366,6 +375,8 @@ class RuntimeLoRACoordinator:
             task.cancel()
         if expiry_tasks or load_tasks:
             await asyncio.gather(*expiry_tasks, *load_tasks, return_exceptions=True)
+        if self._validation_executor is not None:
+            self._validation_executor.shutdown(wait=False, cancel_futures=True)
 
         async with self._handler._lora_capacity_guard:
             for _adapter_key, timer in state.runtime_pending_admissions.values():
@@ -585,7 +596,8 @@ class RuntimeLoRACoordinator:
         request_id: str,
     ) -> RuntimeLoRAInfo:
         manager = get_lora_manager(configure_runtime=True)
-        if manager is None:
+        executor = self._validation_executor
+        if manager is None or executor is None:
             raise _runtime_error(400, "runtime_lora_unsupported")
         state = self._handler._lora_state
         if state.runtime_resolution_semaphore is None:
@@ -642,7 +654,7 @@ class RuntimeLoRACoordinator:
                     raise _runtime_error(500, "lora_plugin_error") from None
 
                 try:
-                    local_path = await asyncio.to_thread(
+                    validate = partial(
                         validate_snapshot,
                         resolved.local_path,
                         manager.cache_root,
@@ -656,6 +668,15 @@ class RuntimeLoRACoordinator:
                         ),
                         num_experts=self._num_experts,
                     )
+                    # Keep the resolution slot and cache reservation until the
+                    # validator stops reading, even if the load task is cancelled.
+                    cancelled, local_path, error = await run_lora_mutation(
+                        loop.run_in_executor(executor, validate)
+                    )
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    if error is not None:
+                        raise error
                 except HttpError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - artifact validation boundary

@@ -4,6 +4,7 @@
 # ruff: noqa: E402 - optional vLLM dependency is checked before Dynamo imports
 
 import asyncio
+import threading
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -13,6 +14,7 @@ pytest.importorskip("vllm.lora.request")
 
 from dynamo.common.lora.runtime import ResolvedLoRA
 from dynamo.llm import HttpError
+from dynamo.vllm import runtime_lora
 from dynamo.vllm.tests.test_vllm_runtime_lora import _coordinator, _request, _snapshot
 
 pytestmark = [
@@ -21,6 +23,52 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
 ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_validation_timeout_and_shutdown_keep_slot_until_thread_exits(
+    monkeypatch, tmp_path
+):
+    snapshot = _snapshot(tmp_path)
+    monkeypatch.setenv("DYN_LORA_MAX_CONCURRENT_RESOLUTIONS", "1")
+    handler, coordinator = _coordinator(
+        monkeypatch, tmp_path, ResolvedLoRA(snapshot, "digest:immutable")
+    )
+    coordinator._settings = replace(coordinator.settings, resolve_timeout_seconds=0.1)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finish = threading.Event()
+    threads = []
+
+    def validate(*_args, **_kwargs):
+        threads.append(threading.current_thread().name)
+        loop.call_soon_threadsafe(started.set)
+        assert finish.wait(timeout=4)
+        return snapshot
+
+    monkeypatch.setattr(runtime_lora, "validate_snapshot", validate)
+    request = _request("wandb-artifact:///entity/project/adapter:v1")
+    waiter = asyncio.create_task(coordinator.ensure_from_request(request, "first"))
+    closing = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        with pytest.raises(HttpError, match="runtime_lora_resolve_timeout"):
+            await asyncio.wait_for(waiter, timeout=2)
+        closing = asyncio.create_task(coordinator.close())
+        done, _ = await asyncio.wait({closing}, timeout=0.1)
+        assert closing not in done
+        assert handler._lora_state.runtime_resolution_semaphore.locked()
+        assert threads[0].startswith("dynamo-lora-validation")
+    finally:
+        finish.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        if closing is not None:
+            await closing
+        else:
+            await coordinator.close()
+    assert not handler._lora_state.runtime_resolution_semaphore.locked()
+    handler.engine_client.add_lora.assert_not_awaited()
 
 
 @pytest.mark.asyncio
