@@ -1014,11 +1014,21 @@ fn direct_namespace(namespace: Option<&str>, namespace_prefix: Option<&str>) -> 
 /// One engine per `--engine-url`, named by its endpoint's normal form, so
 /// every spelling of an address is the same engine. A malformed address fails
 /// startup.
+///
+/// A `tcp://` address is not a gRPC endpoint: it is one this frontend binds and the engine
+/// dials (TokenSpeed's ZMQ wire). It is passed to the engine's plugin as written, and the
+/// plugin's factory parses it.
 fn direct_engine_specs(
     urls: &[String],
 ) -> Result<Vec<DirectEngineSpec>, dynamo_runtime::error::DynamoError> {
     urls.iter()
         .map(|url| {
+            let trimmed = url.trim();
+            if trimmed.starts_with("tcp://") {
+                return Ok(DirectEngineSpec {
+                    url: trimmed.to_string(),
+                });
+            }
             let endpoint =
                 dynamo_backend_common::transport::GrpcEndpoint::parse(url, "--engine-url")?;
             Ok(DirectEngineSpec {
@@ -1205,6 +1215,12 @@ mod direct_engine_tests {
 
         let rejected = direct_engine_specs(&["https://engine:30001".to_string()]).unwrap_err();
         assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
+
+        // An address the engine dials is passed to its plugin as written.
+        let dialed =
+            direct_engine_specs(&[" tcp://10.0.0.7:30500?data-parallel-size=4 ".to_string()])
+                .unwrap();
+        assert_eq!(dialed[0].url, "tcp://10.0.0.7:30500?data-parallel-size=4");
     }
 
     #[test]
@@ -1222,7 +1238,7 @@ mod direct_engine_tests {
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
+            r#"--direct-backend: unknown engine type "toy"; available: sglang, tokenspeed, policy-scheduler"#
         );
     }
 
@@ -1245,7 +1261,10 @@ mod direct_engine_tests {
     #[test]
     fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_or_reserved_name() {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
-        assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
+        assert_eq!(
+            linked.engine_types().collect::<Vec<_>>(),
+            ["sglang", "tokenspeed", "toy"]
+        );
 
         let Err(shipped) = linked_engine_plugins(catalog_with("sglang")) else {
             panic!("a catalog must not replace a shipped engine type");

@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-tokenspeed"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dynamo's TokenSpeed integration: the engine for TokenSpeed's msgpack ZMQ wire."
+
+[dependencies]
+dynamo-backend-common = { workspace = true }
+dynamo-runtime = { workspace = true }
+
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+# TokenSpeed's own frontend client and wire schema, at the revision the
+# 0.1.1.post20261207 nightly wheels were built from. The engine checks the
+# positional layouts at the handshake, so the client must match the engine.
+ts-client = { package = "tokenspeed-client", git = "https://github.com/lightseekorg/tokenspeed", rev = "80bdd65b929dafd9358847d9149b316284a728e1" }
+ts-wire = { package = "tokenspeed-wire", git = "https://github.com/lightseekorg/tokenspeed", rev = "80bdd65b929dafd9358847d9149b316284a728e1" }

@@ -827,11 +827,13 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
             help=(
-                "Engine type behind --engine-url in --direct mode: sglang, an engine type "
-                "that a custom image adds through the engine catalog, or policy-scheduler "
-                "for a gRPC action policy. sglang is SGLang's Rust server "
+                "Engine type behind --engine-url in --direct mode: sglang, tokenspeed, an "
+                "engine type that a custom image adds through the engine catalog, or "
+                "policy-scheduler for a gRPC action policy. sglang is SGLang's Rust server "
                 "(SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output. Direct mode does not accept the other "
+                "--incremental-streaming-output. tokenspeed is a headless TokenSpeed engine "
+                "(ts serve --headless) over its ZMQ wire, in any of the aggregated, prefill "
+                "and decode roles. Direct mode does not accept the other "
                 "engines that have a sidecar (LPX, Triton, TensorRT-LLM and vLLM). An "
                 "unknown type fails startup with the list of accepted ones."
             ),
@@ -848,7 +850,11 @@ class FrontendArgGroup(ArgGroup):
                 "Engine gRPC endpoint to route to in --direct mode, as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
                 "per scheduler replica or SGLang node. SGLang reports its own role "
-                "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
+                "(aggregated, prefill or decode). With --direct-backend tokenspeed it is "
+                "tcp://HOST:PORT, an address of this frontend that the engine dials "
+                "(--data-parallel-address HOST --data-parallel-rpc-port PORT); an engine "
+                "with several attention-DP ranks adds ?data-parallel-size=N. "
+                "DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),
             env=self.env,

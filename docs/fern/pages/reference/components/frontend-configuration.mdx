@@ -917,8 +917,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: `sglang`, an engine type that a custom image adds through the
-  engine catalog, or the experimental `policy-scheduler` described below. The default `sglang`
+  Engine type behind `--engine-url`: `sglang`, `tokenspeed`, an engine type that a custom image
+  adds through the engine catalog, or the experimental `policy-scheduler` described below. The default `sglang`
   connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with
   `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the
   frontend does not serve an engine that reports it. Direct mode does not accept the other engines
@@ -929,6 +929,19 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
     --grpc-port 30001 --incremental-streaming-output
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
+  ```
+
+  `tokenspeed` serves a headless TokenSpeed engine over its msgpack ZMQ wire, in any of the
+  aggregated, prefill and decode roles. TokenSpeed reverses the direction: the frontend binds the
+  `--engine-url` address, written `tcp://HOST:PORT`, and the engine dials it. `HOST` must be an
+  address of the frontend that the engine can reach, not a wildcard. An engine with several
+  attention-DP ranks adds `?data-parallel-size=N`. Pass `--model-path` when the engine's served
+  model name is not a local path or a Hugging Face ID.
+
+  ```bash
+  python -m dynamo.frontend --direct --direct-backend tokenspeed --engine-url tcp://127.0.0.1:30500
+  ts serve --model Qwen/Qwen3-0.6B --headless \
+    --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 30500
   ```
 
   The experimental `policy-scheduler` backend serves OpenPI clients at

@@ -40,6 +40,7 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 /// `EngineHost::Direct`.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     dynamo_sglang::plugin::register(registry)?;
+    dynamo_tokenspeed::plugin::register(registry)?;
     Ok(())
 }
 
@@ -62,16 +63,27 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["sglang"]);
+        assert_eq!(types, ["sglang", "tokenspeed"]);
     }
 
     #[test]
     fn sglang_ships_for_both_hosts() {
         let registry = default_registry();
-        assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
+        assert_eq!(
+            registry.engine_types().collect::<Vec<_>>(),
+            ["sglang", "tokenspeed"]
+        );
         assert_eq!(
             registry.hosts("sglang"),
             Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
+        );
+    }
+
+    #[test]
+    fn tokenspeed_ships_for_the_direct_host() {
+        assert_eq!(
+            default_registry().hosts("tokenspeed"),
+            Some(&[EngineHost::Direct][..])
         );
     }
 }
