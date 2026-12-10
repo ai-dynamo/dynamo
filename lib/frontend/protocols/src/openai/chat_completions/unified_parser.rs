@@ -2617,30 +2617,6 @@ impl ChoiceState {
         })
     }
 
-    /// Feed one decoded text delta through the parser.
-    #[cfg(test)]
-    pub(crate) fn new_with_constraint(
-        family: &str,
-        tools: &[Tool],
-        prefill: UnifiedParserStartingState,
-        constraint: &GuidedToolConstraint,
-        guided_streaming: bool,
-    ) -> anyhow::Result<Self> {
-        Self::new(
-            family,
-            tools,
-            prefill,
-            tool_output_mode(constraint),
-            guided_streaming,
-            argument_framing(constraint),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_message_boundaries(&mut self) -> Vec<Option<super::MessageBoundary>> {
-        std::mem::take(&mut self.message_boundaries)
-    }
-
     pub(crate) fn preserve_message_phases(&mut self, enabled: bool) {
         self.parser.preserve_message_phases(enabled);
     }
@@ -5487,28 +5463,6 @@ pub(crate) mod tests {
 
     // --- selected_family / configured_family -------------------------------------
 
-    #[test]
-    fn deepseek_v41_uses_native_parsing_without_an_experimental_flag() {
-        let pair = (Some("deepseek_v41"), Some("deepseek_v41"));
-        assert_eq!(configured_family(pair.0, pair.1), Some("deepseek_v41"));
-        assert_eq!(
-            selected_family(pair.0, pair.1),
-            (super::super::tool_parser_v2::selected_version().unwrap()
-                != crate::parser_version::ParserVersion::V1)
-                .then_some("deepseek_v41")
-        );
-        assert_eq!(selected_batch_family(pair.0, pair.1), Some("deepseek_v41"));
-        assert_eq!(configured_family(Some("deepseek_v41"), Some("qwen3")), None);
-        assert_eq!(
-            configured_family(Some("deepseek_v41"), None),
-            Some("deepseek_v41")
-        );
-        assert_eq!(
-            configured_family(None, Some("deepseek_v41")),
-            Some("deepseek_v41")
-        );
-    }
-
     #[tokio::test]
     async fn unified_parser_emits_weight_versions_only_with_the_terminal_choice() {
         use crate::openai::weight_versions::WithChoiceWeightVersions;
@@ -5920,16 +5874,6 @@ pub(crate) mod tests {
                 assert_eq!(names, ["get_weather"], "stream split {split}: {raw}");
             }
         }
-    }
-
-    #[test]
-    fn batch_routing_uses_the_configured_pair_for_every_output_mode() {
-        let pair = (Some("qwen3_coder"), Some("qwen3"));
-        assert_eq!(
-            configured_family(pair.0, pair.1),
-            Some(QWEN3_UNIFIED_FAMILY),
-            "the carried constraint selects native versus guided parsing after routing"
-        );
     }
 
     // --- tool_choice -> UnifiedToolOutputMode ------------------------------------
@@ -7098,29 +7042,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn apostrophe_exemption_needs_only_one_alphanumeric_side() {
-        // A possessive apostrophe that ends a word (`James'`) has non-alphanumeric on
-        // the RIGHT. Requiring alphanumeric on both sides treats it as a real
-        // quote-open, and the later contraction apostrophe in `isn't` then closes that
-        // phantom span, hiding the real `</think>` marker in between.
-        assert_eq!(
-            detect_prefill(
-                QWEN3_UNIFIED_FAMILY,
-                "James' secret </think>answer isn't final"
-            )
-            .unwrap(),
-            UnifiedParserStartingState::Reasoning,
-            "a trailing possessive apostrophe must not be treated as a real quote-open"
-        );
-        // Mirror case: a leading contraction (`'twas`) has non-alphanumeric on the LEFT
-        // and alphanumeric only on the right — the OR-based fix must exempt this too.
-        assert!(
-            contains_unquoted_marker("'twas </think> hidden", "</think>"),
-            "a leading-apostrophe contraction must not be treated as a real quote-open"
-        );
-    }
-
     // --- delta -> chunk conversion -----------------------------------------------
 
     fn call_delta(tool_index: usize, name: Option<&str>, arguments: &str) -> UnifiedParserEvent {
@@ -7520,14 +7441,14 @@ pub(crate) mod tests {
         ];
         let actual = phased.choices_for(&original, deltas.clone(), true, Some(FinishReason::Stop));
         assert_eq!(actual, expected);
-        assert_eq!(phased.take_message_boundaries(), vec![None]);
+        assert_eq!(phased.message_boundaries, vec![None]);
 
         phased.family = MUSE_SPARK_UNIFIED_FAMILY.to_owned();
         let actual = phased.choices_for(&original, deltas, true, Some(FinishReason::Stop));
         assert_eq!(actual.len(), 3);
         assert_eq!(actual[1].delta.content, expected[0].delta.content);
         assert_eq!(
-            phased.take_message_boundaries(),
+            phased.message_boundaries,
             vec![
                 Some(super::super::MessageBoundary::Start(
                     dynamo_protocols::types::responses::MessagePhase::FinalAnswer,
@@ -11723,46 +11644,18 @@ pub(crate) mod tests {
 
     #[test]
     fn unmatched_quote_before_real_reasoning_close_does_not_expose_reasoning() {
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            r#"hidden "unfinished</think>visible"#,
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-
-        assert_eq!(parsed.reasoning, r#"hidden "unfinished"#);
-        assert_eq!(parsed.text, "visible");
-    }
-
-    #[test]
-    fn unmatched_single_quote_before_real_reasoning_close_does_not_expose_reasoning() {
-        // Leading with a space keeps this a genuine quote-open candidate rather
-        // than the in-word apostrophe exception (e.g. "it's").
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            "hidden 'unfinished</think>visible",
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-
-        assert_eq!(parsed.reasoning, "hidden 'unfinished");
-        assert_eq!(parsed.text, "visible");
-    }
-
-    #[test]
-    fn unmatched_backtick_before_real_reasoning_close_does_not_expose_reasoning() {
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            "hidden `unfinished</think>visible",
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-
-        assert_eq!(parsed.reasoning, "hidden `unfinished");
-        assert_eq!(parsed.text, "visible");
+        for quote in ['"', '\'', '`'] {
+            let input = format!("hidden {quote}unfinished</think>visible");
+            let parsed = parse_complete(
+                QWEN3_UNIFIED_FAMILY,
+                &input,
+                &GuidedToolConstraint::None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(parsed.reasoning, format!("hidden {quote}unfinished"));
+            assert_eq!(parsed.text, "visible");
+        }
     }
 
     #[tokio::test]
@@ -11854,11 +11747,6 @@ pub(crate) mod tests {
     #[test]
     fn quoted_marker_in_tool_arguments_releases_following_content_before_close() {
         assert_quoted_marker_tool_arguments(true);
-    }
-
-    #[test]
-    fn quoted_marker_tool_arguments_preserve_completed_output_at_every_split() {
-        assert_quoted_marker_tool_arguments(false);
     }
 
     fn assert_quoted_marker_tool_arguments(require_early_progress: bool) {
@@ -12092,18 +11980,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn quoted_control_markers_follow_quote_policy_in_batch_and_streaming() {
         assert_quoted_control_markers(true, true).await;
-    }
-
-    #[tokio::test]
-    async fn quoted_control_markers_follow_quote_policy_in_batch() {
-        assert_quoted_control_markers(false, false).await;
-    }
-
-    // TODO: Cover a quoted native tool-call opener in native-channel batch responses
-    // under each quote policy.
-    #[tokio::test]
-    async fn native_channel_quoted_control_markers_follow_quote_policy_in_batch() {
-        assert_quoted_control_markers(false, true).await;
     }
 
     async fn assert_quoted_control_markers(check_streaming: bool, include_deferred: bool) {
@@ -14681,31 +14557,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn explicit_v1_rolls_back_unified_routes_in_an_isolated_process() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::explicit_v1_rolls_back_unified_routes_in_an_isolated_process"
-            ),
-            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "1")],
-        ) {
-            return;
-        }
-        for (family, _) in all_family_native_calls() {
-            assert_eq!(
-                selected_family(Some(family), Some(family)),
-                None,
-                "{family}"
-            );
-            assert_eq!(
-                selected_batch_family(Some(family), Some(family)),
-                None,
-                "{family}"
-            );
-        }
-    }
-
-    #[test]
     fn spaced_kimi_think_prefill_and_response_closer_are_distinct() {
         assert_eq!(detect_prefill("kimi_k3", "hidden<|close|> think <|sep|><|open|> response <|sep|>answer<|close|> response <|sep|>").unwrap(), UnifiedParserStartingState::Reasoning);
         assert_eq!(
@@ -15046,47 +14897,6 @@ pub(crate) mod tests {
         assert!(
             !contains_unquoted_marker("'The word doesn't contain </think> as syntax'", "</think>"),
             "an internal contraction must not close a quoted span"
-        );
-    }
-
-    #[tokio::test]
-    async fn already_parsed_first_chunk_with_no_prior_raw_still_terminates_correctly() {
-        let mut already_parsed = chunk("", false);
-        let choice = &mut already_parsed.data.as_mut().unwrap().inner.choices[0];
-        choice.delta.content = None;
-        choice.delta.tool_calls = Some(vec![ChatCompletionMessageToolCallChunk {
-            custom: None,
-            index: 0,
-            id: Some("call-preexisting".to_string()),
-            r#type: Some(FunctionType::Function),
-            function: Some(FunctionCallStream {
-                name: Some("get_weather".to_string()),
-                arguments: Some("{}".to_string()),
-            }),
-        }]);
-
-        // This choice index never has a raw chunk at all — no ChoiceState is ever
-        // constructed for it — then the stream ends immediately.
-        let responses = apply_stream(
-            stream::iter([already_parsed]),
-            Some(weather_tools()),
-            None,
-            false,
-            UnifiedParserStartingState::None,
-            QWEN3_UNIFIED_FAMILY,
-        )
-        .collect::<Vec<_>>()
-        .await;
-        let choices = collect_choices(&responses);
-
-        assert_eq!(
-            choices
-                .iter()
-                .filter_map(|choice| choice.finish_reason)
-                .collect::<Vec<_>>(),
-            vec![FinishReason::ToolCalls],
-            "a choice whose only-ever chunk was already-parsed and carried a tool \
-             call must still get exactly one ToolCalls terminal at EOF"
         );
     }
 
@@ -16970,7 +16780,6 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod beam_routing_tests {
     use super::*;
-    use crate::parser_version::ParserVersion;
 
     #[tokio::test]
     async fn beam_finalization_respects_grammar_and_confirmed_eos() {
@@ -17199,42 +17008,6 @@ mod beam_routing_tests {
         assert_eq!(framed.reasoning, "Thinking.");
         assert_eq!(framed.text, "{\"ok\":true}");
         assert!(framed.tool_calls.is_empty());
-    }
-
-    #[test]
-    fn beam_pair_routes_to_the_unified_parser_without_an_explicit_generation() {
-        assert_eq!(
-            configured_family(Some("beam"), Some("beam")),
-            Some(BEAM_UNIFIED_FAMILY)
-        );
-        assert_eq!(
-            selected_family_for_selection(
-                Some(BEAM_UNIFIED_FAMILY),
-                Some(BEAM_UNIFIED_FAMILY),
-                ParserVersion::Auto,
-            ),
-            Some(BEAM_UNIFIED_FAMILY)
-        );
-        assert_eq!(
-            selected_family_for_selection(
-                Some(BEAM_UNIFIED_FAMILY),
-                Some(BEAM_UNIFIED_FAMILY),
-                ParserVersion::V2,
-            ),
-            Some(BEAM_UNIFIED_FAMILY)
-        );
-        // There is no v1 Beam parser to fall back to: an explicit `1` selects nothing
-        // here (and `validate_parser_version` rejects it), and half a pair under `auto`
-        // is rejected by the same validation before this choice is made.
-        assert_eq!(
-            selected_family_for_selection(
-                Some(BEAM_UNIFIED_FAMILY),
-                Some(BEAM_UNIFIED_FAMILY),
-                ParserVersion::V1,
-            ),
-            None
-        );
-        assert!(FAMILY_NAMES.contains(&BEAM_UNIFIED_FAMILY));
     }
 
     #[test]

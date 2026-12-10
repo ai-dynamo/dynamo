@@ -41,6 +41,33 @@ async fn checkpoints_applied(
     queued?.wait().await
 }
 
+/// Remove every rank of a worker from a single-threaded index, which only
+/// queues a removal. With `wait`, return once the index has applied it.
+async fn remove_queued_worker(indexer: &KvIndexer, worker_id: WorkerId, wait: bool) {
+    if wait {
+        if let Err(error) = indexer.remove_worker_and_wait(worker_id).await {
+            tracing::error!(worker_id, %error, "Failed to wait for a worker's removal from an index");
+        }
+    } else {
+        indexer.remove_worker(worker_id).await;
+    }
+}
+
+/// [`remove_queued_worker`] for one rank of a worker.
+async fn remove_queued_rank(indexer: &KvIndexer, worker: WorkerWithDpRank, wait: bool) {
+    let WorkerWithDpRank { worker_id, dp_rank } = worker;
+    if wait {
+        if let Err(error) = indexer
+            .remove_worker_dp_rank_and_wait(worker_id, dp_rank)
+            .await
+        {
+            tracing::error!(worker_id, dp_rank, %error, "Failed to wait for a worker rank's removal from an index");
+        }
+    } else {
+        indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+    }
+}
+
 /// How the device-tier primary is populated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimaryRetention {
@@ -151,6 +178,14 @@ impl SideIndexer {
         ))
     }
 
+    /// How long a recorded routing decision stays in this index.
+    pub fn ttl(&self) -> Option<Duration> {
+        match self {
+            Self::KvIndexer(indexer) => indexer.approximate_ttl(),
+            Self::Concurrent(indexer) => indexer.approximate_ttl(),
+        }
+    }
+
     pub(super) async fn find_matches_input(
         &self,
         sequence: HashInput<'_>,
@@ -213,17 +248,24 @@ impl SideIndexer {
         }
     }
 
-    async fn remove_worker(&self, worker_id: WorkerId) {
+    /// Remove every rank of a worker. The thread-pool index has applied the
+    /// removal when this returns; the single-threaded one has with `wait`.
+    async fn remove_worker(&self, worker_id: WorkerId, wait: bool) {
         match self {
-            Self::KvIndexer(indexer) => indexer.remove_worker(worker_id).await,
+            Self::KvIndexer(indexer) => remove_queued_worker(indexer, worker_id, wait).await,
             Self::Concurrent(indexer) => indexer.remove_worker(worker_id).await,
         }
     }
 
-    async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
+    /// [`Self::remove_worker`] for one rank of a worker.
+    async fn remove_worker_dp_rank(&self, worker: WorkerWithDpRank, wait: bool) {
         match self {
-            Self::KvIndexer(indexer) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
-            Self::Concurrent(indexer) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
+            Self::KvIndexer(indexer) => remove_queued_rank(indexer, worker, wait).await,
+            Self::Concurrent(indexer) => {
+                indexer
+                    .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                    .await
+            }
         }
     }
 }
@@ -236,6 +278,15 @@ pub trait RemotePrimary: Send + Sync {
         block_hashes: Vec<LocalBlockHash>,
         device_only: bool,
     ) -> Result<TieredMatchDetails>;
+
+    async fn find_matches_by_tier_with_limit(
+        &self,
+        block_hashes: Vec<LocalBlockHash>,
+        device_only: bool,
+        _max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails> {
+        self.find_matches_by_tier(block_hashes, device_only).await
+    }
 
     /// Write a booked routing decision into an approximate remote primary.
     async fn record_routing_decision(
@@ -280,18 +331,150 @@ pub enum Indexer {
         primary: Arc<dyn RemotePrimary>,
         approx: Option<SideIndexer>,
         primary_records_routing_decisions: bool,
+        recurrent_layouts: Arc<crate::KvCacheGroupResidency>,
     },
     /// No KV awareness.
     None,
 }
 
 impl Indexer {
+    /// Resolve the selected source's routing chain to live native transfer IDs.
+    /// A native-only index can return the chain directly. An index with translated
+    /// sources must resolve the aliases before passing a chain to an engine.
+    pub fn transfer_block_hashes<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        self.transfer_block_hashes_with_local_prefix(source, hashes, 0, [])
+    }
+
+    /// Keep the hint root-aligned while requiring source aliases only for the
+    /// fetched suffix. Earlier positions may use the target's live native IDs.
+    pub fn transfer_block_hashes_with_local_prefix<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+        local_prefix_blocks: usize,
+        local_sources: impl IntoIterator<Item = crate::KvTransferCandidateSource>,
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        if local_prefix_blocks > hashes.len() {
+            return None;
+        }
+        let mut translated = None;
+        let contains_routing_ids =
+            self.resolve_transfer_block_hashes(source, hashes, &mut translated);
+        if let Some(ids) = &translated {
+            if ids[local_prefix_blocks..].iter().any(Option::is_none) {
+                return None;
+            }
+            if ids[..local_prefix_blocks].iter().any(Option::is_none) {
+                for local in local_sources {
+                    self.resolve_transfer_block_hashes(
+                        local,
+                        &hashes[..local_prefix_blocks],
+                        &mut translated,
+                    );
+                }
+            }
+        }
+        match translated {
+            None if contains_routing_ids => None,
+            None => Some(std::borrow::Cow::Borrowed(hashes)),
+            Some(translated) => translated
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn resolve_transfer_block_hashes(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &[ExternalSequenceBlockHash],
+        translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
+    ) -> bool {
+        let Some((primary, lower_tier)) = self.block_id_tables() else {
+            return false;
+        };
+        let mut contains_routing_ids = primary.resolve_into(source, hashes, translated);
+        for indexer in lower_tier.all() {
+            contains_routing_ids |= indexer
+                .backend()
+                .native_block_ids
+                .resolve_into(source, hashes, translated);
+        }
+        contains_routing_ids
+    }
+
+    /// A reused rank may still share routing IDs with other workers' prefixes.
+    /// Read this at source registration, after the previous source is retired.
+    pub fn has_routing_block_ids(&self) -> bool {
+        self.block_id_tables().is_some_and(|(primary, lower)| {
+            primary.has_routing_block_ids()
+                || lower
+                    .all()
+                    .iter()
+                    .any(|index| index.backend().native_block_ids.has_routing_block_ids())
+        })
+    }
+
+    /// Raw listeners choose the existing partition's scheme before they admit any events.
+    pub fn mark_routing_block_ids(&self) {
+        if let Some((primary, _)) = self.block_id_tables() {
+            primary.mark_routing_block_ids();
+        }
+    }
+
+    /// Enable canonical IDs after retiring every native source, with their writers
+    /// quiesced. A concurrent tree can retain unowned edges until its next sweep.
+    pub fn enable_routing_block_ids_after_retirement(&self) -> bool {
+        if let Self::Concurrent { primary, .. } = self
+            && !primary.backend().discard_retired_native_roots()
+        {
+            return false;
+        }
+        self.mark_routing_block_ids();
+        true
+    }
+
+    fn block_id_tables(
+        &self,
+    ) -> Option<(&crate::native_block_ids::NativeBlockIds, &LowerTierIndexers)> {
+        match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => Some((&primary.native_block_ids, lower_tier)),
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => Some((&primary.backend().native_block_ids, lower_tier)),
+            Self::Remote { .. } | Self::None => None,
+        }
+    }
+
     fn approx(&self) -> Option<&SideIndexer> {
         match self {
             Self::Single { approx, .. }
             | Self::Concurrent { approx, .. }
             | Self::Remote { approx, .. } => approx.as_ref(),
             Self::None => None,
+        }
+    }
+
+    /// Whether the checkpoint table lists an owner as hybrid.
+    fn lists_hybrid_owners(&self) -> bool {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.group_residency().is_active()
+            }
+            Self::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.is_active(),
+            Self::None => false,
         }
     }
 
@@ -340,8 +523,10 @@ impl Indexer {
     pub async fn apply_event(&self, mut event: RouterEvent) {
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
-            if let Err(error) = checkpoints {
-                tracing::error!(%error, "Failed to queue a recurrent checkpoint change");
+            // Waits as the other two paths do: for a clear, and for the
+            // store that lists a hybrid owner.
+            if let Err(error) = checkpoints_applied(checkpoints).await {
+                tracing::error!(%error, "Failed to apply a recurrent checkpoint change");
             }
             let Some(rest) = rest else {
                 return;
@@ -379,10 +564,12 @@ impl Indexer {
         let mut reset_error = None;
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            // A tagged event waits only if it is a clear or the store that
+            // lists its owner as hybrid.
             let Some(rest) = rest else {
                 return checkpoints_applied(checkpoints).await;
             };
-            // Only a clear leaves something to wait for.
+            // An untagged event that changes checkpoints is a clear.
             if let Err(error) = checkpoints_applied(checkpoints).await {
                 tracing::warn!(%error, "Failed to reset recurrent checkpoint presence");
                 reset_error = Some(error);
@@ -460,16 +647,70 @@ impl Indexer {
     /// Whether [`Self::declare_recurrent_layout`] has an effect on this
     /// indexer.
     pub fn keeps_recurrent_layouts(&self) -> bool {
-        matches!(self, Self::Single { .. } | Self::Concurrent { .. })
+        !matches!(self, Self::None)
     }
 
-    /// See [`crate::KvCacheGroupResidency::declare_layout`]. The declaration
-    /// is queued on the worker's checkpoint lane, behind its earlier changes.
+    /// See [`crate::KvCacheGroupResidency::declare_layout`]. A local indexer
+    /// queues the declaration on the worker's checkpoint lane, behind its
+    /// earlier changes.
     pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
-            lower_tier
-                .checkpoint_lanes()
-                .declare(crate::prelude::ResidencyOwner::worker(worker));
+        self.declare_recurrent_layouts(&[worker]);
+    }
+
+    /// Declare every rank in `workers`, as [`Self::declare_recurrent_layout`]
+    /// does for one. The table copies its worker summaries once per call on
+    /// a remote primary and once per checkpoint lane on a local indexer, so
+    /// a caller that has a fleet's ranks passes them together.
+    pub fn declare_recurrent_layouts(&self, workers: &[WorkerWithDpRank]) {
+        if workers.is_empty() {
+            return;
+        }
+        let owners: Vec<_> = workers
+            .iter()
+            .copied()
+            .map(crate::prelude::ResidencyOwner::worker)
+            .collect();
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.checkpoint_lanes().declare(&owners);
+            }
+            // A remote primary keeps the layouts only. Declarations and
+            // removals are its table's only changes, and they are made on
+            // the task that delivers them.
+            Self::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.declare_layouts(&owners),
+            Self::None => {}
+        }
+    }
+
+    /// Forget the layout of a worker rank that left discovery. A remote
+    /// primary's table hears of a worker only through declarations, so no
+    /// removal reaches it another way, and the rank would stay hybrid for the
+    /// life of the router.
+    ///
+    /// A local indexer keeps the rank listed. A reset of the rank clears its
+    /// checkpoints, and only the standalone indexer service issues the
+    /// removal that unlists it. In a frontend the rank therefore stays
+    /// listed for the life of the router. It holds no checkpoint, so no
+    /// lookup credits it, but its registration is kept, the table stays
+    /// active after the last hybrid worker leaves, and a dump announces the
+    /// rank with an empty store. It is not retired here: a tagged store of
+    /// the departed worker that arrives later would register the rank again,
+    /// with its checkpoints.
+    pub fn retire_recurrent_layout(&self, worker: WorkerWithDpRank) {
+        self.retire_recurrent_layouts(&[worker]);
+    }
+
+    /// Forget the layouts of the ranks in `workers`, as
+    /// [`Self::retire_recurrent_layout`] does for one, with one copy of the
+    /// table's worker summaries for the call.
+    pub fn retire_recurrent_layouts(&self, workers: &[WorkerWithDpRank]) {
+        if let Self::Remote {
+            recurrent_layouts, ..
+        } = self
+        {
+            recurrent_layouts.remove_worker_ranks(workers);
         }
     }
 
@@ -479,8 +720,11 @@ impl Indexer {
     /// A tagged event belongs to presence alone, never to the attention
     /// indexes, so `None` comes back in its place. An untagged event comes
     /// back; an untagged clear invalidates both, and the barrier completes
-    /// once the lanes have applied its checkpoint part. Callers pass only an
-    /// event that [`changes_checkpoints`].
+    /// once the lanes have applied its checkpoint part. The barrier of a
+    /// tagged store that lists its owner as hybrid completes once the owner
+    /// is listed, and the caller waits for it before it delivers the
+    /// owner's attention blocks. Callers pass only an event that
+    /// [`changes_checkpoints`].
     fn queue_checkpoint_change(
         &self,
         event: RouterEvent,
@@ -496,7 +740,8 @@ impl Indexer {
     /// Admit one event with backpressure: a `Cleared` event completes only once
     /// every local tier has applied it (a completion barrier for recovery), a
     /// device event waits for the primary's queue to accept it, and a lower-tier
-    /// or recurrent checkpoint event is enqueued. Unlike
+    /// or recurrent checkpoint event is enqueued. The recurrent checkpoint store
+    /// that lists its owner as hybrid completes once the owner is listed. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
         // Checked before the checkpoint lanes take a tagged event, so that
@@ -517,7 +762,8 @@ impl Indexer {
         };
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
-            // Only a clear leaves something to wait for.
+            // A clear leaves something to wait for, and so does the store
+            // that lists its owner as hybrid.
             checkpoints_applied(checkpoints).await?;
             let Some(rest) = rest else {
                 return Ok(());
@@ -589,6 +835,66 @@ impl Indexer {
         }
         if let Some((sender, update)) = session_update {
             sender.enqueue(update)?;
+        }
+        Ok(())
+    }
+
+    /// Replay a dump, as recovery does once it has reset what the dump
+    /// replaces. An attention event is admitted as [`Self::try_apply_event`]
+    /// admits it. The replay returns once the checkpoint lanes have applied
+    /// the dump's recurrent checkpoint events, and fails if a lane ends with
+    /// one of them queued: the caller then does not take the dump's cursor.
+    ///
+    /// A dump lists its recurrent checkpoint events last, and the replay
+    /// applies them first. A lookup reads a rank the checkpoint table does
+    /// not list as a dense worker, so the store that lists a rank goes ahead
+    /// of the rank's attention blocks. The replay queues all of them and
+    /// waits once, before the first attention event
+    /// (`CheckpointLanes::admit_replayed`). Admitted one by one, each store
+    /// that lists a rank would be waited for and would publish a registry
+    /// snapshot of its own, which a peer's dump of a whole fleet pays once
+    /// per rank.
+    ///
+    /// Events in any other order are admitted one by one, in that order: a
+    /// recurrent checkpoint event or a clear that comes before an attention
+    /// event stays before it. A dump with no recurrent checkpoint event, as
+    /// a dense fleet's is, is admitted the same way and waits for nothing.
+    pub async fn replay_dump(&self, mut events: Vec<RouterEvent>) -> Result<(), KvRouterError> {
+        let (Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. }) = self else {
+            for event in events {
+                self.try_apply_event(event).await?;
+            }
+            return Ok(());
+        };
+        let lanes = lower_tier.checkpoint_lanes();
+        // The tagged events at the end start here. A dense dump ends with
+        // an attention event, so this reads one event of it.
+        let tail = events
+            .iter()
+            .rposition(|event| event.kv_cache_group.is_none())
+            .map_or(0, |last_attention| last_attention + 1);
+        if tail == events.len() || events[..tail].iter().any(changes_checkpoints) {
+            let mut owners = Vec::new();
+            for event in events {
+                if event.kv_cache_group.is_some() {
+                    owners.extend(event.residency_owner().ok());
+                }
+                self.try_apply_event(event).await?;
+            }
+            return checkpoints_applied(lanes.applied(&owners)).await;
+        }
+        let checkpoints = events.split_off(tail);
+        let resolved = checkpoints.into_iter().filter(|event| {
+            // Counted as `try_apply_event` counts it, and not queued.
+            let resolves = event.targets_primary().is_ok();
+            if !resolves {
+                lower_tier.record_unsupported_residency_event(event);
+            }
+            resolves
+        });
+        checkpoints_applied(lanes.admit_replayed(resolved)).await?;
+        for event in events {
+            self.try_apply_event(event).await?;
         }
         Ok(())
     }
@@ -669,8 +975,8 @@ impl Indexer {
         Ok(())
     }
 
-    /// Cold-reset one logical rank and wait until every local tier (and the
-    /// side indexer) has completed the removal.
+    /// Reset one logical rank's cache while preserving its recurrent layout
+    /// for the same source. Wait for every local tier and the side indexer.
     pub async fn reset_worker_dp_rank_and_wait(
         &self,
         worker_id: WorkerId,
@@ -683,6 +989,34 @@ impl Indexer {
                 .wait()
                 .await?;
         }
+        self.clear_rank_residency_and_wait(worker_id, dp_rank).await
+    }
+
+    /// Retire a source before reusing its worker ID and rank. Its cache and
+    /// recurrent layout must both be gone before the replacement can publish.
+    pub async fn remove_worker_dp_rank_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
+        // Keep the hybrid layout until all attention residency is gone.
+        self.clear_rank_residency_and_wait(worker_id, dp_rank)
+            .await?;
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier
+                .checkpoint_lanes()
+                .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank))?
+                .wait()
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_rank_residency_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
         match self {
             Self::Single {
                 primary,
@@ -740,15 +1074,22 @@ impl Indexer {
         Ok(())
     }
 
+    /// Remove every rank of a worker from the local indexes.
+    ///
+    /// The attention indexes go first and the recurrent layout last. A
+    /// lookup reads a rank the checkpoint table does not list as a dense
+    /// worker, so a hybrid rank that was unlisted first would be credited
+    /// with the whole attention prefix it still had. Listed, it is credited
+    /// no further than its checkpoints while its attention blocks go.
+    ///
+    /// A thread-pool index has applied a removal when it returns. A
+    /// single-threaded one only queues it, so the removal waits for it when
+    /// the table lists a hybrid rank. A fleet without one has no layout to
+    /// unlist and waits for nothing.
     pub async fn remove_worker(&self, worker_id: WorkerId) {
+        let hybrid = self.lists_hybrid_owners();
         if let Some(side) = self.approx() {
-            side.remove_worker(worker_id).await;
-        }
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
-            && let Err(error) =
-                checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker(worker_id)).await
-        {
-            tracing::error!(worker_id, %error, "Failed to remove a worker's recurrent checkpoints");
+            side.remove_worker(worker_id, hybrid).await;
         }
         match self {
             Indexer::Single {
@@ -759,7 +1100,7 @@ impl Indexer {
                 for indexer in lower_tier.all() {
                     indexer.remove_worker(worker_id).await;
                 }
-                primary.remove_worker(worker_id).await;
+                remove_queued_worker(primary, worker_id, hybrid).await;
             }
             Indexer::Concurrent {
                 primary,
@@ -771,7 +1112,16 @@ impl Indexer {
                 }
                 primary.remove_worker(worker_id).await;
             }
-            Indexer::Remote { .. } | Indexer::None => {}
+            Indexer::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.remove_worker(worker_id),
+            Indexer::None => {}
+        }
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+            && let Err(error) =
+                checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker(worker_id)).await
+        {
+            tracing::error!(worker_id, %error, "Failed to remove a worker's recurrent checkpoints");
         }
         if let Err(error) = self
             .enqueue_session_update_and_wait(SessionMutation::WorkerRemoved { worker_id })
@@ -781,9 +1131,52 @@ impl Indexer {
         }
     }
 
+    /// Wait for queued removals in the serial primary and prediction indexes
+    /// before a replacement can publish or receive routing decisions under this ID.
+    pub async fn remove_worker_and_wait(&self, worker_id: WorkerId) -> Result<(), KvRouterError> {
+        self.remove_worker(worker_id).await;
+        if let Self::Single { primary, .. } = self {
+            primary.flush_and_wait().await?;
+        }
+        if let Some(SideIndexer::KvIndexer(side)) = self.approx() {
+            side.flush_and_wait().await?;
+        }
+        Ok(())
+    }
+
+    /// Remove one rank of a worker from the local indexes, in the order
+    /// [`Self::remove_worker`] keeps: the recurrent layout goes last.
     pub async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
+        let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+        let hybrid = self.lists_hybrid_owners();
         if let Some(side) = self.approx() {
-            side.remove_worker_dp_rank(worker_id, dp_rank).await;
+            side.remove_worker_dp_rank(worker, hybrid).await;
+        }
+        match self {
+            Indexer::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                for indexer in lower_tier.all() {
+                    indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+                }
+                remove_queued_rank(primary, worker, hybrid).await;
+            }
+            Indexer::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                for indexer in lower_tier.all() {
+                    indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+                }
+                primary.remove_worker_dp_rank(worker_id, dp_rank).await;
+            }
+            Indexer::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank)),
+            Indexer::None => {}
         }
         if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
             && let Err(error) = checkpoints_applied(
@@ -794,29 +1187,6 @@ impl Indexer {
             .await
         {
             tracing::error!(worker_id, dp_rank, %error, "Failed to remove a worker rank's recurrent checkpoints");
-        }
-        match self {
-            Indexer::Single {
-                primary,
-                lower_tier,
-                ..
-            } => {
-                for indexer in lower_tier.all() {
-                    indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
-                }
-                primary.remove_worker_dp_rank(worker_id, dp_rank).await;
-            }
-            Indexer::Concurrent {
-                primary,
-                lower_tier,
-                ..
-            } => {
-                for indexer in lower_tier.all() {
-                    indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
-                }
-                primary.remove_worker_dp_rank(worker_id, dp_rank).await;
-            }
-            Indexer::Remote { .. } | Indexer::None => {}
         }
         if let Err(error) = self
             .enqueue_session_update_and_wait(SessionMutation::Cleared {
@@ -831,6 +1201,9 @@ impl Indexer {
     /// Device-tier overlap scores, including side-indexer credit. Tier-aware
     /// callers should use [`Self::find_tiered_matches`].
     pub async fn find_matches(&self, hashes: Vec<LocalBlockHash>) -> Result<OverlapScores> {
+        if self.lists_hybrid_owners() {
+            return Ok(self.find_match_details(hashes).await?.overlap_scores);
+        }
         let Some(side) = self.approx() else {
             return self.find_primary_matches(hashes).await;
         };
@@ -878,11 +1251,24 @@ impl Indexer {
         sequence: Vec<LocalBlockHash>,
         options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_tiered_matches_with_limit(sequence, options, None)
+            .await
+    }
+
+    /// [`Self::find_tiered_matches_with_options`] for a request whose engine
+    /// can reuse at most `max_reusable_blocks` blocks: its prefix lookup
+    /// excludes the final prompt token. The limit caps hybrid workers only.
+    pub async fn find_tiered_matches_with_limit(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
         };
-        self.find_matches_by_tier_with_options(sequence, options)
+        self.find_matches_by_tier_with_limit(sequence, options, max_reusable_blocks)
             .await
     }
 
@@ -892,18 +1278,58 @@ impl Indexer {
         sequence: &[LocalBlockHash],
         options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_tiered_matches_ref_with_limit(sequence, options, None)
+            .await
+    }
+
+    /// Borrowed variant of [`Self::find_tiered_matches_with_limit`].
+    pub async fn find_tiered_matches_ref_with_limit(
+        &self,
+        sequence: &[LocalBlockHash],
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
         };
-        self.find_matches_by_tier_ref_with_options(sequence, options)
+        self.find_matches_by_tier_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
     }
 
+    /// Wait for admitted residency events on every local tier before a recovered
+    /// partition is made available to listeners and transfer-hint lookups.
+    pub async fn flush_residency_events(&self) -> Result<(), KvRouterError> {
+        let lower_tier = match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Remote { .. } | Self::None => return Ok(()),
+        };
+        for indexer in lower_tier.all() {
+            indexer.flush_and_wait().await?;
+        }
+        lower_tier.checkpoint_lanes().flush().await
+    }
+
     /// Dump every event tracked by this indexer in a form replayable by a
-    /// peer's [`Self::apply_event_routed`]: the primary device-tier dump first,
+    /// peer's [`Self::replay_dump`]: the primary device-tier dump first,
     /// then every allocated lower-tier indexer's dump with `storage_tier`
-    /// retagged to the tier it lives in.
+    /// retagged to the tier it lives in, then the recurrent checkpoint
+    /// events.
     pub async fn dump_events(&self) -> Result<Vec<RouterEvent>, KvRouterError> {
         let (primary_events, lower_tier_entries) = match self {
             Indexer::Single {
@@ -1012,6 +1438,16 @@ impl TieredMatchProvider for Indexer {
         options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         self.find_tiered_matches_ref_with_options(sequence, options)
+            .await
+    }
+
+    async fn find_tiered_matches_with_limit(
+        &self,
+        sequence: &[LocalBlockHash],
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_tiered_matches_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
     }
 }
@@ -1142,11 +1578,10 @@ mod tests {
     async fn recurrent_presence_survives_dump_and_rank_replacement() {
         use crate::prelude::{
             ExternalSequenceBlockHash, KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData,
-            KvCacheStoredBlockData, ResidencyOwner,
+            KvCacheStoredBlockData,
         };
 
         let worker = WorkerWithDpRank::new(9, 0);
-        let owner = ResidencyOwner::worker(worker);
         let tagged = |event_id: u64, hashes: &[u64]| {
             RouterEvent::with_storage_tier(
                 worker.worker_id,
@@ -1176,11 +1611,13 @@ mod tests {
             let Indexer::Single { lower_tier, .. } = indexer else {
                 panic!("single indexer");
             };
-            lower_tier.group_residency().holds(
-                owner,
+            let mut held = false;
+            lower_tier.group_residency().device_records().visit(
                 ExternalSequenceBlockHash(hash),
-                StorageTier::Device,
-            )
+                u64::MAX,
+                |workers| held = workers.contains(&worker),
+            );
+            held
         };
 
         // A tagged event is queued on the worker's checkpoint lane; the dump
@@ -1203,21 +1640,53 @@ mod tests {
             .await
             .unwrap();
         assert!(!has_checkpoint(&target, 99));
-        for event in dump {
-            target.try_apply_event(event).await.unwrap();
-        }
-        flush(&target).await;
+        // The replay returns with the dump's checkpoints applied: no flush.
+        target.replay_dump(dump).await.unwrap();
         assert!(has_checkpoint(&target, 77));
         assert!(!has_checkpoint(&target, 88));
         assert!(!has_checkpoint(&target, 99));
     }
 
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn retired_rank_does_not_leave_a_recurrent_layout_in_peer_dumps(
+        #[values(1, 2)] threads: usize,
+    ) {
+        let index = create_indexer(4, threads);
+        let rank = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+        index.declare_recurrent_layout(rank);
+        index.declare_recurrent_layout(sibling);
+        let has_layout = |events: &[RouterEvent], worker: WorkerWithDpRank| {
+            events.iter().any(|event| {
+                event.kv_cache_group.is_some()
+                    && event.worker_id == worker.worker_id
+                    && event.event.dp_rank == worker.dp_rank
+            })
+        };
+        index.reset_worker_dp_rank_and_wait(7, 0).await.unwrap();
+        assert!(has_layout(&index.dump_events().await.unwrap(), rank));
+
+        index.remove_worker_dp_rank_and_wait(7, 0).await.unwrap();
+        // The replacement only publishes attention blocks.
+        index
+            .try_apply_event(store_event(7, 0, 1, &[], &[77], StorageTier::Device))
+            .await
+            .unwrap();
+        let dump = index.dump_events().await.unwrap();
+        assert!(!has_layout(&dump, rank));
+        assert!(has_layout(&dump, sibling));
+        assert!(dump.iter().any(|event| event.worker_id == 7
+            && event.event.dp_rank == 0
+            && event.kv_cache_group.is_none()));
+    }
+
     /// A tagged event whose residency domain does not resolve is counted as
     /// unsupported: on the recovery ingest path, where the checkpoint lanes
-    /// do not take it first and drop it uncounted, and by a worker's own
-    /// index. Every indexer of the process counts into one total, so the two
-    /// cases run here one after the other: neither can pass on the other's
-    /// count.
+    /// do not take it first and drop it uncounted, in a replayed dump, and
+    /// by a worker's own index. Every indexer of the process counts into one
+    /// total, so the cases run here one after the other: none can pass on
+    /// another's count.
     #[tokio::test]
     async fn a_tagged_event_with_an_unresolved_domain_is_counted() {
         use crate::prelude::{
@@ -1250,6 +1719,10 @@ mod tests {
         indexer.try_apply_event(tagged.clone()).await.unwrap();
         let after_router = crate::metrics::ignored_residency_events();
         assert!(after_router > before);
+        // A replay queues the tagged events of a dump itself.
+        indexer.replay_dump(vec![tagged.clone()]).await.unwrap();
+        let after_replay = crate::metrics::ignored_residency_events();
+        assert!(after_replay > after_router);
         flush(&indexer).await;
         if let Indexer::Single { lower_tier, .. } = &indexer {
             assert!(!lower_tier.group_residency().is_active());
@@ -1262,7 +1735,7 @@ mod tests {
             16,
         );
         local.apply_event_with_buffer(tagged).await.unwrap();
-        assert!(crate::metrics::ignored_residency_events() > after_router);
+        assert!(crate::metrics::ignored_residency_events() > after_replay);
         assert!(local.dump_events().await.unwrap().is_empty());
     }
 
@@ -1299,11 +1772,15 @@ mod tests {
         });
         indexer.try_apply_event(tagged).await.unwrap();
         flush(&indexer).await;
-        let owner = crate::prelude::ResidencyOwner::worker(worker);
         if let Indexer::Single { lower_tier, .. } = &indexer {
-            let table = lower_tier.group_residency();
-            assert!(table.is_active());
-            assert!(table.holds(owner, ExternalSequenceBlockHash(77), StorageTier::Device));
+            assert!(lower_tier.group_residency().is_active());
+            let mut held = false;
+            lower_tier.group_residency().device_records().visit(
+                ExternalSequenceBlockHash(77),
+                u64::MAX,
+                |workers| held = workers.contains(&worker),
+            );
+            assert!(held);
         }
         // The attention tree never saw the hash.
         let scores = indexer
@@ -1317,10 +1794,229 @@ mod tests {
             .await
             .unwrap();
         if let Indexer::Single { lower_tier, .. } = &indexer {
-            let table = lower_tier.group_residency();
-            assert!(table.is_active());
-            assert!(!table.holds(owner, ExternalSequenceBlockHash(77), StorageTier::Device));
+            assert!(lower_tier.group_residency().is_active());
+            let mut held = false;
+            lower_tier.group_residency().device_records().visit(
+                ExternalSequenceBlockHash(77),
+                u64::MAX,
+                |workers| held = workers.contains(&worker),
+            );
+            assert!(!held);
         }
+    }
+
+    /// A hybrid worker's attention chain matches 3 blocks but its recurrent
+    /// group only checkpointed block 1: the tiered match and the hint chain
+    /// must stop at block 1, while a dense worker keeps its full match.
+    #[tokio::test]
+    async fn recurrent_group_presence_cuts_tiered_match_and_hint_chain() {
+        use crate::LowerTierQueryOptions;
+        use crate::kv_hints::KvTransferCandidateSource;
+        use crate::prelude::{
+            ExternalSequenceBlockHash, KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData,
+            KvCacheStoredBlockData, compute_seq_hash_for_block,
+        };
+
+        let indexer = create_indexer(4, 1);
+        let hybrid = WorkerWithDpRank::new(7, 0);
+        let dense = WorkerWithDpRank::new(8, 0);
+        let local = [11_u64, 12, 13];
+        for (event_id, worker) in [(1, hybrid), (2, dense)] {
+            indexer
+                .apply_event_routed(store_event(
+                    worker.worker_id,
+                    worker.dp_rank,
+                    event_id,
+                    &[],
+                    &local,
+                    StorageTier::Device,
+                ))
+                .await
+                .unwrap();
+        }
+        let chain: Vec<u64> = compute_seq_hash_for_block(
+            &local
+                .iter()
+                .copied()
+                .map(LocalBlockHash)
+                .collect::<Vec<_>>(),
+        );
+        let mamba = RouterEvent::with_storage_tier(
+            hybrid.worker_id,
+            KvCacheEvent {
+                event_id: 3,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: vec![KvCacheStoredBlockData {
+                        block_hash: ExternalSequenceBlockHash(chain[0]),
+                        tokens_hash: LocalBlockHash(local[0]),
+                        mm_extra_info: None,
+                    }],
+                }),
+                dp_rank: hybrid.dp_rank,
+            },
+            StorageTier::Device,
+        )
+        .with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        });
+        indexer.apply_event_routed(mamba).await.unwrap();
+        flush(&indexer).await;
+
+        let sequence: Vec<LocalBlockHash> = local.iter().copied().map(LocalBlockHash).collect();
+        let tiered = indexer
+            .find_tiered_matches_with_options(
+                sequence.clone(),
+                LowerTierQueryOptions {
+                    retain_kv_transfer_chain: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tiered.device.overlap_scores.scores.get(&hybrid).copied(),
+            Some(1)
+        );
+        assert_eq!(
+            tiered.device.overlap_scores.scores.get(&dense).copied(),
+            Some(3)
+        );
+        assert_eq!(
+            tiered.device.last_matched_hashes.get(&hybrid).copied(),
+            Some(ExternalSequenceBlockHash(chain[0]))
+        );
+        let candidates = tiered
+            .device
+            .kv_transfer_candidates
+            .as_ref()
+            .expect("chain retained");
+        assert_eq!(
+            candidates.block_hashes.len(),
+            3,
+            "dense worker keeps the chain"
+        );
+        assert!(
+            candidates
+                .owner_prefix_blocks
+                .contains(&(KvTransferCandidateSource::Worker(hybrid), 1))
+        );
+        assert!(
+            candidates
+                .owner_prefix_blocks
+                .contains(&(KvTransferCandidateSource::Worker(dense), 3))
+        );
+
+        // Plain overlap scores (no hint retention requested) are cut too, and
+        // the chain is not leaked to callers that did not ask for it.
+        let plain = indexer.find_tiered_matches(sequence.clone()).await.unwrap();
+        assert_eq!(
+            plain.device.overlap_scores.scores.get(&hybrid).copied(),
+            Some(1)
+        );
+        assert!(plain.device.kv_transfer_candidates.is_none());
+        let scores = indexer.find_matches(sequence).await.unwrap();
+        assert_eq!(scores.scores.get(&hybrid).copied(), Some(1));
+        assert_eq!(scores.scores.get(&dense).copied(), Some(3));
+    }
+
+    /// The same cut fed through the ZMQ ingress: `filter_reason` keeps the
+    /// Mamba store, the tag routes it to the presence table, and the lookup
+    /// cuts the hybrid worker. Qwen3.5 group order: GDN groups first,
+    /// attention last.
+    #[tokio::test]
+    async fn recurrent_group_presence_cuts_match_fed_through_ingress() {
+        use crate::LowerTierQueryOptions;
+        use crate::prelude::{BlockHashOptions, compute_block_hash_for_seq};
+        use dynamo_kv_events::zmq_wire::{
+            BlockHashValue, KvCacheSpecKind, RawKvEvent, ZmqEventNormalizer,
+        };
+
+        async fn overlap_and_hint(with_checkpoint: bool) -> (Option<u32>, usize) {
+            let block_size = 2u32;
+            let tokens: Vec<u32> = (10..16).collect();
+            let worker = WorkerWithDpRank::new(3, 0);
+            let stored = |hashes: Vec<u64>, token_ids: Vec<u32>, group_idx: u32, kind| {
+                RawKvEvent::BlockStored {
+                    block_hashes: hashes.into_iter().map(BlockHashValue::Unsigned).collect(),
+                    parent_block_hash: None,
+                    token_ids,
+                    block_size: block_size as usize,
+                    medium: None,
+                    lora_name: None,
+                    cache_namespace: None,
+                    request_cache_salt: Default::default(),
+                    block_mm_infos: None,
+                    is_eagle: None,
+                    group_idx: Some(group_idx),
+                    kv_cache_spec_kind: Some(kind),
+                    kv_cache_spec_sliding_window: None,
+                    locality: None,
+                    ownership: None,
+                    session_id: None,
+                }
+            };
+            let mut raws = vec![stored(
+                vec![11, 12, 13],
+                tokens.clone(),
+                3,
+                KvCacheSpecKind::FullAttention,
+            )];
+            if with_checkpoint {
+                raws.push(stored(
+                    vec![11],
+                    tokens[..2].to_vec(),
+                    0,
+                    KvCacheSpecKind::Mamba,
+                ));
+            }
+            let indexer = create_indexer(block_size, 1);
+            let mut normalizer =
+                ZmqEventNormalizer::new(block_size).with_recurrent_groups(Some(vec![0]));
+            for (i, raw) in raws.into_iter().enumerate() {
+                let raw = normalizer
+                    .preprocess_with_reason(raw, worker)
+                    .expect("kept at ingress");
+                let event = normalizer
+                    .normalize_preprocessed(raw, i as u64 + 1, worker)
+                    .expect("converts")
+                    .into_router_event()
+                    .expect("router event");
+                indexer.apply_event_routed(event).await.unwrap();
+            }
+            flush(&indexer).await;
+            let sequence =
+                compute_block_hash_for_seq(&tokens, block_size, BlockHashOptions::default());
+            let tiered = indexer
+                .find_tiered_matches_with_options(
+                    sequence,
+                    LowerTierQueryOptions {
+                        retain_kv_transfer_chain: true,
+                    },
+                )
+                .await
+                .unwrap();
+            let overlap = tiered.device.overlap_scores.scores.get(&worker).copied();
+            let hint = tiered
+                .device
+                .kv_transfer_candidates
+                .as_ref()
+                .and_then(|candidates| {
+                    candidates
+                        .owner_prefix_blocks
+                        .iter()
+                        .filter(|(source, _)| {
+                            *source == crate::kv_hints::KvTransferCandidateSource::Worker(worker)
+                        })
+                        .map(|(_, blocks)| *blocks)
+                        .max()
+                })
+                .unwrap_or(0);
+            (overlap, hint)
+        }
+
+        assert_eq!(overlap_and_hint(false).await, (Some(3), 3));
+        assert_eq!(overlap_and_hint(true).await, (Some(1), 1));
     }
 
     /// Dump every tier's events from a populated indexer, replay through a
@@ -1698,6 +2394,7 @@ mod tests {
             }
         }
         let indexer = Indexer::Remote {
+            recurrent_layouts: Arc::new(crate::KvCacheGroupResidency::new()),
             primary: Arc::new(TestRemote(served_indexer)),
             approx: Some(SideIndexer::new(
                 Duration::from_secs(60),
@@ -1757,6 +2454,519 @@ mod tests {
         let flat = indexer.find_matches(sequence).await.unwrap();
         assert_eq!(flat.scores.get(&confirmed).copied(), Some(2));
         assert_eq!(flat.scores.get(&predicted).copied(), Some(1));
+        indexer.declare_recurrent_layout(predicted);
+        let capped = indexer
+            .find_tiered_matches(vec![
+                LocalBlockHash(11),
+                LocalBlockHash(12),
+                LocalBlockHash(13),
+            ])
+            .await
+            .unwrap();
+        assert!(!capped.device.overlap_scores.scores.contains_key(&predicted));
+        let direct = indexer
+            .find_matches(vec![
+                LocalBlockHash(11),
+                LocalBlockHash(12),
+                LocalBlockHash(13),
+            ])
+            .await
+            .unwrap();
+        assert!(!direct.scores.contains_key(&predicted));
+
+        // A rank that left discovery stops being hybrid, so its prediction
+        // counts again; no other removal reaches a remote primary's table.
+        let layouts = match &indexer {
+            Indexer::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.clone(),
+            _ => unreachable!("the indexer under test is remote"),
+        };
+        indexer.retire_recurrent_layout(WorkerWithDpRank::new(predicted.worker_id, 1));
+        assert!(
+            layouts.is_active(),
+            "another rank's retirement is no change"
+        );
+        indexer.retire_recurrent_layout(predicted);
+        assert!(!layouts.is_active());
+        let departed = indexer
+            .find_matches(vec![
+                LocalBlockHash(11),
+                LocalBlockHash(12),
+                LocalBlockHash(13),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(departed.scores.get(&predicted).copied(), Some(1));
+
+        indexer.declare_recurrent_layout(predicted);
+        assert!(layouts.is_active());
+        indexer.remove_worker(predicted.worker_id).await;
+        assert!(!layouts.is_active());
+    }
+
+    /// A local indexer keeps a departed rank's layout: the rank's reset
+    /// clears its checkpoints, and only a removal, which the standalone
+    /// indexer service issues, unlists it.
+    #[tokio::test]
+    async fn retiring_a_recurrent_layout_leaves_a_local_indexer_s_table_alone() {
+        let indexer = create_indexer(4, 1);
+        let worker = WorkerWithDpRank::new(7, 0);
+        indexer.declare_recurrent_layout(worker);
+        flush(&indexer).await;
+        let Indexer::Single { lower_tier, .. } = &indexer else {
+            unreachable!("one event thread builds a single indexer");
+        };
+        assert!(lower_tier.group_residency().is_hybrid(worker));
+        indexer.retire_recurrent_layout(worker);
+        flush(&indexer).await;
+        assert!(lower_tier.group_residency().is_hybrid(worker));
+    }
+
+    /// The lower-tier indexers of a local indexer, which hold its checkpoint
+    /// lanes.
+    fn local_lower_tier(indexer: &Indexer) -> &LowerTierIndexers {
+        match indexer {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier
+            }
+            Indexer::Remote { .. } | Indexer::None => unreachable!("a local indexer"),
+        }
+    }
+
+    /// A recurrent checkpoint store of `worker` that names `hashes`. With no
+    /// hash, it is how a publisher announces a hybrid rank.
+    fn checkpoint_store(worker: WorkerWithDpRank, hashes: &[u64]) -> RouterEvent {
+        use crate::prelude::{
+            KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, KvCacheStoredBlockData,
+        };
+
+        let blocks = hashes
+            .iter()
+            .map(|&hash| KvCacheStoredBlockData {
+                block_hash: ExternalSequenceBlockHash(hash),
+                tokens_hash: LocalBlockHash(0),
+                mm_extra_info: None,
+            })
+            .collect();
+        RouterEvent::with_storage_tier(
+            worker.worker_id,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks,
+                }),
+                dp_rank: worker.dp_rank,
+            },
+            StorageTier::Device,
+        )
+        .with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        })
+    }
+
+    /// Whether the checkpoint table holds `hash` for `worker` on the device.
+    fn has_checkpoint(indexer: &Indexer, worker: WorkerWithDpRank, hash: u64) -> bool {
+        let table = local_lower_tier(indexer).group_residency();
+        let mut held = false;
+        table
+            .device_records()
+            .visit(ExternalSequenceBlockHash(hash), u64::MAX, |workers| {
+                held = workers.contains(&worker)
+            });
+        held
+    }
+
+    /// Waits for the attention primary alone: the checkpoint lanes may be
+    /// stopped.
+    async fn flush_attention(indexer: &Indexer) {
+        match indexer {
+            Indexer::Single { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            Indexer::Concurrent { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            Indexer::Remote { .. } | Indexer::None => unreachable!("a local indexer"),
+        }
+    }
+
+    /// A removal unlists a hybrid rank after its attention blocks are gone.
+    /// A lookup reads a rank the table does not list as a dense worker, so a
+    /// rank that was unlisted first would be credited with the attention
+    /// prefix it still had.
+    #[tokio::test]
+    async fn a_removed_hybrid_rank_stays_listed_until_its_attention_blocks_are_gone() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        enum Removal {
+            Rank,
+            Worker,
+            AwaitedRank,
+        }
+        let worker = WorkerWithDpRank::new(1, 0);
+        for (threads, method) in [
+            (1, Removal::Rank),
+            (1, Removal::Worker),
+            (1, Removal::AwaitedRank),
+            (4, Removal::Rank),
+            (4, Removal::Worker),
+            (4, Removal::AwaitedRank),
+        ] {
+            let indexer = create_indexer(16, threads);
+            let lower_tier = local_lower_tier(&indexer);
+            let counts = indexer.track_resident_blocks().unwrap();
+            indexer.declare_recurrent_layout(worker);
+            indexer
+                .apply_event(make_store_event_with_dp_rank(1, &[1, 2, 3], 0))
+                .await;
+            flush(&indexer).await;
+            assert_eq!(counts.load().get(worker), Some(3));
+            assert!(lower_tier.group_residency().is_hybrid(worker));
+
+            // The checkpoint lane is stopped, so the removal cannot unlist
+            // the rank yet. The attention blocks go all the same.
+            let held = lower_tier
+                .checkpoint_lanes()
+                .hold(ResidencyOwner::worker(worker));
+            let removal = tokio::spawn({
+                let indexer = indexer.clone();
+                async move {
+                    match method {
+                        Removal::Worker => indexer.remove_worker(worker.worker_id).await,
+                        Removal::Rank => {
+                            indexer
+                                .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                                .await;
+                        }
+                        Removal::AwaitedRank => {
+                            indexer
+                                .remove_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            });
+            wait_until(|| counts.load().get(worker).is_none()).await;
+            assert!(lower_tier.group_residency().is_hybrid(worker));
+            assert!(!removal.is_finished());
+
+            drop(held);
+            removal.await.unwrap();
+            assert!(!lower_tier.group_residency().is_hybrid(worker));
+        }
+    }
+
+    /// A single-threaded primary only queues a removal. With a hybrid rank
+    /// listed, the removal waits until the primary has applied it and
+    /// unlists the rank after that. A fleet with no hybrid rank has nothing
+    /// to unlist: its removal is queued and returns.
+    ///
+    /// The clock is paused, so a sleep or a timeout ends as soon as every
+    /// task of the test is parked, and takes no time.
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_waits_for_a_queue_only_primary_only_when_a_rank_is_hybrid() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        for hybrid in [true, false] {
+            for whole_worker in [false, true] {
+                // The primary's thread applies nothing until it is released.
+                let (primary, release) = KvIndexer::new_parked(
+                    CancellationToken::new(),
+                    16,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    None,
+                );
+                let indexer = Indexer::Single {
+                    primary,
+                    lower_tier: LowerTierIndexers::new(1, 16),
+                    approx: None,
+                    primary_records_routing_decisions: false,
+                    session_updates: None,
+                };
+                let lower_tier = local_lower_tier(&indexer);
+                if hybrid {
+                    indexer.declare_recurrent_layout(worker);
+                    lower_tier.checkpoint_lanes().flush().await.unwrap();
+                }
+                let removal = tokio::spawn({
+                    let indexer = indexer.clone();
+                    async move {
+                        if whole_worker {
+                            indexer.remove_worker(worker.worker_id).await;
+                        } else {
+                            indexer
+                                .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                                .await;
+                        }
+                    }
+                });
+
+                if hybrid {
+                    // The removal has queued what it can. The checkpoint
+                    // lanes are free and have applied what they were
+                    // handed, and the rank is still listed: the removal
+                    // waits for the primary.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    lower_tier.checkpoint_lanes().flush().await.unwrap();
+                    assert!(lower_tier.group_residency().is_hybrid(worker));
+                    assert!(!removal.is_finished(), "{whole_worker}");
+                    release.send(()).unwrap();
+                    removal.await.unwrap();
+                    assert!(!lower_tier.group_residency().is_hybrid(worker));
+                } else {
+                    // Nothing parks this removal: a wait would end the
+                    // timeout at once.
+                    let done = tokio::time::timeout(Duration::from_secs(5), removal).await;
+                    done.unwrap().unwrap();
+                    drop(release);
+                }
+            }
+        }
+    }
+
+    /// A publisher announces a hybrid rank with a tagged store, then sends
+    /// its attention stores. The task that delivers them hands over no
+    /// attention store until the checkpoint lane has listed the rank: a
+    /// lookup reads an unlisted rank as a dense worker and would credit
+    /// those blocks in full. Each way an event reaches the indexer waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_hybrid_rank_is_listed_before_its_attention_blocks_are_indexed() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Ingest {
+            Apply,
+            Routed,
+            Try,
+        }
+
+        async fn deliver(indexer: &Indexer, ingest: Ingest, event: RouterEvent) {
+            match ingest {
+                Ingest::Apply => indexer.apply_event(event).await,
+                Ingest::Routed => indexer.apply_event_routed(event).await.unwrap(),
+                Ingest::Try => indexer.try_apply_event(event).await.unwrap(),
+            }
+        }
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        for threads in [1, 4] {
+            for ingest in [Ingest::Apply, Ingest::Routed, Ingest::Try] {
+                let indexer = create_indexer(16, threads);
+                let lower_tier = local_lower_tier(&indexer);
+                let counts = indexer.track_resident_blocks().unwrap();
+                let held = lower_tier
+                    .checkpoint_lanes()
+                    .hold(ResidencyOwner::worker(worker));
+                let delivery = tokio::spawn({
+                    let indexer = indexer.clone();
+                    async move {
+                        // A tagged store that names no checkpoint.
+                        let announcement = checkpoint_store(worker, &[]);
+                        deliver(&indexer, ingest, announcement).await;
+                        let attention = make_store_event_with_dp_rank(1, &[1, 2, 3], 0);
+                        deliver(&indexer, ingest, attention).await;
+                    }
+                });
+
+                // The checkpoint lane is stopped. The clock is paused, so
+                // the sleep ends once the delivery is parked, with all it
+                // could hand over queued. The attention index drains, and
+                // holds nothing of the rank: the announcement is still
+                // waiting.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                flush_attention(&indexer).await;
+                assert_eq!(counts.load().get(worker), None, "{threads} {ingest:?}");
+                assert!(!lower_tier.group_residency().is_hybrid(worker));
+                assert!(!delivery.is_finished());
+
+                drop(held);
+                delivery.await.unwrap();
+                flush(&indexer).await;
+                assert!(lower_tier.group_residency().is_hybrid(worker));
+                assert_eq!(counts.load().get(worker), Some(3), "{threads} {ingest:?}");
+            }
+        }
+    }
+
+    /// Recovery replays a rank's dump and then takes the dump's cursor, so
+    /// the replay returns with the dump's recurrent checkpoints applied. It
+    /// applies them first, though the dump lists the attention blocks first:
+    /// it hands over no attention block until the checkpoint lane has
+    /// applied them, whether the table lists the rank or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_dump_s_checkpoints_are_applied_when_the_replay_returns() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let source = create_indexer(16, 1);
+        source
+            .apply_event(make_store_event_with_dp_rank(1, &[1, 2, 3], 0))
+            .await;
+        source.apply_event(checkpoint_store(worker, &[77])).await;
+        flush(&source).await;
+        let dump = source.dump_events().await.unwrap();
+
+        for (threads, listed) in [(1, true), (1, false), (4, true), (4, false)] {
+            let target = create_indexer(16, threads);
+            let lower_tier = local_lower_tier(&target);
+            let counts = target.track_resident_blocks().unwrap();
+            if listed {
+                target.declare_recurrent_layout(worker);
+                flush(&target).await;
+            }
+            let held = lower_tier
+                .checkpoint_lanes()
+                .hold(ResidencyOwner::worker(worker));
+            let replay = tokio::spawn({
+                let target = target.clone();
+                let dump = dump.clone();
+                async move { target.replay_dump(dump).await }
+            });
+
+            // The checkpoint lane is stopped. The clock is paused, so the
+            // sleep ends once the replay is parked.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flush_attention(&target).await;
+            assert_eq!(counts.load().get(worker), None, "{threads} {listed}");
+            assert!(!replay.is_finished(), "{threads} {listed}");
+            assert!(!has_checkpoint(&target, worker, 77));
+
+            drop(held);
+            replay.await.unwrap().unwrap();
+            // No flush: the checkpoint is there when the replay returns.
+            assert!(has_checkpoint(&target, worker, 77), "{threads} {listed}");
+            flush(&target).await;
+            assert_eq!(counts.load().get(worker), Some(3), "{threads} {listed}");
+        }
+    }
+
+    /// A peer's dump lists a whole fleet. The replay queues every rank's
+    /// checkpoint stores and waits once, so the checkpoint lane lists the
+    /// ranks with one registry snapshot. Admitted one by one, the store
+    /// that lists a rank is waited for, and each rank gets a snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_fleet_dump_lists_its_ranks_with_one_snapshot() {
+        use crate::prelude::ResidencyOwner;
+        use crate::testing::make_store_event_with_dp_rank;
+
+        let workers: Vec<WorkerWithDpRank> =
+            (1..=8).map(|id| WorkerWithDpRank::new(id, 0)).collect();
+        let source = create_indexer(16, 1);
+        for &worker in &workers {
+            let id = worker.worker_id;
+            source
+                .apply_event(make_store_event_with_dp_rank(id, &[1, 2, 3], 0))
+                .await;
+            let checkpoint = checkpoint_store(worker, &[70 + id]);
+            source.apply_event(checkpoint).await;
+        }
+        flush(&source).await;
+        let dump = source.dump_events().await.unwrap();
+
+        // One event thread, so one checkpoint lane. It is stopped, and
+        // finds every store of the dump queued when it starts again.
+        let target = create_indexer(16, 1);
+        let lower_tier = local_lower_tier(&target);
+        let table = lower_tier.group_residency();
+        let counts = target.track_resident_blocks().unwrap();
+        let held = lower_tier
+            .checkpoint_lanes()
+            .hold(ResidencyOwner::worker(workers[0]));
+        let replay = tokio::spawn({
+            let target = target.clone();
+            async move { target.replay_dump(dump).await }
+        });
+        // The clock is paused, so the sleep ends once the replay is parked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!replay.is_finished());
+        assert!(!table.is_active());
+
+        drop(held);
+        replay.await.unwrap().unwrap();
+        for &worker in &workers {
+            assert!(table.is_hybrid(worker), "{worker:?}");
+            assert!(has_checkpoint(&target, worker, 70 + worker.worker_id));
+        }
+        // One publish: the snapshot before the current one lists no rank.
+        assert_eq!(table.replaced_snapshot_workers(), Some(0));
+        flush(&target).await;
+        for &worker in &workers {
+            assert_eq!(counts.load().get(worker), Some(3), "{worker:?}");
+        }
+    }
+
+    /// Events that are not in a dump's order are replayed in the order they
+    /// have: a recurrent checkpoint event or a clear that comes before an
+    /// attention event is applied before it.
+    #[tokio::test]
+    async fn a_replay_keeps_the_order_of_events_that_are_not_in_a_dump_s() {
+        use crate::prelude::KvCacheRemoveData;
+        use crate::testing::{make_clear_event_with_dp_rank, make_store_event_with_dp_rank};
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let attention = || make_store_event_with_dp_rank(1, &[1, 2, 3], 0);
+        let removal = |hash: u64| {
+            let mut event = checkpoint_store(worker, &[]);
+            event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+                block_hashes: vec![ExternalSequenceBlockHash(hash)],
+            });
+            event
+        };
+
+        // A store, then its removal at the end: moved ahead of the store,
+        // the removal would find nothing and the checkpoint would stay.
+        let target = create_indexer(16, 1);
+        let events = vec![checkpoint_store(worker, &[77]), attention(), removal(77)];
+        target.replay_dump(events).await.unwrap();
+        assert!(!has_checkpoint(&target, worker, 77));
+
+        // A clear resets both kinds: moved ahead of it, the store at the
+        // end would be cleared.
+        let target = create_indexer(16, 1);
+        let counts = target.track_resident_blocks().unwrap();
+        let events = vec![
+            attention(),
+            make_clear_event_with_dp_rank(1, 0),
+            checkpoint_store(worker, &[78]),
+        ];
+        target.replay_dump(events).await.unwrap();
+        assert!(has_checkpoint(&target, worker, 78));
+        flush(&target).await;
+        assert_eq!(counts.load().get(worker), Some(0));
+    }
+
+    /// A checkpoint lane that ends with a store of the dump queued fails the
+    /// replay, so recovery does not take the dump's cursor.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_dump_fails_when_its_checkpoint_lane_ends() {
+        use crate::prelude::ResidencyOwner;
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let target = create_indexer(16, 1);
+        target.declare_recurrent_layout(worker);
+        flush(&target).await;
+        let held = local_lower_tier(&target)
+            .checkpoint_lanes()
+            .hold(ResidencyOwner::worker(worker));
+        let replay = tokio::spawn({
+            let target = target.clone();
+            let dump = vec![checkpoint_store(worker, &[77])];
+            async move { target.replay_dump(dump).await }
+        });
+        // The store is queued behind the stopped lane, and the replay waits
+        // for it. The clock is paused, so the sleep ends once it is parked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!replay.is_finished());
+
+        held.send(()).unwrap();
+        assert!(replay.await.unwrap().is_err());
+        assert!(!has_checkpoint(&target, worker, 77));
     }
 
     #[test]
@@ -1986,6 +3196,7 @@ pub fn create_indexer_with_policy(
         }
     };
     let primary_records_routing_decisions = retention.is_some();
+    let lower_tier = LowerTierIndexers::new(num_threads.max(1), block_size);
     if num_threads > 1 {
         Indexer::Concurrent {
             primary: Arc::new(
@@ -1997,7 +3208,7 @@ pub fn create_indexer_with_policy(
                     retention,
                 ),
             ),
-            lower_tier: LowerTierIndexers::new(num_threads, block_size),
+            lower_tier,
             approx,
             primary_records_routing_decisions,
             session_updates: None,
@@ -2010,7 +3221,7 @@ pub fn create_indexer_with_policy(
                 metrics,
                 retention,
             ),
-            lower_tier: LowerTierIndexers::new(1, block_size),
+            lower_tier,
             approx,
             primary_records_routing_decisions,
             session_updates: None,

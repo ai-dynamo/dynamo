@@ -531,6 +531,9 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
+    /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
+    pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
         /// Master switch. Truthy values persist locally produced FPM events.
@@ -774,6 +777,11 @@ pub mod router {
 
     /// Stale active-request cleanup guard in seconds; this is not a request timeout.
     pub const DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: &str = "DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS";
+
+    /// Opt-in rollout flag to route active-sequence replica sync through the v2
+    /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
+    /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
+    pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
 }
 
 /// Request plane transport environment variables
@@ -1122,6 +1130,7 @@ mod tests {
             llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY,
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
+            llm::DYN_FPM_PUBLISH_MODE,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,
@@ -1203,6 +1212,7 @@ mod tests {
             router::DYN_ROUTER_QUEUE_POLICY,
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
+            router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,

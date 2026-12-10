@@ -345,7 +345,7 @@ jobs:
     # than the tree that actually publishes. This replays both jobs against
     # docs-website and runs fern check on the composed result.
     - name: Fetch docs-website
-      run: git fetch --no-tags --depth=1 origin docs-website:refs/remotes/origin/docs-website
+      run: git fetch --no-tags --depth=1 origin +docs-website:refs/remotes/origin/docs-website
     - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
       with:
         node-version: '22'
@@ -441,13 +441,20 @@ jobs:
       with:
         component: global-discovery-mcs
         platform: linux/amd64
-    - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
       with:
         go-version-file: deploy/global-discovery-mcs/go.mod
         cache-dependency-path: deploy/global-discovery-mcs/go.sum
     - name: Check the generated API code
       working-directory: deploy/global-discovery-mcs
       run: make proto-check
+    - name: Run DynamoDB integration tests
+      # testcontainers skips these tests when Docker is unreachable, so check
+      # the daemon first to fail instead of passing with nothing run.
+      working-directory: deploy/global-discovery-mcs
+      run: |
+        docker version
+        make test-integration
 
   rust-tests:
     needs: changed-files

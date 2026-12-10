@@ -217,6 +217,7 @@ def _load_processor_module(
         create_parsers=lambda *_args, **_kwargs: (None, None),
         detect_force_reasoning_from_template=lambda *_args, **_kwargs: False,
         preprocess_chat_request=lambda *_args, **_kwargs: None,
+        resolve_responses_template=lambda *_args, **_kwargs: None,
         resolve_skip_special_tokens=lambda *_args, **_kwargs: True,
     )
     _install_module(
