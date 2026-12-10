@@ -807,9 +807,12 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
         loop {
             match open_policy_session(&manager, frames.clone()).await {
                 Some(Ok(session)) => break session,
-                // The router's own error for "not yet" has no type to match.
-                Some(Err(error)) => assert!(
-                    error.to_string().contains("No workers available"),
+                // Until the policy's instance reaches the router, it has no worker to pick.
+                Some(Err(error)) => assert_eq!(
+                    error
+                        .downcast_ref::<DynamoError>()
+                        .map(DynamoError::error_type),
+                    Some(ErrorType::Unavailable),
                     "{error}"
                 ),
                 None => {}
