@@ -8,14 +8,16 @@ hide-toc: true
 
 import { ExampleSelector } from "@/components/ExampleSelector";
 
-These manifests reproduce the [GPU sharing benchmark](../../use-cases/gpu-sharing/benchmark-gpu-fractions.mdx)
-on one node with eight A100 40GB GPUs.
+The baseline, KAI + HAMi, and KAI + GPU fractions manifests reproduce the
+[GPU sharing benchmark](../../use-cases/gpu-sharing/benchmark-gpu-fractions.mdx) on one node with
+eight A100 40GB GPUs.
 
 <ExampleSelector
   variants={[
     {"id": "kubernetes-vllm-baseline-dgds-8x-yaml", "target": "kubernetes:vllm", "label": "baseline/dgds-8x.yaml", "description": "Eight models, one dedicated GPU each"},
     {"id": "kubernetes-vllm-kai-hami-dgds-16x-yaml", "target": "kubernetes:vllm", "label": "kai-hami/dgds-16x.yaml", "description": "Sixteen models, two per GPU with HAMi memory caps"},
-    {"id": "kubernetes-vllm-kai-gpu-fractions-dgds-16x-yaml", "target": "kubernetes:vllm", "label": "kai-gpu-fractions/dgds-16x.yaml", "description": "Sixteen models, two per GPU with memory and compute caps"}
+    {"id": "kubernetes-vllm-kai-gpu-fractions-dgds-16x-yaml", "target": "kubernetes:vllm", "label": "kai-gpu-fractions/dgds-16x.yaml", "description": "Sixteen models, two per GPU with memory and compute caps"},
+    {"id": "kubernetes-vllm-one-frontend-many-models-dgd-2-models-yaml", "target": "kubernetes:vllm", "label": "one-frontend-many-models/dgd-2-models.yaml", "description": "Two models on one GPU behind one frontend (experimental)"}
   ]}
 >
 
@@ -46,6 +48,20 @@ on one node with eight A100 40GB GPUs.
 [Source: `dgds-16x.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/kai-gpu-fractions/dgds-16x.yaml)
 
 <Code src="../../../../../examples/gpu-sharing/kai-gpu-fractions/dgds-16x.yaml" title="dgds-16x.yaml" language="yaml" maxLines={0} />
+
+</div>
+
+<div className="dynamo-example-variant" data-example-variant="kubernetes-vllm-one-frontend-many-models-dgd-2-models-yaml">
+
+**Prerequisites:** [Serve Many Models Behind One Frontend](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/docs/deploy-one-frontend-many-models.md)
+
+**Experimental.** Tested with two models on one A100 80GB GPU, with Dynamo platform and runtime
+1.7.1 and the KAI-Scheduler and GPU fractioning forks. How the frontend finds the workers of its DGD
+was observed, not taken from a documented contract, and may change in a later release.
+
+[Source: `dgd-2-models.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/one-frontend-many-models/dgd-2-models.yaml)
+
+<Code src="../../../../../examples/gpu-sharing/one-frontend-many-models/dgd-2-models.yaml" title="dgd-2-models.yaml" language="yaml" maxLines={0} />
 
 </div>
 
