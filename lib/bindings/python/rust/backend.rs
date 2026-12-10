@@ -843,7 +843,7 @@ impl PyEngineCore {
                 .build()
         })??;
 
-        Ok((stream, request_state_guard))
+        Ok((forward_python_stream(stream), request_state_guard))
     }
 }
 
@@ -1708,6 +1708,33 @@ where
         return Ok(None);
     }
     Ok(Some(attr.extract::<T>().map_err(Into::into)?))
+}
+
+/// Pulls `items` on its own task, one item ahead of the consumer, until the
+/// generator ends or the receiver is dropped, as
+/// `pyo3_async_runtimes::tokio::into_stream_with_locals_v1` does. The generator
+/// keeps running while nobody polls the stream: `EngineAdapter` holds a
+/// cancelled stream unpolled while `abort()` runs, and a handler may only
+/// finish its cleanup on the pull after its last chunk.
+fn forward_python_stream(
+    mut items: crate::engine::PyItemStream,
+) -> BoxStream<'static, PyResult<Py<PyAny>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let unsent = loop {
+            let Some(item) = items.next().await else {
+                break None;
+            };
+            if let Err(tokio::sync::mpsc::error::SendError(item)) = tx.send(item).await {
+                break Some(item);
+            }
+        };
+        // Released without the GIL, pyo3 defers the generator's decref to the
+        // next GIL acquisition, so a dropped generator would not be closed
+        // (and its `finally` would not run) until the next request.
+        tokio::task::spawn_blocking(move || Python::attach(|_| drop((items, unsent))));
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
 /// [`py_err_to_dynamo`] on a blocking thread, for errors that end a request

@@ -462,3 +462,120 @@ async def test_failing_streams_do_not_stall_runtime_workers(
                 await _cancel(server)
             if runtime is not None:
                 runtime.shutdown()
+
+
+DROPPED_STREAMS = 8
+DROPPED_ENDPOINT = "gil_drop_test.backend.generate"
+TOKENS_READ = 10
+FINALIZE_TIMEOUT_S = 3.0
+
+# Reads TOKENS_READ tokens from each of DROPPED_STREAMS streams, from a process with a GIL of
+# its own, then drops them all and prints how many tokens each stream read.
+DROPPING_CLIENT_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, json, sys
+    from dynamo.runtime import DistributedRuntime
+
+    endpoint, streams, read = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+
+    async def stream(client):
+        n = 0
+        async for _ in await client.generate({"token_ids": [1, 2, 3]}):
+            n += 1
+            if n == read:
+                break
+        return n
+
+    async def main():
+        runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
+        client = await runtime.endpoint(endpoint).client()
+        await asyncio.wait_for(client.wait_for_instances(), timeout=30)
+        reads = await asyncio.wait_for(
+            asyncio.gather(*(stream(client) for _ in range(streams))), timeout=60)
+        print(json.dumps(reads), flush=True)
+        runtime.shutdown()
+
+    asyncio.run(main())
+    """
+)
+
+
+class EndlessEngine(LLMEngine):
+    """Yields a token every 5 ms until its generator is closed, and counts the closes."""
+
+    def __init__(self) -> None:
+        self.finalized = 0
+
+    @classmethod
+    async def from_args(cls, argv=None):
+        raise NotImplementedError
+
+    async def start(self, worker_id: int) -> EngineConfig:
+        return EngineConfig(model="gil_drop_test_model")
+
+    async def generate(self, request, context):
+        try:
+            while True:
+                await asyncio.sleep(0.005)
+                yield {"token_ids": [1]}
+        finally:
+            self.finalized += 1
+
+    async def cleanup(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.forked
+@pytest.mark.timeout(90)
+async def test_dropped_worker_streams_close_their_generators(tmp_path, monkeypatch):
+    """A Worker stream the client drops still closes its generator while the worker is idle.
+
+    The generator must be released under the GIL; released without it, pyo3 defers the release
+    to the next time Rust takes the GIL, and the handler's `finally` waits for the next request.
+    """
+    monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
+    monkeypatch.delenv("DYN_SYSTEM_PORT", raising=False)
+    loop = asyncio.get_running_loop()
+    engine = EndlessEngine()
+    server = client = None
+    try:
+        namespace, component, endpoint = DROPPED_ENDPOINT.split(".")
+        config = backend.WorkerConfig(
+            namespace,
+            component,
+            endpoint,
+            model_input=ModelInput.Tokens,
+            enable_local_indexer=False,
+            enable_kv_routing=False,
+            runtime=backend.RuntimeConfig("file", "tcp", "zmq"),
+        )
+        server = asyncio.ensure_future(backend.Worker(engine, config, loop).run())
+
+        client = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            DROPPING_CLIENT_SCRIPT,
+            DROPPED_ENDPOINT,
+            str(DROPPED_STREAMS),
+            str(TOKENS_READ),
+            stdout=subprocess.PIPE,
+        )
+        assert client.stdout is not None
+        line = await asyncio.wait_for(client.stdout.readline(), timeout=80)
+        assert line, f"the client exited without a report: {await client.wait()}"
+        assert json.loads(line) == [TOKENS_READ] * DROPPED_STREAMS
+
+        # Nothing else runs on the worker while the generators close.
+        deadline = time.monotonic() + FINALIZE_TIMEOUT_S
+        while engine.finalized < DROPPED_STREAMS and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert engine.finalized == DROPPED_STREAMS, (
+            f"{engine.finalized} of {DROPPED_STREAMS} dropped streams closed their "
+            f"generators within {FINALIZE_TIMEOUT_S}s"
+        )
+    finally:
+        if client is not None:
+            await _kill(client)
+        if server is not None:
+            await _cancel(server)
