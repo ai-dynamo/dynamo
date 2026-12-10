@@ -26,6 +26,13 @@ import importlib.metadata
 from dynamo.common.multimodal.nvdec_decoder import HW_ROUTED_CODECS, nvdec_available
 from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS, installer_covers
 
+try:
+    from soundfile import LibsndfileError
+except (ImportError, OSError):
+    SOUNDFILE_ERRORS: tuple[type[Exception], ...] = ()
+else:
+    SOUNDFILE_ERRORS = (LibsndfileError,)
+
 INSTALLER_CMD = "python -m dynamo.common.utils.install_media_decoders"
 
 

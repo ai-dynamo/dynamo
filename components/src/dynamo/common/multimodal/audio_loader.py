@@ -23,7 +23,9 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
+    INVALID_AUDIO_MESSAGE,
     MEDIA_SIGNATURE_BYTES,
+    SOUNDFILE_ERRORS,
     MissingMediaDecoderError,
     audio_decoder_missing,
     raise_if_not_media,
@@ -152,6 +154,8 @@ class AudioLoader:
             )
             try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
+            except SOUNDFILE_ERRORS as exc:
+                raise ValueError(INVALID_AUDIO_MESSAGE) from exc
             except ImportError as exc:
                 # No decoder: a client error only if the bytes are not media;
                 # load_audio turns other ImportErrors into MissingMediaDecoderError.
@@ -163,6 +167,10 @@ class AudioLoader:
             return await connector.load_from_url_async(
                 normalized_url, media_io, fetch_timeout=self._http_timeout
             )
+        except SOUNDFILE_ERRORS as exc:
+            if normalized_url[:5].lower() == "data:":
+                raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+            raise
         except ImportError as exc:
             # Local files are operator-controlled and keep the server error.
             if normalized_url[:5].lower() == "data:":

@@ -4,6 +4,7 @@
 """Unit tests for DynamoMediaConnector and its ImageLoader integration."""
 
 import base64
+import sys
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,11 +14,14 @@ from PIL import Image
 import dynamo.common.multimodal.media_connector as media_connector_module
 from dynamo.common.http import HttpStatusError
 from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
+from dynamo.common.multimodal.audio_loader import AudioLoader
 from dynamo.common.multimodal.image_loader import ImageLoader
 
 try:
+    import vllm.multimodal.media.audio as vllm_audio_module
     from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
+    from vllm.utils.import_utils import PlaceholderModule
 except ImportError:  # vLLM is optional here; the vllm-marked tests skip without it
     AudioMediaIO = None  # type: ignore[assignment,misc]
     ImageMediaIO = None  # type: ignore[assignment,misc]
@@ -284,6 +288,71 @@ async def test_connector_missing_audio_decoder_splits_on_signature(
         assert exc_info.value.__cause__ is missing
     else:
         assert exc_info.value is missing
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize("loader_kind", ["frontend", "worker"])
+@pytest.mark.parametrize(
+    "content, audio_backend",
+    [
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,
+            None,
+            id="ticket-bytes-without-pyav",
+        ),
+        pytest.param(
+            b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00" + b"\x00" * 16,
+            "soundfile",
+            id="corrupt-wav-chunk",
+        ),
+    ],
+)
+async def test_real_audio_decoder_rejects_invalid_content(
+    scheme, loader_kind, content, audio_backend, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setitem(sys.modules, "av", None)
+    monkeypatch.setattr(vllm_audio_module, "av", PlaceholderModule("av"))
+    monkeypatch.setattr(vllm_audio_module, "AudioDecoder", None)
+    media_io = AudioMediaIO(audio_backend=audio_backend)
+    if audio_backend == "soundfile":
+        with pytest.raises(vllm_audio_module.soundfile.LibsndfileError):
+            media_io.load_bytes(content)
+
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    if loader_kind == "frontend":
+        loader = connector_class()
+    else:
+        loader = AudioLoader()
+        monkeypatch.setattr(loader, "_create_vllm_audio_io", lambda: media_io)
+        monkeypatch.setattr(
+            "dynamo.common.multimodal.audio_loader.validate_media_url",
+            AsyncMock(side_effect=lambda url, policy: url),
+        )
+        monkeypatch.setattr(
+            "dynamo.common.multimodal.audio_loader.fetch_bytes",
+            AsyncMock(return_value=content),
+        )
+
+    url = (
+        "data:audio/wav;base64," + base64.b64encode(content).decode()
+        if scheme == "data"
+        else "https://example.com/corrupt.wav"
+    )
+    with pytest.raises(ValueError, match="Invalid or unsupported audio file"):
+        if loader_kind == "frontend":
+            await loader.load_from_url_async(url, media_io)
+        else:
+            await loader._load_audio_with_vllm(url)
 
 
 @pytest.mark.vllm
