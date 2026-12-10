@@ -377,6 +377,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the internal `nvext.frontend_accepts_audio_chunks` signal for `/v1/audio/speech`.** The frontend no longer sends it, and vLLM-Omni speech workers ignore it. A worker now streams audio chunks for every base64 `pcm` or `wav` request at speed 1.0, whichever frontend sent it. URL delivery, other formats, a speed other than 1.0, and Audex still return one complete response. A frontend older than v1.4 behind a current worker may decode only the first chunk. A client that still sends the key gets it ignored, where a non-boolean value used to return a 400.
+
+  > **Migrate:** Upgrade frontends before workers, or keep frontends within two releases of the workers. Frontends from v1.4 through v1.8 concatenate the chunks and keep working with a current worker.
+
 <a id="v171"></a>
 
 ## v1.7.1 - Dec 3, 2026

@@ -7178,15 +7178,6 @@ async fn handler_audio_speech(
         )
         && request.speed == 1.0;
     let request_id = get_or_create_request_id(&headers);
-    if streams_audio_chunks {
-        // Advertise that this frontend can concatenate incremental worker
-        // responses. Older frontends omit the signal, so new workers aggregate.
-        // TODO(v1.7): Remove when v1.4 falls outside the N-2 window.
-        request
-            .nvext
-            .get_or_insert_default()
-            .frontend_accepts_audio_chunks = Some(true);
-    }
     request.nest_passthrough();
     let mut request = context_from_headers(request, request_id, &headers)?;
 

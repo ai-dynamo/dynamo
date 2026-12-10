@@ -48,13 +48,6 @@
             },
             "description": "Annotations for SSE stream events"
           },
-          "frontend_accepts_audio_chunks": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Internal frontend-to-worker compatibility signal.\n\nNew frontends set this before forwarding `/v1/audio/speech`. When absent\nor false, workers must return one aggregated response so older frontends\ndo not decode only the first chunk during rolling upgrades.\n\nTODO(v1.7): Remove after v1.4 leaves the N-2 compatibility window."
-          },
           "cfg_scale": {
             "type": [
               "number",

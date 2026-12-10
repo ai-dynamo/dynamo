@@ -295,26 +295,15 @@ class AudioGenerationHandler:
         """Whether the worker may emit audio chunks instead of one waveform.
 
         URL delivery, whole-file encoders, and speed adjustment require the
-        complete waveform before the worker can emit a response. A missing or
-        false capability identifies a legacy frontend that also needs one
-        aggregated item. TODO(v1.7): Remove this compatibility check after
-        v1.4 leaves the N-2 window.
+        complete waveform before the worker can emit a response.
         """
-        frontend_accepts_audio_chunks = bool(
-            req.nvext and req.nvext.frontend_accepts_audio_chunks
-        )
         returns_audio_bytes = req.data_source != "url"
         supports_chunk_encoding = (req.response_format or "wav").lower() in {
             "pcm",
             "wav",
         }
         uses_default_speed = req.speed == 1.0
-        return (
-            frontend_accepts_audio_chunks
-            and returns_audio_bytes
-            and supports_chunk_encoding
-            and uses_default_speed
-        )
+        return returns_audio_bytes and supports_chunk_encoding and uses_default_speed
 
     # -- Qwen3-TTS-specific helpers -------------------------------------------
 
