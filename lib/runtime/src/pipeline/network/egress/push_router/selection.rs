@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{PushRouter, RouterMode, occupancy::OccupancyPermit};
+use super::{PushRouter, RouterMode};
 use crate::{
     component::RoutingInstances,
     engine::Data,
     error::{DynamoError, ErrorType},
     pipeline::error::PipelineError,
     protocols::maybe_error::MaybeError,
-    routing_policy::{InstanceSelector, RoutingOccupancyState},
+    routing_policy::{InstanceSelector, OccupancyReservation, RoutingOccupancyState},
 };
 
 /// One instance picked by an [`InstanceSelector`], booked when the selector reads load.
@@ -20,7 +20,7 @@ pub(super) struct SelectedInstance {
     pub(super) instance_id: u64,
     pub(super) candidate_count: usize,
     pub(super) load: Option<u64>,
-    pub(super) permit: Option<OccupancyPermit>,
+    pub(super) reservation: Option<OccupancyReservation>,
 }
 
 impl<T, U> PushRouter<T, U>
@@ -85,7 +85,7 @@ where
                 instance_id,
                 candidate_count: candidates.len(),
                 load: None,
-                permit: None,
+                reservation: None,
             });
         }
         let state = self.occupancy_state()?;
@@ -98,9 +98,7 @@ where
             instance_id: selection.worker_id(),
             candidate_count: selection.candidate_count(),
             load: Some(selection.load()),
-            permit: Some(OccupancyPermit::from_reservation(
-                selection.into_reservation(),
-            )),
+            reservation: Some(selection.into_reservation()),
         })
     }
 
@@ -162,7 +160,7 @@ where
     /// Select the next worker according to the routing mode.
     /// Increments round-robin counter if applicable.
     /// Returns None for modes that require request lifecycle tracking or explicit routing hints.
-    pub fn select_next_worker(&self) -> Option<u64> {
+    pub(super) fn select_next_worker(&self) -> Option<u64> {
         match self.router_mode {
             RouterMode::KV => {
                 panic!(
@@ -228,40 +226,6 @@ where
             .as_deref()
             .map(|state| state.load(worker_id))
             .unwrap_or(0)
-    }
-
-    pub(super) async fn select_exact_target(
-        &self,
-        request: &T,
-        pinned_worker: Option<u64>,
-    ) -> anyhow::Result<(u64, Option<OccupancyPermit>)> {
-        if let Some(instance_id) = pinned_worker {
-            let routing_instances = self.client.routing_instances();
-            if !routing_instances.routable_ids().contains(&instance_id) {
-                return Err(anyhow::anyhow!(
-                    "instance_id={instance_id} not found for endpoint {}",
-                    self.client.endpoint.id()
-                ));
-            }
-            let permit = self
-                .occupancy_state
-                .clone()
-                .map(|state| OccupancyPermit::acquire(state, instance_id));
-            return Ok((instance_id, permit));
-        }
-
-        match self.router_mode {
-            RouterMode::DeviceAwareWeighted => self.select_device_aware_exact(request),
-            RouterMode::Direct => Err(anyhow::anyhow!(
-                "Worker ID required for exact dispatch in Direct routing mode"
-            )),
-            RouterMode::KV => Err(anyhow::anyhow!(
-                "select_and_dispatch_exact cannot select workers in KV routing mode"
-            )),
-            mode => self
-                .select_by(mode)
-                .map(|selected| (selected.instance_id, selected.permit)),
-        }
     }
 
     pub(super) fn occupancy_state(&self) -> anyhow::Result<Arc<RoutingOccupancyState>> {

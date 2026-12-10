@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use validator::{Validate, ValidationError};
 
 use dynamo_kv_hints::{
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+    KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvHintTransferWorkerMetadata, KvTransferEnforcement,
 };
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
@@ -558,6 +559,14 @@ impl ModelRuntimeConfig {
         self.runtime_flag_enabled(capability)
     }
 
+    /// This worker needs a router that resolves a routing chain to source-native block IDs.
+    pub fn router_hint_requires_native_block_ids(&self) -> bool {
+        self.runtime_data
+            .get(KV_HINT_TRANSFER_CAPABILITY_KEY)
+            .and_then(serde_json::Value::as_str)
+            == Some(KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1)
+    }
+
     fn kv_hint_transfer_endpoint_for_dp_rank(&self, dp_rank: u32) -> Option<&str> {
         let dp_rank = dp_rank.to_string();
         let endpoint = self
@@ -597,7 +606,9 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
         &self,
         dp_rank: u32,
     ) -> Option<KvHintTransferWorkerMetadata<'_>> {
-        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY) {
+        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY)
+            && !self.router_hint_requires_native_block_ids()
+        {
             return None;
         }
 
@@ -1310,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_hint_transfer_support_requires_explicit_true() {
+    fn kv_hint_transfer_support_negotiates_native_ids() {
         use dynamo_scheduler::host::WorkerConfigLike;
 
         let mut config = ModelRuntimeConfig::default();
@@ -1354,6 +1365,23 @@ mod tests {
                 .unwrap()
                 .worker_type,
             "prefill"
+        );
+
+        config
+            .set_engine_specific(
+                KV_HINT_TRANSFER_CAPABILITY_KEY,
+                KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+            )
+            .unwrap();
+        // Released frontends used the generic boolean capability check.
+        assert!(!config.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY));
+        assert!(config.router_hint_requires_native_block_ids());
+        assert_eq!(
+            config
+                .kv_hint_transfer_metadata_for_dp_rank(0)
+                .unwrap()
+                .source_control_endpoint,
+            Some("tcp://127.0.0.1:23280")
         );
 
         config
