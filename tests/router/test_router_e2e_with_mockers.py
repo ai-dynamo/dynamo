@@ -1536,6 +1536,64 @@ def test_disagg_per_role_policy_file(
 
 
 @pytest.mark.timeout(180)
+def test_disagg_prefill_policy_classes_and_decode_passthrough(
+    request,
+    runtime_services_dynamic_ports,
+    predownload_tokenizers,
+    tmp_path,
+):
+    """Disagg P/D with policy classes queues on prefill while decode stays pass-through."""
+    shared_namespace = f"test-namespace-{generate_random_suffix()}"
+    mocker_args = {
+        "speedup_ratio": SPEEDUP_RATIO,
+        "block_size": BLOCK_SIZE,
+    }
+    policy_file = tmp_path / "policy_classes.yaml"
+    policy_file.write_text(
+        "\n".join(
+            [
+                "default_policy_class: interactive",
+                "policy_classes:",
+                "  - name: interactive",
+                "    quantum: 1",
+                "    queue_policy: edf",
+                "    slo_ttft_ms: 500",
+                "    prefill_busy_threshold_frac: 0.5",
+                "  - name: batch",
+                "    quantum: 1",
+                "    queue_policy: fcfs",
+                "    prefill_busy_threshold_frac: 0.8",
+                "worker_selection:",
+                "  prefill: dynamo-default-cost-fn",
+                "  decode: round-robin",
+                "",
+            ]
+        )
+    )
+
+    with launch_disagg_workers(
+        request,
+        shared_namespace,
+        "prefill_first",
+        prefill_mocker_args=mocker_args,
+        decode_mocker_args=mocker_args,
+        num_prefill_mockers=2,
+        num_decode_mockers=2,
+        enable_disagg_bootstrap=False,
+    ) as (prefill_workers, decode_workers):
+        _test_disagg_per_role_router_modes(
+            prefill_workers=prefill_workers,
+            decode_workers=decode_workers,
+            block_size=BLOCK_SIZE,
+            request=request,
+            frontend_port=allocate_frontend_ports(request, 1)[0],
+            test_payload=TEST_PAYLOAD,
+            request_plane="nats",
+            router_policy_config=str(policy_file),
+        )
+
+
+@pytest.mark.timeout(180)
 def test_disagg_per_role_session_affinity(
     request,
     runtime_services_dynamic_ports,
