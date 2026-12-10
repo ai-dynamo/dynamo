@@ -132,7 +132,10 @@ score at least 5% better than the current one to replace it.
 With `target_margin` set the controller uses a constrained form instead: it
 takes the smallest fleet (the cheapest pair in disaggregated mode) whose
 predicted TTFT and ITL stay within `target_margin` times their objectives
-over the plan. A value below one keeps room inside the objectives; a value
+over the plan. A fleet that keeps or adds workers is judged from the step at
+which workers ordered now are ready: no order changes what the plan misses
+before that. If no fleet holds the target, the smallest that comes as close
+as any is taken. A value below one keeps room inside the objectives; a value
 above one accepts latencies beyond them for fewer GPUs.
 
 ### Scale-up and scale-down

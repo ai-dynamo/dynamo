@@ -1261,6 +1261,61 @@ def test_disaggregated_switches_hold_the_starting_pair(shape):
         assert pair == (3, 3)
 
 
+def test_target_margin_judges_a_larger_fleet_from_when_its_workers_are_ready():
+    """Until the cold start is over a larger fleet runs as the current one."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        cold_start_s=30,
+        target_margin=1.0,
+    )
+    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
+    forecast = [5.4] * mpc._plan_steps
+    mpc._book_d.reconcile(0.0, ready=1, expected=1)
+    mpc._current_replicas = 1
+    lag = mpc._lag_steps
+    # No order changes what the one worker misses during the cold start,
+    assert all(mpc._plan_margin(n, forecast, 0) > 1.0 for n in range(1, 9))
+    # so the fleet is the smallest that holds the target once it is ready.
+    need = next(n for n in range(1, 9) if mpc._plan_margin(n, forecast, 0, lag) <= 1.0)
+    assert 1 < need < 8
+    assert mpc._target_action(forecast, forecast, 0, 1, False) == need
+    # A target no fleet reaches takes the smallest that comes as close as any.
+    mpc._target_margin = 0.001
+    mpc._book_d.reconcile(0.0, ready=2, expected=2)
+    mpc._current_replicas = 2
+    idle = [0.0] * mpc._plan_steps
+    assert mpc._target_action(idle, idle, 0, 2, False) == 2
+
+
+def test_target_pair_judges_a_larger_pair_from_when_its_workers_are_ready():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        mode="disagg",
+        cold_start_s=30,
+        target_margin=1.0,
+    )
+    mpc._book_p.reconcile(0.0, 1, 1)
+    mpc._book_d.reconcile(0.0, 1, 1)
+    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
+    forecast = [5.4] * mpc._plan_steps
+    queues = (0.0, 0.0)
+    lag = mpc._lag_steps
+
+    def gpus(pair):
+        return pair[0] * mpc._prefill_gpus + pair[1] * mpc._gpus_per_worker
+
+    taken = mpc._target_pair(forecast, forecast, queues, (1, 1), True, False, False)
+    # Every pair misses the target while the cold start lasts.
+    assert mpc._pair_margin(forecast, queues, *taken) > 1.0
+    # The pair taken holds it from then on, and no cheaper one does.
+    assert mpc._pair_margin(forecast, queues, *taken, start=lag) <= 1.0
+    assert all(
+        mpc._pair_margin(forecast, queues, *pair, start=lag) > 1.0
+        for pair in mpc._fleet_targets
+        if gpus(pair) < gpus(taken)
+    )
+
+
 def test_target_margin_takes_the_smallest_fleet_that_holds_the_target():
     mpc = _mpc(
         _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),

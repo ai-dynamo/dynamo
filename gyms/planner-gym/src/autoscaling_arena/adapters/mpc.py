@@ -1149,13 +1149,19 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
 
     def _plan_margin(
-        self, n_replicas: int, forecast_rps: list[float], queue_depth: float
+        self,
+        n_replicas: int,
+        forecast_rps: list[float],
+        queue_depth: float,
+        start: int = 0,
     ) -> float:
-        """Largest margin of the aggregated fleet ``n_replicas`` over the horizon."""
+        """Largest margin of the aggregated fleet ``n_replicas`` from step ``start`` on."""
         worst = 0.0
         for k, (_, _, _, n_active, ttft_served, saturated) in enumerate(
             self._queue_plan(forecast_rps, queue_depth, n_replicas)
         ):
+            if k < start:
+                continue
             rps = forecast_rps[min(k, len(forecast_rps) - 1)]
             worst = max(
                 worst,
@@ -1175,14 +1181,25 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     ) -> int:
         """The smallest fleet that holds the target margin.
 
-        A larger fleet is taken as soon as the plan needs it. A smaller one
-        must hold the target with room to spare under the upper forecast.
+        A larger fleet is taken as soon as the plan needs it. Workers ordered
+        now are ready after the cold start, and until then such a fleet runs
+        as the current one: what the plan misses there no order can change,
+        so a fleet that keeps or adds workers is judged from the step they
+        can be ready. A smaller one acts at once and must hold the target
+        with room to spare under the upper forecast.
         """
-        need = self._max_replicas
+        margins = {}
+        need = None
         for n in range(self._min_replicas, self._max_replicas + 1):
-            if self._plan_margin(n, forecast_rps, queue_depth) <= self._target_margin:
+            start = self._lag_steps if n >= expected else 0
+            margins[n] = self._plan_margin(n, forecast_rps, queue_depth, start)
+            if margins[n] <= self._target_margin:
                 need = n
                 break
+        if need is None:
+            # No fleet holds the target: the smallest that comes as close as any.
+            closest = min(margins.values()) * (1.0 + 1e-6)
+            need = min(n for n, margin in margins.items() if margin <= closest)
         if not self._scale_up:
             need = min(need, expected)
         if need >= expected or not can_downsize:
@@ -1843,13 +1860,16 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         return cost
 
     def _pair_margin(
-        self, forecast_rps: list[float], queues: tuple[float, float], n_p: int, n_d: int
+        self,
+        forecast_rps: list[float],
+        queues: tuple[float, float],
+        n_p: int,
+        n_d: int,
+        start: int = 0,
     ) -> float:
-        """Largest margin of the pair over the horizon."""
-        return max(
-            self._margin(ttft, itl)
-            for _, ttft, _, itl in self._plan_disagg(forecast_rps, queues, n_p, n_d)
-        )
+        """Largest margin of the pair from step ``start`` of the plan on."""
+        plan = self._plan_disagg(forecast_rps, queues, n_p, n_d)
+        return max(self._margin(ttft, itl) for _, ttft, _, itl in plan[start:])
 
     def _target_pair(
         self,
@@ -1904,13 +1924,26 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         ):
             if current_is_feasible:
                 pairs = [pair for pair in pairs if guarded(pair)]
+            # Workers ordered now are ready after the cold start: a pair that
+            # reduces no pool is judged from then on, one that does at once.
             margins = {
-                pair: self._pair_margin(forecast_rps, queues, *pair) for pair in pairs
+                pair: self._pair_margin(
+                    forecast_rps,
+                    queues,
+                    *pair,
+                    start=(
+                        self._lag_steps
+                        if pair[0] >= current[0] and pair[1] >= current[1]
+                        else 0
+                    ),
+                )
+                for pair in pairs
             }
             for pair in pairs:
                 if margins[pair] <= target:
                     return pair
-            return min(pairs, key=lambda pair: (margins[pair], gpus(pair)))
+            closest = min(margins.values()) * (1.0 + 1e-6)
+            return next(pair for pair in pairs if margins[pair] <= closest)
         room = target * self._down_room
         for pair in pairs:
             if gpus(pair) >= gpus(current):
