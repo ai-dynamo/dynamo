@@ -107,8 +107,11 @@ Address selection does not bind a physical NIC or change routing and interrupt p
 
 ## Bind vLLM Workers
 
-Dynamo accepts vLLM's native engine arguments. In vLLM `0.32.0`, binding is off by default;
-`--numa-bind` binds EngineCore and multiprocessing GPU workers:
+Dynamo accepts vLLM's native engine arguments. In vLLM `0.34.0`, binding is automatic: vLLM
+binds EngineCore and multiprocessing GPU workers when the host supports it. Otherwise it starts
+unbound and logs "Automatic NUMA binding unavailable on this host; starting unbound" at INFO.
+`--no-numa-bind` disables binding. To make startup fail instead of running unbound, add
+`--numa-bind`:
 
 ```bash
 python3 -m dynamo.vllm \
@@ -117,33 +120,43 @@ python3 -m dynamo.vllm \
   --numa-bind
 ```
 
-**CPU:** Automatic discovery requires at least two NUMA nodes, unrestricted CPU affinity, and
-permission to call `get_mempolicy`. For Slurm tasks or Docker `--cpuset-cpus`, add an explicit
-mapping: `--numa-bind-nodes 0 0 1 1` assigns GPUs `0,1` to node `0` and GPUs `2,3` to node `1`.
-Without explicit nodes, failed discovery aborts startup.
+**CPU:** Automatic binding requires at least two NUMA nodes, `numactl`, unrestricted CPU affinity,
+a default memory policy and permission to change it, the `spawn` start method (which `dynamo.vllm`
+sets), and the `mp` or `uni` executor. Ray, external launchers, and `--device-ids` are excluded.
+For Slurm tasks or Docker `--cpuset-cpus`, automatic binding is skipped, so add an explicit
+mapping: `--numa-bind-nodes 0 0 1 1` assigns GPUs `0,1` to node `0` and GPUs `2,3` to node `1`,
+and implies `--numa-bind`. With `--numa-bind` and no nodes, failed discovery aborts startup.
 
 Workers normally use `--cpunodebind`; to select CPUs within each domain, add one list per visible
-GPU, such as `--numa-bind-cpus 0-3 4-7 48-51 52-55`. Use CPUs allowed by your allocation.
-EngineCore binds to its GPU shard's domains and ignores these per-worker lists. With the default
-single-GPU `uni` executor, the model runs inside EngineCore, so the lists do not narrow its affinity.
+GPU, such as `--numa-bind-cpus 0-3 4-7 48-51 52-55`, which also implies `--numa-bind`. Use CPUs
+allowed by your allocation. EngineCore binds to its GPU shard's domains and ignores these
+per-worker lists. With the default single-GPU `uni` executor, the model runs inside EngineCore,
+so the lists do not narrow its affinity.
 
 On detected Priority Core Turbo (PCT) Xeons, such as the 6776P in DGX B300, vLLM selects priority
 cores with `--physcpubind` for workers and EngineCore when no CPU lists are supplied. Those cores
 must fit the allowed CPU set; rejected binding can leave the process without NUMA binding.
 The `dynamo.vllm` parent hosting AsyncLLM, data-parallel coordinator, and Dynamo frontend remain unbound.
-If you bind the parent with `numactl` or `taskset`, pass `--numa-bind-nodes` and allow every rank's
-target CPUs and memory nodes.
+Binding the parent with `numactl` or `taskset` makes automatic binding skip; pass `--numa-bind-nodes`
+and allow every rank's target CPUs and memory nodes.
 
-**Memory:** vLLM requests strict `--membind` on the selected domains. Once node IDs are known,
-policy probes can fall back to CPU-only binding or no binding; check logs and effective placement.
-There is no engine option for preferred memory in this version; `--preferred` belongs to `numactl`.
+**Memory:** Automatic binding uses soft `--preferred` on each worker's node, and `--preferred` or
+`--preferred-many` on EngineCore's nodes, so allocations can fall back to other nodes. Explicit
+`--numa-bind`, `--numa-bind-nodes`, or `--numa-bind-cpus` request strict `--membind` instead; soft
+preference cannot be combined with an explicit mapping. Policy probes can fall back to CPU-only
+binding or no binding; check logs and effective placement.
+
+**Multi-node:** In vLLM `0.34.0`, automatic binding can crash headless workers of multi-node
+tensor- or pipeline-parallel deployments with `Executable was changed during NUMA binding context`.
+Add `--no-numa-bind` to those workers until a vLLM release includes the fix for
+[vLLM issue 67851](https://github.com/vllm-project/vllm/issues/67851).
 
 **NIC:** Follow [Select Local NICs for RDMA KV Transfer](#select-local-nics-for-rdma-kv-transfer)
 for vLLM's per-rank GPU-to-NIC mapping. CPU binding does not select the KV-transfer NIC.
 
 See the
-[upstream NUMA guide](https://github.com/vllm-project/vllm/blob/v0.32.0/docs/configuration/optimization.md#numa-binding-for-multi-socket-gpu-nodes)
-and [binding implementation](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/utils/numa_utils.py).
+[upstream NUMA guide](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/configuration/optimization.md#numa-binding-for-multi-socket-gpu-nodes)
+and [binding implementation](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/utils/numa_utils.py).
 
 ## Bind SGLang Workers
 
@@ -194,15 +207,17 @@ With an unrestricted inherited CPU mask, TensorRT-LLM selects GPU-local CPUs by 
 native affinity when the inherited mask is restricted, set `TLLM_NUMA_AWARE_WORKER_AFFINITY=1`;
 it replaces that mask with the GPU's NVML CPU mask. Use `0` to preserve a chosen launch mask.
 Leaving the variable unset with a restricted mask can instead reset affinity to all allowed CPUs.
-These semantics apply to TensorRT-LLM `1.3.0rc29` and `1.4.0rc0`; see
-[`configure_cpu_affinity`](https://github.com/NVIDIA/TensorRT-LLM/blob/cc63e66daf52644f1441e117bb7ba67d20566016/tensorrt_llm/llmapi/utils.py#L713).
+To keep native affinity off CPUs reserved for co-located services, list them in
+`TLLM_WORKER_AFFINITY_EXCLUDE_CPUS`, such as `132-175,308-351`; TensorRT-LLM ignores the list if
+fewer than eight CPUs would remain. These semantics apply to TensorRT-LLM `1.4.0rc5`; see
+[`configure_cpu_affinity`](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/llmapi/utils.py#L794-L865).
 
 ### Host-Memory Placement
 
 Native CPU affinity does not set a memory policy. The normal `python3 -m dynamo.trtllm` launch
 spawns MPI workers internally with one inherited memory policy and no per-rank `numactl` hook.
 For different policies per rank, use an external launcher with the wrapper **before**
-[`trtllm-llmapi-launch`](https://github.com/NVIDIA/TensorRT-LLM/blob/cc63e66daf52644f1441e117bb7ba67d20566016/tensorrt_llm/llmapi/trtllm-llmapi-launch).
+[`trtllm-llmapi-launch`](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/llmapi/trtllm-llmapi-launch).
 Calling `mpirun` directly on `python3 -m dynamo.trtllm` does not select that launch mode.
 
 For one host with four allocated GPUs, export their **GPU UUIDs** as `CUDA_VISIBLE_DEVICES` in
@@ -236,7 +251,7 @@ export TLLM_NUMA_AWARE_WORKER_AFFINITY=1
 exec numactl --preferred="${numa_node}" "$@"
 ```
 
-The wrapper follows TensorRT-LLM's [global-rank device mapping](https://github.com/NVIDIA/TensorRT-LLM/blob/cc63e66daf52644f1441e117bb7ba67d20566016/tensorrt_llm/executor/base_worker.py#L149)
+The wrapper follows TensorRT-LLM's [global-rank device mapping](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/executor/base_worker.py#L173-L184)
 and normalizes `00000000:9D:00.0` to `0000:9d:00.0`. Unknown or CPU-less NUMA nodes stop the launch;
 supply an inspected CPU-node mapping on those systems. Launch with Open MPI rebinding disabled:
 
@@ -269,10 +284,10 @@ exec numactl --cpunodebind="${numa_node}" --preferred="${numa_node}" "$@"
 ```
 
 Keep the Open MPI settings above so MPI does not replace the launch mask. Native affinity in
-`1.4.0rc0` covers existing threads on a best-effort basis during initialization; early binding
+`1.4.0rc5` covers existing threads on a best-effort basis during initialization; early binding
 also covers startup work. Compare performance and thread masks rather than assuming the two
 paths are equivalent. For CPU-only placement when libnuma calls are blocked, use `taskset -c`
-with allowed CPU IDs instead. See the [Open MPI affinity settings](https://github.com/NVIDIA/TensorRT-LLM/blob/cc63e66daf52644f1441e117bb7ba67d20566016/docs/source/deployment-guide/configuring-cpu-affinity.md#openmpi).
+with allowed CPU IDs instead. See the [Open MPI affinity settings](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/docs/source/deployment-guide/configuring-cpu-affinity.md#openmpi).
 
 ### NIC Locality
 
@@ -320,7 +335,7 @@ deployment-specific allocation rules such as the
 [Solar Open2 networking notes](../../recipes/model-recipes/solar-open2-250b.mdx#configuration-notes) and
 [DeepSeek-V4.1 Flash device allocation](../../recipes/model-recipes/deepseek-v4-1-flash.mdx).
 
-vLLM `0.32.0` supports per-worker NIC selection. Set `VLLM_GPU_NIC_PCIE_MAPPING` to comma-separated
+vLLM `0.34.0` supports per-worker NIC selection. Set `VLLM_GPU_NIC_PCIE_MAPPING` to comma-separated
 `GPU_BDF=NIC_BDF` pairs and `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1` alongside it. For two GPUs
 whose inspected PCI addresses match this example:
 
@@ -337,7 +352,7 @@ setting only one fails initialization. See the
 Keep `UCX_NET_DEVICES` unset for one-HCA-per-rank selection. vLLM prepends the selected NIC to any
 existing list, and UCX ignores list order, so combining this mapping with the whole-domain list
 leaves its other HCAs eligible. See the
-[vLLM mapping implementation](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/executor/vllm_net_devices.py#L174)
+[vLLM mapping implementation](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/executor/vllm_net_devices.py#L174-L181)
 and [UCX device-list semantics](https://github.com/openucx/ucx/blob/v1.21.0/src/ucp/core/ucp_context.c#L621).
 
 SGLang `1.0.0` defaults to Mooncake. Select its NICs with `--disaggregation-ib-device mlx5_0`,
@@ -351,7 +366,7 @@ names without port suffixes there. UCX settings apply only with NIXL, and a non-
 
 For NIXL with UCX, a backend `device_list` can override `UCX_NET_DEVICES`; inspect the connector's
 config. `NCCL_IB_HCA` and `NCCL_SOCKET_IFNAME` configure NCCL only. See the
-[NIXL device override](https://github.com/ai-dynamo/nixl/blob/v1.5.0/src/plugins/ucx/ucx_utils.cpp#L480).
+[NIXL device override](https://github.com/ai-dynamo/nixl/blob/v1.5.2/src/plugins/ucx/ucx_utils.cpp#L480).
 
 ## Verify Effective Placement
 
