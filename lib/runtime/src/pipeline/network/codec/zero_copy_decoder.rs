@@ -438,39 +438,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_zero_copy_decoder_total_size_limit() {
-        // Test that the decoder validates total message size, not just payload size
-        // Create a message where total_len exceeds max but payload alone might not
-        let max_size = 1024; // 1KB limit
+        let request = super::super::TcpRequestMessage::with_headers(
+            "test/endpoint".to_string(),
+            [("request-id".to_string(), "test".to_string())].into(),
+            Bytes::from_static(b"payload"),
+        );
+        let frame_len = request.encoded_len().unwrap();
+        let frame = request.encode().unwrap();
+        assert_eq!(frame.len(), frame_len);
+
         let mut decoder = ZeroCopyTcpDecoder::with_capacity(256);
-        decoder.max_message_size = max_size;
+        decoder.max_message_size = frame_len;
+        let message = decoder.read_message(&mut frame.as_ref()).await.unwrap();
+        assert_eq!(message.total_size(), frame_len);
 
-        // Create a message that exceeds the limit with overhead included
-        let endpoint = "test/endpoint";
-        let payload = vec![0x42u8; max_size]; // Payload equals max
-        let headers: Vec<u8> = vec![]; // Empty headers
-
-        let mut message = Vec::new();
-        // path_len + path
-        message.extend_from_slice(&(endpoint.len() as u16).to_be_bytes());
-        message.extend_from_slice(endpoint.as_bytes());
-        // headers_len + headers
-        message.extend_from_slice(&(headers.len() as u16).to_be_bytes());
-        message.extend_from_slice(&headers);
-        // payload_len + payload
-        message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        message.extend_from_slice(&payload);
-
-        // total_len = 2 + 13 + 2 + 0 + 4 + 1024 = 1045 bytes > 1024 max
-        let mut reader = &message[..];
-        let result = decoder.read_message(&mut reader).await;
-
-        // Should fail with InvalidData error
-        assert!(result.is_err());
-        let err = result.unwrap_err();
+        decoder.max_message_size = frame_len - 1;
+        let err = decoder.read_message(&mut frame.as_ref()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("message too large"));
-        assert!(err.to_string().contains("1045")); // total_len
-        assert!(err.to_string().contains("1024")); // max_message_size
     }
 
     #[tokio::test]

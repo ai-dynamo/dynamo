@@ -20,6 +20,7 @@ import requests
 from tests.frontend.conftest import MockerWorkerProcess, wait_for_http_completions_ready
 from tests.utils.constants import QWEN
 from tests.utils.managed_process import DynamoFrontendProcess
+from tests.utils.prometheus import find_metric_samples
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,14 @@ def start_services_with_small_worker_limit(
             yield ports.frontend_port
 
 
+def _tcp_request_bytes_sent(frontend_port: int) -> float:
+    metrics = requests.get(f"http://localhost:{frontend_port}/metrics", timeout=10)
+    metrics.raise_for_status()
+    samples = find_metric_samples(metrics.text, "dynamo_transport_tcp_bytes_sent_total")
+    assert samples, "frontend TCP send counter is missing"
+    return sum(samples)
+
+
 @pytest.mark.pre_merge
 def test_completion_over_worker_frame_limit_returns_400(
     start_services_with_small_worker_limit,
@@ -171,13 +180,16 @@ def test_completion_over_worker_frame_limit_returns_400(
         "max_tokens": 4,
     }
 
+    bytes_before = _tcp_request_bytes_sent(frontend_port)
     response = _send_completion_request(oversized, frontend_port, timeout=30)
 
     assert response.status_code == 400, response.text
     assert "Request payload is too large" in response.text
+    assert _tcp_request_bytes_sent(frontend_port) == bytes_before
 
     # The rejection must not take the sole worker out of rotation.
     small: Dict[str, Any] = {"model": TEST_MODEL, "prompt": "hello", "max_tokens": 4}
     response = _send_completion_request(small, frontend_port, timeout=30)
 
     assert response.status_code == 200, response.text
+    assert _tcp_request_bytes_sent(frontend_port) > bytes_before

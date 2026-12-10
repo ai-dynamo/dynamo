@@ -2100,7 +2100,11 @@ mod tests {
         )
         .encoded_len()
         .unwrap();
-        let mut client = TcpRequestClient::new().unwrap();
+        let mut client = TcpRequestClient::with_config(TcpRequestConfig {
+            pool_size: 1,
+            ..TcpRequestConfig::default()
+        })
+        .unwrap();
         client.max_message_size = frame_len;
 
         tokio::time::timeout(Duration::from_secs(5), async {

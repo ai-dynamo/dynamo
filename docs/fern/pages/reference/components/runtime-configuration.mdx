@@ -145,9 +145,9 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 <ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="33554432">
   Maximum serialized TCP request-plane frame size in bytes (default 32 MiB), including the endpoint path and headers. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
 
-  Set the same value on every frontend and worker. The frontend compares each serialized frame with the lower of its own limit and the selected worker's advertised limit. It returns HTTP 400 before sending a frame that exceeds that limit.
+  Set the same value on every frontend and worker. When discovery provides a limit for the selected TCP worker, the frontend checks the frame against the lower of that limit and its own. A frame that exceeds the applicable limit returns HTTP 400 before the frontend sends it.
 
-  Workers that omit the limit from discovery enforce it on receipt. The frontend returns HTTP 400 if it receives the worker's rejection. If the connection closes before the frontend receives the rejection, the frontend returns a 5xx response. The closure can also fail other requests sharing the connection and cause the frontend to stop routing to that worker.
+  Workers enforce their own limit on receipt. When the frontend lacks an advertised limit, it returns HTTP 400 if it receives the worker's size rejection. If the connection closes before the frontend receives the rejection, the frontend returns a 5xx response. The closure can also fail other requests sharing the connection and cause the frontend to stop routing to that worker.
 
   See [Frontend Configuration](frontend-configuration.mdx) for `DYN_HTTP_BODY_LIMIT_MB`.
 </ParamField>
