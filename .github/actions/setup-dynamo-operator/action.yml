@@ -409,6 +409,7 @@ runs:
         fi
         HPM_LOG="$(mktemp)"
         HPM_ADOPTED=false
+        PENDING_NOTE=""
         if ! retry_helm --reset-pending="${HPM_RESET_PENDING}" vcluster-hpm "${NAMESPACE}" -- \
              upgrade --install vcluster-hpm vcluster-hpm \
              --repo https://charts.loft.sh \
@@ -418,11 +419,7 @@ runs:
              --set VclusterReleaseName="${VCLUSTER_NAME}" \
              --values "${HPM_VALUES}" \
              --debug 2>&1 | tee "${HPM_LOG}"; then
-          # Nobody finishes a pending revision that a failed attempt of this
-          # job may have left, so its DaemonSet may never appear.
-          if grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HPM_LOG}"; then
-            echo "::warning::The pending vcluster-hpm revision may be this job's own; the step passes only if the DaemonSet already exists and rolls out"
-          elif ! grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
+          if ! grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
                "${HPM_LOG}"; then
             exit 1
           elif [ "${HPM_RESET_PENDING}" = true ]; then
@@ -430,6 +427,12 @@ runs:
             # this job's own, or one that an earlier attempt of this run left:
             # setup deletes that attempt's vCluster, but not this release.
             echo "::warning::This job is the only writer of vcluster-hpm, so no other job finishes its pending revision; the step passes only if the DaemonSet already exists and rolls out"
+          elif grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HPM_LOG}"; then
+            # A failed attempt of this job may have written the revision, or a
+            # concurrent job may have. Only that job creates the DaemonSet.
+            echo "::warning::The pending vcluster-hpm revision may be this job's own or a concurrent job's; waiting for its DaemonSet"
+            HPM_ADOPTED=true
+            PENDING_NOTE="; it may be this job's own, from an attempt that failed around the release write"
           else
             echo "vcluster-hpm was installed concurrently; adopting it"
             HPM_ADOPTED=true
@@ -447,7 +450,7 @@ runs:
             [ -z "${HPM_DAEMONSET}" ] || break
             sleep 5
             if (( $(date +%s) >= HPM_DEADLINE )); then
-              echo "::error::No vcluster-hpm DaemonSet appeared within 300s; the job that left the pending revision may have stopped"
+              echo "::error::No vcluster-hpm DaemonSet appeared within 300s; the job that left the pending revision may have stopped${PENDING_NOTE}"
               exit 1
             fi
           done
@@ -651,6 +654,7 @@ runs:
         # unknown field with a warning. helm still downloads OpenAPI for its
         # hooks, after the release write.
         HELM_LOG="$(mktemp)"
+        PENDING_NOTE=""
         if ! KUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster \
              retry_helm --reset-pending="${RESET_EXISTING}" dynamo-platform default -- \
              upgrade --install dynamo-platform . --namespace default \
@@ -669,22 +673,21 @@ runs:
                --set 'nats.reloader.merge.resources.limits.cpu=100m' \
                --set 'nats.reloader.merge.resources.limits.memory=64Mi' \
                --debug 2>&1 | tee "${HELM_LOG}"; then
-          # A pending revision that a failed attempt of this job may have left
-          # never finishes, so waiting for it below would only use up 600 s.
-          # retry_helm prints the message only for a revision newer than the
-          # release before the call, after an attempt that failed past the
-          # release write, was stopped at its time limit, or was killed by a
-          # signal before it. Without the message, the step treats the revision
-          # as another job's, but it can also be this job's own when retry_helm
-          # could not read the history before the call.
-          if grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HELM_LOG}"; then
-            echo "::error::dynamo-platform is pending after a failed attempt of this job; not waiting for it"
-            exit 1
-          elif grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
+          # retry_helm prints the message for a revision newer than the release
+          # before the call, after an attempt that failed past the release
+          # write, was stopped at its time limit, or was killed by a signal
+          # before it. Such an attempt may have written the revision, or a
+          # concurrent job may have, so the step waits for it below either
+          # way. Without the message, the revision can still be this job's
+          # own when retry_helm could not read the history before the call.
+          if ! grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
                "${HELM_LOG}"; then
-            echo "dynamo-platform was installed concurrently; adopting it"
-          else
             exit 1
+          elif grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HELM_LOG}"; then
+            echo "::warning::The pending dynamo-platform revision may be this job's own or a concurrent job's; waiting for it"
+            PENDING_NOTE="; the pending revision may be this job's own, from an attempt that failed around the release write"
+          else
+            echo "dynamo-platform was installed concurrently; adopting it"
           fi
         fi
 
@@ -695,7 +698,7 @@ runs:
                    helm status dynamo-platform -n default -o json 2>/dev/null \
                    | jq -r '.info.status // empty')" = "deployed" ]; do
           if [ "${SECONDS}" -ge "${DEADLINE}" ]; then
-            echo "::error::dynamo-platform did not reach status=deployed within 600s"
+            echo "::error::dynamo-platform did not reach status=deployed within 600s${PENDING_NOTE}"
             exit 1
           fi
           sleep 5
