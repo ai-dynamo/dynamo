@@ -17,6 +17,14 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 <UpgradeSelector />
 
+<a id="v190"></a>
+
+## v1.9.0 - Upcoming
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend sends `input_trigger` in every `agent_context` it passes to workers**. A session-tagged native `/generate` request now sends `"input_trigger": "other"` where the field was absent before, so workers and the router session context see `other` instead of no trigger. Chat Completions, Responses, and Anthropic Messages keep their classified values, Completions keeps sending `other`, and request traces are unchanged. Workers and the standalone router still accept an `agent_context` without `input_trigger`, which frontends through v1.8 send on native `/generate`. They will start requiring it in v1.11.
+
+  > **Migrate:** Custom senders of `PreprocessedRequest`, including request dicts passed to `KvRouter.generate_from_request`, set `agent_context.input_trigger` before v1.11.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming
@@ -36,10 +44,6 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend rejects `--router-policy-config` combined with a `--router-mode` other than `kv`.** A policy file now selects each role's worker-selection policy without `--router-mode kv`. Previously, a policy file passed with `round-robin`, `random`, `least-loaded`, `direct`, or `device-aware-weighted` was silently ignored, and so was a policy file passed with no `--router-mode`: that frontend ran `round-robin` and now routes by the file. `--router-mode kv` still works, with or without a policy file.
 
   > **Migrate:** If you pass a policy file with a `--router-mode` other than `kv`, remove one of the two. If you set `--router-policy-config` or `DYN_ROUTER_POLICY_CONFIG` with no `--router-mode` and want to keep `round-robin`, remove the file. `--router-mode kv --router-policy-config <file>` can drop `--router-mode kv`.
-
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend sends `input_trigger` in every `agent_context` it passes to workers**. A session-tagged native `/generate` request now sends `"input_trigger": "other"` where the field was absent before, so workers and the router session context see `other` instead of no trigger. Chat Completions, Responses, and Anthropic Messages keep their classified values, Completions keeps sending `other`, and request traces are unchanged. Workers and the standalone router still accept an `agent_context` without `input_trigger`, which frontends through v1.8 send on native `/generate`. They will start requiring it in v1.11.
-
-  > **Migrate:** Custom senders of `PreprocessedRequest`, including request dicts passed to `KvRouter.generate_from_request`, set `agent_context.input_trigger` before v1.11.
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the host-only methods, public fields, and host-only names of the Router plugin API** in the `dynamo-kv-router`, `dynamo-worker-selection`, and `dynamo-admission` Rust crates. Only the Router and its hosts call these methods, but they were callable on the types the Router hands a plugin. They are now extension traits in each crate's `host` module, which plugin crates do not import. The plugin API is the two v1.7 modules, `dynamo_kv_router::plugins::worker_selection` for a policy and `dynamo_kv_router::plugins::request_classifier` for a classifier: plugin names keep their paths there, each module now also exports the names both kinds share, and the names only a routing host uses left them. A worker-selection policy factory now receives one context value, as a request classifier's factory does, the per-request value is named `WorkerSelectionRequest`, as a classifier's is named `ClassifyRequest`, and both kinds read the request facts they share through one `RequestInfo`. The table lists what changes for code written against v1.7.
 
