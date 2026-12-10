@@ -276,6 +276,7 @@ STUB_MODULES = [
     "vllm.multimodal",
     "vllm.multimodal.inputs",
     "vllm.outputs",
+    "vllm.exceptions",
     "vllm.reasoning",
     "vllm.reasoning.mistral_reasoning_parser",
     "vllm.reasoning.qwen3_engine_reasoning_parser",
