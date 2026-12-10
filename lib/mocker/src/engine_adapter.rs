@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aisim_core::engine::{
-    EngineConfig, EngineFactory, FittedIterationTiming, TimingModel, TimingModelConfig, WorkerType,
+    Backend, EngineConfig, EngineFactory, FittedIterationTiming, IterationMs, RankWork,
+    TimingModel, TimingModelConfig, WorkerType,
 };
 use aisim_core::replay::{ReplayEngineConfig, ReplayEngineFactory, ReplayRoleConfig};
 use aisim_core::{
-    BackendKind, EstimationMode, ForwardPassPerfModel, ForwardPassRegressionWorkloadKind,
-    ForwardPassWorkerType,
+    BackendKind, EstimationMode, ForwardPassMetrics, ForwardPassPerfModel,
+    ForwardPassPerfModelConfig, ForwardPassRegressionWorkloadKind, ForwardPassWorkerType,
+    ScheduledRequestMetrics,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
@@ -69,8 +71,9 @@ pub(crate) fn engine_components(
     Ok(EngineComponents { args, rank, timing })
 }
 
-/// Engine components for one offline Replay role. A fitted AIS estimator
-/// (`fpm_regression` or `fpm_learned`) whose stores can price every pass the
+/// Engine components for one offline Replay role. Measured DCP timing
+/// receives the exact scheduler totals for the entire iteration. A fitted
+/// AIS estimator (`fpm_regression` or `fpm_learned`) whose stores can price every pass the
 /// role runs is priced by AISimulate's own iteration timing: one forward-pass
 /// query per pass, mixed passes and per-request detail included, as
 /// AISimulate's engine replay prices it. One that lacks a store the role
@@ -79,20 +82,63 @@ pub(crate) fn engine_components(
 /// a separate decode pass.
 fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
     let mut components = engine_components(args.clone(), false, false)?;
+    let config = components.args.engine.performance_config()?;
+    let dcp = config.as_ref().and_then(|config| config.dcp);
+    let striped = dcp.is_some_and(|width| width > 1);
+    if let Some(config) = &config
+        && let Some(width) = dcp.filter(|width| *width > 1)
+    {
+        validate_dcp_geometry(&components.args, config, width)?;
+    }
     let PerfModel::Ais { callback } = components.args.perf_model.as_ref() else {
+        ensure!(
+            !striped,
+            "DCP replay requires a materialized AIS timing model"
+        );
         return Ok(components);
     };
     let Some(model) = callback.forward_pass_model() else {
+        ensure!(!striped, "DCP replay requires a canonical AIS timing model");
         return Ok(components);
     };
-    let Some(provenance) = model.provenance().filter(|provenance| {
-        matches!(
-            provenance.selected_estimation_mode,
-            EstimationMode::FpmRegression | EstimationMode::FpmLearned
-        )
-    }) else {
+    let Some(provenance) = model.provenance() else {
+        ensure!(!striped, "DCP timing model has no provenance");
         return Ok(components);
     };
+    if dcp.is_some() {
+        ensure!(
+            provenance.config.dcp == dcp,
+            "DCP timing model must match the replay decode context size"
+        );
+        let role = replay_role(components.args.worker_type);
+        let model_role = provenance.config.worker_type;
+        ensure!(
+            model_role == role,
+            "the DCP timing model is for the {} role, but this engine is {}",
+            role_name(model_role),
+            role_name(role)
+        );
+        if provenance.selected_estimation_mode == EstimationMode::FpmInterpolation {
+            let prices_iteration = !provenance.config.decoder_replay
+                && components.args.decode_speedup_ratio == 1.0
+                && components.args.aic_nextn.unwrap_or(0) == 0;
+            if prices_iteration {
+                components.timing = Some(Arc::new(FpmIterationTiming(model)));
+            } else {
+                ensure!(
+                    !striped,
+                    "DCP interpolation requires autoregressive decoding, decoder_replay=false and decode_speedup_ratio=1"
+                );
+            }
+            return Ok(components);
+        }
+    }
+    if !matches!(
+        provenance.selected_estimation_mode,
+        EstimationMode::FpmRegression | EstimationMode::FpmLearned
+    ) {
+        return Ok(components);
+    }
     // `from_model` takes the role from the model's identity; AISimulate
     // leaves checking it against the engine's role to the embedder.
     let role = replay_role(components.args.worker_type);
@@ -144,6 +190,54 @@ fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
         components.timing = Some(Arc::new(timing));
     }
     Ok(components)
+}
+
+fn validate_dcp_geometry(
+    args: &MockerConfig,
+    timing: &ForwardPassPerfModelConfig,
+    width: u32,
+) -> Result<()> {
+    let backend = match args.backend {
+        Backend::Vllm => BackendKind::Vllm,
+        Backend::Sglang => BackendKind::Sglang,
+        Backend::Trtllm => BackendKind::Trtllm,
+    };
+    ensure!(
+        timing.backend == backend,
+        "DCP timing must match the replay backend"
+    );
+    ensure!(
+        args.tensor_parallel_size.is_multiple_of(width as usize),
+        "DCP must divide the replay tensor parallel size"
+    );
+    ensure!(
+        timing.cp_size.unwrap_or(1) == 1,
+        "DCP replay requires prefill context parallelism of one"
+    );
+    ensure!(
+        args.num_gpu_blocks_is_explicit,
+        "DCP replay requires an explicit num_gpu_blocks"
+    );
+    let logical_block_size = u32::try_from(args.block_size)
+        .context("DCP logical block_size exceeds the router's u32 range")?;
+    ensure!(
+        timing.kv_block_size == Some(logical_block_size),
+        "DCP timing and replay must declare the same logical block_size"
+    );
+    ensure!(
+        args.backend != Backend::Vllm || logical_block_size.is_multiple_of(width),
+        "vLLM logical block_size must be a multiple of DCP"
+    );
+    ensure!(
+        args.kv_cache_groups.is_empty(),
+        "DCP replay does not support grouped KV cache geometry"
+    );
+    ensure!(
+        args.prefix_match_unit
+            .is_none_or(|unit| unit == args.block_size),
+        "DCP replay prefix_match_unit must equal the logical block_size"
+    );
+    Ok(())
 }
 
 /// The stores of [`iteration_stores`] that `model` has not made ready, in
@@ -311,6 +405,63 @@ struct DynamoPerfTimingModel {
     inner: Arc<PerfModel>,
 }
 
+/// Match the whole-model path of AISimulate's `AicTimingModel::rank_query`.
+struct FpmIterationTiming(Arc<ForwardPassPerfModel>);
+
+impl TimingModel for FpmIterationTiming {
+    fn predict_prefill_ms(&self, _: usize, _: usize, _: usize) -> Result<f64> {
+        anyhow::bail!("DCP interpolation requires whole-iteration replay timing")
+    }
+
+    fn predict_decode_ms(&self, _: usize, _: usize, _: usize, _: usize) -> Result<f64> {
+        anyhow::bail!("DCP interpolation requires whole-iteration replay timing")
+    }
+
+    fn prices_phases(&self) -> bool {
+        false
+    }
+
+    fn predict_iteration_ms(&self, ranks: &[RankWork]) -> Result<Option<IterationMs>> {
+        let metrics = ranks
+            .iter()
+            .map(|rank| {
+                let mut scheduled = ScheduledRequestMetrics::default();
+                if let Some(prefill) = &rank.prefill
+                    && prefill.totals.batch_size > 0
+                    && prefill.totals.new_tokens > 0
+                {
+                    scheduled.num_prefill_requests = prefill.totals.batch_size.try_into()?;
+                    scheduled.sum_prefill_tokens = prefill.totals.new_tokens.try_into()?;
+                    scheduled.sum_prefill_kv_tokens = prefill.totals.prefix_tokens.try_into()?;
+                }
+                if let Some(decode) = &rank.decode
+                    && decode.batch_size > 0
+                {
+                    // The scheduler counts the current token. FPM indexes past logical KV.
+                    let past_kv = decode
+                        .active_kv_tokens
+                        .checked_sub(decode.batch_size)
+                        .context("DCP decode context must include one current token per request")?;
+                    scheduled.num_decode_requests = decode.batch_size.try_into()?;
+                    scheduled.sum_decode_kv_tokens =
+                        past_kv.min(decode.kv_bound_tokens).try_into()?;
+                }
+                Ok(ForwardPassMetrics {
+                    dp_rank: rank.dp_rank,
+                    scheduled_requests: scheduled,
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .context("invalid DCP replay iteration metrics")?;
+        let duration = self
+            .0
+            .estimate_forward_pass_time_ms(&metrics)?
+            .context("AIS timing model has no estimate for the DCP iteration")?;
+        Ok(Some(IterationMs::new(duration)))
+    }
+}
+
 impl TimingModel for DynamoPerfTimingModel {
     fn predict_prefill_ms(
         &self,
@@ -415,6 +566,31 @@ mod tests {
         let components = engine_components(args, false, false).unwrap();
         assert_eq!(components.rank.kv_transfer_bytes_per_token, Some(4096));
         assert_eq!(components.rank.kv_cache_bytes_per_token, Some(1024));
+    }
+
+    #[test]
+    fn dcp_replay_rejects_missing_or_inconsistent_logical_cache_geometry() {
+        let raw = serde_json::json!({
+            "tensor_parallel_size": 4,
+            "engine": {
+                "block_size": 128,
+                "num_gpu_blocks": 16,
+                "timing_model": {"type": "external", "provider": "ais", "config": {
+                    "model": "test/model", "system": "test-gpu", "backend": "vllm",
+                    "backend_version": "test-version", "worker_type": "aggregated",
+                    "tp": 4, "dcp": 2, "kv_block_size": 128
+                }}
+            }
+        });
+        let mut args = MockerConfig::from_value(raw).unwrap();
+        args.block_size = 64;
+        let error = aggregated_replay_setup(&args).err().unwrap();
+        assert!(error.to_string().contains("same logical block_size"));
+
+        args.block_size = 128;
+        args.num_gpu_blocks_is_explicit = false;
+        let error = aggregated_replay_setup(&args).err().unwrap();
+        assert!(error.to_string().contains("explicit num_gpu_blocks"));
     }
 
     #[test]
