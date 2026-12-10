@@ -594,11 +594,35 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
             worker: prefill_worker,
         }
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), rx.recv())
-            .await
-            .is_err(),
+    // Decode is still running. Events reach the classifier in order, so a probe's events
+    // arriving next prove that req-1 has reported nothing since `Sent`.
+    let runtime = fixture
+        .prefill_router
+        .binding()
+        .unwrap()
+        .router
+        .kv_router_if_enabled()
+        .unwrap()
+        .request_classifier_runtime()
+        .unwrap();
+    let mut probe = runtime.begin_request("probe").unwrap();
+    probe.sent(prefill_worker);
+    drop(probe);
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Sent {
+            request_id: "probe".to_string(),
+            worker: prefill_worker,
+        },
         "classifier must not complete before decode finishes"
+    );
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Aborted {
+            request_id: "probe".to_string(),
+            worker: Some(prefill_worker),
+            has_error: false,
+        }
     );
 
     decode_release.notify_one();
