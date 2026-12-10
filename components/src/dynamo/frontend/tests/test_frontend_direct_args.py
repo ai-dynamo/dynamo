@@ -19,6 +19,7 @@ def clear_direct_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_ENGINE_URLS",
         "DYN_INTERACTIVE",
         "DYN_KSERVE_GRPC_SERVER",
+        "DYN_MODEL_NAME",
         "DYN_ROUTER_MODE",
         "DYN_ROUTER_LOAD_AWARE",
         "DYN_ROUTER_POLICY_CONFIG",
@@ -140,3 +141,27 @@ def test_policy_scheduler_rejects_other_router_modes() -> None:
                 "kv",
             ]
         )
+
+
+def test_policy_scheduler_rejects_a_model_name() -> None:
+    # Each replica is served under the name its scheduler reports. The flag used to pin
+    # that name, so ignoring it would drop the check without a word.
+    with pytest.raises(
+        ValueError,
+        match="policy-scheduler serves each replica under the model name",
+    ):
+        parse_frontend_config(
+            [
+                "--direct",
+                "--direct-backend",
+                "policy-scheduler",
+                "--engine-url",
+                "grpc://a:50051",
+                "--model-name",
+                "robot-policy",
+            ]
+        )
+    # Other direct backends keep accepting it.
+    parse_frontend_config(
+        ["--direct", "--engine-url", "http://a:30001", "--model-name", "qwen"]
+    )

@@ -359,14 +359,18 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
-            if self.direct_backend == "policy-scheduler" and self.router_mode not in (
-                "round-robin",
-                "random",
-                "least-loaded",
-            ):
-                raise ValueError(
-                    "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
-                )
+            if self.direct_backend == "policy-scheduler":
+                if self.router_mode not in ("round-robin", "random", "least-loaded"):
+                    raise ValueError(
+                        "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
+                    )
+                if self.model_name is not None:
+                    # Each replica is served under the model name its scheduler reports,
+                    # so the flag would be ignored.
+                    raise ValueError(
+                        "policy-scheduler serves each replica under the model name its "
+                        "scheduler reports, so it cannot be combined with --model-name"
+                    )
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"
         elif self.engine_urls:
