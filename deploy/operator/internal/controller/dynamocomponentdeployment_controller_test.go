@@ -182,6 +182,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		multinode        bool
 		legacyWorkload   bool // the LWS uses the legacy name, which is not selected while unready
 		renderable       bool // no checkpointRef, so rendering succeeds and only the create fails
+		readTimeout      bool // dependency read fails instead of reporting a missing snapshot
 		replicas         int32
 		workloadOwner    string // "dcd", "other", or "" for no existing workload
 		workloadReplicas int32
@@ -197,6 +198,9 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
 		{name: "unready legacy LeaderWorkerSet of a DCD scaled to zero is scaled down", dcdName: strings.Repeat("a", 49), multinode: true, legacyWorkload: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
 		{name: "failed create of a rendered Deployment stays an error", renderable: true, replicas: 0, wantErr: "injected create failure"},
+		{name: "Deployment dependency timeout stays retryable at zero", readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
+		{name: "LeaderWorkerSet dependency timeout stays retryable at zero", multinode: true, readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
+		{name: "LeaderWorkerSet above a DCD target drains and keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -258,6 +262,12 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				WithObjects(objects...).
 				WithStatusSubresource(objects...).
 				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok && tt.readTimeout {
+							return k8serrors.NewTimeoutError("injected snapshot read timeout", 1)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 						if _, ok := obj.(*appsv1.Deployment); ok && tt.renderable {
 							return errors.New("injected create failure")
@@ -295,34 +305,64 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 					require.Equal(t, tt.wantReplicas, *live.Spec.Replicas)
 				}
 			}
-			if tt.wantErr != "" {
+			if tt.readTimeout {
+				require.True(t, k8serrors.IsTimeout(err), "the original API read error stays visible")
+			}
+			if tt.workloadOwner == "other" || tt.renderable || tt.readTimeout {
 				return
 			}
 
 			t.Log("Check the DCD reports the scale-down with the render error and observes its generation")
 			var stored v1beta1.DynamoComponentDeployment
 			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
-			require.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
-			require.NotNil(t, stored.Status.Component)
-			wantStatusReplicas := tt.workloadReplicas
-			if tt.legacyWorkload {
-				wantStatusReplicas = 0 // status reports the selected LWS name, which does not exist
+			if tt.wantErr == "" {
+				require.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
+			} else {
+				require.NotEqual(t, dcd.Generation, stored.Status.ObservedGeneration)
 			}
-			require.Equal(t, wantStatusReplicas, stored.Status.Component.Replicas, "replica status comes from the live selected workload")
+			require.NotNil(t, stored.Status.Component)
+			require.Equal(t, tt.workloadReplicas, stored.Status.Component.Replicas, "replica status comes from every observed owned workload")
+			if tt.legacyWorkload {
+				require.Equal(t, []string{workload.GetName()}, stored.Status.Component.ComponentNames)
+			}
 			available := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
 			require.NotNil(t, available)
 			require.Equal(t, metav1.ConditionFalse, available.Status)
-			require.Equal(t, dcdReasonScaledDownWithoutRender, available.Reason)
+			if tt.wantErr == "" {
+				require.Equal(t, dcdReasonScaledDownWithoutRender, available.Reason)
+			} else {
+				require.Equal(t, "Reconciling", available.Reason)
+			}
 			require.Contains(t, available.Message, "missing-snapshot")
 
-			t.Log("Check the reconcile reports a change only when it patched the workload")
 			noChanges := false
 			for len(recorder.Events) > 0 {
 				if strings.Contains(<-recorder.Events, "No changes to dynamo deployment") {
 					noChanges = true
 				}
 			}
-			require.Equal(t, tt.workloadReplicas == tt.wantReplicas, noChanges)
+			if tt.wantErr == "" {
+				require.Equal(t, tt.workloadReplicas == tt.wantReplicas, noChanges)
+			}
+
+			t.Log("Report the workload controller's drain progress on the next reconcile")
+			if tt.workloadOwner == "dcd" {
+				switch live := workload.(type) {
+				case *appsv1.Deployment:
+					live.Status.Replicas = tt.wantReplicas
+				case *leaderworkersetv1.LeaderWorkerSet:
+					live.Status.Replicas = tt.wantReplicas
+				}
+				require.NoError(t, kubeClient.Status().Update(ctx, workload))
+				_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
+				require.Equal(t, tt.wantReplicas, stored.Status.Component.Replicas)
+			}
 		})
 	}
 }
@@ -3376,7 +3416,7 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 				Namespace: "default",
 			}
 
-			err = reconciler.setStatusConditionAndServiceReplicaStatus(ctx, dcd, tt.componentReconcileResult)
+			err = reconciler.setStatusConditionAndServiceReplicaStatus(ctx, dcd, tt.componentReconcileResult, true)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 
 			// Fetch the updated DCD to verify status was set
@@ -3433,7 +3473,7 @@ func TestSetStatusConditionAndServiceReplicaStatusPublishesGPUShape(t *testing.T
 	}
 
 	t.Log("Publish the renderer-provided shape in DCD status")
-	require.NoError(t, reconciler.setStatusConditionAndServiceReplicaStatus(t.Context(), dcd, reconcileResult))
+	require.NoError(t, reconciler.setStatusConditionAndServiceReplicaStatus(t.Context(), dcd, reconcileResult, true))
 	updated := &v1beta1.DynamoComponentDeployment{}
 	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(dcd), updated))
 	require.NotNil(t, updated.Status.Component.GPUsPerEngine)
@@ -3443,7 +3483,7 @@ func TestSetStatusConditionAndServiceReplicaStatusPublishesGPUShape(t *testing.T
 
 	t.Log("Publish an explicit zero after a successful non-GPU observation")
 	reconcileResult.gpuShape = &dynamo.GPUShape{}
-	require.NoError(t, reconciler.setStatusConditionAndServiceReplicaStatus(t.Context(), dcd, reconcileResult))
+	require.NoError(t, reconciler.setStatusConditionAndServiceReplicaStatus(t.Context(), dcd, reconcileResult, true))
 	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(dcd), updated))
 	require.NotNil(t, updated.Status.Component.GPUsPerEngine)
 	require.NotNil(t, updated.Status.Component.GPUsPerReplica)
