@@ -84,18 +84,8 @@ class TestPoint:
     prometheus: Optional[PrometheusSnapshot] = None
 
 
-# Top-level keys read by _extract_aiperf_metrics; a file with none of them
-# holds no measurements.
-AIPERF_METRIC_KEYS = frozenset(
-    {
-        "time_to_first_token",
-        "ttft",
-        "inter_token_latency",
-        "itl",
-        "output_token_throughput",
-        "request_throughput",
-    }
-)
+# Latency keys compare_runs reads; a file without one holds no measurements.
+AIPERF_LATENCY_KEYS = ("time_to_first_token", "ttft", "inter_token_latency", "itl")
 
 
 def parse_aiperf_json(path: Path) -> Optional[AiperfResult]:
@@ -118,7 +108,9 @@ def parse_aiperf_json(path: Path) -> Optional[AiperfResult]:
                 continue
             # Skip files without measurements (e.g. config.json), whose
             # missing latencies would otherwise read as 0 ms.
-            if isinstance(data, dict) and AIPERF_METRIC_KEYS & data.keys():
+            if isinstance(data, dict) and any(
+                isinstance(data.get(k), dict) for k in AIPERF_LATENCY_KEYS
+            ):
                 return _extract_aiperf_metrics(data)
     return None
 
@@ -367,10 +359,11 @@ def compare_runs(
     for key in common_keys:
         bp = baseline_map[key]
         cp = candidate_map[key]
+        label = f"c{key[0]}_isl{key[1]}"
 
         if not bp.aiperf or not cp.aiperf:
             print(
-                f"{'c' + str(key[0]) + '_isl' + str(key[1]):>20} "
+                f"{label:>20} "
                 f"{_ms_cell(bp.aiperf, 'ttft_p50_ms')} "
                 f"{_ms_cell(cp.aiperf, 'ttft_p50_ms')} {'-':>8} "
                 f"{_ms_cell(bp.aiperf, 'itl_p50_ms')} "
@@ -398,12 +391,12 @@ def compare_runs(
         status = "OK"
         if ttft_delta > threshold_pct or itl_delta > threshold_pct:
             status = "REGRESSION"
-            regressions.append((f"c{key[0]}_isl{key[1]}", ttft_delta, itl_delta))
+            regressions.append((label, ttft_delta, itl_delta))
         elif ttft_delta < -threshold_pct or itl_delta < -threshold_pct:
             status = "IMPROVED"
 
         print(
-            f"{'c' + str(key[0]) + '_isl' + str(key[1]):>20} "
+            f"{label:>20} "
             f"{bp.aiperf.ttft_p50_ms:>12.2f} {cp.aiperf.ttft_p50_ms:>12.2f} "
             f"{ttft_delta:>+7.1f}% "
             f"{bp.aiperf.itl_p50_ms:>12.2f} {cp.aiperf.itl_p50_ms:>12.2f} "
