@@ -132,13 +132,16 @@ mod tests {
     // ── Request message formatter ────────────────────────────────────────────
 
     #[test]
-    fn format_request_message_ordering_sanitization_and_truncation() {
+    fn format_minimal_message() {
         assert_eq!(
             super::format_request_message("abc", &[]),
             "dynamo.request rid=abc"
         );
+    }
 
-        let ordered = super::format_request_message(
+    #[test]
+    fn format_orders_leading_keys_then_sorted_rest() {
+        let msg = super::format_request_message(
             "r1",
             &[
                 ("zeta", "z"),
@@ -149,23 +152,32 @@ mod tests {
             ],
         );
         assert_eq!(
-            ordered,
+            msg,
             "dynamo.request rid=r1 trace=t xrid=x engine_rid=e alpha=a zeta=z"
         );
+    }
 
-        let omitted = super::format_request_message(
+    #[test]
+    fn format_omits_empty_and_fully_dropped_values() {
+        let msg = super::format_request_message(
             "r",
             &[("xrid", ""), ("a", "\u{1}\u{7f}"), ("b", "ok"), ("", "v")],
         );
-        assert_eq!(omitted, "dynamo.request rid=r b=ok");
+        assert_eq!(msg, "dynamo.request rid=r b=ok");
+    }
 
-        let sanitized = super::format_request_message(
+    #[test]
+    fn format_sanitizes_whitespace_and_control_chars() {
+        let msg = super::format_request_message(
             "a b\tc\nd",
             &[("xrid", "x y\u{0}z\r\n"), ("k=ey v", "v")],
         );
-        assert_eq!(sanitized, "dynamo.request rid=a_b_c_d xrid=x_yz__ k_ey_v=v");
-        assert_eq!(sanitized.matches(' ').count(), 3);
+        assert_eq!(msg, "dynamo.request rid=a_b_c_d xrid=x_yz__ k_ey_v=v");
+        assert_eq!(msg.matches(' ').count(), 3);
+    }
 
+    #[test]
+    fn format_truncates_on_char_boundary() {
         let long = "a".repeat(500);
         let msg = super::format_request_message(&long, &[]);
         assert_eq!(

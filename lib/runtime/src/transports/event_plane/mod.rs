@@ -1039,7 +1039,7 @@ mod tests {
     use crate::utils::ip_resolver::test_support::StubResolver;
 
     #[test]
-    fn direct_zmq_advertise_host_resolution() {
+    fn direct_zmq_automatic_host_selection() {
         let mut resolver = StubResolver::not_found();
         resolver.interfaces = vec![
             ("lo", "127.0.0.1".parse().unwrap()),
@@ -1064,39 +1064,66 @@ mod tests {
             .unwrap(),
             "192.0.2.20".parse::<IpAddr>().unwrap()
         );
+    }
 
-        let mut env_resolver = StubResolver::not_found();
-        env_resolver.interfaces = vec![
+    #[test]
+    fn direct_zmq_advertise_host_from_env_resolves_ips_and_interfaces() {
+        let mut resolver = StubResolver::not_found();
+        resolver.interfaces = vec![
             ("ib0", "192.0.2.20".parse().unwrap()),
             ("ib6", "2001:db8::20".parse().unwrap()),
         ];
-        for (configured, expected) in [
-            (" 192.0.2.10 ", "192.0.2.10"),
-            ("ib0", "192.0.2.20"),
-            ("ib6", "2001:db8::20"),
-            ("2001:db8::10", "2001:db8::10"),
-            ("[2001:db8::10]", "2001:db8::10"),
-        ] {
-            assert_eq!(
-                temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some(configured))], || {
-                    event_plane_host_from_env_with_resolver(&env_resolver)
-                })
-                .unwrap(),
-                expected.parse::<IpAddr>().unwrap()
-            );
-        }
 
-        let mut v6_resolver = StubResolver::not_found();
-        v6_resolver.interfaces = vec![("eth0", "2001:db8::1".parse().unwrap())];
-        for empty in [None, Some(" \t")] {
+        assert_eq!(
+            temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some(" 192.0.2.10 "))], || {
+                event_plane_host_from_env_with_resolver(&resolver)
+            })
+            .unwrap(),
+            "192.0.2.10".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some("ib0"))], || {
+                event_plane_host_from_env_with_resolver(&resolver)
+            })
+            .unwrap(),
+            "192.0.2.20".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some("ib6"))], || {
+                event_plane_host_from_env_with_resolver(&resolver)
+            })
+            .unwrap(),
+            "2001:db8::20".parse::<IpAddr>().unwrap()
+        );
+        for host in ["2001:db8::10", "[2001:db8::10]"] {
             assert_eq!(
-                temp_env::with_vars([(DYN_EVENT_PLANE_HOST, empty)], || {
-                    event_plane_host_from_env_with_resolver(&v6_resolver)
+                temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some(host))], || {
+                    event_plane_host_from_env_with_resolver(&resolver)
                 })
                 .unwrap(),
-                "2001:db8::1".parse::<IpAddr>().unwrap()
+                "2001:db8::10".parse::<IpAddr>().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn direct_zmq_advertise_host_falls_back_to_ipv6_and_rejects_wildcards() {
+        let mut resolver = StubResolver::not_found();
+        resolver.interfaces = vec![("eth0", "2001:db8::1".parse().unwrap())];
+        assert_eq!(
+            temp_env::with_vars([(DYN_EVENT_PLANE_HOST, None::<&str>)], || {
+                event_plane_host_from_env_with_resolver(&resolver)
+            })
+            .unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some(" \t"))], || {
+                event_plane_host_from_env_with_resolver(&resolver)
+            })
+            .unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
 
         for host in [
             "0.0.0.0",
@@ -1106,7 +1133,7 @@ mod tests {
             "[::ffff:0.0.0.0]",
         ] {
             let error = temp_env::with_vars([(DYN_EVENT_PLANE_HOST, Some(host))], || {
-                event_plane_host_from_env_with_resolver(&v6_resolver)
+                event_plane_host_from_env_with_resolver(&resolver)
             })
             .unwrap_err();
             assert_eq!(
@@ -1119,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_zmq_endpoint_formatting_and_topology_selection() {
+    fn direct_zmq_public_endpoint_formats_ipv4_and_ipv6() {
         assert_eq!(
             direct_zmq_public_endpoint("192.0.2.10".parse().unwrap(), "tcp://0.0.0.0:4321")
                 .unwrap(),
@@ -1129,36 +1156,6 @@ mod tests {
             direct_zmq_public_endpoint("2001:db8::10".parse().unwrap(), "tcp://[::]:4321").unwrap(),
             "tcp://[2001:db8::10]:4321"
         );
-
-        let lookup = |url: Option<&str>, enabled: Option<&str>| {
-            let url = url.map(std::ffi::OsString::from);
-            let enabled = enabled.map(std::ffi::OsString::from);
-            move |key: &str| match key {
-                broker_env::DYN_ZMQ_BROKER_URL => url.clone(),
-                broker_env::DYN_ZMQ_BROKER_ENABLED => enabled.clone(),
-                _ => None,
-            }
-        };
-        assert!(uses_direct_zmq_from_lookup(
-            EventTransportKind::Zmq,
-            lookup(None, None)
-        ));
-        assert!(!uses_direct_zmq_from_lookup(
-            EventTransportKind::Zmq,
-            lookup(Some("xsub=tcp://broker:5555,xpub=tcp://broker:5556"), None)
-        ));
-        assert!(!uses_direct_zmq_from_lookup(
-            EventTransportKind::Zmq,
-            lookup(None, Some("true"))
-        ));
-        assert!(uses_direct_zmq_from_lookup(
-            EventTransportKind::Zmq,
-            lookup(None, Some("false"))
-        ));
-        assert!(!uses_direct_zmq_from_lookup(
-            EventTransportKind::Nats,
-            lookup(None, None)
-        ));
     }
 
     #[rstest::rstest]
@@ -1316,6 +1313,40 @@ mod tests {
                 "publisher ID {publisher_id} must survive an f64 round trip"
             );
         }
+    }
+
+    #[test]
+    fn direct_zmq_topology_selection_is_narrow() {
+        let lookup = |url: Option<&str>, enabled: Option<&str>| {
+            let url = url.map(std::ffi::OsString::from);
+            let enabled = enabled.map(std::ffi::OsString::from);
+            move |key: &str| match key {
+                broker_env::DYN_ZMQ_BROKER_URL => url.clone(),
+                broker_env::DYN_ZMQ_BROKER_ENABLED => enabled.clone(),
+                _ => None,
+            }
+        };
+
+        assert!(uses_direct_zmq_from_lookup(
+            EventTransportKind::Zmq,
+            lookup(None, None)
+        ));
+        assert!(!uses_direct_zmq_from_lookup(
+            EventTransportKind::Zmq,
+            lookup(Some("xsub=tcp://broker:5555,xpub=tcp://broker:5556"), None)
+        ));
+        assert!(!uses_direct_zmq_from_lookup(
+            EventTransportKind::Zmq,
+            lookup(None, Some("true"))
+        ));
+        assert!(uses_direct_zmq_from_lookup(
+            EventTransportKind::Zmq,
+            lookup(None, Some("false"))
+        ));
+        assert!(!uses_direct_zmq_from_lookup(
+            EventTransportKind::Nats,
+            lookup(None, None)
+        ));
     }
 
     #[tokio::test]
@@ -1874,5 +1905,21 @@ mod tests {
                 format!("{expected_prefix}.kv%2Eevents%2F%2A")
             );
         }
+    }
+
+    #[test]
+    fn test_event_scope_accessors() {
+        let ns_scope = EventScope::Namespace {
+            name: "my-ns".to_string(),
+        };
+        assert_eq!(ns_scope.namespace(), "my-ns");
+        assert_eq!(ns_scope.component(), None);
+
+        let comp_scope = EventScope::Component {
+            namespace: "my-ns".to_string(),
+            component: "my-comp".to_string(),
+        };
+        assert_eq!(comp_scope.namespace(), "my-ns");
+        assert_eq!(comp_scope.component(), Some("my-comp"));
     }
 }

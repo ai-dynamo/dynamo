@@ -1251,8 +1251,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_tls_env_matrix() {
-        if crate::test_utils::run_isolated(concat!(module_path!(), "::new_tls_env_matrix"), &[]) {
+    async fn new_no_tls_env_is_plaintext() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::new_no_tls_env_is_plaintext"),
+            &[],
+        ) {
+            return;
+        }
+
+        let token = CancellationToken::new();
+        temp_env::with_vars_unset(["DYN_TCP_TLS_CERT_PATH", "DYN_TCP_TLS_KEY_PATH"], || {
+            let server =
+                SharedTcpServer::new("127.0.0.1:0".parse().unwrap(), token.clone()).unwrap();
+            assert!(server.tls_acceptor.is_none());
+        });
+        token.cancel();
+    }
+
+    #[tokio::test]
+    async fn new_partial_tls_config_errors() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::new_partial_tls_config_errors"),
+            &[],
+        ) {
             return;
         }
 
@@ -1260,35 +1281,52 @@ mod tests {
         let cert_str = cert.path().to_str().unwrap();
         let key_str = key.path().to_str().unwrap();
         let token = CancellationToken::new();
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-
-        temp_env::with_vars_unset(["DYN_TCP_TLS_CERT_PATH", "DYN_TCP_TLS_KEY_PATH"], || {
-            let server = SharedTcpServer::new(bind_addr, token.clone()).unwrap();
-            assert!(server.tls_acceptor.is_none());
-        });
-
-        for partial in [
+        // only cert set -> returns Err (must not panic)
+        temp_env::with_vars(
             [
                 ("DYN_TCP_TLS_CERT_PATH", Some(cert_str)),
                 ("DYN_TCP_TLS_KEY_PATH", None),
             ],
+            || {
+                assert!(
+                    SharedTcpServer::new("127.0.0.1:0".parse().unwrap(), token.clone()).is_err()
+                );
+            },
+        );
+        // only key set -> returns Err
+        temp_env::with_vars(
             [
                 ("DYN_TCP_TLS_CERT_PATH", None),
                 ("DYN_TCP_TLS_KEY_PATH", Some(key_str)),
             ],
-        ] {
-            temp_env::with_vars(partial, || {
-                assert!(SharedTcpServer::new(bind_addr, token.clone()).is_err());
-            });
+            || {
+                assert!(
+                    SharedTcpServer::new("127.0.0.1:0".parse().unwrap(), token.clone()).is_err()
+                );
+            },
+        );
+        token.cancel();
+    }
+
+    #[tokio::test]
+    async fn new_both_paths_enables_tls() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::new_both_paths_enables_tls"),
+            &[],
+        ) {
+            return;
         }
 
+        let (cert, key) = self_signed_pair();
+        let token = CancellationToken::new();
         temp_env::with_vars(
             [
-                ("DYN_TCP_TLS_CERT_PATH", Some(cert_str)),
-                ("DYN_TCP_TLS_KEY_PATH", Some(key_str)),
+                ("DYN_TCP_TLS_CERT_PATH", Some(cert.path().to_str().unwrap())),
+                ("DYN_TCP_TLS_KEY_PATH", Some(key.path().to_str().unwrap())),
             ],
             || {
-                let server = SharedTcpServer::new(bind_addr, token.clone()).unwrap();
+                let server =
+                    SharedTcpServer::new("127.0.0.1:0".parse().unwrap(), token.clone()).unwrap();
                 assert!(server.tls_acceptor.is_some());
             },
         );
@@ -1296,9 +1334,9 @@ mod tests {
     }
 
     #[test]
-    fn request_plane_tls_acceptor_mtls_matrix() {
+    fn request_plane_tls_acceptor_enables_mtls() {
         let (cert, key) = self_signed_pair();
-
+        // cert + key + client CA -> mTLS acceptor built.
         assert!(
             SharedTcpServer::request_plane_tls_acceptor(
                 Some(cert.path()),
@@ -1308,8 +1346,12 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
 
-        let error = SharedTcpServer::request_plane_tls_acceptor(None, None, Some(cert.path()))
+    #[test]
+    fn request_plane_tls_rejects_client_ca_without_server_identity() {
+        let (client_ca, _) = self_signed_pair();
+        let error = SharedTcpServer::request_plane_tls_acceptor(None, None, Some(client_ca.path()))
             .err()
             .expect("a client CA without a server certificate/key must fail");
         assert!(
@@ -1317,7 +1359,11 @@ mod tests {
                 .to_string()
                 .contains("DYN_TCP_TLS_CLIENT_CA_CERT_PATH requires")
         );
+    }
 
+    #[test]
+    fn request_plane_tls_reads_client_ca_path() {
+        let (cert, key) = self_signed_pair();
         let error = SharedTcpServer::request_plane_tls_acceptor(
             Some(cert.path()),
             Some(key.path()),

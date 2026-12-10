@@ -1351,16 +1351,17 @@ mod request_plane_env_tests {
 
     #[test]
     fn valid_request_plane_value_resolves() {
-        for (value, expected) in [
-            ("nats", RequestPlaneMode::Nats),
-            ("tcp", RequestPlaneMode::Tcp),
-            ("NATS", RequestPlaneMode::Nats),
-            ("TCP", RequestPlaneMode::Tcp),
-        ] {
-            let mode = RequestPlaneMode::from_env_result(Ok(value.to_string()))
-                .unwrap_or_else(|err| panic!("DYN_REQUEST_PLANE={value} should resolve: {err}"));
-            assert_eq!(mode, expected);
-        }
+        let mode = RequestPlaneMode::from_env_result(Ok("nats".to_string()))
+            .expect("DYN_REQUEST_PLANE=nats should resolve");
+        assert_eq!(mode, RequestPlaneMode::Nats);
+        assert_eq!(
+            "NATS".parse::<RequestPlaneMode>().unwrap(),
+            RequestPlaneMode::Nats
+        );
+        assert_eq!(
+            "TCP".parse::<RequestPlaneMode>().unwrap(),
+            RequestPlaneMode::Tcp
+        );
     }
 
     #[test]

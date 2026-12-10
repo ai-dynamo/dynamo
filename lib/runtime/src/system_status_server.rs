@@ -1027,72 +1027,6 @@ mod tests {
         assert_eq!(advertised, "127.0.0.1:8080".parse().unwrap());
     }
 
-    /// `/v1/loras` compat shim: missing handler returns a clear error, an
-    /// `update/<name>` route in `engine_routes()` resolves and parses into
-    /// `LoraResponse`, and a logical `{"status":"error"}` payload is preserved.
-    #[tokio::test]
-    async fn test_call_lora_endpoint_engine_routes_and_errors() {
-        use crate::config::environment_names::runtime::system as env_system;
-
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            let runtime = crate::Runtime::from_current().unwrap();
-            let drt = crate::DistributedRuntime::new(
-                runtime,
-                crate::distributed::DistributedConfig::process_local(),
-            )
-            .await
-            .unwrap();
-
-            let err = call_lora_endpoint(&drt, "load_lora", serde_json::json!({}))
-                .await
-                .expect_err("missing handler must error");
-            assert!(
-                err.to_string().contains("LoRA management not available"),
-                "expected explicit unavailable message, got: {err}"
-            );
-
-            let ok_cb: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
-                Box::pin(async move {
-                    Ok(serde_json::json!({
-                        "status": "success",
-                        "lora_name": "adapterA",
-                        "lora_id": 42,
-                    }))
-                })
-            });
-            drt.engine_routes().register("update/load_lora", ok_cb);
-            assert!(drt.local_endpoint_registry().get("load_lora").is_none());
-
-            let response = call_lora_endpoint(
-                &drt,
-                "load_lora",
-                serde_json::json!({"lora_name": "adapterA"}),
-            )
-            .await
-            .expect("engine_routes fallback should resolve the control");
-            assert_eq!(response.status, "success");
-            assert_eq!(response.lora_name.as_deref(), Some("adapterA"));
-            assert_eq!(response.lora_id, Some(42));
-
-            let err_cb: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
-                Box::pin(async move {
-                    Ok(serde_json::json!({
-                        "status": "error",
-                        "message": "adapter not found",
-                    }))
-                })
-            });
-            drt.engine_routes().register("update/unload_lora", err_cb);
-
-            let response = call_lora_endpoint(&drt, "unload_lora", serde_json::json!({}))
-                .await
-                .expect("a non-raising callback returns Ok even on logical error");
-            assert_eq!(response.status, "error");
-            assert_eq!(response.message.as_deref(), Some("adapter not found"));
-        })
-        .await;
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn test_rebinding_listener_serves_again_after_listener_shutdown() {
@@ -1801,6 +1735,96 @@ mod integration_tests {
                 );
             },
         )
+        .await;
+    }
+
+    /// `/v1/loras` compat shim: with the legacy local registry empty, a LoRA
+    /// update registered in `engine_routes()` under `update/<name>` resolves via
+    /// the fallback and its JSON response is parsed into a `LoraResponse`. This
+    /// is the path unified-backend workers take for `/v1/loras`.
+    #[tokio::test]
+    async fn test_call_lora_endpoint_resolves_via_engine_routes() {
+        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
+            let drt = create_test_drt_async().await;
+
+            let callback: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({
+                        "status": "success",
+                        "lora_name": "adapterA",
+                        "lora_id": 42,
+                    }))
+                })
+            });
+            // Unified Worker registers LoRA ops under the `update/` namespace.
+            drt.engine_routes().register("update/load_lora", callback);
+
+            // Local registry is empty, so resolution must fall through to
+            // engine_routes.
+            assert!(drt.local_endpoint_registry().get("load_lora").is_none());
+
+            let response = call_lora_endpoint(
+                &drt,
+                "load_lora",
+                serde_json::json!({"lora_name": "adapterA"}),
+            )
+            .await
+            .expect("engine_routes fallback should resolve the control");
+
+            assert_eq!(response.status, "success");
+            assert_eq!(response.lora_name.as_deref(), Some("adapterA"));
+            assert_eq!(response.lora_id, Some(42));
+        })
+        .await;
+    }
+
+    /// When neither the local registry nor `engine_routes()` holds the name,
+    /// the caller gets an explicit "LoRA management not available" error
+    /// rather than an opaque "endpoint not found".
+    #[tokio::test]
+    async fn test_call_lora_endpoint_missing_returns_clean_error() {
+        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
+            let drt = create_test_drt_async().await;
+
+            let err = call_lora_endpoint(&drt, "load_lora", serde_json::json!({}))
+                .await
+                .expect_err("missing handler must error");
+
+            assert!(
+                err.to_string().contains("LoRA management not available"),
+                "expected explicit unavailable message, got: {err}"
+            );
+        })
+        .await;
+    }
+
+    /// An update callback that returns `{"status":"error",...}` (rather than
+    /// raising) surfaces as a `LoraResponse{status:"error"}`. The `/v1/loras`
+    /// load/unload handlers map this to HTTP 500, preserving legacy semantics;
+    /// the direct `/engine/*` route would instead return HTTP 200 + this JSON.
+    #[tokio::test]
+    async fn test_call_lora_endpoint_propagates_error_status() {
+        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
+            let drt = create_test_drt_async().await;
+
+            let callback: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({
+                        "status": "error",
+                        "message": "adapter not found",
+                    }))
+                })
+            });
+            // Unified Worker registers LoRA ops under the `update/` namespace.
+            drt.engine_routes().register("update/unload_lora", callback);
+
+            let response = call_lora_endpoint(&drt, "unload_lora", serde_json::json!({}))
+                .await
+                .expect("a non-raising callback returns Ok even on logical error");
+
+            assert_eq!(response.status, "error");
+            assert_eq!(response.message.as_deref(), Some("adapter not found"));
+        })
         .await;
     }
 }

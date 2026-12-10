@@ -2936,11 +2936,14 @@ mod tests {
     }
 
     #[test]
-    fn error_payload_round_trip_and_untyped_fallbacks() {
-        let legacy = decode_error_payload(b"generate failed").unwrap();
-        assert_eq!(&*legacy, "generate failed");
-        assert!(legacy.typed_error.is_none());
+    fn error_payload_legacy_utf8_stays_untyped() {
+        let decoded = decode_error_payload(b"generate failed").unwrap();
+        assert_eq!(&*decoded, "generate failed");
+        assert!(decoded.typed_error.is_none());
+    }
 
+    #[test]
+    fn error_payload_round_trips_typed_refusal() {
         let original = StreamPrologueError::new(
             "Generate Error: multimodal input is not supported by this backend",
             DynamoError::builder()
@@ -2962,18 +2965,32 @@ mod tests {
             decoded.typed_error.map(|e| e.error_type()),
             Some(ErrorType::Backend(BackendError::InvalidArgument))
         );
+    }
 
-        for untyped_json in [
-            &br#"{"message":"unsupported media type","code":415}"#[..],
-            &br#"{"error":"failed","code":500}"#[..],
-        ] {
-            let decoded = decode_error_payload(untyped_json).unwrap();
-            assert_eq!(decoded.message.as_bytes(), untyped_json);
-            assert!(
-                decoded.typed_error.is_none(),
-                "untagged JSON envelope must stay untyped"
-            );
-        }
+    #[test]
+    fn error_payload_python_envelope_is_not_a_prologue() {
+        let envelope = br#"{"message":"unsupported media type","code":415}"#;
+        let decoded = decode_error_payload(envelope).unwrap();
+        assert_eq!(decoded.message.as_bytes(), envelope);
+        assert!(
+            decoded.typed_error.is_none(),
+            "a Python HTTP envelope must stay the untyped message, not a prologue"
+        );
+    }
+
+    #[test]
+    fn error_payload_legacy_json_with_decoy_error_field_is_preserved() {
+        let envelope = br#"{"error":"failed","code":500}"#;
+        let decoded = decode_error_payload(envelope).unwrap();
+        assert_eq!(
+            decoded.message.as_bytes(),
+            envelope,
+            "untagged legacy JSON must be preserved byte-for-byte"
+        );
+        assert!(
+            decoded.typed_error.is_none(),
+            "a decoy error field must not be classified as a typed prologue"
+        );
     }
 
     #[tokio::test]

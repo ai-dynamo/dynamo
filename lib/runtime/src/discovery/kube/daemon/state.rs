@@ -255,7 +255,33 @@ impl JoinTable {
     }
 
     #[cfg(test)]
-    fn cr_uid(&self, cr_key: &str) -> Option<&str> {
+    pub(super) fn apply_readiness_scan(
+        &mut self,
+        next: HashMap<String, (u64, String)>,
+    ) -> Vec<DiscoveryEvent> {
+        let next = next
+            .into_iter()
+            .map(|(cr_key, (instance_id, pod_uid))| {
+                (cr_key, ReadinessEntry::ready(instance_id, pod_uid))
+            })
+            .collect();
+        let mut changes = BatchChanges::default();
+        self.replace_readiness(next, &mut changes);
+        changes.finish(self).events
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_cr_scan(
+        &mut self,
+        next: HashMap<String, CachedCrMetadata>,
+    ) -> Vec<DiscoveryEvent> {
+        let mut changes = BatchChanges::default();
+        self.replace_crs(next, &mut changes);
+        changes.finish(self).events
+    }
+
+    #[cfg(test)]
+    pub(super) fn cr_uid(&self, cr_key: &str) -> Option<&str> {
         self.right.get(cr_key)?.uid.as_deref()
     }
 
@@ -555,90 +581,6 @@ mod tests {
         assert!(publication.events.is_empty());
         assert!(publication.state_changes.is_empty());
         assert_eq!(table.cr_uid("worker"), Some("C2"));
-
-        // Re-applying an identical CR emits no events, and removing the CR evicts the worker.
-        let same_rev = apply_crs(
-            &mut table,
-            HashMap::from([("worker".to_string(), cached("C2", TEST_POD_UID))]),
-        );
-        assert!(same_rev.events.is_empty());
-        assert!(same_rev.state_changes.is_empty());
-
-        let evicted = apply_crs(&mut table, HashMap::new());
-        assert!(
-            evicted
-                .events
-                .iter()
-                .any(|e| matches!(e, DiscoveryEvent::Removed(_)))
-        );
-        assert!(matches!(
-            evicted.state_changes.as_slice(),
-            [StateChange::Remove(1)]
-        ));
-        assert!(!table.known.contains_key(&1));
-    }
-
-    #[test]
-    fn pod_and_cr_owner_uid_changes_evict_and_rejoin() {
-        let mut table = JoinTable::new();
-
-        // Pod U1 + CR owner U1 -> joined.
-        apply_readiness(
-            &mut table,
-            HashMap::from([("worker-0".to_string(), ready(1, "pod-uid-U1"))]),
-        );
-        apply_crs(
-            &mut table,
-            HashMap::from([("worker-0".to_string(), cached("cr-uid-1", "pod-uid-U1"))]),
-        );
-        assert!(table.known.contains_key(&1));
-
-        // Pod U2 replaces U1 in readiness -> U1 evicted; old CR (owner U1) must not rejoin U2.
-        let replaced = apply_readiness(
-            &mut table,
-            HashMap::from([("worker-0".to_string(), ready(1, "pod-uid-U2"))]),
-        );
-        assert!(
-            replaced
-                .events
-                .iter()
-                .any(|e| matches!(e, DiscoveryEvent::Removed(_)))
-        );
-        assert!(!table.known.contains_key(&1));
-        assert!(
-            apply_crs(
-                &mut table,
-                HashMap::from([("worker-0".to_string(), cached("cr-uid-1", "pod-uid-U1"))]),
-            )
-            .events
-            .is_empty()
-        );
-
-        // New CR with owner U2 arrives -> U2 joins.
-        let rejoined = apply_crs(
-            &mut table,
-            HashMap::from([("worker-0".to_string(), cached("cr-uid-2", "pod-uid-U2"))]),
-        );
-        assert!(
-            rejoined
-                .events
-                .iter()
-                .any(|e| matches!(e, DiscoveryEvent::Added(_)))
-        );
-        assert!(table.known.contains_key(&1));
-
-        // In-place CR owner change while pod U2 is still ready -> evicts U2.
-        let owner_changed = apply_crs(
-            &mut table,
-            HashMap::from([("worker-0".to_string(), cached("cr-uid-2", "pod-uid-U3"))]),
-        );
-        assert!(
-            owner_changed
-                .events
-                .iter()
-                .any(|e| matches!(e, DiscoveryEvent::Removed(_)))
-        );
-        assert!(!table.known.contains_key(&1));
     }
 
     #[test]

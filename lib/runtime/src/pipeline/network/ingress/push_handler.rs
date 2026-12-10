@@ -1274,31 +1274,45 @@ mod tests {
     type TestResponse = Annotated<serde_json::Value>;
     type TestIngress = Ingress<SingleIn<TestRequest>, ManyOut<TestResponse>>;
 
+    /// The positive half of the recovery hop: a worker's typed refusal, boxed
+    /// into the `anyhow::Error` payload of `PipelineError::GenerateError`,
+    /// comes back out with its type intact.
     #[test]
-    fn typed_error_from_pipeline_error_classifies_causes() {
-        let generate_err = PipelineError::GenerateError(anyhow::Error::new(
+    fn generate_error_payload_keeps_the_workers_error_type() {
+        let e = PipelineError::GenerateError(anyhow::Error::new(
             DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::InvalidArgument))
                 .message("multimodal input is not supported by this backend")
                 .build(),
         ));
+
         assert_eq!(
-            typed_error_from_pipeline_error(&generate_err).error_type(),
+            typed_error_from_pipeline_error(&e).error_type(),
             ErrorType::Backend(BackendError::InvalidArgument),
             "the worker's type must survive the anyhow payload"
         );
+    }
 
-        let non_generate = PipelineError::DeserializationError("bad request payload".to_string());
-        let internal = typed_error_from_pipeline_error(&non_generate);
-        assert_eq!(internal.class(), ErrorType::Internal);
-        assert_eq!(internal.reason().as_str(), "runtime.unclassified");
+    /// The negative half: a failure that is not a worker's `generate()` error
+    /// has no worker classification and uses the canonical internal fallback.
+    #[test]
+    fn non_generate_pipeline_error_is_internal_unclassified() {
+        let e = PipelineError::DeserializationError("bad request payload".to_string());
+        let error = typed_error_from_pipeline_error(&e);
 
-        let duplicate = PipelineError::GenerateError(anyhow::Error::new(
+        assert_eq!(error.class(), ErrorType::Internal);
+        assert_eq!(error.reason().as_str(), "runtime.unclassified");
+    }
+
+    #[test]
+    fn duplicate_request_id_is_a_conflict() {
+        let e = PipelineError::GenerateError(anyhow::Error::new(
             PipelineError::DuplicateRequestId("same-id".to_string()),
         ));
-        let conflict = typed_error_from_pipeline_error(&duplicate);
-        assert_eq!(conflict.class(), ErrorType::Conflict);
-        assert_eq!(conflict.reason().as_str(), "request.conflict");
+        let error = typed_error_from_pipeline_error(&e);
+
+        assert_eq!(error.class(), ErrorType::Conflict);
+        assert_eq!(error.reason().as_str(), "request.conflict");
     }
 
     #[derive(Clone, Default)]
@@ -1686,8 +1700,11 @@ mod tests {
         )
     }
 
+    /// Losing the `complete_final` send to a client that has already
+    /// torn down is not a worker error. The per-frame branch already makes this
+    /// distinction; the final-marker branch must make it too.
     #[tokio::test]
-    async fn test_publish_final_teardown_error_classification() {
+    async fn test_publish_final_race_with_stopped_context_is_not_an_error() {
         let (publish_final, publish_response) = run_teardown_race(3, Teardown::Stop).await;
         assert_eq!(
             publish_final, 0,
@@ -1697,13 +1714,26 @@ mod tests {
             publish_response, 0,
             "content frames were all delivered before teardown"
         );
+    }
 
+    /// A killed context must stay a counted error. `is_stopped()` is
+    /// `state != Live`, so it is true after `kill()` as well — but the
+    /// response-stream reader kills the context on a TCP read error, so
+    /// suppressing on `is_stopped()` alone would hide real connection
+    /// failures from the very counter meant to surface them.
+    #[tokio::test]
+    async fn test_publish_final_with_killed_context_is_still_an_error() {
         let (publish_final, _) = run_teardown_race(3, Teardown::Kill).await;
         assert_eq!(
             publish_final, 1,
             "a killed context is not a graceful teardown and must still be counted"
         );
+    }
 
+    /// Guards against suppressing too much: with the context still live, a failed
+    /// `complete_final` is a real transport failure and must still be counted.
+    #[tokio::test]
+    async fn test_publish_final_failure_without_stop_is_still_an_error() {
         let (publish_final, _) = run_teardown_race(3, Teardown::TransportOnly).await;
         assert_eq!(
             publish_final, 1,
@@ -1810,14 +1840,22 @@ mod tests {
         notifier.notified().now_or_never().is_some()
     }
 
+    /// Issue #15707: under overload the client often leaves before the engine
+    /// sends its first chunk, so every publish fails. The engine is still
+    /// making progress, so the canary timer must be reset.
     #[tokio::test]
-    async fn pump_response_stream_canary_reset_rules() {
+    async fn publish_failure_with_engine_progress_still_resets_canary() {
         let chunk = TestResponse::from_data(serde_json::json!({ "token": 0 }));
         assert!(
             pump_resets_canary(stream::iter([chunk]), Teardown::TransportOnly, false).await,
             "a produced non-error chunk must reset the canary even when the publish fails"
         );
+    }
 
+    /// Error chunks do not prove the engine is healthy, so they must not reset
+    /// the canary timer even though they are engine output.
+    #[tokio::test]
+    async fn error_only_output_does_not_reset_canary() {
         assert!(
             !pump_resets_canary(
                 stream::iter(vec![TestResponse::from_error("boom")]),
@@ -1827,7 +1865,16 @@ mod tests {
             .await,
             "an error-only chunk must not reset the canary"
         );
+    }
 
+    /// A client timeout kills the request, and the backend answers
+    /// with a token-less `cancelled` frame even when its engine is frozen.
+    /// Neither that frame (dead receiver: the per-frame site) nor the clean end
+    /// of the cancelled stream (live receiver: the end-of-stream site) may
+    /// reset the canary. The clean end of a live stream, even an empty one,
+    /// still does.
+    #[tokio::test]
+    async fn cancelled_request_does_not_reset_canary() {
         let cancelled = || {
             stream::iter([TestResponse::from_data(
                 serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),

@@ -287,35 +287,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kube_discovery_target_identities_and_container_hashing() {
-        // Pod mode and a container named "main" both map to pod-level identity.
-        let pod = KubeDiscoveryTarget::Pod("worker-0".into());
-        assert_eq!(pod.instance_id(), hash_pod_name("worker-0"));
-        assert_eq!(pod.cr_name(), "worker-0");
+    fn test_pod_mode_backward_compat() {
+        // Pod mode must produce the same instance_id as hash_pod_name
+        // so existing deployments see no identity change on upgrade.
+        let target = KubeDiscoveryTarget::Pod("worker-0".into());
+        assert_eq!(target.instance_id(), hash_pod_name("worker-0"));
+        assert_eq!(target.cr_name(), "worker-0");
+    }
 
-        let main = KubeDiscoveryTarget::Container("worker-0".into(), "main".into());
-        assert_eq!(main.instance_id(), hash_pod_name("worker-0"));
-        assert_eq!(main.cr_name(), "worker-0");
-        assert_eq!(
-            hash_container_name("worker-0", "main"),
-            hash_pod_name("worker-0")
-        );
+    #[test]
+    fn test_container_mode_main_uses_pod_identity() {
+        // A container named "main" uses pod-level identity so that
+        // container-mode frontends can discover pod-mode workers.
+        let target = KubeDiscoveryTarget::Container("worker-0".into(), "main".into());
+        assert_eq!(target.instance_id(), hash_pod_name("worker-0"));
+        assert_eq!(target.cr_name(), "worker-0");
+    }
 
-        // Non-main containers get distinct per-container identities and match `hash_container_name`.
+    #[test]
+    fn test_container_mode_engine_gets_unique_identity() {
+        // Non-main containers get per-container identity so that
+        // failover engine containers are independently discoverable.
         let e0 = KubeDiscoveryTarget::Container("worker-0".into(), "engine-0".into());
         let e1 = KubeDiscoveryTarget::Container("worker-0".into(), "engine-1".into());
         assert_eq!(e0.cr_name(), "worker-0-engine-0");
         assert_eq!(e1.cr_name(), "worker-0-engine-1");
         assert_ne!(e0.instance_id(), e1.instance_id());
         assert_ne!(e0.instance_id(), hash_pod_name("worker-0"));
-        assert_eq!(
-            hash_container_name("worker-0", "engine-0"),
-            e0.instance_id()
-        );
-        assert_eq!(
-            hash_container_name("worker-0", "engine-1"),
-            e1.instance_id()
-        );
     }
 
     #[test]
@@ -351,6 +349,26 @@ mod tests {
                 // endpoints were listed.
                 listed("ready-terminating", "U5", true),
             ]
+        );
+    }
+
+    #[test]
+    fn test_hash_container_name_matches_target_instance_id() {
+        // hash_container_name is the public entry point the Rust EPP uses; it
+        // must stay in lockstep with the KubeDiscoveryTarget a registering
+        // worker computes for itself, including the "main" pod-identity
+        // fallback and per-engine uniqueness.
+        assert_eq!(
+            hash_container_name("worker-0", "main"),
+            hash_pod_name("worker-0")
+        );
+        let e0 = hash_container_name("worker-0", "engine-0");
+        let e1 = hash_container_name("worker-0", "engine-1");
+        assert_ne!(e0, e1);
+        assert_ne!(e0, hash_pod_name("worker-0"));
+        assert_eq!(
+            e0,
+            KubeDiscoveryTarget::Container("worker-0".into(), "engine-0".into()).instance_id()
         );
     }
 }

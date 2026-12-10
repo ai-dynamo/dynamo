@@ -1841,15 +1841,18 @@ mod tests {
     }
 
     #[test]
-    fn test_tcp_config_from_env() {
-        let defaults = TcpRequestConfig::from_lookup(|_| None);
-        assert_eq!(defaults.pool_size, DEFAULT_POOL_SIZE);
+    fn test_tcp_config_default() {
+        let config = TcpRequestConfig::default();
+        assert_eq!(config.pool_size, DEFAULT_POOL_SIZE);
         assert_eq!(
-            defaults.request_timeout,
+            config.request_timeout,
             Duration::from_secs(DEFAULT_TCP_REQUEST_TIMEOUT_SECS)
         );
-        assert_eq!(defaults.channel_buffer, REQUEST_CHANNEL_BUFFER);
+        assert_eq!(config.channel_buffer, REQUEST_CHANNEL_BUFFER);
+    }
 
+    #[test]
+    fn test_tcp_config_from_env() {
         let config = TcpRequestConfig::from_lookup(|key| {
             match key {
                 "DYN_TCP_REQUEST_TIMEOUT" => Some("10"),
@@ -1880,6 +1883,16 @@ mod tests {
         assert_eq!(endpoint, Some("test_endpoint".to_string()));
 
         assert!(TcpRequestClient::parse_address("invalid").is_err());
+    }
+
+    #[test]
+    fn test_tcp_client_creation() {
+        let client = TcpRequestClient::new();
+        assert!(client.is_ok());
+
+        let client = client.unwrap();
+        assert_eq!(client.transport_name(), "tcp");
+        assert!(client.is_healthy());
     }
 
     #[test]

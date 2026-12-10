@@ -123,7 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn otlp_protocol_resolution() {
+    fn otlp_protocol_defaults_to_grpc() {
         assert_eq!(parse_otlp_protocol(None), OtlpProtocol::Grpc);
         assert_eq!(parse_otlp_protocol(Some("")), OtlpProtocol::Grpc);
         assert_eq!(parse_otlp_protocol(Some("grpc")), OtlpProtocol::Grpc);
@@ -136,7 +136,10 @@ mod tests {
             OtlpProtocol::HttpProtobuf
         );
         assert_eq!(parse_otlp_protocol(Some("bad")), OtlpProtocol::Grpc);
+    }
 
+    #[test]
+    fn otlp_signal_protocol_overrides_generic_protocol() {
         let generic_protocol = OtlpProtocol::Grpc;
         assert_eq!(
             resolve_signal_otlp_protocol(
@@ -165,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn otlp_endpoint_resolution() {
+    fn otlp_http_endpoint_appends_signal_paths_from_generic_endpoint() {
         assert_eq!(
             resolve_otlp_endpoint(
                 OtlpProtocol::HttpProtobuf,
@@ -193,6 +196,10 @@ mod tests {
             ),
             "https://llm-observe.weizhipin.com/v1/traces/v1/traces"
         );
+    }
+
+    #[test]
+    fn otlp_signal_endpoint_is_used_verbatim() {
         assert_eq!(
             resolve_otlp_endpoint(
                 OtlpProtocol::HttpProtobuf,
@@ -202,6 +209,10 @@ mod tests {
             ),
             "https://collector.example/custom/traces"
         );
+    }
+
+    #[test]
+    fn otlp_grpc_endpoint_keeps_generic_endpoint_verbatim() {
         assert_eq!(
             resolve_otlp_endpoint(
                 OtlpProtocol::Grpc,

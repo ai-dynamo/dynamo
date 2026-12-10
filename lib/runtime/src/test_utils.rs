@@ -77,7 +77,6 @@ pub(crate) fn isolated_command(exact_test_name: &str) -> IsolatedCommand {
         "HOME",
         "TMPDIR",
         "RUST_BACKTRACE",
-        "LLVM_PROFILE_FILE",
     ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

@@ -1063,8 +1063,8 @@ mod tests {
     }
 
     #[test]
-    fn request_control_message_decodes_default_json_and_explicit_msgpack() {
-        let legacy_json = r#"{
+    fn legacy_frontend_control_message_defaults_payload_codec_to_json() {
+        let json = r#"{
             "id": "request-123",
             "request_type": "single_in",
             "response_type": "many_out",
@@ -1073,8 +1073,10 @@ mod tests {
                 "info": "{}"
             }
         }"#;
+
         let message: RequestControlMessage =
-            serde_json::from_str(legacy_json).expect("control message should deserialize");
+            serde_json::from_str(json).expect("control message should deserialize");
+
         assert_eq!(message.id, "request-123");
         assert!(matches!(message.request_type, RequestType::SingleIn));
         assert!(matches!(message.response_type, ResponseType::ManyOut));
@@ -1097,8 +1099,11 @@ mod tests {
                 tokens: vec![1, 2],
             }
         );
+    }
 
-        let msgpack_json = r#"{
+    #[test]
+    fn request_control_message_decodes_msgpack_payload_codec() {
+        let json = r#"{
             "id": "request-123",
             "request_type": "single_in",
             "response_type": "many_out",
@@ -1108,22 +1113,31 @@ mod tests {
                 "info": "{}"
             }
         }"#;
-        let msgpack_message: RequestControlMessage =
-            serde_json::from_str(msgpack_json).expect("control message should deserialize");
+
+        let message: RequestControlMessage =
+            serde_json::from_str(json).expect("control message should deserialize");
+
+        assert_eq!(message.payload_codec, RequestPlanePayloadCodec::Msgpack);
+    }
+
+    #[test]
+    fn request_plane_payload_codec_configuration_defaults_to_msgpack() {
         assert_eq!(
-            msgpack_message.payload_codec,
+            RequestPlanePayloadCodec::from_config_value(None),
+            RequestPlanePayloadCodec::Msgpack
+        );
+        assert_eq!(
+            RequestPlanePayloadCodec::from_config_value(Some("")),
+            RequestPlanePayloadCodec::Msgpack
+        );
+        assert_eq!(
+            RequestPlanePayloadCodec::from_config_value(Some("invalid")),
             RequestPlanePayloadCodec::Msgpack
         );
     }
 
     #[test]
-    fn request_plane_payload_codec_configuration_defaults_and_overrides() {
-        for default_case in [None, Some(""), Some("invalid")] {
-            assert_eq!(
-                RequestPlanePayloadCodec::from_config_value(default_case),
-                RequestPlanePayloadCodec::Msgpack
-            );
-        }
+    fn request_plane_payload_codec_configuration_honors_explicit_overrides() {
         assert_eq!(
             RequestPlanePayloadCodec::from_config_value(Some("json")),
             RequestPlanePayloadCodec::Json

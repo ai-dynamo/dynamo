@@ -923,22 +923,100 @@ mod tests {
         }
     }
 
+    fn make_cached_with_endpoint(uid: &str) -> CachedCrMetadata {
+        let mut meta = DiscoveryMetadata::new();
+        meta.register_endpoint(DiscoveryInstance::Endpoint(Instance {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: 99,
+            transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        }))
+        .unwrap();
+        CachedCrMetadata {
+            metadata: Arc::new(meta),
+            uid: Some(uid.to_string()),
+            owner_pod_uid: Some(TEST_POD_UID.to_string()),
+            resource_version: None,
+        }
+    }
+
+    fn readiness(entries: &[(&str, u64)]) -> HashMap<String, (u64, String)> {
+        entries
+            .iter()
+            .map(|(k, id)| (k.to_string(), (*id, TEST_POD_UID.to_string())))
+            .collect()
+    }
+
     #[test]
-    fn cached_metadata_for_invalid_cr_requires_matching_cr_and_pod_uids() {
+    fn join_table_evicts_when_cr_removed() {
+        let mut table = JoinTable::new();
+
+        table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
+        table.apply_cr_scan(HashMap::from([(
+            "worker-a".to_string(),
+            make_cached_with_endpoint("uid-1"),
+        )]));
+        assert!(table.known.contains_key(&1u64));
+
+        let events = table.apply_cr_scan(HashMap::new());
+        assert!(!table.known.contains_key(&1u64));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DiscoveryEvent::Removed(_)))
+        );
+    }
+
+    #[test]
+    fn join_table_no_change_on_same_revision() {
+        let mut table = JoinTable::new();
+
+        table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
+        table.apply_cr_scan(HashMap::from([(
+            "worker-a".to_string(),
+            make_cached_with_endpoint("uid-1"),
+        )]));
+
+        let events = table.apply_cr_scan(HashMap::from([(
+            "worker-a".to_string(),
+            make_cached_with_endpoint("uid-1"),
+        )]));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn cached_metadata_for_invalid_cr_reuses_same_kube_object() {
         let mut cache = HashMap::new();
         cache.insert("worker-a".to_string(), make_cached("uid-1"));
 
         let cached =
             cached_metadata_for_invalid_cr("worker-a", Some("uid-1"), Some(TEST_POD_UID), &cache)
                 .expect("cache should be reused for the same CR and owner UIDs");
+
         assert_eq!(cached.uid.as_deref(), Some("uid-1"));
+    }
+
+    #[test]
+    fn cached_metadata_for_invalid_cr_rejects_recreated_kube_object() {
+        let mut cache = HashMap::new();
+        cache.insert("worker-a".to_string(), make_cached("uid-1"));
 
         assert!(
-            cached_metadata_for_invalid_cr("worker-a", Some("uid-2"), Some(TEST_POD_UID), &cache)
+            cached_metadata_for_invalid_cr("worker-a", Some("uid-2"), Some(TEST_POD_UID), &cache,)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cached_metadata_for_invalid_cr_rejects_new_pod_owner() {
+        let mut cache = HashMap::new();
+        cache.insert("worker-a".to_string(), make_cached("uid-1"));
+
         assert!(
-            cached_metadata_for_invalid_cr("worker-a", Some("uid-1"), Some("new-pod-uid"), &cache)
+            cached_metadata_for_invalid_cr("worker-a", Some("uid-1"), Some("new-pod-uid"), &cache,)
                 .is_none()
         );
     }
@@ -1028,20 +1106,104 @@ mod tests {
     }
 
     #[test]
-    fn managed_fields_summary_formats_present_and_absent_entries() {
+    fn new_pod_replaces_old_pod_after_uid_change() {
+        // Full incarnation cycle: U1 joins, U2 replaces, then U2's CR arrives.
+        let mut table = JoinTable::new();
+
+        // U1 ready + CR owner U1 → joined
+        let mut cr_u1 = make_cached_with_endpoint("cr-uid-1");
+        cr_u1.owner_pod_uid = Some("pod-uid-U1".to_string());
+        table.apply_readiness_scan(HashMap::from([(
+            "worker-0".to_string(),
+            (1u64, "pod-uid-U1".to_string()),
+        )]));
+        table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr_u1.clone())]));
+        assert!(table.known.contains_key(&1u64), "U1 should be in known");
+
+        // U2 replaces U1 in readiness (EndpointSlice updated)
+        let events = table.apply_readiness_scan(HashMap::from([(
+            "worker-0".to_string(),
+            (1u64, "pod-uid-U2".to_string()),
+        )]));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DiscoveryEvent::Removed(_))),
+            "U1 departure must emit Removed"
+        );
+        assert!(!table.known.contains_key(&1u64), "U1 should be evicted");
+
+        // Old CR still present (GC hasn't run) — must not rejoin U2
+        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr_u1.clone())]));
+        assert!(
+            events.is_empty(),
+            "old CR must not rejoin new pod incarnation"
+        );
+
+        // New CR with owner U2 arrives → U2 joins
+        let mut cr_u2 = make_cached_with_endpoint("cr-uid-2");
+        cr_u2.owner_pod_uid = Some("pod-uid-U2".to_string());
+        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr_u2)]));
+        assert!(
+            events.iter().any(|e| matches!(e, DiscoveryEvent::Added(_))),
+            "U2 + matching CR must produce Added"
+        );
+        assert!(table.known.contains_key(&1u64), "U2 should be in known");
+    }
+
+    #[test]
+    fn cr_owner_change_evicts_joined_pod() {
+        // CR owner changes in-place while pod U1 is still ready → evict U1.
+        let mut table = JoinTable::new();
+
+        let mut cr = make_cached_with_endpoint("cr-uid-1");
+        cr.owner_pod_uid = Some("pod-uid-U1".to_string());
+        table.apply_readiness_scan(HashMap::from([(
+            "worker-0".to_string(),
+            (1u64, "pod-uid-U1".to_string()),
+        )]));
+        table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr)]));
+        assert!(table.known.contains_key(&1u64));
+
+        // CR updated with new owner U2 (in-place, same CR object, different owner)
+        let mut cr_new_owner = make_cached_with_endpoint("cr-uid-1");
+        cr_new_owner.owner_pod_uid = Some("pod-uid-U2".to_string());
+        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr_new_owner)]));
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DiscoveryEvent::Removed(_))),
+            "CR owner change must evict the joined pod"
+        );
+        assert!(!table.known.contains_key(&1u64));
+    }
+
+    #[test]
+    fn managed_fields_summary_names_field_managers() {
         let mut cr = DynamoWorkerMetadata::new(
             "worker-a",
             super::super::crd::DynamoWorkerMetadataSpec::new(serde_json::Value::Null),
         );
-        assert!(managed_fields_summary(&cr).is_none());
-
         cr.metadata.managed_fields = Some(vec![ManagedFieldsEntry {
             manager: Some("dynamo-worker".to_string()),
             operation: Some("Apply".to_string()),
             api_version: Some("nvidia.com/v1alpha1".to_string()),
             ..Default::default()
         }]);
+
         let summary = managed_fields_summary(&cr).expect("managed fields should produce a summary");
+
         assert!(summary.contains("dynamo-worker/Apply/nvidia.com/v1alpha1"));
+    }
+
+    #[test]
+    fn managed_fields_summary_returns_none_without_field_managers() {
+        let cr = DynamoWorkerMetadata::new(
+            "worker-a",
+            super::super::crd::DynamoWorkerMetadataSpec::new(serde_json::Value::Null),
+        );
+
+        assert!(managed_fields_summary(&cr).is_none());
     }
 }
