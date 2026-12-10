@@ -723,8 +723,7 @@ impl ModelWatcher {
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
                     let mut chooser_config = router_config.kv_router_config.clone();
                     let chooser_plugins = if is_decode_set {
-                        chooser_config.disable_queueing = true;
-                        self.plugins.without_request_classifier()
+                        decode_set_chooser(&mut chooser_config, &self.plugins)
                     } else {
                         self.plugins.clone()
                     };
@@ -1727,6 +1726,16 @@ fn load_threshold_handle(router_config: &RouterConfig) -> LoadThresholdHandle {
         );
     }
     LoadThresholdHandle::disabled()
+}
+
+/// What a decode set's KV router is built with. The prefill hop admits a disaggregated
+/// request, so the decode router's queue is a pass-through and it gets no request classifier.
+fn decode_set_chooser(
+    config: &mut dynamo_kv_router::config::KvRouterConfig,
+    plugins: &RouterPluginBuilder,
+) -> RouterPluginBuilder {
+    config.disable_queueing = true;
+    plugins.without_request_classifier()
 }
 
 /// A custom policy factory cannot infer whether an untyped legacy card is
@@ -3107,6 +3116,43 @@ mod tests {
             &card,
             &[OTHER_GENERATE_CAPABILITY],
         ));
+    }
+
+    #[test]
+    fn decode_set_chooser_gets_a_pass_through_queue_and_no_classifier() {
+        use dynamo_kv_router::plugins::request_classifier::{
+            ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
+        };
+        use dynamo_kv_router::plugins::worker_selection::WorkerCandidates;
+
+        struct Unchanged;
+        #[async_trait]
+        impl RequestClassifier for Unchanged {
+            fn classify(
+                &mut self,
+                request: ClassifyRequest,
+                _workers: WorkerCandidates<'_>,
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+                Ok(request)
+            }
+
+            async fn on_event(&mut self, _event: ClassifyEvent) {}
+        }
+
+        let plugins = RouterPluginBuilder::new(
+            dynamo_kv_router::plugins::host::RouterPlugins::default()
+                .with_request_classifier(Arc::new(|_context| Box::new(Unchanged))),
+        );
+        let mut config = dynamo_kv_router::config::KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            ..Default::default()
+        };
+        assert!(plugins.has_request_classifier());
+        assert!(config.queueing_enabled(None).unwrap());
+
+        let decode_plugins = decode_set_chooser(&mut config, &plugins);
+        assert!(!decode_plugins.has_request_classifier());
+        assert!(!config.queueing_enabled(None).unwrap());
     }
 
     #[tokio::test]
