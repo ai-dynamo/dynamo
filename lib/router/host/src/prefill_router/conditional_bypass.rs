@@ -102,7 +102,7 @@ impl PrefillRouter {
         // A bypass sends the request straight to decode. When the prefill hop owns the
         // request classifier and decode has none, that would skip classification and the
         // dispatch gate.
-        if self.classifier_suppresses_bypass(self.binding().as_deref()) {
+        if self.classifier_suppresses_bypass(self.binding.load().as_deref()) {
             tracing::debug!(
                 request_id,
                 "Skipping conditional disagg because the prefill router owns the request classifier"

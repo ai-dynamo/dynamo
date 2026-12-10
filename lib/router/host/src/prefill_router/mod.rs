@@ -254,6 +254,16 @@ fn strip_terminal_disaggregated_params(
 /// a DECODE-mode worker to run prefill+decode locally.
 pub(crate) const BYPASS_REMOTE_PREFILL_ANNOTATION: &str = "x-bypass-remote-prefill";
 
+/// The classifier runtime that the bindings of one `PrefillRouter` share, set by the first
+/// KV-routed binding that activates and never replaced. The `AtomicU32` is the block size the
+/// classifier's context reports: each binding that activates stores its own.
+type SharedClassifierRuntime = Arc<
+    OnceLock<(
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<dynamo_admission::RequestClassifierRuntime>,
+    )>,
+>;
+
 /// PrefillRouter is a forward-only operator that sits between Migration and the decode router.
 /// It optionally calls a prefill worker before routing to decode, extracting disaggregated_params
 /// from the prefill response and injecting them into the decode request.
@@ -275,15 +285,6 @@ pub(crate) const BYPASS_REMOTE_PREFILL_ANNOTATION: &str = "x-bypass-remote-prefi
 /// Client-visible logprobs should not be placed in `disaggregated_params`,
 /// which is an engine-owned KV handoff contract rather than a public response
 /// channel.
-type SharedClassifierRuntime = Arc<
-    Mutex<
-        Option<(
-            Arc<std::sync::atomic::AtomicU32>,
-            Arc<dynamo_admission::RequestClassifierRuntime>,
-        )>,
-    >,
->;
-
 pub struct PrefillRouter {
     binding: ArcSwapOption<PrefillBinding>,
     handoff_needs_prefill: AtomicBool,
@@ -921,10 +922,9 @@ impl PrefillRouter {
         &self,
         request: &PreprocessedRequest,
     ) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
-        if self.classifier_runtime.lock().is_none() {
-            return None;
-        }
-        request.migration_state.as_ref()?.take_request_lifecycle()
+        let state = request.migration_state.as_ref()?;
+        self.classifier_runtime.get()?;
+        state.take_request_lifecycle()
     }
 
     /// Whether a classified attempt of `request` parked a lifecycle for this router.
@@ -1021,18 +1021,16 @@ impl PrefillRouter {
         // Only a binding whose router has the classifier classifies the request, so only
         // such a binding starts a lifecycle for it and reports its prefill worker. A
         // lifecycle that an earlier attempt parked is resumed on any binding.
-        let classifier_runtime = binding
+        let classifier_router = binding
             .owns_request_classifier
             .then(|| binding.router.kv_router_if_enabled())
-            .flatten()
-            .and_then(|kv| kv.request_classifier_runtime());
-        let mut request_lifecycle = match (self.take_parked_lifecycle(&req), classifier_runtime) {
+            .flatten();
+        let mut request_lifecycle = match (self.take_parked_lifecycle(&req), classifier_router) {
             (Some(parked), _) => Some(parked),
-            (None, Some(runtime)) => {
-                Some(Box::new(runtime.begin_request(engine_ctx.id()).map_err(
-                    |error| classifier_failure_response(engine_ctx.id(), &error.into()),
-                )?))
-            }
+            (None, Some(kv)) => kv
+                .begin_request_lifecycle(engine_ctx.id())
+                .map_err(|error| classifier_failure_response(engine_ctx.id(), &error))?
+                .map(Box::new),
             (None, None) => None,
         };
         // Where a failed attempt parks the lifecycle for its retry: the request's migration

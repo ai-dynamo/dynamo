@@ -1241,6 +1241,7 @@ impl KvRouter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn request_classifier_runtime(
         &self,
     ) -> Option<Arc<dynamo_admission::RequestClassifierRuntime>> {

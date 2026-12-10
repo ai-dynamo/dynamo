@@ -179,7 +179,7 @@ impl PrefillRouter {
             plugins: None,
             admission_configured: false,
             queueing_configured: false,
-            classifier_runtime: Arc::new(parking_lot::Mutex::new(None)),
+            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -327,7 +327,7 @@ impl PrefillRouter {
             plugins,
             admission_configured,
             queueing_configured,
-            classifier_runtime: Arc::new(parking_lot::Mutex::new(None)),
+            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
@@ -533,8 +533,7 @@ impl PrefillRouter {
             {
                 let block_size = kv_chooser.block_size();
                 let (block_size_cell, runtime) = {
-                    let existing = context.classifier_runtime.lock();
-                    if let Some((cell, runtime)) = existing.as_ref() {
+                    if let Some((cell, runtime)) = context.classifier_runtime.get() {
                         (Arc::clone(cell), Arc::clone(runtime))
                     } else {
                         let cell = Arc::new(std::sync::atomic::AtomicU32::new(block_size));
@@ -620,7 +619,9 @@ impl PrefillRouter {
         if let Some((block_size, block_size_cell, runtime, workers)) = pending_classifier_commit {
             block_size_cell.store(block_size, Ordering::Release);
             *context.classifier_workers.write() = Some(workers);
-            *context.classifier_runtime.lock() = Some((block_size_cell, runtime));
+            // One task builds a router's bindings, so the first commit sets the runtime and
+            // every later one finds its own.
+            let _ = context.classifier_runtime.set((block_size_cell, runtime));
         }
         Ok(PrefillBinding {
             target_id,

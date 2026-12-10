@@ -522,9 +522,8 @@ impl DisaggFixture {
             assert!(
                 prefill_router
                     .classifier_runtime
-                    .lock()
-                    .replace((Arc::new(std::sync::atomic::AtomicU32::new(16)), runtime))
-                    .is_none()
+                    .set((Arc::new(std::sync::atomic::AtomicU32::new(16)), runtime))
+                    .is_ok()
             );
         }
         prefill_router.binding.store(Some(Arc::new(PrefillBinding {
@@ -569,12 +568,11 @@ impl DisaggFixture {
         assert!(
             self.prefill_router
                 .classifier_runtime
-                .lock()
-                .replace((
+                .set((
                     Arc::new(std::sync::atomic::AtomicU32::new(16)),
                     runtime.clone()
                 ))
-                .is_none()
+                .is_ok()
         );
         runtime
     }
