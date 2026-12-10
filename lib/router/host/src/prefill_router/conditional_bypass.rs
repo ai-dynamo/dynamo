@@ -248,22 +248,30 @@ mod tests {
     use super::decode_gate_allows_bypass;
 
     #[test]
-    fn decode_gate_allows_bypass_truth_table() {
-        for (policy_says_bypass, decode_gate_configured, decode_busy, expected) in [
-            (true, true, Some(false), true),
-            (true, true, Some(true), false),
-            (true, true, None, false),
-            (true, false, None, true),
-            (true, false, Some(true), true),
-            (false, true, Some(false), false),
-            (false, true, Some(true), false),
-            (false, true, None, false),
-        ] {
-            assert_eq!(
-                decode_gate_allows_bypass(policy_says_bypass, decode_gate_configured, decode_busy),
-                expected,
-                "policy={policy_says_bypass}, configured={decode_gate_configured}, busy={decode_busy:?}"
-            );
-        }
+    fn decode_gate_calm_and_policy_bypass_allows_bypass() {
+        assert!(decode_gate_allows_bypass(true, true, Some(false)));
+    }
+
+    #[test]
+    fn decode_gate_busy_vetoes_policy_bypass() {
+        assert!(!decode_gate_allows_bypass(true, true, Some(true)));
+    }
+
+    #[test]
+    fn decode_gate_does_not_bypass_when_policy_declines() {
+        assert!(!decode_gate_allows_bypass(false, true, Some(false)));
+        assert!(!decode_gate_allows_bypass(false, true, Some(true)));
+        assert!(!decode_gate_allows_bypass(false, true, None));
+    }
+
+    #[test]
+    fn disabled_decode_gate_does_not_block_bypass() {
+        assert!(decode_gate_allows_bypass(true, false, None));
+        assert!(decode_gate_allows_bypass(true, false, Some(true)));
+    }
+
+    #[test]
+    fn configured_decode_gate_signal_unavailable_vetoes_bypass() {
+        assert!(!decode_gate_allows_bypass(true, true, None));
     }
 }

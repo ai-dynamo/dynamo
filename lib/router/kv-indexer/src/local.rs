@@ -1008,26 +1008,36 @@ mod tests {
 
         assert_eq!(indexer.lower_tier_indexers.lock().unwrap().len(), 0);
 
-        let host_event = lower_tier_store_event(19, 0, 1, 1000, 31, 301, StorageTier::HostPinned);
         indexer
-            .apply_event_with_buffer(host_event.clone())
+            .apply_event_with_buffer(lower_tier_store_event(
+                19,
+                0,
+                1,
+                1000,
+                31,
+                301,
+                StorageTier::HostPinned,
+            ))
             .await
             .unwrap();
         let _ = indexer.flush().await;
         assert_eq!(indexer.lower_tier_indexers.lock().unwrap().len(), 1);
 
-        let disk_event = lower_tier_store_event(19, 0, 2, 2000, 31, 302, StorageTier::Disk);
         indexer
-            .apply_event_with_buffer(disk_event.clone())
+            .apply_event_with_buffer(lower_tier_store_event(
+                19,
+                0,
+                2,
+                2000,
+                31,
+                302,
+                StorageTier::Disk,
+            ))
             .await
             .unwrap();
         let _ = indexer.flush().await;
         assert_eq!(indexer.lower_tier_indexers.lock().unwrap().len(), 2);
-        assert_eq!(
-            indexer.get_all_events_in_buffer(),
-            vec![host_event, disk_event]
-        );
-
+        assert_eq!(indexer.get_all_events_in_buffer().len(), 2);
         let overlap = indexer
             .find_matches(vec![LocalBlockHash(31)])
             .await

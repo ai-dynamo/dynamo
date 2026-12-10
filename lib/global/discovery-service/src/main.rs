@@ -1050,9 +1050,13 @@ mod tests {
     }
 
     #[test]
-    fn router_and_frontend_port_flags_cannot_be_empty() {
-        let port_error = parse_args(karmada(&["--frontend-port-name="])).unwrap_err();
-        assert_eq!(port_error.kind(), ErrorKind::InvalidValue, "{port_error}");
+    fn frontend_port_name_cannot_be_empty() {
+        let error = parse_args(karmada(&["--frontend-port-name="])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
+    }
+
+    #[test]
+    fn router_flags_cannot_be_empty() {
         for flag in [
             "--router-namespace",
             "--router-service",
@@ -1120,13 +1124,19 @@ mod tests {
     }
 
     #[test]
-    fn lease_skew_and_replication_grace_are_at_most_a_day() {
+    fn a_lease_is_at_most_a_day() {
+        let day = MAX_LEASE_DURATION_SECS.to_string();
+        assert!(parse_args(["gds", "--lease-duration-secs", &day]).is_ok());
+        let longer = (MAX_LEASE_DURATION_SECS + 1).to_string();
+        assert!(parse_args(["gds", "--lease-duration-secs", &longer]).is_err());
+    }
+
+    #[test]
+    fn the_skew_and_the_replication_grace_are_at_most_a_day() {
         // Far larger values would add up to the end of time, and a pool that
         // stopped would stay listed for good.
         let day = MAX_LEASE_DURATION_SECS.to_string();
         let longer = (MAX_LEASE_DURATION_SECS + 1).to_string();
-        assert!(parse_args(["gds", "--lease-duration-secs", &day]).is_ok());
-        assert!(parse_args(["gds", "--lease-duration-secs", &longer]).is_err());
         for flag in ["--lease-skew-secs", "--dynamodb-replication-grace-secs"] {
             assert!(parse_args(dynamodb(&[flag, &day])).is_ok(), "{flag}");
             let error = parse_args(dynamodb(&[flag, &longer])).unwrap_err();

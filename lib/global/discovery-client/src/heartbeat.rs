@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancelling_or_dropping_stops_the_heartbeat() {
+    async fn cancelling_stops_the_heartbeat() {
         let registrar = FakeRegistrar::answering(Ok(lease(5, 15)));
         let cancel = CancellationToken::new();
         let heartbeat = spawn(&registrar, cancel.clone());
@@ -482,14 +482,18 @@ mod tests {
             heartbeat.status(),
             RegistrationStatus::Registered(lease(5, 15))
         );
+    }
 
-        let dropped_registrar = FakeRegistrar::answering(Ok(lease(5, 15)));
-        let dropped = spawn(&dropped_registrar, CancellationToken::new());
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_heartbeat_stops_it() {
+        let registrar = FakeRegistrar::answering(Ok(lease(5, 15)));
+        let heartbeat = spawn(&registrar, CancellationToken::new());
         sleep_s(1).await;
-        drop(dropped);
+
+        drop(heartbeat);
         sleep_s(30).await;
-        assert_eq!(dropped_registrar.calls(), [0]);
-        assert_eq!(Arc::strong_count(&dropped_registrar.0), 1);
+        assert_eq!(registrar.calls(), [0]);
+        assert_eq!(Arc::strong_count(&registrar.0), 1);
     }
 
     #[tokio::test(start_paused = true)]

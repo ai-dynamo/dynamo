@@ -3328,10 +3328,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_retry_manager_cancelled_during_handshake() {
-        for (mid_stream, cancel_attempt_first) in [(false, false), (true, false), (false, true)] {
-            run_cancel_during_handshake(mid_stream, cancel_attempt_first).await;
-        }
+    async fn test_retry_manager_new_request_cancelled_during_handshake() {
+        run_cancel_during_handshake(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn test_retry_manager_ongoing_request_cancelled_during_handshake() {
+        run_cancel_during_handshake(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn test_retry_manager_new_request_attempt_cancelled_before_parent() {
+        run_cancel_during_handshake(false, true).await;
     }
 
     /// Test case 8: No migration for guided-decoding (structured-output) requests
@@ -3942,51 +3950,52 @@ mod tests {
     /// its completion count covers only its own attempt, so the replayed tokens must move from
     /// prompt to completion.
     #[tokio::test]
-    async fn test_retry_manager_reports_client_prompt_usage_across_migrations() {
-        for (
-            max_tokens,
-            tokens_before_fail,
-            failures,
-            expected_attempts,
-            expected_last_prompt_len,
-            expected_reasoning,
-        ) in [
-            (4, 2, 1, 2, 5, None),
-            (6, 2, 2, 3, 7, None),
-            (4, 0, 0, 1, 3, Some(4)),
-        ] {
-            let (prompts, usage) = run_usage_request(
-                create_mock_request(max_tokens),
-                tokens_before_fail,
-                failures,
-            )
-            .await;
+    async fn test_retry_manager_reports_client_prompt_usage_after_migration() {
+        let (prompts, usage) = run_usage_request(create_mock_request(4), 2, 1).await;
 
-            assert_eq!(prompts.len(), expected_attempts);
-            assert_eq!(prompts.last().unwrap().len(), expected_last_prompt_len);
-            if failures == 1 {
-                assert_eq!(
-                    prompts[1],
-                    vec![1, 2, 3, 103, 104],
-                    "retry replays two tokens"
-                );
-            }
-            assert_eq!(usage.prompt_tokens, 3);
-            assert_eq!(usage.completion_tokens, max_tokens);
-            assert_eq!(usage.total_tokens, 3 + max_tokens);
-            assert_eq!(
-                cached_tokens(&usage),
-                Some(3),
-                "the replayed prompt's cache hit, capped at the client's prompt"
-            );
-            assert_eq!(reasoning_tokens(&usage), expected_reasoning);
-            if failures > 0 {
-                assert!(
-                    usage.completion_tokens_details.is_none(),
-                    "the retried attempt's details cover only its own tokens"
-                );
-            }
-        }
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(
+            prompts[1],
+            vec![1, 2, 3, 103, 104],
+            "retry replays two tokens"
+        );
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 4, "2 delivered before, 2 after");
+        assert_eq!(usage.total_tokens, 7);
+        assert_eq!(
+            cached_tokens(&usage),
+            Some(3),
+            "the replayed prompt's cache hit, capped at the client's prompt"
+        );
+        assert!(
+            usage.completion_tokens_details.is_none(),
+            "the retried attempt's details cover only its own tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_manager_rebases_usage_across_two_migrations() {
+        let (prompts, usage) = run_usage_request(create_mock_request(6), 2, 2).await;
+
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[2].len(), 7, "the last retry replays four tokens");
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 6);
+        assert_eq!(usage.total_tokens, 9);
+        assert_eq!(cached_tokens(&usage), Some(3));
+        assert!(usage.completion_tokens_details.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_retry_manager_leaves_usage_alone_without_migration() {
+        let (prompts, usage) = run_usage_request(create_mock_request(4), 0, 0).await;
+
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 4);
+        assert_eq!(usage.total_tokens, 7);
+        assert_eq!(cached_tokens(&usage), Some(3));
+        assert_eq!(reasoning_tokens(&usage), Some(4));
     }
 
     /// Records its worker on the shared tracker as routing does. The first attempt fails,
@@ -4704,16 +4713,22 @@ mod tests {
     /// End-to-end regression for the migration-discards-withheld-text bug, through a real
     /// `Backend`/`Decoder`: a hidden stop "ozzy" withholds "o" on the first attempt, the
     /// worker disconnects, and the retried attempt's fresh decoder must be reseeded from
-    /// the checkpoint so "o" plus the retry's "there" reaches the caller as "othere", while
-    /// a retry whose tokens complete "ozzy" ("zzy") keeps the stop sequence fully hidden.
+    /// the checkpoint so "o" plus the retry's "there" reaches the caller as "othere" --
+    /// not "there" alone.
     #[tokio::test]
-    async fn migration_preserves_withheld_text_and_hidden_stop_through_real_backend_retry() {
-        for (retry_tokens, expected) in [(vec![2], "othere"), (vec![3], "")] {
-            let text =
-                run_raw_token_migration(Some(vec!["ozzy".to_string()]), vec![1], retry_tokens)
-                    .await;
-            assert_eq!(text, expected);
-        }
+    async fn migration_preserves_withheld_text_through_real_backend_retry() {
+        let text = run_raw_token_migration(Some(vec!["ozzy".to_string()]), vec![1], vec![2]).await;
+        assert_eq!(text, "othere");
+    }
+
+    /// Same setup, but the retry's tokens complete the hidden stop instead of abandoning
+    /// it: "o" (withheld, first attempt) plus "zzy" (retry) makes "ozzy", which must stay
+    /// fully hidden -- proving the checkpoint doesn't just prevent loss, it still
+    /// participates correctly in stop-sequence matching across the migration boundary.
+    #[tokio::test]
+    async fn migration_hides_stop_sequence_completed_across_real_backend_retry() {
+        let text = run_raw_token_migration(Some(vec!["ozzy".to_string()]), vec![1], vec![3]).await;
+        assert_eq!(text, "", "the completed hidden stop must not leak any text");
     }
 
     /// Real byte-fallback tokenizer used to prove migration replays incremental decoder

@@ -1042,8 +1042,12 @@ mod kv_cache_hit_tests {
     }
 
     #[test]
-    fn worker_cache_hit_tokens_validates_prompt_and_reused_counts() {
+    fn worker_values_may_exceed_router_estimate_and_prompt_length() {
         assert_eq!(worker_cache_hit_tokens(100, &report(135)), Some(135));
+    }
+
+    #[test]
+    fn missing_invalid_or_mismatched_reports_are_rejected() {
         for value in [
             serde_json::json!({}),
             serde_json::json!({"prompt_tokens": 100}),
@@ -1053,6 +1057,10 @@ mod kv_cache_hit_tests {
         ] {
             assert_eq!(worker_cache_hit_tokens(100, &value), None);
         }
+    }
+
+    #[test]
+    fn zero_reports_and_additive_extensions_are_accepted() {
         let mut value = report(0);
         value["tiers"] = serde_json::json!({"device": 0});
         value["lookup_tokens"] = 0.into();
@@ -1290,20 +1298,31 @@ mod prefill_start_tests {
     }
 
     #[tokio::test]
-    async fn prefill_start_recording_depends_on_phase_and_bypass_annotation() {
-        for (phase, annotations, expected_recorded) in [
-            (RequestPhase::Prefill, Vec::new(), true),
-            (RequestPhase::Aggregated, Vec::new(), true),
-            (RequestPhase::Decode, Vec::new(), false),
-            (
-                RequestPhase::Decode,
-                vec![BYPASS_REMOTE_PREFILL_ANNOTATION.to_string()],
-                true,
-            ),
-        ] {
-            let tracker = dispatch_once(phase, annotations).await;
-            assert_eq!(tracker.prefill_wait_time_ms().is_some(), expected_recorded);
-        }
+    async fn prefill_dispatch_records_prefill_start() {
+        let tracker = dispatch_once(RequestPhase::Prefill, Vec::new()).await;
+        assert!(tracker.prefill_wait_time_ms().is_some());
+    }
+
+    #[tokio::test]
+    async fn aggregated_dispatch_records_prefill_start() {
+        let tracker = dispatch_once(RequestPhase::Aggregated, Vec::new()).await;
+        assert!(tracker.prefill_wait_time_ms().is_some());
+    }
+
+    #[tokio::test]
+    async fn decode_only_dispatch_does_not_record_prefill_start() {
+        let tracker = dispatch_once(RequestPhase::Decode, Vec::new()).await;
+        assert!(tracker.prefill_wait_time_ms().is_none());
+    }
+
+    #[tokio::test]
+    async fn conditional_disagg_decode_records_local_prefill_start() {
+        let tracker = dispatch_once(
+            RequestPhase::Decode,
+            vec![BYPASS_REMOTE_PREFILL_ANNOTATION.to_string()],
+        )
+        .await;
+        assert!(tracker.prefill_wait_time_ms().is_some());
     }
 
     /// Pins `RequestTracker`'s first-write-wins contract, which this fix relies on:

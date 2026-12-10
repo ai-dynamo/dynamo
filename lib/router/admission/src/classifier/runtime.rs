@@ -695,6 +695,7 @@ mod tests {
         assert_eq!(result.info().request_id(), Some("request-1"));
         assert_eq!(result.policy_class(), Some("latency"));
         assert_eq!(result.scheduling_cost_tokens(), 96);
+        assert_eq!(result.backend_priority(), None);
         let inputs = result.into_queue_inputs();
         assert!(inputs.policy_class.is_none());
         assert!(inputs.due_at.is_none());
@@ -793,18 +794,6 @@ mod tests {
 
     #[tokio::test]
     async fn retry_reuses_classification_overrides_without_reinvoking_plugin() {
-        let pass_through =
-            RequestClassifierRuntime::new(Box::new(PassThrough), CancellationToken::new());
-        let _default_lifecycle = pass_through.begin_request("default-1").unwrap();
-        let default_classified = pass_through
-            .classify_with(
-                request(10, 0).with_request_id("default-1"),
-                &WorkerInputRows::empty(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(default_classified.backend_priority(), None);
-
         let calls = Arc::new(AtomicUsize::new(0));
         let runtime = RequestClassifierRuntime::new(
             Box::new(CountingClassifier {

@@ -156,10 +156,8 @@ impl SessionAffinity for StoreBackedSessionAffinity {
 mod tests {
     use super::*;
 
-    /// An idle window of at least a second always leaves `expires_at` past
-    /// `updated_at`, which stored records must satisfy.
     #[test]
-    fn expiry_rounds_up_and_outlives_the_write_that_set_it() {
+    fn expiry_rounds_up_so_the_idle_window_is_never_cut_short() {
         // Flooring the deadline would expire this binding after 999 µs
         // rather than the second it was given.
         assert_eq!(
@@ -168,6 +166,12 @@ mod tests {
         );
         // A deadline already on a second boundary is left alone.
         assert_eq!(expiry_seconds(Duration::from_secs(12)), 12);
+    }
+
+    /// An idle window of at least a second always leaves `expires_at` past
+    /// `updated_at`, which stored records must satisfy.
+    #[test]
+    fn expiry_always_outlives_the_write_that_set_it() {
         for nanos in [0, 1, 500_000_000, 999_999_999] {
             let now = Duration::new(10, nanos);
             assert!(expiry_seconds(now + Duration::from_secs(1)) > now.as_secs());

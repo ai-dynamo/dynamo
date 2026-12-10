@@ -565,13 +565,15 @@ async fn shared_state_contract(router_initiated: bool) {
 }
 
 #[tokio::test]
-async fn router_and_relay_initiated_state_obey_shared_readiness_generation_and_loss_contract() {
-    for router_initiated in [true, false] {
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            shared_state_contract(router_initiated),
-        )
+async fn router_initiated_state_obeys_shared_readiness_generation_and_loss_contract() {
+    tokio::time::timeout(Duration::from_secs(15), shared_state_contract(true))
         .await
         .unwrap();
-    }
+}
+
+#[tokio::test]
+async fn relay_initiated_state_obeys_shared_readiness_generation_and_loss_contract() {
+    tokio::time::timeout(Duration::from_secs(15), shared_state_contract(false))
+        .await
+        .unwrap();
 }

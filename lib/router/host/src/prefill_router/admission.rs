@@ -521,26 +521,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_terminal_or_length_limited_prefill_still_requires_handoff() {
-        for finish_reason in [Some(FinishReason::Length), None] {
-            let output = LLMEngineOutput {
-                finish_reason,
-                disaggregated_params: Some(Box::new(json!({"ctx_request_id": 42}))),
-                ..Default::default()
-            };
-            let result = PrefillRouter::consume_prefill_stream(
-                prefill_stream(vec![Annotated::from_data(output)]),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+    async fn length_limited_prefill_still_requires_handoff() {
+        let output = LLMEngineOutput {
+            finish_reason: Some(FinishReason::Length),
+            disaggregated_params: Some(Box::new(json!({"ctx_request_id": 42}))),
+            ..Default::default()
+        };
+        let result = PrefillRouter::consume_prefill_stream(
+            prefill_stream(vec![Annotated::from_data(output)]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 
-            let PrefillCompletion::Handoff { result, .. } = result else {
-                panic!("expected prefill handoff");
-            };
-            assert_eq!(result.disaggregated_params, json!({"ctx_request_id": 42}));
-        }
+        let PrefillCompletion::Handoff { result, .. } = result else {
+            panic!("expected prefill handoff");
+        };
+        assert_eq!(result.disaggregated_params, json!({"ctx_request_id": 42}));
+    }
+
+    #[tokio::test]
+    async fn unfinished_prefill_still_requires_handoff() {
+        let output = LLMEngineOutput {
+            finish_reason: None,
+            disaggregated_params: Some(Box::new(json!({"ctx_request_id": 42}))),
+            ..Default::default()
+        };
+        let result = PrefillRouter::consume_prefill_stream(
+            prefill_stream(vec![Annotated::from_data(output)]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let PrefillCompletion::Handoff { result, .. } = result else {
+            panic!("expected prefill handoff");
+        };
+        assert_eq!(result.disaggregated_params, json!({"ctx_request_id": 42}));
     }
 
     #[tokio::test]

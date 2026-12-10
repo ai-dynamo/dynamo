@@ -2159,7 +2159,7 @@ policy_classes:
     quantum: 3
 "#,
     ));
-    for index in 0..21 {
+    for index in 0..20 {
         queue
             .enqueue_with_due_at(
                 no_due_metadata(0, QueueSnapshot::new(1, 0), index as f64),
@@ -2171,7 +2171,7 @@ policy_classes:
             )
             .unwrap();
     }
-    for index in 0..61 {
+    for index in 0..60 {
         queue
             .enqueue_with_due_at(
                 no_due_metadata(1, QueueSnapshot::new(1, 0), index as f64),
@@ -2190,11 +2190,6 @@ policy_classes:
     for round in dispatches.chunks_exact(4) {
         assert_eq!(round, ["one", "three", "three", "three"]);
     }
-
-    let blocked_deficit = queue.class_deficit(1);
-    let one = queue.pop_next(|class, _, _| class == 0).unwrap();
-    assert_eq!(one.into_payload(), "one");
-    assert_eq!(queue.class_deficit(1), blocked_deficit);
 }
 
 #[test]

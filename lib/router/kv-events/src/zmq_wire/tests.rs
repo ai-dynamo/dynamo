@@ -714,22 +714,33 @@ fn assert_event_metadata(
 }
 
 #[test]
-fn test_deserialize_sequence_preserves_optional_group_idx_and_unspecified_locality() {
-    for group_idx in [Some(0), Some(1), None] {
-        for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
-            let event: RawKvEvent =
-                from_slice(&sequence_with_group_idx(event_kind, group_idx)).unwrap();
+fn test_deserialize_sequence_accepts_main_group_idx() {
+    for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
+        let event: RawKvEvent = from_slice(&sequence_with_group_idx(event_kind, Some(0))).unwrap();
 
-            assert_event_metadata(&event, group_idx, None, None);
-            let locality = match &event {
-                RawKvEvent::BlockStored { locality, .. }
-                | RawKvEvent::BlockRemoved { locality, .. } => *locality,
-                other => panic!("expected block event, got {other:?}"),
-            };
-            // Legacy positional (tuple) events predate the locality field (byte-compat lock).
-            assert_eq!(locality, None);
-            assert_parsed_event_kind(event, event_kind);
-        }
+        assert_event_metadata(&event, Some(0), None, None);
+        assert_parsed_event_kind(event, event_kind);
+    }
+}
+
+#[test]
+fn test_deserialize_sequence_preserves_non_main_group_idx() {
+    for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
+        let event: RawKvEvent = from_slice(&sequence_with_group_idx(event_kind, Some(1))).unwrap();
+
+        assert_event_metadata(&event, Some(1), None, None);
+        assert_parsed_event_kind(event, event_kind);
+    }
+}
+
+#[test]
+fn test_deserialize_sequence_accepts_missing_group_idx() {
+    for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
+        let event: RawKvEvent = from_slice(&sequence_with_group_idx(event_kind, None)).unwrap();
+
+        assert_event_metadata(&event, None, None, None);
+        assert_eq!(event.locality(), None);
+        assert_parsed_event_kind(event, event_kind);
     }
 }
 

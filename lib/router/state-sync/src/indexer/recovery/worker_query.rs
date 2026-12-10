@@ -2803,10 +2803,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gap_recovery_replays_retained_events_or_snapshots_when_expired() {
-        for (buffer_size, expect_snapshot) in [(16, false), (2, true)] {
-            assert_gap_recovery(buffer_size, expect_snapshot).await;
-        }
+    async fn retained_gap_replays_without_reset() {
+        assert_gap_recovery(16, false).await;
+        assert_gap_recovery(2, true).await;
     }
 
     #[derive(Clone, Default)]

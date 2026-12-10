@@ -866,8 +866,12 @@ mod tests {
             "{message}"
         );
         assert!(message.contains(HOST_DISCOVERY_TIMEOUT_ENV), "{message}");
+    }
 
-        let zero_timeout_error = await_single_host(
+    #[tokio::test]
+    async fn zero_timeout_preserves_the_single_snapshot_failure() {
+        let discovery = mock_discovery();
+        let error = await_single_host(
             discovery.as_ref(),
             "ns",
             Duration::ZERO,
@@ -875,7 +879,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(format!("{zero_timeout_error:#}").contains("exactly one live V2 host, found 0"));
+        assert!(format!("{error:#}").contains("exactly one live V2 host, found 0"));
     }
 
     /// Ambiguity is misconfiguration: two hosts must bail without waiting.

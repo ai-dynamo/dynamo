@@ -484,6 +484,11 @@ mod tests {
                 .should_bypass_remote_prefill(input_with_busy(1000, 0, 64, Some(true)))
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn prefill_load_independent_of_isl_fields() {
+        let policy = PrefillLoadPolicy::new(true);
         assert!(
             policy
                 .should_bypass_remote_prefill(input_with_busy(100_000, 0, 64, Some(true)))
@@ -512,15 +517,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn isl_or_load_small_bypasses_whether_calm_or_busy() {
-        let policy = enabled_or_policy();
+    async fn isl_or_load_small_and_calm_bypasses_via_isl() {
         assert!(
-            policy
+            enabled_or_policy()
                 .should_bypass_remote_prefill(small_input(Some(false)))
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn isl_or_load_small_and_busy_bypasses() {
         assert!(
-            policy
+            enabled_or_policy()
                 .should_bypass_remote_prefill(small_input(Some(true)))
                 .await
         );

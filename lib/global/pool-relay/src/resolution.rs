@@ -410,9 +410,14 @@ mod tests {
             KvQueryHashFormat::DynamoEagleV1
         );
         assert_ne!(standard.id.cache_semantics(), eagle.id.cache_semantics());
+    }
 
+    #[test]
+    fn zero_block_size_cannot_form_a_queryable_domain() {
+        let endpoint = EndpointId::from("prod/router/generate");
         let mut invalid = card("llama", "meta/llama");
         invalid.kv_cache_block_size = 0;
+
         assert_eq!(
             resolve_indexer_domain(&invalid, &endpoint).unwrap_err(),
             KvQuerySemanticsError::ZeroBlockSize

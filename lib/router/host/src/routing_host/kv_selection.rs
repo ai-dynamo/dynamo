@@ -547,19 +547,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pinned_worker_rank_handles_explicit_unique_and_missing_ranks() {
-        assert_eq!(
-            resolve_pinned_worker_rank(7, Some(0), Some(3)).unwrap(),
-            WorkerWithDpRank::new(7, 0)
-        );
-        assert_eq!(
-            resolve_pinned_worker_rank(7, None, Some(3)).unwrap(),
-            WorkerWithDpRank::new(7, 3)
-        );
-        let error = resolve_pinned_worker_rank(7, None, None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("requires an explicit dp_rank"));
+    fn resolve_pinned_worker_rank_uses_explicit_rank_including_zero() {
+        let worker = resolve_pinned_worker_rank(7, Some(0), Some(3)).unwrap();
+        assert_eq!(worker.worker_id, 7);
+        assert_eq!(worker.dp_rank, 0);
     }
 
     #[test]
@@ -571,17 +562,11 @@ mod tests {
             required_taints: HashSet::from([capability]),
             ..Default::default()
         };
+        let live = HashSet::from([1, 2]);
 
-        assert_eq!(
-            constrain_runtime_lora_workers(
-                true,
-                None,
-                &HashSet::from([1, 2]),
-                &workers,
-                &constraints,
-            ),
-            Some(HashSet::from([2]))
-        );
+        let eligible = constrain_runtime_lora_workers(true, None, &live, &workers, &constraints);
+
+        assert_eq!(eligible, Some(HashSet::from([2])));
         assert_eq!(
             constrain_runtime_lora_workers(true, None, &HashSet::from([1]), &workers, &constraints),
             Some(HashSet::new())
@@ -689,6 +674,21 @@ mod tests {
     }
 
     #[test]
+    fn resolve_pinned_worker_rank_uses_unique_rank_when_unset() {
+        let worker = resolve_pinned_worker_rank(7, None, Some(3)).unwrap();
+        assert_eq!(worker.worker_id, 7);
+        assert_eq!(worker.dp_rank, 3);
+    }
+
+    #[test]
+    fn resolve_pinned_worker_rank_rejects_unresolved_rank() {
+        let error = resolve_pinned_worker_rank(7, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requires an explicit dp_rank"));
+    }
+
+    #[test]
     fn affinity_pin_supplies_rank_for_matching_explicit_worker() {
         assert_eq!(
             merge_affinity_pin(Some((7, None)), Some((7, Some(0)))),
@@ -701,42 +701,49 @@ mod tests {
     }
 
     #[test]
-    fn pinned_worker_hint_prefers_phase_specific_worker_before_backend() {
-        for (phase, routing, expected) in [
-            (
-                RequestPhase::Prefill,
-                RoutingHints {
-                    backend_instance_id: Some(1),
-                    prefill_worker_id: Some(2),
-                    dp_rank: Some(3),
-                    prefill_dp_rank: Some(4),
-                    ..Default::default()
-                },
-                Some((2, Some(4))),
-            ),
-            (
-                RequestPhase::Decode,
-                RoutingHints {
-                    backend_instance_id: Some(1),
-                    decode_worker_id: Some(5),
-                    dp_rank: Some(6),
-                    ..Default::default()
-                },
-                Some((5, Some(6))),
-            ),
-            (
-                RequestPhase::Aggregated,
-                RoutingHints {
-                    backend_instance_id: Some(9),
-                    decode_worker_id: Some(5),
-                    dp_rank: Some(7),
-                    ..Default::default()
-                },
-                Some((5, Some(7))),
-            ),
-        ] {
-            assert_eq!(pinned_worker_hint(phase, Some(&routing)), expected);
-        }
+    fn pinned_worker_hint_prefill_uses_prefill_worker_before_backend() {
+        let routing = RoutingHints {
+            backend_instance_id: Some(1),
+            prefill_worker_id: Some(2),
+            dp_rank: Some(3),
+            prefill_dp_rank: Some(4),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            pinned_worker_hint(RequestPhase::Prefill, Some(&routing)),
+            Some((2, Some(4)))
+        );
+    }
+
+    #[test]
+    fn pinned_worker_hint_decode_uses_decode_worker_before_backend() {
+        let routing = RoutingHints {
+            backend_instance_id: Some(1),
+            decode_worker_id: Some(5),
+            dp_rank: Some(6),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            pinned_worker_hint(RequestPhase::Decode, Some(&routing)),
+            Some((5, Some(6)))
+        );
+    }
+
+    #[test]
+    fn pinned_worker_hint_aggregated_uses_decode_worker_before_backend() {
+        let routing = RoutingHints {
+            backend_instance_id: Some(9),
+            decode_worker_id: Some(5),
+            dp_rank: Some(7),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            pinned_worker_hint(RequestPhase::Aggregated, Some(&routing)),
+            Some((5, Some(7)))
+        );
     }
 
     #[test]

@@ -98,38 +98,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extra_keys_to_cache_namespace_decodes_tagged_salts_and_skips_lora_or_untagged_items() {
-        for (extra_keys, lora_name, expected) in [
-            (
-                vec![Some(vec![ExtraKeyItem::Bytes(b"prompt-embed".to_vec())])],
-                None,
-                None,
-            ),
-            (
-                vec![Some(vec![ExtraKeyItem::Hash("tenant-a".to_string())])],
-                None,
-                None,
-            ),
-            (
-                vec![Some(vec![ExtraKeyItem::Hash(
-                    "dynamo-cache-salt:tenant-a".to_string(),
-                )])],
-                None,
-                Some("tenant-a"),
-            ),
-            (
-                vec![Some(vec![
-                    ExtraKeyItem::Hash("adapter-a".to_string()),
-                    ExtraKeyItem::Hash("dynamo-cache-salt:adapter-a".to_string()),
-                ])],
-                Some("adapter-a"),
-                Some("adapter-a"),
-            ),
-        ] {
-            assert_eq!(
-                extra_keys_to_cache_namespace(Some(&extra_keys), lora_name).as_deref(),
-                expected
-            );
-        }
+    fn prompt_embedding_bytes_are_not_cache_namespace() {
+        let extra_keys = [Some(vec![ExtraKeyItem::Bytes(b"prompt-embed".to_vec())])];
+        assert_eq!(extra_keys_to_cache_namespace(Some(&extra_keys), None), None);
+    }
+
+    #[test]
+    fn untagged_strings_are_not_cache_namespaces() {
+        let extra_keys = [Some(vec![ExtraKeyItem::Hash("tenant-a".to_string())])];
+        assert_eq!(extra_keys_to_cache_namespace(Some(&extra_keys), None), None);
+    }
+
+    #[test]
+    fn tagged_cache_namespace_is_decoded() {
+        let extra_keys = [Some(vec![ExtraKeyItem::Hash(
+            "dynamo-cache-salt:tenant-a".to_string(),
+        )])];
+        assert_eq!(
+            extra_keys_to_cache_namespace(Some(&extra_keys), None).as_deref(),
+            Some("tenant-a")
+        );
+    }
+
+    #[test]
+    fn cache_namespace_equal_to_lora_name_is_decoded() {
+        let extra_keys = [Some(vec![
+            ExtraKeyItem::Hash("adapter-a".to_string()),
+            ExtraKeyItem::Hash("dynamo-cache-salt:adapter-a".to_string()),
+        ])];
+        assert_eq!(
+            extra_keys_to_cache_namespace(Some(&extra_keys), Some("adapter-a")).as_deref(),
+            Some("adapter-a")
+        );
     }
 }

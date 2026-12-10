@@ -1208,7 +1208,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleared_target_still_passes_through() {
+    async fn untargeted_router_still_passes_through() {
         let router = fresh_decode_router();
         assert!(matches!(
             router.activation_snapshot(),
@@ -1221,7 +1221,11 @@ mod tests {
             .await
             .expect("no target means plain passthrough");
         assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+    }
 
+    #[tokio::test]
+    async fn cleared_target_still_passes_through() {
+        let router = fresh_decode_router();
         mark_target_pending(&router);
         router.set_target(None);
         assert_eq!(router.lifecycle_state(), PrefillLifecycleState::Unavailable);
@@ -1230,11 +1234,12 @@ mod tests {
             ActivationSnapshot::Untargeted
         ));
 
+        let host = Arc::new(CountingDecodeHost::default());
         router
             .generate(SingleIn::new(inference_request()), host.clone())
             .await
             .expect("a deactivated router passes through");
-        assert_eq!(host.requests.load(Ordering::Relaxed), 2);
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1707,36 +1712,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_router_override_controls_overlap_and_disables_prefill_tracking() {
-        for (existing, allow_overlap, expected_overlap, expected_temp) in [
-            (
-                Some(RouterConfigOverride {
-                    overlap_score_credit: Some(0.5),
-                    router_temperature: Some(0.7),
-                    ..Default::default()
-                }),
-                false,
-                Some(0.0),
-                Some(0.7),
-            ),
-            (None, true, None, None),
-            (
-                Some(RouterConfigOverride {
-                    overlap_score_credit: Some(0.25),
-                    router_temperature: Some(0.7),
-                    ..Default::default()
-                }),
-                true,
-                Some(0.25),
-                Some(0.7),
-            ),
-        ] {
-            let override_config = build_decode_router_override(existing, allow_overlap);
-            assert_eq!(override_config.overlap_score_credit, expected_overlap);
-            assert_eq!(override_config.assume_kv_reuse, Some(false));
-            assert_eq!(override_config.track_prefill_tokens, Some(false));
-            assert_eq!(override_config.router_temperature, expected_temp);
-        }
+    fn decode_router_override_disables_overlap_and_prefill_tracking() {
+        let override_config = build_decode_router_override(
+            Some(RouterConfigOverride {
+                overlap_score_credit: Some(0.5),
+                router_temperature: Some(0.7),
+                ..Default::default()
+            }),
+            false,
+        );
+
+        assert_eq!(override_config.overlap_score_credit, Some(0.0));
+        assert_eq!(override_config.assume_kv_reuse, Some(false));
+        assert_eq!(override_config.track_prefill_tokens, Some(false));
+        assert_eq!(override_config.router_temperature, Some(0.7));
     }
 
     #[test]
@@ -1758,6 +1747,32 @@ mod tests {
         assert_eq!(data.token_ids, vec![2]);
         assert_eq!(data.finish_reason, Some(FinishReason::EoS));
         assert!(data.disaggregated_params.is_none());
+    }
+
+    #[test]
+    fn decode_router_override_inherits_base_overlap_when_conditional_disagg_allows_it() {
+        let override_config = build_decode_router_override(None, true);
+
+        assert_eq!(override_config.overlap_score_credit, None);
+        assert_eq!(override_config.assume_kv_reuse, Some(false));
+        assert_eq!(override_config.track_prefill_tokens, Some(false));
+    }
+
+    #[test]
+    fn decode_router_override_preserves_request_overlap_when_conditional_disagg_allows_it() {
+        let override_config = build_decode_router_override(
+            Some(RouterConfigOverride {
+                overlap_score_credit: Some(0.25),
+                router_temperature: Some(0.7),
+                ..Default::default()
+            }),
+            true,
+        );
+
+        assert_eq!(override_config.overlap_score_credit, Some(0.25));
+        assert_eq!(override_config.assume_kv_reuse, Some(false));
+        assert_eq!(override_config.track_prefill_tokens, Some(false));
+        assert_eq!(override_config.router_temperature, Some(0.7));
     }
 
     #[test]
@@ -1876,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_bootstrap_info_validates_fields_and_port_range() {
+    fn extract_bootstrap_info_parses_valid_params() {
         let params = serde_json::json!({
             "bootstrap_host": "10.0.0.5",
             "bootstrap_port": 12345,
@@ -1888,7 +1903,10 @@ mod tests {
         assert_eq!(info.bootstrap_host, "10.0.0.5");
         assert_eq!(info.bootstrap_port, 12345);
         assert_eq!(info.bootstrap_room, 987654321);
+    }
 
+    #[test]
+    fn extract_bootstrap_info_none_when_field_missing() {
         // Missing bootstrap_room -> not the bootstrap path (falls through to Completed).
         let missing_room = serde_json::json!({
             "bootstrap_host": "10.0.0.5",
@@ -1897,13 +1915,16 @@ mod tests {
         assert!(extract_bootstrap_info(&missing_room).is_none());
         // An aggregated / vLLM completed prefill carries no bootstrap fields.
         assert!(extract_bootstrap_info(&serde_json::json!({})).is_none());
+    }
 
+    #[test]
+    fn extract_bootstrap_info_rejects_out_of_range_port() {
         // bootstrap_port must fit in u16 -> reject rather than silently truncating.
-        let out_of_range_port = serde_json::json!({
+        let params = serde_json::json!({
             "bootstrap_host": "h",
             "bootstrap_port": 70000,
             "bootstrap_room": 1,
         });
-        assert!(extract_bootstrap_info(&out_of_range_port).is_none());
+        assert!(extract_bootstrap_info(&params).is_none());
     }
 }

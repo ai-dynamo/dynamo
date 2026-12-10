@@ -2871,7 +2871,6 @@ mod tests {
 
     #[test]
     fn conflicting_transition_insert_is_ignored() {
-        let worker = WorkerWithDpRank::new(37, 0);
         let mut index = TestLowerTierIndex::new();
         index
             .apply_event(store_event(37, 0, 0, Some(1400), &[121], &[1201]))
@@ -2886,16 +2885,17 @@ mod tests {
             .apply_event(store_event(37, 0, 3, Some(1202), &[123], &[1204]))
             .unwrap();
 
-        let continuations = FxHashMap::from_iter([(
-            worker,
+        let query = local_hashes(&[121, 122]);
+        let mut continuations = FxHashMap::default();
+        continuations.insert(
+            WorkerWithDpRank::new(37, 0),
             LowerTierContinuation::new(0, ExternalSequenceBlockHash(1400)),
-        )]);
-        let retained_hits = index.query_contiguous_hits(&local_hashes(&[121, 122]), &continuations);
-        assert_eq!(retained_hits.get(&worker), Some(&2));
+        );
 
-        let conflicting_hits =
-            index.query_contiguous_hits(&local_hashes(&[121, 123]), &continuations);
-        assert_eq!(conflicting_hits.get(&worker), Some(&1));
+        let hits = index.query_contiguous_hits(&query, &continuations);
+        assert_eq!(hits.get(&WorkerWithDpRank::new(37, 0)), Some(&2));
+        let rejected = index.query_contiguous_hits(&local_hashes(&[121, 123]), &continuations);
+        assert_eq!(rejected.get(&WorkerWithDpRank::new(37, 0)), Some(&1));
     }
 
     #[test]

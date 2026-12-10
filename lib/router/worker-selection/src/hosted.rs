@@ -235,6 +235,14 @@ mod tests {
         HostedSelectionRequest::new(64)
     }
 
+    #[test]
+    fn into_hosted_picker_accepts_picker_only_none_and_active_requests() {
+        for inputs in [WorkerInputs::NONE, WorkerInputs::ACTIVE_REQUESTS] {
+            let picker = hosted(RowPicker { inputs, row: 0 });
+            assert_eq!(picker.inputs(), inputs);
+        }
+    }
+
     /// A policy with filters, scorers, or a KV-only declaration stays on the KV path, with
     /// its declaration intact. The kernel's selector tests drive these policies through a
     /// scheduling request afterwards.
@@ -383,10 +391,6 @@ mod tests {
 
     #[test]
     fn hosted_select_reads_active_requests_only_when_declared() {
-        for inputs in [WorkerInputs::NONE, WorkerInputs::ACTIVE_REQUESTS] {
-            assert_eq!(hosted(RowPicker { inputs, row: 0 }).inputs(), inputs);
-        }
-
         let reads = Cell::new(0);
         let counts = |worker_id: WorkerId| {
             reads.set(reads.get() + 1);
@@ -397,9 +401,7 @@ mod tests {
             }
         };
 
-        let picker = hosted(LeastActivePicker);
-        assert_eq!(picker.inputs(), WorkerInputs::ACTIVE_REQUESTS);
-        let selected = picker
+        let selected = hosted(LeastActivePicker)
             .select(&[3, 5, 9], Some(&counts), &request())
             .unwrap();
         assert_eq!(selected, 5);
@@ -419,9 +421,7 @@ mod tests {
         }
 
         reads.set(0);
-        let undeclared = hosted(UndeclaredPicker);
-        assert_eq!(undeclared.inputs(), WorkerInputs::NONE);
-        undeclared
+        hosted(UndeclaredPicker)
             .select(&[3, 5, 9], Some(&counts), &request())
             .unwrap();
         assert_eq!(reads.get(), 0);

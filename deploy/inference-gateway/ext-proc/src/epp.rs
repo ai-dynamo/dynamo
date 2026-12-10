@@ -2026,30 +2026,23 @@ mod tests {
         runtime.shutdown();
     }
 
-    /// Proves the core feature: `nvext.agent_hints` lifts `priority` and
-    /// `strict_priority` on both chat and `/v1/completions` requests, and
-    /// absence collapses to `0.0` / `0`.
+    /// Proves the core feature: `nvext.agent_hints.priority` lifts into a
+    /// non-zero `priority_jump`, and absence collapses to `0.0`. If this
+    /// regresses, the GAIE ext-proc path is back to ignoring priority.
     #[test]
-    fn priority_and_strict_priority_lifted_from_chat_and_completion_agent_hints() {
-        let chat_with_priority: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
+    fn priority_jump_lifted_from_agent_hints_priority() {
+        let with_priority: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
                     "messages": [{"role": "user", "content": "hi"}],
-                    "nvext": {"agent_hints": {"priority": 5, "strict_priority": 9}}
+                    "nvext": {"agent_hints": {"priority": 5}}
                 }"#,
             )
             .unwrap();
-        assert_eq!(
-            extract_priority_jump(chat_with_priority.nvext.as_ref()),
-            5.0
-        );
-        assert_eq!(
-            extract_strict_priority(chat_with_priority.nvext.as_ref()),
-            9
-        );
+        assert_eq!(extract_priority_jump(with_priority.nvext.as_ref()), 5.0);
 
-        let chat_without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
+        let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
                 r#"{
                     "model": "test",
@@ -2057,16 +2050,38 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(
-            extract_priority_jump(chat_without_nvext.nvext.as_ref()),
-            0.0
-        );
-        assert_eq!(
-            extract_strict_priority(chat_without_nvext.nvext.as_ref()),
-            0
-        );
+        assert_eq!(extract_priority_jump(without_nvext.nvext.as_ref()), 0.0);
+    }
 
-        let completion: NvCreateCompletionRequest = serde_json::from_str(
+    #[test]
+    fn strict_priority_lifted_from_agent_hints() {
+        let with_priority: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
+            serde_json::from_str(
+                r#"{
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "nvext": {"agent_hints": {"strict_priority": 9}}
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(extract_strict_priority(with_priority.nvext.as_ref()), 9);
+
+        let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
+            serde_json::from_str(
+                r#"{
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(extract_strict_priority(without_nvext.nvext.as_ref()), 0);
+    }
+
+    /// A `/v1/completions` request carries the same `nvext` block as chat, so
+    /// the shared priority extractors must lift `agent_hints` from it too.
+    #[test]
+    fn priority_lifted_from_completion_nvext() {
+        let request: NvCreateCompletionRequest = serde_json::from_str(
             r#"{
                 "model": "test",
                 "prompt": "hello world",
@@ -2074,8 +2089,8 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(extract_priority_jump(completion.nvext.as_ref()), 4.0);
-        assert_eq!(extract_strict_priority(completion.nvext.as_ref()), 7);
+        assert_eq!(extract_priority_jump(request.nvext.as_ref()), 4.0);
+        assert_eq!(extract_strict_priority(request.nvext.as_ref()), 7);
     }
 
     /// Proves the hard-constraint feature: `nvext.routing_constraints.
@@ -2611,23 +2626,13 @@ mod tests {
         }
     }
 
-    /// Unnamed pods must neither occupy `by_pod[""]` nor retract a named pod's
-    /// container entries.
+    /// The guard must not cost a named pod its container ids.
     #[test]
     fn worker_index_named_pod_still_indexed_alongside_unnamed_ones() {
         let mut index = WorkerEndpointIndex::new(true);
         index.upsert(&unnamed_pod("10.0.0.1"));
         index.upsert(&unnamed_pod("10.0.0.2"));
-        assert!(
-            index.endpoints.is_empty(),
-            "unnamed pods must not be indexed: {:?}",
-            index.endpoints
-        );
-        assert!(
-            index.by_pod.is_empty(),
-            "an unnamed pod must not occupy the \"\" key"
-        );
-
+        assert!(index.endpoints.is_empty() && index.by_pod.is_empty());
         index.upsert(&pod_mode_worker_pod());
         index.upsert(&unnamed_pod("10.0.0.2"));
 
@@ -2959,31 +2964,48 @@ mod tests {
         assert!(index.by_pod.is_empty());
     }
 
-    /// `pod_endpoint_address` resolves the `http`-named port, brackets IPv6
-    /// via `SocketAddr`, and returns `None` when the port is absent or `pod_ip`
-    /// is unparseable.
+    /// The pod's HTTP inference endpoint is resolved independently of which
+    /// engine container is currently active: it stays pinned to the
+    /// sidecar-frontend's `http`-named port, which failover's container
+    /// cloning never touches.
     #[test]
-    fn pod_endpoint_address_resolves_http_port_and_validates_ip() {
-        for (case, pod, expected) in [
-            (
-                "sidecar http port",
-                failover_pod(&[("engine-0", true), ("engine-1", false)], true),
-                Some("10.0.0.1:8000"),
-            ),
-            (
-                "missing http port",
-                failover_pod(&[("engine-0", true), ("engine-1", false)], false),
-                None,
-            ),
-            (
-                "ipv6 bracketed",
-                simple_pod("worker-0", "fd00::2"),
-                Some("[fd00::2]:8000"),
-            ),
-            ("unparseable ip", simple_pod("worker-0", "not-an-ip"), None),
-        ] {
-            assert_eq!(pod_endpoint_address(&pod).as_deref(), expected, "{case}");
-        }
+    fn pod_endpoint_address_resolves_sidecar_regardless_of_engine_containers() {
+        let pod = failover_pod(&[("engine-0", true), ("engine-1", false)], true);
+        assert_eq!(
+            pod_endpoint_address(&pod),
+            Some("10.0.0.1:8000".to_string())
+        );
+    }
+
+    /// Without a sidecar-frontend, the engine containers only expose
+    /// internal system ports (no port named `http`), so resolution correctly
+    /// returns `None` rather than guessing a port — this is a pre-existing,
+    /// orthogonal limitation of aggregated (no-sidecar) failover workers, not
+    /// something container-mode discovery introduces.
+    #[test]
+    fn pod_endpoint_address_none_without_an_http_named_port() {
+        let pod = failover_pod(&[("engine-0", true), ("engine-1", false)], false);
+        assert_eq!(pod_endpoint_address(&pod), None);
+    }
+
+    /// `pod_ip` is a bare (unbracketed) address, so an IPv6 pod's endpoint
+    /// must be formatted via `SocketAddr`, not `format!("{ip}:{port}")` —
+    /// the latter produces an ambiguous, unparseable `fd00::2:8000`.
+    #[test]
+    fn pod_endpoint_address_brackets_ipv6() {
+        let pod = simple_pod("worker-0", "fd00::2");
+        assert_eq!(
+            pod_endpoint_address(&pod),
+            Some("[fd00::2]:8000".to_string())
+        );
+    }
+
+    /// A malformed `pod_ip` must not silently produce a bogus endpoint
+    /// string — it must be rejected up front, same as a missing IP.
+    #[test]
+    fn pod_endpoint_address_none_for_unparseable_ip() {
+        let pod = simple_pod("worker-0", "not-an-ip");
+        assert_eq!(pod_endpoint_address(&pod), None);
     }
 
     /// The worker index's subset matcher (`endpoint_in_subset`, shared with

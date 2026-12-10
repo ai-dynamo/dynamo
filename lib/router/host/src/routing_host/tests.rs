@@ -1366,43 +1366,53 @@ async fn run_kv_hit_attempt(final_frame: LLMEngineOutput) -> (KvHitSnapshot, KvH
 
 #[tokio::test]
 #[serial_test::serial]
-async fn kv_cache_hit_attempt_records_stage_deltas() {
-    let report = serde_json::json!({
-        "kv_cache_hit": {
-            "prompt_tokens": 100,
-            "reused_tokens": 85,
-        }
-    });
-    for (final_frame, expected_reused) in [
-        (
-            LLMEngineOutput {
-                finish_reason: Some(FinishReason::Stop),
-                engine_data: Some(Box::new(report.clone())),
-                ..Default::default()
-            },
-            85,
-        ),
-        (
-            LLMEngineOutput {
-                finish_reason: Some(FinishReason::Stop),
-                ..Default::default()
-            },
-            0,
-        ),
-        (
-            LLMEngineOutput {
-                finish_reason: Some(FinishReason::Cancelled),
-                engine_data: Some(Box::new(report)),
-                ..Default::default()
-            },
-            85,
-        ),
-    ] {
-        let (before, after) = run_kv_hit_attempt(final_frame).await;
-        assert_eq!(after.best - before.best, 75);
-        assert_eq!(after.selected - before.selected, 60);
-        assert_eq!(after.reused - before.reused, expected_reused);
-    }
+async fn kv_cache_hit_complete_attempt_records_every_stage_once() {
+    let (before, after) = run_kv_hit_attempt(LLMEngineOutput {
+        finish_reason: Some(FinishReason::Stop),
+        engine_data: Some(Box::new(serde_json::json!({
+            "kv_cache_hit": {
+                "prompt_tokens": 100,
+                "reused_tokens": 85,
+            }
+        }))),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(after.best - before.best, 75);
+    assert_eq!(after.selected - before.selected, 60);
+    assert_eq!(after.reused - before.reused, 85);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_cache_hit_attempt_without_worker_report_contributes_zero() {
+    let (before, after) = run_kv_hit_attempt(LLMEngineOutput {
+        finish_reason: Some(FinishReason::Stop),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(after.best - before.best, 75);
+    assert_eq!(after.selected - before.selected, 60);
+    assert_eq!(after.reused - before.reused, 0);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_cache_hit_cancelled_attempt_keeps_reported_reuse() {
+    let (before, after) = run_kv_hit_attempt(LLMEngineOutput {
+        finish_reason: Some(FinishReason::Cancelled),
+        engine_data: Some(Box::new(serde_json::json!({
+            "kv_cache_hit": {
+                "prompt_tokens": 100,
+                "reused_tokens": 85,
+            }
+        }))),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(after.best - before.best, 75);
+    assert_eq!(after.selected - before.selected, 60);
+    assert_eq!(after.reused - before.reused, 85);
 }
 
 fn cancelled_frame() -> Annotated<LLMEngineOutput> {

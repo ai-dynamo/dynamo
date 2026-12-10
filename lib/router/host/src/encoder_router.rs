@@ -1091,12 +1091,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, json!({"schema_version": 1}));
+    }
 
-        let missing = EncoderRouter::consume_encode_stream(
+    #[tokio::test]
+    async fn rejects_terminal_without_encoder_result() {
+        let result = EncoderRouter::consume_encode_stream(
             stream_of(vec![Annotated::from_data(LLMEngineOutput::stop())]),
             None,
         )
         .await;
-        assert!(missing.is_err());
+        assert!(result.is_err());
     }
 }

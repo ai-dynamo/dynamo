@@ -457,6 +457,27 @@ mod tests {
         assert_ne!(lora_a[0], lora_b[0]);
     }
     #[test]
+    fn test_lora_hash_matches_kv_hashing_contract() {
+        let tokens: Vec<u32> = (0..4).collect();
+        let lora_name = "adapter-a";
+        let actual = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                lora_name: Some(lora_name),
+                ..Default::default()
+            },
+        );
+        let token_bytes = tokens
+            .iter()
+            .flat_map(|token| token.to_le_bytes())
+            .collect::<Vec<_>>();
+        let salt_hash = compute_salt_hash(None, Some(lora_name)).unwrap();
+        let expected = LocalBlockHash(crate::compute_hash_v2(&token_bytes, salt_hash));
+
+        assert_eq!(actual, vec![expected]);
+    }
+    #[test]
     fn test_lora_name_empty_string_normalized_to_none() {
         let tokens: Vec<u32> = (0..4).collect();
         let base = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default());
@@ -513,28 +534,25 @@ mod tests {
     #[test]
     fn test_cache_namespace_hash_matches_kv_hashing_contract() {
         let tokens: Vec<u32> = (0..4).collect();
+        let cache_namespace = "tenant-a";
+        let lora_name = "adapter-a";
+        let actual = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                lora_name: Some(lora_name),
+                cache_namespace: Some(cache_namespace),
+                ..Default::default()
+            },
+        );
         let token_bytes = tokens
             .iter()
             .flat_map(|token| token.to_le_bytes())
             .collect::<Vec<_>>();
-        for (cache_namespace, lora_name) in [
-            (None, Some("adapter-a")),
-            (Some("tenant-a"), Some("adapter-a")),
-        ] {
-            let actual = compute_block_hash_for_seq(
-                &tokens,
-                4,
-                BlockHashOptions {
-                    lora_name,
-                    cache_namespace,
-                    ..Default::default()
-                },
-            );
-            let salt_hash = compute_salt_hash(cache_namespace, lora_name).unwrap();
-            let expected = LocalBlockHash(crate::compute_hash_v2(&token_bytes, salt_hash));
+        let salt_hash = compute_salt_hash(Some(cache_namespace), Some(lora_name)).unwrap();
+        let expected = LocalBlockHash(crate::compute_hash_v2(&token_bytes, salt_hash));
 
-            assert_eq!(actual, vec![expected]);
-        }
+        assert_eq!(actual, vec![expected]);
     }
     #[test]
     fn test_cache_namespace_empty_string_normalized_to_none() {

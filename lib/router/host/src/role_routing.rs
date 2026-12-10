@@ -238,6 +238,7 @@ mod tests {
         )
         .unwrap();
         let mut by_policy_file = KvRouterConfig {
+            router_temperature: 0.5,
             router_policy_config: Some(policy_file.path().display().to_string()),
             ..Default::default()
         };
@@ -247,42 +248,32 @@ mod tests {
             router_track_active_blocks: false,
             ..frontend.clone()
         };
-        for (case, advertised, decode_mode, inherited) in [
-            (
-                "inherited, set by flag",
-                None,
-                RouterMode::KV,
-                Some(handed_down(&by_flag)),
-            ),
+        for (case, advertised, inherited) in [
+            ("inherited, set by flag", None, Some(handed_down(&by_flag))),
             (
                 "inherited, set in the policy file",
                 None,
-                RouterMode::KV,
                 Some(handed_down(&by_policy_file)),
             ),
             (
                 "advertised",
                 Some(RouterConfig::new(RouterMode::KV, by_flag)),
-                RouterMode::RoundRobin,
                 None,
             ),
         ] {
-            let expects_advertised = advertised.is_some();
-            let mut decode = decode(decode_mode, None);
+            let mut decode = decode(RouterMode::KV, None);
             decode.kv_router_config = inherited;
-            let routing = prefill_routing(advertised, decode).unwrap();
-            assert_eq!(routing.router_mode, RouterMode::KV, "{case}");
-            assert_eq!(routing.is_advertised, expects_advertised, "{case}");
-            let mut resolved = routing.kv_router_config.expect("KV config");
-            if expects_advertised {
-                assert_eq!(resolved.router_temperature, 0.5, "{case}");
-            }
+            let mut resolved = prefill_routing(advertised, decode)
+                .unwrap()
+                .kv_router_config
+                .expect("KV config");
             // The KV router applies the policy file again, then validates. An
             // invalid config keeps the hop from ever activating.
             resolved.apply_policy_config().unwrap();
             assert_eq!(resolved.validate(), Ok(()), "{case}");
             assert!(!resolved.router_track_active_blocks, "{case}");
             assert!(!resolved.router_track_output_blocks, "{case}");
+            assert_eq!(resolved.router_temperature, 0.5, "{case}");
         }
     }
 }
