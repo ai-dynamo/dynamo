@@ -59,6 +59,9 @@ runs:
       run: |
         # Share one installation deadline and leave room inside the callers'
         # 20-minute timeout for failure diagnostics and process termination.
+        # This 17-minute (1020 s) cap, not retry_helm, bounds the step: one
+        # helm attempt alone may run 1025 s (15m plus 125 s), and retry_helm
+        # up to 1290 s (15m plus 390 s).
         timeout --verbose --kill-after=10s 17m bash -euo pipefail /dev/fd/3 3<<'SNAPSHOT_SETUP'
         # Defer shell termination while a foreground command handles TERM, so
         # timeout can still kill the process group if that command does not exit.
@@ -86,11 +89,10 @@ runs:
         # concurrent run otherwise exhausts node CPU. Limits are unchanged.
         # One job at a time installs this release into a vCluster, so a retry
         # may clean a pending revision that its own failed attempt left.
-        # Skip helm's client-side schema check and its OpenAPI download through
-        # the tunnel; the API server still validates every object.
+        # The chart comes from another repository, so helm keeps its schema
+        # check; a retry covers a failed OpenAPI download.
         retry_helm --reset-pending=true "${RELEASE_NAME}" "${NAMESPACE}" -- \
           upgrade --install "${RELEASE_NAME}" oci://ghcr.io/ai-dynamo/snapshot/snapshot \
-          --disable-openapi-validation \
           --version "${CHART_VERSION}" \
           --namespace "${NAMESPACE}" \
           --create-namespace \

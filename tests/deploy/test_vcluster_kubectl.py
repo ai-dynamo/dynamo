@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,28 @@ OPENAPI_CLIENT_TIMEOUT = (
 )
 HELM_OPENAPI_REFUSED = (
     'Error: unable to build kubernetes objects from release manifest: error validating "": error validating '
+    'data: failed to download openapi: Get "https://127.0.0.1:8443/openapi/v2?timeout=32s": dial tcp '
+    "127.0.0.1:8443: connect: connection refused"
+)
+# helm stops at its reachability check, before it reads or writes the release.
+HELM_UNREACHABLE_EOF = 'Error: Kubernetes cluster unreachable: Get "https://127.0.0.1:8443/version": unexpected EOF'
+# helm's check for resources that already exist, also before the release write.
+HELM_RESOURCE_CHECK_REFUSED = (
+    "Error: Unable to continue with install: could not get information about the resource "
+    'ValidatingWebhookConfiguration "dynamo-platform-dynamo-operator-validating" in namespace "": Get '
+    '"https://127.0.0.1:8443/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/'
+    'dynamo-platform-dynamo-operator-validating": dial tcp 127.0.0.1:8443: connect: connection refused - '
+    "error from a previous attempt: unexpected EOF"
+)
+# The release record write lost its answer: the record may exist.
+HELM_RELEASE_WRITE_EOF = (
+    "Error: create: failed to create: unexpected error when reading response body. Please retry. "
+    "Original error: unexpected EOF"
+)
+# helm builds hooks after it writes the release, with the OpenAPI check.
+HELM_HOOK_OPENAPI_REFUSED = (
+    "Error: failed pre-install: unable to build kubernetes object for pre-install hook "
+    'dynamo-platform/templates/upgrade-preflight/upgrade-path.yaml: error validating "": error validating '
     'data: failed to download openapi: Get "https://127.0.0.1:8443/openapi/v2?timeout=32s": dial tcp '
     "127.0.0.1:8443: connect: connection refused"
 )
@@ -93,6 +116,21 @@ TRANSIENT_ERRORS = {
     "dynamo-platform/templates/upgrade-preflight/upgrade-path.yaml failed: 1 error occurred:\n"
     '\t* Post "https://127.0.0.1:8443/api/v1/namespaces/default/serviceaccounts?fieldManager=helm": '
     "dial tcp 127.0.0.1:8443: connect: connection refused",
+    "helm-unreachable-eof": HELM_UNREACHABLE_EOF,
+    "helm-resource-check-refused": HELM_RESOURCE_CHECK_REFUSED,
+    "helm-hook-openapi-refused": HELM_HOOK_OPENAPI_REFUSED,
+    # The OpenAPI download is retried for each transport cause.
+    "openapi-eof": 'error: error validating "STDIN": error validating data: failed to download openapi: '
+    'Get "https://10.0.0.1:443/openapi/v2?timeout=32s": unexpected EOF',
+    "openapi-reset": 'error: error validating "STDIN": error validating data: failed to download openapi: '
+    'Get "https://10.0.0.1:443/openapi/v2?timeout=32s": read tcp 10.0.0.2:51234->10.0.0.1:443: read: '
+    "connection reset by peer",
+    "openapi-io-timeout": 'error: error validating "STDIN": error validating data: failed to download openapi: '
+    'Get "https://10.0.0.1:443/openapi/v2?timeout=32s": dial tcp 10.0.0.1:443: i/o timeout',
+    "openapi-tls-timeout": 'error: error validating "STDIN": error validating data: failed to download '
+    'openapi: Get "https://10.0.0.1:443/openapi/v2?timeout=32s": net/http: TLS handshake timeout',
+    "openapi-deadline": 'error: error validating "STDIN": error validating data: failed to download openapi: '
+    'Get "https://10.0.0.1:443/openapi/v2?timeout=32s": context deadline exceeded',
 }
 
 WEBHOOK_BUSY = (
@@ -143,6 +181,30 @@ PERMANENT_ERRORS = {
     "not found",
     "chart-not-found": 'Error: INSTALLATION FAILED: chart "snapshot" matching 9.9.9 not found',
     "pending-operation": "Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress",
+    # An OpenAPI download that fails on a certificate, credentials or DNS
+    # fails the same way on every attempt.
+    "openapi-x509": 'error: error validating "STDIN": error validating data: failed to download openapi: '
+    'Get "https://127.0.0.1:8443/openapi/v2?timeout=32s": tls: failed to verify certificate: x509: '
+    "certificate signed by unknown authority; if you choose to ignore these errors, turn validation off "
+    "with --validate=false",
+    "openapi-unauthorized": 'error: error validating "STDIN": error validating data: failed to download '
+    "openapi: the server has asked for the client to provide credentials; if you choose to ignore these "
+    "errors, turn validation off with --validate=false",
+    "openapi-forbidden": 'error: error validating "STDIN": error validating data: failed to download '
+    'openapi: forbidden: User "system:anonymous" cannot get path "/openapi/v2"; if you choose to ignore '
+    "these errors, turn validation off with --validate=false",
+    "openapi-no-such-host": 'error: error validating "STDIN": error validating data: failed to download '
+    'openapi: Get "https://api.example.invalid/openapi/v2?timeout=32s": dial tcp: lookup '
+    "api.example.invalid on 10.0.0.10:53: no such host; if you choose to ignore these errors, turn "
+    "validation off with --validate=false",
+    # A busy answer that names a webhook is still a webhook's answer.
+    "busy-webhook-denied": 'Error from server (ServiceUnavailable): error when creating "cache.yaml": '
+    'admission webhook "vpvc.kb.io" denied the request: the server is currently unable to handle the '
+    "request",
+    # A busy answer that another answer only quotes is not a busy answer.
+    "busy-answer-quoted": 'Error from server (Forbidden): error when creating "cache.yaml": pods "x" is '
+    "forbidden: error looking up service account default/default: Error from server "
+    "(ServiceUnavailable): the server is currently unable to handle the request",
 }
 
 
@@ -184,6 +246,9 @@ for index, arg in enumerate(args):
         manifest = args[index + 1]
     elif arg.startswith(('-f=', '--filename=')):
         manifest = arg.split('=', 1)[1]
+    elif arg.startswith('-f') and not arg.startswith('--'):
+        # kubectl also reads "-f-" and "-f<path>".
+        manifest = arg[2:]
 payload = None
 if manifest is not None:
     payload = sys.stdin.read() if manifest == '-' else pathlib.Path(manifest).read_text()
@@ -209,7 +274,8 @@ else:
 """
 
 # A release history kept in HELM_STATE, starting from REVISIONS.
-# upgrade/install fails FAILURES times with ERROR. A failed attempt can mark
+# upgrade/install fails FAILURES times with ERROR, after moving the fake clock
+# by UPGRADE_ADVANCE seconds. A failed attempt can mark
 # the deployed revision superseded (SUPERSEDE_ON_FAIL) and leave a
 # LEAVE_PENDING revision behind. Like helm, it refuses a release with a
 # pending revision, and one that is uninstalling. uninstall fails
@@ -280,6 +346,10 @@ elif command == 'status':
 elif command in ('upgrade', 'install'):
     name = next(arg for arg in args[1:] if not arg.startswith('-'))
     if count('upgrade', 'install') <= int(os.environ.get('FAILURES', '0')):
+        if os.environ.get('UPGRADE_ADVANCE'):
+            clock = pathlib.Path(os.environ['CLOCK'])
+            now = int(clock.read_text()) if clock.exists() else 0
+            clock.write_text(str(now + int(os.environ['UPGRADE_ADVANCE'])))
         for line in os.environ.get('DEBUG_LINES', '').splitlines():
             print(line, file=sys.stderr)
         if os.environ.get('SUPERSEDE_ON_FAIL'):
@@ -467,12 +537,10 @@ def test_recovers_connection_failure(stubs, monkeypatch, error):
     assert (
         "kubectl attempt 1/6 failed with a transport error; waiting 5s" in result.stderr
     )
-    # Each attempt runs under timeout, in the step's process group.
+    # Each attempt runs under timeout, which signals the attempt's own group.
     assert (
         timeouts(stubs)
-        == [
-            f"--foreground --kill-after=5s 90s kubectl --request-timeout=30s apply -f {manifest}"
-        ]
+        == [f"--kill-after=5s 90s kubectl --request-timeout=30s apply -f {manifest}"]
         * 2
     )
 
@@ -603,7 +671,7 @@ def test_kubectl_attempt_limit_follows_kubectl_timeout(stubs, args, limit):
 
     assert result.returncode == 0, result.stderr
     assert timeouts(stubs) == [
-        f"--foreground --kill-after=5s {limit} kubectl --request-timeout=30s {' '.join(args)}"
+        f"--kill-after=5s {limit} kubectl --request-timeout=30s {' '.join(args)}"
     ]
 
 
@@ -634,8 +702,8 @@ def test_kubectl_rejects_a_timeout_it_cannot_read(stubs):
 
 @pytest.mark.parametrize(
     "flag",
-    [("-f", "-"), ("--filename", "-"), ("-f=-",), ("--filename=-",)],
-    ids=["short", "long", "short-equals", "long-equals"],
+    [("-f", "-"), ("--filename", "-"), ("-f=-",), ("--filename=-",), ("-f-",)],
+    ids=["short", "long", "short-equals", "long-equals", "short-attached"],
 )
 def test_stdin_manifest_is_sent_on_every_attempt(stubs, monkeypatch, flag):
     monkeypatch.setenv("FAIL_MATCH", "apply")
@@ -670,7 +738,8 @@ def test_helm_retries_transport_error(stubs, monkeypatch, error):
     result = run_helm_retry(stubs, *HELM_ARGS)
 
     assert result.returncode == 0, result.stderr
-    assert helm_commands(stubs) == ["upgrade", "upgrade"]
+    # Every call reads the release history once, before its first attempt.
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
     assert delays(stubs) == ["5"]
     assert marker_lines(result.stderr) == [
         f"{MARKER}helm attempt 2/6 starts after a transport error"
@@ -725,7 +794,7 @@ def test_helm_does_not_retry_non_transport_errors(
     result = run_helm_retry(stubs, *HELM_ARGS)
 
     assert result.returncode == 1
-    assert helm_commands(stubs) == ["upgrade"]
+    assert helm_commands(stubs) == ["history", "upgrade"]
     assert delays(stubs) == []
     assert marker_lines(result.stderr) == []
 
@@ -738,7 +807,7 @@ def test_helm_stops_after_six_attempts(stubs, monkeypatch, form):
     result = run_helm_retry(stubs, *HELM_ARGS, form=form)
 
     assert result.returncode == 1
-    assert helm_commands(stubs) == ["upgrade"] * 6
+    assert helm_commands(stubs) == ["history"] + ["upgrade"] * 6
     assert delays(stubs) == ["5", "10", "15", "20", "30"]
     assert len(marker_lines(result.stderr)) == 5
 
@@ -757,8 +826,10 @@ def test_helm_attempt_limit_follows_helm_timeout(stubs, extra, limit):
     result = run_helm_retry(stubs, *HELM_ARGS, *extra)
 
     assert result.returncode == 0, result.stderr
+    # The history read before the first attempt has its own 60 s limit.
     assert timeouts(stubs) == [
-        f"--foreground --kill-after=5s {limit} helm upgrade --install dynamo-platform . {' '.join(extra)}".rstrip()
+        "--kill-after=5s 60s helm history dynamo-platform --namespace default --output json",
+        f"--kill-after=5s {limit} helm upgrade --install dynamo-platform . {' '.join(extra)}".rstrip(),
     ]
 
 
@@ -821,8 +892,8 @@ def test_helm_cleans_own_pending_revision_before_retry(
     assert len(marker_lines(result.stderr)) == 1
     # Each release read and cleanup has its own limit.
     assert [line for line in timeouts(stubs) if "upgrade" not in line] == [
-        "--foreground --kill-after=5s 60s helm history dynamo-platform --namespace default --output json"
-    ] * 2 + [f"--foreground --kill-after=5s 60s helm {' '.join(cleanup)}"]
+        "--kill-after=5s 60s helm history dynamo-platform --namespace default --output json"
+    ] * 2 + [f"--kill-after=5s 60s helm {' '.join(cleanup)}"]
 
 
 def test_helm_leaves_pending_revision_it_did_not_create(stubs, monkeypatch):
@@ -850,8 +921,9 @@ def test_helm_leaves_pending_revision_it_did_not_create(stubs, monkeypatch):
     ids=["absent", "false", "empty"],
 )
 def test_helm_reports_pending_revision_it_may_have_left(stubs, monkeypatch, flag):
+    # The first attempt lost the answer to its release write.
     monkeypatch.setenv("LEAVE_PENDING", "pending-install")
-    monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
+    monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
     monkeypatch.setenv("FAILURES", "1")
     args = HELM_ARGS if flag is None else (flag, *HELM_ARGS)
 
@@ -859,11 +931,116 @@ def test_helm_reports_pending_revision_it_may_have_left(stubs, monkeypatch, flag
 
     assert result.returncode == 1
     # A non-owner leaves the revision alone and says it may be its own.
-    assert helm_commands(stubs) == ["upgrade", "upgrade"]
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
     assert (
         f"{OWN_PENDING}: a retry met it after a transport error"
         in result.stderr.splitlines()
     )
+
+
+# H1: another job's install was pending before the call, and the first attempt
+# failed before it could reach the release: at the reachability check, or
+# stopped at its limit without an error.
+@pytest.mark.parametrize(
+    "error,advance",
+    [
+        (HELM_UNREACHABLE_EOF, None),
+        (
+            "wait.go:48: [debug] beginning wait for 2 resources with timeout of 30s",
+            "200",
+        ),
+    ],
+    ids=["unreachable", "stopped-at-limit"],
+)
+def test_helm_h1_pending_install_from_before_the_call_is_not_own(
+    stubs, monkeypatch, error, advance
+):
+    monkeypatch.setenv(
+        "REVISIONS", json.dumps([{"revision": 1, "status": "pending-install"}])
+    )
+    monkeypatch.setenv("ERROR", error)
+    monkeypatch.setenv("FAILURES", "1")
+    if advance:
+        monkeypatch.setenv("UPGRADE_ADVANCE", advance)
+
+    result = run_helm_retry(stubs, *HELM_ARGS, "--timeout", "30s")
+
+    assert result.returncode == 1
+    assert OWN_PENDING not in result.stderr
+    # The non-owner read the history before its first attempt, and the retry
+    # met the same pending revision.
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
+    assert len(marker_lines(result.stderr)) == 1
+    assert (
+        "another operation (install/upgrade/rollback) is in progress" in result.stderr
+    )
+
+
+# H1b: no release before the call; another job's install created the pending
+# revision while this call waited after a failure at the reachability check.
+def test_helm_h1b_pending_install_created_during_the_call_is_not_own(
+    stubs, monkeypatch
+):
+    monkeypatch.setenv("ERROR", HELM_UNREACHABLE_EOF)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+
+    result = run_helm_retry(stubs, *HELM_ARGS)
+
+    assert result.returncode == 1
+    assert OWN_PENDING not in result.stderr
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
+    assert helm_state(stubs)["revisions"] == [
+        {"revision": 1, "status": "pending-install"}
+    ]
+
+
+# A new pending revision counts as this call's only after a retried attempt
+# that may have got past the release write. helm 3 runs the reachability
+# check, the server version read, the build of the release manifest (with its
+# OpenAPI download) and the check for existing resources before that write,
+# and the pre-install hooks after it.
+@pytest.mark.parametrize(
+    "error,own",
+    [
+        (HELM_UNREACHABLE_EOF, False),
+        (
+            'Error: UPGRADE FAILED: Kubernetes cluster unreachable: Get "https://127.0.0.1:8443/version": '
+            "dial tcp 127.0.0.1:8443: connect: connection refused",
+            False,
+        ),
+        (HELM_EOF_THEN_REFUSED, False),
+        (HELM_OPENAPI_REFUSED, False),
+        (HELM_RESOURCE_CHECK_REFUSED, False),
+        (HELM_RELEASE_WRITE_EOF, True),
+        (HELM_HOOK_OPENAPI_REFUSED, True),
+        (TRANSIENT_ERRORS["helm-hook-refused"], True),
+        (TRANSIENT_ERRORS["record-release-eof"], True),
+    ],
+    ids=[
+        "unreachable",
+        "upgrade-unreachable",
+        "server-version",
+        "release-manifest-openapi",
+        "resource-check",
+        "release-write",
+        "hook-openapi",
+        "hook-create",
+        "record-release",
+    ],
+)
+def test_helm_own_pending_needs_an_attempt_past_the_release_write(
+    stubs, monkeypatch, error, own
+):
+    monkeypatch.setenv("ERROR", error)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+
+    result = run_helm_retry(stubs, *HELM_ARGS)
+
+    assert result.returncode == 1
+    assert (OWN_PENDING in result.stderr) == own
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
 
 
 def test_helm_unreadable_history_disables_cleanup(stubs, monkeypatch):
@@ -957,8 +1134,17 @@ def test_helm_owner_repeats_its_own_interrupted_uninstall(stubs, monkeypatch):
             ],
             "2",
         ),
+        # The revision deployed at the start, not the newer failed one.
+        (
+            [
+                {"revision": 1, "status": "superseded"},
+                {"revision": 2, "status": "deployed"},
+                {"revision": 3, "status": "failed"},
+            ],
+            "2",
+        ),
     ],
-    ids=["deployed-then-superseded", "never-deployed"],
+    ids=["deployed-then-superseded", "never-deployed", "deployed-before-a-failure"],
 )
 def test_helm_owner_rolls_back_a_release_that_existed(
     stubs, monkeypatch, revisions, target
@@ -1200,7 +1386,8 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
     ]
     assert len(upgrades) == 2
     assert upgrades[0] == upgrades[1]
-    assert "--disable-openapi-validation" in upgrades[0]
+    # The chart comes from another repository, so helm keeps its schema check.
+    assert "--disable-openapi-validation" not in upgrades[0]
     assert len(marker_lines(result.stderr)) == 1
 
 
@@ -1213,8 +1400,8 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
             ["history", "upgrade", "history", "uninstall", "upgrade"],
         ),
         # Another run may own the pending revision in the shared namespace.
-        ("dynamo-deploy-test", "true", ["upgrade", "upgrade"]),
-        ("gh-id-1-checkpoint-vllm-dt", "false", ["upgrade", "upgrade"]),
+        ("dynamo-deploy-test", "true", ["history", "upgrade", "upgrade"]),
+        ("gh-id-1-checkpoint-vllm-dt", "false", ["history", "upgrade", "upgrade"]),
     ],
     ids=["owner", "shared-namespace", "not-owner"],
 )
@@ -1251,8 +1438,7 @@ def test_hostpath_mapper_cleans_pending_release_only_as_owner(
         == "--verbose --kill-after=10s 27m bash -euo pipefail /dev/fd/3"
     )
     assert any(
-        line.startswith("--foreground --kill-after=5s 720s helm upgrade")
-        for line in timeouts(stubs)
+        line.startswith("--kill-after=5s 720s helm upgrade") for line in timeouts(stubs)
     )
 
 
@@ -1288,15 +1474,14 @@ def test_platform_step_installs_with_bounds_and_without_client_openapi(stubs):
         == "--verbose --kill-after=10s 25m bash -euo pipefail /dev/fd/3"
     )
     assert any(
-        line.startswith("--foreground --kill-after=5s 420s helm upgrade")
-        for line in timeouts(stubs)
+        line.startswith("--kill-after=5s 420s helm upgrade") for line in timeouts(stubs)
     )
 
 
 def test_platform_step_does_not_wait_for_its_own_pending_revision(stubs, monkeypatch):
     # A non-owner's first attempt lost the tunnel after it created revision 1.
     monkeypatch.setenv("LEAVE_PENDING", "pending-install")
-    monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
+    monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
     monkeypatch.setenv("FAILURES", "1")
 
     result = run_platform_step(stubs, "false")
@@ -1305,6 +1490,60 @@ def test_platform_step_does_not_wait_for_its_own_pending_revision(stubs, monkeyp
     assert "not waiting for it" in result.stdout
     assert "adopting it" not in result.stdout
     assert "status" not in helm_commands(stubs)
+
+
+@pytest.mark.parametrize(
+    "revisions",
+    [
+        # H1: another job's install was pending before this step started.
+        [{"revision": 1, "status": "pending-install"}],
+        # H1b: another job's install started while this step waited to retry.
+        [],
+    ],
+    ids=["h1-pending-before-the-call", "h1b-pending-during-the-call"],
+)
+def test_platform_step_adopts_another_jobs_pending_install_after_a_failed_attempt(
+    stubs, monkeypatch, revisions
+):
+    # The first attempt failed at helm's reachability check, before it could
+    # read or write the release.
+    monkeypatch.setenv("REVISIONS", json.dumps(revisions))
+    if not revisions:
+        monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    monkeypatch.setenv("ERROR", HELM_UNREACHABLE_EOF)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("STATUS_DEPLOYED_AFTER", "2")
+
+    result = run_platform_step(stubs, "false")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dynamo-platform was installed concurrently; adopting it" in result.stdout
+    assert "not waiting for it" not in result.stdout
+    release_calls = [c for c in helm_commands(stubs) if c not in ("repo", "dep")]
+    assert release_calls == ["history", "upgrade", "upgrade"] + ["status"] * 3
+
+
+def test_schema_checks_are_skipped_only_for_generated_manifests_and_owned_charts():
+    skipped = {"--validate=false": set(), "--disable-openapi-validation": set()}
+    for action in ("connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"):
+        steps = yaml.safe_load((ACTIONS / action / "action.yml").read_text())["runs"][
+            "steps"
+        ]
+        for step in steps:
+            for flag, names in skipped.items():
+                if flag in step.get("run", ""):
+                    names.add(step["name"])
+    # Manifests that the steps write or that helm show crds renders.
+    assert skipped["--validate=false"] == {
+        "Create host namespace",
+        "Create HF token secret",
+        "Create shared model cache PV/PVC",
+        "Install snapshot CRDs for checkpoint",
+    }
+    # The platform chart is in this repo; the snapshot chart is not.
+    assert skipped["--disable-openapi-validation"] == {
+        "Install Dynamo platform via Helm"
+    }
 
 
 def test_platform_step_adopts_a_concurrent_install(stubs, monkeypatch):
@@ -1682,6 +1921,29 @@ def test_watchdog_replaces_a_started_port_forward_that_exits_soon(tmp_path):
 
 
 @pytest.mark.timeout(30)
+def test_watchdog_backs_off_after_repeated_quick_exits(tmp_path):
+    # Every port-forward prints "Forwarding from" and exits 1 s after its start.
+    output, events, _ = run_watchdog(tmp_path, end=30, default="exit=1")
+
+    # The first quick exit is replaced at once; the next ones after 1, 2, 4
+    # and then 8 s.
+    assert event_times(events, "start") == [0, 1, 3, 6, 11, 20, 29], output
+    backoffs = re.findall(r"(\d+) quick exits in a row; backing off (\d+)s", output)
+    assert backoffs == [("2", "1"), ("3", "2"), ("4", "4"), ("5", "8"), ("6", "8")]
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_ends_a_row_of_quick_exits_after_a_long_run(tmp_path):
+    output, events, _ = run_watchdog(
+        tmp_path, end=30, PF_1="exit=1", PF_2="exit=1", PF_3="exit=12", default="exit=1"
+    )
+
+    # 0 -> 1 (first quick exit), 1 -> 3 (second, 1 s), 3 runs 12 s and exits at
+    # 15, which ends the row: 15 (at once), 16 (first again), 18 (1 s), 21 (2 s).
+    assert event_times(events, "start")[:7] == [0, 1, 3, 15, 16, 18, 21], output
+
+
+@pytest.mark.timeout(30)
 def test_watchdog_waits_for_a_slow_port_forward(tmp_path):
     # In CI, new port-forwards took up to 8.8 s to answer.
     output, events, _ = run_watchdog(tmp_path, end=30, PF_1="ready=8 answer=9")
@@ -1794,7 +2056,7 @@ printf 'apiVersion: v1\\nkind: Config\\n'
 """
 
 
-def run_connect_step(tmp_path, listening=False):
+def run_connect_step(tmp_path, listening=False, action_path=None):
     work = tmp_path / "work"
     work.mkdir()
     if listening:
@@ -1806,11 +2068,11 @@ def run_connect_step(tmp_path, listening=False):
     write_executable(bin_dir / "vcluster", CONNECT_VCLUSTER)
     write_executable(bin_dir / "timeout", TIMEOUT_STUB)
     write_executable(bin_dir / "sleep", "#!/bin/sh\nexec /bin/sleep 0.05\n")
+    context = {"inputs.vcluster_name": "vc", "inputs.vcluster_namespace": "ns"}
+    if action_path is not None:
+        context["github.action_path"] = str(action_path)
     command, workspace, env = prepare_action_step(
-        tmp_path,
-        "connect-vcluster",
-        "Connect to vCluster",
-        {"inputs.vcluster_name": "vc", "inputs.vcluster_namespace": "ns"},
+        tmp_path, "connect-vcluster", "Connect to vCluster", context
     )
     env.update(
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
@@ -1858,7 +2120,7 @@ def test_connect_step_lets_the_watchdog_own_the_port_forward(tmp_path):
         # No /readyz stability gate; the authenticated check runs with limits.
         assert not [call for call in calls if "/readyz" in call]
         assert (
-            f"--foreground --kill-after=5s 90s kubectl --request-timeout=30s "
+            f"--kill-after=5s 90s kubectl --request-timeout=30s "
             f"--kubeconfig={workspace}/.kubeconfig-vcluster get ns"
         ) in lines(work / "timeouts")
         output = (tmp_path / "github_output").read_text()
@@ -1894,3 +2156,128 @@ def test_connect_step_uses_a_running_watchdog(tmp_path):
             stop_group(process)
     finally:
         running.kill()
+
+
+@pytest.mark.timeout(30)
+def test_connect_step_fails_clearly_without_the_watchdog_script(tmp_path):
+    # An action checkout without the scripts directory.
+    action_path = tmp_path / "checkout/.github/actions/connect-vcluster"
+    action_path.mkdir(parents=True)
+    process, workspace, work = run_connect_step(tmp_path, action_path=action_path)
+    try:
+        out, err = process.communicate(timeout=20)
+        assert process.returncode == 1, out + err
+        assert (
+            "::error::Port-forward watchdog script not found at "
+            f"{action_path}/../../scripts/vcluster_port_forward_watchdog.sh"
+        ) in out
+        # It fails before it waits for the pod or polls the API.
+        assert not lines(work / "kubectl-calls")
+        assert not (workspace / ".vcluster-port-forward-watchdog.pid").exists()
+    finally:
+        stop_group(process)
+
+
+# These run the real timeout and sleep: a process group is what they test.
+needs_gnu_timeout = pytest.mark.skipif(
+    sys.platform != "linux" or not Path("/proc/self/stat").exists(),
+    reason="needs GNU timeout and /proc (Linux)",
+)
+
+# Starts a child that keeps stdout and stderr open, then fails (MODE=fail) or
+# hangs (MODE=hang).
+LEAVING_KUBECTL = """#!/bin/sh
+sleep 30 &
+echo "$!" > "$WORK/child.pid"
+echo "$$" > "$WORK/kubectl.pid"
+if [ "$MODE" = fail ]; then
+    echo 'Error from server (Forbidden): namespaces is forbidden' >&2
+    exit 1
+fi
+exec sleep 30
+"""
+
+
+def process_alive(pid):
+    # A killed process that nobody reaped yet is a zombie: it no longer runs.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def run_leaving_kubectl(tmp_path, mode, script, wrapper=()):
+    work = tmp_path / "work"
+    work.mkdir()
+    bin_dir = tmp_path / "leavebin"
+    bin_dir.mkdir()
+    write_executable(bin_dir / "kubectl", LEAVING_KUBECTL)
+    env = shell_environment()
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        WORK=str(work),
+        MODE=mode,
+        TMPDIR=str(tmp_path),
+    )
+    process = subprocess.Popen(
+        [*wrapper, "bash", "-euo", "pipefail", "-c", script, "test", str(RETRY_SCRIPT)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    started = time.monotonic()
+    try:
+        out, err = process.communicate(timeout=8)
+        elapsed = time.monotonic() - started
+    finally:
+        stop_group(process)
+    pids = [int((work / name).read_text()) for name in ("kubectl.pid", "child.pid")]
+    return process.returncode, out, err, elapsed, pids
+
+
+@needs_gnu_timeout
+def test_attempt_ends_when_kubectl_leaves_a_child_holding_stderr(tmp_path):
+    # Without the group kill, tee waits for the child's 30 s.
+    code, _, err, elapsed, pids = run_leaving_kubectl(
+        tmp_path, "fail", 'source "$1"; retry_kubectl get ns'
+    )
+
+    assert code == 1, err
+    assert "namespaces is forbidden" in err
+    assert elapsed < 5
+    assert not [pid for pid in pids if process_alive(pid)]
+
+
+@needs_gnu_timeout
+def test_attempt_limit_stops_kubectl_and_its_children(tmp_path):
+    # A 1 s attempt limit and no retries.
+    code, _, err, elapsed, pids = run_leaving_kubectl(
+        tmp_path,
+        "hang",
+        'source "$1"; CI_RETRY_KUBECTL_SECONDS=1; CI_RETRY_DELAYS=(); retry_kubectl get ns',
+    )
+
+    assert code == 124, err
+    assert (
+        "kubectl attempt 1/1 was stopped at its 1s limit; no attempts are left" in err
+    )
+    assert elapsed < 5
+    assert not [pid for pid in pids if process_alive(pid)]
+
+
+@needs_gnu_timeout
+def test_step_time_cap_stops_an_attempt_and_its_children(tmp_path):
+    # A step's timeout signals its own group; the attempt runs in another one.
+    code, _, err, elapsed, pids = run_leaving_kubectl(
+        tmp_path,
+        "hang",
+        'source "$1"; CI_RETRY_DELAYS=(); retry_kubectl get ns',
+        wrapper=("timeout", "--kill-after=10s", "2s"),
+    )
+
+    assert code == 124, err
+    assert elapsed < 6
+    assert not [pid for pid in pids if process_alive(pid)]

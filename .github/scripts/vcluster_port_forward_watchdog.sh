@@ -14,6 +14,11 @@
 # - A port-forward that exits is replaced within 1 s. One that exits within
 #   10 s of its start without printing "Forwarding from" is replaced after
 #   5 s, so that a failing start does not repeat every second.
+# - A port-forward that printed "Forwarding from" and exits within 10 s of its
+#   start is a quick exit. The first in a row is replaced within 1 s; before
+#   each further one in a row is replaced, the watchdog waits 1, 2, 4 and then
+#   8 s, and logs the wait. A port-forward that runs 10 s or longer, or that
+#   the watchdog replaces, ends the row.
 # - A new port-forward has 30 s to print "Forwarding from". Until it does,
 #   probes do not run; if it does not, it is replaced.
 # - A port-forward that listens is replaced after 3 probes in a row fail. A
@@ -31,7 +36,7 @@ vcluster_name="$4"
 
 readonly local_port=8443
 readonly start_grace=30 probe_every=5 probe_timeout=5 failed_probes_limit=3
-readonly stop_grace=5 port_wait=5 quick_exit=10 quick_exit_wait=5
+readonly stop_grace=5 port_wait=5 quick_exit=10 quick_exit_wait=5 backoff_limit=8
 
 now=0           # waits of 1 s so far
 pf_pid=""
@@ -40,6 +45,7 @@ listening=false # it printed "Forwarding from"
 log_offset=0    # size of the log before its output
 failures=0      # failed probes in a row
 next_probe=0
+quick_exits=0   # quick exits in a row after "Forwarding from"
 
 say() {
     printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$*"
@@ -118,6 +124,7 @@ start_pf() {
 
 replace_pf() {
     say "$1; replacing port-forward pid ${pf_pid}"
+    quick_exits=0
     stop_pf
     start_pf
 }
@@ -132,15 +139,36 @@ else
     start_pf
 fi
 
+# Wait $1 s, one tick at a time.
+wait_ticks() {
+    local waited
+    for (( waited = 0; waited < $1; waited++ )); do
+        tick
+    done
+}
+
 while true; do
     if ! pf_running; then
-        if (( now - pf_started < quick_exit )) && ! printed_forwarding; then
-            say "port-forward pid ${pf_pid} exited $(( now - pf_started ))s after it started; starting a new one in ${quick_exit_wait}s"
-            for (( waited = 0; waited < quick_exit_wait; waited++ )); do
-                tick
-            done
-        else
+        ran=$(( now - pf_started ))
+        if (( ran >= quick_exit )); then
+            quick_exits=0
             say "port-forward pid ${pf_pid} exited; starting a new one"
+        elif ! printed_forwarding; then
+            say "port-forward pid ${pf_pid} exited ${ran}s after it started; starting a new one in ${quick_exit_wait}s"
+            wait_ticks "${quick_exit_wait}"
+        else
+            quick_exits=$(( quick_exits + 1 ))
+            if (( quick_exits == 1 )); then
+                say "port-forward pid ${pf_pid} exited ${ran}s after it started; starting a new one"
+            else
+                # 1, 2, 4, then 8 s.
+                backoff=1
+                for (( i = 2; i < quick_exits && backoff < backoff_limit; i++ )); do
+                    backoff=$(( backoff * 2 ))
+                done
+                say "port-forward pid ${pf_pid} exited ${ran}s after it started, ${quick_exits} quick exits in a row; backing off ${backoff}s before starting a new one"
+                wait_ticks "${backoff}"
+            fi
         fi
         start_pf
     fi

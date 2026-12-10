@@ -13,19 +13,23 @@
 # waits outlast two such restarts.
 CI_RETRY_DELAYS=(5 10 15 20 30)
 
-# No retry starts later than this many seconds after the call started.
-# A call therefore ends within this window plus one attempt's limit and its
-# 5 s to SIGKILL: kubectl's --timeout (0 when absent) plus 295 s for
-# retry_kubectl, and helm's --timeout (5m when absent) plus 325 s for
-# retry_helm.
+# No retry starts later than this many seconds after the first attempt, or
+# the release cleanup before it, started. retry_kubectl therefore ends within
+# this window plus one attempt's limit and its 5 s to SIGKILL: kubectl's
+# --timeout (0 when absent) plus 295 s. retry_helm first reads the release
+# history, for up to 65 s, so it ends within helm's --timeout (5m when
+# absent) plus 390 s, for a --timeout of 5 s or more.
 CI_RETRY_WINDOW_SECONDS=200
 # timeout sends SIGKILL this many seconds after SIGTERM.
 CI_RETRY_KILL_SECONDS=5
 # A kubectl attempt may run this many seconds longer than kubectl's own
 # --timeout: three times its 30 s request timeout.
 CI_RETRY_KUBECTL_SECONDS=90
-# Limit of one helm history, rollback or uninstall. Three of them run before
-# the first attempt at most, so they fit in the retry window.
+# Limit of one helm history, rollback or uninstall: 65 s with its SIGKILL.
+# retry_helm reads the history once before the first attempt. With
+# --reset-pending=true, a read and a rollback or uninstall (130 s) can also
+# run before an attempt; when they end after the retry window, that attempt
+# does not run.
 CI_RETRY_HELM_READ_SECONDS=60
 # A helm attempt may run this many seconds longer than helm's own --timeout.
 CI_RETRY_HELM_EXTRA_SECONDS=120
@@ -47,8 +51,12 @@ CI_RETRY_SERVER_BUSY='^Error from server \((ServiceUnavailable|Timeout|TooManyRe
 CI_RETRY_WEBHOOK='Internal error occurred|failed calling webhook|conversion webhook|admission webhook|denied the request'
 
 # Transport failures and busy answers, as kubectl, helm and client-go print
-# them. Each EOF, refusal or timeout is tied to the tunnel address or to a
-# client-side prefix, so that the same words in a webhook error do not match.
+# them. Some forms name the tunnel address or a client-side prefix
+# ("Unable to connect to the server", "The connection to the server", "error
+# from a previous attempt", "failed to download openapi"); the others do not.
+# Webhook errors stay out because ci_retry_is_transient retries nothing when
+# the output holds a server answer that is not a busy answer, or that names a
+# webhook.
 CI_RETRY_TRANSIENT_FORMS=(
     'Unable to connect to the server: ((unexpected )?EOF|.*connection refused|.*connection reset|.*i/o timeout|net/http: TLS handshake timeout|.*request canceled|.*context deadline exceeded|http2: )'
     'The connection to the server .* was refused'
@@ -60,7 +68,8 @@ CI_RETRY_TRANSIENT_FORMS=(
     '127\.0\.0\.1:8443[^ ]*: (read|write): connection reset by peer'
     'read: connection reset by peer'
     'broken pipe'
-    'failed to download openapi'
+    # Only a transport cause: a certificate, credential or DNS error repeats.
+    'failed to download openapi: .*(: (unexpected )?EOF|connection refused|connection reset|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout)'
     'the server was unable to return a response in the time allotted'
     'the server is currently unable to handle the request'
     'etcdserver: (request timed out|leader changed)'
@@ -105,13 +114,37 @@ _ci_retry_init() {
     trap "rm -rf $(printf '%q' "${CI_RETRY_DIR}")" EXIT
 }
 
-# Run "$@" with limit $1 in seconds: SIGTERM at the limit, SIGKILL 5 s later.
-# --foreground keeps the command in the step's process group, so that a step
-# timeout or a cancelled job still reaches it.
+# Run "$@" with limit $1 in seconds. timeout (without --foreground) puts the
+# command in a process group of its own and signals the whole group: SIGTERM
+# at the limit, SIGKILL 5 s later. When the command ends, a process that it
+# left in the group gets SIGKILL, so that a child that keeps stdout or stderr
+# open cannot hold the call past the limit. A TERM, INT or HUP for this shell,
+# such as a step's time cap, also goes to the group. A child that starts a
+# session of its own leaves the group, and none of this reaches it.
+# The command keeps this shell's stdin. Call this only in the subshells of
+# retry_kubectl and retry_helm: it resets their TERM, INT and HUP traps.
 _ci_retry_bounded() {
-    local seconds="$1"
+    local seconds="$1" pid status=0
     shift
-    timeout --foreground --kill-after="${CI_RETRY_KILL_SECONDS}s" "${seconds}s" "$@"
+    timeout --kill-after="${CI_RETRY_KILL_SECONDS}s" "${seconds}s" "$@" 0<&0 &
+    pid=$!
+    trap "_ci_retry_stop ${pid} TERM 143" TERM
+    trap "_ci_retry_stop ${pid} INT 130" INT
+    trap "_ci_retry_stop ${pid} HUP 129" HUP
+    # Without the redirect, bash reports a killed timeout with a "Killed" line.
+    wait "${pid}" 2>/dev/null || status=$?
+    trap - TERM INT HUP
+    kill -KILL -- "-${pid}" 2>/dev/null || true
+    return "${status}"
+}
+
+# Trap of _ci_retry_bounded: send signal $2 to the group of timeout pid $1,
+# wait for timeout, kill what is left in the group, and exit with status $3.
+_ci_retry_stop() {
+    kill -s "$2" -- "-$1" 2>/dev/null || kill -s "$2" "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+    kill -KILL -- "-$1" 2>/dev/null || true
+    exit "$3"
 }
 
 # Run attempt "$@" once with limit $3. Stderr goes to the log as it arrives
@@ -133,8 +166,11 @@ _ci_retry() {
     local max_attempts=$(( ${#CI_RETRY_DELAYS[@]} + 1 ))
     local out_file="${CI_RETRY_DIR}/out" err_file="${CI_RETRY_DIR}/err"
     local started attempt=1 status=1 hook_status delay outcome
-    # The last failure that was retried; retry_helm reads it after the call.
+    # The last failure that was retried, and a copy of the stderr of each
+    # attempt that failed in transport or at its limit; retry_helm reads them
+    # after the call.
     CI_RETRY_FAILURE=""
+    CI_RETRY_FAILED_ERRS=()
     started=$(_ci_retry_now)
     : > "${out_file}"
     while :; do
@@ -169,6 +205,8 @@ _ci_retry() {
             else
                 break
             fi
+            cp "${err_file}" "${err_file}.${attempt}"
+            CI_RETRY_FAILED_ERRS+=("${err_file}.${attempt}")
             outcome="attempt ${attempt}/${max_attempts} ${outcome}"
         else
             outcome="attempt ${attempt}/${max_attempts} did not run: reading or cleaning the release before it failed"
@@ -202,7 +240,8 @@ _ci_retry_read_stdin() {
 
 # Usage: retry_kubectl <kubectl arguments>
 # Each attempt may run for kubectl's --timeout (0 when absent) plus 90 s. A
-# manifest given as "-f -" is read from stdin once and sent on every attempt.
+# manifest given as "-f -", "-f-", "-f=-", "--filename -" or "--filename=-"
+# is read from stdin once and sent on every attempt.
 retry_kubectl() (
     { set +x; } 2>/dev/null
     set -o pipefail
@@ -220,7 +259,7 @@ retry_kubectl() (
                     args[i + 1]="${CI_RETRY_DIR}/stdin"
                 fi
                 ;;
-            -f=-|--filename=-)
+            -f-|-f=-|--filename=-)
                 _ci_retry_read_stdin || return
                 args[i]="${args[i]%-}${CI_RETRY_DIR}/stdin"
                 ;;
@@ -339,14 +378,54 @@ _ci_helm_clean_before_attempt() {
     _ci_helm_uninstall
 }
 
-# retry_helm prints this when an attempt meets a pending revision after an
-# earlier attempt of the same call failed in transport. That attempt may have
-# left the revision, and nobody will finish it, so a caller that waits for a
-# concurrent install to finish should not wait for this one.
+# retry_helm prints this when its last attempt meets a pending revision that
+# may come from an earlier attempt of the same call: the release was not
+# pending before the call, so the revision is newer than the history read
+# then, and a retried attempt failed after the point where helm writes the
+# release. Nobody will finish such a revision, so a caller that waits for a
+# concurrent install to finish should not wait for this one. In every other
+# case the pending revision is another job's.
 CI_HELM_OWN_PENDING_MESSAGE='retry_helm: the pending revision may come from this call'
 
+# The steps that helm 3 runs before it writes the release record
+# (pkg/action/install.go and upgrade.go run them before Releases.Create):
+# the reachability check, which is helm's first request, so that a refused
+# connection before any request shows as "Kubernetes cluster unreachable";
+# the server version read; the build of the release manifest, which holds
+# the OpenAPI download; and the check for resources that already exist.
+# helm builds its hooks after the write, so an OpenAPI error in a hook does
+# not count.
+CI_HELM_BEFORE_WRITE='Kubernetes cluster unreachable|could not get server version from Kubernetes|unable to build kubernetes objects from (new |current )?release manifest|Unable to continue with (install|update)'
+
+# Succeed when every helm error in file $1 comes from a step before the
+# release write. An attempt stopped at its limit prints no error, so it
+# fails this check.
+_ci_helm_failed_before_write() {
+    local errors
+    errors=$(_ci_retry_strip_color < "$1" | grep -E '^Error: ') || return 1
+    ! grep -Ev "^Error: ((INSTALLATION|UPGRADE) FAILED: )?(${CI_HELM_BEFORE_WRITE})" <<<"${errors}" >/dev/null
+}
+
+# Succeed when the pending revision that the last attempt met may come from
+# this call; see CI_HELM_OWN_PENDING_MESSAGE. The revision that stops helm is
+# the newest one, so it is newer than the history read before the call when
+# that history was readable and its newest revision was not pending.
+_ci_helm_pending_may_be_own() {
+    local err
+    case "${CI_HELM_START_STATUS}" in
+        ''|pending-*) return 1 ;;
+    esac
+    for err in "${CI_RETRY_FAILED_ERRS[@]}"; do
+        if ! _ci_helm_failed_before_write "${err}"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Usage: retry_helm [--reset-pending=true] <release> <namespace> -- <helm arguments>
-# Each attempt may run for helm's --timeout plus 120 s.
+# It reads the release history once (up to 65 s), then makes attempts that
+# may each run for helm's --timeout plus 120 s.
 # --reset-pending=true is for the only writer of the release. Before a retry
 # it rolls back a pending revision that its own failed attempt left, and it
 # uninstalls only a release that did not exist before the call. It also
@@ -388,27 +467,30 @@ retry_helm() (
         return 2
     fi
     _ci_retry_init || return
+    # The release before the first attempt, for every caller: it tells a
+    # pending revision from before the call from a newer one.
+    CI_HELM_START_STATUS=""
+    if _ci_helm_read_release; then
+        CI_HELM_BASELINE_REVISION=${CI_HELM_LATEST_REVISION}
+        CI_HELM_START_DEPLOYED_REVISION=${CI_HELM_DEPLOYED_REVISION}
+        CI_HELM_START_STATUS=${CI_HELM_LATEST_STATUS}
+    else
+        echo "Cannot read the history of release ${CI_HELM_RELEASE}; a retry will leave a pending revision alone and treat it as another job's" >&2
+    fi
     if [ "${reset_pending}" = true ]; then
-        if _ci_helm_read_release; then
-            CI_HELM_BASELINE_REVISION=${CI_HELM_LATEST_REVISION}
-            CI_HELM_START_DEPLOYED_REVISION=${CI_HELM_DEPLOYED_REVISION}
-            CI_HELM_START_STATUS=${CI_HELM_LATEST_STATUS}
-            case "${CI_HELM_START_STATUS}" in
-                pending-*)
-                    echo "Release ${CI_HELM_RELEASE} is already ${CI_HELM_START_STATUS}; a retry will not clean it" >&2
-                    ;;
-                *) hook=_ci_helm_clean_before_attempt ;;
-            esac
-        else
-            echo "Cannot read the history of release ${CI_HELM_RELEASE}; a retry will not clean it" >&2
-        fi
+        case "${CI_HELM_START_STATUS}" in
+            '') ;;
+            pending-*)
+                echo "Release ${CI_HELM_RELEASE} is already ${CI_HELM_START_STATUS}; a retry will not clean it" >&2
+                ;;
+            *) hook=_ci_helm_clean_before_attempt ;;
+        esac
     fi
     _ci_retry helm "$(( timeout_seconds + CI_RETRY_HELM_EXTRA_SECONDS ))" "${hook}" helm "$@" \
         || status=$?
-    # A release that was pending when the call started is not this call's.
-    if (( status != 0 )) && [ -n "${CI_RETRY_FAILURE}" ] \
-        && [[ "${CI_HELM_START_STATUS:-}" != pending-* ]] \
-        && grep -q 'another operation (install/upgrade/rollback) is in progress' "${CI_RETRY_DIR}/err"; then
+    if (( status != 0 )) \
+        && grep -q 'another operation (install/upgrade/rollback) is in progress' "${CI_RETRY_DIR}/err" \
+        && _ci_helm_pending_may_be_own; then
         echo "${CI_HELM_OWN_PENDING_MESSAGE}: a retry met it after ${CI_RETRY_FAILURE}" >&2
     fi
     return "${status}"
