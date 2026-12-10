@@ -127,6 +127,9 @@ pub struct Instance {
     /// Missing metadata identifies a legacy JSON-only worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_plane_codec: Option<RequestPlanePayloadCodec>,
+    /// Maximum encoded request frame size advertised by a TCP worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_max_message_size: Option<usize>,
 }
 
 impl Instance {

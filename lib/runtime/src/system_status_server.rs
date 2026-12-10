@@ -1876,6 +1876,7 @@ mod integration_tests {
                             transport: crate::component::TransportType::Nats(endpoint.to_string()),
                             device_type: None,
                             request_plane_codec: None,
+                            tcp_max_message_size: None,
                         },
                         health_check_payload.clone(),
                     );

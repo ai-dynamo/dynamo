@@ -658,6 +658,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         });
         let mut metadata = DiscoveryMetadata::new();
         metadata.register_endpoint(instance.clone()).unwrap();
@@ -757,6 +758,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         });
         let model = DiscoveryInstance::Model {
             namespace: "ns".to_string(),
@@ -933,6 +935,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         }))
         .unwrap();
         CachedCrMetadata {

@@ -1683,13 +1683,13 @@ impl Default for TcpRequestClient {
     }
 }
 
-#[async_trait]
-impl RequestPlaneClient for TcpRequestClient {
-    async fn send_request(
+impl TcpRequestClient {
+    async fn send_with_limit(
         &self,
         address: String,
         payload: Bytes,
         mut headers: Headers,
+        max_message_size: usize,
     ) -> Result<Bytes> {
         tracing::debug!("TCP client sending request to address: {}", address);
         let payload_len = payload.len();
@@ -1700,7 +1700,7 @@ impl RequestPlaneClient for TcpRequestClient {
             headers.insert("x-endpoint-path".to_string(), endpoint_name.clone());
         }
 
-        let request = prepare_request(payload, headers, self.max_message_size).map_err(|e| {
+        let request = prepare_request(payload, headers, max_message_size).map_err(|e| {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             TCP_ERRORS_TOTAL.inc();
             tracing::warn!(%addr, error = ?e, "TCP request validation failed");
@@ -1765,6 +1765,30 @@ impl RequestPlaneClient for TcpRequestClient {
                 ))
             }
         }
+    }
+}
+
+#[async_trait]
+impl RequestPlaneClient for TcpRequestClient {
+    async fn send_request(
+        &self,
+        address: String,
+        payload: Bytes,
+        headers: Headers,
+    ) -> Result<Bytes> {
+        self.send_with_limit(address, payload, headers, self.max_message_size)
+            .await
+    }
+
+    async fn send_request_with_tcp_limit(
+        &self,
+        address: String,
+        payload: Bytes,
+        headers: Headers,
+        worker_max_message_size: usize,
+    ) -> Result<Bytes> {
+        let limit = self.max_message_size.min(worker_max_message_size);
+        self.send_with_limit(address, payload, headers, limit).await
     }
 
     fn transport_name(&self) -> &'static str {
@@ -2056,6 +2080,88 @@ mod tests {
         })
         .await
         .expect("the reader should retire the socket before the worker closes it");
+    }
+
+    #[tokio::test]
+    async fn worker_frame_limit_is_checked_before_connect() {
+        use crate::pipeline::network::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("{}/generate", listener.local_addr().unwrap());
+        let payload = Bytes::from_static(b"payload");
+        let headers = Headers::from([
+            ("x-endpoint-path".to_string(), "generate".to_string()),
+            ("request-id".to_string(), "test".to_string()),
+        ]);
+        let frame_len = TcpRequestMessage::with_headers(
+            "generate".to_string(),
+            headers.clone(),
+            payload.clone(),
+        )
+        .encoded_len()
+        .unwrap();
+        let mut client = TcpRequestClient::new().unwrap();
+        client.max_message_size = frame_len;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut decoder = ZeroCopyTcpDecoder::new();
+                let ack = TcpResponseMessage::empty().encode().unwrap();
+                for _ in 0..2 {
+                    decoder.read_message(&mut stream).await.unwrap();
+                    stream.write_all(&ack).await.unwrap();
+                }
+            });
+
+            let err = client
+                .send_request_with_tcp_limit(
+                    address.clone(),
+                    payload.clone(),
+                    headers.clone(),
+                    frame_len - 1,
+                )
+                .await
+                .unwrap_err();
+            let err = err.downcast_ref::<DynamoError>().unwrap();
+            assert_eq!(err.error_type(), ErrorType::InvalidArgument);
+            assert_eq!(err.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
+            assert_eq!(client.stats().requests_sent, 0);
+            let err = client
+                .send_request_with_tcp_limit(
+                    address.clone(),
+                    Bytes::from_static(b"payload!"),
+                    headers.clone(),
+                    frame_len + 1,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<DynamoError>().unwrap().error_type(),
+                ErrorType::InvalidArgument
+            );
+            assert!(client.pool.hosts.is_empty());
+            assert_eq!(client.stats().bytes_sent, 0);
+
+            let ack = client
+                .send_request_with_tcp_limit(
+                    address.clone(),
+                    payload.clone(),
+                    headers.clone(),
+                    frame_len,
+                )
+                .await
+                .unwrap();
+            assert!(ack.is_empty());
+            let ack = client
+                .send_request(address, payload, headers)
+                .await
+                .unwrap();
+            assert!(ack.is_empty());
+            server.await.unwrap();
+        })
+        .await
+        .expect("TCP frame-limit check should complete");
     }
 
     #[tokio::test]
@@ -3595,6 +3701,7 @@ mod tests {
                 transport: TransportType::Tcp(tcp_addr),
                 device_type: None,
                 request_plane_codec: None,
+                tcp_max_message_size: None,
             }])
             .unwrap();
 

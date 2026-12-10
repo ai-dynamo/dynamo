@@ -432,6 +432,7 @@ mod tests {
                 transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
                 device_type: None,
                 request_plane_codec: None,
+                tcp_max_message_size: None,
             }))
             .unwrap();
         CachedCrMetadata {
@@ -610,6 +611,7 @@ mod tests {
                 transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
                 device_type: None,
                 request_plane_codec: None,
+                tcp_max_message_size: None,
             }))
             .unwrap();
         let updated_cr = CachedCrMetadata {
@@ -658,6 +660,7 @@ mod tests {
                 transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
                 device_type: None,
                 request_plane_codec: None,
+                tcp_max_message_size: None,
             }))
             .unwrap();
         metadata

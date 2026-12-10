@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::unified_client::RequestPlaneClient;
 use super::*;
-use crate::component::Instance;
+use crate::component::{Instance, TransportType};
 use crate::discovery::EndpointInstanceId;
 use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
@@ -917,7 +917,15 @@ impl AddressedPushRouter {
         REQUEST_PLANE_QUEUE_SECONDS.observe(queue_start.elapsed().as_secs_f64());
 
         let tx_start = Instant::now();
-        let request_plane_response = self.dispatch_buffer(address, buffer, context.id()).await?;
+        let worker_tcp_limit = instance.and_then(|instance| match &instance.transport {
+            TransportType::Tcp(worker_address) if worker_address == &address => {
+                instance.tcp_max_message_size
+            }
+            _ => None,
+        });
+        let request_plane_response = self
+            .dispatch_buffer(address, buffer, context.id(), worker_tcp_limit)
+            .await?;
         REQUEST_PLANE_SEND_SECONDS.observe(tx_start.elapsed().as_secs_f64());
 
         // A worker rejection surfaces on the request-plane ACK, not the response
@@ -1092,6 +1100,7 @@ impl AddressedPushRouter {
         address: String,
         buffer: bytes::Bytes,
         request_id: &str,
+        worker_tcp_limit: Option<usize>,
     ) -> Result<bytes::Bytes, Error> {
         let mut headers = std::collections::HashMap::new();
         inject_trace_headers_into_map(&mut headers);
@@ -1103,10 +1112,18 @@ impl AddressedPushRouter {
         headers.insert("x-frontend-send-ts-ns".to_string(), send_ts_ns.to_string());
 
         let _nvtx_send = dynamo_nvtx_request_range!("transport.tcp.send", request_id);
-        let ack = self
-            .req_client
-            .send_request(address, buffer, headers)
-            .await?;
+        let ack = match worker_tcp_limit {
+            Some(limit) => {
+                self.req_client
+                    .send_request_with_tcp_limit(address, buffer, headers, limit)
+                    .await?
+            }
+            None => {
+                self.req_client
+                    .send_request(address, buffer, headers)
+                    .await?
+            }
+        };
         drop(_nvtx_send);
         Ok(ack)
     }
@@ -1408,19 +1425,29 @@ mod tests {
         use tokio_util::sync::CancellationToken;
 
         // Capture the request envelope, but exercise the real router and QUIC response plane.
-        struct CaptureRequest(mpsc::Sender<RequestControlMessage>);
+        struct CaptureRequest(mpsc::Sender<(RequestControlMessage, usize)>);
 
         #[async_trait::async_trait]
         impl RequestPlaneClient for CaptureRequest {
             async fn send_request(
                 &self,
                 _address: String,
+                _payload: Bytes,
+                _headers: super::super::unified_client::Headers,
+            ) -> anyhow::Result<Bytes> {
+                anyhow::bail!("expected the selected worker's advertised TCP limit")
+            }
+
+            async fn send_request_with_tcp_limit(
+                &self,
+                _address: String,
                 payload: Bytes,
                 _headers: super::super::unified_client::Headers,
+                limit: usize,
             ) -> anyhow::Result<Bytes> {
                 let message = TwoPartCodec::default().decode_message(payload)?;
                 let control = serde_json::from_slice(&message.header)?;
-                self.0.send(control).await?;
+                self.0.send((control, limit)).await?;
                 Ok(Bytes::new())
             }
 
@@ -1470,6 +1497,7 @@ mod tests {
                 transport: TransportType::Nats("worker.generate".to_string()),
                 device_type: None,
                 request_plane_codec: None,
+                tcp_max_message_size: None,
             };
             router
                 .cancel_instance_streams(&removed.endpoint_instance_id())
@@ -1491,11 +1519,22 @@ mod tests {
                 Err(mpsc::error::TryRecvError::Empty)
             ));
 
-            let request = SingleIn::new(AddressedRequest::new(42_u64, "test".to_string()));
+            let worker = Instance {
+                component: "worker".to_string(),
+                endpoint: "generate".to_string(),
+                namespace: "default".to_string(),
+                instance_id: 43,
+                transport: TransportType::Tcp("127.0.0.1:1234/generate".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+                tcp_max_message_size: Some(4096),
+            };
+            let request = SingleIn::new(AddressedRequest::for_instance(42_u64, worker));
             let pool = quic_response::QuicResponseClientPool::from_env().unwrap();
             let (response, (mut sender, payload_codec)) =
                 tokio::join!(router.generate(request), async {
-                    let control = request_rx.recv().await.unwrap();
+                    let (control, limit) = request_rx.recv().await.unwrap();
+                    assert_eq!(limit, 4096);
                     let worker_context =
                         Context::with_id_and_metadata((), control.id, control.metadata);
                     let mut sender = pool
@@ -1623,6 +1662,7 @@ mod tests {
             transport: TransportType::Nats("worker.generate".to_string()),
             device_type: None,
             request_plane_codec: None,
+            tcp_max_message_size: None,
         };
         let payload_codec = payload_codec_for_worker(Some(&worker));
         assert_eq!(payload_codec, RequestPlanePayloadCodec::Json);

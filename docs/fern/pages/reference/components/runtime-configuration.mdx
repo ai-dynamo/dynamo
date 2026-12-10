@@ -143,24 +143,11 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 </ParamField>
 
 <ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="33554432">
-  Maximum TCP request-plane frame size in bytes (default 32 MiB). The frontend
-  rejects an oversized frame with HTTP 400 before writing it. This limit is
-  independent of `DYN_HTTP_BODY_LIMIT_MB` (default 45 MiB) on the HTTP ingress:
-  a chat-completions body can be accepted by the HTTP server and still fail at
-  this cap after serialization. Inline `data:` media is sent once in
-  `multi_modal_data`; raise this value when operators must accept larger
-  inline-media worker frames.
+  Maximum serialized TCP request-plane frame size in bytes (default 32 MiB), including the endpoint path and headers. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
 
-  Set the same value on every frontend and worker. If the frontend's limit is
-  larger than a worker's, a request between the two limits passes the
-  frontend's check but is rejected by the worker. The frontend returns HTTP
-  400 when it receives the worker's size rejection. If the connection fails
-  before the rejection arrives, either while the frontend is still sending the
-  request or while it waits for the reply, the frontend returns a 5xx server
-  error instead. In both cases the worker closes that
-  connection, which the frontend shares across requests to the worker, so other
-  requests still waiting on it fail with a connection error, and the frontend
-  can stop routing to that worker.
+  Set the same value on every frontend and worker. The frontend compares each serialized frame with the lower of its own limit and the selected worker's advertised limit. It returns HTTP 400 before sending a frame that exceeds that limit.
+
+  Workers that omit the limit from discovery enforce it on receipt. The frontend returns HTTP 400 if it receives the worker's rejection. If the connection closes before the frontend receives the rejection, the frontend returns a 5xx response. The closure can also fail other requests sharing the connection and cause the frontend to stop routing to that worker.
 
   See [Frontend Configuration](frontend-configuration.mdx) for `DYN_HTTP_BODY_LIMIT_MB`.
 </ParamField>
