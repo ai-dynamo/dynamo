@@ -76,6 +76,8 @@ def _handler():
         engine_args=SimpleNamespace(
             enable_lora=True,
             max_loras=4,
+            max_cpu_loras=None,
+            max_num_seqs=None,
             max_lora_rank=64,
             model="base",
         ),
@@ -486,6 +488,24 @@ def test_lora_id_allocator_skips_rollback_reserved_id(monkeypatch):
     handler._lora_state.rollback_reserved_ids.add(7)
 
     assert RuntimeLoRACoordinator(handler)._allocate_lora_id("adapter") == 8
+
+
+@pytest.mark.asyncio
+async def test_runtime_reconciliation_preserves_admin_timeout_quarantine():
+    handler = _handler()
+    state = handler._lora_state
+    state.admin_quarantined_loras["admin"] = 7
+    state.uncertain_engine_lora_ids.update({7, 9})
+    state.rollback_reserved_ids.update({7, 9})
+    handler.engine_client.list_loras = AsyncMock(return_value=set())
+    coordinator = RuntimeLoRACoordinator(handler)
+
+    await coordinator._reconcile_uncertain_engine_loras()
+
+    assert state.uncertain_engine_lora_ids == {7}
+    assert state.rollback_reserved_ids == {7}
+    handler.engine_client.remove_lora.assert_not_awaited()
+    await coordinator.close()
 
 
 @pytest.mark.asyncio

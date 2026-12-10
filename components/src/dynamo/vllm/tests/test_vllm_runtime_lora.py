@@ -83,6 +83,8 @@ def _handler():
         engine_args=SimpleNamespace(
             enable_lora=True,
             max_loras=4,
+            max_cpu_loras=None,
+            max_num_seqs=None,
             max_lora_rank=64,
             model="base",
         ),

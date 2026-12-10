@@ -23,7 +23,7 @@ from dynamo.common.lora.runtime import (
     RuntimeLoRAPluginError,
     RuntimeLoRAResolverUnavailableError,
 )
-from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.env import env_bool, runtime_lora_enabled
 from dynamo.llm import HttpError, lora_name_to_id
 
 from .constants import DisaggregationMode
@@ -125,9 +125,7 @@ class RuntimeLoRACoordinator:
 
     def __init__(self, handler: Any):
         self._handler = handler
-        self._runtime_enabled = env_bool("DYN_LORA_ENABLED") and env_bool(
-            "DYN_LORA_RUNTIME_LOAD_ENABLED"
-        )
+        self._runtime_enabled = env_bool("DYN_LORA_ENABLED") and runtime_lora_enabled()
         self._num_experts = (
             _base_model_num_experts(handler) if self._runtime_enabled else None
         )
@@ -272,7 +270,9 @@ class RuntimeLoRACoordinator:
                         raise _runtime_error(429, "lora_capacity_exceeded")
                     if (
                         self._at_capacity()
-                        and not state.uncertain_engine_lora_ids
+                        and not state.uncertain_engine_lora_ids.difference(
+                            state.admin_quarantined_loras.values()
+                        )
                         and not any(self._can_evict(key) for key in state.runtime_loras)
                     ):
                         raise _runtime_error(429, "lora_capacity_exceeded")
@@ -830,7 +830,10 @@ class RuntimeLoRACoordinator:
         state = self._handler._lora_state
         async with self._reconciliation_lock:
             async with self._handler._lora_capacity_guard:
-                uncertain = frozenset(state.uncertain_engine_lora_ids)
+                # Listing IDs cannot settle a timed-out administrative mutation.
+                uncertain = state.uncertain_engine_lora_ids.difference(
+                    state.admin_quarantined_loras.values()
+                )
             if not uncertain:
                 return
 
@@ -856,6 +859,9 @@ class RuntimeLoRACoordinator:
 
             confirmed_absent = uncertain - final_engine_ids
             async with self._handler._lora_capacity_guard:
+                confirmed_absent.difference_update(
+                    state.admin_quarantined_loras.values()
+                )
                 state.uncertain_engine_lora_ids.difference_update(confirmed_absent)
                 state.rollback_reserved_ids.difference_update(confirmed_absent)
             if cancellation_requested:
