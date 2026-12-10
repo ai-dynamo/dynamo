@@ -4116,6 +4116,21 @@ impl OpenAIPreprocessor {
             }
         }
 
+        // The engine's prompt is also not ours when the BACKEND truncates it. The
+        // capture was already marked non-exact for this prompt
+        // (`capture_prompt_token_ids` reads the same budget), so ask the engine
+        // for what it ran, exactly as a media request does. It is decided here
+        // and not beside the rest of `output_options`, which is filled before
+        // the prompt is tokenized and so cannot see its length.
+        if request.wants_prompt_token_ids()
+            && Self::backend_truncates_prompt(
+                self.envelope.token_budget.as_ref(),
+                preprocessed.token_ids.len(),
+            )
+        {
+            preprocessed.output_options.return_prompt_token_ids = Some(true);
+        }
+
         // If omitted, allow generation up to the remaining context length. Responses requests
         // preserve omission so backend adapters can compute the dynamic cap from their
         // effective prompt length/tokenization.
@@ -6003,7 +6018,12 @@ impl OpenAIPreprocessor {
             }
         }
 
-        Self::capture_prompt_token_ids(request, tracker, &tokens_out);
+        Self::capture_prompt_token_ids(
+            request,
+            tracker,
+            &tokens_out,
+            self.envelope.token_budget.as_ref(),
+        );
 
         Ok((tokens_out, annotations))
     }
@@ -6014,13 +6034,34 @@ impl OpenAIPreprocessor {
     /// the engine's input processor later expands each into the full feature span.
     /// So the sequence this stage holds is shorter than the engine's, and its token
     /// positions do not line up with the generated ids.
+    ///
+    /// A custom modality part is counted even though [`MultimodalContentPart::media_info`]
+    /// reports `Ok(None)` for it: it has no URL to decode here, but a custom encoder
+    /// still expands its placeholder in the engine, which is the mismatch this guards.
     pub(crate) fn request_has_media<R: OAIChatLikeRequest>(request: &R) -> bool {
         let Some(messages) = request.typed_messages() else {
             return false;
         };
         messages.iter().any(|message| {
-            multimodal_content_parts(message)
-                .is_some_and(|mut parts| parts.any(|part| !matches!(part.media_info(), Ok(None))))
+            multimodal_content_parts(message).is_some_and(|mut parts| {
+                parts.any(|part| {
+                    part.custom_part().is_some() || !matches!(part.media_info(), Ok(None))
+                })
+            })
+        })
+    }
+
+    /// Whether the BACKEND, not this stage, decides the prompt it runs.
+    ///
+    /// A backend that owns prompt overflow (SGLang with `allow_auto_truncate`)
+    /// shortens an over-length prompt in the engine instead of rejecting it
+    /// here, so the sequence this stage rendered is longer than the one that
+    /// ran. That is the media mismatch from the other end, and it gets the same
+    /// treatment: the capture is not engine-exact and the engine is asked.
+    fn backend_truncates_prompt(token_budget: Option<&TokenBudget>, prompt_len: usize) -> bool {
+        token_budget.is_some_and(|token_budget| {
+            !token_budget.reject_prompt_overflow
+                && prompt_len >= token_budget.combined_limit as usize
         })
     }
 
@@ -6034,10 +6075,13 @@ impl OpenAIPreprocessor {
     /// engine expands each into its full feature span, so only the engine knows
     /// what ran. Asking only in that case keeps the ordinary request free.
     ///
-    /// The two conditions are the same pair [`Self::capture_prompt_token_ids`]
+    /// The conditions here are the same ones [`Self::capture_prompt_token_ids`]
     /// uses to mark a capture non-engine-exact. They belong together: this
     /// decides who answers, that one decides whether the local answer counts,
-    /// and a request must not end up with neither.
+    /// and a request must not end up with neither. The length-dependent half,
+    /// [`Self::backend_truncates_prompt`], is applied in
+    /// `preprocess_request_with_options`, where the prompt length is known;
+    /// `output_options` is filled before the prompt is tokenized.
     fn wants_engine_prompt_token_ids<R: NvExtProvider + OAIChatLikeRequest>(request: &R) -> bool {
         request.wants_prompt_token_ids() && Self::request_has_media(request)
     }
@@ -6048,6 +6092,7 @@ impl OpenAIPreprocessor {
         request: &R,
         tracker: Option<&RequestTracker>,
         token_ids: &[TokenIdType],
+        token_budget: Option<&TokenBudget>,
     ) {
         let nvext_requested = request
             .nvext()
@@ -6062,7 +6107,8 @@ impl OpenAIPreprocessor {
         // does. Marking the capture rather than deciding per reader is what keeps
         // asking for BOTH spellings from serving the unexpanded sequence under the
         // new name.
-        let engine_exact = !Self::request_has_media(request);
+        let engine_exact = !Self::request_has_media(request)
+            && !Self::backend_truncates_prompt(token_budget, token_ids.len());
         let return_token_ids_requested = request.wants_prompt_token_ids() && engine_exact;
         if (nvext_requested || return_token_ids_requested)
             && let Some(tracker) = tracker
@@ -7470,6 +7516,11 @@ impl OpenAIPreprocessor {
         // them, so its text decisions are unchanged, but it splits them by
         // character count and can drop or repeat them around buffered markers
         // and terminal chunks. Its copies are therefore replaced on the way out.
+        //
+        // Choice `token_ids` are queued the same way, for a different reason:
+        // the jail rebuilds every choice without them. They are a per-chunk
+        // delta, so a run buffered from several swallowed inputs concatenates
+        // and rides the next emitted choice, or an EOF carrier if there is none.
         #[derive(Default)]
         struct PendingDynamoMetadata {
             metrics_template: Option<LLMMetricAnnotation>,
@@ -7482,6 +7533,8 @@ impl OpenAIPreprocessor {
             /// discarded even when the client asked for it.
             prompt_token_ids: Option<Vec<dynamo_frontend_protocols::types::TokenIdType>>,
             logprobs: std::collections::BTreeMap<u32, dynamo_protocols::types::ChatChoiceLogprobs>,
+            /// Per-choice generated `token_ids`, keyed by choice index.
+            token_ids: std::collections::BTreeMap<u32, Vec<u32>>,
             response_template: Option<dynamo_protocols::types::CreateChatCompletionStreamResponse>,
         }
         let pending = Arc::new(Mutex::new(PendingDynamoMetadata::default()));
@@ -7540,7 +7593,11 @@ impl OpenAIPreprocessor {
                     || nv.nvext.is_some()
                     || nv.prompt_logprobs.is_some()
                     || nv.prompt_token_ids.is_some()
-                    || nv.inner.choices.iter().any(|choice| choice.logprobs.is_some())
+                    || nv
+                        .inner
+                        .choices
+                        .iter()
+                        .any(|choice| choice.logprobs.is_some() || choice.token_ids.is_some())
             });
             if has_metadata {
                 let mut p = pending_in
@@ -7577,6 +7634,12 @@ impl OpenAIPreprocessor {
                         p.prompt_token_ids = Some(prompt_token_ids);
                     }
                     for choice in &nv.inner.choices {
+                        if let Some(token_ids) = &choice.token_ids {
+                            p.token_ids
+                                .entry(choice.index)
+                                .or_default()
+                                .extend_from_slice(token_ids);
+                        }
                         let Some(logprobs) = &choice.logprobs else {
                             continue;
                         };
@@ -7712,6 +7775,7 @@ impl OpenAIPreprocessor {
                 // next, so a queue holds only scores up to this output.
                 for choice in &mut data.choices {
                     choice.logprobs = p.logprobs.remove(&choice.index);
+                    choice.token_ids = p.token_ids.remove(&choice.index);
                 }
                 let chunk_tokens = p.chunk_tokens;
                 p.chunk_tokens = 0;
@@ -7865,13 +7929,23 @@ impl OpenAIPreprocessor {
                 let nvext = p.nvext.take();
                 let prompt_logprobs = p.prompt_logprobs.take();
                 let prompt_token_ids = p.prompt_token_ids.take();
-                // Scores for text the jail consumed after a choice's last delta.
-                // Each carrier adds only the scores, never content or a finish.
-                let choices: Vec<_> = std::mem::take(&mut p.logprobs)
+                // Scores and generated ids for text the jail consumed after a
+                // choice's last delta. Each carrier adds only those, never
+                // content or a finish. A choice can be queued in either map
+                // alone, so carry the union of their indices.
+                let mut queued_logprobs = std::mem::take(&mut p.logprobs);
+                let mut queued_token_ids = std::mem::take(&mut p.token_ids);
+                let carried: std::collections::BTreeSet<u32> = queued_logprobs
+                    .keys()
+                    .chain(queued_token_ids.keys())
+                    .copied()
+                    .collect();
+                let choices: Vec<_> = carried
                     .into_iter()
-                    .map(|(index, logprobs)| {
+                    .map(|index| {
                         let mut choice = empty_choice(index);
-                        choice.logprobs = Some(logprobs);
+                        choice.logprobs = queued_logprobs.remove(&index);
+                        choice.token_ids = queued_token_ids.remove(&index);
                         choice
                     })
                     .collect();
@@ -13926,13 +14000,15 @@ mod tests {
         );
     }
 
-    /// The jail strips every response down to the shared inner payload, so the
-    /// root `prompt_token_ids` reaches the client only if it is buffered across
-    /// the boundary and re-attached on the way out.
+    /// The jail strips every response down to the shared inner payload and
+    /// rebuilds each choice, so neither the root `prompt_token_ids` nor a
+    /// choice's `token_ids` reaches the client unless it is buffered across the
+    /// boundary and re-attached on the way out.
     #[tokio::test]
     async fn legacy_jail_preserves_root_prompt_token_ids() {
         let mut chunk = terminal_chat_stream_chunk();
         chunk.data.as_mut().unwrap().prompt_token_ids = Some(vec![7, 8, 9]);
+        chunk.data.as_mut().unwrap().inner.choices[0].token_ids = Some(vec![11, 12]);
 
         let output = OpenAIPreprocessor::apply_tool_calling_jail(
             None,
@@ -13955,6 +14031,56 @@ mod tests {
             vec![vec![7, 8, 9]],
             "the prompt must reach the client exactly once"
         );
+        let generated: Vec<_> = output
+            .iter()
+            .filter_map(|response| response.data.as_ref())
+            .flat_map(|data| data.inner.choices.iter())
+            .map(|choice| choice.token_ids.clone())
+            .collect();
+        assert_eq!(
+            generated,
+            vec![Some(vec![11, 12])],
+            "the jail rebuilds choices without their generated ids"
+        );
+    }
+
+    /// Generated ids are a per-chunk delta, so ids on a chunk the jail swallows
+    /// belong in front of the next emitted chunk's own, and ids with no chunk
+    /// left to ride have to reach the client on the end-of-stream carrier.
+    #[tokio::test]
+    async fn legacy_jail_delivers_swallowed_choice_token_ids_at_eof() {
+        let mut finish = terminal_chat_stream_chunk();
+        let choice = &mut finish.data.as_mut().unwrap().inner.choices[0];
+        choice.delta.reasoning_content = Some("thought".to_string());
+        choice.token_ids = Some(vec![11, 12]);
+        let mut eos = chat_stream_chunk(0, None);
+        let choice = &mut eos.data.as_mut().unwrap().inner.choices[0];
+        choice.delta.content = None;
+        choice.token_ids = Some(vec![13]);
+
+        let output = OpenAIPreprocessor::apply_tool_calling_jail(
+            Some("hermes".to_string()),
+            Some(ChatCompletionToolChoiceOption::Required),
+            None,
+            false,
+            false,
+            stream::iter(vec![finish, eos]),
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let choices: Vec<_> = output
+            .iter()
+            .flat_map(|response| response.data.iter())
+            .flat_map(|data| data.inner.choices.iter())
+            .collect();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].finish_reason, Some(FinishReason::Stop));
+        assert_eq!(choices[0].token_ids, Some(vec![11, 12]));
+        let mut ids_only =
+            dynamo_frontend_protocols::openai::chat_completions::unified_parser::empty_choice(0);
+        ids_only.token_ids = Some(vec![13]);
+        assert_eq!(choices[1], &ids_only, "the swallowed delta must still land");
     }
 
     /// `required` makes the jail swallow the chunk that carried the prompt. The
@@ -16812,7 +16938,12 @@ mod tests {
         .unwrap();
         let tracker = RequestTracker::new();
 
-        OpenAIPreprocessor::capture_prompt_token_ids(&requested, Some(&tracker), &[101, 102, 103]);
+        OpenAIPreprocessor::capture_prompt_token_ids(
+            &requested,
+            Some(&tracker),
+            &[101, 102, 103],
+            None,
+        );
         assert_eq!(tracker.prompt_token_ids(), Some(&[101u32, 102, 103][..]));
 
         let ordinary: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -16825,6 +16956,7 @@ mod tests {
             &ordinary,
             Some(&ordinary_tracker),
             &[201, 202],
+            None,
         );
         assert!(ordinary_tracker.prompt_token_ids().is_none());
     }
@@ -16854,7 +16986,7 @@ mod tests {
         let request = multimodal_request(serde_json::json!({"return_token_ids": true}));
         let tracker = RequestTracker::new();
 
-        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[301, 302]);
+        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[301, 302], None);
 
         assert!(tracker.prompt_token_ids().is_none());
         assert!(tracker.engine_exact_prompt_token_ids().is_none());
@@ -16872,7 +17004,7 @@ mod tests {
         }));
         let tracker = RequestTracker::new();
 
-        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[301, 302]);
+        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[301, 302], None);
 
         assert_eq!(tracker.prompt_token_ids(), Some(&[301u32, 302][..]));
         assert!(tracker.engine_exact_prompt_token_ids().is_none());
@@ -16891,12 +17023,88 @@ mod tests {
         .unwrap();
         let tracker = RequestTracker::new();
 
-        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[301, 302]);
+        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[301, 302], None);
 
         assert_eq!(tracker.prompt_token_ids(), Some(&[301u32, 302][..]));
         assert_eq!(
             tracker.engine_exact_prompt_token_ids(),
             Some(&[301u32, 302][..])
+        );
+    }
+
+    /// A custom modality part has no URL for `media_info` to describe, but a
+    /// custom encoder still expands its placeholder in the engine. Counting it
+    /// is what keeps the root field from reporting the unexpanded prompt.
+    #[test]
+    fn capture_prompt_token_ids_counts_a_custom_modality_part_as_media() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe this"},
+                {"type": "custom", "kind": "pointcloud", "fields": {"uri": "s3://scan"}}
+            ]}],
+            "return_token_ids": true
+        }))
+        .unwrap();
+        assert!(OpenAIPreprocessor::request_has_media(&request));
+
+        let tracker = RequestTracker::new();
+        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[401, 402], None);
+        assert!(tracker.engine_exact_prompt_token_ids().is_none());
+    }
+
+    /// Media is not the only way the engine ends up running a different prompt.
+    /// A backend that owns prompt overflow truncates it in the engine, so an
+    /// over-length prompt is no more exact than a media one.
+    #[test]
+    fn capture_prompt_token_ids_skips_a_prompt_the_backend_truncates() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "return_token_ids": true
+        }))
+        .unwrap();
+        let budget = |reject_prompt_overflow| TokenBudget {
+            combined_limit: 3,
+            reject_prompt_overflow,
+            reject_total_overflow: false,
+        };
+
+        // Backend-owned overflow: the engine shortens it, so nothing here is exact.
+        let truncating = RequestTracker::new();
+        OpenAIPreprocessor::capture_prompt_token_ids(
+            &request,
+            Some(&truncating),
+            &[501, 502, 503],
+            Some(&budget(false)),
+        );
+        assert!(truncating.engine_exact_prompt_token_ids().is_none());
+
+        // The same backend and a prompt that fits: unchanged, still exact.
+        let fits = RequestTracker::new();
+        OpenAIPreprocessor::capture_prompt_token_ids(
+            &request,
+            Some(&fits),
+            &[501, 502],
+            Some(&budget(false)),
+        );
+        assert_eq!(
+            fits.engine_exact_prompt_token_ids(),
+            Some(&[501u32, 502][..])
+        );
+
+        // A backend that rejects overflow never runs a truncated prompt, so an
+        // over-length one stays exact here and is refused before it is sent.
+        let rejecting = RequestTracker::new();
+        OpenAIPreprocessor::capture_prompt_token_ids(
+            &request,
+            Some(&rejecting),
+            &[501, 502, 503],
+            Some(&budget(true)),
+        );
+        assert_eq!(
+            rejecting.engine_exact_prompt_token_ids(),
+            Some(&[501u32, 502, 503][..])
         );
     }
 
@@ -16932,6 +17140,7 @@ mod tests {
             &text_with_flag,
             Some(&RequestTracker::new()),
             &[1, 2],
+            None,
         );
 
         // The nvext spelling is a different field and must not reach for the

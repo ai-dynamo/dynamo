@@ -757,6 +757,82 @@ mod tests {
         }
     }
 
+    /// `/v1/completions` puts BOTH sequences on each choice, unlike chat: the
+    /// generated ids as a per-chunk delta, and the prompt once per choice
+    /// index. Covers the stream the client reads and the aggregate a non-stream
+    /// request gets, since the second rebuilds the first.
+    #[tokio::test]
+    async fn test_return_token_ids_rides_each_choice_and_the_prompt_once() {
+        use crate::openai::ParsingOptions;
+        use crate::openai::completions::aggregator::DeltaAggregator;
+        use futures::stream;
+
+        let chunk = |token_id: u32, finished: bool| BackendOutput {
+            token_ids: vec![token_id],
+            tokens: vec![Some("hello".to_string())],
+            text: Some("hello".to_string()),
+            cum_log_probs: None,
+            log_probs: None,
+            top_logprobs: None,
+            finish_reason: finished.then_some(worker::FinishReason::Stop),
+            stop_reason: None,
+            index: Some(0),
+            completion_usage: None,
+            disaggregated_params: None,
+            worker_trace_link: None,
+            engine_data: None,
+            encoder_result: None,
+            routing_data: None,
+            jailed_text: None,
+        };
+
+        let mut request = create_test_request();
+        request.common.return_token_ids = Some(true);
+        let mut generator = request.response_generator("req-cmpl-ids".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], true);
+
+        let first = generator
+            .choice_from_postprocessor(chunk(11, false))
+            .expect("first chunk");
+        let second = generator
+            .choice_from_postprocessor(chunk(12, true))
+            .expect("second chunk");
+
+        assert_eq!(first.inner.choices[0].token_ids, Some(vec![11]));
+        assert_eq!(
+            first.inner.choices[0].prompt_token_ids,
+            Some(vec![1, 2, 3]),
+            "the prompt rides the choice's first chunk"
+        );
+        assert_eq!(
+            second.inner.choices[0].token_ids,
+            Some(vec![12]),
+            "generated ids are a per-chunk delta, never a running total"
+        );
+        assert_eq!(
+            second.inner.choices[0].prompt_token_ids, None,
+            "the prompt is emitted once per choice index"
+        );
+
+        let aggregated = DeltaAggregator::apply(
+            Box::pin(stream::iter(vec![
+                crate::Annotated::from_data(first),
+                crate::Annotated::from_data(second),
+            ])),
+            ParsingOptions::default(),
+        )
+        .await
+        .expect("aggregate");
+
+        assert_eq!(aggregated.inner.choices[0].token_ids, Some(vec![11, 12]));
+        assert_eq!(
+            aggregated.inner.choices[0].prompt_token_ids,
+            Some(vec![1, 2, 3])
+        );
+    }
+
     #[test]
     fn test_plain_request_without_extra_fields_omits_nvext() {
         let request = create_test_request();
