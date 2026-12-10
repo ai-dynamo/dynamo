@@ -84,7 +84,7 @@ Names that existed only on `main` after the Router crate split ([#18055](https:/
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed `start_worker_kv_query_endpoint` from `dynamo_backend_common::kv_publisher`.** This status-less helper was kept for rolling upgrades from v1.2 Worker-only publishers. Worker KV query replies do not change: a Worker recovery dump is still an all-rank (`ResetScope::All`) replacement.
 
-  > **Migrate (Rust):** Call `start_worker_kv_query_endpoint_with_status` with the same arguments plus a status argument: `None` for a worker without a KV state agent (the old behavior), or the agent's `Arc<KvStateAgentStatusCell>`.
+  > **Migrate (Rust):** Call `start_worker_kv_query_endpoint_with_status` with the same arguments plus a status argument: `None` for a worker without a KV state agent (the old behavior), or `Some(status)` with the agent's `Arc<KvStateAgentStatusCell>`.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **DGDR v1beta2 is available without a feature gate.** The operator installs and serves the Request, Run, and Candidate APIs and starts their controllers by default. The API is not feature complete. Existing v1beta1 Requests keep their behavior and storage version. See the [DGDR API reference](../../kubernetes-api/dynamo-graph-deployment-request.mdx).
 
