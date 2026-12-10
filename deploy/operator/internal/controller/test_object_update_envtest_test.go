@@ -23,7 +23,6 @@ func TestUpdateTestObjectRetriesAfterStatusWrite(t *testing.T) {
 	ctx := t.Context()
 	labels := map[string]string{"app": "retry-update"}
 	deployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "retry-update", Namespace: env.Namespace()},
 		Spec: appsv1.DeploymentSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
@@ -34,6 +33,8 @@ func TestUpdateTestObjectRetriesAfterStatusWrite(t *testing.T) {
 			},
 		},
 	}
+	deployment.SetName("retry-update")
+	deployment.SetNamespace(env.Namespace())
 	require.NoError(t, c.Create(ctx, deployment))
 
 	t.Log("Commit a status update between the first read and the spec write")

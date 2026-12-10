@@ -68,7 +68,9 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 	t.Log("Start reconciliation and verify the legacy workers remain unsuffixed")
 	startGroveWorkerHashSuffixTestController(t, env)
 	key := types.NamespacedName{Name: dgd.Name, Namespace: dgd.Namespace}
-	current := &nvidiacomv1beta1.DynamoGraphDeployment{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+	current.SetName(key.Name)
+	current.SetNamespace(key.Namespace)
 	require.NoError(t, updateTestObject(ctx, env.Client(), current, func(current *nvidiacomv1beta1.DynamoGraphDeployment) error {
 		if current.Annotations == nil {
 			current.Annotations = make(map[string]string)
