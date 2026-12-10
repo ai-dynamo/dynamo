@@ -18,7 +18,7 @@ use std::time::Duration;
 use dynamo_kv_events::event::{
     KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
 };
-use dynamo_kv_events::residency::StorageTier;
+use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
 use dynamo_kv_events::zmq_wire::{BlockHashValue, RawKvEvent};
 use dynamo_kv_hashing::routing::{
     BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
@@ -412,6 +412,74 @@ async fn query_isolates_cache_salts() {
     task.await.expect("server task join");
 }
 
+/// `/query` knows the prompt's length, so a hybrid worker gets no credit for the block that holds
+/// the final token. A dense worker keeps its match, and `/query_by_hash` has no length to cap by.
+#[tokio::test]
+async fn query_leaves_the_final_tokens_block_out_for_a_hybrid_worker() {
+    const BLOCK_SIZE: u32 = 4;
+    const MODEL: &str = "test-model";
+    const ROUTING_GROUP: &str = "default";
+    const HYBRID: &str = "7";
+    const DENSE: &str = "8";
+    // Two full blocks: the prompt ends at a block boundary.
+    let tokens = vec![1_u32, 2, 3, 4, 5, 6, 7, 8];
+    let hashes: Vec<u64> = compute_block_hash_for_seq(&tokens, BLOCK_SIZE, Default::default())
+        .iter()
+        .map(|hash| hash.0)
+        .collect();
+
+    // Worker 7 holds both blocks and a recurrent checkpoint at each. Worker 8 holds both blocks.
+    let events = vec![
+        store_event(7, 0, 1, &[], &hashes, StorageTier::Device),
+        store_event(7, 0, 2, &[], &hashes, StorageTier::Device).with_kv_cache_group(
+            KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            },
+        ),
+        store_event(8, 0, 1, &[], &hashes, StorageTier::Device),
+    ];
+    let registry = registry_with_events(MODEL, ROUTING_GROUP, BLOCK_SIZE, events).await;
+    let state = make_app_state(registry);
+    let (base_url, cancel, task) = spawn_indexer_http(state).await;
+    let client = reqwest::Client::new();
+
+    let by_tokens = json!({
+        "token_ids": tokens.clone(),
+        "model_name": MODEL,
+        "routing_group": ROUTING_GROUP,
+    });
+    let by_hash = json!({
+        // The endpoint reads each hash as an `i64` with the same bits.
+        "block_hashes": hashes.iter().map(|&hash| hash as i64).collect::<Vec<_>>(),
+        "model_name": MODEL,
+        "routing_group": ROUTING_GROUP,
+    });
+    let all_tokens = tokens.len() as u64;
+    for (endpoint, request, hybrid_tokens) in [
+        ("query", by_tokens, u64::from(BLOCK_SIZE)),
+        ("query_by_hash", by_hash, all_tokens),
+    ] {
+        let resp = client
+            .post(format!("{base_url}/{endpoint}"))
+            .json(&request)
+            .send()
+            .await
+            .expect("POST a query");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{endpoint}");
+        let body: serde_json::Value = resp.json().await.expect("parse the query body");
+        assert_eq!(body["scores"][HYBRID]["0"], hybrid_tokens, "{endpoint}");
+        assert_eq!(body["scores"][DENSE]["0"], all_tokens, "{endpoint}");
+        assert_eq!(
+            body["instances"][HYBRID]["gpu"], hybrid_tokens,
+            "{endpoint}"
+        );
+        assert_eq!(body["instances"][DENSE]["gpu"], all_tokens, "{endpoint}");
+    }
+
+    cancel.cancel();
+    task.await.expect("server task join");
+}
+
 /// `/query_by_hash` cannot apply a cache salt after token hashes have already been produced.
 #[tokio::test]
 async fn query_by_hash_rejects_cache_salt() {
@@ -567,6 +635,7 @@ fn raw_block_stored(
         medium: Some(medium.to_string()),
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: None,

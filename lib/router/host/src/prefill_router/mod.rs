@@ -847,6 +847,7 @@ impl PrefillRouter {
         }
         let decode_req = self.build_decode_request(req, outcome, topology_constraints);
         let output = prefill_need(&decode_req.annotations);
+        let migration_state = decode_req.migration_state.clone();
         let decode = next.generate(context.map(|_| decode_req));
         match completion {
             Some(completion) => {
@@ -856,6 +857,7 @@ impl PrefillRouter {
                         engine_ctx,
                         output,
                         (handoff != EncoderHandoff::MustConsume).then_some(prefill_engine_ctx),
+                        migration_state,
                     )
                     .await
             }
@@ -1324,6 +1326,7 @@ mod tests {
                     Context::new(()).context(),
                     PrefillNeed::None,
                     Some(Context::new(()).context()),
+                    None,
                 )
                 .await
                 .unwrap_err();

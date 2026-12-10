@@ -19,6 +19,7 @@ mod engine;
 mod handoff;
 mod load;
 mod model;
+pub mod plugin;
 
 /// The `openengine.v1` types, reused from the TensorRT-LLM engine crate, which
 /// re-exports them from the `openengine` crate.

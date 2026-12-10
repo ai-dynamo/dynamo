@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use super::{
-    PinnedRoute, PushRouter, RouterMode, occupancy::OccupancyPermit, transport::TransportFallback,
+    PinnedRoute, PushRouter, RouterMode, occupancy::track_occupancy_stream,
+    transport::TransportFallback,
 };
 use crate::{
     component::Instance,
@@ -23,6 +24,7 @@ use crate::{
         },
     },
     protocols::maybe_error::MaybeError,
+    routing_policy::OccupancyReservation,
 };
 
 #[derive(Clone, Copy)]
@@ -46,9 +48,11 @@ where
         self.dispatch_by(RouterMode::Random, request).await
     }
 
-    /// Issue a request to the instance with the fewest requests in flight.
-    pub async fn least_loaded(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
-        self.dispatch_by(RouterMode::LeastLoaded, request).await
+    /// Issue a request with device-aware weighted routing, splitting work between CPU and
+    /// accelerator instances by load.
+    pub async fn device_aware_weighted(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
+        self.dispatch_by(RouterMode::DeviceAwareWeighted, request)
+            .await
     }
 
     async fn dispatch_by(
@@ -72,7 +76,7 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by(mode)?;
+        let selected = self.select_by(mode, request.content())?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -80,7 +84,7 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.dispatch_selected(selected.instance_id, request, selected.permit, prepare)
+        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
             .await
     }
 
@@ -95,29 +99,22 @@ where
             worker_id = instance_id,
             "Selected worker"
         );
-        self.generate_with_fault_detection(instance_id, request, TransportFallback::Deny)
-            .await
+        self.dispatch_unprepared(
+            instance_id,
+            request,
+            TransportFallback::Deny,
+            OverloadCheck::Required,
+        )
+        .await
     }
 
-    /// Dispatch to a selected endpoint with transport fallback.
+    /// Dispatch to a selected endpoint with transport fallback, preparing the request after
+    /// transport resolution and returning the preparation metadata alongside the response stream.
     ///
     /// Unlike [`Self::direct`], if the selected instance disappears between selection and
     /// dispatch, this method may reselect another worker. When `allowed_fallback` is `Some`,
     /// reselection is constrained to that set; callers that pre-narrowed the candidates (e.g.
     /// LoRA replica-set filtering) use it to prevent fallback to an arbitrary worker.
-    pub async fn direct_within(
-        &self,
-        request: SingleIn<T>,
-        instance_id: u64,
-        allowed_fallback: Option<&HashSet<u64>>,
-    ) -> anyhow::Result<ManyOut<U>> {
-        self.direct_within_prepared(request, instance_id, allowed_fallback, |_, _| Ok(()))
-            .await
-            .map(|(_, stream)| stream)
-    }
-
-    /// Like [`Self::direct_within`], but prepares the request after transport resolution and
-    /// returns the preparation metadata alongside the response stream.
     pub async fn direct_within_prepared<M, F>(
         &self,
         request: SingleIn<T>,
@@ -128,51 +125,11 @@ where
     where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
-        let fallback = allowed_fallback
-            .map(TransportFallback::Within)
-            .unwrap_or(TransportFallback::Allow);
-        self.direct_prepared_with_fallback(instance_id, request, fallback, prepare)
-            .await
-    }
-
-    /// Dispatch a worker already selected by a routing host.
-    ///
-    /// `PushRouter` may still resolve transport fallback if the selected worker
-    /// disappears before dispatch. The callback receives that final worker so
-    /// the caller can retarget its own reservation and telemetry.
-    pub async fn dispatch_preselected_prepared<M, F>(
-        &self,
-        request: SingleIn<T>,
-        instance_id: u64,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        self.dispatch_preselected_with_fallback(
-            instance_id,
-            request,
-            TransportFallback::Allow,
-            prepare,
-        )
-        .await
-    }
-
-    async fn direct_prepared_with_fallback<M, F>(
-        &self,
-        instance_id: u64,
-        request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
+        let fallback = allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within);
         // Fallback resolution owns the unavailable-target decision. Allowing it
         // to see a worker already absent from discovery preserves Direct's
         // historical standalone fallback; `Deny` remains exact-target behavior.
-        let selected_is_discovered = self.client.is_instance_live(instance_id);
-        if !selected_is_discovered {
+        if !self.client.is_instance_live(instance_id) {
             let fallback_is_available = self
                 .client
                 .routing_instances()
@@ -192,11 +149,13 @@ where
             }
         }
         let ((metadata, resolved_instance_id), response_stream) = self
-            .generate_with_fault_detection_prepared(
+            .dispatch_with_fault_detection(
                 instance_id,
                 request,
                 fallback,
-                |request, resolved_instance_id| {
+                OverloadCheck::Required,
+                |request, instance| {
+                    let resolved_instance_id = instance.id();
                     prepare(request, resolved_instance_id)
                         .map(|metadata| (metadata, resolved_instance_id))
                 },
@@ -210,11 +169,15 @@ where
         Ok((metadata, response_stream))
     }
 
-    async fn dispatch_preselected_with_fallback<M, F>(
+    /// Dispatch a worker already selected by a routing host.
+    ///
+    /// `PushRouter` may still resolve transport fallback if the selected worker
+    /// disappears before dispatch. The callback receives that final worker so
+    /// the caller can retarget its own reservation and telemetry.
+    pub async fn dispatch_preselected_prepared<M, F>(
         &self,
-        instance_id: u64,
         request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
+        instance_id: u64,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -225,8 +188,14 @@ where
         // fallback is considered only if the selected worker disappears after this check.
         self.ensure_discovered_for_dispatch(instance_id)?;
 
-        self.generate_with_fault_detection_prepared(instance_id, request, fallback, prepare)
-            .await
+        self.dispatch_with_fault_detection(
+            instance_id,
+            request,
+            TransportFallback::Allow,
+            OverloadCheck::Required,
+            |request, instance| prepare(request, instance.id()),
+        )
+        .await
     }
 
     /// Dispatch to exactly one worker without transport fallback.
@@ -238,8 +207,13 @@ where
         request: SingleIn<T>,
         instance_id: u64,
     ) -> anyhow::Result<ManyOut<U>> {
-        self.generate_with_fault_detection(instance_id, request, TransportFallback::Deny)
-            .await
+        self.dispatch_unprepared(
+            instance_id,
+            request,
+            TransportFallback::Deny,
+            OverloadCheck::Required,
+        )
+        .await
     }
 
     /// Dispatch exactly to a worker whose KV selection step already performed
@@ -256,36 +230,13 @@ where
         if !self.router_mode.is_kv_routing() {
             anyhow::bail!("admitted dispatch is only valid in KV routing mode");
         }
-        self.generate_with_fault_detection_inner(
+        self.dispatch_unprepared(
             instance_id,
             request,
             TransportFallback::Deny,
             OverloadCheck::AlreadyAdmitted,
         )
         .await
-    }
-
-    /// Select and book one worker, prepare the request for that exact worker,
-    /// then dispatch without reselection or transport fallback.
-    pub async fn select_and_dispatch_exact<M, F>(
-        &self,
-        mut request: SingleIn<T>,
-        pinned_worker: Option<u64>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        let (instance_id, permit) = self
-            .select_exact_target(request.content(), pinned_worker)
-            .await?;
-        let metadata = prepare(&mut request, instance_id)?;
-        let stream = self.dispatch_exact(request, instance_id).await?;
-        let stream = match permit {
-            Some(permit) => permit.into_tracked_stream(stream),
-            None => stream,
-        };
-        Ok((metadata, stream))
     }
 
     /// Select a worker using the configured routing mode, prepare the request with the worker
@@ -329,9 +280,6 @@ where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
         match self.router_mode {
-            RouterMode::DeviceAwareWeighted => {
-                self.device_aware_weighted_prepared(request, prepare).await
-            }
             RouterMode::KV => anyhow::bail!("KV routing should not call select_and_dispatch"),
             RouterMode::Direct => anyhow::bail!(
                 "Direct routing should use direct_within_prepared instead of select_and_dispatch"
@@ -344,66 +292,41 @@ where
         &self,
         instance_id: u64,
         request: SingleIn<T>,
-        mut permit: Option<OccupancyPermit>,
+        mut reservation: Option<OccupancyReservation>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
         let (metadata, stream) = self
-            .generate_with_fault_detection_prepared_inner(
+            .dispatch_with_fault_detection(
                 instance_id,
                 request,
                 TransportFallback::Allow,
                 OverloadCheck::Required,
                 |request, instance| {
-                    if let Some(permit) = permit.as_mut() {
-                        permit.retarget(instance.id());
+                    if let Some(reservation) = reservation.as_mut() {
+                        reservation.retarget(instance.id());
                     }
                     prepare(request, instance)
                 },
             )
             .await?;
-        let stream = match permit {
-            Some(permit) => permit.into_tracked_stream(stream),
+        let stream = match reservation {
+            Some(reservation) => track_occupancy_stream(reservation, stream),
             None => stream,
         };
         Ok((metadata, stream))
     }
 
-    /*
-    pub async fn r#static(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
-        let subject = self.client.endpoint.subject();
-        tracing::debug!("static got subject: {subject}");
-        let request = request.map(|req| AddressedRequest::new(req, subject));
-        tracing::debug!("router generate");
-        self.addressed.generate(request).await
-    }
-    */
-
-    async fn generate_with_fault_detection(
-        &self,
-        instance_id: u64,
-        request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
-    ) -> anyhow::Result<ManyOut<U>> {
-        self.generate_with_fault_detection_inner(
-            instance_id,
-            request,
-            fallback,
-            OverloadCheck::Required,
-        )
-        .await
-    }
-
-    async fn generate_with_fault_detection_inner(
+    async fn dispatch_unprepared(
         &self,
         instance_id: u64,
         request: SingleIn<T>,
         fallback: TransportFallback<'_>,
         overload_check: OverloadCheck,
     ) -> anyhow::Result<ManyOut<U>> {
-        self.generate_with_fault_detection_prepared_inner(
+        self.dispatch_with_fault_detection(
             instance_id,
             request,
             fallback,
@@ -411,30 +334,10 @@ where
             |_, _| Ok(()),
         )
         .await
-        .map(|(_, stream)| stream)
+        .map(|((), stream)| stream)
     }
 
-    async fn generate_with_fault_detection_prepared<M, F>(
-        &self,
-        instance_id: u64,
-        request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        self.generate_with_fault_detection_prepared_inner(
-            instance_id,
-            request,
-            fallback,
-            OverloadCheck::Required,
-            |request, instance| prepare(request, instance.id()),
-        )
-        .await
-    }
-
-    async fn generate_with_fault_detection_prepared_inner<M, F>(
+    async fn dispatch_with_fault_detection<M, F>(
         &self,
         instance_id: u64,
         mut request: SingleIn<T>,
@@ -517,7 +420,7 @@ where
         Ok((metadata, stream))
     }
 
-    /// Bidirectional sibling of [`Self::generate_with_fault_detection`].
+    /// Bidirectional sibling of [`Self::dispatch_with_fault_detection`].
     pub(super) async fn bidirectional_dispatch(
         &self,
         instance_id: u64,
@@ -590,7 +493,6 @@ where
                     "Direct routing should not call generate on PushRouter directly; use RoutingHost"
                 );
             }
-            RouterMode::DeviceAwareWeighted => self.device_aware_weighted(request).await,
             mode => self.dispatch_by(mode, request).await,
         }
     }
@@ -798,76 +700,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_selection_releases_occupancy_when_preparation_fails() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt
-            .namespace("test_exact_prepare_failure".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-
-        let router = PushRouter::<u64, TestResponse>::for_test(client, RouterMode::LeastLoaded)
-            .await
-            .unwrap();
-        let state = router.occupancy_state.clone().unwrap();
-        let result = router
-            .select_and_dispatch_exact(SingleIn::new(42), None, |_, _| {
-                Err::<(), _>(anyhow::anyhow!("metadata preparation failed"))
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            state.load(worker_id),
-            0,
-            "preparation failure must release the selected worker"
-        );
-        rt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn exact_dispatch_revalidates_overload_after_preparation() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt
-            .namespace("test_exact_overload_revalidation".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-
-        let router =
-            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::LeastLoaded)
-                .await
-                .unwrap();
-        let state = router.occupancy_state.clone().unwrap();
-        let result = router
-            .select_and_dispatch_exact(SingleIn::new(42), Some(worker_id), |_, worker_id| {
-                client.set_overloaded_instances(&[worker_id]);
-                Ok(())
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            state.load(worker_id),
-            0,
-            "validation failure must release the selected worker"
-        );
-        rt.shutdown();
-    }
-
-    #[tokio::test]
     async fn selected_overloaded_worker_is_rejected_before_dispatch() {
         const TEST_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -946,7 +778,7 @@ mod tests {
             .unwrap();
         let allowed = HashSet::from([worker_id]);
         let error = router
-            .direct_within(SingleIn::new(42), worker_id, Some(&allowed))
+            .direct_within_prepared(SingleIn::new(42), worker_id, Some(&allowed), |_, _| Ok(()))
             .await
             .unwrap_err();
 
@@ -1004,9 +836,8 @@ mod tests {
                 },
             )
             .await;
-        let error = match result {
-            Ok(_) => panic!("direct dispatch should reach request preparation"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("direct dispatch should reach request preparation");
         };
         assert_eq!(error.to_string(), "direct prepare sentinel");
 
@@ -1016,9 +847,8 @@ mod tests {
                 Ok::<(), anyhow::Error>(())
             })
             .await;
-        let error = match result {
-            Ok(_) => panic!("direct dispatch should reject a worker absent from discovery"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("direct dispatch should reject a worker absent from discovery");
         };
         assert!(
             error

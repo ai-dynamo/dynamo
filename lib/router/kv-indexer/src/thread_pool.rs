@@ -215,6 +215,12 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
         self.approximate_lru_enabled
     }
 
+    /// How long a recorded routing decision stays in this index: the TTL of
+    /// approximate mode, or the fallback TTL under LRU retention.
+    pub fn approximate_ttl(&self) -> Option<std::time::Duration> {
+        self.prune_manager.as_ref().map(WorkerPruneManager::ttl)
+    }
+
     /// Create a new `ThreadPoolIndexer` wrapping the given backend.
     ///
     /// Spawns `num_workers` OS threads, each running a blocking recv loop
