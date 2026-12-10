@@ -16,7 +16,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
   - name: worker
     type: worker
     replicas: 1
@@ -24,7 +24,7 @@ spec:
       spec:
         initContainers:
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-vllm-sidecar
           args:
@@ -33,12 +33,15 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
-          image: vllm/vllm-openai:v0.28.0
+          image: vllm/vllm-openai:<tag>
+          env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           startupProbe:
             grpc:
               port: 30001
-              # vLLM 0.28.0: overall health mirrors Control and Inference.
-              # Reverify this behavior when upgrading vLLM.
+              # Overall gRPC health mirrors Control and Inference (verified on vLLM
+              # v0.28.0); reverify when upgrading vLLM.
               service: ""
             periodSeconds: 10
             timeoutSeconds: 5
@@ -63,9 +66,14 @@ spec:
             requests:
               ephemeral-storage: 2Gi
           command:
-          - /bin/sh
-          - -c
-          - exec "$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            serve Qwen/Qwen3-0.6B --host 0.0.0.0 --grpc-port 30001
-            --reasoning-parser none
+          - vllm
+          - serve
+          - Qwen/Qwen3-0.6B
+          args:
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - none
   backendFramework: vllm

@@ -306,6 +306,30 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   `@/path/to/payload.json` and takes precedence over the backend's default payload.
 </ParamField>
 
+## Forward Pass Metrics publication
+
+<ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="full">
+  On workers with Forward Pass Metrics (FPM) enabled, controls which frames reach the event plane. `full` publishes every
+  frame. Use `on_change` for live load monitoring. Local trace capture and health checks still
+  observe the full input stream in either mode.
+  Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
+  An unrecognized value logs a warning and selects `full`.
+
+  For each data-parallel rank, `on_change` publishes the first pass, every zero-duration frame
+  (including heartbeats and queue snapshots), and the first pass after one. During steady work it
+  publishes the next pass once 100 ms have elapsed since the last publication.
+  It sends the current frame immediately when a scheduled
+  or queued prefill or decode request count crosses zero, or changes by at least 8 requests
+  and 25%. A change of at least 256 tokens and 25% in either prefill tokens or decode KV tokens
+  also qualifies. Dynamo checks these totals separately for scheduled and queued requests.
+  All changes are measured against the last published frame for that rank.
+
+  For synchronized ranks, Dynamo also publishes frames with iteration IDs 0, 1, 16, 17, 32, 33,
+  and so on. Subscribers can match these iterations when the ranks report the same ID.
+  Selected frames retain their original counters and iteration IDs, so skipped counters are expected.
+  Use `full` for per-pass capture or transport-loss diagnostics.
+</ParamField>
+
 ## Forward Pass Metrics tracing
 
 <ParamField path="DYN_FPM_TRACE" type="boolean">
@@ -497,10 +521,10 @@ See [Request Trace Reference](request-traces.mdx) for compatibility aliases, sin
 One switch controls the NVTX annotations that Dynamo adds to an Nsight Systems timeline, in both the Rust runtime and the Python components. It is off by default.
 
 <ParamField path="DYN_NVTX" type="boolean" default="unset (off)">
-  Enables NVTX ranges and markers in the Rust runtime (frontend HTTP handling, preprocessing, routing, transport, worker ingress and egress) and in the Python components. Accepts `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, `no`, or empty to disable, trimmed and case-insensitive; any other value is an error at startup. The published wheels and container images include the Rust markers. The Python markers need the `nvtx` package from the `ai-dynamo[profiling]` extra; without it, the process logs a warning and starts without them. Replaces `DYN_ENABLE_RUST_NVTX`, which is no longer read.
+  Enables NVTX ranges and markers in the Rust runtime (frontend HTTP handling, preprocessing, routing, transport, worker ingress and egress, and the vLLM, SGLang, and TensorRT-LLM handler ranges) and in the Python components. Every request-scoped range carries a key derived from the request id in its NVTX payload. Accepts `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, `no`, or empty to disable, trimmed and case-insensitive; any other value is an error at startup. The published wheels and container images include the Rust markers. The Python multimodal markers need the `nvtx` package from the `ai-dynamo[profiling]` extra; without it, the process logs a warning and starts without them. Replaces `DYN_ENABLE_RUST_NVTX`, which is no longer read.
 </ParamField>
 
-See [NVTX Profiling](nvtx-profiling.md) for the ranges, how to read the timeline, and the profiling overhead.
+See [NVTX Profiling](nvtx-profiling.md) for the ranges, the request key, how to read the timeline, and the profiling overhead.
 
 ## Related
 

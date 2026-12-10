@@ -38,20 +38,18 @@ spec:
   - name: Frontend
     type: frontend
     replicas: 1
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         containers:
         - name: main
           # Same nightly as the sidecar below. Only this pairing was tested.
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20261113-b43cd4a@sha256:a86b1afa74a364eda2f56bedb3c2edbff5a0b0961e2aa6a209c46a89f0be9774
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
   - name: TRTLLMWorker
     type: worker
     replicas: 2
-    runtimeVersionOverride: "1.6.0"
     multinode:
       nodeCount: 2
     roles:
@@ -61,7 +59,7 @@ spec:
           initContainers:
           - name: runtime
             # Requires OpenEngine routing discovery (ai-dynamo/dynamo#15087), which is not in the 1.6.x releases.
-            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-nightly:20261113-b43cd4a@sha256:8b0ddfc26aa411d5072685f7239996fddfab3733b7c6182c7f7fb15a8253541f
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             restartPolicy: Always
             command:
             - dynamo-trtllm-sidecar
@@ -81,7 +79,7 @@ spec:
             # Requires OpenEngine node-local discovery and KV events (NVIDIA/TensorRT-LLM#19440)
             # and the grpc.health.v1 service used by the probes below (NVIDIA/TensorRT-LLM#20437,
             # nightlies from 2026-10-27).
-            image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131
+            image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
             # The liveness service fails only on a fatal engine error. The inference service tracks the executor.
             startupProbe:
               grpc:
@@ -155,7 +153,7 @@ spec:
         spec:
           containers:
           - name: main
-            image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131
+            image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
             # No probes: sshd is the only process here. The leader waits for it, then
             # launches and supervises this node's ranks through mpirun.
             resources:

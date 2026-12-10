@@ -18,7 +18,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -33,7 +33,7 @@ spec:
         spec:
           initContainers:
           - name: runtime
-            image: <your-registry>/dynamo-sidecar:<your-version>
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-sglang-sidecar
             args:

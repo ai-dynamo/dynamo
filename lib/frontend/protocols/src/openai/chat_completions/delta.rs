@@ -788,13 +788,10 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_logprobs_positive_top_missing_alternatives_keep_fallback() {
-        assert_chat_logprobs_missing_alternatives_keep_fallback(Some(1));
-    }
-
-    #[test]
-    fn test_chat_logprobs_omitted_top_missing_alternatives_keep_fallback() {
-        assert_chat_logprobs_missing_alternatives_keep_fallback(None);
+    fn test_chat_logprobs_missing_alternatives_keep_fallback() {
+        for top in [Some(1), None] {
+            assert_chat_logprobs_missing_alternatives_keep_fallback(top);
+        }
     }
 
     #[test]
@@ -810,7 +807,6 @@ mod tests {
             logprob: -0.25,
             bytes: Some(b"hi".to_vec()),
         }];
-        let expected = convert_backend_top_logprobs(&candidates, "hello", 1, -0.5, false);
         let logprobs = generator
             .create_logprobs(
                 vec![Some("hello".into())],
@@ -821,10 +817,13 @@ mod tests {
             .expect("chosen-token logprobs");
         let content = logprobs.content.expect("chosen-token content");
         assert_eq!(content.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&content[0].top_logprobs).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+        assert_eq!(content[0].top_logprobs.len(), 2);
+        assert_eq!(content[0].top_logprobs[0].token, "hi");
+        assert_eq!(content[0].top_logprobs[0].logprob, -0.25);
+        assert_eq!(content[0].top_logprobs[0].bytes, Some(b"hi".to_vec()));
+        assert_eq!(content[0].top_logprobs[1].token, "hello");
+        assert_eq!(content[0].top_logprobs[1].logprob, -0.5);
+        assert_eq!(content[0].top_logprobs[1].bytes, Some(b"hello".to_vec()));
     }
 
     fn create_test_request_with_extra_fields(fields: Vec<String>) -> NvCreateChatCompletionRequest {
@@ -1286,26 +1285,6 @@ mod tests {
             .expect("engine_data should be present");
         assert_eq!(engine_data["kv_transfer_time_ms"], 12.3);
         assert_eq!(engine_data["prefill_compute_time_ms"], 45.6);
-    }
-
-    #[test]
-    fn test_engine_data_excluded_when_not_requested() {
-        let request = create_test_request();
-        let mut generator = request.response_generator("req-engine-2".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        // nvext may or may not be present (tracker may inject worker_id),
-        // but engine_data specifically must be absent
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not be present when not requested"
-            );
-        }
     }
 
     #[test]

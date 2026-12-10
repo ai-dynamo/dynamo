@@ -8,7 +8,7 @@ subtitle: Field reference for the Dynamo-specific CLI flags and environment vari
 `DynamoTrtllmConfig` holds the Dynamo-specific configuration for the TensorRT-LLM backend (`python -m dynamo.trtllm`). Every field, type, default, and choice on this page comes from the [`DynamoTrtllmArgGroup` and `DynamoTrtllmConfig`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/trtllm/backend_args.py) definitions. For features and operational details, see the [TensorRT-LLM Reference Guide](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/reference-guide.md).
 
 <Note>
-  Unlike the vLLM and SGLang backends, TensorRT-LLM's engine configuration is largely owned by the Dynamo flags on this page directly — parallelism, batch limits, and KV cache sizing are all specified here rather than passed through a separate engine config object. Additional low-level engine settings that are not exposed as first-class flags can be supplied via `--extra-engine-args` (a YAML file) or `--override-engine-args` (an inline Python dict string). These flags plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
+  Unlike the vLLM and SGLang backends, TensorRT-LLM's parallelism, batch limits, and KV cache sizing have first-class Dynamo flags on this page. A YAML file passed with `--extra-engine-args`, or `--override-engine-args` (an inline JSON object string), can set the same engine arguments, along with low-level engine settings that have no flag. [Engine argument precedence](#engine-argument-precedence) lists which value the engine uses when more than one source sets an argument. The flags on this page plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
 </Note>
 
 ## How the config is loaded
@@ -55,6 +55,48 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
   </Tab>
 </Tabs>
 </Card>
+
+### Engine argument precedence
+
+The worker builds these TensorRT-LLM engine arguments from flags on this page:
+
+| Flag | Engine argument |
+|---|---|
+| `--tensor-parallel-size` | `tensor_parallel_size` |
+| `--pipeline-parallel-size` | `pipeline_parallel_size` |
+| `--expert-parallel-size` | `moe_expert_parallel_size` |
+| `--enable-attention-dp` | `enable_attention_dp` |
+| `--gpus-per-node` | `gpus_per_node` |
+| `--max-batch-size` | `max_batch_size` |
+| `--max-num-tokens` | `max_num_tokens` |
+| `--max-seq-len` | `max_seq_len` |
+| `--max-beam-width` | `max_beam_width` |
+| `--free-gpu-memory-fraction` | `kv_cache_config.free_gpu_memory_fraction` |
+| `--model` | `model` |
+| `--load-format` | `load_format` |
+| `--publish-metrics`, or the forward-pass metrics opt-in | `enable_iter_perf_stats` |
+| `--guided-decoding-backend` | `guided_decoding_backend` |
+
+`--override-engine-args`, dotted `--trtllm.<key>` flags, and the YAML file passed with `--extra-engine-args` can set the same engine arguments. The worker applies the sources in this order, and a later source replaces an earlier one:
+
+1. Flag default
+2. Environment variable
+3. CLI flag
+4. YAML file from `--extra-engine-args`
+5. `--override-engine-args` or `--trtllm.<key>` flags, which are mutually exclusive
+
+The YAML file and the overrides use the engine argument name, which can differ from the flag name. A key in the YAML file therefore replaces the value from the flag that sets the same engine argument. With `--free-gpu-memory-fraction 0.9` on the command line and this YAML file, the engine uses `0.7`:
+
+```yaml
+kv_cache_config:
+  free_gpu_memory_fraction: 0.7
+```
+
+Inside `kv_cache_config`, the merge is per field: a YAML file that sets other fields and omits `free_gpu_memory_fraction` keeps the flag value.
+
+After the merge, the worker still adjusts a few engine arguments that it manages itself. It removes `num_postprocess_workers`, and with `--publish-kv-events` it can set `kv_cache_config.event_buffer_max_size` when that field is unset or `0`.
+
+The worker logs a warning that contains `override_engine_args will replace` when `--override-engine-args` or a `--trtllm.*` flag replaces a value. The YAML file replaces flag values without a warning. To check the values that the worker passes to TensorRT-LLM, look for the INFO line that contains `TensorRT-LLM engine args:` in the worker startup log.
 
 ## Model loading
 
@@ -149,7 +191,7 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 </ParamField>
 
 <ParamField path="--free-gpu-memory-fraction" type="number" default="0.9">
-  Fraction of free GPU memory (after model weights and buffers are allocated) to reserve for the KV cache pool. Valid range is `(0.0, 1.0]`.
+  Fraction of free GPU memory (after model weights and buffers are allocated) to reserve for the KV cache pool. Valid range is `(0.0, 1.0]`. `kv_cache_config.free_gpu_memory_fraction` in the `--extra-engine-args` YAML file replaces this value. See [Engine argument precedence](#engine-argument-precedence).
 
   Environment variable: `DYN_TRTLLM_FREE_GPU_MEMORY_FRACTION`
 </ParamField>
@@ -175,15 +217,21 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 ## Engine args passthrough
 
 <ParamField path="--extra-engine-args" type="string" default='""'>
-  Path to a YAML file containing additional keyword arguments to pass through to the TRT-LLM engine at build/load time. Use this for low-level engine settings not exposed as first-class flags.
+  Path to a YAML file containing additional keyword arguments to pass through to the TRT-LLM engine at build/load time. Use this for low-level engine settings not exposed as first-class flags. A key in this file replaces the engine argument that a flag on this page sets. The key is the TensorRT-LLM argument name, which can differ from the flag name (for example, `moe_expert_parallel_size` for `--expert-parallel-size`). See [Engine argument precedence](#engine-argument-precedence).
 
   Environment variable: `DYN_TRTLLM_EXTRA_ENGINE_ARGS`
 </ParamField>
 
 <ParamField path="--override-engine-args" type="string" default='""'>
-  Python dictionary string that overrides specific engine arguments sourced from the YAML file specified by `--extra-engine-args`. Applied after the YAML is loaded, so it takes precedence. Example: `'{"tensor_parallel_size": 2, "kv_cache_config": {"enable_block_reuse": false}}'`.
+  JSON object string that overrides specific engine arguments. The worker applies it after the flags and the `--extra-engine-args` YAML file, so it replaces values from both. It cannot be combined with `--trtllm.<key>` flags. See [Engine argument precedence](#engine-argument-precedence). Example: `'{"tensor_parallel_size": 2, "kv_cache_config": {"enable_block_reuse": false}}'`.
 
   Environment variable: `DYN_TRTLLM_OVERRIDE_ENGINE_ARGS`
+</ParamField>
+
+<ParamField path="--trtllm.<key>" type="any">
+  Sets one engine argument from the command line. The dotted path after `--trtllm.` names the argument, and each further segment names a nested field: `--trtllm.max_batch_size 64` sets a top-level argument, and `--trtllm.kv_cache_config.free_gpu_memory_fraction 0.7` sets a nested one. Pass the value as a separate argument. The worker reads `none` or `null` as null, a number as an integer or a float, `true` or `false` as a boolean, and any other value as a string. The worker collects these flags into one override and applies it in the same way as `--override-engine-args`, so the two cannot be combined. See [Engine argument precedence](#engine-argument-precedence).
+
+  This flag has no environment variable.
 </ParamField>
 
 ## Disaggregation and multimodal

@@ -34,14 +34,14 @@ logger = logging.getLogger(__name__)
 
 
 class RealtimeDuplexOmni(DuplexOmni):
-    """Use a PCM16 encoder for the vLLM-Omni 0.34.0 runtime image."""
+    """Use a PCM16 encoder for vLLM-Omni runtime images without PyAV."""
 
     def _create_engine(self, **engine_kwargs) -> DuplexOmniEngine:
-        if version("vllm-omni") != "0.34.0":
+        if not version("vllm-omni").startswith(("0.34.", "0.35.")):
             return super()._create_engine(**engine_kwargs)
-        # In 0.34.0, audio_encoding.py imports entrypoints.openai ->
-        # media_utils.py -> av, which the runtime image excludes. Remove this
-        # workaround once upstream decouples audio encoding from av.
+        # vLLM-Omni 0.34/0.35: audio_encoding.py imports entrypoints.openai ->
+        # media_utils.py -> av, which the runtime image excludes. Remove once
+        # upstream decouples audio encoding from av.
         return DuplexOmniEngine(
             duplex_audio_encoder=encode_model_audio, **engine_kwargs
         )
