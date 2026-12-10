@@ -829,6 +829,63 @@ mod tests {
         rt.shutdown();
     }
 
+    /// A session whose picked worker has left discovery opens on another one. It must then
+    /// count against the worker that serves it, not the one that is gone, or least-loaded
+    /// reads the serving worker as idle for the whole session.
+    #[tokio::test]
+    async fn bidirectional_fallback_books_the_session_on_the_worker_that_serves_it() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_bidi_fallback_booking".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let real_id = client.wait_for_instances().await.unwrap()[0].id();
+        let stale_id = real_id.wrapping_add(1);
+        client.override_instance_avail(vec![stale_id, real_id]);
+
+        let dispatch = Arc::new(RecordingDispatch::default());
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client,
+            RouterMode::LeastLoaded,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(dispatch.clone()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = router.occupancy_state.clone().unwrap();
+
+        // What `select_by` hands over when it picked `stale_id` just before it left.
+        let reservation = state.reserve(stale_id);
+        let input: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        let session = router
+            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .await
+            .unwrap();
+
+        assert_eq!(dispatch.bidi.lock().unwrap().last().unwrap().1, real_id);
+        assert_eq!(state.load(stale_id), 0, "the vanished worker holds nothing");
+        assert_eq!(
+            state.load(real_id),
+            1,
+            "the serving worker holds the session"
+        );
+
+        drop(session);
+        assert_eq!(state.load(real_id), 0);
+        rt.shutdown();
+    }
+
     #[tokio::test]
     async fn selected_overloaded_worker_is_rejected_before_dispatch() {
         const TEST_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
