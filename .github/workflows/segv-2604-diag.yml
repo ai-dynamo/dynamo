@@ -18,51 +18,20 @@ jobs:
             runs_on: '"ubuntu-26.04"'
     name: diag (${{ matrix.name }})
     runs-on: ${{ fromJSON(matrix.runs_on) }}
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-    - name: Set up Rust CI
-      uses: ./.github/actions/setup-rust-ci
-    - name: Runner facts
+    - name: Image and C compiler defaults
       run: |
         set +e
-        uname -a; cat /proc/version_signature
-        nproc; lscpu | sed -n '1,25p'
-        ulimit -a; ldd --version | head -1
-        grep -o -w -E 'user_shstk|avx512f|amx_tile' /proc/cpuinfo | sort | uniq -c
-    - name: Build kv-router lib tests
-      run: |
-        cargo test --locked -p dynamo-kv-router \
-          --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics \
-          --lib --no-run --message-format=json \
-          | jq -r 'select(.profile.test == true and .target.name == "dynamo_kv_router") | .executable' \
-          | tail -1 > "$RUNNER_TEMP/bin.txt"
-        cat "$RUNNER_TEMP/bin.txt"
-    - name: Parallel x3, then kernel log
-      run: |
-        set +e
-        BIN=$(cat "$RUNNER_TEMP/bin.txt"); cd lib/kv-router
-        for i in 1 2 3; do "$BIN" -q 2>&1 | tail -3; echo "exit=${PIPESTATUS[0]}"; done
-        sudo dmesg | tail -30
-    - name: Serial run (names the crashing test)
-      run: |
-        set +e
-        BIN=$(cat "$RUNNER_TEMP/bin.txt"); cd lib/kv-router
-        "$BIN" --test-threads=1 2>&1 | tail -15; echo "exit=${PIPESTATUS[0]}"
-        sudo dmesg | tail -10
-    - name: Parallel x3 with glibc rseq off
-      run: |
-        set +e
-        BIN=$(cat "$RUNNER_TEMP/bin.txt"); cd lib/kv-router
-        for i in 1 2 3; do GLIBC_TUNABLES=glibc.pthread.rseq=0 "$BIN" -q 2>&1 | tail -3; echo "exit=${PIPESTATUS[0]}"; done
-    - name: Backtrace under gdb
-      run: |
-        set +e
-        command -v gdb || { sudo apt-get update -qq && sudo apt-get install -y -qq gdb; }
-        BIN=$(cat "$RUNNER_TEMP/bin.txt"); cd lib/kv-router
-        gdb -q -batch -ex 'handle SIGPIPE nostop noprint pass' -ex run -ex 'bt 40' \
-          -ex 'info registers rip rsp' -ex 'x/6i $pc' -ex 'info sharedlibrary' \
-          -ex 'thread apply all bt 8' --args "$BIN" -q 2>&1 | tail -250
+        grep -E "^(PRETTY_NAME|VERSION_ID)" /etc/os-release
+        dpkg --print-architecture
+        apt-config dump | grep -i -E "variant"
+        ls -l /usr/bin/cc /usr/bin/c++ /etc/alternatives/cc /etc/alternatives/c++
+        cc --version | head -1; c++ --version | head -1
+        gcc -v 2>&1 | grep -o -E "with-arch[^ ]*|with-tune[^ ]*"
+        env | grep -E "^(CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|RUSTFLAGS)=" || echo "no compiler env vars"
+        echo "--- gcc predefined arch macros"
+        echo | gcc -dM -E - | grep -E "__AVX|__x86_64_v|__SSE4_2__|__BMI2__" | sort
+        echo "--- c++ -O0 copy of a 64-byte-aligned struct (what libzmq's ypipe_t::write does)"
+        printf 'struct __attribute__((aligned(64))) S { long a[8]; };\nvoid f(S *d, const S *s) { *d = *s; }\n' > "$RUNNER_TEMP/s.cpp"
+        c++ -O0 -c "$RUNNER_TEMP/s.cpp" -o "$RUNNER_TEMP/s.o" && objdump -d --no-show-raw-insn "$RUNNER_TEMP/s.o" | grep -E "mov" | head -12
