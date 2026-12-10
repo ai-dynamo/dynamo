@@ -7,9 +7,10 @@ subtitle: Generate videos from text prompts with FastVideo, vLLM-Omni, SGLang, o
 
 Choose a backend for text-to-video generation. See the [Diffusion Overview](../overview.md) for installation and shared configuration.
 
-Use `POST /v1/videos/sync` for synchronous video generation on a Dynamo frontend that provides
-this route. The FastVideo examples use `POST /v1/videos` with the frontend bundled in the
-FastVideo image. See
+`/v1/videos/sync` is available as of Dynamo v1.9.0. For earlier versions, replace
+`/v1/videos/sync` with `/v1/videos` in the examples below.
+
+The FastVideo examples use `POST /v1/videos` with the frontend bundled in the FastVideo image. See
 [Frontend HTTP endpoints](../../../reference/components/frontend-configuration.mdx#http-endpoints) for response formats.
 
 <Tabs>

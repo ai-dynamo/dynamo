@@ -7122,7 +7122,6 @@ pub fn videos_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
-    // /v1/videos may become async in the future. Use /v1/videos/sync for synchronous behavior.
     let router = Router::new()
         .route(&path, post(videos))
         .route(&sync_path, post(videos))
