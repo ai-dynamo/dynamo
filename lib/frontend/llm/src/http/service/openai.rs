@@ -6238,7 +6238,10 @@ pub(crate) fn check_model_serving_ready_tracked(
     request_id: &str,
 ) -> Result<(), ErrorResponse> {
     check_model_serving_ready(state, model_name).inspect_err(|_| {
-        let metric_model = state.manager().metric_model_for(model_name);
+        // Canonicalize before the label lookup so an alias request records
+        // under the primary model, matching the success-path metric label.
+        let canonical = state.manager().resolve_canonical_name(model_name);
+        let metric_model = state.manager().metric_model_for(&canonical);
         let mut inflight_guard = state.metrics_clone().create_inflight_guard(
             metric_model,
             endpoint,
