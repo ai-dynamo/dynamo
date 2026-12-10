@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -79,13 +78,9 @@ func TestDGDInferencePoolRecoversFromDeletionAndSpecDrift(t *testing.T) {
 	require.Equal(t, *desired, pool.Spec)
 
 	t.Log("Change the picker reference without changing the DGD or its workloads")
-	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current := &gaiev1.InferencePool{}
-		if err := env.Client().Get(ctx, key, current); err != nil {
-			return err
-		}
+	require.NoError(t, updateTestObject(ctx, env.Client(), pool, func(current *gaiev1.InferencePool) error {
 		current.Spec.EndpointPickerRef.Name = "wrong-picker"
-		return env.Client().Update(ctx, current)
+		return nil
 	}))
 
 	t.Log("Verify the pool spec converges back to the graph's desired picker")

@@ -141,23 +141,23 @@ func testClusterEnvironment(t *testing.T) {
 			requireEnvironmentWorkloads(t, before, unchanged, false)
 
 			t.Log("Swap only the authored frontend or standalone env order, without changing worker intent")
-			require.NoError(t, env.Client().Get(t.Context(), client.ObjectKeyFromObject(root), root))
-			if graph {
-				components, _, err := unstructured.NestedSlice(root.Object, "spec", "components")
-				require.NoError(t, err)
-				frontend := components[0].(map[string]any)
-				containers, _, err := unstructured.NestedSlice(frontend, "podTemplate", "spec", "containers")
+			require.NoError(t, updateTestObject(t.Context(), env.Client(), root, func(current *unstructured.Unstructured) error {
+				if graph {
+					components, _, err := unstructured.NestedSlice(current.Object, "spec", "components")
+					require.NoError(t, err)
+					frontend := components[0].(map[string]any)
+					containers, _, err := unstructured.NestedSlice(frontend, "podTemplate", "spec", "containers")
+					require.NoError(t, err)
+					swapEnvironmentEntries(t, containers)
+					require.NoError(t, unstructured.SetNestedSlice(frontend, containers, "podTemplate", "spec", "containers"))
+					return unstructured.SetNestedSlice(current.Object, components, "spec", "components")
+				}
+
+				containers, _, err := unstructured.NestedSlice(current.Object, "spec", "podTemplate", "spec", "containers")
 				require.NoError(t, err)
 				swapEnvironmentEntries(t, containers)
-				require.NoError(t, unstructured.SetNestedSlice(frontend, containers, "podTemplate", "spec", "containers"))
-				require.NoError(t, unstructured.SetNestedSlice(root.Object, components, "spec", "components"))
-			} else {
-				containers, _, err := unstructured.NestedSlice(root.Object, "spec", "podTemplate", "spec", "containers")
-				require.NoError(t, err)
-				swapEnvironmentEntries(t, containers)
-				require.NoError(t, unstructured.SetNestedSlice(root.Object, containers, "spec", "podTemplate", "spec", "containers"))
-			}
-			require.NoError(t, env.Client().Update(t.Context(), root))
+				return unstructured.SetNestedSlice(current.Object, containers, "spec", "podTemplate", "spec", "containers")
+			}))
 			if ordered {
 				want[0], want[1] = want[1], want[0]
 			}

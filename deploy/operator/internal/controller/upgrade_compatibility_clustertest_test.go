@@ -132,17 +132,22 @@ func testUpgradeMissingOriginAfterTakeover(t *testing.T, env *clusterenv.TestEnv
 
 	t.Log("A valid worker edit still reaches the requested Grove generation and keeps origin absent")
 	current := getOnlyClusterDGD(t, t.Context(), env.Client(), namespace)
-	oldHash := current.Annotations[consts.AnnotationCurrentWorkerHashV2]
-	for i := range current.Spec.Components {
-		if current.Spec.Components[i].ComponentName == "worker" {
-			container := &current.Spec.Components[i].PodTemplate.Spec.Containers[0]
-			container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
+	var desiredHash string
+	require.NoError(t, updateTestObject(t.Context(), env.Client(), current, func(current *nvidiacomv1beta1.DynamoGraphDeployment) error {
+		oldHash := current.Annotations[consts.AnnotationCurrentWorkerHashV2]
+		for i := range current.Spec.Components {
+			if current.Spec.Components[i].ComponentName == "worker" {
+				container := &current.Spec.Components[i].PodTemplate.Spec.Containers[0]
+				container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
+			}
 		}
-	}
-	desiredHash, err := dynamo.ComputeDGDWorkersSpecHash(current)
-	require.NoError(t, err)
-	require.NotEqual(t, oldHash, desiredHash)
-	require.NoError(t, env.Client().Update(t.Context(), current))
+
+		var err error
+		desiredHash, err = dynamo.ComputeDGDWorkersSpecHash(current)
+		require.NoError(t, err)
+		require.NotEqual(t, oldHash, desiredHash)
+		return nil
+	}))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		live := getOnlyClusterDGD(t, t.Context(), env.Client(), namespace)
 		assert.NotContains(c, live.Annotations, consts.KubeAnnotationDynamoOperatorOriginVersion)

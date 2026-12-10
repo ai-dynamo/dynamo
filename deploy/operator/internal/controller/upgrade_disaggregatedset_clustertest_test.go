@@ -85,11 +85,13 @@ func testUpgradeDisaggregatedSetReplay(t *testing.T) {
 		var workloads disaggregatedsetv1.DisaggregatedSetList
 		require.NoError(t, env.Client().List(t.Context(), &workloads, client.InNamespace(namespace)))
 		require.Len(t, workloads.Items, 1)
-		invalid := workloads.Items[0].DeepCopy()
-		invalid.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{
-			MaxSurge: intstr.FromInt(0), MaxUnavailable: intstr.FromInt(0),
-		}
-		require.ErrorContains(t, env.Client().Update(t.Context(), invalid), "vdisaggregatedset.kb.io")
+		err := updateTestObject(t.Context(), env.Client(), &workloads.Items[0], func(invalid *disaggregatedsetv1.DisaggregatedSet) error {
+			invalid.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{
+				MaxSurge: intstr.FromInt(0), MaxUnavailable: intstr.FromInt(0),
+			}
+			return nil
+		})
+		require.ErrorContains(t, err, "vdisaggregatedset.kb.io")
 
 		t.Log("The independent assertion rejects changed DS worker templates without a golden comparison")
 		changed := make([]unstructured.Unstructured, len(after))
