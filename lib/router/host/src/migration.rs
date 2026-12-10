@@ -1246,6 +1246,7 @@ mod tests {
             ErrorType::InvalidArgument,
             ErrorType::Backend(BackendError::InvalidArgument),
             ErrorType::InvalidRequest,
+            ErrorType::UnsupportedMedia,
             ErrorType::NotImplemented,
         ] {
             let worker_error = DynamoError::builder()
@@ -1258,8 +1259,11 @@ mod tests {
             ));
             assert_eq!(
                 err.class(),
-                if error_type == ErrorType::NotImplemented {
-                    ErrorType::NotImplemented
+                if matches!(
+                    error_type,
+                    ErrorType::NotImplemented | ErrorType::UnsupportedMedia
+                ) {
+                    error_type
                 } else {
                     ErrorType::InvalidRequest
                 },

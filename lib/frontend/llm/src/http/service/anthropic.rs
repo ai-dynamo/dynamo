@@ -949,7 +949,11 @@ async fn anthropic_messages(
                             stream_error_body = annotated_chunk
                                 .error
                                 .as_ref()
-                                .map(anthropic_stream_error_body);
+                                .map(|error| {
+                                    anthropic_stream_error_body(
+                                        super::openai::stream_event_error(error),
+                                    )
+                                });
                         }
                         let Some(stream_resp) = annotated_chunk.data else {
                             if annotated_chunk.event.as_deref() == Some("error") {
@@ -1056,7 +1060,9 @@ async fn anthropic_messages(
                     let error_type = if dynamo_error::request_was_cancelled(&error) {
                         dynamo_metrics::request::ErrorType::Cancelled
                     } else {
-                        super::openai::metric_error_type_for_class(error.class())
+                        super::openai::metric_error_type_for_class(
+                            super::openai::stream_event_error(&error).class(),
+                        )
                     };
                     inflight_guard.mark_error(error_type);
                     anthropic_non_streaming_aggregation_error(error)
@@ -1483,7 +1489,7 @@ fn anthropic_non_streaming_aggregation_error(error: DynamoError) -> Response {
     if dynamo_error::request_was_cancelled(&error) {
         return anthropic_sanitized_error_with_details(SanitizedError::Cancelled, error);
     }
-    anthropic_semantic_error(&error)
+    anthropic_semantic_error(super::openai::stream_event_error(&error))
         .unwrap_or_else(|| anthropic_sanitized_error_with_details(SanitizedError::Internal, error))
 }
 
@@ -2142,6 +2148,23 @@ mod tests {
         let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(body.error.error_type, "overloaded_error");
         assert!(!body.error.message.contains("/srv/private"));
+
+        // A handler that raises an overload before returning its generator:
+        // the request plane delivers it as the cause of a `CannotConnect`.
+        use dynamo_runtime::pipeline::network::StreamPrologueError;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+
+        let refusal = DynamoError::builder()
+            .error_type(dynamo_runtime::error::ErrorType::WorkerOverloaded)
+            .message("capacity")
+            .build();
+        let response = anthropic_non_streaming_aggregation_error(pre_stream_failure_error(
+            StreamPrologueError::new("capacity", refusal),
+        ));
+        assert_eq!(
+            response.status(),
+            dynamo_error::http::overload_status_code()
+        );
     }
 
     #[test]

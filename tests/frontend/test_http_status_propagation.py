@@ -4,13 +4,16 @@
 """End-to-end client-error propagation checks for a Python engine.
 
 The tests launch a real worker/frontend pair and prove that typed HTTP and
-SSRF policy failures survive the TCP/etcd request plane as 4xx responses.
+SSRF policy failures survive the TCP/etcd request plane as 4xx responses,
+and that a typed exception gets the same status whether the handler raises it
+when called or on the first advance of its generator.
 The SSRF case also guards the network boundary with a connection canary.
 """
 
 from __future__ import annotations
 
 import os
+import time
 from typing import Generator
 
 import pytest
@@ -31,6 +34,13 @@ PASSTHROUGH_ENDPOINT_PATH = "test.http_status_prop.generate_passthrough"
 EXPECTED_STATUS = 415
 BACKEND_MESSAGE = "unsupported-media-via-wire"
 EXPECTED_MESSAGE = "Unsupported Media Type"
+TYPED_MODEL_NAME = "test-http-status-prop-typed"
+TYPED_ENDPOINT_PATH = "test.http_status_prop.generate_typed"
+# The fixture pins DYN_HTTP_OVERLOAD_STATUS_CODE to its default.
+OVERLOAD_STATUS = 529
+# After a worker overload the router refuses that worker itself for 1 s
+# (`REQUEST_PATH_OVERLOAD_COOLDOWN`); waiting it out sends the next case to the worker.
+OVERLOAD_LEASE_WAIT_S = 1.5
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -64,9 +74,9 @@ class _WorkerProcess(ManagedProcess):
             data = response.json()
         except (ValueError, KeyError):
             return False
-        # Ready only when both models have been registered and advertised
+        # Ready only when all models have been registered and advertised
         listed = {m.get("id") for m in data.get("data", [])}
-        return {MODEL_NAME, PASSTHROUGH_MODEL_NAME} <= listed
+        return {MODEL_NAME, PASSTHROUGH_MODEL_NAME, TYPED_MODEL_NAME} <= listed
 
 
 @pytest.fixture(scope="function")
@@ -81,7 +91,10 @@ def services(
         request,
         frontend_port=frontend_port,
         extra_args=["--discovery-backend", "etcd", "--request-plane", "tcp"],
-        extra_env={"DYN_MM_ALLOW_INTERNAL": "0"},
+        extra_env={
+            "DYN_MM_ALLOW_INTERNAL": "0",
+            "DYN_HTTP_OVERLOAD_STATUS_CODE": str(OVERLOAD_STATUS),
+        },
         terminate_all_matching_process_names=False,
     ):
         with _WorkerProcess(request, frontend_port=frontend_port):
@@ -110,6 +123,47 @@ def test_http_status_propagates_through_wire(services: int) -> None:
         "code": EXPECTED_STATUS,
     }
     assert BACKEND_MESSAGE not in response.text
+
+
+@pytest.mark.timeout(120)
+def test_typed_handler_errors_same_status_at_entry_and_first_advance(
+    services: int,
+) -> None:
+    """Every case runs against the same worker, so a case with no wait before
+    the next one also proves its rejection did not mark the worker down. The
+    entry generic case goes last because an unclassified failure before the
+    stream starts marks the worker down.
+    """
+    # (content, stream, expected status, seconds to wait before the next case)
+    cases = [
+        ("entry invalid", False, 400, 0),
+        ("entry invalid", True, 400, 0),
+        ("advance invalid", False, 400, 0),
+        ("entry overload", False, OVERLOAD_STATUS, OVERLOAD_LEASE_WAIT_S),
+        ("entry overload", True, OVERLOAD_STATUS, OVERLOAD_LEASE_WAIT_S),
+        ("advance overload", False, OVERLOAD_STATUS, OVERLOAD_LEASE_WAIT_S),
+        ("entry status", False, EXPECTED_STATUS, 0),
+        ("advance generic", False, 500, 0),
+        ("entry generic", False, 500, 0),
+    ]
+    mismatches = []
+    for content, stream, expected, wait_after in cases:
+        response = requests.post(
+            f"http://localhost:{services}/v1/chat/completions",
+            json={
+                "model": TYPED_MODEL_NAME,
+                "messages": [{"role": "user", "content": content}],
+                "stream": stream,
+            },
+            timeout=30,
+        )
+        if response.status_code != expected:
+            mismatches.append(
+                f"{content!r} stream={stream}: expected {expected}, "
+                f"got {response.status_code} {response.text}"
+            )
+        time.sleep(wait_after)
+    assert not mismatches, "\n".join(mismatches)
 
 
 @pytest.mark.timeout(120)

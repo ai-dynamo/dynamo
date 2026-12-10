@@ -551,11 +551,23 @@ fn responses_error_code(status_code: StatusCode) -> ResponseErrorCode {
     }
 }
 
+/// The error a stream error event is classified by: the canonical cause behind a
+/// transport or unclassified wrapper, otherwise the outer error itself.
+pub(super) fn stream_event_error(error: &DynamoError) -> &DynamoError {
+    match error.reason().as_str() {
+        "transport.cannot_connect" | "runtime.unclassified" => {
+            find_canonical_error_in_chain(error).unwrap_or(error)
+        }
+        _ => error,
+    }
+}
+
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
     use dynamo_error::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
+    let error = stream_event_error(error);
     if request_was_timed_out(error) {
         ErrorType::ResponseTimeout
     } else if find_queue_rejection_in_chain(error).is_some() || request_was_rejected(error) {
@@ -3170,6 +3182,7 @@ pub(super) fn set_stream_semantic_error<T>(
         .error
         .as_ref()
         .filter(|_| event.event.as_deref() == Some("error"))
+        .map(stream_event_error)
     else {
         return false;
     };
@@ -3237,10 +3250,10 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
     if let Some(event_type) = &event.event
         && event_type == "error"
     {
-        let semantic = event.error.as_ref();
+        let semantic = event.error.as_ref().map(stream_event_error);
 
-        // Classify only this event's error, not its causes. An inner invalid
-        // argument must not override an outer unavailable or internal error.
+        // Read only the outer error here, so an inner invalid argument behind
+        // a wrapper does not turn the response into a 400.
         let invalid_argument = event
             .error
             .as_ref()
@@ -8508,6 +8521,7 @@ mod tests {
 
     #[test]
     fn overload_errors_preserve_the_http_529_contract() {
+        use dynamo_metrics::request::ErrorType as MetricErrorType;
         use dynamo_runtime::error::{DynamoError, ErrorType};
         use dynamo_runtime::pipeline::error::PipelineError;
 
@@ -8565,9 +8579,40 @@ mod tests {
                 dynamo_error::request_was_rejected(err.as_ref()),
                 "{error_type:?}"
             );
+            // The same refusal as a stream error event, as a handler that
+            // raises before returning its generator produces it.
+            let event: Annotated<serde_json::Value> = Annotated {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: None,
+                error: err.downcast_ref::<DynamoError>().cloned(),
+            };
             let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
             assert_eq!(response.0.as_u16(), 529, "{error_type:?}");
             assert_eq!(response.1.error_type, "Overloaded");
+
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0.as_u16(), 529, "{error_type:?}");
+            assert_eq!(
+                extract_error_type_from_response(&response),
+                MetricErrorType::Overload,
+                "{error_type:?}"
+            );
+            assert_eq!(
+                stream_error_type(event.error.as_ref().unwrap()),
+                MetricErrorType::Overload,
+                "{error_type:?}"
+            );
+            // A committed stream records the event through the error signal.
+            let signal = StreamErrorSignal::default();
+            assert!(set_stream_semantic_error(&event, &signal));
+            assert_eq!(
+                signal.error_type(),
+                Some(MetricErrorType::Overload),
+                "{error_type:?}"
+            );
         }
 
         // A rank's refusal as the last failure recorded, as the routing host
