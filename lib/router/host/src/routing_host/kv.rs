@@ -163,7 +163,11 @@ impl RoutingHost {
                         lifecycle.prepare_retry();
                         state.store_request_lifecycle(lifecycle);
                     } else {
-                        lifecycle.abort(Some(owned_abort_error(error.as_ref())));
+                        lifecycle.abort(Some(
+                            dynamo_frontend_protocols::request_state::migration::owned_abort_error(
+                                error.as_ref(),
+                            ),
+                        ));
                     }
                 }
                 return Err(error);
