@@ -2019,6 +2019,134 @@ mod tests {
         assert_eq!(overlap_and_hint(true).await, (Some(1), 1));
     }
 
+    /// An SGLang worker serving a sliding-window model (gpt-oss), fed through
+    /// the ZMQ ingress as it publishes with window events on. Prefix A is
+    /// cached in full attention; then the SWA pool evicts the window KV of
+    /// one block inside A, of all but A's last window, and finally of that
+    /// too. SGLang resumes a prefix only at a block whose whole window is
+    /// cached, so a fork inside A then reuses less or nothing. A worker that does not declare its window group is
+    /// credited every matched attention block, as before; one that does is
+    /// credited exactly what the engine can reuse.
+    #[tokio::test]
+    async fn sliding_window_checkpoints_credit_only_what_the_engine_can_reuse() {
+        use crate::prelude::{BlockHashOptions, compute_block_hash_for_seq};
+        use dynamo_kv_events::zmq_wire::{
+            BlockHashValue, KvCacheSpecKind, RawKvEvent, ZmqEventNormalizer,
+        };
+
+        const BLOCK: u32 = 2;
+        // Window of two blocks, as `ceil(window / block_size)`.
+        const WINDOW_TOKENS: u32 = 4;
+        const WINDOW_GROUP: u32 = 2;
+        // Prefix A: eight blocks. Queries fork from it after 2, 4 and 6
+        // blocks, or continue after all of it.
+        const FORKS: [usize; 4] = [2, 4, 6, 8];
+        let a: Vec<u32> = (100..116).collect();
+        let a_hashes: Vec<u64> = (1..=8).collect();
+        let worker = WorkerWithDpRank::new(5, 0);
+
+        let store = |window_group: bool| RawKvEvent::BlockStored {
+            block_hashes: a_hashes
+                .iter()
+                .copied()
+                .map(BlockHashValue::Unsigned)
+                .collect(),
+            parent_block_hash: None,
+            token_ids: a.clone(),
+            block_size: BLOCK as usize,
+            medium: None,
+            lora_name: None,
+            cache_namespace: None,
+            request_cache_salt: Default::default(),
+            block_mm_infos: None,
+            is_eagle: None,
+            group_idx: window_group.then_some(WINDOW_GROUP),
+            kv_cache_spec_kind: window_group.then_some(KvCacheSpecKind::SlidingWindow),
+            kv_cache_spec_sliding_window: window_group.then_some(WINDOW_TOKENS),
+            locality: None,
+            ownership: None,
+            session_id: None,
+        };
+        let evict_windows = |hashes: &[u64]| RawKvEvent::BlockRemoved {
+            block_hashes: hashes
+                .iter()
+                .copied()
+                .map(BlockHashValue::Unsigned)
+                .collect(),
+            medium: None,
+            group_idx: Some(WINDOW_GROUP),
+            kv_cache_spec_kind: Some(KvCacheSpecKind::SlidingWindow),
+            kv_cache_spec_sliding_window: None,
+            locality: None,
+            ownership: None,
+        };
+        // The engine's events in each stage: A stored in both groups; the
+        // window of block 3 evicted; those of the other blocks up to 6; then
+        // those of blocks 7 and 8.
+        let stages = [
+            vec![store(false), store(true)],
+            vec![evict_windows(&[3])],
+            vec![evict_windows(&[1, 2, 4, 5, 6])],
+            vec![evict_windows(&a_hashes[6..])],
+        ];
+
+        async fn credited(
+            indexer: &Indexer,
+            prefix: &[u32],
+            forks: &[usize],
+            worker: WorkerWithDpRank,
+        ) -> Vec<u32> {
+            let mut credited = Vec::new();
+            for &blocks in forks {
+                let mut tokens = prefix[..blocks * BLOCK as usize].to_vec();
+                tokens.extend(900..904);
+                let sequence =
+                    compute_block_hash_for_seq(&tokens, BLOCK, BlockHashOptions::default());
+                let scores = indexer.find_matches(sequence).await.unwrap();
+                credited.push(scores.scores.get(&worker).copied().unwrap_or(0));
+            }
+            credited
+        }
+
+        // Blocks the engine reuses for each fork, after each stage. Without
+        // block 3's window the fork after block 4 resumes at block 2.
+        let reused = [[2, 4, 6, 8], [2, 2, 6, 8], [0, 0, 0, 8], [0, 0, 0, 0]];
+        for opt_in in [false, true] {
+            let indexer = create_indexer(BLOCK, 1);
+            let mut normalizer = ZmqEventNormalizer::new(BLOCK);
+            if opt_in {
+                normalizer = normalizer.with_recurrent_groups(Some(vec![WINDOW_GROUP]));
+                // As the router does from the worker's advertised layout.
+                indexer.declare_recurrent_layout(worker);
+            }
+            let mut event_id = 0;
+            for (stage, events) in stages.iter().enumerate() {
+                for raw in events.iter().cloned() {
+                    // Without the opt-in the window group's events are
+                    // filtered at ingress.
+                    let Ok(raw) = normalizer.preprocess_with_reason(raw, worker) else {
+                        continue;
+                    };
+                    event_id += 1;
+                    if let Some(event) = normalizer.normalize_preprocessed(raw, event_id, worker) {
+                        indexer
+                            .apply_event_routed(event.into_router_event().expect("router event"))
+                            .await
+                            .unwrap();
+                    }
+                }
+                flush(&indexer).await;
+                let credit = credited(&indexer, &a, &FORKS, worker).await;
+                if opt_in {
+                    assert_eq!(credit, reused[stage], "stage {stage}: credit is exact");
+                } else {
+                    // Every matched attention block, whatever the windows.
+                    assert_eq!(credit, FORKS.map(|blocks| blocks as u32), "stage {stage}");
+                }
+            }
+        }
+    }
+
     /// Dump every tier's events from a populated indexer, replay through a
     /// fresh indexer with `apply_event_routed`, and assert the tiered query
     /// result is identical. This is the peer-recovery round trip: it would
