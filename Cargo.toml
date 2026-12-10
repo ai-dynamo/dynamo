@@ -159,7 +159,7 @@ dynamo-parsers = { version = "=12.0.2" }
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.10.17" }
+dynamo-parsers-v2 = { version = "=0.10.23" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
 dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }
@@ -318,3 +318,8 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+# TODO(hy4): drop this patch and pin the released dynamo-parsers-v2 once
+# ai-dynamo/frontend-crates#554 merges and publishes.
+[patch.crates-io]
+dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "29af04fc8b5496dd813c5ede4d0e75aa8d407a8d" }

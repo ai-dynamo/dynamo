@@ -184,3 +184,8 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 inherits = "release"
 debug = true
 strip = false
+
+# TODO(hy4): drop this patch and pin the released dynamo-parsers-v2 once
+# ai-dynamo/frontend-crates#554 merges and publishes.
+[patch.crates-io]
+dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "29af04fc8b5496dd813c5ede4d0e75aa8d407a8d" }
