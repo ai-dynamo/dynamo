@@ -157,6 +157,57 @@ The GPU world must be set up as follows, or recovery cannot work:
   not followed: give each rank's final URL (a rank behind an http-to-https
   redirect never forms).
 
+## Front ends
+
+vLLM has two OpenAI front ends. The controller is written for both. It has
+run on GPUs only with the Python front end (vLLM 0.34.0, 4 × H100), never
+with the Rust one. For the Rust one, the automated tests use a fake front
+end that follows vllm#69913 at fbaf15596d, and a separate manual CPU run
+drove the controller against #69913's real Rust front end, with mock
+engines behind it.
+
+- **Python** (`vllm serve`, the default).
+- **Rust** (`VLLM_USE_RUST_FRONTEND=1 vllm serve`). It serves the
+  fault-tolerance routes only with vllm#69913, which no vLLM release
+  contains yet; vLLM 0.34.0 refuses `--enable-fault-tolerance` with it.
+  With #69913, start every rank as
+
+  ```bash
+  VLLM_USE_RUST_FRONTEND=1 vllm serve <model> --enable-fault-tolerance \
+    --data-parallel-rank R --api-server-count 1 ...
+  ```
+
+  with the rank's other data-parallel flags in place of `...` (and
+  `--grpc-port P` for Dynamo's sidecar). `vllm-rs serve` refuses fault
+  tolerance, because its managed engine runs without external load
+  balancing; so does any launch without one front end per engine, such as
+  `--data-parallel-hybrid-lb`.
+
+What the controller sees from each:
+
+| | Python, vLLM 0.34.0 | Rust, vllm#69913 |
+|---|---|---|
+| Routes and bodies | FT status and apply, `/v1/models`, `/v1/completions` | The same |
+| After `202 Accepted` | Marks the order `recovering` a moment later, in a background task | Has already marked it |
+| A malformed order | 400, `{"error": {"message": ..., "type": "Bad Request", ...}}` | 400, the same with `"type": "BadRequestError"`; also refuses a non-boolean `abort` |
+| Fault tolerance off | 404 on the FT routes | 404 |
+| Elastic-EP gate | 503 `{"error": ...}` on every route but `/health` and `/is_scaling_elastic_ep` while a resize runs or once the rank is retired | None: the resize routes answer 501 |
+| `/health` while faulted | 200 | 200 |
+| Inference while faulted | 503 | 503 |
+
+With vLLM's default middleware the Python front end serves no other request
+before that mark (inferred). Any `BaseHTTPMiddleware` can let a status poll
+in first (inferred): a function or a `BaseHTTPMiddleware` class passed to
+`--middleware`, `VLLM_DEBUG_LOG_API_SERVER_RESPONSE=1`, or
+`VLLM_ENABLE_COHERE_API=1` with the `cohere` SDK installed. The controller
+judges a round from status polls only, and a survivor that shows no sign of
+the order yet may still start it, so the controller keeps waiting (step 7
+of How it works); such a poll is safe. Any 4xx answer to an order is a
+refusal, whatever its body: that survivor's order has ended without
+success. A rank without fault tolerance answers every status poll with 404,
+which the controller treats as no answer, so it waits in forming. It never
+reads `/health`.
+
 ## Round rules (vLLM 0.34.0)
 
 - One round is the same instruction and the same `request_id` sent to every
@@ -369,14 +420,26 @@ cargo test -p dynamo-ft-controller
 
 Unit tests cover the decision core, the wire types, the state files, the
 escalation command and the arguments. Integration tests (`tests/`) run the
-controller over real HTTP against a fake vLLM front end per rank (axum). The
-fake follows vLLM 0.34.0: the status machine, the check-in rule (scaled down
-from 10 s), failures before the vote that leave survivors `unhealthy`, status
-pushes that replace the front end's entry, the rejection of a second order
-in flight, store rebuilds, idle engines, lost orders, orders taken up late
-(after the 202 answer), lost contact, and the 503 answers of vLLM's
-elastic-EP resize gate. It records every controller mistake it can see,
-including an order that removes a rank whose front end never reported
-`dead`, and an order sent while an earlier one may still start.
-`tests/binary.rs` runs the binary itself. Timeouts
-are scaled down to milliseconds, so the whole suite runs in a few seconds.
+controller over real HTTP against one fake front end per rank (axum). The
+engine side follows vLLM 0.34.0: the status machine, the check-in rule
+(scaled down from 10 s), failures before the vote that leave survivors
+`unhealthy`, status pushes that replace the front end's entry, the
+rejection of a second order in flight, store rebuilds, idle engines and lost
+contact. The front end plays either the Python one of vLLM 0.34.0 or the
+Rust one of vllm#69913 (see Front ends). Lost orders, orders taken up late
+(after the 202 answer) and the 503 answers of the elastic-EP resize gate
+are Python only. The scale_down, retry, store-host and unreachable-rank
+tests also run in Rust mode. On those paths the Rust mode answers exactly
+as the Python mode does by default, so these runs show the controller
+works with both; they cannot tell the two apart. What does differ is
+tested on its own: the 400 bodies and the orders each front end accepts,
+the 404 without fault tolerance, and a status poll between the Python
+front end's 202 and its mark. The Rust mode, and the #69913 bodies in the
+`protocol.rs` and `engine.rs` unit tests, are a copy of #69913 at
+fbaf15596d made by hand. Nothing compares them with upstream, so they must
+be re-checked whenever #69913 changes (the spans to re-read are listed at
+`FrontEnd` in `tests/common/mod.rs`). The fake records every controller
+mistake it can see, including an order that removes a rank whose front end
+never reported `dead`, and an order sent while an earlier one may still
+start. `tests/binary.rs` runs the binary itself. Timeouts are scaled down
+to milliseconds, so the whole suite runs in a few seconds.

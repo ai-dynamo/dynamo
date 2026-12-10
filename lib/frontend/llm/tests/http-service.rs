@@ -3870,6 +3870,62 @@ async fn post_images_generation(port: u16) -> reqwest::Response {
         .unwrap()
 }
 
+struct LargeImageEngine;
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateImageRequest>, ManyOut<Annotated<NvImagesResponse>>, Error>
+    for LargeImageEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateImageRequest>,
+    ) -> Result<ManyOut<Annotated<NvImagesResponse>>, Error> {
+        let (_, context) = request.transfer(());
+        let response = large_image_response();
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::iter([Annotated::from_data(response)])),
+            context.context(),
+        ))
+    }
+}
+
+fn large_image_response() -> NvImagesResponse {
+    use dynamo_frontend_protocols::openai::images::ImageData;
+
+    let mut response = NvImagesResponse::empty();
+    response.created = 1;
+    response.data.push(ImageData {
+        b64_json: Some("aZ09".repeat(32 * 1024)),
+        revised_prompt: None,
+        url: None,
+    });
+    response
+}
+
+#[tokio::test]
+async fn test_images_large_response_preserves_content_length_and_json() {
+    let (port, cancel, task) = start_images_service(Arc::new(LargeImageEngine)).await;
+    timeout(std::time::Duration::from_secs(5), async {
+        let response = post_images_generation(port).await;
+        let expected = serde_json::to_vec(&large_image_response()).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.headers()["content-length"],
+            expected.len().to_string()
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Images engine that must not receive a request. The frontend rejects the
 /// request before dispatch. A call to `generate` is a test failure.
 struct UncalledImagesEngine {}
