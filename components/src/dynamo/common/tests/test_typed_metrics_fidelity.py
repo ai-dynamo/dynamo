@@ -24,13 +24,10 @@ from dynamo.common.utils.prometheus import (
     register_engine_metrics_callback,
 )
 
-pytestmark = [
-    pytest.mark.pre_merge,
-    pytest.mark.gpu_0,
-    pytest.mark.unit,
-]
 
-
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
 def test_filtering_is_family_level_in_the_typed_contract():
     """The two contracts filter on different things, and this pins which.
 
@@ -78,6 +75,9 @@ def test_filtering_is_family_level_in_the_typed_contract():
     } <= sample_names
 
 
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
 def test_registered_callback_carries_auto_labels_into_typed_samples():
     """The registered callback must hand its computed labels to the typed path.
 
@@ -137,11 +137,17 @@ def test_registered_callback_carries_auto_labels_into_typed_samples():
                 ), f"{sample_name} lost label {key}={value}: {got}"
 
 
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
 def test_extra_metric_prefixes_unset_returns_empty(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(EXTRA_METRIC_PREFIXES_ENV_VAR, raising=False)
     assert get_extra_metric_prefixes() == []
 
 
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
 def test_extra_metric_prefixes_pass_expfmt_filter(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(EXTRA_METRIC_PREFIXES_ENV_VAR, "myconnector_")
 
@@ -161,77 +167,45 @@ def test_extra_metric_prefixes_pass_expfmt_filter(monkeypatch: pytest.MonkeyPatc
     assert "unrelated_total" not in output
 
 
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
 @pytest.mark.parametrize(
-    ("prefix_filters", "exclude_prefixes", "expected_present", "expected_absent"),
+    ("prefixes", "excludes", "present", "absent"),
     [
-        pytest.param(
-            None,
-            None,
-            [
-                "python_gc_objects_total",
-                "trtllm_latency_seconds",
-                "sglang:requests_total",
-            ],
-            [],
-            id="no_filtering",
-        ),
-        pytest.param(
+        (None, None, ["python_gc_total", "trtllm_lat_count", "sglang:req_total"], []),
+        (
             ["trtllm_"],
             None,
-            ["# HELP trtllm_latency_seconds", "trtllm_latency_seconds_count"],
-            [
-                "python_gc_objects_total",
-                "sglang:requests_total",
-                "trtllm_trtllm_latency_seconds",
-            ],
-            id="prefix_filter_trtllm",
+            ["# HELP trtllm_lat", "trtllm_lat_count"],
+            ["python_gc_total", "sglang:req_total", "trtllm_trtllm_lat"],
         ),
-        pytest.param(
+        (
             ["sglang:"],
             ["python_"],
-            ["# HELP sglang:requests_total", "sglang:requests_total"],
-            ["python_gc_objects_total", "trtllm_latency_seconds"],
-            id="prefix_filter_sglang",
+            ["# HELP sglang:req_total", "sglang:req_total"],
+            ["python_gc_total", "trtllm_lat_count"],
         ),
-        pytest.param(
-            None,
-            ["python_", "trtllm_", "sglang:"],
-            [],
-            [
-                "python_gc_objects_total",
-                "trtllm_latency_seconds",
-                "sglang:requests_total",
-            ],
-            id="empty_result",
-        ),
+        (None, ["python_", "trtllm_", "sglang:"], [], ["python_gc_total"]),
     ],
 )
-def test_get_prometheus_expfmt_filtering(
-    prefix_filters, exclude_prefixes, expected_present, expected_absent
-):
+def test_get_prometheus_expfmt_filtering(prefixes, excludes, present, absent):
     registry = CollectorRegistry()
-    Counter("python_gc_objects", "GC objects", registry=registry).inc()
-    Histogram(
-        "trtllm_latency_seconds", "Latency", buckets=[0.1], registry=registry
-    ).observe(0.05)
-    Counter("sglang:requests", "SGLang requests", registry=registry).inc(2)
+    Counter("python_gc", "GC", registry=registry).inc()
+    Histogram("trtllm_lat", "Lat", buckets=[0.1], registry=registry).observe(0.05)
+    Counter("sglang:req", "Req", registry=registry).inc(2)
 
-    result = get_prometheus_expfmt(
-        registry,
-        metric_prefix_filters=prefix_filters,
-        exclude_prefixes=exclude_prefixes,
+    out = get_prometheus_expfmt(
+        registry, metric_prefix_filters=prefixes, exclude_prefixes=excludes
     )
-
-    for token in expected_present:
-        assert token in result
-    for token in expected_absent:
-        assert token not in result
-    if expected_present:
-        assert result.endswith("\n")
-    else:
-        assert result == ""
+    assert all(token in out for token in present)
+    assert all(token not in out for token in absent)
+    assert out.endswith("\n") if present else out == ""
 
 
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
 def test_get_prometheus_expfmt_error_handling():
     class BrokenRegistry:
         def collect(self):

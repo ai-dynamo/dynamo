@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -105,6 +106,11 @@ def test_piecewise_cli_compat_preserves_native_legacy_flag():
 
 # Get path relative to this test file
 REPO_ROOT = Path(__file__).resolve().parents[5]
+TEST_DIR = REPO_ROOT / "tests"
+# Now construct the full path to the shared test fixture
+JINJA_TEMPLATE_PATH = str(
+    REPO_ROOT / "tests" / "serve" / "fixtures" / "custom_template.jinja"
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -1721,33 +1727,49 @@ async def test_update_weight_version_uses_tokenizer_manager_control_api():
 
 
 @pytest.mark.asyncio
-async def test_custom_jinja_template_validation_and_env_expansion(
-    monkeypatch, mock_sglang_cli, tmp_path
-):
-    monkeypatch.setattr(
-        "dynamo.sglang.args.ServerArgs.from_cli_args",
-        lambda _: _dcp_server_args_stub(),
-    )
-    template = tmp_path / "custom_template.jinja"
-    template.write_text("{{ messages }}")
-    monkeypatch.setenv("JINJA_DIR", str(tmp_path))
-
+async def test_custom_jinja_template_invalid_path(mock_sglang_cli):
+    """Test that invalid file path raises FileNotFoundError."""
+    invalid_path = "/nonexistent/path/to/template.jinja"
     mock_sglang_cli(
-        model=str(tmp_path),
-        custom_jinja_template="$JINJA_DIR/custom_template.jinja",
+        "--model", "Qwen/Qwen3-0.6B", "--custom-jinja-template", invalid_path
     )
-    config = await parse_args(sys.argv[1:])
-    assert config.dynamo_args.custom_jinja_template == str(template)
 
-    mock_sglang_cli(
-        model=str(tmp_path),
-        custom_jinja_template=str(tmp_path / "missing.jinja"),
-    )
     with pytest.raises(
         FileNotFoundError,
-        match="Custom Jinja template file not found",
+        match=re.escape(f"Custom Jinja template file not found: {invalid_path}"),
     ):
         await parse_args(sys.argv[1:])
+
+
+@pytest.mark.asyncio
+async def test_custom_jinja_template_valid_path(mock_sglang_cli):
+    """Test that valid absolute path is stored correctly."""
+    mock_sglang_cli(model="Qwen/Qwen3-0.6B", custom_jinja_template=JINJA_TEMPLATE_PATH)
+
+    config = await parse_args(sys.argv[1:])
+
+    assert config.dynamo_args.custom_jinja_template == JINJA_TEMPLATE_PATH, (
+        f"Expected custom_jinja_template value to be {JINJA_TEMPLATE_PATH}, "
+        f"got {config.dynamo_args.custom_jinja_template}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_custom_jinja_template_env_var_expansion(monkeypatch, mock_sglang_cli):
+    """Test that environment variables in paths are expanded by Python code."""
+    jinja_dir = str(TEST_DIR / "serve" / "fixtures")
+    monkeypatch.setenv("JINJA_DIR", jinja_dir)
+
+    cli_path = "$JINJA_DIR/custom_template.jinja"
+    mock_sglang_cli(model="Qwen/Qwen3-0.6B", custom_jinja_template=cli_path)
+
+    config = await parse_args(sys.argv[1:])
+
+    assert "$JINJA_DIR" not in config.dynamo_args.custom_jinja_template
+    assert config.dynamo_args.custom_jinja_template == JINJA_TEMPLATE_PATH, (
+        f"Expected custom_jinja_template value to be {JINJA_TEMPLATE_PATH}, "
+        f"got {config.dynamo_args.custom_jinja_template}"
+    )
 
 
 @pytest.mark.asyncio

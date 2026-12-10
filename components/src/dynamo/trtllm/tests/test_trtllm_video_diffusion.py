@@ -12,7 +12,9 @@ These tests do NOT require visual_gen, torch, or GPU - they test logic only.
 import asyncio
 import threading
 import time
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -56,7 +58,7 @@ class TestModality:
 
 
 # =============================================================================
-# Part 2: VideoGenerationHandler Helper Tests
+# Part 3: VideoGenerationHandler Helper Tests
 # =============================================================================
 
 
@@ -73,7 +75,18 @@ class MockDiffusionConfig:
     max_height: int = 4096
 
 
-class TestVideoHandlerParseSize:
+@dataclass
+class MockVideoRequest:
+    """Mock video request for testing _compute_num_frames."""
+
+    prompt: str = "test prompt"
+    model: str = "test-model"
+    num_frames: Optional[int] = None
+    seconds: Optional[int] = None
+    fps: Optional[int] = None
+
+
+class TestVideHandlerParseSize:
     """Tests for VideoGenerationHandler._parse_size method.
 
     We test the method logic by creating a minimal mock handler.
@@ -90,53 +103,71 @@ class TestVideoHandlerParseSize:
         self.handler = object.__new__(VideoGenerationHandler)
         self.handler.config = MockDiffusionConfig()
 
-    @pytest.mark.parametrize(
-        ("size_str", "expected"),
-        [
-            ("832x480", (832, 480)),
-            ("1920x1080", (1920, 1080)),
-            ("640x360", (640, 360)),
-            ("1x1", (1, 1)),
-            ("4096x4096", (4096, 4096)),
-            (None, (832, 480)),
-            ("", (832, 480)),
-            ("832480", (832, 480)),
-            ("832", (832, 480)),
-            ("widthxheight", (832, 480)),
-            ("832x", (832, 480)),
-        ],
-    )
-    def test_parse_size_returns_dimensions_or_defaults(self, size_str, expected):
-        assert self.handler._parse_size(size_str) == expected
+    def test_parse_size_valid(self):
+        """Test valid 'WxH' string parsing."""
+        width, height = self.handler._parse_size("832x480")
+        assert width == 832
+        assert height == 480
 
-    @pytest.mark.parametrize(
-        ("size_str", "expected_substrings"),
-        [
-            (
-                "5000x480",
-                [
-                    "width 5000 exceeds max_width 4096",
-                    "safety check to prevent out-of-memory",
-                ],
-            ),
-            ("832x5000", ["height 5000 exceeds max_height 4096"]),
-            (
-                "10000x10000",
-                [
-                    "width 10000 exceeds max_width 4096",
-                    "height 10000 exceeds max_height 4096",
-                ],
-            ),
-        ],
-    )
-    def test_parse_size_exceeds_max_dimensions_raises(
-        self, size_str, expected_substrings
-    ):
+    def test_parse_size_different_dimensions(self):
+        """Test parsing various dimension strings."""
+        assert self.handler._parse_size("1920x1080") == (1920, 1080)
+        assert self.handler._parse_size("640x360") == (640, 360)
+        assert self.handler._parse_size("1x1") == (1, 1)
+
+    def test_parse_size_none(self):
+        """Test None returns defaults."""
+        width, height = self.handler._parse_size(None)
+        assert width == MockDiffusionConfig.default_width
+        assert height == MockDiffusionConfig.default_height
+
+    def test_parse_size_empty_string(self):
+        """Test empty string returns defaults."""
+        width, height = self.handler._parse_size("")
+        assert width == MockDiffusionConfig.default_width
+        assert height == MockDiffusionConfig.default_height
+
+    def test_parse_size_invalid_format(self):
+        """Test invalid format returns defaults with warning."""
+        # No 'x' separator
+        assert self.handler._parse_size("832480") == (832, 480)
+
+        # Only one number
+        assert self.handler._parse_size("832") == (832, 480)
+
+        # Non-numeric
+        assert self.handler._parse_size("widthxheight") == (832, 480)
+
+        # Trailing 'x'
+        assert self.handler._parse_size("832x") == (832, 480)
+
+    def test_parse_size_exceeds_max_width(self):
+        """Test that width exceeding max_width raises ValueError."""
         with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size(size_str)
+            self.handler._parse_size("5000x480")
+        assert "width 5000 exceeds max_width 4096" in str(exc_info.value)
+        assert "safety check to prevent out-of-memory" in str(exc_info.value)
+
+    def test_parse_size_exceeds_max_height(self):
+        """Test that height exceeding max_height raises ValueError."""
+        with pytest.raises(ValueError) as exc_info:
+            self.handler._parse_size("832x5000")
+        assert "height 5000 exceeds max_height 4096" in str(exc_info.value)
+
+    def test_parse_size_exceeds_both_dimensions(self):
+        """Test that both dimensions exceeding raises ValueError with both errors."""
+        with pytest.raises(ValueError) as exc_info:
+            self.handler._parse_size("10000x10000")
         error_msg = str(exc_info.value)
-        for substring in expected_substrings:
-            assert substring in error_msg
+        assert "width 10000 exceeds max_width 4096" in error_msg
+        assert "height 10000 exceeds max_height 4096" in error_msg
+
+    def test_parse_size_at_max_boundary(self):
+        """Test that dimensions exactly at max are allowed."""
+        # Should not raise - exactly at limit
+        width, height = self.handler._parse_size("4096x4096")
+        assert width == 4096
+        assert height == 4096
 
 
 class TestVideoHandlerComputeNumFrames:
@@ -151,22 +182,43 @@ class TestVideoHandlerComputeNumFrames:
         self.handler = object.__new__(VideoGenerationHandler)
         self.handler.config = MockDiffusionConfig()
 
-    @pytest.mark.parametrize(
-        ("seconds", "num_frames", "fps", "expected"),
-        [
-            pytest.param(10, 100, 30, 100, id="explicit_num_frames"),
-            pytest.param(4, None, 24, 96, id="seconds_times_fps"),
-            pytest.param(5, None, None, 120, id="only_seconds"),
-            pytest.param(None, None, 30, 120, id="only_fps"),
-            pytest.param(
-                None, None, None, MockDiffusionConfig.default_num_frames, id="defaults"
-            ),
-        ],
-    )
-    def test_compute_num_frames(self, seconds, num_frames, fps, expected):
-        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=seconds)
-        nvext = VideoNvExt(num_frames=num_frames, fps=fps)
-        assert self.handler._compute_num_frames(req, nvext) == expected
+    def test_compute_num_frames_explicit(self):
+        """Test that explicit num_frames takes priority."""
+        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=10)
+        nvext = VideoNvExt(
+            num_frames=100,
+            fps=30,  # Should be ignored
+        )
+        assert self.handler._compute_num_frames(req, nvext) == 100
+
+    def test_compute_num_frames_from_seconds_fps(self):
+        """Test computation from seconds * fps."""
+        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=4)
+        nvext = VideoNvExt(fps=24)
+        assert self.handler._compute_num_frames(req, nvext) == 96  # 4 * 24
+
+    def test_compute_num_frames_only_seconds(self):
+        """Test seconds with default fps (24)."""
+        req = NvCreateVideoRequest(prompt="test", model="test-model", seconds=5)
+        nvext = VideoNvExt()
+        # seconds=5, default fps=24 -> 5 * 24 = 120
+        assert self.handler._compute_num_frames(req, nvext) == 120
+
+    def test_compute_num_frames_only_fps(self):
+        """Test fps with default seconds (4)."""
+        req = NvCreateVideoRequest(prompt="test", model="test-model")
+        nvext = VideoNvExt(fps=30)
+        # default seconds=4, fps=30 -> 4 * 30 = 120
+        assert self.handler._compute_num_frames(req, nvext) == 120
+
+    def test_compute_num_frames_defaults(self):
+        """Test all None uses config default."""
+        req = NvCreateVideoRequest(prompt="test", model="test-model")
+        nvext = VideoNvExt()
+        assert (
+            self.handler._compute_num_frames(req, nvext)
+            == MockDiffusionConfig.default_num_frames
+        )
 
 
 # =============================================================================
@@ -378,15 +430,12 @@ class TestVideoHandlerConcurrency:
 
             requests = [self._make_request() for _ in range(3)]
 
-            with (
-                patch(
-                    "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                    return_value=b"fake_mp4_bytes",
-                ),
-                patch(
-                    "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                    return_value="http://fake/video.mp4",
-                ),
+            with patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"fake_mp4_bytes",
+            ), patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+                return_value="http://fake/video.mp4",
             ):
                 await asyncio.gather(
                     *(self._drain_generator(handler, req) for req in requests)
@@ -453,16 +502,13 @@ class TestVideoHandlerResponseFormats:
             "response_format": "url",
         }
 
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                return_value=b"fake_mp4",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                return_value="https://cdn.example.com/media/videos/test.mp4",
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+            return_value=b"fake_mp4",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+            return_value="https://cdn.example.com/media/videos/test.mp4",
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -520,16 +566,13 @@ class TestVideoHandlerResponseFormats:
             # No response_format specified
         }
 
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                return_value=b"fake_mp4",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                return_value="https://cdn.example.com/media/videos/test.mp4",
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+            return_value=b"fake_mp4",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+            return_value="https://cdn.example.com/media/videos/test.mp4",
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -628,15 +671,12 @@ class TestVideoHandlerOutputFormat:
     async def test_default_output_format_is_mp4(self):
         """Omitting output_format defaults to mp4."""
         handler = self._make_handler()
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                return_value=b"bytes",
-            ) as mock_enc,
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                return_value="http://x/v.mp4",
-            ),
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+            return_value=b"bytes",
+        ) as mock_enc, patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+            return_value="http://x/v.mp4",
         ):
             results = await self._run(handler, {"prompt": "p", "model": "m"})
 
@@ -649,15 +689,12 @@ class TestVideoHandlerOutputFormat:
     async def test_url_response_has_output_format_in_video_data(self):
         """URL-mode response includes output_format='mp4' in VideoData."""
         handler = self._make_handler()
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                return_value=b"bytes",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                return_value="http://x/v.mp4",
-            ),
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+            return_value=b"bytes",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+            return_value="http://x/v.mp4",
         ):
             results = await self._run(
                 handler, {"prompt": "p", "model": "m", "response_format": "url"}
@@ -683,15 +720,12 @@ class TestVideoHandlerOutputFormat:
     async def test_encode_called_with_output_format_kwarg(self):
         """encode_to_video_bytes is always called with output_format='mp4'."""
         handler = self._make_handler()
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
-                return_value=b"bytes",
-            ) as mock_enc,
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
-                return_value="http://x/v.mp4",
-            ),
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+            return_value=b"bytes",
+        ) as mock_enc, patch(
+            "dynamo.trtllm.request_handlers.diffusion.video_handler.upload_to_fs",
+            return_value="http://x/v.mp4",
         ):
             await self._run(handler, {"prompt": "p", "model": "m"})
 

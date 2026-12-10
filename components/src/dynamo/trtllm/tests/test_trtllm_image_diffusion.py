@@ -81,53 +81,71 @@ class TestImageHandlerParseSize:
         self.handler = object.__new__(ImageGenerationHandler)
         self.handler.config = MockDiffusionConfig()
 
-    @pytest.mark.parametrize(
-        ("size_str", "expected"),
-        [
-            ("832x480", (832, 480)),
-            ("1920x1080", (1920, 1080)),
-            ("640x360", (640, 360)),
-            ("1x1", (1, 1)),
-            ("4096x4096", (4096, 4096)),
-            (None, (832, 480)),
-            ("", (832, 480)),
-            ("832480", (832, 480)),
-            ("832", (832, 480)),
-            ("widthxheight", (832, 480)),
-            ("832x", (832, 480)),
-        ],
-    )
-    def test_parse_size_returns_dimensions_or_defaults(self, size_str, expected):
-        assert self.handler._parse_size(size_str) == expected
+    def test_parse_size_valid(self):
+        """Test valid 'WxH' string parsing."""
+        width, height = self.handler._parse_size("832x480")
+        assert width == 832
+        assert height == 480
 
-    @pytest.mark.parametrize(
-        ("size_str", "expected_substrings"),
-        [
-            (
-                "5000x480",
-                [
-                    "width 5000 must be in [1, 4096]",
-                    "safety check to prevent out-of-memory",
-                ],
-            ),
-            ("832x5000", ["height 5000 must be in [1, 4096]"]),
-            (
-                "10000x10000",
-                [
-                    "width 10000 must be in [1, 4096]",
-                    "height 10000 must be in [1, 4096]",
-                ],
-            ),
-        ],
-    )
-    def test_parse_size_exceeds_max_dimensions_raises(
-        self, size_str, expected_substrings
-    ):
+    def test_parse_size_different_dimensions(self):
+        """Test parsing various dimension strings."""
+        assert self.handler._parse_size("1920x1080") == (1920, 1080)
+        assert self.handler._parse_size("640x360") == (640, 360)
+        assert self.handler._parse_size("1x1") == (1, 1)
+
+    def test_parse_size_none(self):
+        """Test None returns defaults."""
+        width, height = self.handler._parse_size(None)
+        assert width == MockDiffusionConfig.default_width
+        assert height == MockDiffusionConfig.default_height
+
+    def test_parse_size_empty_string(self):
+        """Test empty string returns defaults."""
+        width, height = self.handler._parse_size("")
+        assert width == MockDiffusionConfig.default_width
+        assert height == MockDiffusionConfig.default_height
+
+    def test_parse_size_invalid_format(self):
+        """Test invalid format returns defaults with warning."""
+        # No 'x' separator
+        assert self.handler._parse_size("832480") == (832, 480)
+
+        # Only one number
+        assert self.handler._parse_size("832") == (832, 480)
+
+        # Non-numeric
+        assert self.handler._parse_size("widthxheight") == (832, 480)
+
+        # Trailing 'x'
+        assert self.handler._parse_size("832x") == (832, 480)
+
+    def test_parse_size_exceeds_max_width(self):
+        """Test that width exceeding max_width raises ValueError."""
         with pytest.raises(ValueError) as exc_info:
-            self.handler._parse_size(size_str)
+            self.handler._parse_size("5000x480")
+        assert "width 5000 must be in [1, 4096]" in str(exc_info.value)
+        assert "safety check to prevent out-of-memory" in str(exc_info.value)
+
+    def test_parse_size_exceeds_max_height(self):
+        """Test that height exceeding max_height raises ValueError."""
+        with pytest.raises(ValueError) as exc_info:
+            self.handler._parse_size("832x5000")
+        assert "height 5000 must be in [1, 4096]" in str(exc_info.value)
+
+    def test_parse_size_exceeds_both_dimensions(self):
+        """Test that both dimensions exceeding raises ValueError with both errors."""
+        with pytest.raises(ValueError) as exc_info:
+            self.handler._parse_size("10000x10000")
         error_msg = str(exc_info.value)
-        for substring in expected_substrings:
-            assert substring in error_msg
+        assert "width 10000 must be in [1, 4096]" in error_msg
+        assert "height 10000 must be in [1, 4096]" in error_msg
+
+    def test_parse_size_at_max_boundary(self):
+        """Test that dimensions exactly at max are allowed."""
+        # Should not raise - exactly at limit
+        width, height = self.handler._parse_size("4096x4096")
+        assert width == 4096
+        assert height == 4096
 
 
 # =============================================================================
@@ -294,15 +312,12 @@ class TestVideoHandlerConcurrency:
 
             requests = [self._make_request() for _ in range(3)]
 
-            with (
-                patch(
-                    "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                    return_value=b"fake_image_bytes",
-                ),
-                patch(
-                    "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                    return_value="http://fake/image.png",
-                ),
+            with patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+                return_value=b"fake_image_bytes",
+            ), patch(
+                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+                return_value="http://fake/image.png",
             ):
                 await asyncio.gather(
                     *(self._drain_generator(handler, req) for req in requests)
@@ -383,16 +398,13 @@ class TestImageHandlerResponseFormats:
             "response_format": "url",
         }
 
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                return_value=b"fake_image_bytes",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                return_value="https://cdn.example.com/media/images/test.png",
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+            return_value=b"fake_image_bytes",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+            return_value="https://cdn.example.com/media/images/test.png",
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -448,16 +460,13 @@ class TestImageHandlerResponseFormats:
             # No response_format specified
         }
 
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                return_value=b"fake_image_bytes",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                return_value="https://cdn.example.com/media/images/test.png",
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+            return_value=b"fake_image_bytes",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+            return_value="https://cdn.example.com/media/images/test.png",
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -509,16 +518,13 @@ class TestImageHandlerResponseFormats:
             "https://cdn.example.com/media/images/test_0.png",
             "https://cdn.example.com/media/images/test_1.png",
         ]
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                return_value=b"fake_image_bytes",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                side_effect=upload_urls,
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+            return_value=b"fake_image_bytes",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+            side_effect=upload_urls,
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -601,16 +607,13 @@ class TestImageHandlerResponseFormats:
             "response_format": "url",
         }
 
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                return_value=b"fake_image_bytes",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                return_value="https://cdn.example.com/media/images/test_0.png",
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+            return_value=b"fake_image_bytes",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+            return_value="https://cdn.example.com/media/images/test_0.png",
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)
@@ -669,16 +672,13 @@ class TestImageHandlerResponseFormats:
             "https://cdn.example.com/media/images/test_0.png",
             "https://cdn.example.com/media/images/test_1.png",
         ]
-        with (
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
-                return_value=b"fake_image_bytes",
-            ),
-            patch(
-                "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
-                side_effect=upload_urls,
-            ) as mock_upload,
-        ):
+        with patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.encode_to_png_bytes",
+            return_value=b"fake_image_bytes",
+        ), patch(
+            "dynamo.trtllm.request_handlers.diffusion.image_handler.upload_to_fs",
+            side_effect=upload_urls,
+        ) as mock_upload:
             results = []
             async for result in handler.generate(request, MagicMock()):
                 results.append(result)

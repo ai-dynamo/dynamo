@@ -148,81 +148,79 @@ class TestInitAndResolve:
         assert handler._input_name == "TEXT_B"
         assert handler._output_name == "emb_a"
 
-    @pytest.mark.parametrize(
-        ("handler_kwargs", "expected_substrings"),
-        [
-            pytest.param(
-                {
-                    "inputs": [
-                        ("TEXT_A", TritonModelConfigPb.DataType.TYPE_STRING),
-                        ("TEXT_B", TritonModelConfigPb.DataType.TYPE_STRING),
-                    ],
-                    "embeddings_input_name": "TEXT_B",
-                },
-                ["required input(s) ['TEXT_A']"],
-                id="required_unselected_string_input",
-            ),
-            pytest.param(
-                {
-                    "inputs": [
-                        ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING),
-                        ("IDS", TritonModelConfigPb.DataType.TYPE_INT32),
-                    ]
-                },
-                ["['IDS']", "STRING input 'TEXT'", "/v1/embeddings path"],
-                id="required_extra_input",
-            ),
-            pytest.param(
-                {
-                    "inputs": [
-                        ("A", TritonModelConfigPb.DataType.TYPE_STRING),
-                        ("B", TritonModelConfigPb.DataType.TYPE_STRING),
-                    ]
-                },
-                ["TYPE_STRING input tensor"],
-                id="ambiguous_bytes_input",
-            ),
-            pytest.param(
-                {
-                    "outputs": [
-                        ("emb", TritonModelConfigPb.DataType.TYPE_FP32),
-                        ("scores", TritonModelConfigPb.DataType.TYPE_FP32),
-                    ]
-                },
-                ["TYPE_FP32 output tensor"],
-                id="ambiguous_fp32_output",
-            ),
-        ],
-    )
-    def test_invalid_tensor_selection_raises(
-        self, handler_kwargs: dict[str, Any], expected_substrings: list[str]
-    ) -> None:
-        with pytest.raises(ValueError) as excinfo:
-            _make_handler(**handler_kwargs)
-        message = str(excinfo.value)
-        for substring in expected_substrings:
-            assert substring in message
+    def test_override_rejects_required_unselected_string_input(self) -> None:
+        # The handler sends only the selected input, so a required
+        # TEXT_A would fail every request even under an override.
+        with pytest.raises(ValueError, match=r"required input\(s\) \['TEXT_A'\]"):
+            _make_handler(
+                inputs=[
+                    ("TEXT_A", TritonModelConfigPb.DataType.TYPE_STRING),
+                    ("TEXT_B", TritonModelConfigPb.DataType.TYPE_STRING),
+                ],
+                embeddings_input_name="TEXT_B",
+            )
 
-    @pytest.mark.parametrize(
-        ("dims", "expected_match"),
-        [
-            ([1, 1], r"dims=\[1, 1\]"),
-            ([2], "/v1/embeddings path"),
-        ],
-    )
-    def test_invalid_string_input_dims_rejected(
-        self, dims: list[int], expected_match: str
-    ) -> None:
+    def test_required_extra_input_rejected(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            _make_handler(
+                inputs=[
+                    ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING),
+                    ("IDS", TritonModelConfigPb.DataType.TYPE_INT32),
+                ]
+            )
+        message = str(excinfo.value)
+        assert "['IDS']" in message
+        assert "STRING input 'TEXT'" in message
+        assert "/v1/embeddings path" in message
+
+    def test_ambiguous_bytes_input_without_override_fails(self) -> None:
+        with pytest.raises(ValueError, match="TYPE_STRING input tensor"):
+            _make_handler(
+                inputs=[
+                    ("A", TritonModelConfigPb.DataType.TYPE_STRING),
+                    ("B", TritonModelConfigPb.DataType.TYPE_STRING),
+                ]
+            )
+
+    def test_ambiguous_fp32_output_without_override_fails(self) -> None:
+        with pytest.raises(ValueError, match="TYPE_FP32 output tensor"):
+            _make_handler(
+                outputs=[
+                    ("emb", TritonModelConfigPb.DataType.TYPE_FP32),
+                    ("scores", TritonModelConfigPb.DataType.TYPE_FP32),
+                ]
+            )
+
+    def test_rank_2_string_input_dims_rejected(self) -> None:
+        # The handler builds [N, 1] request tensors; a declared [1, 1]
+        # input would produce shape [N, 1, 1] and fail every request.
         config = TritonModelConfigPb.ModelConfig(name="rank2", max_batch_size=4)
         config.input.add(
-            name="TEXT", data_type=TritonModelConfigPb.DataType.TYPE_STRING, dims=dims
+            name="TEXT", data_type=TritonModelConfigPb.DataType.TYPE_STRING, dims=[1, 1]
         )
         config.output.add(
             name="embedding",
             data_type=TritonModelConfigPb.DataType.TYPE_FP32,
             dims=[-1],
         )
-        with pytest.raises(ValueError, match=expected_match):
+        with pytest.raises(ValueError, match=r"dims=\[1, 1\]"):
+            EmbeddingWorkerHandler(
+                server=MagicMock(),
+                model=_MockModel([]),
+                triton_model_config=config,
+            )
+
+    def test_endpoint_label_in_dims_error(self) -> None:
+        config = TritonModelConfigPb.ModelConfig(name="rank2", max_batch_size=4)
+        config.input.add(
+            name="TEXT", data_type=TritonModelConfigPb.DataType.TYPE_STRING, dims=[2]
+        )
+        config.output.add(
+            name="embedding",
+            data_type=TritonModelConfigPb.DataType.TYPE_FP32,
+            dims=[-1],
+        )
+        with pytest.raises(ValueError, match="/v1/embeddings path"):
             EmbeddingWorkerHandler(
                 server=MagicMock(),
                 model=_MockModel([]),

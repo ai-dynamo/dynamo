@@ -59,47 +59,81 @@ def test_parse_bool_rejects_invalid_value():
 class TestEnvOrDefault:
     """Test env_or_default function."""
 
-    @pytest.mark.parametrize(
-        ("default", "expected_type"),
-        [
-            ("default_value", str),
-            (42, int),
-            (3.14, float),
-            (True, bool),
-        ],
-    )
-    def test_unset_env_returns_default_preserving_type(
-        self, monkeypatch, default, expected_type
-    ):
+    def test_returns_default_when_env_not_set(self, monkeypatch):
+        """Test returns default value when env var not set."""
         monkeypatch.delenv("TEST_VAR", raising=False)
-        result = env_or_default("TEST_VAR", default)
-        assert result == default
-        assert type(result) is expected_type
 
-    @pytest.mark.parametrize(
-        ("raw", "default", "value_type", "expected"),
-        [
-            ("hello world", "default", None, "hello world"),
-            ("42", 0, None, 42),
-            ("3.14", 0.0, None, 3.14),
-            ("env_value", None, None, "env_value"),
-            *(
-                (v, False, None, True)
-                for v in ("true", "True", "1", "yes", "YES", "on", "ON", " true ")
-            ),
-            *(
-                (v, True, None, False)
-                for v in ("false", "False", "0", "no", "NO", "off", "OFF", " off ")
-            ),
-        ],
-    )
-    def test_set_env_coerces_value(
-        self, monkeypatch, raw, default, value_type, expected
-    ):
-        monkeypatch.setenv("TEST_VAR", raw)
-        result = env_or_default("TEST_VAR", default, value_type=value_type)
-        assert result == expected
-        assert type(result) is type(expected)
+        result = env_or_default("TEST_VAR", "default_value")
+        assert result == "default_value"
+
+    def test_returns_env_when_set(self, monkeypatch):
+        """Test returns env value when set."""
+        monkeypatch.setenv("TEST_VAR", "env_value")
+
+        result = env_or_default("TEST_VAR", "default_value")
+        assert result == "env_value"
+
+    def test_bool_conversion_true(self, monkeypatch):
+        """Test bool conversion for true values."""
+        test_cases = ["true", "True", "1", "yes", "YES", "on", "ON", " true "]
+
+        for value in test_cases:
+            monkeypatch.setenv("TEST_BOOL", value)
+            result = env_or_default("TEST_BOOL", False)
+            assert result is True, f"Failed for value: {value}"
+
+    def test_bool_conversion_false(self, monkeypatch):
+        """Test bool conversion for false values."""
+        test_cases = ["false", "False", "0", "no", "NO", "off", "OFF", " off "]
+
+        for value in test_cases:
+            monkeypatch.setenv("TEST_BOOL", value)
+            result = env_or_default("TEST_BOOL", True)
+            assert result is False, f"Failed for value: {value}"
+
+    def test_int_conversion(self, monkeypatch):
+        """Test int conversion."""
+        monkeypatch.setenv("TEST_INT", "42")
+
+        result = env_or_default("TEST_INT", 0)
+        assert result == 42
+        assert isinstance(result, int)
+
+    def test_float_conversion(self, monkeypatch):
+        """Test float conversion."""
+        monkeypatch.setenv("TEST_FLOAT", "3.14")
+
+        result = env_or_default("TEST_FLOAT", 0.0)
+        assert result == 3.14
+        assert isinstance(result, float)
+
+    def test_string_passthrough(self, monkeypatch):
+        """Test string values are passed through."""
+        monkeypatch.setenv("TEST_STR", "hello world")
+
+        result = env_or_default("TEST_STR", "default")
+        assert result == "hello world"
+
+    def test_preserves_default_type(self, monkeypatch):
+        """Test that default type is preserved when env not set."""
+        monkeypatch.delenv("TEST_VAR", raising=False)
+
+        # String
+        assert isinstance(env_or_default("TEST_VAR", "str"), str)
+        # Int
+        assert isinstance(env_or_default("TEST_VAR", 42), int)
+        # Float
+        assert isinstance(env_or_default("TEST_VAR", 3.14), float)
+        # Bool
+        assert isinstance(env_or_default("TEST_VAR", True), bool)
+
+    def test_none_default_with_no_value_type_returns_raw_env_value(self, monkeypatch):
+        """Test env value is returned as string when no type info is available."""
+        monkeypatch.setenv("TEST_VAR", "env_value")
+
+        result = env_or_default("TEST_VAR", None, value_type=None)
+        assert result == "env_value"
+        assert isinstance(result, str)
 
 
 class TestAddArgument:
@@ -190,41 +224,68 @@ class TestAddArgument:
 
 
 class TestAddNegatableBool:
-    """Test add_negatable_bool_argument function."""
+    """Test add_negatable_bool function."""
 
-    @pytest.mark.parametrize(
-        ("env_value", "default", "argv", "expected"),
-        [
-            (None, True, ["--enable-feature"], True),
-            (None, True, ["--no-enable-feature"], False),
-            (None, True, [], True),
-            ("false", True, [], False),
-            ("true", False, [], True),
-        ],
-    )
-    def test_flag_env_and_default_resolution(
-        self, monkeypatch, env_value, default, argv, expected
-    ):
-        if env_value is None:
-            monkeypatch.delenv("TEST_ENABLE", raising=False)
-        else:
-            monkeypatch.setenv("TEST_ENABLE", env_value)
+    def test_positive_flag(self):
+        """Test that --flag added."""
+        parser = argparse.ArgumentParser()
+        add_negatable_bool_argument(
+            parser,
+            flag_name="--enable-feature",
+            env_var="TEST_ENABLE",
+            default=True,
+            help="Enable feature",
+        )
+
+        # Test positive flag
+        args = parser.parse_args(["--enable-feature"])
+        assert args.enable_feature is True
+
+    def test_negative_flag(self):
+        """Test that --no-flag are added."""
+        # Test negative flag
+        parser = argparse.ArgumentParser()
+        add_negatable_bool_argument(
+            parser,
+            flag_name="--enable-feature",
+            env_var="TEST_ENABLE",
+            default=True,
+            help="Enable feature",
+        )
+        args = parser.parse_args(["--no-enable-feature"])
+        assert args.enable_feature is False
+
+    def test_uses_default_when_no_flag(self, monkeypatch):
+        """Test uses default value when no flag provided."""
+        monkeypatch.delenv("TEST_ENABLE", raising=False)
 
         parser = argparse.ArgumentParser()
         add_negatable_bool_argument(
             parser,
             flag_name="--enable-feature",
             env_var="TEST_ENABLE",
-            default=default,
+            default=True,
             help="Enable feature",
         )
 
-        args = parser.parse_args(argv)
-        assert args.enable_feature is expected
-        help_text = parser.format_help()
-        assert "TEST_ENABLE" in help_text
-        assert "Enable feature" in help_text
-        assert str(default) in help_text
+        args = parser.parse_args([])
+        assert args.enable_feature is True
+
+    def test_uses_env_var_when_set(self, monkeypatch):
+        """Test uses environment variable when set."""
+        monkeypatch.setenv("TEST_ENABLE", "false")
+
+        parser = argparse.ArgumentParser()
+        add_negatable_bool_argument(
+            parser,
+            flag_name="--enable-feature",
+            env_var="TEST_ENABLE",
+            default=True,
+            help="Enable feature",
+        )
+
+        args = parser.parse_args([])
+        assert args.enable_feature is False
 
     def test_strict_env_parser_rejects_invalid_value(self, monkeypatch):
         monkeypatch.setenv("TEST_ENABLE", "flase")
@@ -239,6 +300,52 @@ class TestAddNegatableBool:
                 help="Enable feature",
                 env_value_type=parse_bool,
             )
+
+    def test_converts_hyphens_to_underscores(self):
+        """Test that flag name with hyphens converts to underscores in dest."""
+        parser = argparse.ArgumentParser()
+        add_negatable_bool_argument(
+            parser,
+            flag_name="--my-cool-feature",
+            env_var="TEST_FEATURE",
+            default=False,
+            help="Cool feature",
+        )
+
+        args = parser.parse_args([])
+        # Should have my_cool_feature attribute
+        assert hasattr(args, "my_cool_feature")
+
+    def test_help_includes_env_var(self):
+        """Test that help text includes environment variable name."""
+        parser = argparse.ArgumentParser()
+        add_negatable_bool_argument(
+            parser,
+            flag_name="--feature",
+            env_var="MY_ENV_VAR",
+            default=True,
+            help="Test feature",
+        )
+
+        help_text = parser.format_help()
+        assert "MY_ENV_VAR" in help_text
+        assert "Test feature" in help_text
+
+    def test_help_shows_current_default(self, monkeypatch):
+        """Test that help shows the default value."""
+        monkeypatch.setenv("TEST_VAR", "true")
+
+        parser = argparse.ArgumentParser()
+        add_negatable_bool_argument(
+            parser,
+            flag_name="--feature",
+            env_var="TEST_VAR",
+            default=False,
+            help="Test",
+        )
+
+        help_text = parser.format_help()
+        assert "False" in help_text or "false" in help_text
 
 
 @pytest.mark.parametrize(
