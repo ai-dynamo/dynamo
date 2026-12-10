@@ -862,21 +862,18 @@ fn test_deserialize_sequence_accepts_main_attention_kind_with_nonzero_group_idx(
 }
 
 #[test]
-fn test_deserialize_sequence_accepts_main_attention_kind_without_group_idx_slot() {
+fn test_deserialize_sequence_rejects_kind_in_group_idx_slot() {
+    // The compact v1.2 form put the kind text where group_idx belongs.
     for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
-        let event: RawKvEvent = from_slice(&sequence_with_cache_spec_kind_without_group_idx_slot(
-            event_kind,
-            "full_attention",
-        ))
-        .unwrap();
+        let encoded =
+            sequence_with_cache_spec_kind_without_group_idx_slot(event_kind, "full_attention");
 
-        assert_event_metadata(&event, None, Some(KvCacheSpecKind::FullAttention), None);
-        assert_parsed_event_kind(event, event_kind);
+        assert!(from_slice::<RawKvEvent>(&encoded).is_err());
     }
 }
 
 #[test]
-fn test_deserialize_block_stored_sequence_preserves_block_mm_infos_and_metadata() {
+fn test_deserialize_block_stored_sequence_rejects_positional_block_mm_infos() {
     let block_mm_infos = vec![Some(BlockExtraInfo {
         mm_objects: vec![BlockMmObjectInfo {
             mm_hash: 99,
@@ -893,33 +890,17 @@ fn test_deserialize_block_stored_sequence_preserves_block_mm_infos_and_metadata(
         Option::<String>::None,
         Option::<String>::None,
         Option::<u8>::None,
-        block_mm_infos.clone(),
+        block_mm_infos,
         3u32,
         "full_attention",
     );
-    let encoded = to_vec(&raw_event).unwrap();
-    let event: RawKvEvent = from_slice(&encoded).unwrap();
 
-    match &event {
-        RawKvEvent::BlockStored {
-            block_mm_infos: Some(parsed),
-            ..
-        } => assert_eq!(parsed, &block_mm_infos),
-        other => panic!("expected BlockStored with block_mm_infos, got {other:?}"),
-    }
-    assert_event_metadata(&event, Some(3), Some(KvCacheSpecKind::FullAttention), None);
-
-    let remove: RawKvEvent =
-        from_slice(&block_removed_sequence(Some(3), None)).expect("valid remove event");
-    let mut normalizer = ZmqEventNormalizer::new(2);
-    let worker = WorkerWithDpRank::new(7, 0);
-
-    assert!(normalizer.preprocess(event, worker).is_some());
-    assert!(normalizer.preprocess(remove, worker).is_some());
+    assert!(from_slice::<RawKvEvent>(&to_vec(&raw_event).unwrap()).is_err());
 }
 
 #[test]
-fn test_deserialize_sequence_tolerates_legacy_nil_slot_and_future_suffix() {
+fn test_deserialize_sequence_rejects_legacy_nil_slot_and_tolerates_future_suffix() {
+    // A nil block_mm_infos slot shifts group_idx into the kind slot.
     let stored = (
         "BlockStored",
         vec![BlockHashValue::Unsigned(11)],
@@ -935,8 +916,7 @@ fn test_deserialize_sequence_tolerates_legacy_nil_slot_and_future_suffix() {
         "full_attention",
         true,
     );
-    let event: RawKvEvent = from_slice(&to_vec(&stored).unwrap()).unwrap();
-    assert_event_metadata(&event, Some(3), Some(KvCacheSpecKind::FullAttention), None);
+    assert!(from_slice::<RawKvEvent>(&to_vec(&stored).unwrap()).is_err());
 
     let removed = (
         "BlockRemoved",
