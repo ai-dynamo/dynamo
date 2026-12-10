@@ -1065,8 +1065,10 @@ class VllmMultimodalRequestProcessor:
                 "mm_processor_cache",
                 None,
             )
-            # Only the LRU sender cache shadows engine core's receiver cache; an
-            # entry injected into shm or processor_only could not be invalidated.
+            # LRU injection keeps the sender cache in sync with the engine's
+            # receiver cache, which stores every transferred item. Skipping it
+            # lets the caches drift and can cause MultiModalCacheMissError.
+            # Entries injected into shm or processor_only cannot be invalidated.
             if input_processor is not None and isinstance(
                 cache, LruKeyReplicatedSenderCache
             ):
@@ -1121,6 +1123,9 @@ class VllmMultimodalRequestProcessor:
         placeholders of a raw-media request that hits it. vLLM drains the queue
         before this request's render, which then misses, runs the HF processor,
         and caches the real prompt_updates.
+
+        Concurrent transfers can still inject after this check, including while
+        the raw request waits for vLLM's executor. See follow-up #20550.
         """
         if not self._injected_mm_hashes or not multi_modal_data:
             return
