@@ -21,7 +21,7 @@ fn engine_owned_unscoped_text_ignores_routing_spans() {
             1,
             stored(
                 None,
-                &[block(E_T, text(100), vec![(0, BLOCK as u32, LABEL_U)])],
+                &[block(E_T, text(100)).spans(vec![(0, BLOCK as u32, LABEL_U)])],
             ),
         );
         let actual = &store_data(&event).unwrap().blocks[0];
@@ -86,12 +86,9 @@ fn single_span_matches_multiple_spans_across_block_sizes() {
 fn invalid_or_overflowing_labels_leave_media_unmapped() {
     for label in ["not-a-hash", "10000000000000000"] {
         let mut normalizer = sglang_mm_normalizer();
-        let Wire::Stored(mut wire) = image_request_store(IMAGE_X, LABEL_U, [E_T, E_IX, E_KX])
-        else {
-            unreachable!();
-        };
-        wire.mm_routing_spans.as_mut().unwrap()[1][0].2 = label.to_string();
-        let event = run(&mut normalizer, A, 1, Wire::Stored(wire));
+        let mut wire = store_x(LABEL_U);
+        wire["mm_routing_spans"][1][0][2] = label.into();
+        let event = run(&mut normalizer, A, 1, wire);
         let store = store_data(&event).expect("text prefix survives an unusable label");
         assert_eq!(store.blocks.len(), 1, "{label}");
         assert_eq!(store.blocks[0].tokens_hash, request(LABEL_U)[0]);
@@ -103,54 +100,25 @@ fn invalid_or_overflowing_labels_leave_media_unmapped() {
 #[test]
 fn labeled_image_block_hashes_match_the_request_side() {
     let mut normalizer = sglang_mm_normalizer();
-    let event = run(
-        &mut normalizer,
-        A,
-        1,
-        image_request_store(IMAGE_X, LABEL_U, [E_T, E_IX, E_KX]),
-    );
-    let store = store_data(&event).expect("store published");
-    let local: Vec<LocalBlockHash> = store.blocks.iter().map(|block| block.tokens_hash).collect();
+    let event = run(&mut normalizer, A, 1, store_x(LABEL_U));
+    let local = local_hashes(&event);
     assert_eq!(local, request(LABEL_U));
 
     // Text prefixes also need canonical ids: SGLang salts every native id.
-    let d_text = store.blocks[0].block_hash.0;
-    assert_ne!(d_text, E_T);
-    let d_image = compute_next_seq_hash(d_text, local[1]);
+    let ids = block_ids(&event);
+    assert_ne!(ids[0], E_T);
+    let d_image = compute_next_seq_hash(ids[0], local[1]);
     let d_after = compute_next_seq_hash(d_image, local[2]);
-    let ids: Vec<u64> = store
-        .blocks
-        .iter()
-        .map(|block| block.block_hash.0)
-        .collect();
-    assert_eq!(ids, vec![d_text, d_image, d_after]);
-    assert_eq!(store.parent_hash, None);
+    assert_eq!(ids, vec![ids[0], d_image, d_after]);
+    assert_eq!(store_data(&event).unwrap().parent_hash, None);
 }
 
 #[test]
 fn same_label_on_different_images_gets_the_same_ids() {
     let mut normalizer = sglang_mm_normalizer();
-    let on_a = run(
-        &mut normalizer,
-        A,
-        1,
-        image_request_store(IMAGE_X, LABEL_U, [E_T, E_IX, E_KX]),
-    );
-    let on_b = run(
-        &mut normalizer,
-        B,
-        1,
-        image_request_store(IMAGE_Y, LABEL_U, [E_T, E_IY, E_KY]),
-    );
-    let ids = |event: &PlacementEvent| -> Vec<u64> {
-        store_data(event)
-            .unwrap()
-            .blocks
-            .iter()
-            .map(|block| block.block_hash.0)
-            .collect()
-    };
-    assert_eq!(ids(&on_a), ids(&on_b));
+    let on_a = run(&mut normalizer, A, 1, store_x(LABEL_U));
+    let on_b = run(&mut normalizer, B, 1, store_y(LABEL_U));
+    assert_eq!(block_ids(&on_a), block_ids(&on_b));
 }
 
 #[test]
@@ -169,8 +137,8 @@ fn partial_and_multiple_items_per_block_are_rewritten() {
         stored(
             None,
             &[
-                block(E_IX, block0, vec![(10, 6, LABEL_U)]),
-                block(E_KX, block1, vec![(0, 10, LABEL_U), (10, 6, LABEL_V)]),
+                block(E_IX, block0).spans(vec![(10, 6, LABEL_U)]),
+                block(E_KX, block1).spans(vec![(0, 10, LABEL_U), (10, 6, LABEL_V)]),
             ],
         ),
     );
@@ -178,13 +146,7 @@ fn partial_and_multiple_items_per_block_are_rewritten() {
     routing0.extend(routing_pad(LABEL_U, 6));
     let mut routing1 = routing_pad(LABEL_U, 10);
     routing1.extend(routing_pad(LABEL_V, 6));
-    let local: Vec<LocalBlockHash> = store_data(&event)
-        .unwrap()
-        .blocks
-        .iter()
-        .map(|block| block.tokens_hash)
-        .collect();
-    assert_eq!(local, request_hashes(&[routing0, routing1]));
+    assert_eq!(local_hashes(&event), request_hashes(&[routing0, routing1]));
 }
 
 #[test]
@@ -209,7 +171,7 @@ fn invalid_spans_fail_closed() {
             1,
             stored(
                 None,
-                &[block(E_T, text(100), vec![]), block(E_IX, tokens, spans)],
+                &[block(E_T, text(100)), block(E_IX, tokens).spans(spans)],
             ),
         );
         assert_eq!(store_data(&event).unwrap().blocks.len(), 1, "{name}");

@@ -64,22 +64,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_replacement_requires_a_reader_that_restores_its_aliases() {
-        let mut native = ZmqEventNormalizer::new(4);
-        assert_eq!(native.snapshot().unwrap().version, 2);
-        native.translate_native_block_ids();
-        let mut snapshot = native.snapshot().unwrap();
-        assert_eq!(snapshot.version, 3);
-        assert!(
-            ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false)
-                .unwrap()
-                .uses_routing_block_ids()
-        );
-        snapshot.version = 2;
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false).is_err());
-    }
-
-    #[test]
     fn snapshots_without_recurrent_fields_restore_native_and_translated_sources() {
         for translate in [false, true] {
             let mut normalizer = ZmqEventNormalizer::new(4);
@@ -87,6 +71,15 @@ mod tests {
                 normalizer.translate_native_block_ids();
             }
             let snapshot = normalizer.snapshot().unwrap();
+            assert_eq!(snapshot.version, if translate { 3 } else { 2 });
+            if translate {
+                // A reader that cannot restore native aliases must reject it.
+                let mut downgraded = snapshot.clone();
+                downgraded.version = 2;
+                assert!(
+                    ZmqEventNormalizer::restore_snapshot(&downgraded, 4, false, false).is_err()
+                );
+            }
             let state: serde_json::Value = rmp_serde::from_slice(&snapshot.state).unwrap();
             for field in [
                 "recurrent_groups",

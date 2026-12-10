@@ -1145,6 +1145,66 @@ impl WorkerRegistry {
     }
 }
 
+/// A test registration: rank 0 of `model:default`, block size 4, idempotent stores.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestSource {
+    pub(crate) worker_id: WorkerId,
+    pub(crate) dp_rank: u32,
+    pub(crate) model: &'static str,
+    pub(crate) group: &'static str,
+    pub(crate) block_size: u32,
+    pub(crate) engine_owned: bool,
+    pub(crate) translated: bool,
+}
+
+#[cfg(test)]
+impl TestSource {
+    /// `translated` sets both the engine-owned and request-scoped MM identity flags.
+    pub(crate) fn new(worker_id: WorkerId, translated: bool) -> Self {
+        Self {
+            worker_id,
+            dp_rank: 0,
+            model: "model",
+            group: "default",
+            block_size: 4,
+            engine_owned: translated,
+            translated,
+        }
+    }
+}
+
+#[cfg(test)]
+impl WorkerRegistry {
+    pub(crate) async fn register_test_source(
+        &self,
+        endpoint: &str,
+        source: TestSource,
+    ) -> Result<()> {
+        self.register(
+            source.worker_id,
+            endpoint.into(),
+            source.dp_rank,
+            source.model.into(),
+            source.group.into(),
+            source.block_size,
+            None,
+            source.engine_owned,
+            source.translated,
+            true,
+        )
+        .await
+    }
+}
+
+/// Polls `future` once with a no-op waker.
+#[cfg(test)]
+pub(crate) fn poll_once<F: std::future::Future>(
+    future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,9 +1212,7 @@ mod tests {
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_indexer::testing::store_event;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
-    use std::future::Future;
     use std::sync::atomic::Ordering;
-    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
     use tokio::sync::oneshot;
 
@@ -1208,12 +1266,7 @@ mod tests {
             }
         };
         tokio::pin!(removal);
-        assert!(matches!(
-            removal
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
+        assert!(poll_once(removal.as_mut()).is_pending());
         // A nonblocking probe makes the regression fail instead of deadlocking the test.
         assert!(registry.index().contains(&key));
         assert!(registry.index().shard_is_writable(&key));
@@ -1281,12 +1334,7 @@ mod tests {
             false,
         );
         tokio::pin!(registration);
-        assert!(matches!(
-            registration
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
+        assert!(poll_once(registration.as_mut()).is_pending());
 
         let removal = async {
             match removal {
@@ -1305,12 +1353,7 @@ mod tests {
             }
         };
         tokio::pin!(removal);
-        assert!(matches!(
-            removal
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
+        assert!(poll_once(removal.as_mut()).is_pending());
         assert!(registry.workers.contains_key(&1));
         assert!(registry.watermarks.contains_key(&(1, 0)));
         assert!(registry.get_indexer(&key).is_some());
@@ -2025,9 +2068,7 @@ mod tests {
         {
             let deregistration = registry.deregister(1, "test-model", "default");
             tokio::pin!(deregistration);
-            let _ = deregistration
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()));
+            let _ = poll_once(deregistration.as_mut());
         }
         gate.release_and_wait_for_exit().await;
 
@@ -2040,10 +2081,6 @@ mod tests {
         .expect("worker stayed indexed after its deregistration was dropped");
         assert!(!registry.has_worker(1));
         registry.root_cancel_token.cancel();
-    }
-
-    fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-        future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
     /// A re-registration of the worker waits until its removal call returns, so the removal

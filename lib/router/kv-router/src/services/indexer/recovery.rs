@@ -84,6 +84,16 @@ pub(super) async fn try_recover_from_peer(
     apply_dump(dump, registry, listeners).await
 }
 
+/// Applies a `/dump` body to `listeners` without the HTTP round-trip.
+#[cfg(test)]
+pub(super) async fn apply_dump_json(
+    dump: serde_json::Value,
+    listeners: &WorkerRegistry,
+) -> Result<()> {
+    let dump = serde_json::from_value(dump).context("failed to parse dump response")?;
+    apply_dump(dump, listeners.index(), Some(listeners)).await
+}
+
 async fn apply_dump(
     dump: HashMap<String, DumpEntry>,
     registry: &IndexRegistry,
@@ -221,11 +231,39 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::backend::Indexer;
+    use super::super::registry::TestSource;
     use super::*;
     use dynamo_kv_events::event::KvCacheEventData;
     use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
     use dynamo_kv_indexer::KvIndexerMetrics;
     use dynamo_kv_indexer::testing::store_event;
+
+    /// A dump of `names` partitions, each holding `events` at `block_size`.
+    fn dump_of(
+        names: &[&str],
+        block_size: u32,
+        events: Vec<RouterEvent>,
+    ) -> HashMap<String, DumpEntry> {
+        let entry = |events| DumpEntry {
+            block_size,
+            events,
+            normalization_state: vec![],
+        };
+        names
+            .iter()
+            .map(|name| (name.to_string(), entry(events.clone())))
+            .collect()
+    }
+
+    /// The partitions `dump` names, in its iteration order.
+    fn partitions(dump: &HashMap<String, DumpEntry>) -> Vec<RoutingPartitionId> {
+        dump.keys()
+            .map(|name| {
+                let (model, group) = name.split_once(':').unwrap();
+                RoutingPartitionId::new(model, group)
+            })
+            .collect()
+    }
 
     /// The recurrent checkpoints a dump lists, as (worker, block hash).
     fn checkpoints(events: &[RouterEvent]) -> Vec<(u64, u64)> {
@@ -311,18 +349,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let local = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
         local
-            .register(
-                1,
-                "tcp://127.0.0.1:15570".into(),
-                0,
-                "model".into(),
-                "default".into(),
-                4,
-                None,
-                local_scoped,
-                local_scoped,
-                true,
-            )
+            .register_test_source("tcp://127.0.0.1:15570", TestSource::new(1, local_scoped))
             .await
             .unwrap();
         let mut event = store_event(2, 0, 0, &[], &[11], StorageTier::Device);
@@ -330,15 +357,8 @@ mod tests {
             local.signal_ready();
             event.block_id_mapping = Some(Default::default());
         }
-        let entry = |events| DumpEntry {
-            block_size: 4,
-            events,
-            normalization_state: Vec::new(),
-        };
-        let dump = HashMap::from([
-            ("model:default".to_string(), entry(vec![event])),
-            ("other:default".to_string(), entry(vec![])),
-        ]);
+        let mut dump = dump_of(&["model:default"], 4, vec![event]);
+        dump.extend(dump_of(&["other:default"], 4, vec![]));
         let recovered = apply_dump(dump, local.index(), Some(&local)).await;
         if local_scoped {
             recovered.unwrap();
@@ -370,31 +390,11 @@ mod tests {
 
     #[tokio::test]
     async fn recovered_cache_owner_is_independent_of_worker_zero() {
-        use dynamo_router_protocol::identity::{
-            CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
-            RoutingScopeId, StableDpSlotId,
-        };
-        let owner = CacheOwnerId::new(
-            PoolId::new(
-                IndexerDomainId::new(
-                    CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
-                    RoutingScopeId::new([2; 16], IdentitySource::Explicit),
-                ),
-                ClusterId::new(3),
-            ),
-            StableDpSlotId::new([4; 16], IdentitySource::Explicit),
-        );
+        let owner = dynamo_kv_indexer::testing::cache_owner();
         let native = store_event(0, 0, 0, &[], &[11], StorageTier::Device);
         let shared =
             RouterEvent::with_cache_owner(0, native.event.clone(), StorageTier::HostPinned, owner);
-        let dump = HashMap::from([(
-            "model:default".into(),
-            DumpEntry {
-                block_size: 4,
-                events: vec![native, shared],
-                normalization_state: vec![],
-            },
-        )]);
+        let dump = dump_of(&["model:default"], 4, vec![native, shared]);
         let cancel = tokio_util::sync::CancellationToken::new();
         let local = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
         apply_dump(dump, local.index(), Some(&local)).await.unwrap();
@@ -402,20 +402,8 @@ mod tests {
         let publisher = context.socket(zmq::PUB).unwrap();
         publisher.bind("tcp://127.0.0.1:*").unwrap();
         let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
-        let register = |worker, scoped| {
-            local.register(
-                worker,
-                endpoint.clone(),
-                0,
-                "model".into(),
-                "default".into(),
-                4,
-                None,
-                scoped,
-                scoped,
-                true,
-            )
-        };
+        let register =
+            |worker, scoped| local.register_test_source(&endpoint, TestSource::new(worker, scoped));
         register(0, false).await.unwrap();
         local.deregister(0, "model", "default").await.unwrap();
         assert!(register(1, true).await.is_err());
@@ -439,29 +427,9 @@ mod tests {
     #[case::adopt(true, true)]
     #[tokio::test]
     async fn racing_creator_does_not_poison_peer_fallback(#[case] raw: bool, #[case] adopt: bool) {
-        let dump = |size| {
-            ["one:default", "two:default"]
-                .into_iter()
-                .map(|key| {
-                    (
-                        key.to_owned(),
-                        DumpEntry {
-                            block_size: size,
-                            events: vec![],
-                            normalization_state: vec![],
-                        },
-                    )
-                })
-                .collect::<HashMap<_, _>>()
-        };
+        let dump = |size| dump_of(&["one:default", "two:default"], size, vec![]);
         let first = dump(4);
-        let keys: Vec<_> = first
-            .keys()
-            .map(|key| {
-                let (model, group) = key.split_once(':').unwrap();
-                RoutingPartitionId::new(model, group)
-            })
-            .collect();
+        let keys = partitions(&first);
         let local = WorkerRegistry::new(1);
         let handle = tokio::runtime::Handle::current();
         let result = apply_dump_inner(first, local.index(), raw.then_some(&local), || {
@@ -503,27 +471,13 @@ mod tests {
     #[tokio::test]
     async fn peer_block_size_preflight_checks_all_partitions(#[case] raw: bool) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let dump: HashMap<_, _> = ["one:default", "two:default", "three:default"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name.to_owned(),
-                        DumpEntry {
-                            block_size: 4,
-                            events: vec![store_event(1, 0, 0, &[], &[11], StorageTier::Device)],
-                            normalization_state: vec![],
-                        },
-                    )
-                })
-                .collect();
+            let dump = dump_of(
+                &["one:default", "two:default", "three:default"],
+                4,
+                vec![store_event(1, 0, 0, &[], &[11], StorageTier::Device)],
+            );
             // Put the mismatch last in this map's iteration order to catch partial imports.
-            let keys: Vec<_> = dump
-                .keys()
-                .map(|name| {
-                    let (model, group) = name.split_once(':').unwrap();
-                    RoutingPartitionId::new(model, group)
-                })
-                .collect();
+            let keys = partitions(&dump);
             let local = WorkerRegistry::new(1);
             let existing = local.get_or_create_indexer(keys[0].clone(), 4);
             existing

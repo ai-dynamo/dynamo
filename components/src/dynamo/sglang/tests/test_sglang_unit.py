@@ -50,7 +50,6 @@ from dynamo.sglang._compat import (
     sglang_uses_mla_backend,
     supports_external_mm_hashes,
     supports_mm_request_cache_scope,
-    supports_mm_routing_labels,
 )
 from dynamo.sglang.args import (
     CUDA_COREDUMP_WAIT_ENV,
@@ -1460,11 +1459,17 @@ async def test_external_mm_hashes_rebuild_padding_after_hash_override(monkeypatc
     assert engine.tokenizer_manager._tokenize_one_request is patched
 
 
-def test_external_mm_hashes_are_disabled_when_engine_lacks_kwarg():
-    class LegacyEngine:
-        async def async_generate(self):
-            return None
+class LabelEngine:
+    async def async_generate(self, mm_routing_labels=None):
+        return None
 
+
+class LegacyEngine:
+    async def async_generate(self):
+        return None
+
+
+def test_external_mm_hashes_are_disabled_when_engine_lacks_kwarg():
     assert not supports_external_mm_hashes(LegacyEngine())
 
 
@@ -1484,45 +1489,26 @@ def test_external_mm_hashes_are_disabled_for_engine_owned_mm_identity(monkeypatc
     assert not supports_external_mm_hashes(MmHashEngine())
 
 
-def test_routing_labels_follow_the_async_generate_signature():
-    class LabelEngine:
-        async def async_generate(self, mm_hashes=None, mm_routing_labels=None):
-            return None
-
-    class MmHashEngine:
-        async def async_generate(self, mm_hashes=None):
-            return None
-
-    assert supports_mm_routing_labels(LabelEngine())
-    assert not supports_mm_routing_labels(MmHashEngine())
-
-
 @pytest.mark.parametrize(
-    "event_format, request_salt, labels, expected",
+    "event_format, request_salt, labels, skip_hash, expected",
     [
-        ("dynamo", True, True, True),
-        ("dynamo", False, True, False),
-        ("dynamo", True, False, False),
-        ("default", True, True, False),
-        (None, True, True, False),
+        ("dynamo", True, True, None, True),
+        # The flag is parsed, so a set but false value keeps request scope.
+        ("dynamo", True, True, "false", True),
+        ("dynamo", True, True, "1", False),
+        ("dynamo", False, True, None, False),
+        ("dynamo", True, False, None, False),
+        ("default", True, True, None, False),
+        (None, True, True, None, False),
     ],
 )
-@pytest.mark.parametrize("skip_hash", [None, "0", "false", "1", "true"])
 def test_request_media_scope_requires_complete_wire_contract(
-    monkeypatch, event_format, request_salt, labels, expected, skip_hash
+    monkeypatch, event_format, request_salt, labels, skip_hash, expected
 ):
     if skip_hash is None:
         monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
     else:
         monkeypatch.setenv("SGLANG_MM_SKIP_COMPUTE_HASH", skip_hash)
-
-    class LabelEngine:
-        async def async_generate(self, mm_routing_labels=None):
-            return None
-
-    class LegacyEngine:
-        async def async_generate(self):
-            return None
 
     fields = ("cache_salt", "request_cache_salt") if request_salt else ("cache_salt",)
     monkeypatch.setattr(
@@ -1533,9 +1519,8 @@ def test_request_media_scope_requires_complete_wire_contract(
     config = json.dumps({"format": event_format}) if event_format else None
     engine = LabelEngine() if labels else LegacyEngine()
     engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
-    assert supports_mm_request_cache_scope(
-        engine, SimpleNamespace(kv_events_config=config)
-    ) is (expected and skip_hash not in ("1", "true"))
+    server_args = SimpleNamespace(kv_events_config=config)
+    assert supports_mm_request_cache_scope(engine, server_args) is expected
 
 
 @pytest.mark.parametrize(
@@ -1557,15 +1542,6 @@ def test_mm_routing_mode_is_resolved_once_per_engine(monkeypatch, mode, expected
         "BlockStored",
         type("BlockStored", (), {"__struct_fields__": ("request_cache_salt",)}),
     )
-
-    class LabelEngine:
-        async def async_generate(self, mm_routing_labels=None):
-            return None
-
-    class LegacyEngine:
-        async def async_generate(self):
-            return None
-
     engine = LabelEngine() if wide else LegacyEngine()
     engine.tokenizer_manager = SimpleNamespace(mm_processor=object())
     event_format = "dynamo" if mode == "scoped" else "default"

@@ -10,38 +10,20 @@
 
 use serde_json::{Value, json};
 
-use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
-use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
-use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
-use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
-use dynamo_router_protocol::worker::WorkerWithDpRank;
-
-use crate::positional::PositionalIndexer;
-use crate::{LowerTierIndexer, ThreadPoolIndexer};
 
 use crate::mm_test_utils::*;
+use crate::positional::PositionalIndexer;
+use crate::prelude::*;
+use crate::{LowerTierIndexer, ThreadPoolIndexer};
+
 const A: u64 = 1;
 const LABEL_U: u64 = 0x9e37_79b9_7f4a_7c15;
 const IMAGE_X: [u64; 4] = [1 << 40, 2 << 40, 3 << 40, 4 << 40];
 const E_T: u64 = 1;
 const E_IX: u64 = 2;
 const E_KX: u64 = 3;
-
-fn block(id: u64, tokens: Vec<u64>) -> (u64, Vec<u64>) {
-    (id, tokens)
-}
-
-fn stored(parent: Option<u64>, blocks: &[(u64, Vec<u64>)]) -> Value {
-    json!({
-        "type": "BlockStored",
-        "block_hashes": blocks.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        "parent_block_hash": parent,
-        "token_ids": blocks.iter().flat_map(|(_, tokens)| tokens).collect::<Vec<_>>(),
-        "block_size": BLOCK,
-    })
-}
 
 fn stored_eagle(ids: &[u64], tokens: &[u64]) -> Value {
     json!({
@@ -51,40 +33,6 @@ fn stored_eagle(ids: &[u64], tokens: &[u64]) -> Value {
         "token_ids": tokens.windows(2).collect::<Vec<_>>(),
         "block_size": BLOCK,
     })
-}
-
-fn removed(ids: &[u64]) -> Value {
-    json!({"type": "BlockRemoved", "block_hashes": ids})
-}
-
-fn cleared() -> Value {
-    json!({"type": "AllBlocksCleared"})
-}
-
-fn hashes(tokens: &[u64], is_eagle: bool) -> Vec<LocalBlockHash> {
-    let tokens: Vec<u32> = tokens
-        .iter()
-        .map(|&token| u32::try_from(token).expect("routing tokens fit in u32"))
-        .collect();
-    compute_block_hash_for_seq(
-        &tokens,
-        BLOCK as u32,
-        BlockHashOptions {
-            block_mm_infos: None,
-            lora_name: None,
-            is_eagle: Some(is_eagle),
-            cache_namespace: None,
-        },
-    )
-}
-
-fn request_hashes(blocks: &[Vec<u64>]) -> Vec<LocalBlockHash> {
-    hashes(&blocks.concat(), false)
-}
-
-/// Request: text, one image, text. Routing tokens use Dynamo's pad.
-fn request(label: u64) -> Vec<LocalBlockHash> {
-    request_hashes(&[text(100), routing_pad(label, BLOCK), text(300)])
 }
 
 #[tokio::test]
@@ -180,8 +128,10 @@ async fn fully_excluded_store_is_a_noop_for_an_unseen_worker() {
         .expect("positional index accepts an empty removal");
 
     let lower = ThreadPoolIndexer::new(LowerTierIndexer::new(), 2, BLOCK as u32);
-    let mut host_store = stored(None, &[block(E_IX, image(IMAGE_X, BLOCK))]);
-    host_store["medium"] = json!("CPU_PINNED");
+    let host_store = on(
+        stored(None, &[block(E_IX, image(IMAGE_X, BLOCK))]),
+        "CPU_PINNED",
+    );
     let host = run(&mut normalizer, A, 2, host_store);
     assert!(is_noop(&host));
     lower
@@ -299,6 +249,28 @@ async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
     }
 }
 
+/// An unscoped source indexes engine ids, so a full exclusion table lets an
+/// excluded image's removal through; with room, the removal is swallowed.
+#[test]
+fn exclusion_overflow_passes_unknown_removals_on_unscoped_sources() {
+    for capacity in [0, 1] {
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(true)
+            .with_engine_mm_excluded_capacity(capacity);
+        let image_store = stored(
+            None,
+            &[block(E_T, text(100)), block(E_IX, image(IMAGE_X, BLOCK))],
+        );
+        run(&mut normalizer, A, 1, image_store);
+        let evict = run(&mut normalizer, A, 2, removed(&[E_IX, E_T]));
+        let mut expected = vec![E_T];
+        if capacity == 0 {
+            expected.insert(0, E_IX);
+        }
+        assert_eq!(removed_ids(&evict), expected);
+    }
+}
+
 #[tokio::test]
 async fn malformed_multimodal_stores_do_not_suppress_text_eviction() {
     for excluded_parent in [false, true] {
@@ -412,7 +384,13 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
         }
         assert_eq!(
             store.blocks[0].tokens_hash,
-            hashes(&after_overlap[..=BLOCK], true)[0],
+            hashes(
+                &after_overlap[..=BLOCK],
+                BlockHashOptions {
+                    is_eagle: Some(true),
+                    ..Default::default()
+                }
+            )[0],
             "block 0 hashes its tokens plus the overlap token"
         );
     }
@@ -441,9 +419,12 @@ fn exclusions_are_scoped_to_worker_rank_and_tier() {
         run_on(&mut normalizer, rank0, 1, image_store());
         run_on(&mut normalizer, rank1, 1, image_store());
 
-        let mut host_remove = removed(&[E_IX]);
-        host_remove["medium"] = json!("CPU_PINNED");
-        let host = run_on(&mut normalizer, rank0, 2, host_remove);
+        let host = run_on(
+            &mut normalizer,
+            rank0,
+            2,
+            on(removed(&[E_IX]), "CPU_PINNED"),
+        );
         assert_eq!(removed_ids(&host), if scoped { vec![] } else { vec![E_IX] });
 
         let clear = run_on(&mut normalizer, rank0, 3, cleared());
