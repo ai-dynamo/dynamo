@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Exercise the vCluster setup retries and the port-forward watchdog with fake
-kubectl, helm, curl, timeout, sleep and date: no cluster and no real waits."""
+kubectl, helm, curl, timeout, sleep and date, and no cluster. The fakes cut most
+waits short. The process-group tests at the end of the file run the real timeout
+and sleep, and a few other tests wait 1 to 2 s for real."""
 
 import base64
 import fnmatch
@@ -1779,6 +1781,15 @@ HPM_OWN_PENDING = (
     "::warning::The pending vcluster-hpm revision may be this job's own; the step "
     "passes only if the DaemonSet already exists and rolls out"
 )
+HPM_ONLY_WRITER = (
+    "::warning::This job is the only writer of vcluster-hpm, so no other job "
+    "finishes its pending revision; the step passes only if the DaemonSet already "
+    "exists and rolls out"
+)
+HPM_NO_DAEMONSET = (
+    "::error::No vcluster-hpm DaemonSet appeared within 300s; the job that left "
+    "the pending revision may have stopped"
+)
 
 
 def run_hostpath_mapper_step(tmp_path, namespace, reset_existing):
@@ -1910,6 +1921,41 @@ def test_hostpath_mapper_does_not_wait_for_its_own_pending_revision(
         assert HPM_DAEMONSET_NOT_FOUND in result.stderr
 
 
+@pytest.mark.parametrize("pending", ["before-the-call", "unreadable-history"])
+def test_hostpath_mapper_owner_does_not_wait_for_a_daemonset_nobody_creates(
+    stubs, monkeypatch, pending
+):
+    # The owner is the only writer of vcluster-hpm in its namespace. A pending
+    # revision that it does not clean is one that an earlier attempt of this
+    # run left, or one that its own attempt wrote after a failed history read.
+    if pending == "before-the-call":
+        monkeypatch.setenv(
+            "REVISIONS", json.dumps([{"revision": 1, "status": "pending-install"}])
+        )
+    else:
+        monkeypatch.setenv("HISTORY_FAIL_AT", "1")
+        monkeypatch.setenv("HISTORY_FAIL_ERROR", HELM_UNREACHABLE_EOF)
+        monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+        monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
+        monkeypatch.setenv("FAILURES", "1")
+        monkeypatch.setenv("FAIL_MATCH", "--no-such-argument")
+    monkeypatch.setenv(
+        "ABSENT", json.dumps([[HPM_DAEMONSET, HPM_DAEMONSET_NOT_FOUND, None]])
+    )
+
+    result = run_hostpath_mapper_step(stubs, "gh-id-1-checkpoint-vllm-dt", "true")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert HPM_ONLY_WRITER in result.stdout
+    assert HPM_ADOPTING not in result.stdout
+    # One rollout check of what exists fails at once, with no wait for a
+    # DaemonSet that nobody creates.
+    assert daemonset_calls(stubs, "get") == []
+    assert len(daemonset_calls(stubs, "rollout")) == 1
+    assert HPM_DAEMONSET_NOT_FOUND in result.stderr
+    assert clock(stubs) <= 5
+
+
 def test_hostpath_mapper_stops_waiting_for_a_daemonset_nobody_creates(
     stubs, monkeypatch
 ):
@@ -1927,10 +1973,7 @@ def test_hostpath_mapper_stops_waiting_for_a_daemonset_nobody_creates(
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert HPM_ADOPTING in result.stdout
-    assert (
-        "::error::The concurrent vcluster-hpm install created no DaemonSet within 300s"
-        in result.stdout
-    )
+    assert HPM_NO_DAEMONSET in result.stdout
     assert daemonset_calls(stubs, "rollout") == []
     # The last lookup starts before the 300 s deadline.
     assert 300 <= clock(stubs) <= 300 + 25 + 5
@@ -1953,7 +1996,7 @@ def test_hostpath_mapper_stops_at_a_daemonset_lookup_that_fails_otherwise(
     assert result.returncode != 0, result.stdout + result.stderr
     assert HPM_ADOPTING in result.stdout
     assert HPM_DAEMONSET_FORBIDDEN in result.stderr
-    assert "created no DaemonSet" not in result.stdout
+    assert HPM_NO_DAEMONSET not in result.stdout
     assert len(daemonset_calls(stubs, "get")) == 1
     assert daemonset_calls(stubs, "rollout") == []
 
@@ -3025,6 +3068,33 @@ def test_watchdog_keeps_a_port_forward_that_has_not_run_kubectl_yet(tmp_path):
     assert event_times(events, "start") == [0], output
 
 
+@pytest.mark.timeout(30)
+def test_watchdog_stops_a_port_forward_that_has_not_run_kubectl_by_its_start_grace(
+    tmp_path,
+):
+    # This version of the script keeps the first port-forward before its exec
+    # until another one runs kubectl, so it still has the watchdog's command
+    # line when its 30 s start grace ends. It writes its own start record,
+    # which the fake sleep waits for.
+    start = 'kubectl "${pf_args[@]}" >> "${log_file}" 2>&1 &'
+    held = (
+        '{ if [ ! -e "$SIM/held" ]; then : > "$SIM/held"; '
+        'echo "0 0" > "$SIM/pf_$BASHPID"; '
+        'while [ ! -e "$SIM/starts" ]; do /bin/sleep 0.01; done; fi; '
+        'exec kubectl "${pf_args[@]}"; } >> "${log_file}" 2>&1 &'
+    )
+    text = WATCHDOG_SCRIPT.read_text()
+    assert text.count(start) == 1
+    script = tmp_path / "watchdog.sh"
+    script.write_text(text.replace(start, held))
+    output, events, _ = run_watchdog(tmp_path, end=40, script=script)
+
+    assert "did not print 'Forwarding from' within 30s" in output, output
+    assert "leaving it alone" not in output, output
+    # SIGTERM ended it before its exec, so only its replacement ran kubectl.
+    assert len(event_times(events, "start")) == 1, output
+
+
 # Fakes for the connect step: the port-forward answers once it runs, and
 # vcluster prints a kubeconfig.
 CONNECT_KUBECTL = """#!/bin/sh
@@ -3425,19 +3495,45 @@ def test_step_time_cap_stops_an_attempt_and_its_children(tmp_path):
 
 
 @needs_gnu_timeout
-def test_signal_between_the_fork_and_the_traps_still_stops_the_attempt(tmp_path):
-    # Once kubectl runs, the DEBUG trap sends TERM to the attempt's shell,
-    # which started timeout but has no traps that know its pid yet.
+@pytest.mark.parametrize("name,expected", [("TERM", 143), ("INT", 130), ("HUP", 129)])
+def test_signal_between_the_fork_and_the_traps_still_stops_the_attempt(
+    tmp_path, name, expected
+):
+    # Once kubectl runs, the DEBUG trap sends the signal to the attempt's
+    # shell, which started timeout but has no traps that know its pid yet.
     script = (
         "set -T\n"
         """trap '[[ "$BASH_COMMAND" != "pid=\\$!" ]] || { """
         """until [[ -s "$WORK/kubectl.pid" ]]; do sleep 0.05; done; """
-        """: > "$WORK/signalled"; kill -TERM "$BASHPID"; }' DEBUG\n"""
+        f""": > "$WORK/signalled"; kill -{name} "$BASHPID"; }}' DEBUG\n"""
         'source "$1"; CI_RETRY_DELAYS=(); retry_kubectl get ns'
     )
-    code, _, err, elapsed, running = run_leaving_kubectl(tmp_path, "hang", script)
+    # A shell cannot trap a signal that was ignored when it started, as INT
+    # is for a background job.
+    code, _, err, elapsed, running = run_leaving_kubectl(
+        tmp_path, "hang", script, wrapper=("env", f"--default-signal={name}")
+    )
 
     assert (tmp_path / "work/signalled").exists()
-    assert code != 0, err
+    assert code == expected, err
     assert elapsed < 6
     assert not running
+
+
+# Until timeout makes its group, the attempt's pid runs no command, and it
+# can lose a signal: a background job ignores INT, and the fork of timeout
+# can drop a TERM before its exec. The stop must not wait on such a pid.
+@pytest.mark.parametrize(
+    "job,name,expected",
+    [("sleep 5", "INT", 130), ("(trap '' TERM; exec sleep 5)", "TERM", 143)],
+    ids=["ignored-int", "ignored-term"],
+)
+def test_stop_ends_an_attempt_that_has_no_group_yet(job, name, expected):
+    started = time.monotonic()
+    # The pause lets the job ignore the signal before the stop sends it.
+    result = run_bash(
+        f'source "$1"; {job} & sleep 0.2; _ci_retry_stop "$!" {name} {expected}'
+    )
+
+    assert result.returncode == expected, result.stderr
+    assert time.monotonic() - started < 3

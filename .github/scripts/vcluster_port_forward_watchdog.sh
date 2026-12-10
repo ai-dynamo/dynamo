@@ -41,6 +41,7 @@ pf_args=(port-forward -n "${namespace}" "svc/${vcluster_name}" "${local_port}:44
 
 now=0           # waits of 1 s so far
 pf_pid=""
+pf_child=false  # start_pf started pf_pid
 pf_started=0    # value of now when the current port-forward started
 listening=false # it printed "Forwarding from"
 log_offset=0    # size of the log before its output
@@ -80,12 +81,15 @@ command_line() {
 # Succeed when pf_pid runs with the arguments that start_pf gives kubectl: a
 # stale pid file can name a pid that another process has now. The program
 # name is not checked, because a kubectl wrapper can exec another binary.
-# pf_running does not check this, because a new port-forward shows this
-# script's command line until its exec and none during it.
+# Until its exec, a port-forward that start_pf started shows this script's
+# command line, which then also counts. pf_running does not check this,
+# because a new port-forward shows no command line during its exec.
 pf_is_ours() {
     local line
     line=$(command_line "${pf_pid}") || return 1
     [[ "${line}" == *" ${pf_args[*]}" ]] && return 0
+    [[ "${pf_child}" == true && -n "${line}" && "${line}" == "$(command_line "$$")" ]] \
+        && return 0
     say "pid ${pf_pid} is not a kubectl port-forward to the vCluster; leaving it alone"
     return 1
 }
@@ -140,6 +144,7 @@ start_pf() {
     log_offset=$(wc -c < "${log_file}")
     kubectl "${pf_args[@]}" >> "${log_file}" 2>&1 &
     pf_pid=$!
+    pf_child=true
     echo "${pf_pid}" > "${pid_file}"
     pf_started=${now}
     listening=false

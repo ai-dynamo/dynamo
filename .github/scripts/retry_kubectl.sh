@@ -127,7 +127,7 @@ _ci_retry_bounded() {
     local seconds="$1" pid status=0 signal="" code=""
     shift
     # A signal that comes before the traps below know the pid is noted here,
-    # and stops the group once they do.
+    # and stops the attempt once they do.
     trap 'signal=TERM code=143' TERM
     trap 'signal=INT code=130' INT
     trap 'signal=HUP code=129' HUP
@@ -146,8 +146,10 @@ _ci_retry_bounded() {
 
 # Trap of _ci_retry_bounded: send signal $2 to the group of timeout pid $1,
 # wait for timeout, kill what is left in the group, and exit with status $3.
+# Until timeout makes its group, which it does before it starts the command,
+# pid $1 runs no command and can lose the signal, so it gets SIGKILL.
 _ci_retry_stop() {
-    kill -s "$2" -- "-$1" 2>/dev/null || kill -s "$2" "$1" 2>/dev/null || true
+    kill -s "$2" -- "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null || true
     wait "$1" 2>/dev/null || true
     kill -KILL -- "-$1" 2>/dev/null || true
     exit "$3"
@@ -410,8 +412,9 @@ _ci_helm_clean_before_attempt() {
 # pending before the call, so the revision is newer than the history read
 # then, and a retried attempt failed after the point where helm writes the
 # release. Nobody will finish such a revision, so a caller that waits for a
-# concurrent install to finish should not wait for this one. In every other
-# case the pending revision is another job's.
+# concurrent install to finish should not wait for this one. Without the
+# message, the revision can be another job's, one that a stopped run left, or
+# this call's own when the history read before the call failed.
 CI_HELM_OWN_PENDING_MESSAGE='retry_helm: the pending revision may come from this call'
 
 # The errors of the steps that helm 3 runs before it writes the release
