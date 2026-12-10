@@ -13,9 +13,10 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 @pytest.fixture(scope="module")
 def adapter():
-    path = Path(__file__).resolve().parents[2] / "examples/backends/laya/adapter.py"
-    if not path.is_file():
-        pytest.skip("Laya example not included in this checkout")
+    path = (
+        Path(__file__).resolve().parents[2] / "examples/decision-model/laya/adapter.py"
+    )
+    assert path.is_file(), f"Laya example adapter not found at {path}"
     pytest.importorskip("laya", minversion="0.5.12")
     spec = importlib.util.spec_from_file_location("laya_example_adapter", path)
     assert spec is not None and spec.loader is not None

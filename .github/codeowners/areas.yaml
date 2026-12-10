@@ -227,10 +227,10 @@ areas:
   - components/src/dynamo/common/tests/
   - components/src/dynamo/common/utils/
   - components/src/dynamo/experimental/
-  - examples/backends/laya/
   - examples/backends/sample/
   - examples/common/
   - examples/custom_backend/
+  - examples/decision-model/laya/
   - lib/backends/common/
   - lib/backends/common/examples/
   - lib/backends/plugins/

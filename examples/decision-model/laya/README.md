@@ -15,7 +15,7 @@ Install the PyTorch CUDA wheel before the other runtime packages:
 
 ```bash
 uv pip install --index-url https://download.pytorch.org/whl/cu130 'torch==2.14.1+cu130'
-uv pip install -r examples/backends/laya/requirements.txt
+uv pip install -r examples/decision-model/laya/requirements.txt
 ```
 
 If you have a shared Hugging Face cache, set `HF_HOME` before downloading. Fetch only the files used by the pinned root checkpoint:
@@ -67,7 +67,7 @@ In the launch terminal, run the following command block. Both processes share a 
   trap 'kill -TERM "$laya_frontend_pid" 2>/dev/null || true; wait "$laya_frontend_pid" 2>/dev/null || true' EXIT
 
   HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-    python examples/backends/laya/worker.py --model-path "$laya_snapshot"
+    python examples/decision-model/laya/worker.py --model-path "$laya_snapshot"
 )
 ```
 
@@ -82,7 +82,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/models
 
 uv venv --python 3.12 .venv-laya-client
 uv pip install --python .venv-laya-client/bin/python 'openai==3.26.0' 'typesafe-sdk==0.7.2'
-.venv-laya-client/bin/python examples/backends/laya/smoke.py --origin http://127.0.0.1:8000
+.venv-laya-client/bin/python examples/decision-model/laya/smoke.py --origin http://127.0.0.1:8000
 ```
 
 The smoke script uses the official OpenAI and Jev SDKs. The OpenAI SDK takes the API root with `/v1`; the Jev SDK takes the server origin without it.
