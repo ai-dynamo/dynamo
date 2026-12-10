@@ -45,7 +45,6 @@ struct RequestMeta {
     session_id: String,
     prompt_tokens: usize,
     standalone_cached_tokens: usize,
-    prompt_hashes: Vec<u64>,
     session_final: bool,
     progress: RequestProgress,
 }
@@ -203,11 +202,8 @@ impl RequestClassifier for DuruClassifier {
         let session_id = session.session_id().to_owned();
         let session_final = session.session_final() == Some(true);
         let prompt_tokens = info.isl_tokens();
-        let prompt_hashes = request
-            .sequence_hashes()
-            .map(<[u64]>::to_vec)
-            .unwrap_or_default();
         let progress = request.progress().clone();
+        let prompt_hashes = progress.prompt_sequence_hashes().unwrap_or_default();
         let registration = RequestRegistration::new(
             request_id.clone(),
             session_id.clone(),
@@ -227,7 +223,7 @@ impl RequestClassifier for DuruClassifier {
                 .map_err(|error| Box::new(error) as Box<RequestClassifierError>)?;
             let standalone_cached_tokens = inner.history.begin_turn(
                 &session_id,
-                &prompt_hashes,
+                prompt_hashes,
                 prompt_tokens,
                 self.inner.block_size,
                 now,
@@ -250,7 +246,6 @@ impl RequestClassifier for DuruClassifier {
                     session_id: session_id.clone(),
                     prompt_tokens,
                     standalone_cached_tokens,
-                    prompt_hashes,
                     session_final,
                     progress,
                 },
@@ -295,7 +290,7 @@ impl RequestClassifier for DuruClassifier {
                         let output_hashes = meta.progress.output_sequence_hashes();
                         inner.history.finish_turn(
                             &meta.session_id,
-                            &meta.prompt_hashes,
+                            meta.progress.prompt_sequence_hashes().unwrap_or_default(),
                             &output_hashes,
                             true,
                             meta.session_final,
@@ -328,7 +323,7 @@ impl RequestClassifier for DuruClassifier {
                         };
                         inner.history.finish_turn(
                             &meta.session_id,
-                            &meta.prompt_hashes,
+                            meta.progress.prompt_sequence_hashes().unwrap_or_default(),
                             &output_hashes,
                             generated,
                             meta.session_final,
@@ -583,7 +578,7 @@ pub(crate) fn request_classifier_provider(
 
 #[cfg(test)]
 mod tests {
-    use dynamo_kv_router::plugins::testing::{classify, classify_request, with_sequence_hashes};
+    use dynamo_kv_router::plugins::testing::{classify, classify_request};
 
     use super::*;
 
@@ -607,45 +602,69 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_block_history_credits_only_uncached_work() {
-        let mut classifier = test_classifier(DuruConfig::default());
+        use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
+        use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
+        use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
+        use dynamo_scheduler::ScheduleRequest;
+        use tokio_util::sync::CancellationToken;
+
+        let classifier = test_classifier(DuruConfig::default());
         assert_eq!(
             classifier.required_request_inputs(),
             RequestInputs::OUTPUT_HASHES
         );
-
-        let worker = WorkerWithDpRank::new(1, 0);
-        let session = SessionContext::new("s1".into(), None, None, None);
+        let shared = Arc::clone(&classifier.inner);
+        let cancel = CancellationToken::new();
+        let (scheduler, _configs) = local_test_scheduler(
+            HashMap::from([(1, Default::default())]),
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            cancel.clone(),
+        );
+        assert!(scheduler.install_request_classifier(Box::new(classifier), cancel.clone()));
+        let turn = |id: &str, tokens| ScheduleRequest {
+            session_context: Some(SessionContext::new("s1".into(), None, None, None)),
+            // The logical history is available even when load tracking supplies no hashes.
+            token_seq: None,
+            ..test_schedule_request(
+                ScheduleMode::TrackedWithLifecycle {
+                    request_id: id.into(),
+                },
+                tokens,
+            )
+        };
 
         // Turn 1: 32 prompt tokens (2 blocks) -> cold, 0 standalone cached.
-        let req1 = with_sequence_hashes(
-            classify_request(32, Some("r1"), Some(session.clone()), None),
-            &[100, 200],
-        );
-        classify(&mut classifier, req1).unwrap();
-        classifier
-            .on_event(ClassifyEvent::Sent {
-                request_id: "r1".into(),
-                worker,
-            })
-            .await;
-        classifier
-            .on_event(ClassifyEvent::Completed {
-                request_id: "r1".into(),
-                worker,
-                context_tokens: Some(48),
-            })
-            .await;
+        let mut first = scheduler.begin_request_lifecycle("r1").unwrap().unwrap();
+        first.observe_prompt_sequence_hashes(vec![100, 200]);
+        scheduler
+            .schedule_request_admitted(turn("r1", 32))
+            .await
+            .unwrap();
+        first.sent(WorkerWithDpRank::new(1, 0));
+        first.observe_context_tokens(48);
+        first.observe_output_sequence_hashes([300]);
+        first.complete();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shared.state.lock().requests.contains_key("r1") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("classifier should process the first completion");
 
-        // Turn 2: 48 prompt tokens reusing the first 2 blocks (32 tokens) -> only 16 uncached.
-        let req2 = with_sequence_hashes(
-            classify_request(48, Some("r2"), Some(session), None),
-            &[100, 200, 300],
+        // Turn 2: 64 prompt tokens reusing the first 3 blocks (48 tokens) -> only 16 uncached.
+        let mut second = scheduler.begin_request_lifecycle("r2").unwrap().unwrap();
+        second.observe_prompt_sequence_hashes(vec![100, 200, 300, 400]);
+        scheduler
+            .schedule_request_admitted(turn("r2", 64))
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.state.lock().requests["r2"].standalone_cached_tokens,
+            48
         );
-        classify(&mut classifier, req2).unwrap();
-        {
-            let inner = classifier.inner.state.lock();
-            assert_eq!(inner.requests["r2"].standalone_cached_tokens, 32);
-        }
+        cancel.cancel();
     }
 
     #[tokio::test(start_paused = true)]
