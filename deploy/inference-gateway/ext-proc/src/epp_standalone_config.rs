@@ -363,13 +363,29 @@ mod tests {
         Ok(cfg)
     }
 
-    #[test]
-    fn mode_defaults_to_dynamo_when_unset() {
-        assert_eq!(parse_mode(&[]).unwrap(), EppMode::DynamoRuntime);
+    const REQUIRED_ENV: [(&str, &str); 6] = [
+        ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
+        ("POD_NAMESPACE", "inference"),
+        ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
+        ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
+        ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
+        ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
+    ];
+
+    fn env_with_override<'a>(key: &'a str, value: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+        let mut env: Vec<_> = REQUIRED_ENV
+            .into_iter()
+            .filter(|(existing, _)| *existing != key)
+            .collect();
+        if let Some(value) = value {
+            env.push((key, value));
+        }
+        env
     }
 
     #[test]
-    fn mode_parses_known_values() {
+    fn mode_and_container_discovery_guards() {
+        assert_eq!(parse_mode(&[]).unwrap(), EppMode::DynamoRuntime);
         assert_eq!(
             parse_mode(&[("DYN_EPP_MODE", "standalone")]).unwrap(),
             EppMode::Standalone
@@ -378,47 +394,27 @@ mod tests {
             parse_mode(&[(DYN_EPP_MODE, DYNAMO_RUNTIME_MODE)]).unwrap(),
             EppMode::DynamoRuntime
         );
-    }
-
-    #[test]
-    fn mode_rejects_unknown_value() {
         // An unknown value must fail fast, not silently boot full-dynamo mode.
         assert!(parse_mode(&[("DYN_EPP_MODE", "nonsense-mode")]).is_err());
-    }
 
-    #[test]
-    fn container_discovery_mode_rejected_for_standalone() {
+        assert!(reject_unsupported_container_discovery(&getter(&[])).is_ok());
+        assert!(
+            reject_unsupported_container_discovery(&getter(&[("DYN_KUBE_DISCOVERY_MODE", "pod")]))
+                .is_ok()
+        );
         assert!(
             reject_unsupported_container_discovery(&getter(&[(
                 "DYN_KUBE_DISCOVERY_MODE",
                 "container"
             )]))
             .is_err(),
-            "intra-pod failover's container discovery must fail fast in standalone mode, \
-             not silently exclude every pod from the worker index"
+            "intra-pod failover's container discovery must fail fast in standalone mode"
         );
     }
 
     #[test]
-    fn pod_discovery_mode_and_unset_are_fine_for_standalone() {
-        assert!(reject_unsupported_container_discovery(&getter(&[])).is_ok());
-        assert!(
-            reject_unsupported_container_discovery(&getter(&[("DYN_KUBE_DISCOVERY_MODE", "pod")]))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn parses_required_and_defaults() {
-        let cfg = parse_cfg(&[
-            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-        ])
-        .expect("config should parse");
+    fn parses_required_defaults_and_optional_overrides() {
+        let cfg = parse_cfg(&REQUIRED_ENV).expect("config should parse");
         assert_eq!(cfg.selector_threads, DEFAULT_SELECTOR_THREADS);
         // No peer service => single-replica (replica sync off).
         assert!(cfg.peer_replication.is_none());
@@ -437,22 +433,34 @@ mod tests {
         assert!(cfg.replay_port.is_none());
         assert!(cfg.total_kv_blocks.is_none());
         assert_eq!(cfg.max_inflight_requests, DEFAULT_MAX_INFLIGHT_REQUESTS);
-    }
 
-    #[test]
-    fn missing_pod_namespace_fails() {
-        // POD_NAMESPACE is the single namespace source (downward API); without
-        // it the EPP can't watch its pool, pods, or peers.
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
+        let overrides = parse_cfg(&[
+            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
+            ("POD_NAMESPACE", "inference"),
+            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
+            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
+            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
+            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
+            ("DYN_EPP_KV_EVENT_REPLAY_PORT", "5558"),
+            ("DYN_EPP_MAX_INFLIGHT_REQUESTS", "256"),
+            ("DYN_EPP_TOKENIZER_MAX_RESPONSE_BYTES", "33554432"),
+        ])
+        .unwrap();
+        assert_eq!(overrides.replay_port, Some(5558));
+        assert_eq!(overrides.max_inflight_requests, 256);
+        assert_eq!(overrides.tokenizer_max_response_bytes, 32 * 1024 * 1024);
+
+        for (protocol, expected) in [
+            ("sglang-renderer", RendererProtocol::SglangRenderer),
+            ("trtllm-render", RendererProtocol::TrtllmRender),
+        ] {
+            let cfg = parse_cfg(&env_with_override(
+                "DYN_EPP_TOKENIZER_PROTOCOL",
+                Some(protocol),
+            ))
+            .unwrap();
+            assert_eq!(cfg.renderer_protocol, expected);
+        }
     }
 
     #[test]
@@ -461,14 +469,6 @@ mod tests {
         type Expected = Result<(u16, usize), &'static str>;
         type Case = (&'static str, ExtraEnv, Expected);
 
-        let required = [
-            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-        ];
         let cases: [Case; 6] = [
             (
                 "default port",
@@ -519,7 +519,7 @@ mod tests {
         ];
 
         for (name, extra, expected) in cases {
-            let mut env = required.to_vec();
+            let mut env = REQUIRED_ENV.to_vec();
             env.extend_from_slice(extra);
             match expected {
                 Ok((port, selector_threads)) => {
@@ -545,264 +545,69 @@ mod tests {
     }
 
     #[test]
-    fn missing_inference_pool_name_fails() {
-        assert!(
-            parse_cfg(&[
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn zero_block_size_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "0"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn data_parallel_size_above_one_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_EPP_DATA_PARALLEL_SIZE", "2"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn replay_port_is_optional_and_uses_the_kv_event_name() {
-        let cfg = parse_cfg(&[
-            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ("DYN_EPP_KV_EVENT_REPLAY_PORT", "5558"),
-        ])
-        .unwrap();
-        assert_eq!(cfg.replay_port, Some(5558));
-    }
-
-    #[test]
-    fn zero_replay_port_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-                ("DYN_EPP_KV_EVENT_REPLAY_PORT", "0"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn zero_max_num_batched_tokens_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-                ("DYN_EPP_MAX_NUM_BATCHED_TOKENS", "0"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn max_inflight_requests_can_be_overridden() {
-        let cfg = parse_cfg(&[
-            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ("DYN_EPP_MAX_INFLIGHT_REQUESTS", "256"),
-        ])
-        .unwrap();
-        assert_eq!(cfg.max_inflight_requests, 256);
-    }
-
-    #[test]
-    fn zero_max_inflight_requests_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-                ("DYN_EPP_MAX_INFLIGHT_REQUESTS", "0"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn tokenizer_service_url_is_required() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn tokenizer_service_url_must_be_http() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "unix:///tmp/vllm.sock"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn tokenization_timeout_must_be_positive() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_EPP_TOKENIZATION_TIMEOUT_MS", "0"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn tokenizer_max_response_bytes_can_be_overridden() {
-        let cfg = parse_cfg(&[
-            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-            ("DYN_EPP_TOKENIZER_MAX_RESPONSE_BYTES", "33554432"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-        ])
-        .unwrap();
-
-        assert_eq!(cfg.tokenizer_max_response_bytes, 32 * 1024 * 1024);
-    }
-
-    #[test]
-    fn tokenizer_max_response_bytes_must_be_positive() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_EPP_TOKENIZER_MAX_RESPONSE_BYTES", "0"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn renderer_protocol_is_required() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn unsupported_renderer_protocol_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                (
-                    "DYN_EPP_TOKENIZER_SERVICE_URL",
-                    "http://sglang-tokenizer:30000"
-                ),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "sglang-tokenize"),
-                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn sglang_renderer_protocol_is_accepted() {
-        let cfg = parse_cfg(&[
-            ("DYN_EPP_INFERENCE_POOL_NAME", "sglang-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
+    fn rejects_missing_or_invalid_standalone_env_vars() {
+        for (case, key, value) in [
+            ("missing POD_NAMESPACE", "POD_NAMESPACE", None),
+            ("missing pool name", "DYN_EPP_INFERENCE_POOL_NAME", None),
+            ("zero block size", "DYN_KV_CACHE_BLOCK_SIZE", Some("0")),
             (
-                "DYN_EPP_TOKENIZER_SERVICE_URL",
-                "http://sglang-renderer:30000",
+                "data parallel size above one",
+                "DYN_EPP_DATA_PARALLEL_SIZE",
+                Some("2"),
             ),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "sglang-renderer"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
-        ])
-        .expect("sglang-renderer protocol should be accepted");
-        assert_eq!(cfg.renderer_protocol, RendererProtocol::SglangRenderer);
-    }
-
-    #[test]
-    fn trtllm_render_protocol_is_accepted() {
-        let cfg = parse_cfg(&[
-            ("DYN_EPP_INFERENCE_POOL_NAME", "trtllm-qwen-pool"),
-            ("POD_NAMESPACE", "inference"),
-            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://trtllm-render:8100"),
-            ("DYN_EPP_TOKENIZER_PROTOCOL", "trtllm-render"),
-            ("DYN_KV_CACHE_BLOCK_SIZE", "32"),
-        ])
-        .expect("trtllm-render protocol should be accepted");
-        assert_eq!(cfg.renderer_protocol, RendererProtocol::TrtllmRender);
+            (
+                "zero replay port",
+                "DYN_EPP_KV_EVENT_REPLAY_PORT",
+                Some("0"),
+            ),
+            (
+                "zero max batched tokens",
+                "DYN_EPP_MAX_NUM_BATCHED_TOKENS",
+                Some("0"),
+            ),
+            (
+                "zero max inflight requests",
+                "DYN_EPP_MAX_INFLIGHT_REQUESTS",
+                Some("0"),
+            ),
+            (
+                "missing tokenizer url",
+                "DYN_EPP_TOKENIZER_SERVICE_URL",
+                None,
+            ),
+            (
+                "non-http tokenizer url",
+                "DYN_EPP_TOKENIZER_SERVICE_URL",
+                Some("unix:///tmp/vllm.sock"),
+            ),
+            (
+                "zero tokenization timeout",
+                "DYN_EPP_TOKENIZATION_TIMEOUT_MS",
+                Some("0"),
+            ),
+            (
+                "zero tokenizer max response bytes",
+                "DYN_EPP_TOKENIZER_MAX_RESPONSE_BYTES",
+                Some("0"),
+            ),
+            (
+                "missing renderer protocol",
+                "DYN_EPP_TOKENIZER_PROTOCOL",
+                None,
+            ),
+            (
+                "unsupported renderer protocol",
+                "DYN_EPP_TOKENIZER_PROTOCOL",
+                Some("sglang-tokenize"),
+            ),
+        ] {
+            let error = parse_cfg(&env_with_override(key, value))
+                .expect_err(case)
+                .to_string();
+            assert!(
+                error.contains(key),
+                "{case}: expected error mentioning {key}, got: {error}"
+            );
+        }
     }
 }

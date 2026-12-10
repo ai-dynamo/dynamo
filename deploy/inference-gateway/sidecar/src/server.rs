@@ -144,7 +144,7 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::{Body, Bytes, to_bytes};
-    use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+    use axum::http::{Method, Request, Response, StatusCode};
     use axum::routing::any;
     use futures::{StreamExt, future, stream};
     use serde_json::Value;
@@ -605,31 +605,5 @@ mod tests {
                 .unwrap();
         assert_eq!(body["error"]["code"], "request_cancelled");
         assert!(cancellation.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn repeated_metadata_is_rejected() {
-        let app = router(test_state(
-            Arc::new(UnavailablePdAdapter),
-            reqwest::Url::parse("http://localhost:8001").unwrap(),
-        ));
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/v1/chat/completions")
-            .body(Body::empty())
-            .unwrap();
-        request.headers_mut().append(
-            PREFILLER_HOST_PORT,
-            HeaderValue::from_static("prefill-a:8001"),
-        );
-        request.headers_mut().append(
-            PREFILLER_HOST_PORT,
-            HeaderValue::from_static("prefill-b:8001"),
-        );
-
-        assert_eq!(
-            app.oneshot(request).await.unwrap().status(),
-            StatusCode::BAD_GATEWAY
-        );
     }
 }

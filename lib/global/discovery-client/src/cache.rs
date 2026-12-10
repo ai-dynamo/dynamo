@@ -600,6 +600,9 @@ mod tests {
 
         source.answer(true, &[("b", 16), ("c", 8)]);
         assert_eq!(next_pools(&mut pools).await, ["b=16", "c=8"]);
+
+        source.answer(true, &[]);
+        assert!(next_pools(&mut pools).await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -693,18 +696,6 @@ mod tests {
         assert_eq!(cache.freshness(), Freshness::Current);
         assert!(!pools.has_changed().unwrap());
         assert_eq!(pool_workers(&pools.borrow()), ["a=8", "b=8"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_complete_empty_list_removes_every_pool() {
-        let source = FakePools::default();
-        source.answer(true, &[("a", 8), ("b", 8)]);
-        let cache = spawn_pool_cache(&source);
-        let mut pools = cache.subscribe();
-        assert_eq!(next_pools(&mut pools).await, ["a=8", "b=8"]);
-
-        source.answer(true, &[]);
-        assert!(next_pools(&mut pools).await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

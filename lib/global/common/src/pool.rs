@@ -169,19 +169,19 @@ mod tests {
     }
 
     #[test]
-    fn identity_survives_deriver_restart() {
+    fn v1_pool_id_deriver_pins_vector_separates_components_and_serializes_as_string() {
+        let deriver = V1PoolIdDeriver;
         let pool = key("ohio", "dynamo", "mocker-1");
+        let original = deriver.derive(&pool);
         // Pinned: changing the derivation changes every deployed pool's ID.
         assert_eq!(
-            V1PoolIdDeriver.derive(&pool).as_str(),
+            original.as_str(),
             "pool-v1-2d83e849329ee9362567e384ac43e4d13db27a2b6a00cb79a8be9024504c56ae"
         );
-    }
-
-    #[test]
-    fn moving_or_renaming_a_dgd_changes_identity() {
-        let deriver = V1PoolIdDeriver;
-        let original = deriver.derive(&key("ohio", "dynamo", "mocker-1"));
+        assert_eq!(
+            serde_json::to_string(&original).unwrap(),
+            format!("\"{original}\"")
+        );
         for changed in [
             key("west", "dynamo", "mocker-1"),
             key("ohio", "other", "mocker-1"),
@@ -189,11 +189,6 @@ mod tests {
         ] {
             assert_ne!(original, deriver.derive(&changed));
         }
-    }
-
-    #[test]
-    fn component_boundaries_cannot_alias() {
-        let deriver = V1PoolIdDeriver;
         assert_ne!(
             deriver.derive(&key("ab", "c", "d")),
             deriver.derive(&key("a", "bc", "d")),
@@ -201,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_coordinates() {
+    fn pool_key_validates_coordinates_displays_and_checks_json() {
         assert_eq!(
             PoolKey::new("", "dynamo", "mocker-1"),
             Err(PoolKeyError::InvalidField {
@@ -216,25 +211,9 @@ mod tests {
             PoolKey::new("ohio", "dynamo", "mocker\n1"),
             Err(PoolKeyError::InvalidField { field: "dgd_name" })
         );
-    }
 
-    #[test]
-    fn api_representation_is_an_opaque_string() {
-        let id = V1PoolIdDeriver.derive(&key("ohio", "dynamo", "mocker-1"));
-        assert_eq!(serde_json::to_string(&id).unwrap(), format!("\"{id}\""));
-    }
-
-    #[test]
-    fn a_key_displays_as_its_name_for_people() {
-        assert_eq!(
-            key("ohio", "dynamo", "mocker-1").to_string(),
-            "ohio/dynamo/mocker-1"
-        );
-    }
-
-    #[test]
-    fn key_json_is_checked_when_read() {
         let pool = key("ohio", "dynamo", "mocker-1");
+        assert_eq!(pool.to_string(), "ohio/dynamo/mocker-1");
         let json = serde_json::json!({"cluster_id": "ohio", "namespace": "dynamo", "dgd_name": "mocker-1"});
         assert_eq!(serde_json::to_value(&pool).unwrap(), json);
         assert_eq!(serde_json::from_value::<PoolKey>(json).unwrap(), pool);

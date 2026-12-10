@@ -668,28 +668,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_engine_supports_multiple_model_bindings() {
-        let bindings = Arc::new(RwLock::new(HashMap::from([
-            ("model-a".to_string(), Indexer::None),
-            ("model-b".to_string(), Indexer::None),
-        ])));
-        let engine = ServedIndexerQueryEngine { bindings };
-        let request = SingleIn::new(IndexerQueryRequest {
-            model_name: "model-b".to_string(),
-            block_hashes: vec![LocalBlockHash(1)],
-            device_only: false,
-            max_reusable_blocks: None,
-        });
-
-        let mut stream = engine.generate(request).await.unwrap();
-
-        assert!(matches!(
-            stream.next().await.map(IndexerQueryResponse::from),
-            Some(IndexerQueryResponse::TieredScores(_))
-        ));
-    }
-
-    #[tokio::test]
     async fn query_engine_does_not_serve_side_indexer_matches() {
         let worker = WorkerWithDpRank::new(7, 0);
         let block_hashes = vec![LocalBlockHash(11), LocalBlockHash(12)];
@@ -805,8 +783,28 @@ mod tests {
             let _ = lt.dump_events().await.unwrap();
         }
 
-        let bindings = Arc::new(RwLock::new(HashMap::from([("m".to_string(), indexer)])));
+        let bindings = Arc::new(RwLock::new(HashMap::from([
+            ("m".to_string(), indexer),
+            ("none".to_string(), Indexer::None),
+        ])));
         let engine = ServedIndexerQueryEngine { bindings };
+        let mut none_stream = engine
+            .generate(SingleIn::new(IndexerQueryRequest {
+                model_name: "none".to_string(),
+                block_hashes: vec![LocalBlockHash(11)],
+                device_only: false,
+                max_reusable_blocks: None,
+            }))
+            .await
+            .unwrap();
+        let Some(IndexerQueryResponse::TieredScores(none_wire)) =
+            none_stream.next().await.map(IndexerQueryResponse::from)
+        else {
+            panic!("expected TieredScores response for Indexer::None");
+        };
+        assert!(none_wire.device.scores.is_empty());
+        assert!(none_wire.lower_tier.is_empty());
+
         let mut stream = engine
             .generate(SingleIn::new(IndexerQueryRequest {
                 model_name: "m".to_string(),
@@ -860,58 +858,9 @@ mod tests {
                 .and_then(|d| d.hits.get(&worker).copied()),
             Some(1)
         );
-    }
 
-    /// `device_only=true` must skip the lower-tier walk: the response carries
-    /// the device overlap but no per-tier entries, even when the underlying
-    /// indexer holds host-pinned data.
-    #[tokio::test]
-    async fn query_engine_device_only_skips_lower_tiers() {
-        let worker = WorkerWithDpRank::new(7, 0);
-        let indexer = Indexer::Single {
-            primary: KvIndexer::new(
-                CancellationToken::new(),
-                4,
-                Arc::new(KvIndexerMetrics::new_unregistered()),
-            ),
-            lower_tier: LowerTierIndexers::new(1, 4),
-            approx: None,
-            primary_records_routing_decisions: false,
-            session_updates: None,
-        };
-
-        indexer
-            .try_apply_event(store_event(7, 0, 1, &[], &[11, 12], StorageTier::Device))
-            .await
-            .unwrap();
-        indexer
-            .try_apply_event(store_event(
-                7,
-                0,
-                2,
-                &[11, 12],
-                &[13],
-                StorageTier::HostPinned,
-            ))
-            .await
-            .unwrap();
-
-        let Indexer::Single {
-            primary,
-            lower_tier,
-            ..
-        } = &indexer
-        else {
-            unreachable!()
-        };
-        let _ = primary.flush().await;
-        for lt in lower_tier.all() {
-            let _ = lt.dump_events().await.unwrap();
-        }
-
-        let bindings = Arc::new(RwLock::new(HashMap::from([("m".to_string(), indexer)])));
-        let engine = ServedIndexerQueryEngine { bindings };
-        let mut stream = engine
+        // `device_only=true` skips the lower-tier walk while keeping device overlap.
+        let mut device_only_stream = engine
             .generate(SingleIn::new(IndexerQueryRequest {
                 model_name: "m".to_string(),
                 block_hashes: vec![LocalBlockHash(11), LocalBlockHash(12), LocalBlockHash(13)],
@@ -920,15 +869,16 @@ mod tests {
             }))
             .await
             .unwrap();
-
-        let Some(IndexerQueryResponse::TieredScores(wire)) =
-            stream.next().await.map(IndexerQueryResponse::from)
+        let Some(IndexerQueryResponse::TieredScores(device_only_wire)) = device_only_stream
+            .next()
+            .await
+            .map(IndexerQueryResponse::from)
         else {
             panic!("expected TieredScores response");
         };
-
         assert_eq!(
-            wire.device
+            device_only_wire
+                .device
                 .scores
                 .iter()
                 .find(|(w, _)| *w == worker)
@@ -937,9 +887,9 @@ mod tests {
             "device should still report 2 overlap blocks"
         );
         assert!(
-            wire.lower_tier.is_empty(),
+            device_only_wire.lower_tier.is_empty(),
             "device_only=true must omit lower-tier entries, got {:?}",
-            wire.lower_tier
+            device_only_wire.lower_tier
         );
     }
 }

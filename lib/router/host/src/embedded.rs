@@ -649,17 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_request_defaults_unreported_capacity() {
-        let key = RoutingPartitionId::new("model", DEFAULT_ROUTING_GROUP);
-        let request =
-            worker_request_from_runtime_config(7, &ModelRuntimeConfig::default(), &key, 16, false);
-        assert_eq!(
-            request.max_num_batched_tokens,
-            Some(DEFAULT_MAX_BATCHED_TOKENS)
-        );
-    }
-
-    #[test]
     fn direct_kv_publishers_reach_the_catalog_record() {
         let key = RoutingPartitionId::new("model", DEFAULT_ROUTING_GROUP);
         let mut config = ModelRuntimeConfig {
@@ -672,6 +661,10 @@ mod tests {
             serde_json::json!({"0": "tcp://engine:5557", "1": "tcp://engine:5558"}),
         );
         let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        assert_eq!(
+            request.max_num_batched_tokens,
+            Some(DEFAULT_MAX_BATCHED_TOKENS)
+        );
         assert_eq!(
             request.kv_events_endpoints,
             HashMap::from([

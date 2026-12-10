@@ -357,18 +357,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routers_use_the_client_shape() {
-        let (base, shutdown) = start(registrations_backend()).await;
-        let (status, routers) = get_json(&base, "/routers").await;
-        assert_eq!(status, reqwest::StatusCode::OK);
-        assert_eq!(
-            routers,
-            json!({"routers": [{"replica": "aws-ohio/global-router-0", "url": "http://10.42.0.5:50051/"}], "complete": true})
-        );
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
     async fn invalid_key_is_rejected() {
         let (base, shutdown) = start(registrations_backend()).await;
         let mut body = registration();

@@ -424,15 +424,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_model_paths_and_multiple_frontends() {
+    fn parses_model_paths_and_rejects_missing_models_or_non_http_frontends() {
         let pool =
             parse_pool("ohio/dynamo/blue=Qwen/Qwen3@http://blue:8000,https://green:8000").unwrap();
         assert_eq!(pool.model, "Qwen/Qwen3");
         assert_eq!(pool.frontends.len(), 2);
-    }
 
-    #[test]
-    fn rejects_missing_models_and_non_http_frontends() {
         for value in [
             "ohio/ns/pool=@http://pool:8000",
             "ohio/ns/pool=m@file:///tmp/pool",

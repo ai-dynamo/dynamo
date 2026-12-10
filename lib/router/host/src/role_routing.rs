@@ -224,24 +224,11 @@ mod tests {
     }
 
     #[test]
-    fn advertised_prefill_kv_config_never_tracks_active_blocks() {
-        let mut advertised = RouterConfig::new(RouterMode::KV, KvRouterConfig::default());
-        advertised.kv_router_config.router_track_active_blocks = true;
-        advertised.kv_router_config.router_temperature = 0.5;
-
-        let resolved =
-            prefill_routing(Some(advertised), decode(RouterMode::RoundRobin, None)).unwrap();
-
-        assert_eq!(resolved.router_mode, RouterMode::KV);
-        let kv_router_config = resolved.kv_router_config.expect("advertised KV config");
-        assert!(!kv_router_config.router_track_active_blocks);
-        assert_eq!(kv_router_config.router_temperature, 0.5);
-    }
-
-    #[test]
     fn prefill_hop_never_tracks_output_blocks() {
         let by_flag = KvRouterConfig {
+            router_track_active_blocks: true,
             router_track_output_blocks: true,
+            router_temperature: 0.5,
             ..Default::default()
         };
         let policy_file = tempfile::NamedTempFile::new().unwrap();
@@ -260,25 +247,36 @@ mod tests {
             router_track_active_blocks: false,
             ..frontend.clone()
         };
-        for (case, advertised, inherited) in [
-            ("inherited, set by flag", None, Some(handed_down(&by_flag))),
+        for (case, advertised, decode_mode, inherited) in [
+            (
+                "inherited, set by flag",
+                None,
+                RouterMode::KV,
+                Some(handed_down(&by_flag)),
+            ),
             (
                 "inherited, set in the policy file",
                 None,
+                RouterMode::KV,
                 Some(handed_down(&by_policy_file)),
             ),
             (
                 "advertised",
                 Some(RouterConfig::new(RouterMode::KV, by_flag)),
+                RouterMode::RoundRobin,
                 None,
             ),
         ] {
-            let mut decode = decode(RouterMode::KV, None);
+            let expects_advertised = advertised.is_some();
+            let mut decode = decode(decode_mode, None);
             decode.kv_router_config = inherited;
-            let mut resolved = prefill_routing(advertised, decode)
-                .unwrap()
-                .kv_router_config
-                .expect("KV config");
+            let routing = prefill_routing(advertised, decode).unwrap();
+            assert_eq!(routing.router_mode, RouterMode::KV, "{case}");
+            assert_eq!(routing.is_advertised, expects_advertised, "{case}");
+            let mut resolved = routing.kv_router_config.expect("KV config");
+            if expects_advertised {
+                assert_eq!(resolved.router_temperature, 0.5, "{case}");
+            }
             // The KV router applies the policy file again, then validates. An
             // invalid config keeps the hop from ever activating.
             resolved.apply_policy_config().unwrap();

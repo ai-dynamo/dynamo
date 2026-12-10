@@ -185,124 +185,150 @@ mod tests {
     }
 
     #[test]
-    fn valid_transport_configuration_is_accepted() {
-        valid_config().validate().unwrap();
-    }
-
-    #[test]
-    fn positive_limits_are_required() {
-        let mut config = valid_config();
-        config.max_pool_streams_total = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.max_subscribers_per_pool = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.max_initialized_pool_hubs = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.max_serving_load_subscribers = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.publication_queue_capacity = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.keepalive_timeout_ms = 0;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.snapshot_progress_timeout_ms = 0;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn arbitrary_bind_address_is_preserved() {
+    fn transport_configuration_validates_bounds_and_preserves_bind() {
         let wildcard: SocketAddr = "0.0.0.0:5561".parse().unwrap();
         let config = PoolRelayGrpcConfig::new(wildcard);
         assert_eq!(config.bind, wildcard);
         config.validate().unwrap();
-    }
 
-    #[test]
-    fn message_and_queue_limits_must_fit_a_maximum_cbi1_frame() {
-        let mut config = valid_config();
-        config.max_message_bytes = super::super::protocol::wire::images::IMAGES_MAX_FRAME_BYTES;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.publication_queue_bytes =
-            super::super::protocol::wire::images::IMAGES_MAX_FRAME_BYTES;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn tokio_channel_and_semaphore_capacities_are_bounded() {
-        macro_rules! assert_invalid {
-            ($field:ident, $value:expr) => {{
-                let mut config = valid_config();
-                config.$field = $value;
-                let error = config.validate().unwrap_err().to_string();
-                assert!(
-                    error.contains(stringify!($field)),
-                    "unexpected validation error for {}: {error}",
-                    stringify!($field)
-                );
-            }};
-        }
-
-        assert_invalid!(
-            load_fanout_capacity,
-            MAX_LOAD_FANOUT_CAPACITY.checked_add(1).unwrap()
-        );
+        let mut max_timers = valid_config();
+        max_timers.keepalive_interval_ms = MAX_TIMER_DURATION_MS;
+        max_timers.keepalive_timeout_ms = MAX_TIMER_DURATION_MS;
+        max_timers.pool_heartbeat_interval_ms = MAX_TIMER_DURATION_MS;
+        max_timers.readiness_heartbeat_interval_ms = MAX_TIMER_DURATION_MS;
+        max_timers.snapshot_progress_timeout_ms = MAX_TIMER_DURATION_MS;
+        max_timers.load_window_ms = MAX_TIMER_DURATION_MS;
+        max_timers.validate().unwrap();
 
         let above_semaphore_limit = tokio::sync::Semaphore::MAX_PERMITS.checked_add(1).unwrap();
-        assert_invalid!(publication_queue_capacity, above_semaphore_limit);
-        assert_invalid!(publication_encoding_concurrency, above_semaphore_limit);
-        assert_invalid!(max_catalog_subscribers, above_semaphore_limit);
-        assert_invalid!(max_pool_streams_total, above_semaphore_limit);
-        assert_invalid!(max_initialized_pool_hubs, above_semaphore_limit);
-        assert_invalid!(max_readiness_subscribers, above_semaphore_limit);
-        assert_invalid!(max_load_subscribers, above_semaphore_limit);
-        assert_invalid!(max_serving_load_subscribers, above_semaphore_limit);
-    }
-
-    #[test]
-    fn duration_values_must_fit_tokio_instant() {
-        macro_rules! assert_invalid {
-            ($field:ident) => {{
-                let mut config = valid_config();
-                config.$field = u64::MAX;
-                let error = config.validate().unwrap_err().to_string();
-                assert!(
-                    error.contains(stringify!($field)),
-                    "unexpected validation error for {}: {error}",
-                    stringify!($field)
-                );
-            }};
+        let cases: &[(&str, fn(&mut PoolRelayGrpcConfig), &str)] = &[
+            (
+                "zero max_pool_streams_total",
+                |c| c.max_pool_streams_total = 0,
+                "positive",
+            ),
+            (
+                "zero max_subscribers_per_pool",
+                |c| c.max_subscribers_per_pool = 0,
+                "positive",
+            ),
+            (
+                "zero max_initialized_pool_hubs",
+                |c| c.max_initialized_pool_hubs = 0,
+                "positive",
+            ),
+            (
+                "zero max_serving_load_subscribers",
+                |c| c.max_serving_load_subscribers = 0,
+                "positive",
+            ),
+            (
+                "zero publication_queue_capacity",
+                |c| c.publication_queue_capacity = 0,
+                "positive",
+            ),
+            (
+                "zero keepalive_timeout_ms",
+                |c| c.keepalive_timeout_ms = 0,
+                "keepalive_timeout_ms",
+            ),
+            (
+                "zero snapshot_progress_timeout_ms",
+                |c| c.snapshot_progress_timeout_ms = 0,
+                "snapshot_progress_timeout_ms",
+            ),
+            (
+                "undersized max_message_bytes",
+                |c| {
+                    c.max_message_bytes =
+                        super::super::protocol::wire::images::IMAGES_MAX_FRAME_BYTES
+                },
+                "max_message_bytes",
+            ),
+            (
+                "undersized publication_queue_bytes",
+                |c| {
+                    c.publication_queue_bytes =
+                        super::super::protocol::wire::images::IMAGES_MAX_FRAME_BYTES
+                },
+                "publication_queue_bytes",
+            ),
+            (
+                "excessive load_fanout_capacity",
+                |c| c.load_fanout_capacity = MAX_LOAD_FANOUT_CAPACITY + 1,
+                "load_fanout_capacity",
+            ),
+            (
+                "excessive keepalive_interval_ms",
+                |c| c.keepalive_interval_ms = u64::MAX,
+                "keepalive_interval_ms",
+            ),
+            (
+                "excessive keepalive_timeout_ms",
+                |c| c.keepalive_timeout_ms = u64::MAX,
+                "keepalive_timeout_ms",
+            ),
+            (
+                "excessive pool_heartbeat_interval_ms",
+                |c| c.pool_heartbeat_interval_ms = u64::MAX,
+                "pool_heartbeat_interval_ms",
+            ),
+            (
+                "excessive readiness_heartbeat_interval_ms",
+                |c| c.readiness_heartbeat_interval_ms = u64::MAX,
+                "readiness_heartbeat_interval_ms",
+            ),
+            (
+                "excessive snapshot_progress_timeout_ms",
+                |c| c.snapshot_progress_timeout_ms = u64::MAX,
+                "snapshot_progress_timeout_ms",
+            ),
+            (
+                "excessive load_window_ms",
+                |c| c.load_window_ms = u64::MAX,
+                "load_window_ms",
+            ),
+        ];
+        for (name, mutate, expected_substring) in cases {
+            let mut invalid = valid_config();
+            mutate(&mut invalid);
+            let error = invalid.validate().unwrap_err().to_string();
+            assert!(
+                error.contains(expected_substring),
+                "{name}: unexpected validation error: {error}"
+            );
         }
 
-        assert_invalid!(keepalive_interval_ms);
-        assert_invalid!(keepalive_timeout_ms);
-        assert_invalid!(pool_heartbeat_interval_ms);
-        assert_invalid!(readiness_heartbeat_interval_ms);
-        assert_invalid!(snapshot_progress_timeout_ms);
-        assert_invalid!(load_window_ms);
-    }
-
-    #[test]
-    fn maximum_timer_duration_is_accepted() {
-        let mut config = valid_config();
-        config.keepalive_interval_ms = MAX_TIMER_DURATION_MS;
-        config.keepalive_timeout_ms = MAX_TIMER_DURATION_MS;
-        config.pool_heartbeat_interval_ms = MAX_TIMER_DURATION_MS;
-        config.readiness_heartbeat_interval_ms = MAX_TIMER_DURATION_MS;
-        config.snapshot_progress_timeout_ms = MAX_TIMER_DURATION_MS;
-        config.load_window_ms = MAX_TIMER_DURATION_MS;
-        config.validate().unwrap();
+        for (field, set_above_limit) in [
+            (
+                "publication_queue_capacity",
+                (|c: &mut PoolRelayGrpcConfig, v| c.publication_queue_capacity = v)
+                    as fn(&mut PoolRelayGrpcConfig, usize),
+            ),
+            ("publication_encoding_concurrency", |c, v| {
+                c.publication_encoding_concurrency = v
+            }),
+            ("max_catalog_subscribers", |c, v| {
+                c.max_catalog_subscribers = v
+            }),
+            ("max_pool_streams_total", |c, v| {
+                c.max_pool_streams_total = v
+            }),
+            ("max_initialized_pool_hubs", |c, v| {
+                c.max_initialized_pool_hubs = v
+            }),
+            ("max_readiness_subscribers", |c, v| {
+                c.max_readiness_subscribers = v
+            }),
+            ("max_load_subscribers", |c, v| c.max_load_subscribers = v),
+            ("max_serving_load_subscribers", |c, v| {
+                c.max_serving_load_subscribers = v
+            }),
+        ] {
+            let mut invalid = valid_config();
+            set_above_limit(&mut invalid, above_semaphore_limit);
+            let error = invalid.validate().unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+        }
     }
 }

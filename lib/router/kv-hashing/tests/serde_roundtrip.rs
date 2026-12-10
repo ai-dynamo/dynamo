@@ -24,16 +24,12 @@ fn sample_blocks() -> Vec<UniversalBlock> {
 }
 
 #[test]
-fn universal_block_json_roundtrip() {
+fn universal_block_roundtrips() {
     let blocks = sample_blocks();
     let s = serde_json::to_string(&blocks).expect("json encode");
     let back: Vec<UniversalBlock> = serde_json::from_str(&s).expect("json decode");
     assert_eq!(blocks, back);
-}
 
-#[test]
-fn universal_block_msgpack_roundtrip() {
-    let blocks = sample_blocks();
     let bytes = rmp_serde::to_vec(&blocks).expect("msgpack encode");
     let back: Vec<UniversalBlock> = rmp_serde::from_slice(&bytes).expect("msgpack decode");
     assert_eq!(blocks, back);

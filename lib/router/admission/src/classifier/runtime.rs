@@ -751,6 +751,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             request.set_scheduling_cost_tokens(7);
             request.set_worker_selection_target(WorkerWithDpRank::new(9, 1));
+            request.set_backend_priority(-250);
             Ok(request)
         }
     }
@@ -790,51 +791,20 @@ mod tests {
         drop(next_lifecycle);
     }
 
-    struct SetsBackendPriority;
-
-    impl RequestClassifier for SetsBackendPriority {
-        fn classify(
-            &mut self,
-            mut request: ClassifyRequest,
-            _workers: WorkerCandidates<'_>,
-        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
-            request.set_backend_priority(-250);
-            Ok(request)
-        }
-    }
-
     #[tokio::test]
-    async fn a_retry_keeps_the_backend_priority_its_first_classification_set() {
-        let runtime =
-            RequestClassifierRuntime::new(Box::new(SetsBackendPriority), CancellationToken::new());
-        let mut lifecycle = runtime.begin_request("request-1").unwrap();
-        let workers = WorkerInputRows::empty();
-        let classify =
-            || runtime.classify_with(request(10, 0).with_request_id("request-1"), &workers);
-
-        assert_eq!(classify().await.unwrap().backend_priority(), Some(-250));
-        lifecycle.prepare_retry();
-        assert_eq!(classify().await.unwrap().backend_priority(), Some(-250));
-        lifecycle.abort(None);
-    }
-
-    #[tokio::test]
-    async fn default_classifier_sets_no_backend_priority() {
-        let runtime =
+    async fn retry_reuses_classification_overrides_without_reinvoking_plugin() {
+        let pass_through =
             RequestClassifierRuntime::new(Box::new(PassThrough), CancellationToken::new());
-        let _lifecycle = runtime.begin_request("request-1").unwrap();
-        let classified = runtime
+        let _default_lifecycle = pass_through.begin_request("default-1").unwrap();
+        let default_classified = pass_through
             .classify_with(
-                request(10, 0).with_request_id("request-1"),
+                request(10, 0).with_request_id("default-1"),
                 &WorkerInputRows::empty(),
             )
             .await
             .unwrap();
-        assert_eq!(classified.backend_priority(), None);
-    }
+        assert_eq!(default_classified.backend_priority(), None);
 
-    #[tokio::test]
-    async fn retry_reuses_classification_overrides_without_reinvoking_plugin() {
         let calls = Arc::new(AtomicUsize::new(0));
         let runtime = RequestClassifierRuntime::new(
             Box::new(CountingClassifier {
@@ -851,6 +821,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(first.backend_priority(), Some(-250));
         assert_eq!(first.progress().context_tokens(), 10);
         lifecycle.observe_context_tokens(10);
         lifecycle.observe_output_tokens(15);
@@ -868,6 +839,7 @@ mod tests {
         assert_eq!(first.info().isl_tokens(), 10);
         assert_eq!(retry.info().isl_tokens(), 20);
         assert_eq!(retry.scheduling_cost_tokens(), 7);
+        assert_eq!(retry.backend_priority(), Some(-250));
         assert_eq!(retry.progress().context_tokens(), 25);
         assert_eq!(
             retry.overrides.worker_selection_target,

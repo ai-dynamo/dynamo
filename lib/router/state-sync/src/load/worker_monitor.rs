@@ -1239,19 +1239,6 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn overloaded_worker_tracker_updates_one_worker() {
-        let mut tracker = OverloadedWorkerTracker::default();
-
-        assert!(tracker.update_worker(7, true));
-        assert!(tracker.contains(7));
-        assert!(!tracker.update_worker(7, true));
-
-        assert!(tracker.update_worker(7, false));
-        assert!(!tracker.contains(7));
-        assert!(!tracker.update_worker(7, false));
-    }
-
-    #[test]
     fn local_and_remote_scheduler_snapshots_share_last_writer_wins_state() {
         let worker = WorkerWithDpRank::new(7, 0);
         let local = LoadObservation::Scheduler(SchedulerLoadSnapshot {
@@ -1311,6 +1298,13 @@ mod tests {
     #[test]
     fn overloaded_worker_tracker_replaces_and_removes_workers() {
         let mut tracker = OverloadedWorkerTracker::default();
+
+        assert!(tracker.update_worker(7, true));
+        assert!(tracker.contains(7));
+        assert!(!tracker.update_worker(7, true));
+        assert!(tracker.update_worker(7, false));
+        assert!(!tracker.contains(7));
+        assert!(!tracker.update_worker(7, false));
 
         assert!(tracker.replace(HashSet::from([1, 3, 5])));
         assert!(!tracker.replace(HashSet::from([1, 3, 5])));
@@ -1495,93 +1489,39 @@ mod tests {
     }
 
     #[test]
-    fn decode_overload_latch_clears_with_only_kv_used_blocks_signal() {
-        let mut state = WorkerLoadState::default();
-        state.kv_total_blocks.insert(0, 100);
+    fn decode_overload_latch_clears_across_signal_combinations() {
+        for (high_decode, high_kv, low_decode, low_kv) in [
+            (None, Some(90), None, Some(10)),
+            (Some(90), None, Some(10), None),
+            (Some(90), None, Some(10), Some(10)),
+        ] {
+            let mut state = WorkerLoadState::default();
+            state.kv_total_blocks.insert(0, 100);
 
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: None,
-                active_prefill_tokens: None,
-                kv_used_blocks: Some(90),
-            },
-            Some(0.6),
-        );
-        assert!(state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
+            state.update_from_active_load(
+                &ActiveLoad {
+                    worker_id: 1,
+                    dp_rank: 0,
+                    active_decode_blocks: high_decode,
+                    active_prefill_tokens: None,
+                    kv_used_blocks: high_kv,
+                },
+                Some(0.6),
+            );
+            assert!(state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
 
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: None,
-                active_prefill_tokens: None,
-                kv_used_blocks: Some(10),
-            },
-            Some(0.6),
-        );
-        assert!(!state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
-    }
-
-    #[test]
-    fn decode_overload_latch_clears_with_only_active_decode_blocks_signal() {
-        let mut state = WorkerLoadState::default();
-        state.kv_total_blocks.insert(0, 100);
-
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: Some(90),
-                active_prefill_tokens: None,
-                kv_used_blocks: None,
-            },
-            Some(0.6),
-        );
-        assert!(state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
-
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: Some(10),
-                active_prefill_tokens: None,
-                kv_used_blocks: None,
-            },
-            Some(0.6),
-        );
-        assert!(!state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
-    }
-
-    #[test]
-    fn decode_overload_latch_clears_when_both_signals_are_not_overloaded_in_same_event() {
-        let mut state = WorkerLoadState::default();
-        state.kv_total_blocks.insert(0, 100);
-
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: Some(90),
-                active_prefill_tokens: None,
-                kv_used_blocks: None,
-            },
-            Some(0.6),
-        );
-        assert!(state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
-
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: Some(10),
-                active_prefill_tokens: None,
-                kv_used_blocks: Some(10),
-            },
-            Some(0.6),
-        );
-        assert!(!state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
+            state.update_from_active_load(
+                &ActiveLoad {
+                    worker_id: 1,
+                    dp_rank: 0,
+                    active_decode_blocks: low_decode,
+                    active_prefill_tokens: None,
+                    kv_used_blocks: low_kv,
+                },
+                Some(0.6),
+            );
+            assert!(!state.is_overloaded(Some(0.6), Some(u64::MAX), Some(2.0)));
+        }
     }
 
     #[test]
@@ -1750,31 +1690,26 @@ mod tests {
     }
 
     #[test]
-    fn is_overloaded_returns_false_when_all_thresholds_are_none() {
-        let mut state = WorkerLoadState::default();
-        state.kv_total_blocks.insert(0, 100);
-        state.active_decode_blocks.insert(0, 99);
-        state.kv_used_blocks.insert(0, 99);
-        state.active_prefill_tokens.insert(0, u64::MAX / 2);
-        state.max_num_batched_tokens.insert(0, 1_000);
+    fn is_overloaded_evaluates_only_configured_thresholds() {
+        let mut saturated = WorkerLoadState::default();
+        saturated.kv_total_blocks.insert(0, 100);
+        saturated.active_decode_blocks.insert(0, 99);
+        saturated.kv_used_blocks.insert(0, 99);
+        saturated.active_prefill_tokens.insert(0, u64::MAX / 2);
+        saturated.max_num_batched_tokens.insert(0, 1_000);
+        assert!(!saturated.is_overloaded(None, None, None));
 
-        assert!(!state.is_overloaded(None, None, None));
-    }
+        let mut prefill_only = WorkerLoadState::default();
+        prefill_only.max_num_batched_tokens.insert(0, 1_000);
+        prefill_only.active_prefill_tokens.insert(0, 5_000);
+        assert!(!prefill_only.is_overloaded(Some(0.6), None, None));
+        assert!(prefill_only.is_overloaded(None, Some(1_000), None));
+        prefill_only.active_prefill_tokens.insert(0, 2_500);
+        assert!(prefill_only.is_overloaded(None, None, Some(2.0)));
 
-    #[test]
-    fn is_overloaded_with_only_decode_threshold_ignores_prefill_signals() {
-        let mut state = WorkerLoadState::default();
-        state.max_num_batched_tokens.insert(0, 1_000);
-        state.active_prefill_tokens.insert(0, 5_000);
-
-        assert!(!state.is_overloaded(Some(0.6), None, None));
-    }
-
-    #[test]
-    fn is_overloaded_with_only_prefill_abs_ignores_decode_latch() {
-        let mut state = WorkerLoadState::default();
-        state.kv_total_blocks.insert(0, 100);
-        state.update_from_active_load(
+        let mut decode_latched = WorkerLoadState::default();
+        decode_latched.kv_total_blocks.insert(0, 100);
+        decode_latched.update_from_active_load(
             &ActiveLoad {
                 worker_id: 1,
                 dp_rank: 0,
@@ -1784,43 +1719,8 @@ mod tests {
             },
             Some(0.6),
         );
-
-        assert!(!state.is_overloaded(None, Some(u64::MAX), None));
-    }
-
-    #[test]
-    fn is_overloaded_with_only_prefill_frac_ignores_decode_latch() {
-        let mut state = WorkerLoadState::default();
-        state.kv_total_blocks.insert(0, 100);
-        state.update_from_active_load(
-            &ActiveLoad {
-                worker_id: 1,
-                dp_rank: 0,
-                active_decode_blocks: Some(90),
-                active_prefill_tokens: None,
-                kv_used_blocks: Some(90),
-            },
-            Some(0.6),
-        );
-
-        assert!(!state.is_overloaded(None, None, Some(2.0)));
-    }
-
-    #[test]
-    fn is_overloaded_with_only_prefill_abs_fires_when_tokens_exceed_threshold() {
-        let mut state = WorkerLoadState::default();
-        state.active_prefill_tokens.insert(0, 5_000);
-
-        assert!(state.is_overloaded(None, Some(1_000), None));
-    }
-
-    #[test]
-    fn is_overloaded_with_only_prefill_frac_fires_when_fraction_exceeded() {
-        let mut state = WorkerLoadState::default();
-        state.max_num_batched_tokens.insert(0, 1_000);
-        state.active_prefill_tokens.insert(0, 2_500);
-
-        assert!(state.is_overloaded(None, None, Some(2.0)));
+        assert!(!decode_latched.is_overloaded(None, Some(u64::MAX), None));
+        assert!(!decode_latched.is_overloaded(None, None, Some(2.0)));
     }
 
     #[test]

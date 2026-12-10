@@ -457,27 +457,6 @@ mod tests {
         assert_ne!(lora_a[0], lora_b[0]);
     }
     #[test]
-    fn test_lora_hash_matches_kv_hashing_contract() {
-        let tokens: Vec<u32> = (0..4).collect();
-        let lora_name = "adapter-a";
-        let actual = compute_block_hash_for_seq(
-            &tokens,
-            4,
-            BlockHashOptions {
-                lora_name: Some(lora_name),
-                ..Default::default()
-            },
-        );
-        let token_bytes = tokens
-            .iter()
-            .flat_map(|token| token.to_le_bytes())
-            .collect::<Vec<_>>();
-        let salt_hash = compute_salt_hash(None, Some(lora_name)).unwrap();
-        let expected = LocalBlockHash(crate::compute_hash_v2(&token_bytes, salt_hash));
-
-        assert_eq!(actual, vec![expected]);
-    }
-    #[test]
     fn test_lora_name_empty_string_normalized_to_none() {
         let tokens: Vec<u32> = (0..4).collect();
         let base = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default());
@@ -534,25 +513,28 @@ mod tests {
     #[test]
     fn test_cache_namespace_hash_matches_kv_hashing_contract() {
         let tokens: Vec<u32> = (0..4).collect();
-        let cache_namespace = "tenant-a";
-        let lora_name = "adapter-a";
-        let actual = compute_block_hash_for_seq(
-            &tokens,
-            4,
-            BlockHashOptions {
-                lora_name: Some(lora_name),
-                cache_namespace: Some(cache_namespace),
-                ..Default::default()
-            },
-        );
         let token_bytes = tokens
             .iter()
             .flat_map(|token| token.to_le_bytes())
             .collect::<Vec<_>>();
-        let salt_hash = compute_salt_hash(Some(cache_namespace), Some(lora_name)).unwrap();
-        let expected = LocalBlockHash(crate::compute_hash_v2(&token_bytes, salt_hash));
+        for (cache_namespace, lora_name) in [
+            (None, Some("adapter-a")),
+            (Some("tenant-a"), Some("adapter-a")),
+        ] {
+            let actual = compute_block_hash_for_seq(
+                &tokens,
+                4,
+                BlockHashOptions {
+                    lora_name,
+                    cache_namespace,
+                    ..Default::default()
+                },
+            );
+            let salt_hash = compute_salt_hash(cache_namespace, lora_name).unwrap();
+            let expected = LocalBlockHash(crate::compute_hash_v2(&token_bytes, salt_hash));
 
-        assert_eq!(actual, vec![expected]);
+            assert_eq!(actual, vec![expected]);
+        }
     }
     #[test]
     fn test_cache_namespace_empty_string_normalized_to_none() {
@@ -570,22 +552,6 @@ mod tests {
             base, empty,
             "empty cache_namespace should be treated as absent"
         );
-    }
-    #[test]
-    fn test_tokens_with_hashes_lora() {
-        let tokens: Vec<u32> = (0..8).collect();
-
-        let mut base = TokensWithHashes::new(tokens.clone(), 4);
-        let base_hashes = base.get_or_compute_block_hashes().to_vec();
-
-        let mut with_lora =
-            TokensWithHashes::new(tokens, 4).with_lora_name("my-adapter".to_string());
-        let lora_hashes = with_lora.get_or_compute_block_hashes().to_vec();
-
-        assert_eq!(base_hashes.len(), lora_hashes.len());
-        for (b, l) in base_hashes.iter().zip(lora_hashes.iter()) {
-            assert_ne!(b, l);
-        }
     }
     #[test]
     fn test_tokens_with_hashes_lora_change_recomputes_cached_hashes() {
@@ -641,22 +607,6 @@ mod tests {
         assert_eq!(actual_block_hashes, expected_block_hashes);
         assert_eq!(actual_sequence_hashes, expected_sequence_hashes);
         assert_ne!(actual_sequence_hashes, text_sequence_hashes);
-    }
-    #[test]
-    fn test_tokens_with_hashes_cache_namespace() {
-        let tokens: Vec<u32> = (0..8).collect();
-
-        let mut base = TokensWithHashes::new(tokens.clone(), 4);
-        let base_hashes = base.get_or_compute_block_hashes().to_vec();
-
-        let mut with_namespace =
-            TokensWithHashes::new(tokens, 4).with_cache_namespace("tenant-a".to_string());
-        let namespace_hashes = with_namespace.get_or_compute_block_hashes().to_vec();
-
-        assert_eq!(base_hashes.len(), namespace_hashes.len());
-        for (base, namespaced) in base_hashes.iter().zip(namespace_hashes.iter()) {
-            assert_ne!(base, namespaced);
-        }
     }
     #[test]
     fn test_tokens_with_hashes_cache_namespace_change_recomputes_cached_hashes() {

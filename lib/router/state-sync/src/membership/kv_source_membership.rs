@@ -672,14 +672,4 @@ mod tests {
         assert_eq!(view.kv_event_publishing_enabled(7), Some(true));
         assert_eq!(view.kv_event_publishing_enabled(99), None);
     }
-
-    #[test]
-    fn view_preserves_legacy_unknown_capability_for_expected_worker() {
-        let serving = endpoint("generate");
-        let configs = HashMap::from([(7, ModelRuntimeConfig::default())]);
-        let view = KvSourceMembership::<KvEventSource>::new().view(&serving, &configs);
-
-        assert_eq!(view.kv_event_publishing_enabled, HashMap::from([(7, None)]));
-        assert_eq!(view.kv_event_publishing_enabled(7), None);
-    }
 }

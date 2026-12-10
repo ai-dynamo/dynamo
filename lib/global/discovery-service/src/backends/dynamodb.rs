@@ -1325,19 +1325,13 @@ mod tests {
     /// A failed read or write is recorded, so lists stay `Estimated` for a
     /// lease after reads recover.
     #[tokio::test]
-    async fn a_failed_call_is_recorded() {
-        let store = unreachable_store();
-        assert!(!store.shared.lock().failing);
-        assert!(store.list().await.is_err());
-        assert!(store.shared.lock().failing);
-    }
-
-    #[tokio::test]
     async fn an_unreachable_table_is_unavailable() {
         let store = unreachable_store();
+        assert!(!store.shared.lock().failing);
         let Err(DiscoveryError::Unavailable(error)) = store.list().await else {
             panic!("expected the table to be unavailable");
         };
+        assert!(store.shared.lock().failing);
         assert!(
             format!("{error:#}").contains("query DynamoDB table pools"),
             "{error:#}"

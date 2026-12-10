@@ -2318,7 +2318,7 @@ mod tests {
     }
 
     #[test]
-    fn keyed_tracking_requires_nonempty_model_name() {
+    fn resolve_tracking_model_name_enforces_keyed_and_public_contracts() {
         assert!(resolve_tracking_model_name(TrackingHashAlgorithm::KeyedXxh3V1, None).is_err());
         assert!(resolve_tracking_model_name(TrackingHashAlgorithm::KeyedXxh3V1, Some("")).is_err());
         assert_eq!(
@@ -2326,10 +2326,6 @@ mod tests {
                 .unwrap(),
             "model-a"
         );
-    }
-
-    #[test]
-    fn public_tracking_preserves_optional_model_name() {
         assert_eq!(
             resolve_tracking_model_name(TrackingHashAlgorithm::PublicXxh3V1, None).unwrap(),
             ""

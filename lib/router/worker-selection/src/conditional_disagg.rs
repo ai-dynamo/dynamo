@@ -390,6 +390,8 @@ mod tests {
                 .should_bypass_remote_prefill(input_from_blocks(100_000, 1000, 64))
                 .await
         );
+        // Weighted cached tokens do not round up to a full block.
+        assert!(!policy.should_bypass_remote_prefill(input(2100, 48)).await);
     }
 
     #[tokio::test]
@@ -432,12 +434,6 @@ mod tests {
                 .should_bypass_remote_prefill(input_from_blocks(500, 10, 64))
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn weighted_cached_tokens_do_not_round_up_to_full_block() {
-        let policy = IslBoundingPolicy::new(true, 2048, 0.99);
-        assert!(!policy.should_bypass_remote_prefill(input(2100, 48)).await);
     }
 
     fn input_with_busy(
@@ -488,11 +484,6 @@ mod tests {
                 .should_bypass_remote_prefill(input_with_busy(1000, 0, 64, Some(true)))
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn prefill_load_independent_of_isl_fields() {
-        let policy = PrefillLoadPolicy::new(true);
         assert!(
             policy
                 .should_bypass_remote_prefill(input_with_busy(100_000, 0, 64, Some(true)))
@@ -521,18 +512,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn isl_or_load_small_and_calm_bypasses_via_isl() {
+    async fn isl_or_load_small_bypasses_whether_calm_or_busy() {
+        let policy = enabled_or_policy();
         assert!(
-            enabled_or_policy()
+            policy
                 .should_bypass_remote_prefill(small_input(Some(false)))
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn isl_or_load_small_and_busy_bypasses() {
         assert!(
-            enabled_or_policy()
+            policy
                 .should_bypass_remote_prefill(small_input(Some(true)))
                 .await
         );

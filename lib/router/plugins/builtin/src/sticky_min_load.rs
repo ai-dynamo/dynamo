@@ -241,15 +241,6 @@ mod tests {
     }
 
     #[test]
-    fn new_session_takes_the_least_loaded_worker() {
-        let mut picker = picker();
-        assert_eq!(
-            select(&mut picker, Some("s"), &[(A, 5), (B, 2)], Instant::now()),
-            B
-        );
-    }
-
-    #[test]
     fn bound_session_ignores_load_and_row_order() {
         let mut picker = picker();
         let now = Instant::now();

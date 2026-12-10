@@ -2081,53 +2081,6 @@ policy_classes:
 }
 
 #[test]
-fn drr_weights_progress_and_skips_blocked_classes_without_credit() {
-    let mut queue = PolicyQueue::new(&profile(
-        r#"
-default_policy_class: slow
-policy_classes:
-  - name: slow
-    quantum: 1
-  - name: fast
-    quantum: 3
-"#,
-    ));
-    for index in 0..6 {
-        queue
-            .enqueue_with_due_at(
-                no_due_metadata(0, QueueSnapshot::new(1, 0), index as f64),
-                1,
-                0.0,
-                0,
-                QueueLane::Shared,
-                "slow",
-            )
-            .unwrap();
-        queue
-            .enqueue_with_due_at(
-                no_due_metadata(1, QueueSnapshot::new(1, 0), index as f64),
-                1,
-                0.0,
-                0,
-                QueueLane::Shared,
-                "fast",
-            )
-            .unwrap();
-    }
-
-    let mut first_six = Vec::new();
-    for _ in 0..6 {
-        first_six.push(queue.pop_next(|_, _, _| true).unwrap().into_payload());
-    }
-    assert!(first_six.iter().filter(|value| **value == "fast").count() >= 3);
-
-    let blocked_deficit = queue.class_deficit(1);
-    let slow = queue.pop_next(|class, _, _| class == 0).unwrap();
-    assert_eq!(slow.into_payload(), "slow");
-    assert_eq!(queue.class_deficit(1), blocked_deficit);
-}
-
-#[test]
 fn drr_carry_uses_next_dispatchable_lane() {
     let mut queue = PolicyQueue::new(&profile(
         r#"
@@ -2206,7 +2159,7 @@ policy_classes:
     quantum: 3
 "#,
     ));
-    for index in 0..20 {
+    for index in 0..21 {
         queue
             .enqueue_with_due_at(
                 no_due_metadata(0, QueueSnapshot::new(1, 0), index as f64),
@@ -2218,7 +2171,7 @@ policy_classes:
             )
             .unwrap();
     }
-    for index in 0..60 {
+    for index in 0..61 {
         queue
             .enqueue_with_due_at(
                 no_due_metadata(1, QueueSnapshot::new(1, 0), index as f64),
@@ -2237,6 +2190,11 @@ policy_classes:
     for round in dispatches.chunks_exact(4) {
         assert_eq!(round, ["one", "three", "three", "three"]);
     }
+
+    let blocked_deficit = queue.class_deficit(1);
+    let one = queue.pop_next(|class, _, _| class == 0).unwrap();
+    assert_eq!(one.into_payload(), "one");
+    assert_eq!(queue.class_deficit(1), blocked_deficit);
 }
 
 #[test]

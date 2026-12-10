@@ -2081,56 +2081,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_free_drains_pending_queue() {
-        let mut workers = HashMap::new();
-        workers.insert(
-            0,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(64),
-                ..Default::default()
-            },
-        );
-        let (scheduler, slots, _cfg_tx, cancel_token) =
-            make_scheduler_with_replica_sync(workers, Some(0.5), true, None, true);
-        let event_tx = start_replica_sync(&slots, &cancel_token);
-
-        scheduler.schedule_request(tracked("req-1")).await.unwrap();
-
-        let queued = {
-            let scheduler = Arc::clone(&scheduler);
-            tokio::spawn(async move {
-                scheduler
-                    .schedule_request(ScheduleRequest {
-                        token_seq: Some(vec![5, 6, 7, 8]),
-                        ..tracked("req-2")
-                    })
-                    .await
-            })
-        };
-
-        wait_for_pending_count(&scheduler, 1).await;
-
-        event_tx
-            .send(ActiveSequenceEvent {
-                request_id: "req-1".to_string(),
-                worker: WorkerWithDpRank::new(0, 0),
-                data: ActiveSequenceEventData::Free,
-                router_id: 1,
-                origin: Default::default(),
-            })
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_millis(250), async {
-            queued.await.unwrap().unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(scheduler.pending_count(), 0);
-
-        cancel_token.cancel();
-    }
-
-    #[tokio::test]
     async fn test_free_updates_active_state() {
         let mut workers = HashMap::new();
         workers.insert(

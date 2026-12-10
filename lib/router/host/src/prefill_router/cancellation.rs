@@ -55,20 +55,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn propagates_kill_after_arming() {
-        let parent = Context::new(()).context();
-        let child = Context::new(()).context();
-        let _guard = arm_for(true, true, parent.clone(), Arc::downgrade(&child)).unwrap();
-
-        parent.kill();
-
-        tokio::time::timeout(std::time::Duration::from_secs(1), child.killed())
+    async fn propagates_kill_after_stop() {
+        let direct_parent = Context::new(()).context();
+        let direct_child = Context::new(()).context();
+        let _direct_guard = arm_for(
+            true,
+            true,
+            direct_parent.clone(),
+            Arc::downgrade(&direct_child),
+        )
+        .unwrap();
+        direct_parent.kill();
+        tokio::time::timeout(std::time::Duration::from_secs(1), direct_child.killed())
             .await
             .expect("prefill context did not observe client kill");
-    }
 
-    #[tokio::test]
-    async fn propagates_kill_after_stop() {
         let parent = Context::new(()).context();
         let child = Context::new(()).context();
         let _guard = arm_for(true, true, parent.clone(), Arc::downgrade(&child)).unwrap();

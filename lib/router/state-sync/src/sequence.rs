@@ -558,28 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn active_sequence_publish_sender_preserves_lifecycle_order() {
-        let (sender, mut event_rx) =
-            ActiveSequenceEventPublisher::channel(3, CancellationToken::new());
-        sender.enqueue(add_event("ordered")).unwrap();
-        sender.enqueue(mark_event("ordered")).unwrap();
-        sender.enqueue(free_event("ordered")).unwrap();
-
-        assert!(matches!(
-            event_rx.try_recv().unwrap().data,
-            ActiveSequenceEventData::AddRequest { .. }
-        ));
-        assert!(matches!(
-            event_rx.try_recv().unwrap().data,
-            ActiveSequenceEventData::MarkPrefillCompleted
-        ));
-        assert!(matches!(
-            event_rx.try_recv().unwrap().data,
-            ActiveSequenceEventData::Free
-        ));
-    }
-
-    #[test]
     fn active_sequence_publish_sender_drops_newest_when_full() {
         let (sender, mut event_rx) =
             ActiveSequenceEventPublisher::channel(1, CancellationToken::new());

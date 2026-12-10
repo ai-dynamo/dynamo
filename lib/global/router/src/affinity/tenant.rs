@@ -40,20 +40,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn distinct_credentials_never_share_a_tenant() {
+    fn tenant_id_hashes_credentials_and_maps_missing_or_blank_to_anonymous() {
         assert_ne!(tenant_id(Some("Bearer a")), tenant_id(Some("Bearer b")));
         assert_eq!(tenant_id(Some("Bearer a")), tenant_id(Some("Bearer a")));
-    }
-
-    #[test]
-    fn a_missing_or_blank_credential_is_anonymous() {
         assert_eq!(tenant_id(None), ANONYMOUS_TENANT);
         assert_eq!(tenant_id(Some("   ")), ANONYMOUS_TENANT);
         assert_ne!(tenant_id(Some("Bearer a")), ANONYMOUS_TENANT);
-    }
 
-    #[test]
-    fn the_credential_does_not_survive_in_the_identifier() {
         let id = tenant_id(Some("Bearer secret-token"));
         assert!(!id.contains("secret-token"));
         assert_eq!(id.len(), 32);

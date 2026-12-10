@@ -580,82 +580,54 @@ mod tests {
     }
 
     #[test]
-    fn malformed_pod_ip_is_skipped() {
-        assert!(
-            raw_worker_from_pod(
-                &pod(
-                    "vllm-0",
-                    Some("not-an-ip"),
-                    Some(true),
-                    &[("app", "vllm-qwen")]
-                ),
-                &pool(),
-                single_rank(5557),
-                None,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn pod_not_matching_selector_is_skipped() {
-        assert!(
-            raw_worker_from_pod(
-                &pod(
-                    "other-0",
-                    Some("10.0.0.1"),
-                    Some(true),
-                    &[("app", "something-else")]
-                ),
-                &pool(),
-                single_rank(5557),
-                None,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn not_ready_pod_is_skipped() {
-        assert!(
-            raw_worker_from_pod(
-                &pod(
-                    "vllm-0",
-                    Some("10.0.0.1"),
-                    Some(false),
-                    &[("app", "vllm-qwen")]
-                ),
-                &pool(),
-                single_rank(5557),
-                None,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn terminating_pod_is_skipped() {
-        let mut p = pod(
+    fn non_routable_pods_are_skipped() {
+        let mut terminating = pod(
             "vllm-0",
             Some("10.0.0.1"),
             Some(true),
             &[("app", "vllm-qwen")],
         );
-        p.metadata.deletion_timestamp = Some(Time(k8s_openapi::chrono::Utc::now()));
-        assert!(raw_worker_from_pod(&p, &pool(), single_rank(5557), None).is_none());
-    }
+        terminating.metadata.deletion_timestamp = Some(Time(k8s_openapi::chrono::Utc::now()));
 
-    #[test]
-    fn pod_without_ip_is_skipped() {
-        assert!(
-            raw_worker_from_pod(
-                &pod("vllm-0", None, Some(true), &[("app", "vllm-qwen")]),
-                &pool(),
-                single_rank(5557),
-                None,
-            )
-            .is_none()
-        );
+        for (case, candidate) in [
+            (
+                "malformed ip",
+                pod(
+                    "vllm-0",
+                    Some("not-an-ip"),
+                    Some(true),
+                    &[("app", "vllm-qwen")],
+                ),
+            ),
+            (
+                "unselected labels",
+                pod(
+                    "other-0",
+                    Some("10.0.0.1"),
+                    Some(true),
+                    &[("app", "something-else")],
+                ),
+            ),
+            (
+                "not ready",
+                pod(
+                    "vllm-0",
+                    Some("10.0.0.1"),
+                    Some(false),
+                    &[("app", "vllm-qwen")],
+                ),
+            ),
+            ("terminating", terminating),
+            (
+                "missing ip",
+                pod("vllm-0", None, Some(true), &[("app", "vllm-qwen")]),
+            ),
+        ] {
+            assert!(
+                raw_worker_from_pod(&candidate, &pool(), single_rank(5557), None).is_none(),
+                "{case}"
+            );
+        }
     }
 
     fn store_from_pods(pods: Vec<Pod>) -> kube::runtime::reflector::Store<Pod> {

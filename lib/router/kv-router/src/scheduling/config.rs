@@ -1900,38 +1900,21 @@ mod tests {
     }
 
     #[test]
-    fn test_kv_router_config_rejects_local_approx_with_predicted_ttl() {
-        let config = KvRouterConfig {
-            use_kv_events: false,
-            router_predicted_ttl_secs: Some(5.0),
-            ..Default::default()
-        };
-
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_kv_router_config_allows_remote_events_with_predicted_ttl() {
-        let config = KvRouterConfig {
-            use_kv_events: true,
-            use_remote_indexer: true,
-            router_predicted_ttl_secs: Some(5.0),
-            ..Default::default()
-        };
-
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_kv_router_config_allows_served_events_with_predicted_ttl() {
-        let config = KvRouterConfig {
-            use_kv_events: true,
-            serve_indexer: true,
-            router_predicted_ttl_secs: Some(5.0),
-            ..Default::default()
-        };
-
-        assert!(config.validate().is_ok());
+    fn test_kv_router_config_validates_predicted_ttl_event_sources() {
+        for (use_kv_events, use_remote_indexer, serve_indexer, expected_ok) in [
+            (false, false, false, false),
+            (true, true, false, true),
+            (true, false, true, true),
+        ] {
+            let config = KvRouterConfig {
+                use_kv_events,
+                use_remote_indexer,
+                serve_indexer,
+                router_predicted_ttl_secs: Some(5.0),
+                ..Default::default()
+            };
+            assert_eq!(config.validate().is_ok(), expected_ok);
+        }
     }
 
     #[test]

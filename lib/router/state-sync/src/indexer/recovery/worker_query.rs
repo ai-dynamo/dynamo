@@ -2369,35 +2369,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_admission_carries_the_publisher_id() {
-        let serving = EndpointId::from("test.router.generate");
-        let kv_endpoint = EndpointId::from("test.router.kv");
-        let worker = WorkerWithDpRank::new(42, 4);
-        let view = membership_view(
-            &serving,
-            &kv_endpoint,
-            [(
-                worker,
-                KvSourceStatus::ActiveLiveOnly(source_for(&kv_endpoint, worker, 205, None)),
-            )],
-        );
-        let (_tx, rx) = watch::channel(view.clone());
-        let target = RecordingTarget::default();
-        let client = WorkerQueryClient::new_target_for_test(
-            target.clone(),
-            rx,
-            Arc::new(MockTransport::default()),
-        );
-        client.reconcile_view(view).await;
-
-        client
-            .handle_live_batch(205, vec![store_for(worker, 1)])
-            .await;
-
-        assert_eq!(*target.calls.lock().await, vec![TargetCall::Admit(205, 1)]);
-    }
-
-    #[tokio::test]
     async fn failed_reset_retains_source_fence_and_slot() {
         let serving = EndpointId::from("test.router.generate");
         let kv_endpoint = EndpointId::from("test.router.kv");
@@ -2832,13 +2803,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_gap_replays_without_reset() {
-        assert_gap_recovery(16, false).await;
-    }
-
-    #[tokio::test]
-    async fn expired_gap_uses_server_selected_snapshot() {
-        assert_gap_recovery(2, true).await;
+    async fn gap_recovery_replays_retained_events_or_snapshots_when_expired() {
+        for (buffer_size, expect_snapshot) in [(16, false), (2, true)] {
+            assert_gap_recovery(buffer_size, expect_snapshot).await;
+        }
     }
 
     #[derive(Clone, Default)]

@@ -263,19 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_v1_target_ports() {
-        let data = json!({
-            "spec": {
-                "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                "targetPorts": [{"number": 8000}]
-            }
-        });
-        let s = parse_pool_state(&data).expect("v1 pool should parse");
-        assert_eq!(s.target_port, 8000);
-        assert_eq!(s.match_labels.get("app").unwrap(), "vllm-qwen");
-    }
-
-    #[test]
     fn parses_multiple_match_labels() {
         let data = json!({
             "spec": {
@@ -286,117 +273,91 @@ mod tests {
         let s = parse_pool_state(&data).expect("v1 pool should parse");
         assert_eq!(s.target_port, 8000);
         assert_eq!(s.match_labels.len(), 2);
-    }
-
-    #[test]
-    fn missing_spec_is_rejected() {
-        assert_eq!(parse_pool_state(&json!({})).unwrap_err(), "spec is missing");
-    }
-
-    #[test]
-    fn v1alpha2_target_port_number_is_rejected() {
-        // Legacy `spec.targetPortNumber` is not part of the v1 contract.
-        let data = json!({
-            "spec": {
-                "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                "targetPortNumber": 8000
-            }
-        });
         assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "spec.targetPorts is missing or not an array"
+            s.match_labels.get("app").map(String::as_str),
+            Some("vllm-qwen")
         );
     }
 
     #[test]
-    fn empty_selector_is_rejected() {
-        let data = json!({
-            "spec": {"selector": {"matchLabels": {}}, "targetPorts": [{"number": 8000}]}
-        });
-        assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "spec.selector.matchLabels is empty, needs at least one match label"
-        );
-    }
-
-    #[test]
-    fn missing_selector_is_rejected() {
-        let data = json!({
-            "spec": {"targetPorts": [{"number": 8000}]}
-        });
-        assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "spec.selector.matchLabels is missing or not a string map"
-        );
-    }
-
-    #[test]
-    fn missing_target_port_is_rejected() {
-        let data = json!({
-            "spec": {"selector": {"matchLabels": {"app": "x"}}}
-        });
-        assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "spec.targetPorts is missing or not an array"
-        );
-    }
-
-    #[test]
-    fn multi_port_pool_is_rejected() {
-        // Workers are keyed by hash(pod_name), so a pod maps to one endpoint;
-        // multi-port pools (DP-aware routing) aren't in scope yet.
-        let data = json!({
-            "spec": {
-                "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                "targetPorts": [{"number": 8000}, {"number": 8001}]
-            }
-        });
-        assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "expected exactly one targetPort, found 2"
-        );
-    }
-
-    #[test]
-    fn empty_target_ports_is_rejected() {
-        let data = json!({
-            "spec": {
-                "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                "targetPorts": []
-            }
-        });
-        assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "expected exactly one targetPort, found 0"
-        );
-    }
-
-    #[test]
-    fn missing_target_port_number_is_rejected() {
-        let data = json!({
-            "spec": {
-                "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                "targetPorts": [{"protocol": "TCP"}]
-            }
-        });
-        assert_eq!(
-            parse_pool_state(&data).unwrap_err(),
-            "targetPorts[0].number is missing or not an integer"
-        );
-    }
-
-    #[test]
-    fn out_of_range_or_zero_target_port_is_rejected() {
-        for port in [0u64, 70_000u64] {
-            let data = json!({
-                "spec": {
-                    "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                    "targetPorts": [{"number": port}]
-                }
-            });
+    fn parse_pool_state_rejects_invalid_specs() {
+        // Workers are keyed by hash(pod_name), so multi-port pools are rejected;
+        // legacy v1alpha2 `targetPortNumber` is also outside the v1 contract.
+        for (data, expected_error) in [
+            (json!({}), "spec is missing"),
+            (
+                json!({
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "vllm-qwen"}},
+                        "targetPortNumber": 8000
+                    }
+                }),
+                "spec.targetPorts is missing or not an array",
+            ),
+            (
+                json!({
+                    "spec": {"selector": {"matchLabels": {}}, "targetPorts": [{"number": 8000}]}
+                }),
+                "spec.selector.matchLabels is empty, needs at least one match label",
+            ),
+            (
+                json!({"spec": {"targetPorts": [{"number": 8000}]}}),
+                "spec.selector.matchLabels is missing or not a string map",
+            ),
+            (
+                json!({"spec": {"selector": {"matchLabels": {"app": "x"}}}}),
+                "spec.targetPorts is missing or not an array",
+            ),
+            (
+                json!({
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "vllm-qwen"}},
+                        "targetPorts": [{"number": 8000}, {"number": 8001}]
+                    }
+                }),
+                "expected exactly one targetPort, found 2",
+            ),
+            (
+                json!({
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "vllm-qwen"}},
+                        "targetPorts": []
+                    }
+                }),
+                "expected exactly one targetPort, found 0",
+            ),
+            (
+                json!({
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "vllm-qwen"}},
+                        "targetPorts": [{"protocol": "TCP"}]
+                    }
+                }),
+                "targetPorts[0].number is missing or not an integer",
+            ),
+            (
+                json!({
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "vllm-qwen"}},
+                        "targetPorts": [{"number": 0}]
+                    }
+                }),
+                "targetPort 0 is outside the valid 1-65535 range",
+            ),
+            (
+                json!({
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "vllm-qwen"}},
+                        "targetPorts": [{"number": 70_000}]
+                    }
+                }),
+                "targetPort 70000 is outside the valid 1-65535 range",
+            ),
+        ] {
             assert_eq!(
                 parse_pool_state(&data).unwrap_err(),
-                format!("targetPort {port} is outside the valid 1-65535 range")
+                expected_error,
+                "{data}"
             );
         }
     }

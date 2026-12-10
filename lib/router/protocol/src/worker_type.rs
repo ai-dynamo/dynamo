@@ -86,53 +86,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_canonical_lowercase() {
-        assert_eq!(WorkerType::Prefill.to_string(), "prefill");
-        assert_eq!(WorkerType::Decode.to_string(), "decode");
-        assert_eq!(WorkerType::Encode.to_string(), "encode");
-        assert_eq!(WorkerType::Aggregated.to_string(), "aggregated");
+    fn display_selector_labels_and_serde_wire_format_match_role_contract() {
+        for (role, wire, selector_label) in [
+            (WorkerType::Prefill, "prefill", "prefill"),
+            (WorkerType::Decode, "decode", "decode"),
+            (WorkerType::Encode, "encode", "decode"),
+            (WorkerType::Aggregated, "aggregated", "decode"),
+        ] {
+            assert_eq!(role.to_string(), wire);
+            assert_eq!(role.default_selector_label(), selector_label);
+            assert_eq!(serde_json::to_string(&role).unwrap(), format!("\"{wire}\""));
+        }
     }
 
     #[test]
-    fn built_in_selector_preserves_prefill_and_decode_pool_labels() {
-        assert_eq!(WorkerType::Prefill.default_selector_label(), "prefill");
-        assert_eq!(WorkerType::Decode.default_selector_label(), "decode");
-        assert_eq!(WorkerType::Encode.default_selector_label(), "decode");
-        assert_eq!(WorkerType::Aggregated.default_selector_label(), "decode");
-    }
-
-    #[test]
-    fn parses_canonical_names_case_insensitively() {
+    fn parses_canonical_names_and_rejects_unknown_inputs() {
         assert_eq!("prefill".parse(), Ok(WorkerType::Prefill));
         assert_eq!("Decode".parse(), Ok(WorkerType::Decode));
         assert_eq!(" encode ".parse(), Ok(WorkerType::Encode));
         assert_eq!("aggregated".parse(), Ok(WorkerType::Aggregated));
-    }
 
-    #[test]
-    fn rejects_unknown_and_empty_names() {
-        assert!("wibble".parse::<WorkerType>().is_err());
-        assert!("".parse::<WorkerType>().is_err());
-        assert!("prefill|decode".parse::<WorkerType>().is_err());
-    }
-
-    #[test]
-    fn serde_json_wire_format_is_canonical_lowercase() {
-        assert_eq!(
-            serde_json::to_string(&WorkerType::Prefill).unwrap(),
-            "\"prefill\""
-        );
-        assert_eq!(
-            serde_json::to_string(&WorkerType::Decode).unwrap(),
-            "\"decode\""
-        );
-        assert_eq!(
-            serde_json::to_string(&WorkerType::Encode).unwrap(),
-            "\"encode\""
-        );
-        assert_eq!(
-            serde_json::to_string(&WorkerType::Aggregated).unwrap(),
-            "\"aggregated\""
-        );
+        for invalid in ["wibble", "", "prefill|decode"] {
+            assert!(invalid.parse::<WorkerType>().is_err());
+        }
     }
 }

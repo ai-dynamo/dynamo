@@ -365,20 +365,17 @@ mod tests {
         }
     }
 
+    /// The commands create the table where the service looks for it, not
+    /// where the CLI's own defaults point.
     #[test]
-    fn the_commands_name_the_table() {
+    fn the_commands_name_the_table_region_and_endpoint() {
         let create = create_table_command("pools", "");
         assert!(create.starts_with("aws dynamodb create-table --table-name pools "));
         assert!(create.contains("AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE"));
         assert!(update_time_to_live_command("pools", "").ends_with(
             "--table-name pools --time-to-live-specification Enabled=true,AttributeName=expires_at"
         ));
-    }
 
-    /// The commands create the table where the service looks for it, not
-    /// where the CLI's own defaults point.
-    #[test]
-    fn the_commands_name_the_region_and_the_endpoint() {
         let region = Region::new("us-east-2");
         let local = Url::parse("http://localhost:8000").unwrap();
         assert_eq!(cli_options(None, None), "");

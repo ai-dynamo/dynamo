@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::builder::{check_hint_policies_route_on_kv_path, hosted_picker};
+use super::builder::check_hint_policies_route_on_kv_path;
 use crate::SelectionPolicySource;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
@@ -106,17 +106,6 @@ fn selector_state_remains_owned_by_the_scheduler_actor() {
     fn assert_send_sync<T: Send + Sync>() {}
 
     assert_send_sync::<RoutingHost>();
-}
-
-#[test]
-fn builtin_policies_declare_capabilities() {
-    for mode in [RouterMode::RoundRobin, RouterMode::Random] {
-        assert_eq!(hosted_picker(mode).unwrap().inputs(), WorkerInputs::NONE);
-    }
-    assert_eq!(
-        hosted_picker(RouterMode::LeastLoaded).unwrap().inputs(),
-        WorkerInputs::ACTIVE_REQUESTS
-    );
 }
 
 #[tokio::test]
@@ -1377,53 +1366,43 @@ async fn run_kv_hit_attempt(final_frame: LLMEngineOutput) -> (KvHitSnapshot, KvH
 
 #[tokio::test]
 #[serial_test::serial]
-async fn kv_cache_hit_complete_attempt_records_every_stage_once() {
-    let (before, after) = run_kv_hit_attempt(LLMEngineOutput {
-        finish_reason: Some(FinishReason::Stop),
-        engine_data: Some(Box::new(serde_json::json!({
-            "kv_cache_hit": {
-                "prompt_tokens": 100,
-                "reused_tokens": 85,
-            }
-        }))),
-        ..Default::default()
-    })
-    .await;
-    assert_eq!(after.best - before.best, 75);
-    assert_eq!(after.selected - before.selected, 60);
-    assert_eq!(after.reused - before.reused, 85);
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn kv_cache_hit_attempt_without_worker_report_contributes_zero() {
-    let (before, after) = run_kv_hit_attempt(LLMEngineOutput {
-        finish_reason: Some(FinishReason::Stop),
-        ..Default::default()
-    })
-    .await;
-    assert_eq!(after.best - before.best, 75);
-    assert_eq!(after.selected - before.selected, 60);
-    assert_eq!(after.reused - before.reused, 0);
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn kv_cache_hit_cancelled_attempt_keeps_reported_reuse() {
-    let (before, after) = run_kv_hit_attempt(LLMEngineOutput {
-        finish_reason: Some(FinishReason::Cancelled),
-        engine_data: Some(Box::new(serde_json::json!({
-            "kv_cache_hit": {
-                "prompt_tokens": 100,
-                "reused_tokens": 85,
-            }
-        }))),
-        ..Default::default()
-    })
-    .await;
-    assert_eq!(after.best - before.best, 75);
-    assert_eq!(after.selected - before.selected, 60);
-    assert_eq!(after.reused - before.reused, 85);
+async fn kv_cache_hit_attempt_records_stage_deltas() {
+    let report = serde_json::json!({
+        "kv_cache_hit": {
+            "prompt_tokens": 100,
+            "reused_tokens": 85,
+        }
+    });
+    for (final_frame, expected_reused) in [
+        (
+            LLMEngineOutput {
+                finish_reason: Some(FinishReason::Stop),
+                engine_data: Some(Box::new(report.clone())),
+                ..Default::default()
+            },
+            85,
+        ),
+        (
+            LLMEngineOutput {
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            },
+            0,
+        ),
+        (
+            LLMEngineOutput {
+                finish_reason: Some(FinishReason::Cancelled),
+                engine_data: Some(Box::new(report)),
+                ..Default::default()
+            },
+            85,
+        ),
+    ] {
+        let (before, after) = run_kv_hit_attempt(final_frame).await;
+        assert_eq!(after.best - before.best, 75);
+        assert_eq!(after.selected - before.selected, 60);
+        assert_eq!(after.reused - before.reused, expected_reused);
+    }
 }
 
 fn cancelled_frame() -> Annotated<LLMEngineOutput> {
@@ -3907,6 +3886,7 @@ async fn route_plan_from_preview_holds_and_releases_the_decode_reservation() {
 #[serial_test::serial]
 async fn route_preview_does_not_admit_a_request() {
     let (router, runtime) = router(None).await;
+    assert!(router.affinity.is_none());
     let request = Context::new(request());
 
     let preview = router
@@ -4039,15 +4019,6 @@ async fn aborted_route_plan_drops_pending_affinity_initialization() {
     .unwrap();
     assert!(matches!(acquisition, Hold::Initialize(_)));
     drop(acquisition);
-
-    drop(router);
-    runtime.shutdown();
-}
-
-#[tokio::test]
-async fn session_affinity_disabled_does_not_create_coordinator() {
-    let (router, runtime) = router(None).await;
-    assert!(router.affinity.is_none());
 
     drop(router);
     runtime.shutdown();

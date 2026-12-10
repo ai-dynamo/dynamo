@@ -211,99 +211,54 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn test_valid_endpoint_from() {
-        let input = "namespace1/component1/endpoint1";
-        let endpoint = EndpointId::from(input);
-
-        assert_eq!(endpoint.namespace, "namespace1");
-        assert_eq!(endpoint.component, "component1");
-        assert_eq!(endpoint.name, "endpoint1");
+    fn parses_endpoint_paths_and_fills_defaults() {
+        for (input, expected) in [
+            (
+                "namespace1/component1/endpoint1",
+                ["namespace1", "component1", "endpoint1"],
+            ),
+            (
+                "component",
+                [DEFAULT_NAMESPACE, "component", DEFAULT_ENDPOINT],
+            ),
+            (
+                "namespace.component.endpoint",
+                ["namespace", "component", "endpoint"],
+            ),
+            (
+                "namespace/component",
+                ["namespace", "component", DEFAULT_ENDPOINT],
+            ),
+            (
+                "namespace.component.endpoint.other.parts",
+                ["namespace", "component", "endpoint_other_parts"],
+            ),
+            (
+                "namespace/component.endpoint",
+                ["namespace", "component", "endpoint"],
+            ),
+            ("", [DEFAULT_NAMESPACE, DEFAULT_COMPONENT, DEFAULT_ENDPOINT]),
+            (
+                "   ",
+                [DEFAULT_NAMESPACE, DEFAULT_COMPONENT, DEFAULT_ENDPOINT],
+            ),
+        ] {
+            let endpoint = EndpointId::from(input);
+            assert_eq!(endpoint, expected, "input={input:?}");
+            assert_eq!(expected, endpoint, "input={input:?}");
+            assert_eq!(endpoint, expected.to_vec(), "input={input:?}");
+            assert_eq!(expected.to_vec(), endpoint, "input={input:?}");
+        }
     }
 
     #[test]
-    fn test_valid_endpoint_from_str() {
-        let input = "namespace2/component2/endpoint2";
-        let endpoint = EndpointId::from_str(input).unwrap();
+    fn from_str_url_and_display_roundtrip() {
+        let from_str = EndpointId::from_str("namespace2/component2/endpoint2").unwrap();
+        assert_eq!(from_str, ["namespace2", "component2", "endpoint2"]);
 
-        assert_eq!(endpoint.namespace, "namespace2");
-        assert_eq!(endpoint.component, "component2");
-        assert_eq!(endpoint.name, "endpoint2");
-    }
-
-    #[test]
-    fn test_valid_endpoint_parse() {
-        let input = "namespace3/component3/endpoint3";
-        let endpoint: EndpointId = input.parse().unwrap();
-
-        assert_eq!(endpoint.namespace, "namespace3");
-        assert_eq!(endpoint.component, "component3");
-        assert_eq!(endpoint.name, "endpoint3");
-    }
-
-    #[test]
-    fn test_endpoint_from() {
-        let result = EndpointId::from("component");
-        assert_eq!(
-            result,
-            vec![DEFAULT_NAMESPACE, "component", DEFAULT_ENDPOINT]
-        );
-    }
-
-    #[test]
-    fn test_namespace_component_endpoint() {
-        let result = EndpointId::from("namespace.component.endpoint");
-        assert_eq!(result, vec!["namespace", "component", "endpoint"]);
-    }
-
-    #[test]
-    fn test_forward_slash_separator() {
-        let result = EndpointId::from("namespace/component");
-        assert_eq!(result, vec!["namespace", "component", DEFAULT_ENDPOINT]);
-    }
-
-    #[test]
-    fn test_multiple_parts() {
-        let result = EndpointId::from("namespace.component.endpoint.other.parts");
-        assert_eq!(
-            result,
-            vec!["namespace", "component", "endpoint_other_parts"]
-        );
-    }
-
-    #[test]
-    fn test_mixed_separators() {
-        // Do it the .into way for variety and documentation
-        let result: EndpointId = "namespace/component.endpoint".into();
-        assert_eq!(result, vec!["namespace", "component", "endpoint"]);
-    }
-
-    #[test]
-    fn test_empty_string() {
-        let result = EndpointId::from("");
-        assert_eq!(
-            result,
-            vec![DEFAULT_NAMESPACE, DEFAULT_COMPONENT, DEFAULT_ENDPOINT]
-        );
-
-        // White space is equivalent to an empty string
-        let result = EndpointId::from("   ");
-        assert_eq!(
-            result,
-            vec![DEFAULT_NAMESPACE, DEFAULT_COMPONENT, DEFAULT_ENDPOINT]
-        );
-    }
-
-    #[test]
-    fn test_parse_with_scheme_and_url_roundtrip() {
-        let input = "dyn://ns/cp/ep";
-        let endpoint: EndpointId = input.parse().unwrap();
-        assert_eq!(endpoint, vec!["ns", "cp", "ep"]);
+        let endpoint: EndpointId = "dyn://ns/cp/ep".parse().unwrap();
+        assert_eq!(endpoint, ["ns", "cp", "ep"]);
         assert_eq!(endpoint.as_url(), "dyn://ns.cp.ep");
-    }
-
-    #[test]
-    fn display_is_namespace_component_name() {
-        let endpoint = EndpointId::from("ns.component.endpoint");
-        assert_eq!(endpoint.to_string(), "ns/component/endpoint");
+        assert_eq!(endpoint.to_string(), "ns/cp/ep");
     }
 }
