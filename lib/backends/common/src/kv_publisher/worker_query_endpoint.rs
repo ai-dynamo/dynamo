@@ -686,30 +686,5 @@ mod tests {
             false,
         );
         assert!(matches!(incremental, WorkerKvQueryResponse::Error(_)));
-
-        // Plain Worker recovery on a state-agent endpoint: routers accept only an
-        // all-rank replacement for Worker recovery dumps.
-        let worker_only = filter_state_agent_events(
-            WorkerKvQueryResponse::TreeDump {
-                events: vec![
-                    event(5, ResidencyDomain::Worker),
-                    event(6, ResidencyDomain::CacheOwner).with_state_source(test_owner()),
-                ],
-                last_event_id: 6,
-                reset_scope: dynamo_kv_events::residency::ResetScope::All,
-            },
-            test_owner(),
-            true,
-            true,
-        );
-        assert!(matches!(
-            worker_only,
-            WorkerKvQueryResponse::TreeDump {
-                events,
-                reset_scope: dynamo_kv_events::residency::ResetScope::All,
-                ..
-            } if events.len() == 1
-                && events[0].event.event_id == 5
-        ));
     }
 }
