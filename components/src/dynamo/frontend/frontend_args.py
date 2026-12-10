@@ -365,8 +365,6 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                         "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
                     )
                 if self.model_name is not None:
-                    # Each replica is served under the model name its scheduler reports,
-                    # so the flag would be ignored.
                     raise ValueError(
                         "policy-scheduler serves each replica under the model name its "
                         "scheduler reports, so it cannot be combined with --model-name "
