@@ -109,6 +109,15 @@ HELM_HOOK_OPENAPI_REFUSED = (
     'data: failed to download openapi: Get "https://127.0.0.1:8443/openapi/v2?timeout=32s": dial tcp '
     "127.0.0.1:8443: connect: connection refused"
 )
+# The purge of helm uninstall deletes revisions oldest first. When the delete of
+# the newest one loses its answer, the release is gone but helm fails. The text
+# comes from helm's uninstall action and secrets driver; the census logs have
+# no example.
+HELM_UNINSTALL_PURGE_EOF = (
+    "Error: uninstallation completed with 1 error(s): uninstall: Failed to purge the release: "
+    'Delete "https://127.0.0.1:8443/api/v1/namespaces/default/secrets/sh.helm.release.v1.dynamo-platform.v4": '
+    "unexpected EOF"
+)
 
 TRANSIENT_ERRORS = {
     "eof-on-apply": EOF_ON_APPLY,
@@ -273,6 +282,7 @@ def write_executable(path, text):
 # FAILURES times; RESPONSES maps an argument substring to the stdout of a call.
 # ADVANCE moves the fake clock by that many seconds in each of the first
 # ADVANCE_CALLS calls, as a slow call would.
+# With KILLED, a call that would fail dies of SIGKILL instead.
 KUBECTL_STUB = """
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ['CALLS'])
@@ -300,6 +310,8 @@ match = os.environ.get('FAIL_MATCH', '')
 joined = ' '.join(args)
 matching = [c for c in calls if match in ' '.join(c['args'])]
 if match in joined and len(matching) <= int(os.environ.get('FAILURES', '0')):
+    if os.environ.get('KILLED'):
+        os.kill(os.getpid(), 9)
     sys.stdout.write(os.environ.get('FAIL_STDOUT', ''))
     print(os.environ['ERROR'], file=sys.stderr)
     sys.exit(7)
@@ -319,6 +331,9 @@ else:
 # pending revision, and one that is uninstalling. uninstall fails
 # UNINSTALL_FAILURES times and leaves the release uninstalling. After
 # STATUS_DEPLOYED_AFTER status calls, the newest revision is deployed.
+# With KILLED, a failing upgrade/install dies of SIGKILL instead. With
+# UNINSTALL_PURGED_ERROR, a failing uninstall purges the release and then
+# fails with that error.
 HELM_STUB = """
 import json, os, pathlib, sys
 path = pathlib.Path(os.environ['HELM_STATE'])
@@ -352,6 +367,8 @@ command = args[0]
 if command == 'history':
     if os.environ.get('HISTORY_ERROR'):
         fail(os.environ['HISTORY_ERROR'])
+    elif str(count('history')) in os.environ.get('HISTORY_FAIL_AT', '').split(','):
+        fail(os.environ['HISTORY_FAIL_ERROR'])
     elif not revisions:
         fail('Error: release: not found')
     else:
@@ -363,6 +380,10 @@ elif command == 'rollback':
         supersede()
         add('deployed')
         print('Rollback was a success! Happy Helming!')
+elif (command == 'uninstall' and os.environ.get('UNINSTALL_PURGED_ERROR')
+        and count('uninstall') <= int(os.environ.get('UNINSTALL_FAILURES', '0'))):
+    revisions.clear()
+    fail(os.environ['UNINSTALL_PURGED_ERROR'])
 elif command == 'uninstall':
     if count('uninstall') <= int(os.environ.get('UNINSTALL_FAILURES', '0')):
         if revisions:
@@ -394,6 +415,9 @@ elif command in ('upgrade', 'install'):
             supersede()
         if os.environ.get('LEAVE_PENDING'):
             add(os.environ['LEAVE_PENDING'])
+        if os.environ.get('KILLED'):
+            path.write_text(json.dumps(state))
+            os.kill(os.getpid(), 9)
         fail(os.environ['ERROR'])
     elif latest and latest.startswith('pending'):
         fail('Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress')
@@ -411,10 +435,14 @@ sys.exit(code)
 
 # Records its arguments and runs the command. When the command moved the fake
 # clock past the limit, it sets the clock to the limit and exits with 124.
+# With IGNORE_TERM, the command ignores SIGTERM: the clock moves on by the
+# --kill-after delay, and timeout exits with 137 after its SIGKILL.
 TIMEOUT_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$TIMEOUTS"
+kill_after=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --kill-after=*) kill_after=${1#--kill-after=}; kill_after=${kill_after%s}; shift ;;
         -k|-s) shift 2 ;;
         -*) shift ;;
         *) break ;;
@@ -431,6 +459,10 @@ before=$(cat "$CLOCK" 2>/dev/null || echo 0)
 status=$?
 after=$(cat "$CLOCK" 2>/dev/null || echo 0)
 if [ $(( after - before )) -gt "$limit" ]; then
+    if [ -n "${IGNORE_TERM:-}" ]; then
+        echo $(( before + limit + kill_after )) > "$CLOCK"
+        exit 137
+    fi
     echo $(( before + limit )) > "$CLOCK"
     exit 124
 fi
@@ -438,10 +470,11 @@ exit "$status"
 """
 
 # Records the wait and moves the fake clock instead of waiting.
+# OVERSLEEP adds that many seconds, as when the runner pauses the shell.
 SLEEP_STUB = """#!/bin/sh
 printf '%s\\n' "$1" >> "$DELAYS"
 now=$(cat "$CLOCK" 2>/dev/null || echo 0)
-echo $(( now + ${1%.*} )) > "$CLOCK"
+echo $(( now + ${1%.*} + ${OVERSLEEP:-0} )) > "$CLOCK"
 """
 
 # Reads the fake clock for "date +%s".
@@ -632,6 +665,53 @@ def test_retried_output_stays_out_of_stdout(stubs, monkeypatch):
     assert "persistentvolume/model-cache serverside-applied" in result.stderr
 
 
+# The call fails when its output cannot reach stdout, and the command, which
+# succeeded, does not run again. "|| exit" suspends errexit in retry_kubectl,
+# as retry_helm does around its attempts.
+@pytest.mark.parametrize(
+    "redirect",
+    [
+        pytest.param(
+            ">/dev/full",
+            marks=pytest.mark.skipif(
+                not Path("/dev/full").exists(), reason="needs /dev/full"
+            ),
+        ),
+        ">&-",
+    ],
+    ids=["disk-full", "stdout-closed"],
+)
+@pytest.mark.parametrize(
+    "call,args,runs",
+    [
+        (
+            'retry_kubectl "$@" {} || exit "$?"',
+            ("get", "ns"),
+            ["--kill-after=5s 90s kubectl --request-timeout=30s get ns"],
+        ),
+        (
+            'KUBECONFIG="$KC" retry_helm "$@" {}',
+            HELM_ARGS,
+            [
+                "--kill-after=5s 60s helm history dynamo-platform --namespace default --output json",
+                "--kill-after=5s 420s helm upgrade --install dynamo-platform .",
+            ],
+        ),
+    ],
+    ids=["kubectl", "helm"],
+)
+def test_failed_stdout_copy_fails_the_call_without_a_retry(
+    stubs, redirect, call, args, runs
+):
+    env = shell_environment()
+    env["KC"] = str(stubs / "kubeconfig-vcluster")
+
+    result = run_bash('source "$1"; shift; ' + call.format(redirect), *args, env=env)
+
+    assert result.returncode == 1, result.stderr
+    assert timeouts(stubs) == runs
+
+
 def test_retries_an_attempt_stopped_at_its_limit(stubs, monkeypatch):
     # The first call hangs for 100 s; timeout stops it at 90 s.
     monkeypatch.setenv("ADVANCE", "100")
@@ -647,6 +727,40 @@ def test_retries_an_attempt_stopped_at_its_limit(stubs, monkeypatch):
     assert (
         "kubectl attempt 1/6 was stopped at its 90s limit; waiting 5s" in result.stderr
     )
+
+
+# timeout exits with 137 when its SIGKILL ends a command that ignored SIGTERM
+# at the limit, and also when another SIGKILL ends the command early.
+@pytest.mark.parametrize(
+    "env,outcome,failure",
+    [
+        (
+            {"ADVANCE": "100", "ADVANCE_CALLS": "1", "IGNORE_TERM": "1"},
+            "was stopped at its 90s limit",
+            "an attempt stopped at its time limit",
+        ),
+        (
+            {"KILLED": "1", "FAILURES": "1"},
+            "was killed by a signal before its 90s limit",
+            "an attempt killed by a signal before its time limit",
+        ),
+    ],
+    ids=["at-the-limit", "before-the-limit"],
+)
+def test_sigkill_counts_as_the_time_limit_only_at_the_limit(
+    stubs, monkeypatch, env, outcome, failure
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    result = run_retry("get", "ns")
+
+    assert result.returncode == 0, result.stderr
+    assert len(kubectl_calls(stubs)) == 2
+    assert f"kubectl attempt 1/6 {outcome}; waiting 5s" in result.stderr
+    assert marker_lines(result.stderr) == [
+        f"{MARKER}kubectl attempt 2/6 starts after {failure}"
+    ]
 
 
 def test_hanging_attempts_end_within_the_retry_window(stubs, monkeypatch):
@@ -681,6 +795,36 @@ def test_slow_transport_failures_end_within_the_retry_window(stubs, monkeypatch)
     assert len(kubectl_calls(stubs)) == 3
     assert delays(stubs) == ["5", "10"]
     assert clock(stubs) == 195
+
+
+# The first attempt fails at 194 s, so its 5 s wait may start. A runner that
+# pauses the shell can end that wait after the 200 s window.
+@pytest.mark.parametrize(
+    "oversleep,code,calls",
+    [("0", 0, 2), ("1", 0, 2), ("2", 7, 1)],
+    ids=["wait-ends-at-199", "wait-ends-at-200", "wait-ends-at-201"],
+)
+def test_no_retry_starts_after_a_wait_that_ends_past_the_window(
+    stubs, monkeypatch, oversleep, code, calls
+):
+    monkeypatch.setenv("ERROR", EOF_ON_APPLY)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("ADVANCE", "194")
+    monkeypatch.setenv("ADVANCE_CALLS", "1")
+    monkeypatch.setenv("OVERSLEEP", oversleep)
+
+    # The attempt limit is 210 s: kubectl's 120 s plus 90 s.
+    result = run_retry("wait", "--for=condition=established", "crd/x", "--timeout=120s")
+
+    assert result.returncode == code, result.stderr
+    assert len(kubectl_calls(stubs)) == calls
+    assert delays(stubs) == ["5"]
+    assert clock(stubs) == 199 + int(oversleep)
+    assert len(marker_lines(result.stderr)) == calls - 1
+    assert (
+        "kubectl: not retrying: the wait before attempt 2 ended after the 200s retry window"
+        in result.stderr
+    ) == (calls == 1)
 
 
 @pytest.mark.parametrize(
@@ -976,6 +1120,28 @@ def test_helm_reports_pending_revision_it_may_have_left(stubs, monkeypatch, flag
     )
 
 
+def test_helm_attempt_killed_before_its_limit_may_have_left_the_pending_revision(
+    stubs, monkeypatch
+):
+    # The first attempt dies of SIGKILL after it wrote the release record.
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    monkeypatch.setenv("KILLED", "1")
+    monkeypatch.setenv("FAILURES", "1")
+
+    result = run_helm_retry(stubs, *HELM_ARGS)
+
+    assert result.returncode == 1
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
+    assert (
+        "helm attempt 1/6 was killed by a signal before its 420s limit; waiting 5s"
+        in result.stderr
+    )
+    assert (
+        f"{OWN_PENDING}: a retry met it after an attempt killed by a signal before its "
+        "time limit" in result.stderr.splitlines()
+    )
+
+
 # H1: another job's install was pending before the call, and the first attempt
 # failed before it could reach the release: at the reachability check, or
 # stopped at its limit without an error.
@@ -1178,6 +1344,29 @@ def test_helm_failing_cleanup_reports_attempts_that_did_not_run(stubs, monkeypat
     assert "helm attempt 6/6 did not run" in result.stderr
 
 
+def test_helm_release_check_that_ends_past_the_window_stops_the_retries(
+    stubs, monkeypatch
+):
+    # The first attempt fails at 194 s, and its 5 s wait ends at 201 s.
+    monkeypatch.setenv("REVISIONS", json.dumps([{"revision": 1, "status": "deployed"}]))
+    monkeypatch.setenv("LEAVE_PENDING", "pending-upgrade")
+    monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("UPGRADE_ADVANCE", "194")
+    monkeypatch.setenv("OVERSLEEP", "2")
+
+    result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
+
+    assert result.returncode == 1
+    # The release check still cleans the revision; no second attempt runs.
+    assert helm_commands(stubs) == ["history", "upgrade", "history", "rollback"]
+    assert marker_lines(result.stderr) == []
+    assert (
+        "helm: not retrying: the release check before attempt 2 ended after the 200s "
+        "retry window" in result.stderr
+    )
+
+
 def test_helm_owner_finishes_an_uninstall_from_before_the_call(stubs, monkeypatch):
     # An earlier job's uninstall lost the tunnel: helm refuses to upgrade it.
     monkeypatch.setenv(
@@ -1215,6 +1404,78 @@ def test_helm_owner_repeats_its_own_interrupted_uninstall(stubs, monkeypatch):
         f"{MARKER}helm attempt 3/6 starts after a transport error"
     ]
     assert helm_state(stubs)["revisions"] == [{"revision": 1, "status": "deployed"}]
+
+
+# An earlier uninstall left revision 4 uninstalling. Revision 3 is still
+# deployed when 4 was a failed upgrade.
+@pytest.mark.parametrize(
+    "older", ["superseded", "deployed"], ids=["none-deployed", "older-deployed"]
+)
+def test_helm_owner_cleans_its_pending_install_after_a_purge_that_failed(
+    stubs, monkeypatch, older
+):
+    # The uninstall before attempt 1 purges revisions 3 and 4 and still fails.
+    monkeypatch.setenv(
+        "REVISIONS",
+        json.dumps(
+            [
+                {"revision": 3, "status": older},
+                {"revision": 4, "status": "uninstalling"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("UNINSTALL_FAILURES", "1")
+    monkeypatch.setenv("UNINSTALL_PURGED_ERROR", HELM_UNINSTALL_PURGE_EOF)
+    # Attempt 2 then leaves revision 1 pending-install.
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
+    monkeypatch.setenv("FAILURES", "1")
+
+    result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
+
+    assert result.returncode == 0, result.stderr
+    assert helm_commands(stubs) == [
+        "history",
+        "history",
+        "uninstall",
+        "history",
+        "upgrade",
+        "history",
+        "uninstall",
+        "upgrade",
+    ]
+    assert (
+        "Release dynamo-platform revision 1 is pending-install, and no revision from before "
+        "this call remains; uninstalling it" in result.stderr
+    )
+    assert helm_state(stubs)["revisions"] == [{"revision": 1, "status": "deployed"}]
+
+
+def test_helm_owner_keeps_older_revisions_after_a_failed_history_read(
+    stubs, monkeypatch
+):
+    # Attempt 1 leaves revision 2 pending-upgrade, and the release check before
+    # attempt 2 fails to read the history once. Revision 1 still counts as
+    # older than the call, so the owner rolls back instead of uninstalling.
+    monkeypatch.setenv("REVISIONS", json.dumps([{"revision": 1, "status": "deployed"}]))
+    monkeypatch.setenv("SUPERSEDE_ON_FAIL", "1")
+    monkeypatch.setenv("LEAVE_PENDING", "pending-upgrade")
+    monkeypatch.setenv("ERROR", HELM_RELEASE_WRITE_EOF)
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("HISTORY_FAIL_AT", "2")
+    monkeypatch.setenv("HISTORY_FAIL_ERROR", HELM_UNREACHABLE_EOF)
+
+    result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
+
+    assert result.returncode == 0, result.stderr
+    assert helm_commands(stubs) == [
+        "history",
+        "upgrade",
+        "history",
+        "history",
+        "rollback",
+        "upgrade",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2315,6 +2576,8 @@ needs_gnu_timeout = pytest.mark.skipif(
 
 # Starts a child that keeps stdout and stderr open, then fails (MODE=fail) or
 # hangs (MODE=hang).
+# MODE=ignore-term hangs and ignores SIGTERM; MODE=killed dies of SIGKILL at
+# once, as when the OOM killer ends it.
 LEAVING_KUBECTL = """#!/bin/sh
 sleep 30 &
 echo "$!" > "$WORK/child.pid"
@@ -2322,6 +2585,12 @@ echo "$$" > "$WORK/kubectl.pid"
 if [ "$MODE" = fail ]; then
     echo 'Error from server (Forbidden): namespaces is forbidden' >&2
     exit 1
+fi
+if [ "$MODE" = ignore-term ]; then
+    trap '' TERM
+fi
+if [ "$MODE" = killed ]; then
+    kill -KILL $$
 fi
 exec sleep 30
 """
@@ -2394,6 +2663,38 @@ def test_attempt_limit_stops_kubectl_and_its_children(tmp_path):
         "kubectl attempt 1/1 was stopped at its 1s limit; no attempts are left" in err
     )
     assert elapsed < 5
+    assert not [pid for pid in pids if process_alive(pid)]
+
+
+@needs_gnu_timeout
+@pytest.mark.parametrize(
+    "mode,limits,outcome",
+    [
+        # timeout sends SIGKILL 1 s after the 1 s limit.
+        (
+            "ignore-term",
+            "CI_RETRY_KUBECTL_SECONDS=1; CI_RETRY_KILL_SECONDS=1",
+            "was stopped at its 1s limit",
+        ),
+        (
+            "killed",
+            "CI_RETRY_KUBECTL_SECONDS=5",
+            "was killed by a signal before its 5s limit",
+        ),
+    ],
+    ids=["at-the-limit", "before-the-limit"],
+)
+def test_sigkill_from_timeout_or_elsewhere_ends_an_attempt_with_137(
+    tmp_path, mode, limits, outcome
+):
+    code, _, err, _, pids = run_leaving_kubectl(
+        tmp_path,
+        mode,
+        f'source "$1"; {limits}; CI_RETRY_DELAYS=(); retry_kubectl get ns',
+    )
+
+    assert code == 137, err
+    assert f"kubectl attempt 1/1 {outcome}; no attempts are left" in err
     assert not [pid for pid in pids if process_alive(pid)]
 
 

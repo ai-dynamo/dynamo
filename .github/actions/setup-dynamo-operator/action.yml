@@ -632,8 +632,8 @@ runs:
           # never finishes, so waiting for it below would only use up 600 s.
           # retry_helm prints the message only for a revision newer than the
           # release before the call, after an attempt that failed past the
-          # release write or was stopped at its time limit. Any other pending
-          # revision is another job's.
+          # release write, was stopped at its time limit, or was killed by a
+          # signal before it. Any other pending revision is another job's.
           if grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HELM_LOG}"; then
             echo "::error::dynamo-platform is pending after a failed attempt of this job; not waiting for it"
             exit 1

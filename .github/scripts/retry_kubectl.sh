@@ -165,10 +165,10 @@ _ci_retry() {
     shift 3
     local max_attempts=$(( ${#CI_RETRY_DELAYS[@]} + 1 ))
     local out_file="${CI_RETRY_DIR}/out" err_file="${CI_RETRY_DIR}/err"
-    local started attempt=1 status=1 hook_status delay outcome
+    local started attempt=1 status=1 hook_status delay outcome attempt_started late
     # The last failure that was retried, and a copy of the stderr of each
-    # attempt that failed in transport or at its limit; retry_helm reads them
-    # after the call.
+    # attempt that failed in transport, at its limit or by a SIGKILL;
+    # retry_helm reads them after the call.
     CI_RETRY_FAILURE=""
     CI_RETRY_FAILED_ERRS=()
     started=$(_ci_retry_now)
@@ -179,8 +179,14 @@ _ci_retry() {
             "${hook}" "${attempt}" || hook_status=$?
         fi
         if (( hook_status == 0 )); then
-            if [ -n "${hook}" ] && (( attempt > 1 && $(_ci_retry_now) - started > CI_RETRY_WINDOW_SECONDS )); then
-                echo "${label}: not retrying: the release check before attempt ${attempt} ended after the ${CI_RETRY_WINDOW_SECONDS}s retry window" >&2
+            # The wait, and the release check after it, can end after the
+            # window.
+            if (( attempt > 1 && $(_ci_retry_now) - started > CI_RETRY_WINDOW_SECONDS )); then
+                late="the wait"
+                if [ -n "${hook}" ]; then
+                    late="the release check"
+                fi
+                echo "${label}: not retrying: ${late} before attempt ${attempt} ended after the ${CI_RETRY_WINDOW_SECONDS}s retry window" >&2
                 break
             fi
             if [ -n "${CI_RETRY_FAILURE}" ]; then
@@ -188,17 +194,25 @@ _ci_retry() {
                 # It carries no caller input.
                 echo "::warning title=ci-retry::${label} attempt ${attempt}/${max_attempts} starts after ${CI_RETRY_FAILURE}" >&2
             fi
+            attempt_started=$(_ci_retry_now)
             if _ci_retry_attempt "${out_file}" "${err_file}" "${limit}" "$@"; then
+                # The command succeeded, so a failed copy to stdout fails the
+                # call without a retry.
                 cat "${out_file}"
-                return 0
+                return
             else
                 status=$?
             fi
             # An attempt that runs three times past kubectl's request timeout
             # is waiting on a tunnel that does not answer.
-            if (( status == 124 || status == 137 )); then
+            if (( status == 124 || (status == 137 && $(_ci_retry_now) - attempt_started >= limit) )); then
                 CI_RETRY_FAILURE="an attempt stopped at its time limit"
                 outcome="was stopped at its ${limit}s limit"
+            elif (( status == 137 )); then
+                # The status is also 137 when a SIGKILL from elsewhere, such
+                # as the OOM killer, ends the attempt before its limit.
+                CI_RETRY_FAILURE="an attempt killed by a signal before its time limit"
+                outcome="was killed by a signal before its ${limit}s limit"
             elif ci_retry_is_transient "${err_file}"; then
                 CI_RETRY_FAILURE="a transport error"
                 outcome="failed with a transport error"
@@ -231,7 +245,6 @@ _ci_retry() {
     return "${status}"
 }
 
-# Copy stdin once into the call's temporary directory.
 _ci_retry_read_stdin() {
     if [ ! -e "${CI_RETRY_DIR}/stdin" ]; then
         cat > "${CI_RETRY_DIR}/stdin"
@@ -338,7 +351,8 @@ _ci_helm_uninstall() {
 # Hook of retry_helm --reset-pending=true. Before the first attempt it acts
 # only on a release that was 'uninstalling' when the call started. Before a
 # retry it also cleans a pending revision newer than the newest one from
-# before the call: this call's failed attempt left it.
+# before the call: this call's failed attempt left it. Once a read finds the
+# release gone, every later revision counts as newer.
 _ci_helm_clean_before_attempt() {
     local attempt="$1" target
     if (( attempt == 1 )) && [ "${CI_HELM_START_STATUS}" != uninstalling ]; then
@@ -346,6 +360,13 @@ _ci_helm_clean_before_attempt() {
     fi
     _ci_helm_read_release || return 1
     case "${CI_HELM_LATEST_STATUS}" in
+        none)
+            # helm uninstall can purge the release and still fail, as when a
+            # post-delete hook fails. A new release starts at revision 1.
+            CI_HELM_BASELINE_REVISION=0
+            CI_HELM_START_DEPLOYED_REVISION=0
+            return 0
+            ;;
         uninstalling)
             # An interrupted uninstall: helm refuses to upgrade the release.
             echo "Release ${CI_HELM_RELEASE} is uninstalling; uninstalling it again" >&2
@@ -374,7 +395,7 @@ _ci_helm_clean_before_attempt() {
         _ci_helm_bounded rollback "${CI_HELM_RELEASE}" "${target}" --namespace "${CI_HELM_NAMESPACE}" >&2
         return
     fi
-    echo "Release ${CI_HELM_RELEASE} revision ${CI_HELM_LATEST_REVISION} is ${CI_HELM_LATEST_STATUS}, and the release did not exist before this call; uninstalling it" >&2
+    echo "Release ${CI_HELM_RELEASE} revision ${CI_HELM_LATEST_REVISION} is ${CI_HELM_LATEST_STATUS}, and no revision from before this call remains; uninstalling it" >&2
     _ci_helm_uninstall
 }
 
@@ -435,8 +456,8 @@ _ci_helm_pending_may_be_own() {
 # may each run for helm's --timeout plus 120 s.
 # --reset-pending=true is for the only writer of the release. Before a retry
 # it rolls back a pending revision that its own failed attempt left, and it
-# uninstalls only a release that did not exist before the call. It also
-# finishes an interrupted uninstall, before the first attempt too.
+# uninstalls only a release with no revision left from before the call. It
+# also finishes an interrupted uninstall, before the first attempt too.
 # Without it, pending revisions are left alone, because another job may be
 # installing them; see CI_HELM_OWN_PENDING_MESSAGE.
 # helm reads the cluster from KUBECONFIG, so the cleanup reaches the same
