@@ -4,7 +4,7 @@
 import asyncio
 import logging
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 import torch
 from vllm.sampling_params import SamplingParams as VllmSamplingParams
@@ -319,7 +319,11 @@ async def _receive_encode_responses(
         offsets.append(offsets[-1] + len(groups))
     multimodal_groups = [group for groups in stream_groups for group in groups]
     transfer_group_indices = [offsets[stream_idx] + idx for stream_idx, idx in keys]
-    return multimodal_groups, transfer_group_indices, results
+    return (
+        multimodal_groups,
+        transfer_group_indices,
+        cast(List[tuple[int, torch.Tensor]], results),
+    )
 
 
 async def _fetch_from_encode_workers(
