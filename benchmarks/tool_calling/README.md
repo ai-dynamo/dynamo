@@ -381,11 +381,28 @@ python3 -m benchmarks.tool_calling.e2e_verifier \
   --output-dir "$E2E_BFCL_DIR"
 ```
 
+`E2E_REQUEST_CONTRACT` configures Custom only. BFCL uses its evaluator's own
+request settings; inspect `bfcl-http-trace.jsonl` to see the requests it sent.
+
 To compare native and Dynamo serving, repeat the run with each endpoint's URL,
 served model ID, and runtime label, retaining the same supported test profile and
-request controls. Record the exact deployment versions with each result.
+Custom request controls. Record the exact deployment versions with each result.
 
-### Inspect results
+### Final report and artifacts
+
+Custom generates a static HTML report at
+`$E2E_CUSTOM_DIR/site/models/qualification/index.html`. Open it in a browser.
+If the testing agent ran on a remote machine, have it return the report as a
+download or publish it through your artifact system. Retain the entire `site/`
+directory so the report's relative links to JSON artifacts continue to work.
+
+The report shows the model and runtime, total passed and failed records, and
+failure-category counts. Each case has separate streaming and nonstreaming
+results, with expandable requests, parsed responses, raw API responses, and
+multi-turn traces where applicable. The HTML marks a record failed if any
+assertion fails, including model-quality checks; use `suite-result.json` for the
+compatibility verdict. BFCL produces its own normalized result and request
+traces, rather than this Custom HTML report.
 
 | Artifact | Location relative to the suite output directory |
 |---|---|
@@ -420,6 +437,29 @@ Review model-quality misses in `summary.failure_categories.model_quality`
 alongside the Custom compatibility verdict and `dynamo_api` failures.
 BFCL reports its score with an inconclusive verdict until
 a caller defines a threshold.
+
+Review a failed record's request, raw response, finish reason, and validator
+errors before attributing it to Dynamo. Failure categories are the verifier's
+attribution. At this revision, intentional tool-call truncation checks can
+report `invalid_arguments_json` for partial streaming arguments even when the
+response correctly ends with `finish_reason: length`. Keep these failures
+visible and investigate the expectation before using the verdict for signoff.
+
+The testing agent's final response should include:
+
+- The endpoint, served model ID, runtime, deployed Dynamo/parser versions, and
+  verifier commit, so the tested candidate is identifiable.
+- Custom execution status, compatibility verdict, completed/passed/failed record
+  counts, and failure-category counts, with representative failure case IDs.
+- BFCL execution status, score and coverage when run, or the reason it was not
+  run. An inconclusive verdict is not a passing qualification.
+- A link or downloadable path to the HTML report and paths to both suites'
+  `suite-result.json` files and detailed evidence. State any missing coverage or
+  unresolved verifier limitations.
+
+For example, `execution_status: complete`, `verdict: fail`, and 129/144 records
+passed means the requested matrix ran and produced evidence, but qualification
+failed. A successful command exit alone does not establish compatibility.
 
 ## Result contract
 
