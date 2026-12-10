@@ -38,7 +38,10 @@ from dynamo.llm import (
     unregister_llm,
 )
 from dynamo.runtime import DistributedRuntime
-from dynamo.sglang._compat import supports_disagg_prefill_cancel_anytime
+from dynamo.sglang._compat import (
+    sglang_mm_routing_mode,
+    supports_disagg_prefill_cancel_anytime,
+)
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
@@ -565,6 +568,8 @@ class BaseWorkerHandler(
     """
 
     max_output_tokens: int | None = None
+    # Whether requests forward ``mm_routing_labels``; set from the engine's mode.
+    _mm_routing_labels_supported: bool = False
 
     def __init__(
         self,
@@ -619,6 +624,9 @@ class BaseWorkerHandler(
             self._engine_supports_priority = (
                 "priority" in inspect.signature(engine.async_generate).parameters
             )
+            self._mm_routing_labels_supported = sglang_mm_routing_mode(
+                engine, config.server_args
+            ).request_cache_scope
         else:
             # Encode-only workers (e.g. MultimodalEncodeWorkerHandler) don't
             # have an sgl.Engine.
