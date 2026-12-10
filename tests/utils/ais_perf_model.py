@@ -37,7 +37,11 @@ def normalized(config: dict[str, Any]) -> dict[str, Any]:
     # Loaded on first use, as dynamo.common.ais_perf_model loads it: test
     # modules that are collected without AISimulate import this module.
     sdk = importlib.import_module("aisim_core.sdk")
-    return sdk.ForwardPassPerfModelConfig(**config).to_dict()
+    result = sdk.ForwardPassPerfModelConfig(**config).to_dict(
+        resolve_systems_paths=bool(config.get("systems_paths"))
+    )
+    result["systems_paths"] = list(result["systems_paths"])
+    return result
 
 
 def expected(**keys: Any) -> dict[str, Any]:

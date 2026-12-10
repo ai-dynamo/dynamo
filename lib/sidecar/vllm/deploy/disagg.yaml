@@ -16,7 +16,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
   - name: prefill
     type: prefill
     replicas: 1
@@ -25,7 +25,7 @@ spec:
       spec:
         initContainers:
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-vllm-sidecar
           args:
@@ -36,18 +36,17 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
-          image: vllm/vllm-openai:v0.28.0
+          image: vllm/vllm-openai:<tag>
           securityContext:
             runAsUser: 0
             capabilities:
               add:
               - IPC_LOCK
-              - SYS_RESOURCE
           startupProbe:
             grpc:
               port: 30001
-              # vLLM 0.28.0: overall health mirrors Control and Inference.
-              # Reverify this behavior when upgrading vLLM.
+              # Overall gRPC health mirrors Control and Inference (verified on vLLM
+              # v0.28.0); reverify when upgrading vLLM.
               service: ""
             periodSeconds: 10
             timeoutSeconds: 5
@@ -67,6 +66,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 6
           env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -90,14 +91,18 @@ spec:
               rdma/ib: '1'
               ephemeral-storage: 2Gi
           command:
-          - /bin/sh
-          - -c
+          - vllm
+          - serve
+          - Qwen/Qwen3-0.6B
           args:
-          - |
-            VLLM_RS="$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            ulimit -l unlimited && exec "$VLLM_RS" serve Qwen/Qwen3-0.6B \
-              --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
-              --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - none
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
   - name: decode
     type: decode
     replicas: 1
@@ -106,7 +111,7 @@ spec:
       spec:
         initContainers:
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-vllm-sidecar
           args:
@@ -117,18 +122,17 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
-          image: vllm/vllm-openai:v0.28.0
+          image: vllm/vllm-openai:<tag>
           securityContext:
             runAsUser: 0
             capabilities:
               add:
               - IPC_LOCK
-              - SYS_RESOURCE
           startupProbe:
             grpc:
               port: 30001
-              # vLLM 0.28.0: overall health mirrors Control and Inference.
-              # Reverify this behavior when upgrading vLLM.
+              # Overall gRPC health mirrors Control and Inference (verified on vLLM
+              # v0.28.0); reverify when upgrading vLLM.
               service: ""
             periodSeconds: 10
             timeoutSeconds: 5
@@ -148,6 +152,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 6
           env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -171,12 +177,16 @@ spec:
               rdma/ib: '1'
               ephemeral-storage: 2Gi
           command:
-          - /bin/sh
-          - -c
+          - vllm
+          - serve
+          - Qwen/Qwen3-0.6B
           args:
-          - |
-            VLLM_RS="$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            ulimit -l unlimited && exec "$VLLM_RS" serve Qwen/Qwen3-0.6B \
-              --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
-              --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - none
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
   backendFramework: vllm

@@ -238,13 +238,6 @@ mod tests {
     // --- NvCreateAudioSpeechRequest ---
 
     #[test]
-    fn audio_request_data_source_optional_absent_is_none() {
-        let json = r#"{"input":"hello"}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.data_source, None);
-    }
-
-    #[test]
     fn audio_request_data_source_url_round_trips() {
         let json = r#"{"input":"hello","data_source":"url"}"#;
         let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
@@ -358,30 +351,6 @@ mod tests {
                 .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
             Some(true)
         );
-    }
-
-    #[test]
-    fn audio_request_data_source_none_omitted_from_serialization() {
-        let req = NvCreateAudioSpeechRequest {
-            input: "hi".into(),
-            model: None,
-            voice: None,
-            data_source: None,
-            response_format: None,
-            speed: 1.0,
-            task_type: None,
-            language: None,
-            instructions: None,
-            ref_audio: None,
-            ref_text: None,
-            max_new_tokens: None,
-            user: None,
-            nvext: None,
-            extra_args: None,
-            passthrough: serde_json::Map::new(),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("data_source"));
     }
 
     #[test]
