@@ -985,15 +985,27 @@ async fn withdrawn_readiness_leaves_routing_and_returns(router_mode: RouterMode)
     })
     .await;
     assert_eq!(env.cards().await.len(), 1, "the model card must stay");
-    let response = bounded(
-        "HTTP request while withdrawn",
-        frontend.generate(&env.model, false).send(),
-    )
+    // The frontend follows discovery through its own client, apart from
+    // `router`, so for a moment it may still route to the worker, which serves.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = bounded(
+                "HTTP request while withdrawn",
+                frontend.generate(&env.model, false).send(),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            match status {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE => break,
+                reqwest::StatusCode::OK => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => panic!("unexpected status {status} while withdrawn: {body}"),
+            }
+        }
+    })
     .await
-    .unwrap();
-    let status = response.status();
-    let body = response.text().await.unwrap();
-    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    .expect("the frontend never answered 503 while the worker was withdrawn");
     assert!(
         child.is_running(),
         "withdrawn readiness must not stop the sidecar\n{}",
