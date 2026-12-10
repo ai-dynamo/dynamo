@@ -905,6 +905,15 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             Err(error) => return Ok(error_stream(&ctx, error)),
         };
         let native_sglang_terminal = native_sglang.is_some();
+        if let Some(n) = request.sampling_options.n
+            && n != 1
+        {
+            let message = format!("n must be 1 for the mocker worker, got {n}");
+            return Ok(error_stream(
+                &ctx,
+                invalid_argument(message.clone(), message),
+            ));
+        }
 
         let dp_rank = self.resolve_dp_rank(&request);
 
@@ -1931,10 +1940,24 @@ mod tests {
         });
         let mut bad_sglang = decode_request(3, 1);
         bad_sglang.extra_args = Some(serde_json::json!({"sglang_tito": 7}));
+        let mut multiple_choices = decode_request(3, 1);
+        multiple_choices.sampling_options.n = Some(2);
+        let mut zero_choices = decode_request(3, 1);
+        zero_choices.sampling_options.n = Some(0);
 
         for (request, expected, public) in [
             (missing_max_tokens, "max_output_tokens", true),
             (bad_dp_rank, "dp_rank 7", true),
+            (
+                multiple_choices,
+                "n must be 1 for the mocker worker, got 2",
+                true,
+            ),
+            (
+                zero_choices,
+                "n must be 1 for the mocker worker, got 0",
+                true,
+            ),
             (bad_sglang, "sglang_tito", false),
         ] {
             // An `Err` here is what the egress turns into `CannotConnect` and an evicted worker.
@@ -1953,6 +1976,17 @@ mod tests {
             );
             assert!(stream.next().await.is_none());
         }
+
+        // An explicit `n = 1` is the single choice the mocker generates.
+        let mut single_choice = decode_request(3, 1);
+        single_choice.sampling_options.n = Some(1);
+        let mut stream = engine.generate(SingleIn::new(single_choice)).await.unwrap();
+        let mut token_ids = Vec::new();
+        while let Some(item) = stream.next().await {
+            assert!(item.error.is_none(), "{:?}", item.error);
+            token_ids.extend(item.data.unwrap().token_ids);
+        }
+        assert_eq!(token_ids.len(), 1);
     }
 
     #[tokio::test]
