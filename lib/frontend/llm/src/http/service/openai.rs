@@ -6759,21 +6759,31 @@ async fn images_with_request(
 
     connection_handle.disarm();
     inflight.mark_ok();
-    // The body and header `Json(response)` would send, but each b64_json
-    // image is copied instead of checked for escapes byte by byte.
-    // TODO: back to `Json(response)` once serde_json escapes faster; see
-    // `NvImagesResponse::to_json_vec`.
-    let body = response.to_json_vec().map_err(|e| {
+    let (mut chunks, tail) = response.into_json_parts().map_err(|e| {
         ErrorMessage::internal_server_error_with_details("Failed to serialize images response", e)
     })?;
-    Ok((
-        [(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        )],
-        body,
-    )
-        .into_response())
+    let mut response = if chunks.is_empty() {
+        Response::new(Body::from(tail))
+    } else {
+        chunks.push(tail);
+        let content_length = chunks.iter().map(Bytes::len).sum::<usize>();
+        let body = Body::from_stream(stream::iter(
+            chunks
+                .into_iter()
+                .map(Ok::<Bytes, std::convert::Infallible>),
+        ));
+        let mut response = Response::new(body);
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from(content_length),
+        );
+        response
+    };
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 /// Accept ordered uploads or the JSON reference extension for image edits.
