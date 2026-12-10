@@ -881,6 +881,73 @@ async fn prefill_classifier_terminal_one_token_prefill_completes_lifecycle() {
 }
 
 #[tokio::test]
+async fn terminal_one_token_prefill_that_reports_failure_aborts_lifecycle() {
+    for (namespace, finish_reason) in [
+        (
+            "test-prefill-cls-terminal-error",
+            FinishReason::Error("engine failed".to_string()),
+        ),
+        ("test-prefill-cls-terminal-cancel", FinishReason::Cancelled),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prefill_dispatch = ScriptedDispatch::new(vec![Box::new(move |_req, ctx| {
+            let output = Annotated::from_data(LLMEngineOutput {
+                token_ids: vec![99],
+                finish_reason: Some(finish_reason.clone()),
+                ..Default::default()
+            });
+            Ok(ResponseStream::new(
+                Box::pin(stream::once(async move { output })),
+                ctx,
+            ))
+        })]);
+        let decode_dispatch = ScriptedDispatch::new(vec![]);
+        let fixture = DisaggFixture::new(
+            namespace,
+            RouterMode::KV,
+            Box::new(RecordingClassifier {
+                events: tx,
+                backend_priority: None,
+                reject_with: None,
+            }),
+            prefill_dispatch.clone(),
+            decode_dispatch.clone(),
+        )
+        .await;
+
+        // The failure frame still reaches the client; decode does not run.
+        let stream = fixture
+            .run("req-term-fail", test_request(vec![1, 2, 3]))
+            .await
+            .unwrap();
+        assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+        assert_eq!(decode_dispatch.calls(), 0);
+
+        let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
+        for expected in [
+            ObservedEvent::Classify {
+                request_id: "req-term-fail".to_string(),
+            },
+            ObservedEvent::Sent {
+                request_id: "req-term-fail".to_string(),
+                worker: prefill_worker,
+            },
+            ObservedEvent::Responding {
+                request_id: "req-term-fail".to_string(),
+                worker: prefill_worker,
+            },
+            ObservedEvent::Aborted {
+                request_id: "req-term-fail".to_string(),
+                worker: Some(prefill_worker),
+                has_error: false,
+            },
+        ] {
+            assert_eq!(next_event(&mut rx).await, expected, "{namespace}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn prefill_failure_aborts_classifier_lifecycle_without_migration() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let prefill_err = DynamoError::builder()
