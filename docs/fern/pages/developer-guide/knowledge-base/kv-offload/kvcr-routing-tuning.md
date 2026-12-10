@@ -35,16 +35,14 @@ Fetchable-block credit needs Dynamo with [#16701](https://github.com/ai-dynamo/d
      host_cache_hit_weight: 0.75
      disk_cache_hit_weight: 0.25
    worker_selection:
-     aggregated: tuned
-     instances:
-       - name: tuned
-         type: dynamo-default-cost-fn
-         parameters:
-           shared_cache_multiplier: 0.75
-           prefill_load_scale: 16
+     aggregated:
+       type: kvcr
+       parameters:
+         shared_cache_multiplier: 0.75
+         prefill_load_scale: 16
    ```
 
-   `worker_selection` names the policy for aggregated workers; `dynamo-default-cost-fn` is the default policy, so this keeps default routing and sets only these two parameters. For disaggregated serving, set `prefill` and `decode` instead of `aggregated`.
+   `worker_selection` names the policy for aggregated workers. `kvcr` is the default cost model plus fetchable-block credit and KV fetch hints, so this keeps default routing and sets only these two parameters. For disaggregated serving, set `prefill` and `decode` instead of `aggregated`.
 
 2. Start the frontend with the policy, session affinity, and a busy threshold:
 

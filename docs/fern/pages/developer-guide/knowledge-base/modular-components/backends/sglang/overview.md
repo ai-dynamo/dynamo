@@ -30,7 +30,7 @@ Guides that apply only to SGLang:
 | Feature | What it gives you | Page |
 | --- | --- | --- |
 | Chat processor | SGLang's tokenizer, chat templates, and parsers in the frontend, in place of the default preprocessor | [Chat Processor](chat-processor.md) |
-| Agents | Priority scheduling and session control for multi-turn agentic serving | [Agents on SGLang](agents-on-sglang.md) |
+| Agents | Priority scheduling and session identity for multi-turn agentic serving | [Agents on SGLang](agents-on-sglang.md) |
 
 Which features combine with which is in the [Feature Support Matrix](#feature-support-matrix) below.
 
