@@ -18,7 +18,6 @@ use crate::{
     traits::DistributedRuntimeProvider,
 };
 
-mod device_aware;
 mod dispatch;
 mod fault_detection;
 mod occupancy;
@@ -29,10 +28,8 @@ mod test_support;
 mod transport;
 mod watchers;
 
-pub use device_aware::DeviceAwareSelection;
 pub use pinned_route::PinnedRoute;
 
-use device_aware::cuda_to_cpu_ratio;
 use fault_detection::{response_inactivity_timeout, response_stream_establish_timeout};
 use transport::TransportDispatch;
 use watchers::{spawn_instance_removal_watcher, spawn_multimodal_cache_cleanup_watcher};
@@ -102,12 +99,8 @@ where
     /// Shared request occupancy state, present when the mode or a selector reads in-flight counts.
     occupancy_state: Option<Arc<RoutingOccupancyState>>,
 
-    /// Cached `DYN_ENCODER_CUDA_TO_CPU_RATIO` for `RouterMode::DeviceAwareWeighted`.
-    /// Read once at construction to avoid an env lookup per request.
-    device_aware_cuda_to_cpu_ratio: usize,
-
     /// Optional cache index for direct multimodal embedding cache lookups.
-    /// Currently consumed by `RouterMode::DeviceAwareWeighted`.
+    /// Read only by `RouterMode::DeviceAwareWeighted`, before its selector runs.
     multimodal_cache_indexer: Option<Arc<dyn MultimodalCacheIndex>>,
 
     /// Optional typed request extractor for multimodal embedding cache keys.
@@ -165,12 +158,17 @@ impl RouterMode {
     /// Whether this mode picks with an [`InstanceSelector`] passed in
     /// [`PushRouterOptions::selectors`].
     const fn picks_with_selector(self) -> bool {
-        matches!(self, Self::RoundRobin | Self::Random | Self::LeastLoaded)
+        matches!(
+            self,
+            Self::RoundRobin | Self::Random | Self::LeastLoaded | Self::DeviceAwareWeighted
+        )
     }
 }
 
 /// The selectors a router keeps: its configured mode's, required when that mode picks with
-/// one, and round-robin's and random's when the caller provides them.
+/// one, and round-robin's and random's when the caller provides them. An occupancy mode also
+/// keeps the other occupancy mode's, so a least-loaded router answers `device_aware_weighted()`
+/// and a device-aware router selects by `LeastLoaded` from the same counters.
 fn resolve_selectors(
     router_mode: RouterMode,
     selectors: Option<&ModeSelectors>,
@@ -187,13 +185,21 @@ fn resolve_selectors(
         );
         return Ok(Vec::new());
     };
-    let mut resolved = Vec::with_capacity(3);
+    let mut resolved = Vec::with_capacity(4);
     if router_mode.picks_with_selector() {
         let selector = selectors(router_mode)
             .ok_or_else(|| anyhow::anyhow!("no instance selector for {router_mode:?} routing"))?;
         resolved.push((router_mode, selector));
     }
-    for mode in [RouterMode::RoundRobin, RouterMode::Random] {
+    let occupancy_modes: &[RouterMode] = if router_mode.requires_occupancy() {
+        &[RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted]
+    } else {
+        &[]
+    };
+    for &mode in occupancy_modes
+        .iter()
+        .chain(&[RouterMode::RoundRobin, RouterMode::Random])
+    {
         if mode != router_mode
             && let Some(selector) = selectors(mode)
         {
@@ -321,7 +327,6 @@ where
             response_timeout: response_inactivity_timeout(),
             establish_timeout: response_stream_establish_timeout(),
             occupancy_state,
-            device_aware_cuda_to_cpu_ratio: cuda_to_cpu_ratio(),
             multimodal_cache_indexer,
             multimodal_cache_key_extractor,
             _phantom: PhantomData,
@@ -378,6 +383,16 @@ mod tests {
         assert_eq!(
             modes(resolve_selectors(RouterMode::LeastLoaded, Some(&selectors)).unwrap()),
             [
+                RouterMode::LeastLoaded,
+                RouterMode::DeviceAwareWeighted,
+                RouterMode::RoundRobin,
+                RouterMode::Random
+            ]
+        );
+        assert_eq!(
+            modes(resolve_selectors(RouterMode::DeviceAwareWeighted, Some(&selectors)).unwrap()),
+            [
+                RouterMode::DeviceAwareWeighted,
                 RouterMode::LeastLoaded,
                 RouterMode::RoundRobin,
                 RouterMode::Random
