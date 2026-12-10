@@ -51,7 +51,6 @@ pub(crate) struct TopologyEntry {
     pub(crate) missing_roles: Vec<WorkerRole>,
     pub(crate) members: Vec<TopologyMember>,
     pub(crate) duplicate_role_endpoints: Vec<WorkerRole>,
-    pub(crate) legacy_fallback_active: bool,
     pub(crate) adapters: Vec<AdapterReadiness>,
 }
 
@@ -354,7 +353,6 @@ fn derive_topology(
                 },
                 members: group.members,
                 duplicate_role_endpoints: sorted_worker_roles(evaluation.ambiguous),
-                legacy_fallback_active: evaluation.has_legacy,
                 adapters,
             }
         })
@@ -1133,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_fallback_bypasses_the_ambiguity_gate() {
+    fn untyped_card_keeps_the_topology_unavailable() {
         let view = view(vec![
             endpoint("production.old-a.generate", "llama", 1, None, Vec::new()),
             endpoint(
@@ -1156,11 +1154,9 @@ mod tests {
         let snapshot = publisher.snapshot();
         let topology = entry(&snapshot, "llama");
 
-        assert_eq!(topology.state, TopologyReadinessState::Ready);
-        assert!(topology.legacy_fallback_active);
-        // The core COMPAT branch does not evaluate ambiguity for legacy namespaces,
-        // so the fact list stays empty rather than reporting the duplicate prefill.
-        assert!(topology.duplicate_role_endpoints.is_empty());
+        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
+        // Ambiguity is still evaluated next to an untyped card.
+        assert_eq!(topology.duplicate_role_endpoints, vec![WorkerRole::Prefill]);
     }
 
     #[test]
@@ -1276,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_and_legacy_only_topologies_follow_core_fallback() {
+    fn mixed_and_untyped_only_topologies_are_unavailable() {
         let mixed = view(vec![
             endpoint("production.legacy.generate", "llama", 1, None, Vec::new()),
             endpoint(
@@ -1300,9 +1296,8 @@ mod tests {
         );
         let snapshot = mixed_publisher.snapshot();
         let topology = entry(&snapshot, "llama");
-        assert_eq!(topology.state, TopologyReadinessState::Ready);
-        assert!(topology.legacy_fallback_active);
-        assert!(topology.missing_roles.is_empty());
+        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
+        assert_eq!(topology.missing_roles, vec![WorkerRole::Decode]);
 
         let legacy = view(vec![endpoint(
             "production.legacy.generate",
@@ -1315,8 +1310,7 @@ mod tests {
         publish_live(&publisher, &legacy);
         let snapshot = publisher.snapshot();
         let topology = entry(&snapshot, "mistral");
-        assert_eq!(topology.state, TopologyReadinessState::Ready);
-        assert!(topology.legacy_fallback_active);
+        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
     }
 
     #[test]

@@ -198,9 +198,9 @@ register that model, and evaluates readiness with the **same algorithm as
 - every live unit with a non-empty `needs` disjunctive normal form (DNF) must be
   satisfiable from `present`; dead units' `needs` are ignored;
 - ready ⇔ any live worker ∧ nothing missing;
-- **legacy fallback**: any card without a `worker_type` (including mixed
-  typed/legacy namespaces) disables strict gating entirely — ready ⇔ any live
-  worker, reported with `legacy_fallback_active = true`.
+- **untyped cards**: any card without a `worker_type` (including in mixed
+  typed/untyped namespaces) makes the namespace not ready.
+  `legacy_fallback_active` stays on the wire and is always false.
 
 State is `UNKNOWN` only while at least one participating endpoint has not yet
 delivered an authoritative availability snapshot. An endpoint absent from
