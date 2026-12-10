@@ -49,8 +49,8 @@ pub use crate::selector::{
     WorkerCapacityExt, WorkerInfoExt, WorkerSelectionInput, WorkerSelector, worker_input_rows,
 };
 pub use crate::shared_cache::SharedKvCache;
+pub use crate::tracking_hash::{KeyedTrackingHash, TrackingHashConfig, TrackingHashContext};
 pub use crate::tracking_hash::{TrackingHashAlgorithm, TrackingHashScope};
-pub use crate::tracking_hash::{TrackingHashConfig, TrackingHashContext};
 pub use crate::types::{
     KvSchedulerError, ScheduleMode, ScheduleRequest, SchedulingContext, SchedulingRequest,
 };

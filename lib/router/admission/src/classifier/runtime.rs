@@ -299,6 +299,7 @@ impl RequestClassifierRuntime {
             }
         };
         Ok(RequestLifecycle {
+            prompt_hash_parent: None,
             runtime: Arc::clone(self),
             request_id: request_id.to_owned(),
             worker: None,
@@ -398,6 +399,7 @@ enum LifecyclePhase {
 }
 
 pub struct RequestLifecycle {
+    prompt_hash_parent: Option<SequenceHash>,
     runtime: Arc<RequestClassifierRuntime>,
     request_id: String,
     worker: Option<WorkerWithDpRank>,
@@ -483,6 +485,18 @@ impl RequestLifecycle {
     /// The optional per-request inputs declared by the active classifier.
     pub fn required_request_inputs(&self) -> RequestInputs {
         self.runtime.request_inputs()
+    }
+
+    /// Register the current attempt's logical prompt before classification. A replay
+    /// can include generated tokens that completed a block since the previous attempt.
+    pub fn observe_prompt_sequence_hashes(&mut self, hashes: Vec<SequenceHash>) {
+        self.prompt_hash_parent = hashes.last().copied();
+        self.progress_updater.observe_prompt_sequence_hashes(hashes);
+    }
+
+    /// The last complete block in this attempt's prompt.
+    pub fn prompt_hash_parent(&self) -> Option<SequenceHash> {
+        self.prompt_hash_parent
     }
 
     /// Append canonical KV block hashes materialized from streamed output tokens.
@@ -1317,7 +1331,7 @@ mod tests {
     async fn output_sequence_hashes_require_opt_in() {
         for (inputs, expected) in [
             (RequestInputs::NONE, Vec::<SequenceHash>::new()),
-            (RequestInputs::OUTPUT_HASHES, vec![101, 202]),
+            (RequestInputs::OUTPUT_HASHES, vec![101, 202, 303]),
         ] {
             let progress = Arc::new(Mutex::new(None));
             let runtime = RequestClassifierRuntime::new(
@@ -1330,6 +1344,7 @@ mod tests {
             assert_eq!(runtime.request_inputs(), inputs);
 
             let mut lifecycle = runtime.begin_request("r1").unwrap();
+            lifecycle.observe_prompt_sequence_hashes(vec![42]);
             let _ = runtime
                 .classify_with(
                     request(16, 0).with_request_id("r1"),
@@ -1339,9 +1354,18 @@ mod tests {
                 .unwrap();
             lifecycle.sent(WorkerWithDpRank::new(1, 0));
             lifecycle.observe_output_sequence_hashes([101, 202]);
+            lifecycle.prepare_retry();
+            lifecycle.observe_prompt_sequence_hashes(vec![42, 101, 202, 303]);
+            assert_eq!(lifecycle.prompt_hash_parent(), Some(303));
             lifecycle.complete();
 
             let captured = progress.lock().clone().unwrap();
+            assert_eq!(
+                captured.prompt_sequence_hashes(),
+                inputs
+                    .contains(RequestInputs::OUTPUT_HASHES)
+                    .then_some([42].as_slice())
+            );
             assert_eq!(captured.output_sequence_hashes(), expected);
         }
     }
