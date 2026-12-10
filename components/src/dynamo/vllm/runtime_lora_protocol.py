@@ -11,12 +11,17 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dynamo.common.lora.manager import get_lora_manager
 from dynamo.common.lora.runtime import RuntimeLoRAConfigurationError
 from dynamo.common.utils.env import env_bool
 from dynamo.llm import HttpError, ModelRuntimeConfig, WorkerType
+
+if TYPE_CHECKING:
+    from vllm.engine.arg_utils import AsyncEngineArgs
+
+    from .args import Config
 
 _IDENTITY_DOMAIN = b"dynamo-runtime-lora-v1\0"
 _RUNTIME_KEY_PREFIX = "dyn-lora-"
@@ -64,10 +69,10 @@ class RuntimeLoRASettings:
     pending_admission_timeout_seconds: int
 
     @classmethod
-    def from_engine_args(cls, engine_args: Any) -> RuntimeLoRASettings:
+    def from_engine_args(cls, engine_args: AsyncEngineArgs) -> RuntimeLoRASettings:
         try:
-            max_loras = int(getattr(engine_args, "max_loras", 4))
-            max_cpu_loras = getattr(engine_args, "max_cpu_loras", None)
+            max_loras = int(engine_args.max_loras)
+            max_cpu_loras = engine_args.max_cpu_loras
             max_registered = int(max_loras if max_cpu_loras is None else max_cpu_loras)
             if max_loras <= 0 or max_registered <= 0:
                 raise ValueError("vLLM LoRA capacity must be positive")
@@ -83,7 +88,7 @@ class RuntimeLoRASettings:
             resolve_timeout = _positive_int("DYN_LORA_RESOLVE_TIMEOUT_SECONDS", 300)
             max_concurrent = _positive_int("DYN_LORA_MAX_CONCURRENT_RESOLUTIONS", 2)
             max_pending = _positive_int("DYN_LORA_MAX_PENDING_RUNTIME_KEYS", 64)
-            max_num_seqs = getattr(engine_args, "max_num_seqs", None)
+            max_num_seqs = engine_args.max_num_seqs
             max_pending_admissions = _positive_int(
                 "DYN_LORA_MAX_PENDING_ADMISSIONS",
                 256 if max_num_seqs is None else max_num_seqs,
@@ -139,6 +144,8 @@ def _validate_source_uri(source_uri: str) -> str:
     ):
         raise _runtime_error(400, "invalid_lora_model_id")
 
+    # The frontend forwards an opaque source; only the worker parses the
+    # scheme to select a resolver. Keep the provider reference unchanged.
     scheme, separator, remainder = source_uri.partition(":")
     scheme = scheme.lower()
     if not separator or not remainder or not _SCHEME_PATTERN.fullmatch(scheme):
@@ -197,15 +204,13 @@ def _parse_request(request: Mapping[str, Any]) -> _RuntimeRequest | None:
 
 def publish_runtime_lora_capability(
     runtime_config: ModelRuntimeConfig,
-    handler_config: Any,
+    handler_config: Config,
     worker_type: WorkerType,
 ) -> None:
     """Publish capability only after the configured resolver validates."""
     if not env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED"):
         return
-    if not env_bool("DYN_LORA_ENABLED") or not bool(
-        getattr(handler_config.engine_args, "enable_lora", False)
-    ):
+    if not env_bool("DYN_LORA_ENABLED") or not handler_config.engine_args.enable_lora:
         raise RuntimeLoRAConfigurationError(
             "runtime LoRA loading requires vLLM LoRA support"
         )
@@ -213,7 +218,7 @@ def publish_runtime_lora_capability(
         raise RuntimeLoRAConfigurationError(
             "runtime LoRA protocol version 2 supports aggregated workers only"
         )
-    if bool(getattr(handler_config, "use_vllm_tokenizer", False)):
+    if handler_config.use_vllm_tokenizer:
         raise RuntimeLoRAConfigurationError(
             "runtime LoRA protocol version 2 requires Dynamo's tokenized request path"
         )

@@ -28,6 +28,22 @@ def clean_runtime_lora_environment(monkeypatch):
             monkeypatch.delenv(name)
 
 
+def _engine_args(**overrides):
+    return SimpleNamespace(
+        **(
+            dict(enable_lora=True, max_loras=4, max_cpu_loras=None, max_num_seqs=None)
+            | overrides
+        )
+    )
+
+
+def _handler_config(*, use_vllm_tokenizer=False, **engine_overrides):
+    return SimpleNamespace(
+        engine_args=_engine_args(**engine_overrides),
+        use_vllm_tokenizer=use_vllm_tokenizer,
+    )
+
+
 @pytest.mark.parametrize(
     "request_payload",
     [
@@ -121,22 +137,27 @@ def test_runtime_settings_reject_invalid_positive_limits(monkeypatch, value):
         protocol_mod.RuntimeLoRAConfigurationError,
         match="DYN_LORA_MAX_PENDING_ADMISSIONS",
     ):
-        protocol_mod.RuntimeLoRASettings.from_engine_args(SimpleNamespace())
+        protocol_mod.RuntimeLoRASettings.from_engine_args(_engine_args())
 
 
 @pytest.mark.parametrize(
     "engine_args",
     [
-        SimpleNamespace(max_loras=0),
-        SimpleNamespace(max_loras=-1),
-        SimpleNamespace(max_loras=None),
-        SimpleNamespace(max_cpu_loras=-1),
-        SimpleNamespace(max_cpu_loras=0),
+        _engine_args(max_loras=0),
+        _engine_args(max_loras=-1),
+        _engine_args(max_loras=None),
+        _engine_args(max_cpu_loras=-1),
+        _engine_args(max_cpu_loras=0),
     ],
 )
 def test_runtime_settings_reject_invalid_engine_capacity(engine_args):
     with pytest.raises(protocol_mod.RuntimeLoRAConfigurationError):
         protocol_mod.RuntimeLoRASettings.from_engine_args(engine_args)
+
+
+def test_runtime_settings_do_not_default_missing_engine_attributes():
+    with pytest.raises(AttributeError, match="max_cpu_loras"):
+        protocol_mod.RuntimeLoRASettings.from_engine_args(SimpleNamespace(max_loras=4))
 
 
 def test_runtime_download_budget_cannot_exceed_cache(monkeypatch):
@@ -145,7 +166,7 @@ def test_runtime_download_budget_cannot_exceed_cache(monkeypatch):
     with pytest.raises(
         protocol_mod.RuntimeLoRAConfigurationError, match="cannot exceed"
     ):
-        protocol_mod.RuntimeLoRASettings.from_engine_args(SimpleNamespace())
+        protocol_mod.RuntimeLoRASettings.from_engine_args(_engine_args())
 
 
 def test_disabled_capability_does_not_load_plugin(monkeypatch):
@@ -173,7 +194,7 @@ def test_capability_requires_both_lora_switches(
     ):
         publish_runtime_lora_capability(
             SimpleNamespace(),
-            SimpleNamespace(engine_args=SimpleNamespace(enable_lora=engine_enabled)),
+            _handler_config(enable_lora=engine_enabled),
             WorkerType.Aggregated,
         )
 
@@ -186,7 +207,7 @@ def test_capability_rejects_disaggregated_worker(monkeypatch):
     ):
         publish_runtime_lora_capability(
             SimpleNamespace(),
-            SimpleNamespace(engine_args=SimpleNamespace(enable_lora=True)),
+            _handler_config(),
             WorkerType.Prefill,
         )
 
@@ -212,7 +233,7 @@ def test_capability_requires_usable_resolver_cache(monkeypatch, tmp_path, manage
     monkeypatch.setattr(
         protocol_mod, "get_lora_manager", lambda **_kwargs: managers[manager_kind]
     )
-    handler_config = SimpleNamespace(engine_args=SimpleNamespace(enable_lora=True))
+    handler_config = _handler_config()
     expected = "cache root" if manager_kind.endswith("root") else "allowed schemes"
     with pytest.raises(protocol_mod.RuntimeLoRAConfigurationError, match=expected):
         publish_runtime_lora_capability(
@@ -298,7 +319,7 @@ def test_runtime_capability_is_published_only_for_valid_aggregated_worker(
 
     publish_runtime_lora_capability(
         runtime_config,
-        SimpleNamespace(engine_args=SimpleNamespace(enable_lora=True)),
+        _handler_config(),
         WorkerType.Aggregated,
     )
 
@@ -327,7 +348,7 @@ def test_runtime_capability_rejects_invalid_resource_bounds(monkeypatch, tmp_pat
     ):
         publish_runtime_lora_capability(
             SimpleNamespace(),
-            SimpleNamespace(engine_args=SimpleNamespace(enable_lora=True, max_loras=4)),
+            _handler_config(),
             WorkerType.Aggregated,
         )
 
@@ -336,7 +357,7 @@ def test_runtime_settings_parse_pending_admission_timeout(monkeypatch):
     monkeypatch.setenv("DYN_LORA_PENDING_ADMISSION_TIMEOUT_SECONDS", "17")
 
     settings = protocol_mod.RuntimeLoRASettings.from_engine_args(
-        SimpleNamespace(max_loras=4, max_num_seqs=32)
+        _engine_args(max_num_seqs=32)
     )
 
     assert settings.pending_admission_timeout_seconds == 17
@@ -357,21 +378,25 @@ def test_runtime_capability_rejects_vllm_tokenizer_mode(monkeypatch, tmp_path):
     ):
         publish_runtime_lora_capability(
             SimpleNamespace(),
-            SimpleNamespace(
-                use_vllm_tokenizer=True,
-                engine_args=SimpleNamespace(enable_lora=True, max_loras=4),
-            ),
+            _handler_config(use_vllm_tokenizer=True),
             WorkerType.Aggregated,
         )
 
 
 def test_opaque_source_is_preserved_for_plugin_policy():
-    source_uri = "custom:opaque?api_key=provider-owned#fragment"
+    source_uri = "CuStOm:opaque?ref=provider-owned#fragment"
     metadata = protocol_mod._parse_request(
         _request(source_uri, adapter_key=_identity("base", source_uri))
     )
     assert metadata is not None
     assert metadata.source_uri == source_uri
+    assert metadata.scheme == "custom"
+
+
+def test_scheme_less_opaque_source_is_rejected_by_worker():
+    with pytest.raises(protocol_mod.HttpError, match="invalid_lora_model_id") as error:
+        protocol_mod._parse_request(_request("org/adapter"))
+    assert error.value.code == 400
 
 
 def test_runtime_capability_is_published_only_for_valid_aggregated_worker_with_cpu_capacity(
@@ -394,9 +419,7 @@ def test_runtime_capability_is_published_only_for_valid_aggregated_worker_with_c
     monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
     monkeypatch.setattr(protocol_mod, "get_lora_manager", lambda **_kwargs: manager)
     runtime_config = RuntimeConfig()
-    handler_config = SimpleNamespace(
-        engine_args=SimpleNamespace(enable_lora=True, max_loras=4, max_cpu_loras=8)
-    )
+    handler_config = _handler_config(max_cpu_loras=8)
 
     publish_runtime_lora_capability(
         runtime_config,
@@ -433,11 +456,7 @@ def test_runtime_capability_rejects_invalid_resource_bounds_with_cpu_capacity(
     ):
         publish_runtime_lora_capability(
             SimpleNamespace(),
-            SimpleNamespace(
-                engine_args=SimpleNamespace(
-                    enable_lora=True, max_loras=4, max_cpu_loras=8
-                )
-            ),
+            _handler_config(max_cpu_loras=8),
             WorkerType.Aggregated,
         )
 
@@ -445,7 +464,7 @@ def test_runtime_capability_rejects_invalid_resource_bounds_with_cpu_capacity(
 @pytest.mark.parametrize("max_num_seqs", [None, 32])
 def test_pending_admission_default_handles_optional_engine_limit(max_num_seqs):
     settings = protocol_mod.RuntimeLoRASettings.from_engine_args(
-        SimpleNamespace(max_num_seqs=max_num_seqs)
+        _engine_args(max_num_seqs=max_num_seqs)
     )
     assert settings.max_pending_admissions == (256 if max_num_seqs is None else 32)
 
@@ -456,7 +475,7 @@ def test_pending_admission_override_does_not_eagerly_parse_default(
 ):
     monkeypatch.setenv("DYN_LORA_MAX_PENDING_ADMISSIONS", "17")
     settings = protocol_mod.RuntimeLoRASettings.from_engine_args(
-        SimpleNamespace(max_num_seqs=max_num_seqs)
+        _engine_args(max_num_seqs=max_num_seqs)
     )
     assert settings.max_pending_admissions == 17
 
@@ -468,7 +487,7 @@ def test_pending_admission_engine_default_must_be_positive(max_num_seqs):
         match="DYN_LORA_MAX_PENDING_ADMISSIONS",
     ):
         protocol_mod.RuntimeLoRASettings.from_engine_args(
-            SimpleNamespace(max_num_seqs=max_num_seqs)
+            _engine_args(max_num_seqs=max_num_seqs)
         )
 
 
@@ -487,7 +506,7 @@ def test_invalid_settings_fail_before_plugin_initialization(monkeypatch):
     ):
         publish_runtime_lora_capability(
             ModelRuntimeConfig(),
-            SimpleNamespace(engine_args=SimpleNamespace(enable_lora=True)),
+            _handler_config(),
             WorkerType.Aggregated,
         )
 
@@ -528,7 +547,7 @@ def test_utf8_envelope_boundaries_are_accepted_without_source_normalization():
 def test_resident_capacity_can_exceed_gpu_slots_with_larger_cpu_capacity(monkeypatch):
     monkeypatch.setenv("DYN_LORA_MAX_RESIDENT_RUNTIME_LORAS", "5")
     settings = protocol_mod.RuntimeLoRASettings.from_engine_args(
-        SimpleNamespace(max_loras=4, max_cpu_loras=8)
+        _engine_args(max_cpu_loras=8)
     )
     assert settings.max_registered_loras == 8
     assert settings.max_resident_runtime_loras == 5
@@ -546,7 +565,7 @@ def test_capability_updates_real_runtime_binding(monkeypatch, tmp_path):
     )
     runtime_config = ModelRuntimeConfig()
     runtime_config.taints = {"existing"}
-    handler_config = SimpleNamespace(engine_args=SimpleNamespace(enable_lora=True))
+    handler_config = _handler_config()
     publish_runtime_lora_capability(
         runtime_config, handler_config, WorkerType.Aggregated
     )
