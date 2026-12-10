@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use dynamo_runtime::error::DynamoError;
+use dynamo_error::DynamoError;
 use futures::{Stream, StreamExt, TryStreamExt};
 
 use super::{CompletionEcho, NvCreateCompletionResponse};
@@ -330,10 +330,6 @@ mod tests {
             choice.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Length)
         );
-        assert_eq!(
-            choice.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Length)
-        );
         assert!(choice.logprobs.is_none());
     }
 
@@ -462,10 +458,6 @@ mod tests {
             choice0.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Stop)
         );
-        assert_eq!(
-            choice0.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Stop)
-        );
 
         let choice1 = &response.inner.choices[1];
         assert_eq!(choice1.index, 1);
@@ -474,15 +466,11 @@ mod tests {
             choice1.finish_reason,
             Some(dynamo_protocols::types::CompletionFinishReason::Stop)
         );
-        assert_eq!(
-            choice1.finish_reason,
-            Some(dynamo_protocols::types::CompletionFinishReason::Stop)
-        );
     }
 
     #[tokio::test]
     async fn preserves_typed_error_after_partial_output() {
-        use dynamo_runtime::error::{BackendError, ErrorType};
+        use dynamo_error::{BackendError, ErrorType};
 
         let error = DynamoError::builder()
             .error_type(ErrorType::Backend(BackendError::InvalidArgument))

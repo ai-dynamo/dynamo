@@ -71,18 +71,16 @@ pub fn state_for_replica(
                     canonical_model_id: "qwen-canonical".into(),
                     aliases: vec!["qwen".into()],
                     target: Some(relay::ModelTarget {
-                        target: Some(relay::v1::model_target::Target::Base(
-                            relay::BaseModelTarget {
-                                base_model: "qwen-canonical".into(),
-                            },
-                        )),
+                        target: Some(relay::model_target::Target::Base(relay::BaseModelTarget {
+                            base_model: "qwen-canonical".into(),
+                        })),
                     }),
                 }],
                 query_semantics: Some(relay::KvQuerySemantics {
                     kv_block_size: 64,
-                    hash_format: relay::v1::KvQueryHashFormat::DynamoStandardV1 as i32,
+                    hash_format: relay::KvQueryHashFormat::DynamoStandardV1 as i32,
                 }),
-                pool_roles: vec![relay::v1::WorkerRole::Legacy as i32],
+                pool_roles: vec![relay::WorkerRole::Legacy as i32],
             }],
         }),
     };
@@ -99,14 +97,14 @@ pub fn state_for_replica(
             } else {
                 relay::ServingReadinessState::Unavailable
             } as i32,
-            present_roles: vec![relay::v1::WorkerRole::Legacy as i32],
-            members: vec![relay::v1::TopologyMember {
+            present_roles: vec![relay::WorkerRole::Legacy as i32],
+            members: vec![relay::TopologyMember {
                 endpoint: Some(relay::DynamoEndpointId {
                     namespace: "runtime-blue".into(),
                     component: "backend".into(),
                     endpoint: "generate".into(),
                 }),
-                roles: vec![relay::v1::WorkerRole::Legacy as i32],
+                roles: vec![relay::WorkerRole::Legacy as i32],
                 pool_id: producer(catalog_generation).pool_id,
             }],
             ..Default::default()

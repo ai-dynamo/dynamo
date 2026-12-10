@@ -37,6 +37,7 @@ use super::{
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::types::Annotated;
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
@@ -54,7 +55,6 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
-use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
@@ -869,7 +869,7 @@ async fn anthropic_messages(
         // before the first event maps to its HTTP status instead of arriving
         // as an SSE error frame behind an HTTP 200.
         let engine_stream = super::openai::until_client_disconnects(
-            super::openai::check_for_backend_error_info(
+            super::openai::check_chat_stream_for_backend_error_info(
                 engine_stream,
                 state.streaming_backend_error_check(),
             ),
@@ -1071,6 +1071,11 @@ async fn anthropic_messages(
         );
 
         inflight_guard.mark_ok();
+        // If the engine context was killed (client disconnect), the response was
+        // assembled but never delivered. Override to cancelled.
+        if ctx.is_killed() {
+            inflight_guard.mark_error(ErrorType::Cancelled);
+        }
 
         Ok(Json(response).into_response())
     }
@@ -1579,11 +1584,12 @@ fn anthropic_error_unrecorded(status: StatusCode, error_type: &str, message: &st
         .into_response()
 }
 
-/// Returns the Anthropic error for a request the readiness gate rejects.
+/// Returns the Anthropic error for a request rejected before its route runs,
+/// such as by the readiness gate or the zstd wire limit.
 ///
-/// The gate runs outside `anthropic_error_middleware`, so this adds the same
+/// Those layers run outside `anthropic_error_middleware`, so this adds the same
 /// `request-id` header and body field. The caller has already recorded the failure.
-pub(crate) fn readiness_rejection_response(
+pub(crate) fn pre_route_rejection_response(
     headers: &HeaderMap,
     status: StatusCode,
     message: &str,
@@ -1622,7 +1628,7 @@ mod tests {
     async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {
         let service = service_v2::HttpService::builder().build().unwrap();
         let state = service.state_clone();
-        let engine: dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+        let engine: dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
             Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ));

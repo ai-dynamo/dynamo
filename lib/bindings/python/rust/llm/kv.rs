@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use std::time::Duration;
-use tokio_stream::StreamExt;
 
 use super::local_model::RoutingConstraints;
 use super::*;
@@ -297,6 +296,11 @@ struct KvIndexerCli {
     #[arg(long)]
     engine_owned_mm_identity: bool,
 
+    /// Translate initial workers' SGLang routing-label spans so every block
+    /// gets a Dynamo canonical ID
+    #[arg(long)]
+    mm_request_cache_scope: bool,
+
     /// Initial workers registered via --workers send one remove per block however
     /// many times they stored it (SGLang), so repeated stores are not counted
     #[arg(long)]
@@ -352,6 +356,7 @@ where
             model_name: cli.model_name,
             routing_group: cli.routing_group,
             engine_owned_mm_identity: cli.engine_owned_mm_identity,
+            mm_request_cache_scope: cli.mm_request_cache_scope,
             idempotent_stores: cli.idempotent_stores,
             peers: cli.peers,
             access_log: cli.access_log,
@@ -1534,8 +1539,16 @@ impl KvEventPublisher {
     ///         so every event token at or above 1,000,000 is excluded from the
     ///         index. Otherwise only values that do not fit in 32 bits are.
     ///     idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+    ///     recurrent_groups: KV cache group indexes of the model's recurrent
+    ///         state. When set, the publisher joins the events of these groups
+    ///         into one tagged event per complete checkpoint. When None, events
+    ///         of recurrent groups are filtered.
+    ///     mm_request_cache_scope: Translate SGLang routing-label spans so
+    ///         every block of the source gets a Dynamo canonical ID.
+    ///         A ZMQ source rejects this option together with recurrent groups
+    ///         because recurrent checkpoints require native block IDs.
     #[new]
-    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false))]
+    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None, mm_request_cache_scope=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Endpoint,
@@ -1551,6 +1564,8 @@ impl KvEventPublisher {
         video_token_id: Option<u32>,
         engine_owned_mm_identity: bool,
         idempotent_stores: bool,
+        recurrent_groups: Option<Vec<u32>>,
+        mm_request_cache_scope: bool,
     ) -> PyResult<Self> {
         let source_config = zmq_endpoint.map(|ep| KvEventSourceConfig::Zmq {
             liveness: None,
@@ -1561,6 +1576,8 @@ impl KvEventPublisher {
             video_token_id,
             engine_owned_mm_identity,
             idempotent_stores,
+            recurrent_groups,
+            mm_request_cache_scope,
             recovery: None,
         });
 
@@ -2378,7 +2395,6 @@ fn inject_timing_from_tracker(
         .timing = Some(tracker.get_timing_info());
 }
 
-// TODO: can this reuse the stream conversion method in Client bindings?
 impl KvRouter {
     /// Helper method to process a request and create a Python async generator
     fn process_request_to_stream<'p>(
@@ -2396,45 +2412,26 @@ impl KvRouter {
                 .await
                 .map_err(to_pyerr)?;
             let (tx, rx) =
-                tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(response_buffer_size);
+                tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(response_buffer_size);
 
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let mut first_item = true;
-
-                while let Some(mut response) = stream.next().await {
-                    if first_item {
-                        first_item = false;
-                        if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
-                            inject_worker_id_from_tracker(data, tracker);
-                        }
-                    }
-
-                    // On the terminal chunk, finalize timing and attach it for the frontend.
-                    if let (Some(tracker), Some(data)) = (&tracker, &mut response.data)
-                        && data.finish_reason.is_some()
-                    {
-                        tracker.record_finish();
-                        inject_timing_from_tracker(data, tracker);
-                    }
-
-                    let response = response.map_data(|data| {
-                        Python::attach(|py| {
-                            pythonize(py, &data)
-                                .map(|obj| obj.unbind())
-                                .map_err(|error| error.to_string())
-                        })
-                    });
-                    let is_error = response.is_error();
-
-                    if tx.send(response).await.is_err() {
-                        break;
-                    }
-                    if is_error {
-                        break;
+            let mut first_item = true;
+            // The receiver going away is normal for a KV router stream, so it is not logged.
+            tokio::spawn(crate::pump_responses(stream, tx, move |response| {
+                if first_item {
+                    first_item = false;
+                    if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
+                        inject_worker_id_from_tracker(data, tracker);
                     }
                 }
-            });
+
+                // On the terminal chunk, finalize timing and attach it for the frontend.
+                if let (Some(tracker), Some(data)) = (&tracker, &mut response.data)
+                    && data.finish_reason.is_some()
+                {
+                    tracker.record_finish();
+                    inject_timing_from_tracker(data, tracker);
+                }
+            }));
 
             Ok(crate::AsyncResponseStream::new(rx, false))
         })
