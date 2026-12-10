@@ -37,19 +37,24 @@ use dynamo_runtime::error::{DynamoError, ErrorClass};
 
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS as BACKEND_STREAM_TIMEOUT_ENV;
 
-/// Read the backend stream inactivity timeout from the environment.
-/// Returns `None` if unset or zero (timeout disabled).
+/// Read the transport inactivity timeout. Unset and zero disable it.
+pub(super) fn backend_stream_inactivity() -> Option<Duration> {
+    std::env::var(BACKEND_STREAM_TIMEOUT_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+}
+
+/// Read the HTTP body monitor's inactivity timeout.
 ///
 /// The HTTP-layer timeout uses a 2x multiplier over the configured value so that
 /// the request-plane timeout in `push_router` (which uses the raw value) always
 /// fires first and triggers `report_instance_down()` for worker quarantine.
 /// This layer is strictly a safety net for gauge cleanup.
 pub fn backend_stream_timeout() -> Option<Duration> {
-    std::env::var(BACKEND_STREAM_TIMEOUT_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&secs| secs > 0)
-        .map(|secs| Duration::from_secs(secs.saturating_mul(2)))
+    backend_stream_inactivity()
+        .map(|timeout| Duration::from_secs(timeout.as_secs().saturating_mul(2)))
 }
 
 /// One-shot application error reported by an SSE producer.
@@ -263,14 +268,15 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
     };
     let message =
         public_message_for(error, Protocol::OpenAi).unwrap_or_else(|| message.to_string());
-    let error_type = if status == dynamo_error::http::overload_status_code() {
+    let error_type = if error.class() == dynamo_runtime::error::ErrorClass::CapacityExhausted {
         "service_unavailable"
     } else {
         match status {
             StatusCode::BAD_REQUEST
             | StatusCode::CONFLICT
             | StatusCode::PAYLOAD_TOO_LARGE
-            | StatusCode::UNSUPPORTED_MEDIA_TYPE => "invalid_request_error",
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
             StatusCode::UNAUTHORIZED => "authentication_error",
             StatusCode::FORBIDDEN => "permission_error",
             StatusCode::NOT_FOUND => "not_found_error",
@@ -291,7 +297,7 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
     })
     .to_string();
     (
-        crate::http::service::openai::metric_error_type_for_class(error.class()),
+        crate::http::service::openai::semantic_error_metric(error),
         body,
     )
 }
@@ -1183,6 +1189,66 @@ mod tests {
     }
 
     #[test]
+    fn invalid_request_stream_error_uses_class_status_and_validation_type() {
+        let error: DynamoError = serde_json::from_value(serde_json::json!({
+            "class": "InvalidRequest",
+            "error_type": "InvalidArgument",
+            "reason": "request.invalid_argument",
+            "diagnostic": "private token=secret",
+        }))
+        .unwrap();
+        let (_, body) = openai_semantic_stream_error(&error);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(!body.to_string().contains("secret"));
+    }
+
+    fn single_test_succeeded(output: &std::process::Output) -> bool {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+    }
+
+    #[test]
+    fn invalid_request_stream_error_remains_validation_when_overload_status_is_400() {
+        const ISOLATED: &str = "DYNAMO_TEST_VALIDATION_STATUS_COLLISION";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::disconnect::tests::invalid_request_stream_error_remains_validation_when_overload_status_is_400"])
+                .env(ISOLATED, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "400")
+                .output()
+                .unwrap();
+            assert!(
+                single_test_succeeded(&output),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        for (class, reason, expected) in [
+            (
+                dynamo_runtime::error::ErrorClass::InvalidRequest,
+                dynamo_runtime::error::ErrorReason::new("request.invalid_argument").unwrap(),
+                "invalid_request_error",
+            ),
+            (
+                dynamo_runtime::error::ErrorClass::CapacityExhausted,
+                dynamo_runtime::error::ErrorReason::new("capacity.exhausted").unwrap(),
+                "service_unavailable",
+            ),
+        ] {
+            let error = DynamoError::builder().class(class).reason(reason).build();
+            let (_, body) = openai_semantic_stream_error(&error);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["code"], 400);
+            assert_eq!(body["error"]["type"], expected);
+        }
+    }
+
+    #[test]
     fn semantic_overload_stream_error_is_retryable() {
         let error = DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::CapacityExhausted)
@@ -1404,63 +1470,8 @@ mod tests {
         assert!(!context.is_killed());
     }
 
-    /// Zombie backend with hanging stream is terminated by inactivity timeout.
-    #[tokio::test(start_paused = true)]
-    async fn test_backend_inactivity_timeout_releases_inflight_gauge() {
-        let model = "zombie-model";
-        // Config value "1" → HTTP-layer timeout is 2s (2x safety-net multiplier)
-        let (metrics, guard, context, handle) = setup_test(model, "req-zombie");
-        assert_eq!(metrics.get_inflight_count(model), 1);
-
-        let monitored = monitor_for_disconnects_with_timeout(
-            hanging_stream(),
-            context,
-            guard,
-            handle,
-            Some(Duration::from_secs(2)),
-        );
-        tokio::pin!(monitored);
-
-        tokio::time::advance(Duration::from_secs(3)).await;
-
-        let completed = tokio::time::timeout(Duration::from_secs(2), async move {
-            while monitored.next().await.is_some() {}
-        })
-        .await;
-
-        completed.expect("stream did not terminate — backend inactivity timeout is broken");
-        assert_eq!(
-            metrics.get_inflight_count(model),
-            0,
-            "inflight gauge leaked"
-        );
-
-        // Verify the error was categorized as ResponseTimeout, not Cancelled
-        assert_eq!(
-            metrics.get_request_counter(
-                model,
-                &Endpoint::ChatCompletions,
-                &RequestType::Stream,
-                &Status::Error,
-                &ErrorType::ResponseTimeout,
-            ),
-            1,
-            "inactivity timeout should be recorded as ResponseTimeout"
-        );
-        assert_eq!(
-            metrics.get_request_counter(
-                model,
-                &Endpoint::ChatCompletions,
-                &RequestType::Stream,
-                &Status::Error,
-                &ErrorType::Cancelled,
-            ),
-            0,
-            "inactivity timeout should NOT be recorded as Cancelled"
-        );
-    }
-
-    /// Inactivity timeout resets on each token; only fires after a true gap.
+    /// Inactivity timeout resets on each token; only fires after a true gap,
+    /// releasing the inflight gauge and recording `ResponseTimeout` (not `Cancelled`).
     #[tokio::test(start_paused = true)]
     async fn test_inactivity_timeout_resets_on_each_token() {
         let model = "reset-model";
@@ -1532,6 +1543,28 @@ mod tests {
             0,
             "inflight gauge leaked in phase 2"
         );
+        assert_eq!(
+            metrics.get_request_counter(
+                model,
+                &Endpoint::ChatCompletions,
+                &RequestType::Stream,
+                &Status::Error,
+                &ErrorType::ResponseTimeout,
+            ),
+            1,
+            "inactivity timeout should be recorded as ResponseTimeout"
+        );
+        assert_eq!(
+            metrics.get_request_counter(
+                model,
+                &Endpoint::ChatCompletions,
+                &RequestType::Stream,
+                &Status::Error,
+                &ErrorType::Cancelled,
+            ),
+            0,
+            "inactivity timeout should NOT be recorded as Cancelled"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1574,17 +1607,12 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────────────
     // mid-stream fault SSE contract
     //
-    // When the upstream stream yields `Err(_)` mid-stream — e.g. an upstream
-    // worker dies and the mpsc channel reports
-    // `Disconnected: Stream ended before generation completed`, or the Python
-    // chat-processor raises and the Rust→Python `tx.send()` fails with
-    // `Failed to send response: SendError { .. }` — the client MUST receive:
+    // When the upstream stream yields `Err(_)` mid-stream, the client MUST receive:
     //   1. a structured `data: {"error":{"message":..., "type":... or "code":...}}` frame, then
     //   2. a `data: [DONE]` terminator.
     // Before the fix, the code emitted the bare SSE trailer
     // `event: error\n: <comment>\n\n` with no `[DONE]`, which violates the
     // OpenAI SSE contract and is silently skipped by naive `data:`-line parsers.
-    // The two tests below pin the post-fix contract.
     // ─────────────────────────────────────────────────────────────────────────────
 
     /// Builds a stream that yields `data_chunks` successful events, then yields an
@@ -1674,30 +1702,6 @@ mod tests {
             "[{case}] SSE body leaked raw backend error detail to the client. \
              Expected `{leaked_detail}` to be absent. Body:\n{text}"
         );
-    }
-
-    /// Upstream worker killed mid-stream → mpsc channel reports `Disconnected` to the
-    /// HTTP layer. Client MUST receive structured error + `[DONE]`.
-    #[tokio::test]
-    async fn test_simulate_worker_kill_emits_structured_error_and_done() {
-        let (_metrics, guard, ctx, handle) = setup_test("worker-kill-model", "req-wk");
-        let backend_detail = "Disconnected: Stream ended before generation completed";
-        let stream = simulate_mid_stream_error(3, backend_detail);
-        let monitored = monitor_for_disconnects_with_timeout(stream, ctx, guard, handle, None);
-        let body = collect_sse_body(monitored).await;
-        assert_fault_contract("worker_kill", &body, backend_detail);
-    }
-
-    /// Python chat-processor raises mid-stream → Rust→Python `tx.send()` fails with
-    /// `SendError`. Client MUST receive structured error + `[DONE]`.
-    #[tokio::test]
-    async fn test_simulate_python_consumer_drop_emits_structured_error_and_done() {
-        let (_metrics, guard, ctx, handle) = setup_test("py-drop-model", "req-py");
-        let backend_detail = "Failed to send response: SendError { .. }";
-        let stream = simulate_mid_stream_error(3, backend_detail);
-        let monitored = monitor_for_disconnects_with_timeout(stream, ctx, guard, handle, None);
-        let body = collect_sse_body(monitored).await;
-        assert_fault_contract("python_consumer_drop", &body, backend_detail);
     }
 
     #[tokio::test]

@@ -39,7 +39,12 @@ pub(crate) struct Program {
     pub(crate) lifecycle: ProgramLifecycle,
     pub(crate) assigned_worker: Option<WorkerWithDpRank>,
     token_total: usize,
+    /// Live token counts while reasoning, or a late reply-end signal while idle.
     request_progress: Option<RequestProgress>,
+    /// The charge currently reflected in [`State::normal_usage`] for this program. Kept on the
+    /// program rather than re-read from `request_progress` so concurrent output-token growth
+    /// never causes [`State::subtract_charge`] to underflow another program's usage.
+    booked_charge: Option<(WorkerWithDpRank, usize)>,
     pub(crate) step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
@@ -53,6 +58,7 @@ impl Program {
             assigned_worker: None,
             token_total: input_tokens,
             request_progress: None,
+            booked_charge: None,
             step_count: 1,
             marked_for_pause: false,
             acting_since: None,
@@ -135,7 +141,7 @@ pub(crate) struct State {
     pub(crate) programs: HashMap<String, Program>,
     paused_programs: HashSet<String>,
     marked_for_pause: usize,
-    /// Each rank's charge: the sum of [`Self::program_charge`] over its active programs, kept
+    /// Each rank's charge: the sum of [`Program::booked_charge`] over its active programs, kept
     /// up to date by every program change rather than rebuilt.
     normal_usage: HashMap<WorkerWithDpRank, usize>,
     /// The active programs on each rank, so a rank over its threshold visits only its own.
@@ -281,9 +287,9 @@ impl State {
                 && let Some(capacity) = capacities.capacity(pin)
             {
                 let used = self.normal_usage.get(&pin).copied().unwrap_or(0);
-                let current_charge = (assigned == Some(pin))
-                    .then(|| self.program_charge(program))
-                    .flatten()
+                let current_charge = program
+                    .booked_charge
+                    .filter(|(worker, _)| *worker == pin)
                     .map_or(0, |(_, tokens)| tokens);
                 let projected = used
                     .saturating_sub(current_charge)
@@ -500,12 +506,16 @@ impl State {
         if request.session_final && request.began_program {
             self.remove_program(&session_id);
         } else if completed && request.phase == RequestPhase::Dispatched {
+            let has_short_retention = self
+                .config
+                .non_tool_retention_seconds
+                .is_some_and(|seconds| seconds < self.config.session_retention_seconds);
             let pause = self
                 .update_program(&session_id, |program| {
                     program.status = ProgramStatus::Acting;
                     program.token_total =
                         context_tokens.unwrap_or_else(|| request.progress.context_tokens());
-                    program.request_progress = None;
+                    program.request_progress = has_short_retention.then_some(request.progress);
                     program.acting_since = Some(now);
                     std::mem::take(&mut program.marked_for_pause)
                 })
@@ -521,7 +531,7 @@ impl State {
                 }
             }
         }
-        self.schedule_retention_expiry(&session_id);
+        self.schedule_retention_expiry(&session_id, now);
         true
     }
 
@@ -623,32 +633,22 @@ impl State {
             .map(|(worker, _)| worker)
     }
 
-    fn program_charge(&self, program: &Program) -> Option<(WorkerWithDpRank, usize)> {
-        if program.lifecycle != ProgramLifecycle::Active {
-            return None;
-        }
-        let worker = program.assigned_worker?;
-        let tokens = if program.status == ProgramStatus::Acting {
-            scale_tokens(
-                current_token_total(program),
-                self.config.acting_token_weight,
-            )
-        } else {
-            current_token_total(program)
-        };
-        Some((
-            worker,
-            tokens.saturating_add(self.config.buffer_per_program),
-        ))
-    }
-
     fn subtract_charge(&mut self, charge: Option<(WorkerWithDpRank, usize)>) {
         let Some((worker, tokens)) = charge else {
             return;
         };
         let Some(used) = self.normal_usage.get_mut(&worker) else {
+            debug_assert!(
+                false,
+                "subtracting booked charge {tokens} from uncharged worker {worker:?}"
+            );
             return;
         };
+        debug_assert!(
+            *used >= tokens,
+            "booked charge {tokens} exceeds worker {worker:?} usage {}",
+            *used
+        );
         *used = used.saturating_sub(tokens);
         if *used == 0 {
             self.normal_usage.remove(&worker);
@@ -704,13 +704,28 @@ impl State {
         }
     }
 
-    /// The per-rank charges rebuilt from every program: what the maintained map must equal.
+    /// The per-rank charges rebuilt from every program's booked charge: what the maintained
+    /// map must equal. Also verifies that settled programs match their computed charge and
+    /// in-flight programs have not moved ranks or shrunk below their booked charge.
     fn recomputed_normal_usage(&self) -> HashMap<WorkerWithDpRank, usize> {
         let mut normal_usage = HashMap::<WorkerWithDpRank, usize>::new();
         for program in self.programs.values() {
-            if let Some((worker, tokens)) = self.program_charge(program)
-                && tokens > 0
-            {
+            let live = program_charge(&self.config, program);
+            if program.status == ProgramStatus::Acting || program.request_progress.is_none() {
+                debug_assert_eq!(program.booked_charge, live);
+            } else if let Some((booked_worker, booked_tokens)) = program.booked_charge {
+                debug_assert!(
+                    matches!(
+                        live,
+                        Some((live_worker, live_tokens))
+                            if live_worker == booked_worker && live_tokens >= booked_tokens
+                    ),
+                    "in-flight booked charge {:?} diverged from live charge {:?}",
+                    program.booked_charge,
+                    live
+                );
+            }
+            if let Some((worker, tokens)) = program.booked_charge {
                 let used = normal_usage.entry(worker).or_default();
                 *used = used.saturating_add(tokens);
             }
@@ -723,23 +738,23 @@ impl State {
         session_id: &str,
         update: impl FnOnce(&mut Program) -> R,
     ) -> Option<R> {
-        let program = self.programs.get(session_id)?;
-        let before = self.program_charge(program);
+        let program = self.programs.get_mut(session_id)?;
+        let before = program.booked_charge;
         let indexed_before = indexed_worker(program);
-        self.marked_for_pause -= usize::from(program.marked_for_pause);
-        self.subtract_charge(before);
-        let result = update(self.programs.get_mut(session_id)?);
-        let (after, indexed_after, paused, marked_for_pause) =
-            self.programs.get(session_id).map(|program| {
-                (
-                    self.program_charge(program),
-                    indexed_worker(program),
-                    program.lifecycle == ProgramLifecycle::Paused,
-                    program.marked_for_pause,
-                )
-            })?;
-        self.marked_for_pause += usize::from(marked_for_pause);
-        self.add_charge(after);
+        let marked_before = program.marked_for_pause;
+        let result = update(program);
+        let after = program_charge(&self.config, program);
+        program.booked_charge = after;
+        let indexed_after = indexed_worker(program);
+        let paused = program.lifecycle == ProgramLifecycle::Paused;
+        let marked_after = program.marked_for_pause;
+
+        self.marked_for_pause =
+            self.marked_for_pause - usize::from(marked_before) + usize::from(marked_after);
+        if before != after {
+            self.subtract_charge(before);
+            self.add_charge(after);
+        }
         if indexed_before != indexed_after {
             self.unindex(indexed_before, session_id);
             self.index(indexed_after, session_id);
@@ -773,8 +788,9 @@ impl State {
         }
     }
 
-    fn insert_program(&mut self, session_id: String, program: Program) {
-        let charge = self.program_charge(&program);
+    fn insert_program(&mut self, session_id: String, mut program: Program) {
+        let charge = program_charge(&self.config, &program);
+        program.booked_charge = charge;
         let indexed = indexed_worker(&program);
         let paused = program.lifecycle == ProgramLifecycle::Paused;
         debug_assert!(!self.programs.contains_key(&session_id));
@@ -788,9 +804,9 @@ impl State {
     }
 
     fn remove_program(&mut self, session_id: &str) -> Option<Program> {
-        let program = self.programs.remove(session_id)?;
+        let mut program = self.programs.remove(session_id)?;
         self.marked_for_pause -= usize::from(program.marked_for_pause);
-        let charge = self.program_charge(&program);
+        let charge = program.booked_charge.take();
         self.subtract_charge(charge);
         self.unindex(indexed_worker(&program), session_id);
         self.paused_programs.remove(session_id);
@@ -964,7 +980,7 @@ impl State {
                 let Some(program) = self.programs.get(&session_id) else {
                     continue;
                 };
-                let charge = self.program_charge(program).map_or(0, |(_, tokens)| tokens);
+                let charge = program.booked_charge.map_or(0, |(_, tokens)| tokens);
                 if self.pause_acting(&session_id) {
                     let used = usage.entry(worker).or_default();
                     *used = used.saturating_sub(charge);
@@ -1036,13 +1052,27 @@ impl State {
         !removed.is_empty()
     }
 
-    /// The idle program's retention deadline, when it is one retention can expire.
-    fn retention_deadline(&self, session_id: &str, program: &Program) -> Option<Instant> {
-        // The status test is a field read; the request test is two map lookups.
-        if program.status != ProgramStatus::Acting || self.session_has_request(session_id) {
-            return None;
+    /// Resolve the deadline for an idle program and clear progress when the
+    /// reply can no longer qualify for shorter retention.
+    fn resolve_retention_deadline(
+        config: &ThunderAgentConfig,
+        program: &mut Program,
+        now: Instant,
+    ) -> Option<Instant> {
+        let acting_since = program.acting_since?;
+        if let (Some(retention), Some(progress)) =
+            (config.non_tool_retention(), &program.request_progress)
+        {
+            let short_deadline = acting_since + retention;
+            match progress.reply_single_choice_stop() {
+                Some(true) => return Some(short_deadline),
+                // The frontend can publish after Completed. Check again at the short deadline,
+                // then fall back to the normal deadline if the reply is still unknown.
+                None if now < short_deadline => return Some(short_deadline),
+                _ => program.request_progress = None,
+            }
         }
-        Some(program.acting_since? + self.config.session_retention())
+        Some(acting_since + config.session_retention())
     }
 
     fn expire_retained_programs(&mut self, now: Instant) -> bool {
@@ -1055,8 +1085,12 @@ impl State {
 
         let mut expired = Vec::new();
         let mut next_expiry = None;
-        for (session_id, program) in &self.programs {
-            let Some(deadline) = self.retention_deadline(session_id, program) else {
+        for (session_id, program) in &mut self.programs {
+            if self.in_flight.contains_key(session_id) || self.queued.contains_key(session_id) {
+                continue;
+            }
+            let Some(deadline) = Self::resolve_retention_deadline(&self.config, program, now)
+            else {
                 continue;
             };
             if now >= deadline {
@@ -1073,11 +1107,14 @@ impl State {
         !expired.is_empty()
     }
 
-    fn schedule_retention_expiry(&mut self, session_id: &str) {
+    fn schedule_retention_expiry(&mut self, session_id: &str, now: Instant) {
+        if self.session_has_request(session_id) {
+            return;
+        }
         let Some(deadline) = self
             .programs
-            .get(session_id)
-            .and_then(|program| self.retention_deadline(session_id, program))
+            .get_mut(session_id)
+            .and_then(|program| Self::resolve_retention_deadline(&self.config, program, now))
         else {
             return;
         };
@@ -1114,6 +1151,23 @@ impl State {
     }
 }
 
+fn program_charge(
+    config: &ThunderAgentConfig,
+    program: &Program,
+) -> Option<(WorkerWithDpRank, usize)> {
+    if program.lifecycle != ProgramLifecycle::Active {
+        return None;
+    }
+    let worker = program.assigned_worker?;
+    let tokens = if program.status == ProgramStatus::Acting {
+        scale_tokens(current_token_total(program), config.acting_token_weight)
+    } else {
+        current_token_total(program)
+    };
+    let charge = tokens.saturating_add(config.buffer_per_program);
+    (charge > 0).then_some((worker, charge))
+}
+
 fn scale_tokens(tokens: usize, factor: f64) -> usize {
     (tokens as f64 * factor).floor().max(0.0) as usize
 }
@@ -1126,6 +1180,9 @@ fn indexed_worker(program: &Program) -> Option<WorkerWithDpRank> {
 }
 
 fn current_token_total(program: &Program) -> usize {
+    if program.status == ProgramStatus::Acting {
+        return program.token_total;
+    }
     program
         .request_progress
         .as_ref()
@@ -1157,7 +1214,9 @@ fn reserve_capacity(
 
 #[cfg(test)]
 mod tests {
-    use dynamo_kv_router::plugins::testing::request_progress;
+    use dynamo_kv_router::plugins::testing::{
+        RequestProgressUpdater, request_progress, request_progress_pair,
+    };
 
     use super::*;
 
@@ -1209,6 +1268,29 @@ mod tests {
                 now,
             )
             .unwrap();
+    }
+
+    fn register_with_updater(
+        state: &mut State,
+        request_id: &str,
+        session_id: &str,
+        tokens: usize,
+        now: Instant,
+    ) -> RequestProgressUpdater {
+        let (progress, updater) = request_progress_pair(tokens);
+        state
+            .register(
+                RequestRegistration::new(
+                    request_id.into(),
+                    session_id.into(),
+                    tokens,
+                    progress,
+                    false,
+                ),
+                now,
+            )
+            .unwrap();
+        updater
     }
 
     fn go(target: Option<WorkerWithDpRank>) -> DispatchDecision {
@@ -1345,6 +1427,90 @@ mod tests {
         assert!(state.normal_usage.is_empty());
         state.dispatched("b1", Some(worker(1)), &caps, expiry);
         assert_eq!(state.normal_usage[&worker(1)], 300);
+    }
+
+    #[test]
+    fn short_retention_keeps_a_program_with_a_queued_turn() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        register(&mut state, "a2", "a", 200, now);
+        complete(&mut state, "a1", worker(1), 220, &caps, now);
+        progress.record_single_choice_stop();
+        progress.update_context_tokens(350);
+
+        let short_deadline = now + Duration::from_secs(5);
+        register(&mut state, "b1", "b", 200, short_deadline);
+        assert!(matches!(
+            state.check("b1", &caps, short_deadline),
+            DispatchDecision::Hold { .. }
+        ));
+        assert_eq!(
+            state.check("a2", &caps, short_deadline),
+            go(Some(worker(1)))
+        );
+        assert_eq!(current_token_total(&state.programs["a"]), 220);
+        assert_eq!(state.normal_usage[&worker(1)], 320);
+    }
+
+    #[test]
+    fn equal_retention_does_not_keep_idle_request_progress() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(30.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        progress.record_single_choice_stop();
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+
+        assert!(state.programs["a"].request_progress.is_none());
+        assert_eq!(
+            state.next_retention_expiry,
+            Some(now + Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn unknown_reply_at_short_deadline_keeps_its_regular_retention() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        let a = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+
+        let b_completed_at = now + Duration::from_secs(2);
+        let b = register_with_updater(&mut state, "b1", "b", 200, b_completed_at);
+        state.dispatched("b1", Some(worker(1)), &caps, b_completed_at);
+        b.record_single_choice_stop();
+        complete(&mut state, "b1", worker(1), 200, &caps, b_completed_at);
+        register(&mut state, "c1", "c", 500, b_completed_at);
+
+        let b_deadline = now + Duration::from_secs(7);
+        assert_eq!(
+            state.check("c1", &caps, now + Duration::from_secs(5)),
+            DispatchDecision::Hold {
+                until: Some(b_deadline)
+            }
+        );
+        a.record_single_choice_stop();
+        assert_eq!(state.check("c1", &caps, b_deadline), go(Some(worker(1))));
+        assert!(state.programs.contains_key("a"));
+        assert!(!state.programs.contains_key("b"));
     }
 
     #[test]
@@ -1559,5 +1725,158 @@ mod tests {
             Err(ThunderAgentError::RequestLimitExceeded { limit: 2 })
         ));
         assert_eq!(state.requests.len(), 2);
+    }
+
+    #[test]
+    fn output_token_growth_preserves_other_programs_and_pauses_on_completion() {
+        let mut state = state(ThunderAgentConfig {
+            pause_threshold: 0.6,
+            pause_target: 0.5,
+            resume_hysteresis: 0.1,
+            buffer_per_program: 0,
+            ..config()
+        });
+        // Capacity 2048 -> pause threshold 1228, pause target & resume ceiling 1024.
+        let caps = capacities(&[(1, 2_048)]);
+        let now = Instant::now();
+
+        let a_progress = register_with_updater(&mut state, "a1", "a", 598, now);
+        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        a_progress.update_context_tokens(600);
+        complete(&mut state, "a1", worker(1), 600, &caps, now);
+        assert_eq!(state.normal_usage[&worker(1)], 600);
+
+        let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
+        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        state.dispatched("b1", Some(worker(1)), &caps, now);
+        assert_eq!(state.normal_usage[&worker(1)], 700);
+        b_progress.update_context_tokens(900);
+
+        // Completing b must settle against b's booked 100, keeping a's 600 so total 1500 > 1228
+        // triggers a pause of the smaller program a down to 900 <= 1024.
+        complete(&mut state, "b1", worker(1), 900, &caps, now);
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.normal_usage[&worker(1)], 900);
+
+        register(&mut state, "a2", "a", 600, now);
+        assert!(matches!(
+            state.check("a2", &caps, now),
+            DispatchDecision::Hold { until: Some(_) }
+        ));
+
+        state
+            .register(
+                RequestRegistration::new("b2".into(), "b".into(), 1, request_progress(1), true),
+                now,
+            )
+            .unwrap();
+        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        state.dispatched("b2", Some(worker(1)), &caps, now);
+        complete(&mut state, "b2", worker(1), 1, &caps, now);
+
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+    }
+
+    #[test]
+    fn in_flight_progress_growth_does_not_corrupt_usage_on_abort_or_reassignment() {
+        let mut state = state(ThunderAgentConfig {
+            buffer_per_program: 0,
+            ..config()
+        });
+        let caps = capacities(&[(1, 4_000), (2, 4_000)]);
+        let now = Instant::now();
+
+        register(&mut state, "a1", "a", 600, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 600, &caps, now);
+        assert_eq!(state.normal_usage[&worker(1)], 600);
+
+        let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
+        state.dispatched("b1", Some(worker(1)), &caps, now);
+        b_progress.update_context_tokens(900);
+        state.on_event(
+            ClassifyEvent::Aborted {
+                request_id: "b1".into(),
+                worker: Some(worker(1)),
+                error: None,
+            },
+            &caps,
+            now,
+        );
+        assert!(!state.programs.contains_key("b"));
+        assert_eq!(state.normal_usage[&worker(1)], 600);
+
+        let a2_progress = register_with_updater(&mut state, "a2", "a", 650, now);
+        state.dispatched("a2", Some(worker(1)), &caps, now);
+        a2_progress.update_context_tokens(1_200);
+        state.on_event(
+            ClassifyEvent::Aborted {
+                request_id: "a2".into(),
+                worker: Some(worker(1)),
+                error: None,
+            },
+            &caps,
+            now,
+        );
+        assert_eq!(state.programs["a"].step_count, 1);
+        assert_eq!(state.programs["a"].status, ProgramStatus::Acting);
+        assert_eq!(state.normal_usage[&worker(1)], 600);
+
+        let c_progress = register_with_updater(&mut state, "c1", "c", 100, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
+        c_progress.update_context_tokens(900);
+        assert!(state.on_event(
+            ClassifyEvent::Sent {
+                request_id: "c1".into(),
+                worker: worker(2),
+            },
+            &caps,
+            now,
+        ));
+        assert_eq!(state.normal_usage[&worker(1)], 600);
+        assert_eq!(state.normal_usage[&worker(2)], 900);
+    }
+
+    #[test]
+    fn in_flight_progress_growth_survives_concurrent_reconcile_and_mark_for_pause() {
+        let mut state = state(ThunderAgentConfig {
+            pause_threshold: 0.8,
+            pause_target: 0.5,
+            resume_hysteresis: 0.1,
+            buffer_per_program: 0,
+            ..config()
+        });
+        // Capacity 1000 -> threshold 800, target 500.
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+
+        register(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+
+        let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
+        state.dispatched("b1", Some(worker(1)), &caps, now);
+        b_progress.update_context_tokens(900);
+
+        // Booked total 200 + 100 + 600 = 900 > 800 pauses a (leaving 700 > 500) and marks b and c
+        // for pause; updating b must settle against its booked 100 without losing c's 600.
+        register(&mut state, "c1", "c", 600, now);
+        state.dispatched("c1", Some(worker(1)), &caps, now);
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+        assert!(state.programs["b"].marked_for_pause);
+        assert!(state.programs["c"].marked_for_pause);
+        assert_eq!(state.normal_usage[&worker(1)], 1_500);
+
+        complete(&mut state, "b1", worker(1), 900, &caps, now);
+        assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.normal_usage[&worker(1)], 600);
+
+        complete(&mut state, "c1", worker(1), 600, &caps, now);
+        assert_eq!(state.programs["c"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.normal_usage[&worker(1)], 200);
     }
 }

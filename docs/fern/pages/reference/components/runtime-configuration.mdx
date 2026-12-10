@@ -399,6 +399,24 @@ For image edits, these limits apply alongside the
   Environment variable: `DYN_HEALTH_CHECK_PAYLOAD`
 </ParamField>
 
+<ParamField path="--max-output-tokens" type="integer" default="null">
+  Worker-side ceiling for text generation in vLLM, SGLang, and TensorRT-LLM. Set
+  `--max-output-tokens 131072` on every aggregated/decode worker to bound each
+  generated completion. The value must be positive. Smaller client budgets are
+  honored; larger budgets are clamped after request translation. An omitted budget
+  retains the backend default, bounded by this ceiling. A minimum-token budget
+  above the effective maximum is rejected with HTTP 400. This control covers
+  OpenAI/token input, native Generate, and multimodal text-generation paths.
+  Image/video diffusion and multi-stage vLLM-Omni pipelines use separate controls.
+  It does not set an elapsed-time timeout or a combined budget across `n` choices.
+
+  Environment variable: `DYN_OUTPUT_TOKEN_LIMIT`. Disabled when unset. Frontend-only
+  `DYN_MAX_OUTPUT_TOKENS` model metadata does not enforce this worker limit. For
+  vLLM, an explicit generation-config ceiling also applies; the smaller ceiling wins.
+  SGLang workers also export the ceiling as `SGLANG_MAX_NEW_TOKENS_LIMIT`, so SGLang's
+  scheduler bounds omitted budgets after tokenization; an existing smaller value wins.
+</ParamField>
+
 <ParamField path="DYN_SYSTEM_HOST" type="string" default="0.0.0.0">
   Listen address for the system status server on `DYN_SYSTEM_PORT`, which serves health, metrics,
   and self-hosted model metadata. `0.0.0.0` accepts IPv4 connections only; on IPv6-only hosts, set

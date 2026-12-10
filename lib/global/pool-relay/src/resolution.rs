@@ -430,7 +430,7 @@ mod tests {
         let hash_options = BlockHashOptions {
             lora_name,
             cache_namespace: Some("tenant-ns"),
-            is_eagle: Some(hash_format.is_eagle()),
+            is_eagle: Some(hash_format == KvQueryHashFormat::DynamoEagleV1),
             ..Default::default()
         };
         let local_hashes = compute_block_hash_for_seq(&tokens, block_size, hash_options);
@@ -440,7 +440,7 @@ mod tests {
         let endpoint = EndpointId::from("prod/router/generate");
         let mut deployment = card("llama", "meta/llama");
         deployment.kv_cache_block_size = block_size;
-        deployment.runtime_config.enable_eagle = hash_format.is_eagle();
+        deployment.runtime_config.enable_eagle = hash_format == KvQueryHashFormat::DynamoEagleV1;
         let resolved = resolve_indexer_domain(&deployment, &endpoint).unwrap();
         assert_eq!(resolved.query_semantics.hash_format(), hash_format);
 

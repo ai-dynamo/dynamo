@@ -477,7 +477,7 @@ impl
             return next.generate(context.map(|_| req)).await;
         }
 
-        crate::routing_policy::check_stage(&req, crate::routing_policy::ExecutionStage::Prefill)?;
+        crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
 
         let session_affinity = context
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
@@ -865,6 +865,7 @@ impl PrefillRouter {
             (true, false) => PrefillNeed::BeforeLast,
             (true, true) => PrefillNeed::BeforeFirst,
         };
+        let migration_state = decode_req.migration_state.clone();
         let decode = next.generate(context.map(|_| decode_req));
         match completion {
             Some(completion) => {
@@ -874,6 +875,7 @@ impl PrefillRouter {
                         engine_ctx,
                         output,
                         (handoff != EncoderHandoff::MustConsume).then_some(prefill_engine_ctx),
+                        migration_state,
                     )
                     .await
             }
@@ -1381,6 +1383,7 @@ mod tests {
                     Context::new(()).context(),
                     PrefillNeed::None,
                     Some(Context::new(()).context()),
+                    None,
                 )
                 .await
                 .unwrap_err();

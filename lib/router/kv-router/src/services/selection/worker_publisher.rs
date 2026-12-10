@@ -41,7 +41,6 @@ impl WorkerSequenceEventPublisher {
                     worker,
                     data: ActiveSequenceEventData::Free,
                     router_id: 0,
-                    lora_name: None,
                     origin: ActiveSequenceEventOrigin::Worker,
                 },
             },

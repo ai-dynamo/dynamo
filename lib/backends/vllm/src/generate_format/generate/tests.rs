@@ -236,6 +236,7 @@ fn generate_request_rejects_empty_token_ids() {
 fn generate_response_matches_vllm_null_metadata_shape() {
     let resp = GenerateResponse {
         request_id: "req-123".to_string(),
+        usage: None,
         choices: vec![GenerateResponseChoice {
             index: 0,
             token_ids: None,
@@ -251,10 +252,7 @@ fn generate_response_matches_vllm_null_metadata_shape() {
     };
 
     let value = serde_json::to_value(&resp).expect("serialize");
-    assert!(
-        value.get("usage").is_none(),
-        "GenerateResponse must not emit a `usage` key"
-    );
+    assert_eq!(value.get("usage"), Some(&Value::Null));
     assert_eq!(value["prompt_logprobs"], Value::Null);
     assert_eq!(value["kv_transfer_params"], Value::Null);
     assert_eq!(value["prompt_token_ids"], Value::Null);
@@ -1064,4 +1062,45 @@ fn generate_response_returns_the_prompt_the_engine_ran() {
     }];
     let error = aggregate(missing, "req-missing".to_string(), requested).unwrap_err();
     assert!(error.to_string().contains("returned no prompt_token_ids"));
+}
+
+#[test]
+fn generate_response_reports_the_backend_usage() {
+    let usage = CompletionUsage {
+        prompt_tokens: 1200,
+        completion_tokens: 3,
+        total_tokens: 1203,
+        prompt_tokens_details: Some(dynamo_protocols::types::PromptTokensDetails {
+            cached_tokens: Some(1024),
+            ..Default::default()
+        }),
+        completion_tokens_details: None,
+    };
+    let chunks = vec![
+        LLMEngineOutput {
+            token_ids: vec![100],
+            completion_usage: Some(CompletionUsage {
+                completion_tokens: 1,
+                total_tokens: 1201,
+                prompt_tokens_details: None,
+                ..usage.clone()
+            }),
+            ..Default::default()
+        },
+        LLMEngineOutput {
+            token_ids: vec![101, 102],
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
+            completion_usage: Some(usage.clone()),
+            ..Default::default()
+        },
+    ];
+
+    let response = aggregate(
+        chunks,
+        "req-usage".to_string(),
+        GenerateResponseOptions::default(),
+    )
+    .expect("aggregate engine deltas");
+
+    assert_eq!(response.usage, Some(usage));
 }
