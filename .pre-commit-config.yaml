@@ -61,7 +61,7 @@ repos:
   - id: requirements-txt-fixer
   - id: trailing-whitespace
     # spdx_licenses/ holds verbatim upstream license texts — never reformat them.
-    exclude: (lib/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*)
+    exclude: (lib/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*|^container/inkling-2-mini-rt/patches/.*\.diff$)
 
 # Fast linting
 - repo: https://github.com/astral-sh/ruff-pre-commit
