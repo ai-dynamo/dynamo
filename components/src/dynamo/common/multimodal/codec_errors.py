@@ -29,7 +29,7 @@ from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS, installe
 try:
     from soundfile import LibsndfileError
 except (ImportError, OSError):
-    SOUNDFILE_ERRORS: tuple[type[Exception], ...] = ()
+    SOUNDFILE_ERRORS: tuple[type[LibsndfileError], ...] = ()
 else:
     SOUNDFILE_ERRORS = (LibsndfileError,)
 
@@ -192,6 +192,16 @@ def audio_decoder_missing(
 # vLLM raises this for input PyAV cannot read. A missing-decoder error on
 # non-audio input reuses it, so the 400 is the same with or without PyAV.
 INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file."
+
+# libsndfile's SF_ERR_SYSTEM and SFE_MALLOC_FAILED are host faults.
+SOUNDFILE_HOST_ERROR_CODES = (2, 17)
+
+
+def raise_if_invalid_audio(exc: LibsndfileError) -> None:
+    """Report bad audio content while preserving libsndfile host failures."""
+    if exc.code not in SOUNDFILE_HOST_ERROR_CODES:
+        raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+
 
 # ASF Header Object GUID, little-endian (WMA, WMV).
 _ASF_HEADER = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"

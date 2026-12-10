@@ -33,9 +33,9 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
-    INVALID_AUDIO_MESSAGE,
     MEDIA_SIGNATURE_BYTES,
     SOUNDFILE_ERRORS,
+    raise_if_invalid_audio,
     raise_if_not_media,
 )
 from dynamo.common.multimodal.image_loader import (
@@ -208,7 +208,7 @@ try:
                     )
                 except SOUNDFILE_ERRORS as exc:
                     if isinstance(media_io, AudioMediaIO):
-                        raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                        raise_if_invalid_audio(exc)
                     raise
                 except ImportError as exc:
                     if isinstance(media_io, AudioMediaIO):
@@ -238,7 +238,7 @@ try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
             except SOUNDFILE_ERRORS as exc:
                 if isinstance(media_io, AudioMediaIO):
-                    raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                    raise_if_invalid_audio(exc)
                 raise
             except ImportError as exc:
                 if isinstance(media_io, AudioMediaIO):

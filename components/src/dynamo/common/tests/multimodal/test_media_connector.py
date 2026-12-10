@@ -5,6 +5,7 @@
 
 import base64
 import sys
+import wave
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -325,6 +326,15 @@ async def test_real_audio_decoder_rejects_invalid_content(
         with pytest.raises(vllm_audio_module.soundfile.LibsndfileError):
             media_io.load_bytes(content)
 
+    with pytest.raises(ValueError, match="Invalid or unsupported audio file"):
+        await _load_test_audio(
+            connector_class, scheme, loader_kind, content, media_io, monkeypatch
+        )
+
+
+async def _load_test_audio(
+    connector_class, scheme, loader_kind, content, media_io, monkeypatch
+):
     monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
     monkeypatch.setattr(
         media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
@@ -348,11 +358,40 @@ async def test_real_audio_decoder_rejects_invalid_content(
         if scheme == "data"
         else "https://example.com/corrupt.wav"
     )
-    with pytest.raises(ValueError, match="Invalid or unsupported audio file"):
-        if loader_kind == "frontend":
-            await loader.load_from_url_async(url, media_io)
-        else:
-            await loader._load_audio_with_vllm(url)
+    if loader_kind == "frontend":
+        return await loader.load_from_url_async(url, media_io)
+    return await loader.load_audio(url)
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize("loader_kind", ["frontend", "worker"])
+@pytest.mark.parametrize("code", [2, 17], ids=["system-error", "allocation-failure"])
+async def test_audio_loading_preserves_soundfile_host_error(
+    scheme, loader_kind, code, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    buffer = BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16)
+    content = buffer.getvalue()
+    error = vllm_audio_module.soundfile.LibsndfileError(code)
+    media_io = AudioMediaIO()
+    monkeypatch.setattr(media_io, "load_bytes", MagicMock(side_effect=error))
+
+    with pytest.raises(type(error)) as exc_info:
+        await _load_test_audio(
+            connector_class, scheme, loader_kind, content, media_io, monkeypatch
+        )
+    assert exc_info.value is error
 
 
 @pytest.mark.vllm
