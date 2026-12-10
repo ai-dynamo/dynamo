@@ -3,6 +3,9 @@
 #
 # Aggregated KV routing: two worker pods, each with a TensorRT-LLM engine and Dynamo sidecar.
 # Keep unauthenticated OpenEngine gRPC on loopback.
+#
+# KV routing needs TensorRT-LLM 1.4.0a0.dev202610180820 or later for native
+# KVCM2 event streaming and OpenEngine routing load.
 
 apiVersion: v1
 kind: ConfigMap
@@ -31,24 +34,22 @@ spec:
   - name: Frontend
     type: frontend
     replicas: 1
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20261113-b43cd4a@sha256:a86b1afa74a364eda2f56bedb3c2edbff5a0b0961e2aa6a209c46a89f0be9774
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
   - name: TRTLLMWorker
     type: worker
     replicas: 2
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131
+          image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
           # Probe Control.Health without importing TensorRT-LLM; field 1 is state, READY = 2.
           startupProbe:
             exec:
@@ -116,7 +117,7 @@ spec:
         initContainers:
         # Start the Dynamo sidecar before the engine.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-nightly:20261113-b43cd4a@sha256:8b0ddfc26aa411d5072685f7239996fddfab3733b7c6182c7f7fb15a8253541f
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
           - dynamo-trtllm-sidecar

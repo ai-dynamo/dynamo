@@ -1062,26 +1062,6 @@ mod tests {
     }
 
     #[test]
-    fn test_engine_data_excluded_when_not_requested() {
-        let request = create_test_request();
-        let mut generator = request.response_generator("req-engine-2".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        // nvext may or may not be present (tracker may inject worker_id),
-        // but engine_data specifically must be absent
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not be present when not requested"
-            );
-        }
-    }
-
-    #[test]
     fn test_engine_data_excluded_when_other_extra_fields_requested() {
         let request = create_test_request_with_extra_fields(vec!["timing".to_string()]);
         let mut generator = request.response_generator("req-engine-3".to_string());

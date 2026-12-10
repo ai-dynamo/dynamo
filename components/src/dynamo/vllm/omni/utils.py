@@ -5,11 +5,14 @@
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any, cast
 
 import torch
+import vllm_omni
 import vllm_omni.config as omni_config
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.entrypoints.stage_utils import shm_read_bytes
 from vllm_omni.entrypoints.utils import coerce_param_message_types
@@ -43,6 +46,27 @@ def resolve_stage_configs(
     return resolved.config_path, [
         _dynamo_stage_config(stage) for stage in resolved.stage_configs
     ]
+
+
+def resolve_realtime_deploy_config(
+    model: str, *, trust_remote_code: bool, deploy_config_path: str | None
+) -> str | None:
+    """Use Qwen3-Omni's bundled duplex profile when its default is turn mode."""
+    if deploy_config_path is not None:
+        return deploy_config_path
+    pipeline = StageConfigFactory.get_pipeline_config(
+        model=model,
+        trust_remote_code=trust_remote_code,
+        deploy_config_path=None,
+    )
+    if (
+        pipeline is not None
+        and pipeline.default_deploy_config_name == "qwen3_omni_moe.yaml"
+    ):
+        return str(
+            Path(vllm_omni.__file__).parent / "deploy" / "qwen3_omni_duplex_mrv2.yaml"
+        )
+    return None
 
 
 def _dynamo_stage_config(stage: Any) -> Any:

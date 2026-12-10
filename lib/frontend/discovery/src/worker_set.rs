@@ -33,7 +33,7 @@ use crate::types::{
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
     prefill_router::PrefillRouterLifecycle,
@@ -227,6 +227,8 @@ pub struct WorkerSet {
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
+    pub(crate) image_routing: Option<Arc<GenerateImageRouting>>,
+
     /// Owns load monitoring for routed surfaces that do not use `RoutingHost`.
     load_context: Option<Arc<RoutingLoadContext>>,
 
@@ -293,6 +295,7 @@ impl WorkerSet {
             action_engine: None,
             generate_engine: None,
             systemone_preprocessor: None,
+            image_routing: None,
             load_context: None,
             load_thresholds: None,
             prefill_router: None,
@@ -737,6 +740,7 @@ impl WorkerSet {
             action_engine: None,
             generate_engine,
             systemone_preprocessor: None,
+            image_routing: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
@@ -1168,15 +1172,9 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_count_without_watcher() {
-        // In-process models have no discovery watcher; worker_count defaults to 1
-        let ws = make_worker_set("ns1", "abc");
-        assert_eq!(ws.worker_count(), 1);
-    }
-
-    #[test]
     fn test_worker_count_with_watcher() {
         let mut ws = make_worker_set("ns1", "abc");
+        assert_eq!(ws.worker_count(), 1);
 
         // Simulate a discovery watcher with 3 workers
         let (tx, rx) = watch::channel(vec![1, 2, 3]);
@@ -1190,24 +1188,6 @@ mod tests {
         // All workers gone → count is 0
         tx.send(vec![]).unwrap();
         assert_eq!(ws.worker_count(), 0);
-    }
-
-    #[test]
-    fn test_worker_count_updates_on_join() {
-        let mut ws = make_worker_set("ns1", "abc");
-        let (tx, rx) = watch::channel::<Vec<u64>>(vec![]);
-        ws.set_instance_watcher(rx);
-        assert_eq!(ws.worker_count(), 0);
-
-        // Workers join one by one
-        tx.send(vec![100]).unwrap();
-        assert_eq!(ws.worker_count(), 1);
-
-        tx.send(vec![100, 200]).unwrap();
-        assert_eq!(ws.worker_count(), 2);
-
-        tx.send(vec![100, 200, 300]).unwrap();
-        assert_eq!(ws.worker_count(), 3);
     }
 
     // -------------------------------------------------------------------

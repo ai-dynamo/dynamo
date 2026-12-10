@@ -3,8 +3,10 @@
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
-use crate::event::{KvCacheRemoveData, KvCacheStoreData};
+use crate::event::{KvCacheEventData, KvCacheRemoveData, KvCacheStoreData};
+use crate::placement::PlacementEvent;
 use crate::residency::{ResidencyDomain, StorageTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,14 +25,14 @@ pub enum EventDedupPolicy {
 /// reaches zero. `SetLike` events bypass bookkeeping when their producer
 /// guarantees at most one logical residency per owner, tier, and block hash.
 /// Clears reset refcounts for the emitting rank across storage tiers.
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EventDedupFilter {
     /// Per-(dp_rank, storage_tier, residency_domain) refcounts.
     per_rank_tier: FxHashMap<(u32, StorageTier, ResidencyDomain), RefCounts>,
 }
 
 /// A hash's refcount is one if it is in `stored`, plus its `extra` entry.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RefCounts {
     /// Hashes stored at least once.
     stored: FxHashSet<ExternalSequenceBlockHash>,
@@ -39,9 +41,77 @@ struct RefCounts {
     extra: FxHashMap<ExternalSequenceBlockHash, usize>,
 }
 
+// Keep the peer snapshot's hash-to-total-count wire representation.
+impl Serialize for RefCounts {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_map(
+            self.stored
+                .iter()
+                .map(|hash| (hash, 1 + self.extra.get(hash).copied().unwrap_or(0))),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for RefCounts {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let counts = FxHashMap::<ExternalSequenceBlockHash, usize>::deserialize(deserializer)?;
+        let mut refcounts = Self::default();
+        refcounts.stored.reserve(counts.len());
+        for (hash, count) in counts {
+            let extra = count
+                .checked_sub(1)
+                .ok_or_else(|| serde::de::Error::custom("dedup refcount must be positive"))?;
+            refcounts.stored.insert(hash);
+            if extra > 0 {
+                refcounts.extra.insert(hash, extra);
+            }
+        }
+        Ok(refcounts)
+    }
+}
+
 impl EventDedupFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Admits one event to an index under `policy`, the policy of its residency
+    /// domain. Returns `None` for a removal with nothing left to report.
+    ///
+    /// Recurrent-state events name checkpoints and skip the counts. Canonical events
+    /// skip them too, since the normalizer counts their native copies, and pass even
+    /// with no routing blocks left so every consumer sees their alias changes.
+    pub fn admit(
+        &mut self,
+        policy: EventDedupPolicy,
+        mut event: PlacementEvent,
+    ) -> Option<PlacementEvent> {
+        if event.placement.kv_cache_group.is_some() || event.block_id_mapping.is_some() {
+            return Some(event);
+        }
+        let dp_rank = event.event.dp_rank;
+        let tier = event.placement.tier;
+        let domain = event.placement.residency_domain;
+        event.event.data = match event.event.data {
+            KvCacheEventData::Stored(data) => {
+                self.track_store_in_domain(dp_rank, tier, domain, policy, &data);
+                KvCacheEventData::Stored(data)
+            }
+            KvCacheEventData::Removed(data) => KvCacheEventData::Removed(
+                self.filter_remove_in_domain(dp_rank, tier, domain, policy, data)?,
+            ),
+            KvCacheEventData::Cleared => {
+                self.clear_rank_domain(dp_rank, domain, policy);
+                KvCacheEventData::Cleared
+            }
+        };
+        Some(event)
     }
 
     /// Track a store event. Increments refcount for each block hash on the

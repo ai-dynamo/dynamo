@@ -28,9 +28,10 @@ supported, even when `--context-length` is supplied.
 > which carries the latest gRPC server updates. Nightly builds are the
 > `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-> The standalone launch and deployment examples use
+> The standalone launch examples and the deployment manifests are validated with
 > `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which includes
 > [disaggregated image encoder support](https://github.com/NVIDIA/TensorRT-LLM/pull/21639).
+> Use it as the TensorRT-LLM `<tag>` in the manifests.
 > For image encoder disaggregation (E+PD and E+P+D), see the
 > [EPD launch guide](launch/epd.md).
 
@@ -105,11 +106,7 @@ preserves explicit engine settings, including `guided_decoding_backend: null`.
 
 ## Deploy on Kubernetes
 
-The manifests pin compatible Dynamo frontend and TensorRT-LLM runtime nightlies
-with `runtimeVersionOverride: "1.6.0"`. Use an operator that supports the
-engine-primary native-sidecar layout. If you change the images, keep the
-frontend, runtime, and operator versions compatible. Create the
-`hf-token-secret` Secret that the manifests read before applying them.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). Keep the frontend, runtime, and operator versions compatible, and use an operator that supports the engine-primary native-sidecar layout. If you use nightly Dynamo images, whose tags are not plain versions, set `runtimeVersionOverride` on each component to the matching Dynamo version. Create the `hf-token-secret` Secret that the manifests read before applying them.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 
@@ -120,7 +117,7 @@ kubectl apply -f lib/sidecar/trtllm/deploy/agg.yaml -n <namespace>
 kubectl port-forward -n <namespace> svc/trtllm-sidecar-agg-frontend 8000:8000
 ```
 
-For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml`. These examples pin matching Dynamo frontend and sidecar nightlies (`20261113-b43cd4a`).
+For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml`. They need TensorRT-LLM `1.4.0a0.dev202610180820` or later for native KVCM2 event streaming and OpenEngine routing load.
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),
