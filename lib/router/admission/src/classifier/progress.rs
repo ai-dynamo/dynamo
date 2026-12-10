@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
@@ -17,10 +17,16 @@ const REPLY_TOOL_CALL: u8 = 3;
 struct Observed {
     context_tokens: AtomicUsize,
     reply_end: AtomicU8,
-    /// Canonical KV block hashes materialized from streamed output tokens when the
+    /// KV block hashes for the prompt and streamed output when the
     /// classifier declares [`super::RequestInputs::OUTPUT_HASHES`]. `None` otherwise
     /// so non-opt-in requests pay no mutex or heap allocation.
-    output_sequence_hashes: Option<Box<Mutex<Vec<SequenceHash>>>>,
+    hashes: Option<Box<LogicalHashes>>,
+}
+
+#[derive(Debug, Default)]
+struct LogicalHashes {
+    prompt: OnceLock<Vec<SequenceHash>>,
+    output: Mutex<Vec<SequenceHash>>,
 }
 
 /// Shared view of what the host has observed for one request: its latest logical
@@ -51,7 +57,7 @@ impl RequestProgress {
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(REPLY_UNKNOWN),
-            output_sequence_hashes: track_output_hashes.then(|| Box::new(Mutex::new(Vec::new()))),
+            hashes: track_output_hashes.then(Box::default),
         });
         (
             Self {
@@ -100,16 +106,27 @@ impl RequestProgress {
         }
     }
 
-    /// Canonical public-routing KV block hashes materialized from streamed output tokens
-    /// for choice 0 (`index == 0`), continuing the prompt's canonical routing hash chain.
+    /// Stable content identities for complete prompt blocks, in the configured public
+    /// or keyed domain. Independent of the active-sequence load tracking settings.
+    pub fn prompt_sequence_hashes(&self) -> Option<&[SequenceHash]> {
+        self.observed
+            .hashes
+            .as_deref()?
+            .prompt
+            .get()
+            .map(Vec::as_slice)
+    }
+
+    /// Complete blocks materialized from streamed choice 0, extending
+    /// [`Self::prompt_sequence_hashes`] in the same hash domain.
     ///
     /// Populated only when the classifier declares [`super::RequestInputs::OUTPUT_HASHES`];
     /// empty otherwise. Other choices (`n > 1`) are omitted.
     pub fn output_sequence_hashes(&self) -> Vec<SequenceHash> {
         self.observed
-            .output_sequence_hashes
+            .hashes
             .as_deref()
-            .map_or_else(Vec::new, |hashes| hashes.lock().clone())
+            .map_or_else(Vec::new, |hashes| hashes.output.lock().clone())
     }
 }
 
@@ -153,10 +170,27 @@ impl RequestProgressUpdater {
         );
     }
 
+    pub(crate) fn observe_prompt_sequence_hashes(&self, prompt: Vec<SequenceHash>) {
+        let Some(hashes) = self.observed.hashes.as_deref() else {
+            return;
+        };
+        if let Some(original) = hashes.prompt.get() {
+            // Replayed output is now part of the prompt. Include any newly complete
+            // block exactly once and keep the original classification input intact.
+            let mut output = hashes.output.lock();
+            let seen = original.len() + output.len();
+            if let Some(new_blocks) = prompt.get(seen..) {
+                output.extend_from_slice(new_blocks);
+            }
+        } else {
+            let _ = hashes.prompt.set(prompt);
+        }
+    }
+
     /// Append canonical KV block hashes materialized from streamed output tokens.
     pub fn append_output_sequence_hashes(&self, hashes: impl IntoIterator<Item = SequenceHash>) {
-        if let Some(slot) = self.observed.output_sequence_hashes.as_deref() {
-            slot.lock().extend(hashes);
+        if let Some(slot) = self.observed.hashes.as_deref() {
+            slot.output.lock().extend(hashes);
         }
     }
 }

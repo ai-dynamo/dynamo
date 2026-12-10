@@ -258,13 +258,10 @@ pub struct RequestInputs(u8);
 impl RequestInputs {
     /// Request no optional per-request inputs.
     pub const NONE: Self = Self(0);
-    /// Request canonical public-routing KV block hashes (`SequenceHash`) materialized from
-    /// streamed output tokens for choice 0 (`index == 0`), continuing the prompt's canonical
-    /// routing hash chain, readable from [`RequestProgress::output_sequence_hashes`].
-    ///
-    /// Note: when tracking hashes differ from canonical routing hashes (e.g., keyed tracking
-    /// hashes or disaggregated decode where tracking reuse is disabled), prompt
-    /// [`ClassifyRequest::sequence_hashes`] may not match this domain.
+    /// Request stable content hashes for complete prompt blocks and streamed output blocks
+    /// of choice 0. [`RequestProgress::prompt_sequence_hashes`] and
+    /// [`RequestProgress::output_sequence_hashes`] share the configured public or keyed
+    /// domain even when active-sequence load tracking is disabled or randomized.
     pub const OUTPUT_HASHES: Self = Self(1 << 0);
 
     #[inline]
