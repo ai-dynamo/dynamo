@@ -270,19 +270,12 @@ async fn the_replica_is_lost_after_consecutive_failed_health_rounds_only() {
 }
 
 #[tokio::test]
-async fn health_check_detects_down_or_model_change() {
-    let server = spawn_server(b"a", 15).await;
-    let replica = started_replica(&server).await;
-    replica.check().await.unwrap();
-
-    *server.model.lock().unwrap() = "other-model".to_string();
-    let err = replica.check().await.unwrap_err().to_string();
-    assert!(err.contains("other-model"), "{err}");
-
-    *server.model.lock().unwrap() = "test".to_string();
-    server.estimate.store(DOWN, Ordering::Relaxed);
-    let err = replica.check().await.unwrap_err().to_string();
-    assert!(err.contains("Unavailable: down"), "{err}");
+async fn a_scheduler_that_reports_no_model_does_not_start() {
+    let server = spawn_server(b"a", 1).await;
+    server.model.lock().unwrap().clear();
+    let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
+    let err = replica.start(1).await.unwrap_err().to_string();
+    assert!(err.contains("reports empty model name"), "{err}");
 }
 
 #[tokio::test]
@@ -303,12 +296,16 @@ async fn a_replica_that_is_not_serving_refuses_new_sessions() {
 
     // One failed health round is enough, although the replica is withdrawn only after three:
     // this error type makes the router inhibit the replica for its inhibition period.
-    for failing in ["down", "another model"] {
+    for (failing, reported) in [
+        ("down", "Unavailable: down"),
+        ("another model", "other-model"),
+    ] {
         match failing {
             "down" => server.estimate.store(DOWN, Ordering::Relaxed),
             _ => *server.model.lock().unwrap() = "other-model".to_string(),
         }
-        replica.check().await.unwrap_err();
+        let failed = replica.check().await.unwrap_err().to_string();
+        assert!(failed.contains(reported), "{failed}");
         let Err(refused) = open().await else {
             panic!("a replica whose scheduler is {failing} must refuse a new session");
         };
