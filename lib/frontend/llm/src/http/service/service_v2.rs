@@ -2940,9 +2940,12 @@ mod tests {
 
     async fn check_derived_route_readiness(endpoint: EndpointType) {
         for configured in [false, true] {
-            let anth = endpoint == EndpointType::AnthropicMessages;
+            let (responses, anthropic) = match endpoint {
+                EndpointType::Responses => (configured, false),
+                _ => (true, configured),
+            };
             let (service, port, handle) =
-                spawn_derived_route_readiness_service(anth || configured, anth && configured).await;
+                spawn_derived_route_readiness_service(responses, anthropic).await;
             let path = "/v1/models/derived-chat/ready";
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
             service.enable_model_endpoint(endpoint, false).unwrap();

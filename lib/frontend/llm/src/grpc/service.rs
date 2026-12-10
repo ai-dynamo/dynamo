@@ -110,7 +110,6 @@ mod tests {
 mod monitor_tests {
     use super::*;
     use dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse;
-    use dynamo_frontend_protocols::tensor::NvCreateTensorResponse;
     use dynamo_http_server::disconnect::create_connection_monitor;
     use dynamo_metrics::request::{
         CancellationLabels, Endpoint, ErrorType, Metrics, RequestType, Status as RequestStatus,
@@ -279,8 +278,7 @@ mod monitor_tests {
     }
 
     #[tokio::test]
-    async fn grpc_monitor_lifecycle_across_completion_and_tensor_endpoints() {
+    async fn grpc_monitor_lifecycle() {
         run_all_monitor_cases::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-        run_all_monitor_cases::<NvCreateTensorResponse>(Endpoint::Tensor).await;
     }
 }

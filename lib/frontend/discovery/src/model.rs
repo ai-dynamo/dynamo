@@ -2108,6 +2108,11 @@ mod tests {
         for _ in 0..16 {
             assert!(Arc::ptr_eq(&model.get_chat_engine().unwrap(), &live));
         }
+        assert!(
+            model
+                .select_worker_set_with_worker_count(|ws| ws.chat_engine.clone(), |_| 0)
+                .is_none()
+        );
         tx2.send(vec![]).unwrap();
         assert!(model.get_chat_engine().is_err());
     }

@@ -1607,17 +1607,12 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────────────
     // mid-stream fault SSE contract
     //
-    // When the upstream stream yields `Err(_)` mid-stream — e.g. an upstream
-    // worker dies and the mpsc channel reports
-    // `Disconnected: Stream ended before generation completed`, or the Python
-    // chat-processor raises and the Rust→Python `tx.send()` fails with
-    // `Failed to send response: SendError { .. }` — the client MUST receive:
+    // When the upstream stream yields `Err(_)` mid-stream, the client MUST receive:
     //   1. a structured `data: {"error":{"message":..., "type":... or "code":...}}` frame, then
     //   2. a `data: [DONE]` terminator.
     // Before the fix, the code emitted the bare SSE trailer
     // `event: error\n: <comment>\n\n` with no `[DONE]`, which violates the
     // OpenAI SSE contract and is silently skipped by naive `data:`-line parsers.
-    // The two tests below pin the post-fix contract.
     // ─────────────────────────────────────────────────────────────────────────────
 
     /// Builds a stream that yields `data_chunks` successful events, then yields an

@@ -200,16 +200,12 @@ fn test_batch_prompt_utilities() {
 fn test_total_choices_validation() {
     use dynamo_frontend_protocols::openai::validate::validate_total_choices;
 
-    // Valid cases
+    // Valid cases (including exact limit boundaries)
     assert!(validate_total_choices(1, 1).is_ok());
     assert!(validate_total_choices(10, 10).is_ok());
     assert!(validate_total_choices(64, 2).is_ok());
     assert!(validate_total_choices(128, 1).is_ok());
     assert!(validate_total_choices(1, 128).is_ok());
-
-    // Edge case: exactly at the limit
-    assert!(validate_total_choices(128, 1).is_ok());
-    assert!(validate_total_choices(64, 2).is_ok());
 
     // Invalid cases: exceeds limit
     assert!(validate_total_choices(129, 1).is_err());

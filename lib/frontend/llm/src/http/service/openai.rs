@@ -7645,6 +7645,36 @@ mod tests {
 
     const BACKUP_ERROR_MESSAGE: &str = "Failed to generate completions";
 
+    #[test]
+    fn wire_normalized_invalid_request_is_found_through_error_context() {
+        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
+
+        let original = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message("invalid request")
+            .build();
+        let wire = serde_json::to_value(original).unwrap();
+        let normalized: DynamoError = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            normalized.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+
+        let error = anyhow::Error::new(normalized).context("request validation failed");
+        assert_eq!(
+            find_invalid_argument_in_chain(error.as_ref()).map(DynamoError::message),
+            Some("invalid request")
+        );
+
+        let private_error = anyhow::Error::new(
+            DynamoError::builder()
+                .error_type(ErrorType::InvalidRequest)
+                .message("private diagnostic")
+                .build(),
+        );
+        assert!(find_invalid_argument_in_chain(private_error.as_ref()).is_none());
+    }
+
     fn binary_pooling_response() -> NvCreatePoolingResponse {
         NvCreatePoolingResponse {
             id: "pool-request".to_string(),
@@ -10780,7 +10810,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_unsupported_fields_rejects_mixed_nvext_fields() {
+    fn test_validate_unsupported_fields_rejects_only_unsupported_nvext_fields() {
         let mut request = make_base_request();
         request.nvext = Some(
             NvExt::builder()
@@ -10922,11 +10952,11 @@ mod tests {
         }
     }
 
-    /// Pass-through metadata fields (`prompt_cache_key`,
-    /// `prompt_cache_retention`, `safety_identifier`) are accepted at the
-    /// validation layer; the response serializer echoes them back so the
-    /// caller can confirm receipt. Codex sends `prompt_cache_key` on every
-    /// request — rejecting it broke `codex exec` end-to-end.
+    /// Supported top-level fields (`prompt_cache_key`, `prompt_cache_retention`,
+    /// `safety_identifier`, `parallel_tool_calls`, and `store`) are accepted at
+    /// the validation layer; the three metadata fields are echoed back on the
+    /// response. Codex sends `prompt_cache_key` on every request — rejecting it
+    /// broke `codex exec` end-to-end.
     #[test]
     fn test_validate_unsupported_fields_accepts_passthrough_metadata() {
         #[allow(clippy::type_complexity)]
@@ -10959,7 +10989,7 @@ mod tests {
             let result = validate_response_unsupported_fields(&req);
             assert!(
                 result.is_none(),
-                "Expected `{field}` to be accepted as pass-through metadata"
+                "Expected `{field}` to be accepted by validate_response_unsupported_fields"
             );
         }
     }

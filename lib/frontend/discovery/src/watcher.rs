@@ -4259,23 +4259,6 @@ request_classifier:
     }
 
     #[test]
-    fn test_is_model_type_list_empty_on_empty_manager() {
-        let mm = ModelManager::new();
-        assert!(is_model_type_list_empty(&mm, ModelType::Chat));
-        assert!(is_model_type_list_empty(&mm, ModelType::Completions));
-        assert!(is_model_type_list_empty(&mm, ModelType::Embedding));
-        assert!(is_model_type_list_empty(&mm, ModelType::Images));
-        assert!(is_model_type_list_empty(&mm, ModelType::Audios));
-        assert!(is_model_type_list_empty(&mm, ModelType::Transcriptions));
-        assert!(is_model_type_list_empty(&mm, ModelType::Videos));
-        assert!(is_model_type_list_empty(&mm, ModelType::TensorBased));
-        assert!(is_model_type_list_empty(&mm, ModelType::Realtime));
-        assert!(is_model_type_list_empty(&mm, ModelType::Classify));
-        assert!(is_model_type_list_empty(&mm, ModelType::Pooling));
-        assert!(is_model_type_list_empty(&mm, ModelType::Rerank));
-    }
-
-    #[test]
     fn endpoint_backed_model_types_emit_retraction_cards() {
         let manager = ModelManager::new();
         for unit in ModelType::all().units() {

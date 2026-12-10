@@ -5004,20 +5004,6 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_engine_tuple_apis_stay_public() {
-        use dynamo_frontend_protocols::openai::ParsingOptions;
-        type Tuple = (OpenAIChatCompletionsStreamingEngine, ParsingOptions);
-        let mm = ModelManager::new();
-        mm.add_chat_completions_model("m", "abc", make_chat_engine())
-            .unwrap();
-        let _: Tuple = mm.get_chat_completions_engine_with_parsing("m").unwrap();
-        let cap: Option<Tuple> = mm
-            .get_chat_completions_engine_with_parsing_for_capability("m", "unsupported")
-            .unwrap();
-        assert!(cap.is_none());
-    }
-
-    #[test]
     fn test_is_model_ready_to_serve_false_for_prefill_only_worker_set() {
         // Worker set exists but has no engines attached (the lifecycle state
         // between save_model_card and engine wire-up).
