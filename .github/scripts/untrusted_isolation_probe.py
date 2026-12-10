@@ -321,13 +321,22 @@ def work_boundary_checks():
 
     # The runner's own files and tokens must not be reachable from the job.
     # The builder runs in the runner pod itself, so this only applies to testers.
-    for path in ("/home/runner", "/var/run/secrets/kubernetes.io", "/run/secrets"):
-        if PROBE_ROLE != "tester":
-            break
-        if os.path.exists(path):
-            record("FAIL", f"{path} is not present in the job container", "exists")
+    if PROBE_ROLE == "tester":
+        for path in ("/home/runner", "/var/run/secrets/kubernetes.io"):
+            if os.path.exists(path):
+                record("FAIL", f"{path} is not present in the job container", "exists")
+            else:
+                record("PASS", f"{path} is not present in the job container")
+        # /var/run is a link to /run, so the AWS web identity token mount shows up
+        # under /run/secrets. Anything else there is unexpected.
+        found = [os.path.join(d, f) for d, _, files in os.walk("/run/secrets") for f in files]
+        record("INFO", "Files under /run/secrets", ", ".join(sorted(found)) or "none")
+        record("INFO", "AWS_WEB_IDENTITY_TOKEN_FILE", os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "unset"))
+        unexpected = [f for f in found if not f.startswith("/run/secrets/eks.amazonaws.com/serviceaccount/")]
+        if unexpected:
+            record("FAIL", "Only the AWS identity token is under /run/secrets", ", ".join(sorted(unexpected)))
         else:
-            record("PASS", f"{path} is not present in the job container")
+            record("PASS", "Only the AWS identity token is under /run/secrets")
 
 
 def private_443_inventory():
