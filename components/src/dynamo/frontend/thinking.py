@@ -26,6 +26,20 @@ _GLM_THINK_END = "</think>"
 _GLM_PROMPT_TAIL_TOKENS = 16
 
 
+def join_reasoning_segments(messages: list[Any]) -> list[Any]:
+    """Join per-call reasoning segments into one text, as OpenAI messages carry it.
+
+    Interleaved thinking reaches Dynamo as one segment per tool call plus a tail;
+    native renderers and recipe encoders take only a string.
+    """
+    return [
+        {**m, "reasoning_content": "\n".join(s for s in m["reasoning_content"] if s)}
+        if isinstance(m, dict) and isinstance(m.get("reasoning_content"), list)
+        else m
+        for m in messages
+    ]
+
+
 def runtime_default_thinking_mode(runtime_config: dict[str, Any] | None) -> str | None:
     """Read deployment-level default thinking mode from model runtime metadata."""
     if not isinstance(runtime_config, dict):
