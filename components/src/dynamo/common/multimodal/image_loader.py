@@ -590,7 +590,7 @@ class ImageLoader:
                 if cached is not None:
                     return cached
             try:
-                with _nvtx.annotate("mm:img:base64_decode", color="lime"):
+                with _nvtx.annotate("mm:img:base64_decode_wait", color="lime"):
                     # startswith at an offset: a slice would copy the payload.
                     if not normalized_url.startswith(
                         "image/", normalized_url.find(":") + 1
