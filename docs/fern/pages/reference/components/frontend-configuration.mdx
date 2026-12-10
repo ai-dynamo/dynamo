@@ -1312,9 +1312,17 @@ or `on`, case-insensitive.
   Set the variable to `0`, `false`, `off`, or `no` to opt out for non-Harmony templates. Harmony
   templates, such as the gpt-oss template, always apply their control-token protection. An unset
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
-  builds its first prompt formatter. Restart the process after changing the setting. Dynamo
-  rejects rendered chat prompts containing NUL bytes before tokenization.
+  builds its first prompt formatter. Restart the process after changing the setting.
 </ParamField>
+
+### NUL characters in tool output
+
+If rendering a tool result would leave a NUL in the chat prompt, the Rust chat preprocessor
+shows that character to the model as the six printable characters `\u0000`. It doubles existing backslashes in
+the affected text string. Other text and image blocks retain their original contents.
+This behavior applies with either control-token setting. The frontend rejects a NUL
+that remains in the rendered chat prompt before tokenization.
+
 
 ### Media refusal for text-only models
 
