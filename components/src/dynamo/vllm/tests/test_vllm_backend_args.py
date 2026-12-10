@@ -220,54 +220,54 @@ class TestEmbeddingWorkerExclusivity:
     pooling engine (non-aggregated disagg, multimodal, benchmark-mode).
     """
 
-    def test_baseline_aggregated_is_accepted(self):
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            (
+                ("embedding_worker", True),
+                ("disaggregation_mode", DisaggregationMode.AGGREGATED),
+            ),
+            # Validator must not punish callers that have benchmark_mode set
+            # but are not running an embedding worker.
+            (("embedding_worker", False), ("benchmark_mode", "agg")),
+        ],
+        ids=["baseline_aggregated", "disabled_no_op"],
+    )
+    def test_accepted(self, overrides):
         config = create_config()
-        config.embedding_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        # Must not raise.
+        for attr, value in overrides:
+            setattr(config, attr, value)
         config._validate_embedding_worker_exclusivity()
 
     @pytest.mark.parametrize(
-        "mode",
+        ("overrides", "match"),
         [
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-            DisaggregationMode.ENCODE,
+            (
+                (("disaggregation_mode", DisaggregationMode.PREFILL),),
+                "disaggregation-mode=agg",
+            ),
+            (
+                (("disaggregation_mode", DisaggregationMode.DECODE),),
+                "disaggregation-mode=agg",
+            ),
+            (
+                (("disaggregation_mode", DisaggregationMode.ENCODE),),
+                "disaggregation-mode=agg",
+            ),
+            ((("enable_multimodal", True),), "multimodal"),
+            # --embedding-worker + --benchmark-mode silently injected
+            # InstrumentedScheduler (a generation scheduler) on the pooling engine.
+            ((("benchmark_mode", "agg"),), "benchmark-mode"),
         ],
     )
-    def test_non_aggregated_disagg_rejected(self, mode):
-        config = create_config()
-        config.embedding_worker = True
-        config.disaggregation_mode = mode
-        with pytest.raises(ValueError, match="disaggregation-mode=agg"):
-            config._validate_embedding_worker_exclusivity()
-
-    def test_multimodal_combination_rejected(self):
+    def test_rejected_combinations(self, overrides, match):
         config = create_config()
         config.embedding_worker = True
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.enable_multimodal = True
-        with pytest.raises(ValueError, match="multimodal"):
+        for attr, value in overrides:
+            setattr(config, attr, value)
+        with pytest.raises(ValueError, match=match):
             config._validate_embedding_worker_exclusivity()
-
-    def test_benchmark_mode_rejected(self):
-        # The bug surfaced by review: --embedding-worker + --benchmark-mode
-        # silently injected InstrumentedScheduler (a generation scheduler) on
-        # the pooling engine. Validation must reject the combination upfront.
-        config = create_config()
-        config.embedding_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.benchmark_mode = "agg"
-        with pytest.raises(ValueError, match="benchmark-mode"):
-            config._validate_embedding_worker_exclusivity()
-
-    def test_no_op_when_embedding_worker_disabled(self):
-        # Validator must not punish callers that have benchmark_mode set
-        # but are not running an embedding worker.
-        config = create_config()
-        config.embedding_worker = False
-        config.benchmark_mode = "agg"
-        config._validate_embedding_worker_exclusivity()
 
 
 class TestEmbeddingFrontendTokenization:
@@ -331,121 +331,89 @@ class TestTranscriptionWorkerExclusivity:
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config._validate_transcription_worker_exclusivity()
 
-    def test_non_aggregated_mode_is_rejected(self):
-        config = create_config()
-        config.transcription_worker = True
-        config.disaggregation_mode = DisaggregationMode.DECODE
-        with pytest.raises(ValueError, match="disaggregation-mode=agg"):
-            config._validate_transcription_worker_exclusivity()
-
     @pytest.mark.parametrize(
-        ("option", "value"),
+        ("overrides", "match"),
         [
-            ("embedding_worker", True),
-            ("classify_worker", True),
-            ("realtime", True),
-            ("headless", True),
+            (
+                (("disaggregation_mode", DisaggregationMode.DECODE),),
+                "disaggregation-mode=agg",
+            ),
+            ((("embedding_worker", True),), "embedding-worker"),
+            ((("classify_worker", True),), "classify-worker"),
+            ((("realtime", True),), "realtime"),
+            ((("headless", True),), "headless"),
         ],
     )
-    def test_standalone_role_combinations_are_rejected(self, option, value):
+    def test_rejected_combinations(self, overrides, match):
         config = create_config()
         config.transcription_worker = True
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        setattr(config, option, value)
-        with pytest.raises(ValueError, match=option.replace("_", "-")):
+        for attr, value in overrides:
+            setattr(config, attr, value)
+        with pytest.raises(ValueError, match=match):
             config._validate_transcription_worker_exclusivity()
 
 
 class TestRealtimeWorkerExclusivity:
-    def test_baseline_aggregated_is_accepted(self):
-        config = create_config()
-        config.realtime = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config._validate_realtime_worker_exclusivity()
-
     @pytest.mark.parametrize(
-        "mode",
-        [
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-            DisaggregationMode.ENCODE,
-        ],
+        "delete_engine_args",
+        [False, True],
+        ids=["baseline_aggregated", "absent_engine_args_lora_disabled"],
     )
-    def test_non_aggregated_disagg_rejected(self, mode):
-        config = create_config()
-        config.realtime = True
-        config.disaggregation_mode = mode
-        with pytest.raises(ValueError, match="disaggregation-mode=agg"):
-            config._validate_realtime_worker_exclusivity()
-
-    def test_embedding_combination_rejected(self):
-        config = create_config()
-        config.realtime = True
-        config.embedding_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        with pytest.raises(ValueError, match="embedding-worker"):
-            config._validate_realtime_worker_exclusivity()
-
-    def test_classify_combination_rejected(self):
-        config = create_config()
-        config.realtime = True
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        with pytest.raises(ValueError, match="classify-worker"):
-            config._validate_realtime_worker_exclusivity()
-
-    def test_multimodal_combination_rejected(self):
-        config = create_config()
-        config.realtime = True
-        config.enable_multimodal = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        with pytest.raises(ValueError, match="multimodal"):
-            config._validate_realtime_worker_exclusivity()
-
-    def test_benchmark_mode_rejected(self):
-        config = create_config()
-        config.realtime = True
-        config.benchmark_mode = "agg"
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        with pytest.raises(ValueError, match="benchmark-mode"):
-            config._validate_realtime_worker_exclusivity()
-
-    def test_lora_rejected(self):
-        config = create_config()
-        config.realtime = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.engine_args = SimpleNamespace(enable_lora=True)
-        with pytest.raises(ValueError, match="enable-lora"):
-            config._validate_realtime_worker_exclusivity()
-
-    @pytest.mark.parametrize(
-        "attribute, value, option",
-        [
-            ("custom_encoder_class", "my_pkg.MyEncoder", "custom-encoder-class"),
-            ("gms_shadow_mode", True, "gms-shadow-mode"),
-            ("enable_rl", True, "enable-rl"),
-            ("headless", True, "headless"),
-        ],
-    )
-    def test_unsupported_worker_options_rejected(self, attribute, value, option):
-        config = create_config()
-        config.realtime = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        setattr(config, attribute, value)
-
-        with pytest.raises(ValueError, match=option):
-            config._validate_realtime_worker_exclusivity()
-
-    def test_absent_engine_args_reads_as_lora_disabled(self):
+    def test_accepted(self, delete_engine_args):
         """Only parse_args attaches engine_args, so a config assembled in code
         never has one. Treat that as LoRA disabled rather than failing on the
         missing attribute."""
         config = create_config()
-        del config.engine_args
+        if delete_engine_args:
+            del config.engine_args
         config.realtime = True
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
-
         config._validate_realtime_worker_exclusivity()
+
+    @pytest.mark.parametrize(
+        ("overrides", "enable_lora", "match"),
+        [
+            (
+                (("disaggregation_mode", DisaggregationMode.PREFILL),),
+                False,
+                "disaggregation-mode=agg",
+            ),
+            (
+                (("disaggregation_mode", DisaggregationMode.DECODE),),
+                False,
+                "disaggregation-mode=agg",
+            ),
+            (
+                (("disaggregation_mode", DisaggregationMode.ENCODE),),
+                False,
+                "disaggregation-mode=agg",
+            ),
+            ((("embedding_worker", True),), False, "embedding-worker"),
+            ((("classify_worker", True),), False, "classify-worker"),
+            ((("enable_multimodal", True),), False, "multimodal"),
+            ((("benchmark_mode", "agg"),), False, "benchmark-mode"),
+            ((), True, "enable-lora"),
+            (
+                (("custom_encoder_class", "my_pkg.MyEncoder"),),
+                False,
+                "custom-encoder-class",
+            ),
+            ((("gms_shadow_mode", True),), False, "gms-shadow-mode"),
+            ((("enable_rl", True),), False, "enable-rl"),
+            ((("headless", True),), False, "headless"),
+        ],
+    )
+    def test_rejected_combinations(self, overrides, enable_lora, match):
+        config = create_config()
+        config.realtime = True
+        config.disaggregation_mode = DisaggregationMode.AGGREGATED
+        if enable_lora:
+            config.engine_args = SimpleNamespace(enable_lora=True)
+        for attr, value in overrides:
+            setattr(config, attr, value)
+        with pytest.raises(ValueError, match=match):
+            config._validate_realtime_worker_exclusivity()
 
 
 class TestClassifyWorkerExclusivity:
@@ -453,90 +421,87 @@ class TestClassifyWorkerExclusivity:
     pooling roles) and is additionally exclusive with --embedding-worker.
     """
 
-    def test_baseline_aggregated_is_accepted(self):
+    @pytest.mark.parametrize(
+        ("overrides", "delete_engine_args"),
+        [
+            (
+                (
+                    ("classify_worker", True),
+                    ("disaggregation_mode", DisaggregationMode.AGGREGATED),
+                ),
+                False,
+            ),
+            # Kept alongside the --realtime case: the two rules read engine_args
+            # independently, so each needs its own missing-attribute check.
+            (
+                (
+                    ("classify_worker", True),
+                    ("disaggregation_mode", DisaggregationMode.AGGREGATED),
+                ),
+                True,
+            ),
+            (
+                (
+                    ("classify_worker", False),
+                    ("benchmark_mode", "agg"),
+                    ("headless", True),
+                ),
+                False,
+            ),
+        ],
+        ids=[
+            "baseline_aggregated",
+            "absent_engine_args_lora_disabled",
+            "disabled_no_op",
+        ],
+    )
+    def test_accepted(self, overrides, delete_engine_args):
         config = create_config()
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        # Must not raise.
-        config._validate_classify_worker_exclusivity()
-
-    def test_embedding_worker_combination_rejected(self):
-        config = create_config()
-        config.classify_worker = True
-        config.embedding_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        with pytest.raises(ValueError, match="mutually exclusive"):
-            config._validate_classify_worker_exclusivity()
-
-    def test_absent_engine_args_reads_as_lora_disabled(self):
-        """Kept alongside the --realtime case: the two rules read engine_args
-        independently, so each needs its own missing-attribute check."""
-        config = create_config()
-        del config.engine_args
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-
+        if delete_engine_args:
+            del config.engine_args
+        for attr, value in overrides:
+            setattr(config, attr, value)
         config._validate_classify_worker_exclusivity()
 
     @pytest.mark.parametrize(
-        "mode",
+        ("overrides", "enable_lora", "match"),
         [
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-            DisaggregationMode.ENCODE,
+            ((("embedding_worker", True),), False, "mutually exclusive"),
+            (
+                (("disaggregation_mode", DisaggregationMode.PREFILL),),
+                False,
+                "disaggregation-mode=agg",
+            ),
+            (
+                (("disaggregation_mode", DisaggregationMode.DECODE),),
+                False,
+                "disaggregation-mode=agg",
+            ),
+            (
+                (("disaggregation_mode", DisaggregationMode.ENCODE),),
+                False,
+                "disaggregation-mode=agg",
+            ),
+            ((("enable_multimodal", True),), False, "multimodal"),
+            ((("benchmark_mode", "agg"),), False, "benchmark-mode"),
+            # Headless returns from main.worker() before WorkerFactory.create(),
+            # so the classify/pooling endpoint would never register.
+            ((("headless", True),), False, "headless"),
+            # The pooling-family handler never forwards lora_request to
+            # engine_client.encode().
+            ((), True, "enable-lora"),
         ],
     )
-    def test_non_aggregated_disagg_rejected(self, mode):
-        config = create_config()
-        config.classify_worker = True
-        config.disaggregation_mode = mode
-        with pytest.raises(ValueError, match="disaggregation-mode=agg"):
-            config._validate_classify_worker_exclusivity()
-
-    def test_multimodal_combination_rejected(self):
+    def test_rejected_combinations(self, overrides, enable_lora, match):
         config = create_config()
         config.classify_worker = True
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.enable_multimodal = True
-        with pytest.raises(ValueError, match="multimodal"):
+        if enable_lora:
+            config.engine_args = SimpleNamespace(enable_lora=True)
+        for attr, value in overrides:
+            setattr(config, attr, value)
+        with pytest.raises(ValueError, match=match):
             config._validate_classify_worker_exclusivity()
-
-    def test_benchmark_mode_rejected(self):
-        config = create_config()
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.benchmark_mode = "agg"
-        with pytest.raises(ValueError, match="benchmark-mode"):
-            config._validate_classify_worker_exclusivity()
-
-    def test_headless_combination_rejected(self):
-        """Headless returns from main.worker() before WorkerFactory.create(),
-        so the classify/pooling endpoint would never register — the process
-        would come up healthy and serve nothing."""
-        config = create_config()
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.headless = True
-        with pytest.raises(ValueError, match="headless"):
-            config._validate_classify_worker_exclusivity()
-
-    def test_enable_lora_combination_rejected(self):
-        """The pooling-family handler never forwards lora_request to
-        engine_client.encode(), so an adapter-targeted request would silently
-        run against the base model."""
-        config = create_config()
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.engine_args = SimpleNamespace(enable_lora=True)
-        with pytest.raises(ValueError, match="enable-lora"):
-            config._validate_classify_worker_exclusivity()
-
-    def test_no_op_when_classify_worker_disabled(self):
-        config = create_config()
-        config.classify_worker = False
-        config.benchmark_mode = "agg"
-        config.headless = True
-        config._validate_classify_worker_exclusivity()
 
 
 @pytest.mark.usefixtures("vllm_cpu_platform_when_no_accelerator")
@@ -595,68 +560,51 @@ class TestValidateCustomEncoder:
     never reached) up front.
     """
 
-    def test_requires_enable_multimodal(self):
-        # Without the gate the custom encoder processes images while multimodal
-        # is disabled, bypassing the normal multimodal enable check.
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            (
+                ("custom_encoder_class", "my_pkg.MyEncoder"),
+                ("enable_multimodal", True),
+                ("disaggregation_mode", DisaggregationMode.AGGREGATED),
+            ),
+            # No custom encoder -> validator must not touch unrelated configs.
+            (("custom_encoder_class", None), ("enable_multimodal", False)),
+        ],
+        ids=["agg_and_multimodal", "unset_no_op"],
+    )
+    def test_accepted(self, overrides):
         config = create_config()
-        config.custom_encoder_class = "my_pkg.MyEncoder"
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.enable_multimodal = False
-        with pytest.raises(ValueError, match="enable-multimodal"):
-            config._validate_custom_encoder()
+        for attr, value in overrides:
+            setattr(config, attr, value)
+        config._validate_custom_encoder()
 
     @pytest.mark.parametrize(
-        "mode",
+        ("overrides", "match"),
         [
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-            DisaggregationMode.ENCODE,
+            # Without the gate the custom encoder processes images while multimodal
+            # is disabled, bypassing the normal multimodal enable check.
+            ((("enable_multimodal", False),), "enable-multimodal"),
+            ((("disaggregation_mode", DisaggregationMode.PREFILL),), "agg"),
+            ((("disaggregation_mode", DisaggregationMode.DECODE),), "agg"),
+            ((("disaggregation_mode", DisaggregationMode.ENCODE),), "agg"),
+            # --use-vllm-tokenizer routes to text mode, which never invokes the
+            # custom encoder, so the encoder would load but sit unused.
+            ((("use_vllm_tokenizer", True),), "use-vllm-tokenizer"),
+            # --frontend-decoding pre-decodes images to tensors; the custom encoder
+            # consumes URLs, so the decoded inputs would fail extraction.
+            ((("frontend_decoding", True),), "frontend-decoding"),
         ],
     )
-    def test_non_aggregated_mode_rejected(self, mode):
-        config = create_config()
-        config.custom_encoder_class = "my_pkg.MyEncoder"
-        config.enable_multimodal = True
-        config.disaggregation_mode = mode
-        with pytest.raises(ValueError, match="agg"):
-            config._validate_custom_encoder()
-
-    def test_use_vllm_tokenizer_rejected(self):
-        # --use-vllm-tokenizer routes to text mode, which never invokes the
-        # custom encoder, so the encoder would load but sit unused. Reject it.
+    def test_rejected_combinations(self, overrides, match):
         config = create_config()
         config.custom_encoder_class = "my_pkg.MyEncoder"
         config.enable_multimodal = True
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.use_vllm_tokenizer = True
-        with pytest.raises(ValueError, match="use-vllm-tokenizer"):
+        for attr, value in overrides:
+            setattr(config, attr, value)
+        with pytest.raises(ValueError, match=match):
             config._validate_custom_encoder()
-
-    def test_frontend_decoding_rejected(self):
-        # --frontend-decoding pre-decodes images to tensors; the custom encoder
-        # consumes URLs, so the decoded inputs would fail extraction. Reject it.
-        config = create_config()
-        config.custom_encoder_class = "my_pkg.MyEncoder"
-        config.enable_multimodal = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.frontend_decoding = True
-        with pytest.raises(ValueError, match="frontend-decoding"):
-            config._validate_custom_encoder()
-
-    def test_accepted_when_agg_and_multimodal(self):
-        config = create_config()
-        config.custom_encoder_class = "my_pkg.MyEncoder"
-        config.enable_multimodal = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        # Must not raise.
-        config._validate_custom_encoder()
-
-    def test_no_op_when_unset(self):
-        # No custom encoder → validator must not touch unrelated configs.
-        config = create_config()
-        config.custom_encoder_class = None
-        config.enable_multimodal = False
-        config._validate_custom_encoder()
 
 
 class TestEmbeddingWorkerProcesses:

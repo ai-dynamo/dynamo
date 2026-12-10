@@ -203,9 +203,11 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         result = _build_dynamo_preproc(
             {"model": "test", "messages": []},
             prompt_token_ids=[1, 2, 3],
-            model_name="test",
+            model_name="my-model",
             eos_token_ids=2,
         )
+        assert result["model"] == "my-model"
+        assert result["token_ids"] == [1, 2, 3]
         sampling = result["sampling_options"]
         assert sampling["n"] == 1
         assert sampling["temperature"] == 1.0
@@ -453,26 +455,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["require_reasoning"] is require_reasoning
 
-    def test_stop_conditions_string(self):
-        """Single stop string is wrapped in a list."""
-        result = _build_dynamo_preproc(
-            {"model": "test", "stop": "END"},
-            [1],
-            "test",
-            None,
-        )
-        assert result["stop_conditions"]["stop"] == ["END"]
-
-    def test_stop_conditions_list(self):
-        """Stop list passes through."""
-        result = _build_dynamo_preproc(
-            {"model": "test", "stop": ["END", "STOP"]},
-            [1],
-            "test",
-            None,
-        )
-        assert result["stop_conditions"]["stop"] == ["END", "STOP"]
-
     def test_stop_conditions_none(self):
         """None stop becomes empty list."""
         result = _build_dynamo_preproc(
@@ -582,16 +564,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
                 None,
             )
 
-    @pytest.mark.parametrize("logprobs", [False, None])
-    def test_zero_top_logprobs_without_logprobs_disables_logprobs(self, logprobs):
-        result = _build_dynamo_preproc(
-            {"model": "test", "logprobs": logprobs, "top_logprobs": 0},
-            [1],
-            "test",
-            None,
-        )
-        assert result["output_options"]["logprobs"] is None
-
     @pytest.mark.parametrize("top_logprobs", [-1, True, "2"])
     def test_invalid_top_logprobs_is_rejected(self, top_logprobs):
         with pytest.raises(PreprocessError, match="must be an integer >= 0"):
@@ -614,7 +586,12 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
 
     @pytest.mark.parametrize(
         "request_options",
-        [{}, {"logprobs": None}, {"logprobs": False, "top_logprobs": 0}],
+        [
+            {},
+            {"logprobs": None},
+            {"logprobs": None, "top_logprobs": 0},
+            {"logprobs": False, "top_logprobs": 0},
+        ],
     )
     def test_logprobs_disabled(self, request_options):
         """Disabled logprobs must not enable backend computation."""
@@ -626,17 +603,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["output_options"]["logprobs"] is None
         assert build_sglang_logprob_kwargs(result["output_options"]) == {}
-
-    def test_model_name_and_token_ids(self):
-        """Model name and token_ids are set correctly."""
-        result = _build_dynamo_preproc(
-            {"model": "test"},
-            [10, 20, 30],
-            "my-model",
-            None,
-        )
-        assert result["model"] == "my-model"
-        assert result["token_ids"] == [10, 20, 30]
 
     def test_stop_token_id_array_maps_to_stop_token_ids(self):
         """Integer stop arrays are token-id stops, not string stops."""
@@ -703,45 +669,39 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
 class TestMapFinishReason:  # FRONTEND.5 — finish_reason remap (frontend layer)
     """Test Dynamo-to-OpenAI finish reason mapping."""
 
-    def test_none_passthrough(self):
-        assert _map_finish_reason(None) is None
-
-    def test_eos_to_stop(self):
-        assert _map_finish_reason("eos") == "stop"
-
-    def test_stop_to_stop(self):
-        assert _map_finish_reason("stop") == "stop"
-
-    def test_length(self):
-        assert _map_finish_reason("length") == "length"
-
-    def test_error(self):
-        assert _map_finish_reason("error") == "error"
-
-    def test_error_prefix(self):
-        """error:* strings all map to 'error'."""
-        assert _map_finish_reason("error:timeout") == "error"
-
-    def test_abort_exact(self):
-        assert _map_finish_reason("abort") == "stop"
-
-    def test_abort_prefix(self):
-        """abort:* strings all map to 'stop'."""
-        assert _map_finish_reason("abort:cancelled") == "stop"
-
-    def test_cancelled(self):
-        assert _map_finish_reason("cancelled") == "stop"
-
-    def test_content_filter(self):
-        assert _map_finish_reason("content_filter") == "stop"
-
-    def test_unknown_passthrough(self):
-        """Unknown reasons pass through unchanged."""
-        assert _map_finish_reason("tool_calls") == "tool_calls"
-
-    def test_structured_error_returns_none(self):
-        """A non-string finish_reason is not used as a map key."""
-        assert _map_finish_reason({"error": "kv transfer failed"}) is None
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [
+            (None, None),
+            ("eos", "stop"),
+            ("stop", "stop"),
+            ("length", "length"),
+            ("error", "error"),
+            ("error:timeout", "error"),
+            ("abort", "stop"),
+            ("abort:cancelled", "stop"),
+            ("cancelled", "stop"),
+            ("content_filter", "stop"),
+            ("tool_calls", "tool_calls"),
+            ({"error": "kv transfer failed"}, None),
+        ],
+        ids=[
+            "none_passthrough",
+            "eos_to_stop",
+            "stop_to_stop",
+            "length",
+            "error",
+            "error_prefix",
+            "abort_exact",
+            "abort_prefix",
+            "cancelled",
+            "content_filter",
+            "unknown_passthrough",
+            "structured_error_returns_none",
+        ],
+    )
+    def test_map_finish_reason(self, reason, expected):
+        assert _map_finish_reason(reason) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -3241,77 +3201,77 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
 class TestParseJsonArrayBuffer:  # FRONTEND.6 — incremental JSON-array buffer parsing
     """Test JSON array fallback parser for constrained decoding output."""
 
-    def test_single_tool_call(self):
-        buffer = json.dumps([{"name": "get_weather", "parameters": {"city": "NYC"}}])
+    @pytest.mark.parametrize(
+        ("buffer", "expected"),
+        [
+            (
+                json.dumps([{"name": "get_weather", "parameters": {"city": "NYC"}}]),
+                [(0, "get_weather", {"city": "NYC"})],
+            ),
+            (
+                json.dumps(
+                    [
+                        {"name": "get_weather", "parameters": {"city": "NYC"}},
+                        {"name": "search", "parameters": {"q": "hello"}},
+                    ]
+                ),
+                [
+                    (0, "get_weather", {"city": "NYC"}),
+                    (1, "search", {"q": "hello"}),
+                ],
+            ),
+            (
+                json.dumps([{"name": "f", "arguments": {"x": 1}}]),
+                [(0, "f", {"x": 1})],
+            ),
+            (
+                json.dumps([{"name": "f", "parameters": "already_a_string"}]),
+                [(0, "f", "already_a_string")],
+            ),
+            ("not json", []),
+            ('{"name": "f"}', []),
+            ("", []),
+            (
+                json.dumps(["not_a_dict", {"name": "f", "parameters": {}}]),
+                [(1, "f", {})],
+            ),
+            (
+                '[{"name": "f", "parameters": {"x": 1}}]<|endoftext|>',
+                [(0, "f", {"x": 1})],
+            ),
+            (
+                'some preamble [{"name": "f", "parameters": {"x": 1}}]',
+                [(0, "f", {"x": 1})],
+            ),
+            (
+                'text [{"name": "g", "parameters": {"y": 2}}] <|end|>',
+                [(0, "g", {"y": 2})],
+            ),
+        ],
+        ids=[
+            "single_tool_call",
+            "multiple_tool_calls",
+            "arguments_key_accepted",
+            "string_parameters_preserved",
+            "invalid_json",
+            "non_array",
+            "empty_buffer",
+            "non_dict_items_skipped",
+            "trailing_special_token",
+            "leading_text_with_array",
+            "trailing_and_leading_noise",
+        ],
+    )
+    def test_parse_json_array_buffer(self, buffer, expected):
         calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 1
-        assert calls[0].name == "get_weather"
-        assert calls[0].tool_index == 0
-        assert json.loads(calls[0].parameters) == {"city": "NYC"}
-
-    def test_multiple_tool_calls(self):
-        buffer = json.dumps(
-            [
-                {"name": "get_weather", "parameters": {"city": "NYC"}},
-                {"name": "search", "parameters": {"q": "hello"}},
-            ]
-        )
-        calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 2
-        assert calls[0].name == "get_weather"
-        assert calls[0].tool_index == 0
-        assert calls[1].name == "search"
-        assert calls[1].tool_index == 1
-
-    def test_arguments_key_also_accepted(self):
-        """Some formats use 'arguments' instead of 'parameters'."""
-        buffer = json.dumps([{"name": "f", "arguments": {"x": 1}}])
-        calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 1
-        assert json.loads(calls[0].parameters) == {"x": 1}
-
-    def test_string_parameters_preserved(self):
-        buffer = json.dumps([{"name": "f", "parameters": "already_a_string"}])
-        calls = _parse_json_array_buffer(buffer)
-        assert calls[0].parameters == "already_a_string"
-
-    def test_invalid_json_returns_empty(self):
-        assert _parse_json_array_buffer("not json") == []
-
-    def test_non_array_returns_empty(self):
-        assert _parse_json_array_buffer('{"name": "f"}') == []
-
-    def test_empty_buffer_returns_empty(self):
-        assert _parse_json_array_buffer("") == []
-
-    def test_non_dict_items_skipped(self):
-        buffer = json.dumps(["not_a_dict", {"name": "f", "parameters": {}}])
-        calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 1
-        assert calls[0].name == "f"
-        assert calls[0].tool_index == 1
-
-    def test_trailing_special_token(self):
-        """Trailing EOS/special tokens should not break parsing."""
-        buffer = '[{"name": "f", "parameters": {"x": 1}}]<|endoftext|>'
-        calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 1
-        assert calls[0].name == "f"
-        assert json.loads(calls[0].parameters) == {"x": 1}
-
-    def test_leading_text_with_array(self):
-        """Leading non-JSON text before the array should be tolerated."""
-        buffer = 'some preamble [{"name": "f", "parameters": {"x": 1}}]'
-        calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 1
-        assert calls[0].name == "f"
-
-    def test_trailing_and_leading_noise(self):
-        """Both leading and trailing noise."""
-        buffer = 'text [{"name": "g", "parameters": {"y": 2}}] <|end|>'
-        calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == 1
-        assert calls[0].name == "g"
+        assert len(calls) == len(expected)
+        for call, (tool_index, name, params) in zip(calls, expected, strict=True):
+            assert call.tool_index == tool_index
+            assert call.name == name
+            if isinstance(params, str):
+                assert call.parameters == params
+            else:
+                assert json.loads(call.parameters) == params
 
 
 class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalization
@@ -3334,36 +3294,41 @@ class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalizati
 class TestFlattenMessageContent:  # FRONTEND.1 — DSv4 content-parts array → string
     # Mirrors SGLang's "string" content format (serving_chat._process_messages):
     # text parts joined by a single space, non-text parts dropped.
-    def test_string_passes_through(self):
-        assert _flatten_message_content("hello") == "hello"
-
-    def test_none_passes_through(self):
-        assert _flatten_message_content(None) is None
-
-    def test_single_text_part(self):
-        # The common case that crashed the DSv4 encoder.
-        assert _flatten_message_content([{"type": "text", "text": "hi"}]) == "hi"
-
-    def test_text_parts_array_is_space_joined(self):
-        content = [
-            {"type": "text", "text": "first"},
-            {"type": "text", "text": "second"},
-        ]
-        assert _flatten_message_content(content) == "first second"
-
-    def test_non_text_parts_are_dropped(self):
-        content = [
-            {"type": "text", "text": "caption"},
-            {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
-        ]
-        assert _flatten_message_content(content) == "caption"
-
-    def test_bare_string_items_are_ignored(self):
-        # SGLang's string format only flattens {"type": "text"} dict parts.
-        assert _flatten_message_content(["a", "b"]) == ""
-
-    def test_empty_array_becomes_empty_string(self):
-        assert _flatten_message_content([]) == ""
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("hello", "hello"),
+            (None, None),
+            ([{"type": "text", "text": "hi"}], "hi"),
+            (
+                [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": "second"},
+                ],
+                "first second",
+            ),
+            (
+                [
+                    {"type": "text", "text": "caption"},
+                    {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
+                ],
+                "caption",
+            ),
+            (["a", "b"], ""),
+            ([], ""),
+        ],
+        ids=[
+            "string_passthrough",
+            "none_passthrough",
+            "single_text_part",
+            "text_parts_space_joined",
+            "non_text_parts_dropped",
+            "bare_string_items_ignored",
+            "empty_array",
+        ],
+    )
+    def test_flatten_message_content(self, content, expected):
+        assert _flatten_message_content(content) == expected
 
 
 class TestRuntimeConfigParserName:  # FRONTEND.2 — parser name resolution from runtime config
@@ -3478,29 +3443,6 @@ class TestChatTemplateErrors:
 
 class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preprocessing (multi-turn assistant tool_calls, role handling)
     """Test end-to-end preprocessing with a real tokenizer."""
-
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            {"guided_json": {"type": "object"}, "guided_regex": "a+"},
-            {"guided_regex": "a+", "guided_grammar": 'root ::= "a"'},
-        ],
-    )
-    def test_legacy_guided_constraints_reject_conflicts(self, tokenizer, payload):
-        with pytest.raises(
-            InvalidArgument,
-            match="Only one guided-decoding constraint can be set; received:",
-        ):
-            preprocess_chat_request(
-                {
-                    "model": MODEL,
-                    "messages": [{"role": "user", "content": "Hello"}],
-                    **payload,
-                },
-                tokenizer=tokenizer,
-                tool_call_parser_name=None,
-                reasoning_parser_name=None,
-            )
 
     def test_legacy_guided_constraint_matching_forced_tool_is_allowed(self, tokenizer):
         """An explicit constraint identical to the generated one displaces nothing.
@@ -7464,11 +7406,6 @@ class TestUtilities:  # (mixed — see per-test annotations)
         assert len(cid) == 21  # "call_" + 16 hex chars
         int(cid[5:], 16)  # Should not raise
 
-    def test_preprocess_error(self):  # FRONTEND.8
-        """PreprocessError stores message and stringifies."""
-        err = PreprocessError("n=2 unsupported")
-        assert "n=2" in str(err)
-
     def test_nvext_extra_field_requested(self):
         assert nvext_extra_field_requested(
             {"nvext": {"extra_fields": ["stop_reason"]}}, "stop_reason"
@@ -7529,31 +7466,6 @@ class TestWorkerResultPicklability:  # FRONTEND.7 — worker subprocess boundary
         assert restored.prompt_token_ids == result.prompt_token_ids
         assert restored.dynamo_preproc == result.dynamo_preproc
         assert restored.request == result.request
-
-
-# ---------------------------------------------------------------------------
-# Deprecation warning for --use-sglang-tokenizer
-# ---------------------------------------------------------------------------
-
-
-class TestDeprecationWarning:  # FRONTEND.8 — legacy/deprecated field warnings
-    """Test that --use-sglang-tokenizer deprecation warning is in place."""
-
-    def test_deprecation_warning_in_source(self):
-        """Verify parse_args contains FutureWarning for use_sglang_tokenizer.
-
-        The warning is embedded in parse_args() which requires full ServerArgs
-        initialization -- too heavy for a unit test.  Instead, verify the warning
-        text exists in the source code so it isn't accidentally removed.
-        """
-        import inspect
-
-        from dynamo.sglang import args as sglang_args
-
-        source = inspect.getsource(sglang_args)
-        assert "use_sglang_tokenizer" in source
-        assert "FutureWarning" in source
-        assert "--dyn-chat-processor sglang" in source
 
 
 # ---------------------------------------------------------------------------

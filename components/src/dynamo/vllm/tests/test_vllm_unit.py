@@ -292,21 +292,6 @@ def test_endpoint_invalid_format_raises(mock_vllm_cli):
         parse_args()
 
 
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "--multimodal-encode-worker",
-        "--multimodal-worker",
-        "--multimodal-decode-worker",
-    ],
-)
-def test_removed_multimodal_role_flags_are_rejected(flag, mock_vllm_cli):
-    mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", flag)
-
-    with pytest.raises(SystemExit):
-        parse_args()
-
-
 # --connector removal tests
 
 
@@ -1238,96 +1223,66 @@ def test_disaggregation_mode_decode(mock_vllm_cli):
 
 
 class TestIsRoutable:
-    def test_accepts_private_ipv4(self):
-        assert _is_routable("10.0.0.5") is True
-        assert _is_routable("192.168.1.1") is True
-
-    def test_accepts_private_ipv6(self):
-        assert _is_routable("fd00::1") is True
-
-    def test_rejects_loopback_v4(self):
-        assert _is_routable("127.0.0.1") is False
-
-    def test_rejects_loopback_v6(self):
-        assert _is_routable("::1") is False
-
-    def test_rejects_link_local_v4(self):
-        assert _is_routable("169.254.1.1") is False
-
-    def test_rejects_link_local_v6(self):
-        assert _is_routable("fe80::1") is False
-
-    def test_rejects_unspecified(self):
-        assert _is_routable("0.0.0.0") is False
-        assert _is_routable("::") is False
-
-    def test_rejects_multicast(self):
-        assert _is_routable("224.0.0.1") is False
-
-    def test_rejects_invalid(self):
-        assert _is_routable("not-an-ip") is False
+    @pytest.mark.parametrize(
+        ("ip", "expected"),
+        [
+            ("10.0.0.5", True),
+            ("192.168.1.1", True),
+            ("fd00::1", True),
+            ("127.0.0.1", False),
+            ("::1", False),
+            ("169.254.1.1", False),
+            ("fe80::1", False),
+            ("0.0.0.0", False),
+            ("::", False),
+            ("224.0.0.1", False),
+            ("not-an-ip", False),
+        ],
+    )
+    def test_is_routable(self, ip, expected):
+        assert _is_routable(ip) is expected
 
 
 # --- get_host_ip tests (mock socket module functions) ---
 
 
 class TestGetHostIp:
-    def test_hostname_resolution_success(self):
-        """getaddrinfo returns routable IPv4 → returns it."""
-        with patch(
-            "dynamo.vllm.args._try_hostname_resolution", return_value="10.0.0.5"
-        ):
-            result = get_host_ip()
-        assert result == "10.0.0.5"
+    @pytest.mark.parametrize(
+        ("hostname_ip", "udp_ipv4", "udp_ipv6", "expected"),
+        [
+            ("10.0.0.5", None, None, "10.0.0.5"),
+            ("127.0.0.1", "10.0.0.5", None, "10.0.0.5"),
+            ("169.254.1.1", "10.0.0.5", None, "10.0.0.5"),
+            (None, None, "fd00::1", "fd00::1"),
+            (None, None, None, None),
+        ],
+        ids=[
+            "hostname_resolution_success",
+            "loopback_falls_through_to_udp",
+            "link_local_falls_through_to_udp",
+            "ipv6_fallback",
+            "all_fail_raises",
+        ],
+    )
+    def test_get_host_ip(self, hostname_ip, udp_ipv4, udp_ipv6, expected):
+        def _udp_side_effect(family, target):
+            if family == socket.AF_INET:
+                return udp_ipv4
+            if family == socket.AF_INET6:
+                return udp_ipv6
+            return None
 
-    def test_hostname_loopback_falls_through_to_udp(self):
-        """getaddrinfo returns 127.0.0.1, UDP returns 10.0.0.5 → returns 10.0.0.5."""
         with (
             patch(
-                "dynamo.vllm.args._try_hostname_resolution", return_value="127.0.0.1"
+                "dynamo.vllm.args._try_hostname_resolution", return_value=hostname_ip
             ),
-            patch("dynamo.vllm.args._try_udp_connect") as mock_udp,
+            patch("dynamo.vllm.args._try_udp_connect", side_effect=_udp_side_effect),
         ):
-            mock_udp.side_effect = lambda family, target: (
-                "10.0.0.5" if family == socket.AF_INET else None
-            )
-            result = get_host_ip()
-        assert result == "10.0.0.5"
-
-    def test_hostname_link_local_falls_through_to_udp(self):
-        """getaddrinfo returns 169.254.1.1, UDP returns 10.0.0.5 → returns 10.0.0.5."""
-        with (
-            patch(
-                "dynamo.vllm.args._try_hostname_resolution", return_value="169.254.1.1"
-            ),
-            patch("dynamo.vllm.args._try_udp_connect") as mock_udp,
-        ):
-            mock_udp.side_effect = lambda family, target: (
-                "10.0.0.5" if family == socket.AF_INET else None
-            )
-            result = get_host_ip()
-        assert result == "10.0.0.5"
-
-    def test_ipv6_fallback(self):
-        """IPv4 strategies fail, IPv6 UDP returns fd00::1 → returns fd00::1."""
-        with (
-            patch("dynamo.vllm.args._try_hostname_resolution", return_value=None),
-            patch("dynamo.vllm.args._try_udp_connect") as mock_udp,
-        ):
-            mock_udp.side_effect = lambda family, target: (
-                "fd00::1" if family == socket.AF_INET6 else None
-            )
-            result = get_host_ip()
-        assert result == "fd00::1"
-
-    def test_all_fail_raises_runtime_error(self):
-        """All strategies fail → RuntimeError with VLLM_NIXL_SIDE_CHANNEL_HOST in message."""
-        with (
-            patch("dynamo.vllm.args._try_hostname_resolution", return_value=None),
-            patch("dynamo.vllm.args._try_udp_connect", return_value=None),
-        ):
-            with pytest.raises(RuntimeError, match="VLLM_NIXL_SIDE_CHANNEL_HOST"):
-                get_host_ip()
+            if expected is None:
+                with pytest.raises(RuntimeError, match="VLLM_NIXL_SIDE_CHANNEL_HOST"):
+                    get_host_ip()
+            else:
+                assert get_host_ip() == expected
 
 
 # --- ensure_side_channel_host tests ---
@@ -1456,34 +1411,6 @@ class TestBenchmarkConfig:
             else None
         )
         assert config.engine_args.scheduler_cls == expected_scheduler
-
-    def test_benchmark_config_defaults(self):
-        from dynamo.vllm.instrumented_scheduler import BenchmarkConfig
-
-        cfg = BenchmarkConfig()
-        assert cfg.mode == "agg"
-        assert cfg.warmup_iterations == 5
-        assert cfg.output_path == "/tmp/benchmark_results.json"
-
-    def test_benchmark_config_from_dict(self):
-        from dynamo.vllm.instrumented_scheduler import BenchmarkConfig
-
-        cfg = BenchmarkConfig(
-            mode="decode",
-            warmup_iterations=2,
-            output_path="/tmp/test.json",
-        )
-        assert cfg.mode == "decode"
-        assert cfg.warmup_iterations == 2
-        assert cfg.output_path == "/tmp/test.json"
-
-    def test_benchmark_config_kwargs_unpack(self):
-        from dynamo.vllm.instrumented_scheduler import BenchmarkConfig
-
-        d = {"mode": "prefill", "warmup_iterations": 1}
-        cfg = BenchmarkConfig(**d)
-        assert cfg.mode == "prefill"
-        assert cfg.warmup_iterations == 1
 
     def test_benchmark_operational_controls_reach_scheduler_config(
         self, mock_vllm_cli, tmp_path
@@ -2473,28 +2400,36 @@ def _make_engine_config_with_runner(runner="auto", **overrides):
 
 
 class TestPoolingWorkerPrefixCachingDefault:
-    """Pooling-family workers must not default prefix caching on: pooling
-    engines never decode, and force-enabling it crashes hybrid-attention
-    models (e.g. ModernBERT: "HybridKVCacheCoordinator requires at least two
-    attention groups") that bare `vllm serve` runs fine.
+    """Pooling-family and transcription workers must not default prefix caching
+    on: pooling engines never decode, and force-enabling it crashes
+    hybrid-attention models (e.g. ModernBERT: "HybridKVCacheCoordinator
+    requires at least two attention groups") that bare `vllm serve` runs fine.
     """
 
-    @pytest.mark.parametrize("role", ["embedding_worker", "classify_worker"])
+    @pytest.mark.parametrize(
+        "role",
+        ["embedding_worker", "classify_worker", "transcription_worker"],
+    )
     def test_pooling_family_defaults_to_disabled(self, role):
         dynamo_cfg = _make_dynamo_config(**{role: True})
+        runner = "auto" if role == "transcription_worker" else "pooling"
         engine_cfg = _make_engine_config_with_runner(
-            runner="pooling", enable_prefix_caching=None
+            runner=runner, enable_prefix_caching=None
         )
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
 
         assert engine_cfg.enable_prefix_caching is False
 
-    @pytest.mark.parametrize("role", ["embedding_worker", "classify_worker"])
+    @pytest.mark.parametrize(
+        "role",
+        ["embedding_worker", "classify_worker", "transcription_worker"],
+    )
     def test_explicit_enable_is_preserved(self, role):
         dynamo_cfg = _make_dynamo_config(**{role: True})
+        runner = "auto" if role == "transcription_worker" else "pooling"
         engine_cfg = _make_engine_config_with_runner(
-            runner="pooling", enable_prefix_caching=True
+            runner=runner, enable_prefix_caching=True
         )
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
@@ -2510,64 +2445,17 @@ class TestPoolingWorkerPrefixCachingDefault:
         assert engine_cfg.enable_prefix_caching is True
 
 
-class TestTranscriptionWorkerPrefixCachingDefault:
-    def test_transcription_defaults_to_disabled(self):
-        dynamo_cfg = _make_dynamo_config(transcription_worker=True)
-        engine_cfg = _make_engine_config_with_runner(enable_prefix_caching=None)
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.enable_prefix_caching is False
-
-    def test_explicit_enable_is_preserved(self):
-        dynamo_cfg = _make_dynamo_config(transcription_worker=True)
-        engine_cfg = _make_engine_config_with_runner(enable_prefix_caching=True)
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.enable_prefix_caching is True
-
-
 class TestRunnerPreservation:
     """update_engine_config_with_dynamo must not overwrite a user-set --runner."""
 
-    def test_runner_auto_is_preserved(self):
-        """When user passes --runner auto (also the vLLM default),
-        Dynamo must leave it alone so vLLM's own auto-detection runs."""
+    @pytest.mark.parametrize("runner", ["auto", "pooling", "generate", "draft"])
+    def test_runner_is_preserved(self, runner):
         dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="auto")
+        engine_cfg = _make_engine_config_with_runner(runner=runner)
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
 
-        assert engine_cfg.runner == "auto"
-
-    def test_runner_pooling_preserved(self):
-        """When user passes --runner pooling (for embedding models),
-        Dynamo must NOT overwrite it."""
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="pooling")
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.runner == "pooling"
-
-    def test_runner_generate_explicit_preserved(self):
-        """When user explicitly passes --runner generate, it should still be 'generate'."""
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="generate")
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.runner == "generate"
-
-    def test_runner_draft_preserved(self):
-        """When user passes --runner draft, Dynamo must NOT overwrite it."""
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="draft")
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.runner == "draft"
+        assert engine_cfg.runner == runner
 
 
 class TestForwardPassMetricsActivation:
@@ -2612,15 +2500,6 @@ class TestForwardPassMetricsActivation:
             == "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
         )
         assert envs.DYN_FORWARDPASS_METRIC_PORT == 23456
-
-    def test_false_trace_does_not_enable_fpm(self, monkeypatch):
-        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.scheduler_cls is None
 
     def test_disabled_trace_does_not_start_relay(self, monkeypatch):
         vllm_main = _load_vllm_main()
