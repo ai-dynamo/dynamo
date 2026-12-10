@@ -155,7 +155,10 @@ fn down() -> Client {
 async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata() {
     use dynamo_backend_common::{
         EngineKind, ModelInput, WorkerConfig,
-        plugins::{EngineBuild, EngineHost, EnginePluginRegistry, EngineTarget},
+        plugins::{
+            EngineBuild, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
+            host::EnginePluginRegistryHostExt,
+        },
     };
 
     let mut registry = EnginePluginRegistry::default();
@@ -164,9 +167,22 @@ async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata()
         registry.hosts(plugin::ENGINE_TYPE),
         Some(&[EngineHost::Direct][..])
     );
+    // The engine type takes no parameters.
+    let parameters = EngineParameters::from_json(r#"{"model": "robot-policy"}"#).unwrap();
+    assert!(
+        registry
+            .resolve(EngineHost::Direct, plugin::ENGINE_TYPE, &parameters)
+            .is_err()
+    );
 
     let server = spawn_server(b"meta-a", 12).await;
-    let factory = plugin::engine_factory();
+    let factory = registry
+        .resolve(
+            EngineHost::Direct,
+            plugin::ENGINE_TYPE,
+            &EngineParameters::empty(),
+        )
+        .unwrap();
     let build = factory(EngineTarget::new(
         server.url.clone(),
         EngineHost::Direct,

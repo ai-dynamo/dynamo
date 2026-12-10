@@ -35,7 +35,7 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
 /// (`round-robin`, `random`, or `least-loaded`) places sessions among them and discovery
 /// handles per-replica withdrawal and recovery. Replicas that report different names are
 /// separate policies.
-pub(crate) fn engine_factory() -> EngineFactory {
+fn engine_factory() -> EngineFactory {
     Arc::new(|target: EngineTarget| {
         async move {
             let endpoint = GrpcEndpoint::parse(&target.url, "--engine-url")?;
