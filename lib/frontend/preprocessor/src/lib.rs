@@ -5834,18 +5834,23 @@ impl OpenAIPreprocessor {
         dimension_policy: RoutingImageDimensionPolicy,
         last_attempt: bool,
     ) -> Result<(u32, u32)> {
-        use image::{ImageReader, metadata::Orientation};
+        use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
         use std::io::Cursor;
 
         let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let format = reader.format();
-        let (width, height) = reader.into_dimensions()?;
+        let mut decoder = reader.into_decoder()?;
+        let (width, height) = decoder.dimensions();
         if dimension_policy == RoutingImageDimensionPolicy::Encoded {
             return Ok((width, height));
         }
 
-        let format = format.context("image format not recognized")?;
-        let orientation = match media::exif_orientation(bytes, format) {
+        let exif = if format == Some(ImageFormat::WebP) {
+            media::exif_orientation(bytes, ImageFormat::WebP)
+        } else {
+            decoder.orientation().map_err(Into::into)
+        };
+        let orientation = match exif {
             Ok(orientation) => orientation,
             Err(_) if last_attempt => Orientation::NoTransforms,
             Err(error) => return Err(error),
