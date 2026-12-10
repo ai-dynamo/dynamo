@@ -546,6 +546,29 @@ impl DisaggFixture {
         }
     }
 
+    /// Gives the prefill router the classifier runtime that an earlier KV binding built and
+    /// shared, with a classifier that records to `events`.
+    fn share_recording_runtime(
+        &self,
+        events: mpsc::UnboundedSender<ObservedEvent>,
+    ) -> Arc<dynamo_admission::RequestClassifierRuntime> {
+        let runtime = dynamo_admission::RequestClassifierRuntime::new(
+            Box::new(RecordingClassifier {
+                events,
+                backend_priority: None,
+                reject_with: None,
+            }),
+            CancellationToken::new(),
+        );
+        assert!(
+            self.prefill_router
+                .classifier_runtime
+                .set(runtime.clone())
+                .is_ok()
+        );
+        runtime
+    }
+
     fn run(
         &self,
         request_id: &str,
@@ -1087,21 +1110,7 @@ async fn binding_without_the_classifier_starts_no_lifecycle() {
         decode_dispatch.clone(),
     )
     .await;
-    let runtime = dynamo_admission::RequestClassifierRuntime::new(
-        Box::new(RecordingClassifier {
-            events: tx,
-            backend_priority: None,
-            reject_with: None,
-        }),
-        CancellationToken::new(),
-    );
-    assert!(
-        fixture
-            .prefill_router
-            .classifier_runtime
-            .set(runtime.clone())
-            .is_ok()
-    );
+    let runtime = fixture.share_recording_runtime(tx);
 
     let stream = fixture
         .run("req-unowned", test_request(vec![1, 2, 3]))
@@ -1160,21 +1169,7 @@ async fn retry_without_a_prefill_target_completes_the_parked_lifecycle() {
             decode_dispatch.clone(),
         )
         .await;
-        let runtime = dynamo_admission::RequestClassifierRuntime::new(
-            Box::new(RecordingClassifier {
-                events: tx,
-                backend_priority: None,
-                reject_with: None,
-            }),
-            CancellationToken::new(),
-        );
-        assert!(
-            fixture
-                .prefill_router
-                .classifier_runtime
-                .set(runtime.clone())
-                .is_ok()
-        );
+        let runtime = fixture.share_recording_runtime(tx);
         let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
         let state = park_sent_lifecycle(&runtime, "req-untargeted", prefill_worker);
         assert_eq!(
@@ -1248,21 +1243,7 @@ async fn retry_on_a_binding_without_the_classifier_keeps_the_classified_attempts
             decode_dispatch.clone(),
         )
         .await;
-        let runtime = dynamo_admission::RequestClassifierRuntime::new(
-            Box::new(RecordingClassifier {
-                events: tx,
-                backend_priority: None,
-                reject_with: None,
-            }),
-            CancellationToken::new(),
-        );
-        assert!(
-            fixture
-                .prefill_router
-                .classifier_runtime
-                .set(runtime.clone())
-                .is_ok()
-        );
+        let runtime = fixture.share_recording_runtime(tx);
         // A worker of the retired target, not the one this binding dispatches to.
         let classified_worker = WorkerWithDpRank::new(fixture.prefill_worker_id.wrapping_add(1), 0);
         let state = park_sent_lifecycle(&runtime, "req-unowned-retry", classified_worker);
