@@ -1,0 +1,145 @@
+--- a/vllm/entrypoints/openai/decisions/strategies.py
++++ b/vllm/entrypoints/openai/decisions/strategies.py
+@@ -13,7 +13,7 @@
+ import random
+ import time
+ from abc import ABC, abstractmethod
+-from collections.abc import Iterator, Mapping, Sequence
++from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+ from dataclasses import dataclass
+ from functools import cached_property, partial
+ from pathlib import Path
+@@ -66,7 +66,11 @@
+ from vllm.utils.async_utils import make_async
+ from vllm.utils.math_utils import round_up
+
++from .adapters import make_read_question
++from .protocol import ChoiceQuestion, DecisionQuestion, PredicateQuestion
+ from .question_types import (
++    Option,
++    get_question_type,
+     LABELS,
+     QUESTION_TYPES,
+     Question,
+@@ -101,6 +105,8 @@
+     chat_template: str | None
+     chat_template_content_format: ChatTemplateContentFormatOption
+     default_chat_template_kwargs: dict[str, Any]
++    prepare: Callable[..., Awaitable[Any]] | None = None
++    validate_prompts: Callable[[list[list[int]]], None] | None = None
+
+
+ @dataclass(frozen=True)
+@@ -175,6 +181,22 @@
+
+     def __init__(self, context: ReadContext):
+         self.context = context
++
++    async def _prepare(self, prepare: Callable[..., _M], *args: Any) -> _M:
++        if self.context.prepare is not None:
++            return await self.context.prepare(prepare, *args)
++        return await asyncio.to_thread(prepare, *args)
++
++    def _validate_prompts(self, prompts: list[list[int]]) -> None:
++        if self.context.validate_prompts is not None:
++            self.context.validate_prompts(prompts)
++
++    def make_read_question(
++        self, index: int, question: DecisionQuestion, max_options: int
++    ) -> Question:
++        return make_read_question(
++            index, question, max_options, labeled=self.limits().labeled
++        )
+
+     @cached_property
+     def _connector(self) -> MediaConnector:
+@@ -911,6 +933,50 @@
+     #: reproduces the reference's sampling, pixel cap and frame count cap.
+     VIDEO_FPS = 2
+
++    def make_read_question(
++        self, index: int, question: DecisionQuestion, max_options: int
++    ) -> Question:
++        if isinstance(question, PredicateQuestion):
++            kind = "noul"
++            options = [Option("true"), Option("false")]
++        elif isinstance(question, ChoiceQuestion):
++            kind = "choice"
++            typed = any(type(choice.value) is bool for choice in question.choices)
++            options = [
++                Option(
++                    (
++                        json.dumps(choice.value, ensure_ascii=False)
++                        if typed
++                        else choice.value
++                    ),
++                    choice.description,
++                )
++                for choice in question.choices
++            ]
++        else:
++            kind = "score"
++            if len(question.levels) > 10:
++                raise StructuredDecisionError(
++                    "score questions support at most 10 levels"
++                )
++            options = [
++                Option(
++                    f"{level.label} - {level.description}"
++                    if level.description
++                    else level.label
++                )
++                for level in question.levels
++            ]
++        if not 1 <= len(options) <= max_options:
++            raise StructuredDecisionError("question exceeds native option limit")
++        return Question(
++            id=str(index),
++            type=get_question_type(kind),
++            instructions=question.instructions,
++            options=tuple(options),
++            labels=(),
++        )
++
+     def __init__(self, context: ReadContext):
+         super().__init__(context)
+         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+@@ -1128,13 +1194,14 @@
+         engine_input: EngineInput
+         if media:
+             engine_input = await self._render_media(media, cache_salt)
+-            prompt, schema, orders = self.encode(
+-                questions, state, engine_input["prompt_token_ids"]
++            prompt, schema, orders = await self._prepare(
++                self.encode, questions, state, engine_input["prompt_token_ids"]
+             )
+             engine_input["prompt_token_ids"] = prompt
+         else:
+-            prompt, schema, orders = self.encode(questions, state)
++            prompt, schema, orders = await self._prepare(self.encode, questions, state)
+             engine_input = tokens_input(prompt, cache_salt=cache_salt)
++        self._validate_prompts([prompt])
+         result = None
+         async for result in self.context.engine_client.encode(  # noqa: B007
+             engine_input,
+@@ -1984,7 +2051,11 @@
+             state = self.render_state(state)
+         asked = [self.prompt.checkpoint_question(q) for q in questions]
+         try:
+-            prompts, shared = await self._token_ids(state, asked)
++            prompts, shared = (
++                await self._prepare(self.prompt.batch_token_ids, state, asked)
++                if self.context.prepare is not None
++                else await self._token_ids(state, asked)
++            )
+         except ValueError as e:
+             raise StructuredDecisionError(str(e)) from e
+         # Only a packed read shares the tokens through the state-end token.
+@@ -2021,6 +2092,7 @@
+             inputs.append(ids)
+             params.append(sampling)
+             row_masks.append(masks)
++        self._validate_prompts(inputs)
+         label_reads = await next_token_label_reads(
+             self.context.engine_client,
+             [tokens_input(ids) for ids in inputs],

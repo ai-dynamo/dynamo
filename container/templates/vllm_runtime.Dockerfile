@@ -85,6 +85,35 @@ RUN install_nixl_from_wheel \
 ENV LD_LIBRARY_PATH=${NIXL_LIB_DIR}:${NIXL_PLUGIN_DIR}:${LD_LIBRARY_PATH:-}
 {% endif %}
 
+{% if device == "cuda" and variant != "enterprise" %}
+# Backport upstream Nemotron Decision support onto the official vLLM 0.34 image.
+COPY container/deps/vllm/nemotron-decision-v034.patch /tmp/nemotron-decision.patch
+COPY container/deps/vllm/decision-sdk.patch /tmp/decision-sdk.patch
+RUN set -eu; \
+    apt-get update && apt-get install -y --no-install-recommends patch && \
+    rm -rf /var/lib/apt/lists/*; \
+    vllm_root="$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${vllm_root}" < /tmp/nemotron-decision.patch; \
+    patch --batch --forward --fuzz=0 -p1 -d "${vllm_root}" < /tmp/decision-sdk.patch; \
+    rm /tmp/nemotron-decision.patch /tmp/decision-sdk.patch
+# The backported strategy needs transformers.decision, introduced in 5.23.
+# Update vLLM's installed dependency declaration to match the backport.
+RUN python3 - <<'PYTHON'
+import importlib.metadata as md
+
+package = md.distribution("vllm")
+metadata = next(
+    package.locate_file(path)
+    for path in package.files
+    if str(path).endswith(".dist-info/METADATA")
+)
+text = metadata.read_text()
+old = "Requires-Dist: transformers<5.23.0,>=5.16.1"
+assert text.count(old) == 1, "vLLM 0.34 Transformers requirement changed"
+metadata.write_text(text.replace(old, "Requires-Dist: transformers<5.25.0,>=5.23.0"))
+PYTHON
+{% endif %}
+
 # Install NATS and ETCD
 COPY --from=dynamo_base /usr/bin/nats-server /usr/bin/nats-server
 COPY --from=dynamo_base /usr/local/bin/etcd/ /usr/local/bin/etcd/
@@ -309,6 +338,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("enable_vllm_omni", "true") == "true" %}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -319,6 +349,8 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+
+{% endif %}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -526,13 +558,16 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     rm -rf /opt/uv/cache && \
     python3 -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('PyNvVideoCodec') else 'ERROR: the base image no longer ships PyNvVideoCodec')"
 {%- elif device == "cuda" %}
+# Keep vLLM 0.34's bundled LMCache. The shared pin targets the older release base.
 RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
+    grep -v -e '^lmcache' /tmp/requirements.vllm.txt > /tmp/requirements.vllm.default.txt && \
     uv pip install {{ pip_target }} \
         --reinstall-package imageio-ffmpeg --reinstall-package PyNvVideoCodec \
-        --no-deps --requirement /tmp/requirements.vllm.txt && \
+        --no-deps --requirement /tmp/requirements.vllm.default.txt && \
+    rm -f /tmp/requirements.vllm.default.txt && \
     rm -rf /opt/uv/cache
 
 # Assert what the removal and install left. The pin is repeated from the
@@ -601,7 +636,7 @@ RUN rm -rf /workspace/vllm
 # omni video-encode path, which uses the royalty-free VP9 (libvpx_vp9) encoder —
 # no H.264 is built. Direct rm makes the removal robust regardless of how the
 # base image's pip is configured; the guards fail the build if any of them survive.
-RUN set -eux; \
+RUN {% if variant != "enterprise" %}--mount=type=bind,source=./container/deps/vllm/opencv-build-constraints.txt,target=/tmp/opencv-build-constraints.txt,readonly {% endif %}set -eux; \
     SYS_PYTHON=/usr/bin/python3; \
     OPENCV_VERSION="$("${SYS_PYTHON}" -m pip show opencv-python-headless 2>/dev/null | awk '/^Version:/{print $2}')"; \
     if [ -z "${OPENCV_VERSION}" ]; then \
@@ -625,7 +660,7 @@ RUN set -eux; \
         test -n "${OPENCV_VERSION}" || { echo "ERROR: no cv2 remains and no opencv-python-headless or opencv-python version metadata was found to rebuild it" >&2; exit 1; }; \
         ENABLE_HEADLESS=1 ENABLE_CONTRIB=0 MAKEFLAGS="-j$(nproc)" \
         CMAKE_ARGS="-DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DVIDEOIO_ENABLE_PLUGINS=OFF -DWITH_1394=OFF -DWITH_V4L=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DENABLE_CCACHE=OFF" \
-        "${SYS_PYTHON}" -m pip install --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
+        "${SYS_PYTHON}" -m pip install {% if variant != "enterprise" %}--build-constraint /tmp/opencv-build-constraints.txt {% endif %}--no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
         rm -rf /root/.cache/pip; \
     fi; \
     python3 -c "import cv2; cv2.resize"; \

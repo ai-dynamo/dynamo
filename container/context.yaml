@@ -97,19 +97,14 @@ vllm:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: vllm/vllm-openai
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.33.0
-    vllm_omni_ref: "v0.33.0rc1"
-    # Omni caps Transformers below 5.20; the vLLM 0.33 image ships 5.20.2.
-    transformers_version: "5.19.0"
+    # Official vLLM 0.34 release with Python 3.12. Nemotron support is backported
+    # by container/deps/vllm/nemotron-decision-v034.patch.
+    runtime_image_tag: v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+    # Nemotron requires Transformers >=5.23; Omni 0.33 caps it below 5.20.
+    enable_vllm_omni: "false"
+    transformers_version: "5.23.0"
     tokenizers_version: "0.23.3"
-    # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
-    # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
-    # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
-    # adds over the clean NVIDIA CUDA floor (uv/rust stack, framework, codecs)
-    # rather than hiding it. Per-arch stem; the licenses stage appends
-    # -${TARGETARCH}.cdx.json. (GPL media codecs from vllm-openai are purged in
-    # the runtime image — see the codec-purge follow-up.)
-    baseline_sbom: cuda@2ab6381d
+    # No validated baseline for this exact base. Attribute the whole image.
   # Opt-in runtime variants (render.py --variant <name>). Each entry overlays the
   # matching device block above; keys not set here keep the default values.
   variants:
@@ -122,6 +117,10 @@ vllm:
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261201-a9df18d
         baseline_sbom: vllm-base-enterprise-nightly@43a17058
+        enable_vllm_omni: "true"
+        vllm_omni_ref: "v0.33.0rc1"
+        transformers_version: "5.19.0"
+        tokenizers_version: "0.23.3"
   xpu:
     base_image: vllm/vllm-openai-xpu
     runtime_image: vllm/vllm-openai-xpu

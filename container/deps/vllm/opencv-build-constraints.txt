@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# OpenCV 5.0.0.93 uses the classic skbuild.cmaker.CMaker build API.
+scikit-build==0.18.1

@@ -5083,7 +5083,24 @@ def test_steady_step_unavailable_waits_out_the_deadline():
     stub._bench_save_current_point.assert_called_once_with()
 
 
-def test_make_steady_step_builds_production_shaped_output():
+@pytest.fixture(params=[False, True], ids=["installed-schema", "legacy-resume-schema"])
+def cached_request_schema(request, monkeypatch):
+    schema = instrumented_scheduler_module.CachedRequestData
+    if request.param and "resumed_req_ids" not in schema.__dataclass_fields__:
+
+        @dataclasses.dataclass
+        class LegacyCachedRequestData(schema):
+            resumed_req_ids: set[str] = dataclasses.field(default_factory=set)
+            all_token_ids: dict[str, list[int]] = dataclasses.field(
+                default_factory=dict
+            )
+
+        schema = LegacyCachedRequestData
+    monkeypatch.setattr(instrumented_scheduler_module, "CachedRequestData", schema)
+    return schema
+
+
+def test_make_steady_step_builds_production_shaped_output(cached_request_schema):
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     requests = [
         SimpleNamespace(
@@ -5114,7 +5131,8 @@ def test_make_steady_step_builds_production_shaped_output():
     assert output.scheduled_new_reqs == []
     cached = output.scheduled_cached_reqs
     assert cached.req_ids == ["__bench_0", "__bench_1"]
-    assert cached.resumed_req_ids == set()
+    if "resumed_req_ids" in cached_request_schema.__dataclass_fields__:
+        assert cached.resumed_req_ids == set()
     assert cached.new_token_ids == []
     assert cached.num_computed_tokens == [63, 64]
     assert cached.num_output_tokens == [1, 1]
@@ -6214,7 +6232,11 @@ def _kvwarm_native_resume_stub(use_v2):
     stub.requests = {request.request_id: request for request in requests}
     stub.running = []
     stub._bench_active_req_ids = set()
-    stub.use_v2_model_runner = use_v2
+    if (
+        "resumed_req_ids"
+        in instrumented_scheduler_module.CachedRequestData.__dataclass_fields__
+    ):
+        stub.use_v2_model_runner = use_v2
     stub._bench_random_kda = False
     stub._kvwarm_borrowed_ids = set()
     blocks = MagicMock()
@@ -6241,7 +6263,7 @@ def _kvwarm_native_resume_stub(use_v2):
 @pytest.mark.parametrize("with_state", [False, True])
 @pytest.mark.parametrize("use_v2", [False, True])
 def test_kvwarm_native_resume_continues_private_requests_and_preserves_runner_state(
-    use_v2, with_state
+    use_v2, with_state, cached_request_schema
 ):
     stub, requests = _kvwarm_native_resume_stub(use_v2)
     tables = {"chain-a": ([1, 11], [2, 21]), "chain-b": ([3, 12], [4, 22])}
@@ -6267,12 +6289,15 @@ def test_kvwarm_native_resume_continues_private_requests_and_preserves_runner_st
     assert stub._kvwarm_borrowed_ids == set()
     cached = output.scheduled_cached_reqs
     assert cached.num_computed_tokens == [3, 4]
-    assert cached.all_token_ids == {
-        request.request_id: request.all_token_ids for request in requests
-    }
-    if use_v2:
+    legacy_resumes = "resumed_req_ids" in cached_request_schema.__dataclass_fields__
+    if legacy_resumes:
+        assert cached.all_token_ids == {
+            request.request_id: request.all_token_ids for request in requests
+        }
+    if use_v2 or not legacy_resumes:
         # V2 keeps the parked tables and accepts only the appended delta.
-        assert cached.resumed_req_ids == set()
+        if legacy_resumes:
+            assert cached.resumed_req_ids == set()
         assert cached.new_block_ids == [delta, delta]
     else:
         # V1 re-adds the parked requests: every group's full table, unchanged.

@@ -2490,9 +2490,6 @@ class InstrumentedScheduler(AsyncScheduler):
                     total_num_scheduled_tokens=0,
                     scheduled_spec_decode_tokens={},
                     scheduled_encoder_inputs={},
-                    num_common_prefix_blocks=(
-                        [0] * self.kv_cache_manager.num_kv_cache_groups
-                    ),
                     finished_req_ids=self.finished_req_ids,
                     free_encoder_mm_hashes=[],
                 )
@@ -4942,7 +4939,6 @@ class InstrumentedScheduler(AsyncScheduler):
             total_num_scheduled_tokens=len(new_reqs_data),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=([0] * self.kv_cache_manager.num_kv_cache_groups),
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=new_block_ids_to_zero,
@@ -7366,7 +7362,6 @@ class InstrumentedScheduler(AsyncScheduler):
             total_num_scheduled_tokens=len(new_reqs_data),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=([0] * self.kv_cache_manager.num_kv_cache_groups),
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=zero_ids or None,
@@ -7456,21 +7451,29 @@ class InstrumentedScheduler(AsyncScheduler):
                 self._kvwarm_take_cow_copies()
             raise
         native_resumes = self._kvwarm_native_resume_ids or set()
-        # V1 dropped parked requests from its persistent batch. Restore their
-        # full native tables and sampled token history. V2 retains the table
-        # until finish and only accepts appended block deltas.
+        # vLLM 0.34 keeps only the v2 runner and removes the legacy resume fields.
+        legacy_resumes = "resumed_req_ids" in CachedRequestData.__dataclass_fields__
+        # V1 restores full tables and token history; V2 keeps the parked state
+        # and accepts only appended block deltas.
         resumed = (
-            native_resumes if native_resumes and not self.use_v2_model_runner else set()
+            native_resumes
+            if legacy_resumes and native_resumes and not self.use_v2_model_runner
+            else set()
         )
+        legacy_fields = {}
+        if legacy_resumes:
+            legacy_fields = {
+                "resumed_req_ids": resumed,
+                "all_token_ids": {
+                    request.request_id: request.all_token_ids.copy()
+                    for request in reqs
+                    if request.request_id in native_resumes
+                },
+            }
         cached = CachedRequestData(
             req_ids=[request.request_id for request in reqs],
-            resumed_req_ids=resumed,
             new_token_ids=[],
-            all_token_ids={
-                request.request_id: request.all_token_ids.copy()
-                for request in reqs
-                if request.request_id in native_resumes
-            },
+            **legacy_fields,
             new_block_ids=[
                 (
                     self.kv_cache_manager.get_block_ids(request.request_id)
@@ -7494,7 +7497,6 @@ class InstrumentedScheduler(AsyncScheduler):
             total_num_scheduled_tokens=len(reqs),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=([0] * self.kv_cache_manager.num_kv_cache_groups),
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=(
