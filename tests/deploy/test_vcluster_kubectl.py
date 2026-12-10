@@ -2134,7 +2134,9 @@ if [ "$ready" = 0 ]; then
     : > "$SIM/printed_$$"
 fi
 echo "$n $now" > "$SIM/pf_$$"
-exec /bin/sleep 600
+# No exec: the watchdog checks the kubectl arguments in the command line.
+/bin/sleep 600 &
+wait
 """
 
 SIM_CURL = """#!/bin/sh
@@ -2233,7 +2235,13 @@ fi
 
 
 def run_watchdog(
-    tmp_path, end, default="", adopted_pid=None, script=WATCHDOG_SCRIPT, **forwards
+    tmp_path,
+    end,
+    default="",
+    adopted_pid=None,
+    script=WATCHDOG_SCRIPT,
+    kubectl=SIM_KUBECTL,
+    **forwards,
 ):
     sim = tmp_path / "sim"
     sim.mkdir()
@@ -2243,7 +2251,7 @@ def run_watchdog(
         (sim / f"pf_{adopted_pid}").write_text("0 0\n")
     bin_dir = tmp_path / "simbin"
     bin_dir.mkdir()
-    write_executable(bin_dir / "kubectl", SIM_KUBECTL)
+    write_executable(bin_dir / "kubectl", kubectl)
     write_executable(bin_dir / "curl", SIM_CURL)
     write_executable(bin_dir / "sleep", SIM_SLEEP)
     pid_file = tmp_path / "pf.pid"
@@ -2383,6 +2391,89 @@ def test_watchdog_replaces_a_hung_port_forward_after_three_failed_probes(tmp_pat
 
 
 @pytest.mark.timeout(30)
+def test_watchdog_replaces_a_hung_port_forward_that_a_kubectl_wrapper_started(
+    tmp_path,
+):
+    # The wrapper execs the real binary under another name.
+    real = tmp_path / "real/kubectl.real"
+    real.parent.mkdir()
+    write_executable(real, SIM_KUBECTL)
+    output, events, pf_log = run_watchdog(
+        tmp_path,
+        end=40,
+        kubectl=f'#!/bin/sh\nexec {real} "$@"\n',
+        PF_1="hang=10-1000",
+    )
+
+    assert "3 probes in a row failed; replacing port-forward pid" in output, output
+    assert "leaving it alone" not in output
+    assert len(event_times(events, "start")) == 2, output
+    assert "address already in use" not in pf_log
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_sends_no_sigterm_to_a_pid_that_is_not_its_port_forward(tmp_path):
+    # The watchdog watches a pid that another program has now, as after the
+    # system reused the pid of its port-forward. This copy of the script skips
+    # the check at adoption to get there.
+    adopt = "if pf_running && pf_is_ours; then"
+    text = WATCHDOG_SCRIPT.read_text()
+    assert text.count(adopt) == 1
+    script = tmp_path / "watchdog.sh"
+    script.write_text(text.replace(adopt, "if pf_running; then"))
+    other = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    try:
+        (tmp_path / "pf.pid").write_text(f"{other.pid}\n")
+        output, _, _ = run_watchdog(
+            tmp_path, end=10, adopted_pid=other.pid, script=script
+        )
+
+        assert f"replacing port-forward pid {other.pid}" in output, output
+        assert (
+            f"pid {other.pid} is not a kubectl port-forward to the vCluster; "
+            "leaving it alone"
+        ) in output
+        assert other.poll() is None, output
+    finally:
+        stop_group(other)
+        other.wait()
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_sends_no_sigkill_after_its_pid_starts_another_program(tmp_path):
+    # The adopted port-forward execs a program that ignores SIGTERM when it
+    # gets SIGTERM, so its pid runs another program when SIGKILL is due.
+    directory = tmp_path / "lookalike"
+    directory.mkdir()
+    (directory / "port-forward").write_text(
+        "trap 'exec -a other /bin/bash -c \"trap \\\"\\\" TERM; /bin/sleep 600 & wait\"' TERM\n"
+        "/bin/sleep 600 &\n"
+        "while :; do wait; done\n"
+    )
+    other = subprocess.Popen(
+        ["kubectl", "port-forward", "-n", "ns", "svc/vc", "8443:443"],
+        executable="/bin/bash",
+        cwd=directory,
+        env=shell_environment(),
+        start_new_session=True,
+    )
+    try:
+        (tmp_path / "pf.pid").write_text(f"{other.pid}\n")
+        output, _, _ = run_watchdog(tmp_path, end=15, adopted_pid=other.pid)
+
+        assert f"watching running port-forward pid {other.pid}" in output, output
+        assert (
+            f"pid {other.pid} is not a kubectl port-forward to the vCluster; "
+            "leaving it alone"
+        ) in output
+        assert "sending SIGKILL" not in output, output
+        assert other.poll() is None, output
+    finally:
+        stop_group(other)
+        other.wait()
+
+
+@pytest.mark.timeout(30)
 def test_watchdog_kills_a_port_forward_that_ignores_sigterm(tmp_path):
     output, events, pf_log = run_watchdog(
         tmp_path, end=45, PF_1="hang=10-1000 ignore_term"
@@ -2397,11 +2488,29 @@ def test_watchdog_kills_a_port_forward_that_ignores_sigterm(tmp_path):
     assert port_checks[-1].endswith("rc=7")
 
 
+def start_lookalike(tmp_path, *argv):
+    # A process with argv as its command line that runs until a signal: bash
+    # runs the file argv[1] from tmp_path/lookalike.
+    directory = tmp_path / "lookalike"
+    directory.mkdir(exist_ok=True)
+    (directory / argv[1]).write_text("/bin/sleep 600 &\nwait\n")
+    return subprocess.Popen(
+        argv,
+        executable="/bin/bash",
+        cwd=directory,
+        env=shell_environment(),
+        start_new_session=True,
+    )
+
+
 @pytest.mark.timeout(30)
 def test_watchdog_watches_a_running_port_forward(tmp_path):
-    # A port-forward started before the watchdog, which does not answer. Its
-    # parent reaps it, as the runner does for a port-forward of an earlier step.
-    existing = subprocess.Popen(["sleep", "600"])
+    # A port-forward started before the watchdog, which does not answer, with
+    # the command line of the kubectl binary. Its parent reaps it, as the
+    # runner does for a port-forward of an earlier step.
+    existing = start_lookalike(
+        tmp_path, "kubectl", "port-forward", "-n", "ns", "svc/vc", "8443:443"
+    )
     reaper = threading.Thread(target=existing.wait, daemon=True)
     reaper.start()
     try:
@@ -2415,7 +2524,50 @@ def test_watchdog_watches_a_running_port_forward(tmp_path):
         assert existing.returncode == -signal.SIGTERM
         assert event_times(events, "start") == [4], output
     finally:
-        existing.kill()
+        stop_group(existing)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("owner", ["sleep", "port-forward to another vCluster"])
+def test_watchdog_leaves_a_process_that_is_not_its_port_forward(tmp_path, owner):
+    # A stale pid file can name a pid that another process has now. No probe
+    # answers until the watchdog starts a port-forward.
+    if owner == "sleep":
+        other = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    else:
+        other = start_lookalike(
+            tmp_path, "kubectl", "port-forward", "-n", "ns", "svc/other", "8443:443"
+        )
+    try:
+        (tmp_path / "pf.pid").write_text(f"{other.pid}\n")
+        output, events, _ = run_watchdog(tmp_path, end=10, adopted_pid=other.pid)
+
+        assert "watching running port-forward" not in output
+        assert (
+            f"pid {other.pid} is not a kubectl port-forward to the vCluster; "
+            "leaving it alone"
+        ) in output
+        assert other.poll() is None, output
+        assert event_times(events, "start") == [0], output
+    finally:
+        stop_group(other)
+        other.wait()
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_keeps_a_port_forward_that_has_not_run_kubectl_yet(tmp_path):
+    # From fork to exec, a new port-forward has the watchdog's command line.
+    # This version of the script keeps it there for 1 s.
+    start = 'kubectl "${pf_args[@]}" >> "${log_file}" 2>&1 &'
+    held = '{ /bin/sleep 1; exec kubectl "${pf_args[@]}"; } >> "${log_file}" 2>&1 &'
+    text = WATCHDOG_SCRIPT.read_text()
+    assert text.count(start) == 1
+    script = tmp_path / "watchdog.sh"
+    script.write_text(text.replace(start, held))
+    output, events, _ = run_watchdog(tmp_path, end=12, script=script)
+
+    assert "exited" not in output
+    assert event_times(events, "start") == [0], output
 
 
 # Fakes for the connect step: the port-forward answers once it runs, and
@@ -2426,7 +2578,9 @@ case "$*" in
     port-forward*)
         echo "Forwarding from 127.0.0.1:8443 -> 443"
         : > "$WORK/listening"
-        exec /bin/sleep 600 ;;
+        # No exec: the watchdog checks the kubectl arguments in the command line.
+        /bin/sleep 600 &
+        wait ;;
     *"get pod"*) echo "pod/vc-0" ;;
     *) echo ok ;;
 esac
@@ -2446,18 +2600,41 @@ printf 'apiVersion: v1\\nkind: Config\\n'
 """
 
 
-def run_connect_step(tmp_path, listening=False, action_path=None):
+# The watchdog's log lines come 1 s late.
+SLOW_DATE = """#!/bin/sh
+[ "$*" != "-u +%FT%TZ" ] || /bin/sleep 1
+exec /bin/date "$@"
+"""
+
+
+def wait_for_text(path, text, timeout=5):
+    # Read the file until it holds text, for at most timeout seconds.
+    deadline = time.monotonic() + timeout
+    while True:
+        content = path.read_text() if path.exists() else ""
+        if text in content or time.monotonic() >= deadline:
+            return content
+        time.sleep(0.05)
+
+
+def run_connect_step(tmp_path, listening=False, action_path=None, fakes=None):
+    # A second call runs the step again in the same workspace with the fakes
+    # of the first: writing a fake while the first watchdog runs it can fail
+    # with "Text file busy".
     work = tmp_path / "work"
-    work.mkdir()
+    work.mkdir(exist_ok=True)
     if listening:
         (work / "listening").touch()
     bin_dir = tmp_path / "connectbin"
-    bin_dir.mkdir()
-    write_executable(bin_dir / "kubectl", CONNECT_KUBECTL)
-    write_executable(bin_dir / "curl", CONNECT_CURL)
-    write_executable(bin_dir / "vcluster", CONNECT_VCLUSTER)
-    write_executable(bin_dir / "timeout", TIMEOUT_STUB)
-    write_executable(bin_dir / "sleep", "#!/bin/sh\nexec /bin/sleep 0.05\n")
+    if not bin_dir.exists():
+        bin_dir.mkdir()
+        write_executable(bin_dir / "kubectl", CONNECT_KUBECTL)
+        write_executable(bin_dir / "curl", CONNECT_CURL)
+        write_executable(bin_dir / "vcluster", CONNECT_VCLUSTER)
+        write_executable(bin_dir / "timeout", TIMEOUT_STUB)
+        write_executable(bin_dir / "sleep", "#!/bin/sh\nexec /bin/sleep 0.05\n")
+        for name, text in (fakes or {}).items():
+            write_executable(bin_dir / name, text)
     context = {"inputs.vcluster_name": "vc", "inputs.vcluster_namespace": "ns"}
     if action_path is not None:
         context["github.action_path"] = str(action_path)
@@ -2492,7 +2669,7 @@ def stop_group(process):
 
 @pytest.mark.timeout(30)
 def test_connect_step_lets_the_watchdog_own_the_port_forward(tmp_path):
-    process, workspace, work = run_connect_step(tmp_path)
+    process, workspace, work = run_connect_step(tmp_path, fakes={"date": SLOW_DATE})
     try:
         out, err = process.communicate(timeout=20)
         assert process.returncode == 0, out + err
@@ -2501,7 +2678,11 @@ def test_connect_step_lets_the_watchdog_own_the_port_forward(tmp_path):
         assert [call for call in calls if call.startswith("port-forward")] == [
             "port-forward -n ns svc/vc 8443:443"
         ]
-        watchdog_log = (workspace / ".vcluster-port-forward-watchdog.log").read_text()
+        # The watchdog runs on in the background and can log after the step ends.
+        watchdog_log = wait_for_text(
+            workspace / ".vcluster-port-forward-watchdog.log",
+            "started port-forward pid ",
+        )
         assert "started port-forward pid " in watchdog_log
         watchdog_pid = int(
             (workspace / ".vcluster-port-forward-watchdog.pid").read_text()
@@ -2522,30 +2703,80 @@ def test_connect_step_lets_the_watchdog_own_the_port_forward(tmp_path):
 
 @pytest.mark.timeout(30)
 def test_connect_step_uses_a_running_watchdog(tmp_path):
+    # The Self-bootstrap rerun path connects twice in one job.
+    first, workspace, work = run_connect_step(tmp_path)
+    try:
+        out, err = first.communicate(timeout=12)
+        assert first.returncode == 0, out + err
+        pid_file = workspace / ".vcluster-port-forward-watchdog.pid"
+        watchdog_pid = int(pid_file.read_text())
+        second, _, _ = run_connect_step(tmp_path)
+        try:
+            out, err = second.communicate(timeout=12)
+        finally:
+            stop_group(second)
+        assert second.returncode == 0, out + err
+        assert f"Port-forward watchdog pid {watchdog_pid} is running" in out
+        assert [
+            call
+            for call in lines(work / "kubectl-calls")
+            if call.startswith("port-forward")
+        ] == ["port-forward -n ns svc/vc 8443:443"]
+        assert pid_file.read_text() == f"{watchdog_pid}\n"
+    finally:
+        stop_group(first)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "owner, reused",
+    [
+        ("sleep", False),
+        ("watchdog of another vCluster", False),
+        ("watchdog of another workspace", False),
+        ("watchdog of this vCluster", True),
+    ],
+)
+def test_connect_step_checks_the_process_in_the_watchdog_pid_file(
+    tmp_path, owner, reused
+):
+    # A stale pid file can name a pid that another process has now.
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    running = subprocess.Popen(["sleep", "600"])
-    try:
-        (workspace / ".vcluster-port-forward-watchdog.pid").write_text(
-            f"{running.pid}\n"
+    files = workspace
+    if owner == "watchdog of another workspace":
+        files = tmp_path / "other-workspace"
+    if owner == "sleep":
+        other = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    else:
+        other = start_lookalike(
+            tmp_path,
+            "bash",
+            "./vcluster_port_forward_watchdog.sh",
+            f"{files}/.vcluster-port-forward.pid",
+            f"{files}/.vcluster-port-forward.log",
+            "ns",
+            "other" if owner == "watchdog of another vCluster" else "vc",
         )
-        process, workspace, work = run_connect_step(tmp_path, listening=True)
+    try:
+        (workspace / ".vcluster-port-forward-watchdog.pid").write_text(f"{other.pid}\n")
+        # A reused watchdog starts no port-forward, so the API must answer already.
+        process, workspace, work = run_connect_step(tmp_path, listening=reused)
         try:
             out, err = process.communicate(timeout=20)
-            assert process.returncode == 0, out + err
-            assert f"Port-forward watchdog pid {running.pid} is running" in out
-            assert not [
-                call
-                for call in lines(work / "kubectl-calls")
-                if call.startswith("port-forward")
-            ]
-            assert (
-                workspace / ".vcluster-port-forward-watchdog.pid"
-            ).read_text() == f"{running.pid}\n"
         finally:
             stop_group(process)
+        assert process.returncode == 0, out + err
+        assert (f"Port-forward watchdog pid {other.pid} is running" in out) == reused
+        assert [
+            call
+            for call in lines(work / "kubectl-calls")
+            if call.startswith("port-forward")
+        ] == ([] if reused else ["port-forward -n ns svc/vc 8443:443"])
+        assert other.poll() is None
     finally:
-        running.kill()
+        stop_group(other)
+        other.wait()
 
 
 @pytest.mark.timeout(30)

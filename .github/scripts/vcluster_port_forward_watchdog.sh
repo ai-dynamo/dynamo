@@ -37,6 +37,7 @@ vcluster_name="$4"
 readonly local_port=8443
 readonly start_grace=30 probe_every=5 probe_timeout=5 failed_probes_limit=3
 readonly stop_grace=5 port_wait=5 quick_exit=10 quick_exit_wait=5 backoff_limit=8
+pf_args=(port-forward -n "${namespace}" "svc/${vcluster_name}" "${local_port}:443")
 
 now=0           # waits of 1 s so far
 pf_pid=""
@@ -65,6 +66,30 @@ pf_running() {
     [[ "${state}" != Z* ]]
 }
 
+# Print the arguments of process $1, joined by spaces.
+command_line() {
+    local line
+    if [ -r /proc/self/cmdline ]; then
+        line=$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline") || return 1
+    else
+        line=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 1
+    fi
+    printf '%s\n' "${line% }"
+}
+
+# Succeed when pf_pid runs with the arguments that start_pf gives kubectl: a
+# stale pid file can name a pid that another process has now. The program
+# name is not checked, because a kubectl wrapper can exec another binary.
+# pf_running does not check this, because a new port-forward shows this
+# script's command line until its exec and none during it.
+pf_is_ours() {
+    local line
+    line=$(command_line "${pf_pid}") || return 1
+    [[ "${line}" == *" ${pf_args[*]}" ]] && return 0
+    say "pid ${pf_pid} is not a kubectl port-forward to the vCluster; leaving it alone"
+    return 1
+}
+
 # Succeed when nothing listens on the local port: curl exits with 7 when the
 # connection is refused.
 port_free() {
@@ -85,12 +110,13 @@ printed_forwarding() {
 
 stop_pf() {
     local waited
-    pf_running || return 0
+    pf_running && pf_is_ours || return 0
     kill -TERM "${pf_pid}" 2>/dev/null
     for (( waited = 0; waited < stop_grace; waited++ )); do
         tick
         pf_running || return 0
     done
+    pf_is_ours || return 0
     say "port-forward pid ${pf_pid} still runs ${stop_grace}s after SIGTERM; sending SIGKILL"
     kill -KILL "${pf_pid}" 2>/dev/null
     for (( waited = 0; waited < stop_grace; waited++ )); do
@@ -112,7 +138,7 @@ start_pf() {
     done
     printf '\n[%s] Watchdog starting vCluster API port-forward\n' "$(date -u +%FT%TZ)" >> "${log_file}"
     log_offset=$(wc -c < "${log_file}")
-    kubectl port-forward -n "${namespace}" "svc/${vcluster_name}" "${local_port}:443" >> "${log_file}" 2>&1 &
+    kubectl "${pf_args[@]}" >> "${log_file}" 2>&1 &
     pf_pid=$!
     echo "${pf_pid}" > "${pid_file}"
     pf_started=${now}
@@ -131,7 +157,7 @@ replace_pf() {
 
 pf_pid=$(head -c 32 "${pid_file}" 2>/dev/null) || pf_pid=""
 [[ "${pf_pid}" =~ ^[1-9][0-9]*$ ]] || pf_pid=""
-if pf_running; then
+if pf_running && pf_is_ours; then
     say "watching running port-forward pid ${pf_pid}"
     listening=true
     pf_started=$(( now - quick_exit ))
@@ -139,7 +165,6 @@ else
     start_pf
 fi
 
-# Wait $1 s, one tick at a time.
 wait_ticks() {
     local waited
     for (( waited = 0; waited < $1; waited++ )); do
@@ -161,7 +186,6 @@ while true; do
             if (( quick_exits == 1 )); then
                 say "port-forward pid ${pf_pid} exited ${ran}s after it started; starting a new one"
             else
-                # 1, 2, 4, then 8 s.
                 backoff=1
                 for (( i = 2; i < quick_exits && backoff < backoff_limit; i++ )); do
                     backoff=$(( backoff * 2 ))

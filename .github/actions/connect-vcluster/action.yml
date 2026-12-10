@@ -56,10 +56,24 @@ runs:
           curl -fsk --connect-timeout 1 --max-time 2 https://127.0.0.1:8443/healthz >/dev/null
         }
 
+        # Print the arguments of process $1, joined by spaces.
+        command_line() {
+          local line
+          if [ -r /proc/self/cmdline ]; then
+            line=$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline") || return 1
+          else
+            line=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 1
+          fi
+          printf '%s\n' "${line% }"
+        }
+
+        # A stale pid file can name a pid that another process has now, so
+        # check that the process is the watchdog for this vCluster.
         watchdog_running() {
           local pid
           pid="$(head -c 32 "${WATCHDOG_PID_FILE}" 2>/dev/null)" || return 1
-          [[ "${pid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${pid}" 2>/dev/null
+          [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+          [[ "$(command_line "${pid}")" == "bash "*"/vcluster_port_forward_watchdog.sh ${PF_PID_FILE} ${PF_LOG} ${NAMESPACE} ${VCLUSTER_NAME}" ]]
         }
 
         # The watchdog starts the port-forward and replaces it when it exits or
