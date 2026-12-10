@@ -278,6 +278,7 @@ FAILING_ENDPOINT = "gil_fail_test.backend.generate"
 FAILING_CLIENT_SCRIPT = textwrap.dedent(
     """
     import asyncio, http.client, json, sys, threading, time
+    from dynamo.llm.exceptions import InvalidArgument
     from dynamo.runtime import DistributedRuntime
 
     endpoint, port, streams, probe_timeout = (
@@ -303,7 +304,7 @@ FAILING_CLIENT_SCRIPT = textwrap.dedent(
         try:
             async for _ in await client.generate({"token_ids": [1, 2, 3]}):
                 pass
-        except Exception as e:
+        except InvalidArgument as e:
             return [type(e).__name__, str(e)]
         return None
 
@@ -326,24 +327,34 @@ FAILING_CLIENT_SCRIPT = textwrap.dedent(
     """
 )
 
-_hold_once = threading.Lock()
-_hold_window: list[float] = []
+
+class RenderHold:
+    """One test case's GIL hold: taken once, with its start and end times."""
+
+    def __init__(self) -> None:
+        self.once = threading.Lock()
+        self.window: list[float] = []
 
 
 class SlowToRenderError(InvalidArgument):
-    """Holds the GIL for HOLD_S the first time it is rendered off the event loop thread.
+    """Holds the GIL for HOLD_S the first time any error sharing its hold is rendered
+    off the event loop thread.
 
     Rendering is what classifying the exception does, so the hold happens while the
     other failing streams wait to be classified.
     """
 
+    def __init__(self, message: str, hold: RenderHold) -> None:
+        super().__init__(message)
+        self.hold = hold
+
     def __str__(self) -> str:
         if threading.current_thread() is not threading.main_thread() and (
-            _hold_once.acquire(blocking=False)
+            self.hold.once.acquire(blocking=False)
         ):
-            _hold_window.append(time.time())
+            self.hold.window.append(time.time())
             _hold_gil(HOLD_S)
-            _hold_window.append(time.time())
+            self.hold.window.append(time.time())
         return super().__str__()
 
 
@@ -356,6 +367,7 @@ class FailingEngine(LLMEngine):
     def __init__(self) -> None:
         self.arrived = 0
         self.all_arrived = asyncio.Event()
+        self.hold = RenderHold()
 
     @classmethod
     async def from_args(cls, argv=None):
@@ -369,7 +381,7 @@ class FailingEngine(LLMEngine):
         if self.arrived == FAILING_STREAMS:
             self.all_arrived.set()
         await self.all_arrived.wait()
-        raise SlowToRenderError("engine rejected the request")
+        raise SlowToRenderError("engine rejected the request", self.hold)
 
     async def generate(self, request, context):
         await self.fail()
@@ -437,9 +449,9 @@ async def test_failing_streams_do_not_stall_runtime_workers(
             report = json.loads(line)
 
             assert (
-                len(_hold_window) == 2
+                len(engine.hold.window) == 2
             ), "no exception was rendered off the event loop"
-            hold_start, hold_end = _hold_window
+            hold_start, hold_end = engine.hold.window
             during = [p for p in report["probes"] if hold_start <= p[0] <= hold_end]
             assert during, "no probe ran while the GIL was held"
             failed = [p for p in during if p[1] is not None]
@@ -448,7 +460,6 @@ async def test_failing_streams_do_not_stall_runtime_workers(
                 f"/live stalled while the GIL was held: {len(failed)}/{len(during)} "
                 f"probes failed, slowest {slowest:.2f}s, first failure {failed[:1]}"
             )
-            # Each stream still ends with the engine's error class and public message.
             assert (
                 report["ends"]
                 == [["InvalidArgument", "engine rejected the request"]]

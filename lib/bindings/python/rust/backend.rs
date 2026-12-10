@@ -1116,6 +1116,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1123,10 +1124,12 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("engine_control offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        let py_result = py_future.await.map_err(py_err_to_dynamo)?;
+        let py_result = match py_future.await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
 
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
@@ -1136,6 +1139,7 @@ impl PyEngineCore {
                     ))
                 })
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1144,7 +1148,6 @@ impl PyEngineCore {
                 .message(format!("engine_control response offload error: {e}"))
                 .build()
         })?
-        .map_err(py_err_to_dynamo)
     }
 
     async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
@@ -1193,6 +1196,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1200,10 +1204,12 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("engine_update offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        let py_result = py_future.await.map_err(py_err_to_dynamo)?;
+        let py_result = match py_future.await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
 
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
@@ -1213,6 +1219,7 @@ impl PyEngineCore {
                     ))
                 })
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1221,7 +1228,6 @@ impl PyEngineCore {
                 .message(format!("engine_update response offload error: {e}"))
                 .build()
         })?
-        .map_err(py_err_to_dynamo)
     }
 
     async fn on_endpoint_ready(
@@ -1737,9 +1743,9 @@ fn forward_python_stream(
 }
 
 /// [`py_err_to_dynamo`] on a blocking thread, for errors that end a request
-/// stream: classifying (and logging) the exception reads it under the GIL,
-/// which must not park a Tokio runtime worker. `log`, if set, is logged with
-/// the exception at error level.
+/// stream or an engine control or update call: classifying (and logging) the
+/// exception reads it under the GIL, which must not park a Tokio runtime
+/// worker. `log`, if set, is logged with the exception at error level.
 async fn py_err_to_dynamo_off_runtime(err: PyErr, log: Option<&'static str>) -> DynamoError {
     // Keep the request's span on the log from the blocking thread.
     let span = tracing::Span::current();
