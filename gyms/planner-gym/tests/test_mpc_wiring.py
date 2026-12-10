@@ -547,10 +547,14 @@ def test_build_sim_factory_mpc_builds_fresh_capacity_models(
     )
     config_before = copy.deepcopy(mpc.config)
     created = _install_fake_mpc_module(monkeypatch)
+    # The pools have their own engines: prefill takes 8,192 tokens in a pass.
     capabilities = SimpleNamespace(
+        prefill=SimpleNamespace(
+            max_kv_tokens=4096, max_num_seqs=64, max_num_batched_tokens=8192
+        ),
         decode=SimpleNamespace(
             max_kv_tokens=4096, max_num_seqs=64, max_num_batched_tokens=2048
-        )
+        ),
     )
 
     targets = ((1, 1), (2, 1))
@@ -568,6 +572,7 @@ def test_build_sim_factory_mpc_builds_fresh_capacity_models(
         "max_kv_tokens": 4096,
         "max_num_seqs": 64,
         "max_batched_tokens": 2048,
+        "prefill_max_batched_tokens": 8192,
     }
     assert first.kwargs["capacity_model"] is created["ais"][0]
     assert first.kwargs["feasible_targets"] == targets
@@ -633,6 +638,8 @@ def test_roofline_models_every_attention_dp_rank_of_the_engines(
         "max_kv_tokens": 4096,
         "max_num_seqs": 64,
         "max_batched_tokens": 2048,
+        # An aggregated worker has one engine and one token budget.
+        "prefill_max_batched_tokens": None,
         "prefill_parallelism": 4,
         "decode_parallelism": 4,
     }

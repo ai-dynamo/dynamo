@@ -132,7 +132,8 @@ class _ArrivalForecaster:
         elif self._level is not None and self.early_sigma:
             # A change too large to be noise is taken at once, before the bin
             # is full: arrivals so far are far outside what the level explains
-            # and differ from it by the given factor.
+            # and differ from it by the given factor. The level starts again
+            # from them.
             expected = self._level * self._acc_time
             rate = self._acc_count / self._acc_time
             if abs(self._acc_count - expected) > max(
@@ -142,15 +143,15 @@ class _ArrivalForecaster:
                 <= rate
                 <= self._level * self.early_factor
             ):
-                self._close_bin()
+                self._close_bin(change=True)
 
-    def _close_bin(self) -> None:
+    def _close_bin(self, change: bool = False) -> None:
         rate = self._acc_count / self._acc_time
         if self._level is None:
             self._level = rate
         else:
             expected = self._level * self._acc_time
-            if abs(self._acc_count - expected) > max(
+            if change or abs(self._acc_count - expected) > max(
                 self.snap_sigma * math.sqrt(max(expected, 1.0)), 5.0
             ):
                 self._level = rate  # change point: a real step, not noise
@@ -219,10 +220,15 @@ class CapacityModel(abc.ABC):
         prefill_parallelism: int = 1,
         decode_parallelism: int = 1,
         max_batched_tokens: int | None = None,
+        prefill_max_batched_tokens: int | None = None,
     ) -> None:
         if prefill_parallelism < 1 or decode_parallelism < 1:
             raise ValueError("attention-DP parallelism must be positive")
         self._max_batched_tokens = max_batched_tokens
+        # A prefill pool has its own engine; an aggregated worker has one.
+        self._prefill_max_batched_tokens = (
+            prefill_max_batched_tokens or max_batched_tokens
+        )
         self._group_pass_cache: dict[tuple, tuple[float, float]] = {}
         self.prefill_parallelism = prefill_parallelism
         self.decode_parallelism = decode_parallelism
@@ -382,7 +388,7 @@ class CapacityModel(abc.ABC):
         kv_hit = min(max(kv_hit or 0.0, 0.0), 0.99)
         ranks = self.prefill_parallelism
         uncached = max(1.0, isl * (1.0 - kv_hit))
-        budget = float(self._max_batched_tokens or 8.0 * uncached)
+        budget = float(self._prefill_max_batched_tokens or 8.0 * uncached)
         longest = self.prefill_ms(budget)
         rate = max(0.0, load_per_worker)
         length = self.prefill_ms(min(budget, uncached))
@@ -531,6 +537,7 @@ class AISCapacityModel(CapacityModel):
         max_num_seqs: int | None = None,
         decode_config: Mapping[str, Any] | None = None,
         max_batched_tokens: int | None = None,
+        prefill_max_batched_tokens: int | None = None,
     ) -> None:
         if not config:
             raise ValueError(
@@ -546,6 +553,7 @@ class AISCapacityModel(CapacityModel):
             prefill_parallelism=int(self._config.get("attention_dp", 1)),
             decode_parallelism=int(self._decode_config.get("attention_dp", 1)),
             max_batched_tokens=max_batched_tokens,
+            prefill_max_batched_tokens=prefill_max_batched_tokens,
         )
         self.fallbacks = 0  # AIS points the roofline model had to cover
         self._session = None
@@ -976,13 +984,13 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         record holds whatever the fleet was doing, and however long ago the
         requests arrived.
         """
+        self._learned_requests += interval.terminal
         pairs = sample["completion_feedback"]["latency_samples"]
         if not pairs:
             return
         at = sample["sampled_at_ms"] / 1000
         count = len(pairs)
         completed = interval.completed
-        self._learned_requests += interval.terminal
         mean_ttft = sum(ttft for ttft, _ in pairs) / count
         within = sum(ttft <= self._slo_ttft for ttft, _ in pairs) / count
         # A request that ended without completing held no objective.
@@ -1446,6 +1454,8 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         consecutive_worse = 0
 
         for n_replicas in self._warm_start_candidates():
+            if n_replicas > expected and not self._scale_up:
+                continue
             if n_replicas < expected and not (
                 can_downsize and smaller_is_better(n_replicas)
             ):

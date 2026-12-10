@@ -61,7 +61,7 @@ were selected per trace, on that trace (in-sample); see
 | Planner | What it is |
 | --- | --- |
 | Dynamo-planner † | The Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs its own planner configuration for each trace ([details](leaderboards/60traces/per-case-planner-config/README.md)) |
-| Dynamo-MPC ‡ | A model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second. It runs its own settings for each trace ([details](docs/mpc.md)) |
+| Dynamo-MPC ‡ | A model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and scores them by requests within the latency objectives per GPU-second. It runs its own settings for each trace, which can hold the fleet to a latency target or switch scaling up, down or both off ([details](docs/mpc.md)) |
 | Dynamo-Agent § | Uses the open decision model KnowLine-31B to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options ([details](docs/dynamo-agent.md)) |
 | Static | Keeps the original fleet for the whole trace; the baseline |
 | KEDA ¶ | Port of the KEDA/HPA scaling policy. It runs settings selected for each trace ([details](leaderboards/60traces/per-case-planner-config/README.md)) |

@@ -1205,6 +1205,15 @@ def test_scale_up_switch_ignores_a_backlog():
     assert _decisions(held, ticks=4, fleet=1, **BACKLOG) == [1] * 4
 
 
+def test_scale_up_switch_holds_whatever_the_efficiency_weight():
+    """A larger fleet is not searched: no weight makes its price small enough."""
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    held = _mpc(
+        model, free_changes=False, cold_start_s=0, scale_up=False, rho_scale=1e-12
+    )
+    assert _decisions(held, ticks=4, fleet=1, **BACKLOG) == [1] * 4
+
+
 @pytest.mark.parametrize("shape", [QUIET, BACKLOG], ids=["quiet", "backlog"])
 @pytest.mark.parametrize("target_margin", [None, 1.0], ids=["objective", "target"])
 def test_both_switches_hold_the_starting_fleet(shape, target_margin):
@@ -1326,6 +1335,47 @@ def test_burst_sigma_takes_a_large_change_before_the_bin_is_full():
     assert fast.level == pytest.approx(20.0)
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), burst_sigma=4)
     assert mpc._forecaster.early_sigma == 4
+
+
+def test_a_change_taken_early_resets_the_level():
+    """Ten arrivals where twenty were due pass one sigma but not the bin's 2.5."""
+    forecaster = _ArrivalForecaster(bin_s=15.0)
+    forecaster.early_sigma = 1.0
+    _feed(forecaster, [4.0] * 12)
+    forecaster.update(10.0, 5.0)
+    assert forecaster.level == pytest.approx(2.0)
+
+
+def test_prefill_pass_uses_the_prefill_pools_token_budget():
+    """A 4,096-token prompt fits one pass of a prefill engine that takes 8,192."""
+    shared = _LinearCapacityModel(max_batched_tokens=2048)
+    own = _LinearCapacityModel(max_batched_tokens=2048, prefill_max_batched_tokens=8192)
+    assert shared.prefill_pass(0.0, 4096)[0] == pytest.approx(shared.prefill_ms(2048))
+    assert own.prefill_pass(0.0, 4096)[0] == pytest.approx(own.prefill_ms(4096))
+
+
+def test_warm_up_counts_outcomes_without_a_latency_sample():
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
+    slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
+    for at, done in ((0, 0), (5, 8)):
+        mpc.on_telemetry(
+            sample(
+                at,
+                p=0,
+                d=1,
+                slo=slo,
+                pairs=(),
+                terminal=done,
+                completed=done,
+                good=done,
+                gpu_seconds=at,
+            )
+        )
+    tick, tick_input = _tick(
+        5.0, rps=1.0, isl=500, osl=40, queue=0, ready=1, expected=1
+    )
+    asyncio.run(mpc.tick(tick, tick_input))
+    assert mpc._learned_requests == 8
 
 
 def test_requests_in_flight_carry_into_the_first_plan_steps():

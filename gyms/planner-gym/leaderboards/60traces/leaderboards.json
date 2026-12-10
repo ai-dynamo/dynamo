@@ -4305,7 +4305,7 @@
   "resource_policy": {
     "gpu_budget_extra_workers": 3
   },
-  "generated_at": "2026-12-10T05:06:23.467745+00:00",
+  "generated_at": "2026-12-10T06:15:37.571043+00:00",
   "counts": {
     "completed": 360
   },
@@ -4338,7 +4338,7 @@
   ],
   "planner_notes": {
     "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). KEDA, Reactive and Dynamo-MPC run settings selected the same way. Dynamo-Agent runs one configuration for all traces, and Static keeps the original fleet.",
-    "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
+    "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and scores them by requests within the latency objectives per GPU-second. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample). They can hold the fleet to a latency target or switch scaling up, down or both off.",
     "knowline31b": "Dynamo-Agent uses the open decision model KnowLine-31B (PelaAI/KnowLine-31B-Gen1) to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options.",
     "keda": "KEDA is a port of the KEDA/HPA scaling policy. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample).",
     "reactive": "Reactive is a threshold scaling policy: it adds or removes workers when the queue depth or the KV-cache utilization crosses a threshold. It runs settings selected per trace by its goodput per GPU on that same trace (in-sample)."
