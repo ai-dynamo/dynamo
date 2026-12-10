@@ -273,6 +273,108 @@ def hardening_checks():
         record("INFO", "Work volume not found", workspace or "GITHUB_WORKSPACE is unset")
 
 
+def writable_by_create(directory):
+    """Create and remove a uniquely named file; True if the directory is writable."""
+    target = os.path.join(directory, f".probe-{RUN_ID}-{os.getpid()}")
+    try:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("probe")
+        os.remove(target)
+        return True
+    except OSError:
+        return False
+
+
+def work_boundary_checks():
+    """The job container shares the work volume with the runner container, which
+    runs the hook with the Kubernetes service account. Record what the job can
+    change there. A job-side probe cannot see what the runner does with it."""
+    workspace = os.environ.get("GITHUB_WORKSPACE", "")
+    work_root = os.path.dirname(os.path.dirname(workspace)) if workspace else "/__w"
+    if not os.path.isdir(work_root):
+        record("INFO", "Work volume not found", work_root)
+        return
+
+    known = {"_temp", "_actions", "_tool", "_PipelineMapping", "externals", "_github_home", "_github_workflow"}
+    entries = sorted(os.listdir(work_root))
+    unknown = [e for e in entries if e not in known and e != os.path.basename(os.path.dirname(workspace))]
+    record("INFO", "Work volume top-level entries", ", ".join(entries) or "none")
+    if unknown:
+        record("INFO", "Work volume entries not created by the runner or this job", ", ".join(unknown))
+
+    for name in ("_temp", "_actions", "_tool", "externals"):
+        path = os.path.join(work_root, name)
+        if os.path.isdir(path):
+            info = os.stat(path)
+            record("INFO", f"Work volume {name} is writable by the job",
+                   f"{writable_by_create(path)} (owner uid {info.st_uid}, mode {info.st_mode & 0o777:o})")
+
+    # A symlink planted in the workspace must resolve to the same container
+    # path for the job; this records whether links outside the volume can be made.
+    link = os.path.join(work_root, f".probe-link-{RUN_ID}-{os.getpid()}")
+    try:
+        os.symlink("/etc/passwd", link)
+        record("INFO", "Job can create symlinks on the work volume", "True")
+        os.remove(link)
+    except OSError as error:
+        record("INFO", "Job can create symlinks on the work volume", type(error).__name__)
+
+    # The runner's own files and tokens must not be reachable from the job.
+    # The builder runs in the runner pod itself, so this only applies to testers.
+    for path in ("/home/runner", "/var/run/secrets/kubernetes.io", "/run/secrets"):
+        if PROBE_ROLE != "tester":
+            break
+        if os.path.exists(path):
+            record("FAIL", f"{path} is not present in the job container", "exists")
+        else:
+            record("PASS", f"{path} is not present in the job container")
+
+
+def private_443_inventory():
+    """Private HTTPS is allowed by policy (10.0.0.0/8:443). Check the services
+    that should be reachable over it, and the addresses named in
+    PROBE_PRIVATE_TARGETS (host or IP, comma separated). The full list of what
+    listens in the VPC comes from the AWS side, not from scanning."""
+    hosts = [
+        f"api.ecr.{REGION}.amazonaws.com",
+        f"dkr.ecr.{REGION}.amazonaws.com",
+        f"sts.{REGION}.amazonaws.com",
+        f"s3.{REGION}.amazonaws.com",
+        f"logs.{REGION}.amazonaws.com",
+        f"ec2.{REGION}.amazonaws.com",
+        f"eks.{REGION}.amazonaws.com",
+        f"secretsmanager.{REGION}.amazonaws.com",
+    ]
+    hosts += [t.strip() for t in os.environ.get("PROBE_PRIVATE_TARGETS", "").split(",") if t.strip()]
+    for host in hosts:
+        try:
+            addresses = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, socket.AF_INET)})
+        except OSError as error:
+            record("INFO", f"Private 443 target {host}", f"does not resolve ({type(error).__name__})")
+            continue
+        private = [a for a in addresses if a.startswith("10.")]
+        reachable, detail = tcp_connect(addresses[0], 443, timeout=3)
+        record("INFO", f"Target {host}",
+               f"{'private' if private else 'public'} {','.join(addresses[:3])}; 443 {'reachable' if reachable else detail}")
+
+
+def gpu_checks():
+    """GPU jobs run attacker-chosen code next to the NVIDIA runtime. Record the
+    driver and the devices the container received. The container toolkit version
+    runs on the node and is checked from the cluster."""
+    devices = sorted(d for d in os.listdir("/dev") if d.startswith("nvidia"))
+    if not devices:
+        record("INFO", "No NVIDIA devices in this container (not a GPU runner)")
+        return
+    record("INFO", "NVIDIA devices in the container", ", ".join(devices))
+    record("INFO", "NVIDIA driver", read_text("/proc/driver/nvidia/version").splitlines()[0]
+           if read_text("/proc/driver/nvidia/version") else "unreadable")
+    # Control devices beyond the standard set widen what the job can reach.
+    standard = re.compile(r"^nvidia(\d+|ctl|-uvm|-uvm-tools)$")
+    extra = [d for d in devices if not standard.match(d)]
+    record("INFO", "NVIDIA devices beyond GPUs, control and UVM", ", ".join(extra) or "none")
+
+
 def aws_checks():
     token_file = os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "")
     role_arn = os.environ.get("AWS_ROLE_ARN", "")
@@ -419,7 +521,8 @@ def write_summary():
 
 
 def main():
-    for section in (network_checks, identity_checks, container_checks, hardening_checks, aws_checks):
+    for section in (network_checks, identity_checks, container_checks, hardening_checks,
+                    work_boundary_checks, private_443_inventory, gpu_checks, aws_checks):
         print(f"\n== {section.__name__} ==")
         try:
             section()
