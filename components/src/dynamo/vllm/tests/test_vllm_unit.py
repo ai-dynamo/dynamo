@@ -465,6 +465,7 @@ _PD_LMCACHE_NIXL = {
 def test_uses_nixl_connector_direct_and_nested():
     """Test _uses_nixl_connector for direct, nested-in-PdConnector, and absent cases."""
     assert _uses_nixl_connector(_make_engine_cfg("NixlConnector")) is True
+    assert _uses_nixl_connector(_make_engine_cfg("NeuronNixlConnector")) is True
     assert (
         _uses_nixl_connector(_make_engine_cfg("PdConnector", _PD_LMCACHE_NIXL)) is True
     )
@@ -479,6 +480,7 @@ def test_uses_nixl_connector_direct_and_nested():
     [
         (("NixlConnector", "OffloadingConnector"), True),
         (("OffloadingConnector", "NixlConnector"), True),
+        (("NeuronNixlConnector", "OffloadingConnector"), True),
         (("OffloadingConnector",), False),
     ],
 )

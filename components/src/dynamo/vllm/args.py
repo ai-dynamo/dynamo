@@ -38,7 +38,10 @@ from dynamo.vllm.backend_args import (
 )
 from dynamo.vllm.benchmark_points import RANDOM_KDA_WORKER
 from dynamo.vllm.constants import DisaggregationMode
-from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
+from dynamo.vllm.kv_connector_protocols import (
+    MULTI_CONNECTOR_WRAPPERS,
+    NIXL_CONNECTOR_NAMES,
+)
 
 from . import envs
 
@@ -756,22 +759,25 @@ def _set_state_agent_topic(
 
 
 def _uses_nixl_connector(engine_config: AsyncEngineArgs) -> bool:
-    """Check if the user-provided --kv-transfer-config uses NixlConnector.
+    """Check if the user-provided --kv-transfer-config uses a NIXL connector.
 
-    Handles both direct usage (kv_connector="NixlConnector") and nested usage
-    inside MultiConnector or PdConnector (kv_connector_extra_config.connectors contains
-    "NixlConnector").
+    Handles both direct usage (kv_connector is one of NIXL_CONNECTOR_NAMES) and
+    nested usage inside MultiConnector or PdConnector
+    (kv_connector_extra_config.connectors contains one).
     """
     kv_cfg = getattr(engine_config, "kv_transfer_config", None)
     if kv_cfg is None:
         return False
-    if kv_cfg.kv_connector == "NixlConnector":
+    if kv_cfg.kv_connector in NIXL_CONNECTOR_NAMES:
         return True
     # Each entry is a dict like {"kv_connector": "NixlConnector", ...}.
     if kv_cfg.kv_connector in MULTI_CONNECTOR_WRAPPERS:
         extra = kv_cfg.kv_connector_extra_config or {}
         for entry in extra.get("connectors", []):
-            if isinstance(entry, dict) and entry.get("kv_connector") == "NixlConnector":
+            if (
+                isinstance(entry, dict)
+                and entry.get("kv_connector") in NIXL_CONNECTOR_NAMES
+            ):
                 return True
     return False
 
