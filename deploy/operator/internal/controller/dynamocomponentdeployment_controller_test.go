@@ -178,7 +178,10 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
 	tests := []struct {
 		name             string
+		dcdName          string
 		multinode        bool
+		legacyWorkload   bool // the LWS uses the legacy name, which is not selected while unready
+		renderable       bool // no checkpointRef, so rendering succeeds and only the create fails
 		replicas         int32
 		workloadOwner    string // "dcd", "other", or "" for no existing workload
 		workloadReplicas int32
@@ -192,19 +195,27 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		{name: "Deployment below a DCD that wants replicas is not scaled up", replicas: 1, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 0},
 		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
 		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
+		{name: "unready legacy LeaderWorkerSet of a DCD scaled to zero is scaled down", dcdName: strings.Repeat("a", 49), multinode: true, legacyWorkload: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
+		{name: "failed create of a rendered Deployment stays an error", renderable: true, replicas: 0, wantErr: "injected create failure"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Create a DCD whose checkpointRef names a PodSnapshot that no longer exists")
 			ctx := context.Background()
-			dcd := multinodeLWSTestDCD(t, "worker")
+			dcdName := "worker"
+			if tt.dcdName != "" {
+				dcdName = tt.dcdName
+			}
+			dcd := multinodeLWSTestDCD(t, dcdName)
 			if !tt.multinode {
 				dcd.Spec.Multinode = nil
 			}
 			dcd.Generation = 2
 			dcd.Spec.Replicas = new(tt.replicas)
-			dcd.Spec.Experimental = &v1beta1.ExperimentalSpec{
-				Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, CheckpointRef: new("missing-snapshot")},
+			if !tt.renderable {
+				dcd.Spec.Experimental = &v1beta1.ExperimentalSpec{
+					Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, CheckpointRef: new("missing-snapshot")},
+				}
 			}
 			if dcd.Spec.PodTemplate.Annotations == nil {
 				dcd.Spec.PodTemplate.Annotations = map[string]string{}
@@ -214,8 +225,12 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			t.Log("Create the workload still running the old spec")
 			var workload client.Object
 			if tt.multinode {
+				lwsName := leaderworkerset.Name(dcd.Name)
+				if tt.legacyWorkload {
+					lwsName = legacyLeaderWorkerSetName(dcd.Name)
+				}
 				workload = &leaderworkersetv1.LeaderWorkerSet{
-					Name: leaderworkerset.Name(dcd.Name), Namespace: "default",
+					Name: lwsName, Namespace: "default",
 					Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(tt.workloadReplicas)},
 					Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: tt.workloadReplicas},
 				}
@@ -242,10 +257,19 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
 				WithObjects(objects...).
 				WithStatusSubresource(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, ok := obj.(*appsv1.Deployment); ok && tt.renderable {
+							return errors.New("injected create failure")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				}).
 				Build()
+			recorder := events.NewFakeRecorder(100)
 			reconciler := &DynamoComponentDeploymentReconciler{
 				Client:        kubeClient,
-				Recorder:      events.NewFakeRecorder(100),
+				Recorder:      recorder,
 				Config:        &configv1alpha1.OperatorConfiguration{},
 				RuntimeConfig: &controller_common.RuntimeConfig{Gate: features.Gates{Checkpoint: true, LWS: true}},
 				DockerSecretRetriever: &mockDockerSecretRetriever{
@@ -280,12 +304,25 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
 			require.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
 			require.NotNil(t, stored.Status.Component)
-			require.Equal(t, tt.workloadReplicas, stored.Status.Component.Replicas, "replica status comes from the live workload")
+			wantStatusReplicas := tt.workloadReplicas
+			if tt.legacyWorkload {
+				wantStatusReplicas = 0 // status reports the selected LWS name, which does not exist
+			}
+			require.Equal(t, wantStatusReplicas, stored.Status.Component.Replicas, "replica status comes from the live selected workload")
 			available := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
 			require.NotNil(t, available)
 			require.Equal(t, metav1.ConditionFalse, available.Status)
 			require.Equal(t, dcdReasonScaledDownWithoutRender, available.Reason)
 			require.Contains(t, available.Message, "missing-snapshot")
+
+			t.Log("Check the reconcile reports a change only when it patched the workload")
+			noChanges := false
+			for len(recorder.Events) > 0 {
+				if strings.Contains(<-recorder.Events, "No changes to dynamo deployment") {
+					noChanges = true
+				}
+			}
+			require.Equal(t, tt.workloadReplicas == tt.wantReplicas, noChanges)
 		})
 	}
 }
