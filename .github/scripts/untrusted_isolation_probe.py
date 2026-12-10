@@ -447,6 +447,10 @@ def aws_checks():
                   lambda: ecr.describe_images(repositoryName=TRUSTED_REPO, maxResults=1))
     expect_denied("Denied: start a layer upload to the trusted repository",
                   lambda: ecr.initiate_layer_upload(repositoryName=TRUSTED_REPO))
+    # Trusted jobs pull base images through these caches, so an untrusted role
+    # must not be able to overwrite what they hold.
+    expect_denied("Denied: start a layer upload to a pull-through cache repository",
+                  lambda: ecr.initiate_layer_upload(repositoryName="dockerhub/library/python"))
 
     key = f"probe/untrusted-isolation-probe-{RUN_ID}"
     expect_denied("Denied: read the trusted sccache bucket",
