@@ -195,9 +195,23 @@ func (r *dgdSSHKeysReconciler) ensureDGDSecret(ctx context.Context, dgd *nvidiac
 		return err
 	}
 
+	// The Secret informer can observe deletion before the DGD informer observes the marker.
+	// Confirm the live record before generating a key so stale metadata cannot replace a recorded key.
+	recorded := dgd.Annotations[mpiSSHKeyCreatedAnnotation] == string(dgd.UID)
+	if !recorded {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+			return err
+		}
+		if current.UID != dgd.UID {
+			return fmt.Errorf("DGD identity changed while provisioning MPI SSH key")
+		}
+		recorded = current.Annotations[mpiSSHKeyCreatedAnnotation] == string(dgd.UID)
+	}
+
 	// A durable marker can reach the cache before its Secret. Confirm loss before requiring recreation;
 	// the owned Secret watch drives later cache convergence without regenerating a marked key.
-	if dgd.Annotations[mpiSSHKeyCreatedAnnotation] == string(dgd.UID) {
+	if recorded {
 		if err := r.apiReader.Get(ctx, key, existing); err != nil {
 			if apierrors.IsNotFound(err) {
 				return fmt.Errorf("MPI SSH key %s is missing; recreate the DGD to provision a new key", key)

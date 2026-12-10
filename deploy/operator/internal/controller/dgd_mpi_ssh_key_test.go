@@ -401,8 +401,11 @@ func TestDGDMPISSHSecretLegacyMixedGroveBackends(t *testing.T) {
 }
 
 func TestDGDReconcileConfirmsMPISSHKeyLoss(t *testing.T) {
-	for _, missing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("missing_%t", missing), func(t *testing.T) {
+	for _, tc := range []struct {
+		missing     bool
+		staleMarker bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("missing_%t_stale_marker_%t", tc.missing, tc.staleMarker), func(t *testing.T) {
 			t.Log("Provision the key and persist the marker through the outer controller")
 			dgd := newMPISSHTestDGD("team-a", "graph", "uid-a", mpiSSHTestOriginVersion)
 			reconciler := newMPISSHTestReconciler(t, dgd)
@@ -416,7 +419,7 @@ func TestDGDReconcileConfirmsMPISSHKeyLoss(t *testing.T) {
 			key := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.MPISSHSecretName(dgd.UID)}
 			identity := &corev1.Secret{}
 			require.NoError(t, apiClient.Get(t.Context(), key, identity))
-			if missing {
+			if tc.missing {
 				require.NoError(t, apiClient.Delete(t.Context(), identity))
 			}
 
@@ -427,11 +430,17 @@ func TestDGDReconcileConfirmsMPISSHKeyLoss(t *testing.T) {
 					if _, ok := obj.(*corev1.Secret); ok && objectKey == key {
 						return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
 					}
-					return kubeClient.Get(ctx, objectKey, obj, opts...)
+					if err := kubeClient.Get(ctx, objectKey, obj, opts...); err != nil {
+						return err
+					}
+					if graph, ok := obj.(*v1beta1.DynamoGraphDeployment); ok && tc.staleMarker {
+						delete(graph.Annotations, mpiSSHKeyCreatedAnnotation)
+					}
+					return nil
 				},
 			})
 			_, err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dgd)})
-			if missing {
+			if tc.missing {
 				require.ErrorContains(t, err, "recreate the DGD")
 				require.True(t, apierrors.IsNotFound(apiClient.Get(t.Context(), key, &corev1.Secret{})))
 			} else {
