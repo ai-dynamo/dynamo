@@ -209,7 +209,10 @@ def start_services(
             "--reasoning-parser",
             "qwen3",
         ],
-        extra_env={"DYN_VLLM_STREAM_INTERVAL": "20"},
+        extra_env={
+            "DYN_VLLM_STREAM_INTERVAL": "20",
+            "DYN_HTTP_OVERLOAD_STATUS_CODE": "529",
+        },
         terminate_all_matching_process_names=False,
     ):
         logger.info("Frontend started on port %s", frontend_port)
@@ -490,17 +493,12 @@ def test_vllm_chat_processor_rejects_prompt_over_token_budget(
 def test_vllm_chat_processor_keeps_worker_error_raised_at_handler_entry(
     start_services: tuple[int, Path],
 ) -> None:
-    """A worker handler that raises before returning its generator gets the
-    status of its error class, not 503: 400 for invalid input, then the
-    overload status (529 by default). Invalid input goes first because an
-    overload stops routing to the only worker for a second."""
+    """Invalid input goes first because an overload stops routing to the
+    only worker for a second."""
     frontend_port, _ = start_services
 
-    for marker, expected_status in [
-        (ENTRY_INVALID_MARKER, 400),
-        (ENTRY_OVERLOAD_MARKER, 529),
-    ]:
-        response = requests.post(
+    def post(marker: str) -> requests.Response:
+        return requests.post(
             f"http://localhost:{frontend_port}/v1/chat/completions",
             json={
                 "model": TEST_MODEL,
@@ -509,7 +507,14 @@ def test_vllm_chat_processor_keeps_worker_error_raised_at_handler_entry(
             },
             timeout=60,
         )
-        assert response.status_code == expected_status, (marker, response.text)
+
+    invalid = post(ENTRY_INVALID_MARKER)
+    assert invalid.status_code == 400, invalid.text
+    assert "rejected at handler entry" in invalid.text
+
+    overloaded = post(ENTRY_OVERLOAD_MARKER)
+    assert overloaded.status_code == 529, overloaded.text
+    assert "overloaded at handler entry" not in overloaded.text
 
 
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
