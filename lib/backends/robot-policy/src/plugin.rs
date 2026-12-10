@@ -6,9 +6,7 @@
 
 use std::sync::Arc;
 
-use dynamo_backend_common::{
-    EngineKind, ModelInput, WorkerConfig, plugins::*, transport::GrpcEndpoint,
-};
+use dynamo_backend_common::{ModelInput, plugins::*, transport::GrpcEndpoint};
 use futures::FutureExt;
 
 use crate::PolicyReplica;
