@@ -5,6 +5,7 @@
 
 import asyncio
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,9 @@ pytest.importorskip("sglang.srt.managers.io_struct")
 pytest.importorskip("sglang.srt.speculative.spec_info")
 
 from fastapi import HTTPException  # noqa: E402
+from sglang.srt.entrypoints.openai.serving_rerank import (  # noqa: E402
+    _render_jinja_chat_template,
+)
 
 from dynamo.llm.exceptions import (  # noqa: E402
     EngineShutdown,
@@ -243,6 +247,36 @@ def test_accepts_supported_architecture_from_local_model_path():
     handler, manager = _handler([])
     manager.model_config.model_path = "/models/local-reranker"
     handler.validate_engine(handler.engine)
+
+
+def test_example_template_renders_qwen3_scoring_suffix():
+    template_path = (
+        Path(__file__).resolve().parents[5]
+        / "examples/backends/sglang/qwen3_reranker.jinja"
+    )
+    rendered = _render_jinja_chat_template(
+        template_path.read_text(encoding="utf-8"),
+        query="test query",
+        document="test document",
+        instruct=None,
+    )
+
+    assert "<Query>: test query" in rendered
+    assert "<Document>: test document" in rendered
+    assert rendered.endswith(
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+
+
+def test_warns_if_reranker_template_omits_empty_thinking_suffix(caplog):
+    handler, _ = _handler([])
+
+    handler.validate_engine(handler.engine)
+
+    assert "missing the expected empty <think> suffix" in caplog.text
+    assert (
+        "--chat-template examples/backends/sglang/qwen3_reranker.jinja" in caplog.text
+    )
 
 
 @pytest.mark.asyncio

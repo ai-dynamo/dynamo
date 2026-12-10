@@ -4,6 +4,7 @@
 """Text Qwen3 reranking with Dynamo-owned scoring request lifetimes."""
 
 import asyncio
+import logging
 import math
 from typing import Any
 from uuid import uuid4
@@ -20,6 +21,11 @@ from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
 from dynamo.sglang.protocol import RerankRequest
 from dynamo.sglang.request_handlers.llm.decode_handler import _raise_if_sglang_error
 from dynamo.sglang.request_handlers.rerank.rerank_handler import RerankWorkerHandler
+
+logger = logging.getLogger(__name__)
+
+_QWEN3_RERANKER_TEMPLATE = "examples/backends/sglang/qwen3_reranker.jinja"
+_QWEN3_RERANKER_SUFFIX = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
 class DecoderRerankWorkerHandler(RerankWorkerHandler):
@@ -43,7 +49,8 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
             or "<|image_pad|>" in template
         ):
             raise ValueError(
-                "Decoder reranking requires a Qwen3 reranker chat template"
+                "Decoder reranking requires a Qwen3 reranker chat template. "
+                f"Use --chat-template {_QWEN3_RERANKER_TEMPLATE}."
             )
         query, document = f"query-{uuid4().hex}", f"document-{uuid4().hex}"
         rendered = _render_jinja_chat_template(
@@ -51,8 +58,14 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
         )
         if query not in rendered or document not in rendered:
             raise ValueError(
-                "Reranker template must render both query and document; use SGLang's "
-                "examples/chat_template/qwen3_reranker.jinja"
+                "Reranker template must render both query and document. "
+                f"Use --chat-template {_QWEN3_RERANKER_TEMPLATE}."
+            )
+        if not rendered.endswith(_QWEN3_RERANKER_SUFFIX):
+            logger.warning(
+                "Qwen3 reranker prompt is missing the expected empty <think> suffix. "
+                "Relevance scores may differ from the model card. Use --chat-template %s.",
+                _QWEN3_RERANKER_TEMPLATE,
             )
         # Do not use upstream's fallback IDs: a tokenizer mismatch must fail at startup.
         label_ids = []
