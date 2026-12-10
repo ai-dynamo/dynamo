@@ -66,12 +66,32 @@ fn without_nulls(value: Value) -> Value {
 }
 
 #[test]
-fn media_request_and_response_fixtures_round_trip() {
+fn audio_request_fixture_round_trips() {
     round_trips::<NvCreateAudioSpeechRequest>("audio_request.json");
+}
+
+#[test]
+fn audio_response_fixture_round_trips() {
     round_trips::<NvAudioSpeechResponse>("audio_response.json");
+}
+
+#[test]
+fn image_request_fixture_round_trips() {
     round_trips::<NvCreateImageRequest>("image_request.json");
+}
+
+#[test]
+fn image_response_fixture_round_trips() {
     round_trips::<NvImagesResponse>("image_response.json");
+}
+
+#[test]
+fn video_request_fixture_round_trips() {
     round_trips::<NvCreateVideoRequest>("video_request.json");
+}
+
+#[test]
+fn video_response_fixture_round_trips() {
     round_trips::<NvVideosResponse>("video_response.json");
 }
 
@@ -157,10 +177,18 @@ where
 }
 
 #[test]
-fn media_cases_match_the_rust_types() {
+fn audio_cases_match_the_rust_types() {
     cases_match_the_rust_types::<NvCreateAudioSpeechRequest, NvAudioSpeechResponse>(
         "audio_cases.json",
     );
+}
+
+#[test]
+fn image_cases_match_the_rust_types() {
     cases_match_the_rust_types::<NvCreateImageRequest, NvImagesResponse>("image_cases.json");
+}
+
+#[test]
+fn video_cases_match_the_rust_types() {
     cases_match_the_rust_types::<NvCreateVideoRequest, NvVideosResponse>("video_cases.json");
 }

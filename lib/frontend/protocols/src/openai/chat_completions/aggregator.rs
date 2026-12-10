@@ -2607,114 +2607,135 @@ mod tests {
         );
     }
 
-    /// Verify `FinishReason` override and preservation rules across tool-call deltas:
-    /// `Stop` and `None` become `ToolCalls` when tool calls are present; terminal
-    /// reasons that explain themselves (`Length`, `ContentFilter`, `ToolCalls`) survive;
-    /// and an empty `tool_calls: Some(vec![])` array preserves the original finish reason.
     #[tokio::test]
-    async fn test_tool_calling_finish_reason_and_output_cases() {
-        use dynamo_protocols::types::{FinishReason, FunctionType, Role};
-
-        let weather_sf = r#"{"name": "get_weather", "arguments": {"location": "San Francisco, CA", "unit": "fahrenheit"}}"#;
-        let weather_ny =
+    async fn test_tool_calling_finish_reason_override_from_stop() {
+        // Test that when tool calls are present but finish reason is Stop, it gets overridden to ToolCalls
+        let tool_call_json =
             r#"{"name": "get_weather", "arguments": {"location": "New York", "unit": "celsius"}}"#;
-        let search_rust = r#"{"name": "search", "arguments": {"query": "rust programming"}}"#;
-        let calc = r#"{"name": "calculate", "arguments": {"expression": "2+2"}}"#;
 
-        for (text, input_finish, tool_call_json, expected_finish) in [
-            (
-                "I'll check the weather for you.",
-                Some(FinishReason::Stop),
-                weather_ny,
-                FinishReason::ToolCalls,
-            ),
-            (
-                "Let me search for that.",
-                Some(FinishReason::Length),
-                search_rust,
-                FinishReason::Length,
-            ),
-            (
-                "Let me search for that.",
-                Some(FinishReason::ContentFilter),
-                search_rust,
-                FinishReason::ContentFilter,
-            ),
-            (
-                "I'll calculate that for you.",
-                None,
-                calc,
-                FinishReason::ToolCalls,
-            ),
-            (
-                "Hey Dude ! What's the weather in San Francisco in Fahrenheit?",
-                Some(FinishReason::ToolCalls),
-                weather_sf,
-                FinishReason::ToolCalls,
-            ),
-        ] {
-            let mut delta = create_test_delta(
-                0,
-                text,
-                Some(Role::Assistant),
-                input_finish,
-                None,
-                Some(tool_call_json),
-            );
-            delta.id = Some("test_id".to_string());
-            let response = DeltaAggregator::apply(
-                Box::pin(stream::iter(vec![delta])),
-                ParsingOptions::default(),
-            )
+        let annotated_delta = create_test_delta(
+            0,
+            "I'll check the weather for you.",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Stop), // Original finish reason is Stop
+            None,
+            Some(tool_call_json),
+        );
+
+        let data = annotated_delta.data.unwrap();
+        let annotated_delta = Annotated {
+            data: Some(data),
+            id: Some("test_id".to_string()),
+            event: None,
+            comment: None,
+            error: None,
+        };
+        let stream = Box::pin(stream::iter(vec![annotated_delta]));
+
+        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response.inner.choices.len(), 1);
+        let choice = &response.inner.choices[0];
+
+        // Verify tool calls are present
+        assert!(choice.message.tool_calls.is_some());
+        let tool_calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(
+            tool_calls[0].r#type,
+            dynamo_protocols::types::FunctionType::Function
+        );
+
+        // Most importantly, verify that finish reason was overridden to ToolCalls despite original being Stop
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::ToolCalls)
+        );
+    }
+
+    /// `Length` must survive a tool call, because it is the only thing
+    /// telling the caller that generation was cut off before the call finished.
+    ///
+    /// This test previously asserted the opposite. That made it contradict
+    /// `tool_choice_finish_reasons.rs::test_required_tool_choice_preserves_length_finish_reason`,
+    /// which feeds the same truncated `required` payload through the streaming path and
+    /// requires `Length` to be preserved. Both passed, because they exercised different
+    /// stages of the same request.
+    #[tokio::test]
+    async fn test_tool_calling_finish_reason_preserves_length() {
+        // Tool calls are present AND generation hit the token limit: `Length` wins.
+        let tool_call_json = r#"{"name": "search", "arguments": {"query": "rust programming"}}"#;
+
+        let annotated_delta = create_test_delta(
+            0,
+            "Let me search for that.",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Length), // Original finish reason is Length
+            None,
+            Some(tool_call_json),
+        );
+
+        let data = annotated_delta.data.unwrap();
+        let annotated_delta = Annotated {
+            data: Some(data),
+            id: Some("test_id".to_string()),
+            event: None,
+            comment: None,
+            error: None,
+        };
+        let stream = Box::pin(stream::iter(vec![annotated_delta]));
+
+        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response.inner.choices.len(), 1);
+        let choice = &response.inner.choices[0];
+
+        // Verify tool calls are present
+        assert!(choice.message.tool_calls.is_some());
+        let tool_calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(
+            tool_calls[0].r#type,
+            dynamo_protocols::types::FunctionType::Function
+        );
+
+        // The terminal reason explains why generation stopped and is not replaced.
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::Length)
+        );
+    }
+
+    /// The guard for the rule above: `ContentFilter` is also a terminal reason that
+    /// explains itself, so it must survive a tool call for the same reason `Length` does.
+    #[tokio::test]
+    async fn test_tool_calling_finish_reason_preserves_content_filter() {
+        let tool_call_json = r#"{"name": "search", "arguments": {"query": "rust programming"}}"#;
+
+        let annotated_delta = create_test_delta(
+            0,
+            "Let me search for that.",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::ContentFilter),
+            None,
+            Some(tool_call_json),
+        );
+
+        let stream = Box::pin(stream::iter(vec![annotated_delta]));
+        let response = DeltaAggregator::apply(stream, ParsingOptions::default())
             .await
             .expect("aggregation should succeed");
-            assert_eq!(response.inner.choices.len(), 1);
-            let choice = &response.inner.choices[0];
-            assert_eq!(choice.message.role, Role::Assistant);
-            assert_eq!(
-                choice.message.content.as_ref(),
-                Some(&ChatCompletionMessageContent::Text(text.to_string()))
-            );
-            let tool_calls = choice
-                .message
-                .tool_calls
-                .as_ref()
-                .expect("tool_calls present");
-            assert_eq!(tool_calls.len(), 1);
-            assert_eq!(tool_calls[0].r#type, FunctionType::Function);
-            assert_eq!(choice.finish_reason, Some(expected_finish));
 
-            if input_finish == Some(FinishReason::ToolCalls) {
-                assert_eq!(tool_calls[0].function.name, "get_weather");
-                let args: serde_json::Value =
-                    serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
-                assert_eq!(args["location"], "San Francisco, CA");
-                assert_eq!(args["unit"], "fahrenheit");
-            }
-        }
-
-        // Empty `tool_calls: Some(vec![])` preserves original `Length` finish reason.
-        let mut empty_tools_delta = create_test_delta(
-            0,
-            "Response with empty tool calls array.",
-            Some(Role::Assistant),
-            Some(FinishReason::Length),
-            None,
-            None,
-        );
-        empty_tools_delta.id = Some("test_id".to_string());
-        empty_tools_delta.data.as_mut().unwrap().inner.choices[0]
-            .delta
-            .tool_calls = Some(vec![]);
-        let response = DeltaAggregator::apply(
-            Box::pin(stream::iter(vec![empty_tools_delta])),
-            ParsingOptions::default(),
-        )
-        .await
-        .expect("aggregation should succeed");
         let choice = &response.inner.choices[0];
-        assert!(choice.message.tool_calls.is_none());
-        assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+        assert!(choice.message.tool_calls.is_some());
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::ContentFilter)
+        );
     }
 
     #[tokio::test]
@@ -3862,6 +3883,161 @@ mod tests {
         assert_eq!(
             result.inner.choices[0].message.content,
             Some(ChatCompletionMessageContent::Text(text.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tool_calling_finish_reason_override_from_none() {
+        // Test that when tool calls are present but finish reason is None, it gets set to ToolCalls
+        let tool_call_json = r#"{"name": "calculate", "arguments": {"expression": "2+2"}}"#;
+
+        let annotated_delta = create_test_delta(
+            0,
+            "I'll calculate that for you.",
+            Some(dynamo_protocols::types::Role::Assistant),
+            None, // Original finish reason is None
+            None,
+            Some(tool_call_json),
+        );
+
+        let data = annotated_delta.data.unwrap();
+        let annotated_delta = Annotated {
+            data: Some(data),
+            id: Some("test_id".to_string()),
+            event: None,
+            comment: None,
+            error: None,
+        };
+        let stream = Box::pin(stream::iter(vec![annotated_delta]));
+
+        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response.inner.choices.len(), 1);
+        let choice = &response.inner.choices[0];
+
+        // Verify tool calls are present
+        assert!(choice.message.tool_calls.is_some());
+        let tool_calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(tool_calls.len(), 1);
+
+        // Verify that finish reason was set to ToolCalls despite original being None
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::ToolCalls)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_tool_calls_preserves_original_finish_reason() {
+        // Test that when tool calls array is empty, the original finish reason is preserved
+        // Create a delta with empty tool calls by modifying the create_test_delta output
+        let mut annotated_delta = create_test_delta(
+            0,
+            "Response with empty tool calls array.",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Length),
+            None,
+            None,
+        );
+
+        // Manually set empty tool calls array
+        if let Some(ref mut data) = annotated_delta.data {
+            data.inner.choices[0].delta.tool_calls = Some(vec![]); // Empty tool calls array
+        }
+
+        let data = annotated_delta.data.unwrap();
+        let annotated_delta = Annotated {
+            data: Some(data),
+            id: Some("test_id".to_string()),
+            event: None,
+            comment: None,
+            error: None,
+        };
+        let stream = Box::pin(stream::iter(vec![annotated_delta]));
+
+        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response.inner.choices.len(), 1);
+        let choice = &response.inner.choices[0];
+
+        // Verify tool calls array is empty
+        assert!(choice.message.tool_calls.is_none());
+
+        // Verify that original finish reason (Length) is preserved since tool calls are empty
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::Length)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tool_calling_output() {
+        // Simulate a delta with a tool call in the content
+        let tool_call_json = r#"{"name": "get_weather", "arguments": {"location": "San Francisco, CA", "unit": "fahrenheit"}}"#;
+
+        // Use create_test_delta to generate the annotated delta, then extract the inner delta for the test
+        let annotated_delta = create_test_delta(
+            0,
+            "Hey Dude ! What's the weather in San Francisco in Fahrenheit?",
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::ToolCalls),
+            None,
+            Some(tool_call_json),
+        );
+        let data = annotated_delta.data.unwrap();
+
+        // Wrap it in Annotated and create a stream
+        let annotated_delta = Annotated {
+            data: Some(data),
+            id: Some("test_id".to_string()),
+            event: None,
+            comment: None,
+            error: None,
+        };
+        let stream = Box::pin(stream::iter(vec![annotated_delta]));
+
+        // Call DeltaAggregator::apply
+        let result = DeltaAggregator::apply(stream, ParsingOptions::default()).await;
+
+        // Check the result
+        assert!(result.is_ok());
+        let response = result.unwrap();
+
+        // There should be one choice
+        assert_eq!(response.inner.choices.len(), 1);
+        let choice = &response.inner.choices[0];
+
+        // The tool_calls field should be present and parsed
+        assert!(choice.message.tool_calls.is_some());
+        let tool_calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(tool_calls.len(), 1);
+
+        let tool_call = &tool_calls[0];
+        assert_eq!(tool_call.function.name, "get_weather");
+        // The arguments should be a JSON string containing the expected keys
+        let args: serde_json::Value = serde_json::from_str(&tool_call.function.arguments).unwrap();
+        assert_eq!(args["location"], "San Francisco, CA");
+        assert_eq!(args["unit"], "fahrenheit");
+
+        assert_eq!(
+            choice.message.content.as_ref().unwrap(),
+            &ChatCompletionMessageContent::Text(
+                "Hey Dude ! What's the weather in San Francisco in Fahrenheit?".to_string()
+            )
+        );
+
+        // The finish_reason should be ToolCalls
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::ToolCalls)
+        );
+        assert_eq!(
+            choice.message.role,
+            dynamo_protocols::types::Role::Assistant
         );
     }
 

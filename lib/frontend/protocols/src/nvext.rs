@@ -1787,213 +1787,300 @@ mod tests {
     }
 
     #[test]
-    fn response_field_selection_from_extra_fields_and_query_instance_id() {
-        for (nvext, expected) in [
-            (
-                NvExt::builder()
-                    .extra_fields(vec![
-                        "worker_id".to_string(),
-                        "routed_experts".to_string(),
-                        "prompt_token_ids".to_string(),
-                        "detailed_finish_reason".to_string(),
-                    ])
-                    .build()
-                    .unwrap(),
-                NvExtResponseFieldSelection {
-                    worker_id: true,
-                    routed_experts: true,
-                    prompt_token_ids: true,
-                    detailed_finish_reason: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                NvExt::builder()
-                    .annotations(vec!["query_instance_id:".to_string()])
-                    .build()
-                    .unwrap(),
-                NvExtResponseFieldSelection {
-                    worker_id: true,
-                    token_ids: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                NvExt::builder()
-                    .extra_fields(vec![
-                        "worker_id".to_string(),
-                        "timing".to_string(),
-                        "routed_experts".to_string(),
-                    ])
-                    .build()
-                    .unwrap(),
-                NvExtResponseFieldSelection {
-                    worker_id: true,
-                    timing: true,
-                    routed_experts: true,
-                    ..Default::default()
-                },
-            ),
-        ] {
-            assert_eq!(
-                NvExtResponseFieldSelection::from_nvext(Some(&nvext)),
-                expected
-            );
-        }
+    fn response_field_selection_respects_extra_fields() {
+        let nvext = NvExt::builder()
+            .extra_fields(vec![
+                "worker_id".to_string(),
+                "routed_experts".to_string(),
+                "prompt_token_ids".to_string(),
+                "detailed_finish_reason".to_string(),
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            NvExtResponseFieldSelection::from_nvext(Some(&nvext)),
+            NvExtResponseFieldSelection {
+                worker_id: true,
+                routed_experts: true,
+                prompt_token_ids: true,
+                detailed_finish_reason: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
-    fn build_response_nvext_per_chunk_field_gating() {
-        use crate::request_state::tracker::{RequestTracker, WORKER_TYPE_PREFILL};
+    fn response_field_selection_query_instance_id_exception() {
+        let nvext = NvExt::builder()
+            .annotations(vec!["query_instance_id:".to_string()])
+            .build()
+            .unwrap();
 
-        let cancelled = FinishReason::Cancelled;
-        assert!(
-            NvExtResponseFieldSelection::default()
-                .build_response_nvext(NvExtResponseInput {
-                    finish_reason: Some(&cancelled),
-                    ..Default::default()
-                })
-                .is_none()
+        let selection = NvExtResponseFieldSelection::from_nvext(Some(&nvext));
+
+        assert!(selection.worker_id);
+        assert!(selection.token_ids);
+        assert!(!selection.timing);
+        assert!(!selection.routed_experts);
+    }
+
+    #[test]
+    fn response_field_selection_multiple_extra_fields() {
+        let nvext = NvExt::builder()
+            .extra_fields(vec![
+                "worker_id".to_string(),
+                "timing".to_string(),
+                "routed_experts".to_string(),
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            NvExtResponseFieldSelection::from_nvext(Some(&nvext)),
+            NvExtResponseFieldSelection {
+                worker_id: true,
+                timing: true,
+                routed_experts: true,
+                ..Default::default()
+            }
         );
+    }
 
-        let prefill_tracker = RequestTracker::new();
-        prefill_tracker.record_worker(42, Some(0), WORKER_TYPE_PREFILL);
-        let out = NvExtResponseFieldSelection {
-            worker_id: true,
-            ..Default::default()
-        }
-        .build_response_nvext(NvExtResponseInput {
-            tracker: Some(&prefill_tracker),
-            ..Default::default()
-        })
-        .expect("worker_id should emit regardless of finish_reason");
-        assert!(out.worker_id.is_some());
-        assert!(out.timing.is_none());
-        assert!(out.token_ids.is_none());
-        assert!(out.routed_experts.is_none());
+    fn tracker_with_prefill_worker() -> std::sync::Arc<crate::request_state::tracker::RequestTracker>
+    {
+        use crate::request_state::tracker::{RequestTracker, WORKER_TYPE_PREFILL};
+        let tracker = std::sync::Arc::new(RequestTracker::new());
+        tracker.record_worker(42, Some(0), WORKER_TYPE_PREFILL);
+        tracker
+    }
 
-        let forwarded_info = WorkerIdInfo {
+    fn tracker_with_query_token_ids()
+    -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
+        use crate::request_state::tracker::RequestTracker;
+        let tracker = std::sync::Arc::new(RequestTracker::new());
+        tracker.set_external_query_token_ids(vec![11u32, 22, 33]);
+        tracker
+    }
+
+    fn tracker_with_prompt_token_ids()
+    -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
+        use crate::request_state::tracker::RequestTracker;
+        let tracker = std::sync::Arc::new(RequestTracker::new());
+        tracker.set_prompt_token_ids(vec![101u32, 102, 103]);
+        tracker
+    }
+
+    fn tracker_with_forwarded_worker_info()
+    -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
+        use crate::request_state::tracker::RequestTracker;
+        let tracker = std::sync::Arc::new(RequestTracker::new());
+        tracker.set_external_worker_info(WorkerIdInfo {
             prefill_worker_id: Some(7),
             prefill_dp_rank: Some(1),
             decode_worker_id: Some(9),
             decode_dp_rank: Some(2),
-        };
-        let forwarded_tracker = RequestTracker::new();
-        forwarded_tracker.set_external_worker_info(forwarded_info.clone());
-        let out = NvExtResponseFieldSelection {
-            worker_id: true,
-            ..Default::default()
-        }
-        .build_response_nvext(NvExtResponseInput {
-            tracker: Some(&forwarded_tracker),
-            ..Default::default()
-        })
-        .expect("forwarded worker_id should surface in nvext");
-        assert_eq!(out.worker_id, Some(forwarded_info));
-
-        let query_tracker = RequestTracker::new();
-        query_tracker.set_external_query_token_ids(vec![11u32, 22, 33]);
-        let out = NvExtResponseFieldSelection {
-            token_ids: true,
-            ..Default::default()
-        }
-        .build_response_nvext(NvExtResponseInput {
-            tracker: Some(&query_tracker),
-            ..Default::default()
-        })
-        .expect("token_ids should emit when present");
-        assert_eq!(out.token_ids, Some(vec![11u32, 22, 33]));
-
-        let out = NvExtResponseFieldSelection {
-            routed_experts: true,
-            ..Default::default()
-        }
-        .build_response_nvext(NvExtResponseInput {
-            engine_data: Some(serde_json::json!({ "routed_experts": {"layer_0": [1, 3]} })),
-            ..Default::default()
-        })
-        .expect("routed_experts should emit when present");
-        assert_eq!(
-            out.routed_experts,
-            Some(serde_json::json!({"layer_0": [1, 3]}))
-        );
-
-        let out = NvExtResponseFieldSelection {
-            completion_token_ids: true,
-            ..Default::default()
-        }
-        .build_response_nvext(NvExtResponseInput {
-            completion_token_ids: Some(&[101u32, 102, 103]),
-            ..Default::default()
-        })
-        .expect("completion_token_ids should emit when requested and present");
-        assert_eq!(out.completion_token_ids, Some(vec![101u32, 102, 103]));
-        assert!(out.prompt_logprobs.is_none());
-
-        let out = NvExtResponseFieldSelection {
-            detailed_finish_reason: true,
-            ..Default::default()
-        }
-        .build_response_nvext(NvExtResponseInput {
-            finish_reason: Some(&cancelled),
-            ..Default::default()
-        })
-        .expect("detailed_finish_reason should emit when requested and present");
-        assert_eq!(out.detailed_finish_reason.as_deref(), Some("cancelled"));
+        });
+        tracker
     }
 
     #[test]
-    fn build_response_nvext_final_chunk_only_fields() {
-        use crate::request_state::tracker::{RequestTracker, WORKER_TYPE_PREFILL};
-
-        let stop = FinishReason::Stop;
-
-        let timing_tracker = RequestTracker::new();
-        timing_tracker.record_worker(42, Some(0), WORKER_TYPE_PREFILL);
-        let timing_sel = NvExtResponseFieldSelection {
-            timing: true,
-            ..Default::default()
-        };
+    fn build_response_nvext_all_false_returns_none() {
+        let finish_reason = FinishReason::Cancelled;
         assert!(
-            timing_sel
+            NvExtResponseFieldSelection::default()
                 .build_response_nvext(NvExtResponseInput {
-                    tracker: Some(&timing_tracker),
+                    finish_reason: Some(&finish_reason),
                     ..Default::default()
                 })
                 .is_none()
         );
-        let out = timing_sel
+    }
+
+    #[test]
+    fn build_response_nvext_worker_id_only_without_finish() {
+        let selection = NvExtResponseFieldSelection {
+            worker_id: true,
+            ..Default::default()
+        };
+        let tracker = tracker_with_prefill_worker();
+
+        let out = selection
             .build_response_nvext(NvExtResponseInput {
-                tracker: Some(&timing_tracker),
-                finish_reason: Some(&stop),
+                tracker: Some(&tracker),
+                ..Default::default()
+            })
+            .expect("worker_id should emit regardless of finish_reason");
+
+        assert!(out.worker_id.is_some());
+        assert!(out.timing.is_none());
+        assert!(out.token_ids.is_none());
+        assert!(out.routed_experts.is_none());
+    }
+
+    #[test]
+    fn build_response_nvext_surfaces_forwarded_split_router_worker_id() {
+        let selection = NvExtResponseFieldSelection {
+            worker_id: true,
+            ..Default::default()
+        };
+        let tracker = tracker_with_forwarded_worker_info();
+
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                tracker: Some(&tracker),
+                ..Default::default()
+            })
+            .expect("forwarded worker_id should surface in nvext");
+
+        assert_eq!(
+            out.worker_id,
+            Some(WorkerIdInfo {
+                prefill_worker_id: Some(7),
+                prefill_dp_rank: Some(1),
+                decode_worker_id: Some(9),
+                decode_dp_rank: Some(2),
+            })
+        );
+    }
+
+    #[test]
+    fn build_response_nvext_timing_is_final_only() {
+        let selection = NvExtResponseFieldSelection {
+            timing: true,
+            ..Default::default()
+        };
+        let tracker = tracker_with_prefill_worker();
+
+        assert!(
+            selection
+                .build_response_nvext(NvExtResponseInput {
+                    tracker: Some(&tracker),
+                    ..Default::default()
+                })
+                .is_none()
+        );
+
+        let finish_reason = FinishReason::Stop;
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                tracker: Some(&tracker),
+                finish_reason: Some(&finish_reason),
                 ..Default::default()
             })
             .expect("timing should emit on finish");
         assert!(out.timing.is_some());
+    }
 
-        let prompt_ids_tracker = RequestTracker::new();
-        prompt_ids_tracker.set_prompt_token_ids(vec![101u32, 102, 103]);
-        let prompt_ids_sel = NvExtResponseFieldSelection {
+    #[test]
+    fn build_response_nvext_token_ids_from_tracker() {
+        let selection = NvExtResponseFieldSelection {
+            token_ids: true,
+            ..Default::default()
+        };
+        let tracker = tracker_with_query_token_ids();
+
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                tracker: Some(&tracker),
+                ..Default::default()
+            })
+            .expect("token_ids should emit when present");
+
+        assert_eq!(out.token_ids, Some(vec![11u32, 22, 33]));
+    }
+
+    #[test]
+    fn build_response_nvext_routed_experts_from_engine_data() {
+        let selection = NvExtResponseFieldSelection {
+            routed_experts: true,
+            ..Default::default()
+        };
+        let engine_data = serde_json::json!({ "routed_experts": {"layer_0": [1, 3]} });
+
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                engine_data: Some(engine_data),
+                ..Default::default()
+            })
+            .expect("routed_experts should emit when present");
+
+        assert_eq!(
+            out.routed_experts,
+            Some(serde_json::json!({"layer_0": [1, 3]}))
+        );
+    }
+
+    #[test]
+    fn build_response_nvext_completion_token_ids_pass_through() {
+        let selection = NvExtResponseFieldSelection {
+            completion_token_ids: true,
+            ..Default::default()
+        };
+
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                completion_token_ids: Some(&[101u32, 102, 103]),
+                ..Default::default()
+            })
+            .expect("completion_token_ids should emit when requested and present");
+
+        assert_eq!(out.completion_token_ids, Some(vec![101u32, 102, 103]));
+        assert!(out.prompt_logprobs.is_none());
+    }
+
+    #[test]
+    fn build_response_nvext_detailed_finish_reason_pass_through() {
+        let selection = NvExtResponseFieldSelection {
+            detailed_finish_reason: true,
+            ..Default::default()
+        };
+
+        let finish_reason = FinishReason::Cancelled;
+        let out = selection
+            .build_response_nvext(NvExtResponseInput {
+                finish_reason: Some(&finish_reason),
+                ..Default::default()
+            })
+            .expect("detailed_finish_reason should emit when requested and present");
+
+        assert_eq!(out.detailed_finish_reason.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn build_response_nvext_prompt_token_ids_final_chunk_only() {
+        let selection = NvExtResponseFieldSelection {
             prompt_token_ids: true,
             ..Default::default()
         };
+        let tracker = tracker_with_prompt_token_ids();
+
         assert!(
-            prompt_ids_sel
+            selection
                 .build_response_nvext(NvExtResponseInput {
-                    tracker: Some(&prompt_ids_tracker),
+                    tracker: Some(&tracker),
                     ..Default::default()
                 })
                 .is_none()
         );
-        let out = prompt_ids_sel
+
+        let finish_reason = FinishReason::Stop;
+        let out = selection
             .build_response_nvext(NvExtResponseInput {
-                tracker: Some(&prompt_ids_tracker),
-                finish_reason: Some(&stop),
+                tracker: Some(&tracker),
+                finish_reason: Some(&finish_reason),
                 ..Default::default()
             })
             .expect("prompt_token_ids should emit on the final chunk");
         assert_eq!(out.prompt_token_ids, Some(vec![101u32, 102, 103]));
+    }
 
+    #[test]
+    fn build_response_nvext_prompt_logprobs_final_chunk_only() {
+        let selection = NvExtResponseFieldSelection {
+            prompt_logprobs: true,
+            ..Default::default()
+        };
         let mut entry = std::collections::HashMap::new();
         entry.insert(
             42u32,
@@ -2004,21 +2091,20 @@ mod tests {
             },
         );
         let payload: PromptLogprobs = vec![None, Some(entry)];
-        let prompt_lp_sel = NvExtResponseFieldSelection {
-            prompt_logprobs: true,
-            ..Default::default()
-        };
+
         assert!(
-            prompt_lp_sel
+            selection
                 .build_response_nvext(NvExtResponseInput {
                     prompt_logprobs: Some(payload.clone()),
                     ..Default::default()
                 })
                 .is_none()
         );
-        let out = prompt_lp_sel
+
+        let finish_reason = FinishReason::Stop;
+        let out = selection
             .build_response_nvext(NvExtResponseInput {
-                finish_reason: Some(&stop),
+                finish_reason: Some(&finish_reason),
                 prompt_logprobs: Some(payload),
                 ..Default::default()
             })

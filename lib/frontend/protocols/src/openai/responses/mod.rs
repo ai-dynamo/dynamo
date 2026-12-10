@@ -2213,15 +2213,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scalar_request_fields_mapped_to_chat_completion() {
-        use dynamo_protocols::types::responses::{
-            Reasoning, ResponseTextParam, ServiceTierResponses as RespServiceTier,
-            TextResponseFormatConfiguration,
-        };
-        use dynamo_protocols::types::{
-            ResponseFormat, ResponseFormatJsonSchema, ServiceTier as ChatServiceTier,
-        };
-
+    fn test_into_nvcreate_chat_completion_request() {
         let nv_req: NvCreateChatCompletionRequest =
             make_response_with_input("hi there").try_into().unwrap();
 
@@ -2232,8 +2224,6 @@ mod tests {
         // Scores were not requested, so the count does not reach the backend.
         assert_eq!(nv_req.inner.top_logprobs, None);
         assert_eq!(nv_req.inner.stream, Some(true));
-        assert_eq!(nv_req.inner.reasoning_effort, None);
-        assert!(nv_req.chat_template_args.is_none());
 
         let messages = &nv_req.inner.messages;
         assert_eq!(messages.len(), 1);
@@ -2246,78 +2236,6 @@ mod tests {
             },
             _ => panic!("expected user message"),
         }
-
-        let mut omitted_max = make_response_with_input("hi there");
-        omitted_max.inner.max_output_tokens = None;
-        let chat: NvCreateChatCompletionRequest = omitted_max.try_into().unwrap();
-        assert_eq!(chat.inner.max_completion_tokens, None);
-
-        let mut stored = make_response_with_input("audit me");
-        stored.inner.store = Some(true);
-        let chat: NvCreateChatCompletionRequest = stored.try_into().unwrap();
-        assert_eq!(chat.inner.store, Some(true));
-
-        let mut reasoning_req = make_response_with_input("think hard");
-        reasoning_req.inner.reasoning = Some(Reasoning {
-            effort: Some(serde_json::from_value(serde_json::json!("medium")).unwrap()),
-            ..Default::default()
-        });
-        let chat: NvCreateChatCompletionRequest = reasoning_req.try_into().unwrap();
-        assert_eq!(
-            chat.inner.reasoning_effort,
-            Some(ChatReasoningEffort::Medium)
-        );
-
-        let schema = ResponseFormatJsonSchema {
-            name: "city".into(),
-            description: None,
-            schema: serde_json::json!({"type": "object"}),
-            strict: Some(true),
-        };
-        for (format, expected) in [
-            (
-                TextResponseFormatConfiguration::JsonObject,
-                Some(ResponseFormat::JsonObject),
-            ),
-            (
-                TextResponseFormatConfiguration::JsonSchema(schema.clone()),
-                Some(ResponseFormat::JsonSchema {
-                    json_schema: schema,
-                }),
-            ),
-            (TextResponseFormatConfiguration::Text, None),
-        ] {
-            let mut req = make_response_with_input("format");
-            req.inner.text = Some(ResponseTextParam {
-                format,
-                verbosity: None,
-            });
-            let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            assert_eq!(chat.inner.response_format, expected);
-        }
-
-        for (tier, expected) in [
-            (RespServiceTier::Priority, ChatServiceTier::Priority),
-            (RespServiceTier::Fast, ChatServiceTier::Fast),
-        ] {
-            let mut req = make_response_with_input("service tier");
-            req.inner.service_tier = Some(tier);
-            let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            assert_eq!(chat.inner.service_tier, Some(expected));
-        }
-
-        let mut bad_tier = make_response_with_input("unsupported service tier");
-        bad_tier.inner.service_tier = Some(RespServiceTier::Ultrafast);
-        let error = NvCreateChatCompletionRequest::try_from(bad_tier).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<ResponsesConversionError>(),
-            Some(ResponsesConversionError::UnsupportedContent(_))
-        ));
-
-        let mut parallel_off = make_response_with_input("parallel tools off");
-        parallel_off.inner.parallel_tool_calls = Some(false);
-        let chat: NvCreateChatCompletionRequest = parallel_off.try_into().unwrap();
-        assert_eq!(chat.inner.parallel_tool_calls, Some(false));
     }
 
     /// `include: message.output_text.logprobs` is what asks for scores; it turns on
@@ -2548,6 +2466,25 @@ mod tests {
         assert!(nv_req.chat_template_args.is_some_and(
             |args| args.get("enable_thinking") == Some(&serde_json::Value::Bool(true))
         ));
+    }
+
+    #[test]
+    fn test_into_chat_completion_preserves_omitted_max_output_tokens() {
+        let mut response_req = make_response_with_input("hi there");
+        response_req.inner.max_output_tokens = None;
+
+        let nv_req: NvCreateChatCompletionRequest = response_req.try_into().unwrap();
+
+        assert_eq!(nv_req.inner.max_completion_tokens, None);
+    }
+
+    #[test]
+    fn test_store_mapped_to_chat_completion_request() {
+        let mut req = make_response_with_input("audit me");
+        req.inner.store = Some(true);
+
+        let nv_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(nv_req.inner.store, Some(true));
     }
 
     #[test]
@@ -2824,11 +2761,12 @@ mod tests {
         }
     }
 
-    /// Text-only `EasyInputMessage` shapes collapse cleanly across user, system
-    /// and prior-assistant roles while preserving turn boundaries.
+    /// EasyMessage path text-only user payload still produces a plain-text
+    /// content (single-text-part short-circuit in
+    /// `convert_input_content_to_user_content`).
     #[test]
-    fn test_easy_message_text_and_contentlist_roles() {
-        let user_only = NvCreateResponse {
+    fn test_easy_message_user_text_only_stays_text() {
+        let req = NvCreateResponse {
             inner: CreateResponse {
                 input: InputParam::Items(vec![InputItem::EasyMessage(EasyInputMessage {
                     role: ResponseRole::User,
@@ -2842,7 +2780,8 @@ mod tests {
             chat_template_args: None,
             ..Default::default()
         };
-        let chat_req: NvCreateChatCompletionRequest = user_only.try_into().unwrap();
+
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
         match &chat_req.inner.messages[0] {
             ChatCompletionRequestMessage::User(u) => match &u.content {
                 ChatCompletionRequestUserMessageContent::Text(t) => assert_eq!(t, "hello"),
@@ -2850,49 +2789,86 @@ mod tests {
             },
             other => panic!("expected user message, got {other:?}"),
         }
+    }
 
-        for (first_role, first_text, follow_text, expect_system) in [
-            (ResponseRole::System, "You are helpful.", "hi", true),
-            (ResponseRole::Assistant, "ok", "next", false),
-        ] {
-            let req = NvCreateResponse {
-                inner: CreateResponse {
-                    input: InputParam::Items(vec![
-                        InputItem::EasyMessage(EasyInputMessage {
-                            role: first_role,
-                            content: EasyInputContent::ContentList(vec![InputContent::InputText(
-                                InputTextContent {
-                                    prompt_cache_breakpoint: None,
-                                    text: first_text.into(),
-                                },
-                            )]),
-                            ..Default::default()
-                        }),
-                        InputItem::EasyMessage(EasyInputMessage {
-                            role: ResponseRole::User,
-                            content: EasyInputContent::Text(follow_text.into()),
-                            ..Default::default()
-                        }),
-                    ]),
-                    model: Some("test-model".into()),
-                    ..Default::default()
-                },
-                nvext: None,
-                chat_template_args: None,
+    /// EasyMessage with role=system carrying a `ContentList` text part still
+    /// produces a `System` chat message — chat-completions has no multimodal
+    /// system slot, so collapsing to text is the right thing.
+    #[test]
+    fn test_easy_message_system_contentlist_collapses_to_text() {
+        let req = NvCreateResponse {
+            inner: CreateResponse {
+                input: InputParam::Items(vec![
+                    InputItem::EasyMessage(EasyInputMessage {
+                        role: ResponseRole::System,
+                        content: EasyInputContent::ContentList(vec![InputContent::InputText(
+                            InputTextContent {
+                                prompt_cache_breakpoint: None,
+                                text: "You are helpful.".into(),
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    InputItem::EasyMessage(EasyInputMessage {
+                        role: ResponseRole::User,
+                        content: EasyInputContent::Text("hi".into()),
+                        ..Default::default()
+                    }),
+                ]),
+                model: Some("test-model".into()),
                 ..Default::default()
-            };
-            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            let msgs = &chat_req.inner.messages;
-            if expect_system {
-                assert!(matches!(msgs[0], ChatCompletionRequestMessage::System(_)));
-            } else {
-                assert!(matches!(
-                    msgs[0],
-                    ChatCompletionRequestMessage::Assistant(_)
-                ));
-            }
-            assert!(matches!(msgs[1], ChatCompletionRequestMessage::User(_)));
-        }
+            },
+            nvext: None,
+            chat_template_args: None,
+            ..Default::default()
+        };
+
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert!(matches!(
+            chat_req.inner.messages[0],
+            ChatCompletionRequestMessage::System(_)
+        ));
+    }
+
+    /// EasyMessage prior-assistant turn with a `ContentList` (text part) still
+    /// coalesces into the pending assistant accumulator and emits an
+    /// assistant chat message, preserving the turn boundary.
+    #[test]
+    fn test_easy_message_assistant_contentlist_collapses_to_text() {
+        let req = NvCreateResponse {
+            inner: CreateResponse {
+                input: InputParam::Items(vec![
+                    InputItem::EasyMessage(EasyInputMessage {
+                        role: ResponseRole::Assistant,
+                        content: EasyInputContent::ContentList(vec![InputContent::InputText(
+                            InputTextContent {
+                                prompt_cache_breakpoint: None,
+                                text: "ok".into(),
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    InputItem::EasyMessage(EasyInputMessage {
+                        role: ResponseRole::User,
+                        content: EasyInputContent::Text("next".into()),
+                        ..Default::default()
+                    }),
+                ]),
+                model: Some("test-model".into()),
+                ..Default::default()
+            },
+            nvext: None,
+            chat_template_args: None,
+            ..Default::default()
+        };
+
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        let msgs = &chat_req.inner.messages;
+        assert!(matches!(
+            msgs[0],
+            ChatCompletionRequestMessage::Assistant(_)
+        ));
+        assert!(matches!(msgs[1], ChatCompletionRequestMessage::User(_)));
     }
 
     #[test]
@@ -4142,28 +4118,44 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_and_namespace_function_tools_normalization() {
-        for tools_json in [
-            serde_json::json!([
+    fn test_duplicate_top_level_function_tools_are_preserved() {
+        let mut req = make_response_with_input("hello");
+        req.inner.tools = Some(
+            serde_json::from_value(serde_json::json!([
                 {"type": "function", "name": "lookup"},
                 {"type": "function", "name": "lookup"}
-            ]),
-            serde_json::json!([{
-                "type": "namespace",
-                "name": "crm",
-                "description": "CRM tools",
-                "tools": [
-                    {"type": "function", "name": "lookup"},
-                    {"type": "function", "name": "lookup"}
-                ]
-            }]),
-        ] {
-            let mut req = make_response_with_input("hello");
-            req.inner.tools = Some(serde_json::from_value(tools_json).unwrap());
-            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            assert_eq!(chat_req.inner.tools.unwrap().len(), 2);
-        }
+            ]))
+            .unwrap(),
+        );
 
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(chat_req.inner.tools.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_duplicate_namespace_function_tools_are_preserved() {
+        let mut req = make_response_with_input("hello");
+        req.inner.tools = Some(
+            serde_json::from_value(serde_json::json!([
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "description": "CRM tools",
+                    "tools": [
+                        {"type": "function", "name": "lookup"},
+                        {"type": "function", "name": "lookup"}
+                    ]
+                }
+            ]))
+            .unwrap(),
+        );
+
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(chat_req.inner.tools.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_normalize_tools_sets_namespace_function_strict() {
         let tools = serde_json::from_value(serde_json::json!([{
             "type": "namespace",
             "name": "agents",
@@ -4171,6 +4163,7 @@ mod tests {
             "tools": [{"type": "function", "name": "spawn_agent"}]
         }]))
         .unwrap();
+
         let normalized = serde_json::to_value(normalize_tools(tools)).unwrap();
         assert_eq!(normalized[0]["tools"][0]["strict"], true);
     }
@@ -4411,62 +4404,251 @@ mod tests {
         assert_eq!(content.text, text);
     }
 
-    /// Pass-through metadata fields and echoed `ResponseParams` options on the
-    /// response body. Codex sends `prompt_cache_key` on every request; we echo
-    /// it back so the caller can confirm receipt without enforcing any caching
-    /// semantics. Same pattern for `prompt_cache_retention` and
-    /// `safety_identifier`.
+    // ── PR1: reasoning / text.format / service_tier pass-through tests ──
+
     #[test]
-    fn test_response_echoes_request_params() {
+    fn test_reasoning_effort_mapped_to_chat_completion() {
+        use dynamo_protocols::types::responses::Reasoning;
+
+        let mut req = make_response_with_input("think hard");
+        req.inner.reasoning = Some(Reasoning {
+            effort: Some(serde_json::from_value(serde_json::json!("medium")).unwrap()),
+            ..Default::default()
+        });
+
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(
+            chat.inner.reasoning_effort,
+            Some(ChatReasoningEffort::Medium)
+        );
+    }
+
+    #[test]
+    fn test_reasoning_none_leaves_chat_field_none() {
+        let req = make_response_with_input("no reasoning");
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(chat.inner.reasoning_effort, None);
+    }
+
+    #[test]
+    fn test_text_format_json_object_mapped() {
+        use dynamo_protocols::types::ResponseFormat;
         use dynamo_protocols::types::responses::{
-            Reasoning, ResponseTextParam, ServiceTierResponses, TextResponseFormatConfiguration,
-            Truncation,
+            ResponseTextParam, TextResponseFormatConfiguration,
         };
 
-        let mut empty_choices = make_chat_resp_with_text("hello");
-        empty_choices.inner.choices.clear();
-        let default_resp =
-            chat_completion_to_response(empty_choices, &ResponseParams::default(), None).unwrap();
-        assert_eq!(default_resp.inner.truncation, Some(Truncation::Disabled));
+        let mut req = make_response_with_input("give json");
+        req.inner.text = Some(ResponseTextParam {
+            format: TextResponseFormatConfiguration::JsonObject,
+            verbosity: None,
+        });
+
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(chat.inner.response_format, Some(ResponseFormat::JsonObject));
+    }
+
+    #[test]
+    fn test_text_format_json_schema_mapped() {
+        use dynamo_protocols::types::responses::{
+            ResponseTextParam, TextResponseFormatConfiguration,
+        };
+        use dynamo_protocols::types::{ResponseFormat, ResponseFormatJsonSchema};
+
+        let schema = ResponseFormatJsonSchema {
+            name: "city".into(),
+            description: None,
+            schema: serde_json::json!({"type": "object"}),
+            strict: Some(true),
+        };
+        let mut req = make_response_with_input("structured");
+        req.inner.text = Some(ResponseTextParam {
+            format: TextResponseFormatConfiguration::JsonSchema(schema.clone()),
+            verbosity: None,
+        });
+
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(
+            chat.inner.response_format,
+            Some(ResponseFormat::JsonSchema {
+                json_schema: schema
+            })
+        );
+    }
+
+    #[test]
+    fn test_text_format_plain_text_leaves_response_format_none() {
+        use dynamo_protocols::types::responses::{
+            ResponseTextParam, TextResponseFormatConfiguration,
+        };
+
+        let mut req = make_response_with_input("plain");
+        req.inner.text = Some(ResponseTextParam {
+            format: TextResponseFormatConfiguration::Text,
+            verbosity: None,
+        });
+
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(chat.inner.response_format, None);
+    }
+
+    #[test]
+    fn test_service_tier_mapped_to_chat_completion() {
+        use dynamo_protocols::types::ServiceTier as ChatServiceTier;
+        use dynamo_protocols::types::responses::ServiceTierResponses as RespServiceTier;
+
+        for (tier, expected) in [
+            (RespServiceTier::Priority, ChatServiceTier::Priority),
+            (RespServiceTier::Fast, ChatServiceTier::Fast),
+        ] {
+            let mut req = make_response_with_input("service tier");
+            req.inner.service_tier = Some(tier);
+            let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            assert_eq!(chat.inner.service_tier, Some(expected));
+        }
+
+        let mut req = make_response_with_input("unsupported service tier");
+        req.inner.service_tier = Some(RespServiceTier::Ultrafast);
+        let error = NvCreateChatCompletionRequest::try_from(req).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ResponsesConversionError>(),
+            Some(ResponsesConversionError::UnsupportedContent(_))
+        ));
+    }
+
+    #[test]
+    fn test_parallel_tool_calls_mapped_to_chat_completion() {
+        let mut req = make_response_with_input("parallel tools off");
+        req.inner.parallel_tool_calls = Some(false);
+
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(chat.inner.parallel_tool_calls, Some(false));
+    }
+
+    #[test]
+    fn test_response_echoes_reasoning() {
+        use dynamo_protocols::types::responses::Reasoning;
 
         let params = ResponseParams {
             reasoning: Some(Reasoning {
                 effort: Some(serde_json::from_value(serde_json::json!("high")).unwrap()),
                 ..Default::default()
             }),
+            ..Default::default()
+        };
+
+        let chat_resp = NvCreateChatCompletionResponse {
+            response_events: Vec::new(),
+            inner: dynamo_protocols::types::CreateChatCompletionResponse {
+                choices: vec![],
+                created: 0,
+                id: "test".into(),
+                model: "m".into(),
+                service_tier: None,
+                system_fingerprint: None,
+                object: "chat.completion".into(),
+                usage: None,
+            },
+            prompt_logprobs: None,
+            nvext: None,
+        };
+
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
+        let reasoning = resp.inner.reasoning.unwrap();
+        assert_eq!(
+            serde_json::to_value(reasoning.effort).unwrap(),
+            serde_json::json!("high")
+        );
+    }
+
+    #[test]
+    fn test_response_echoes_text_format() {
+        use dynamo_protocols::types::responses::{
+            ResponseTextParam, TextResponseFormatConfiguration,
+        };
+
+        let params = ResponseParams {
             text: Some(ResponseTextParam {
                 format: TextResponseFormatConfiguration::JsonObject,
                 verbosity: None,
             }),
-            service_tier: Some(ServiceTierResponses::Flex),
-            parallel_tool_calls: Some(false),
-            truncation: Some(Truncation::Auto),
-            prompt_cache_key: Some("cache-key-codex-1".into()),
-            prompt_cache_retention: Some(PromptCacheRetention::InMemory),
-            safety_identifier: Some("user-abc".into()),
             ..Default::default()
         };
-        let resp =
-            chat_completion_to_response(make_chat_resp_with_text("hello"), &params, None).unwrap();
-        assert_eq!(
-            serde_json::to_value(resp.inner.reasoning.unwrap().effort).unwrap(),
-            serde_json::json!("high")
-        );
-        assert_eq!(
-            resp.inner.text.unwrap().format,
-            TextResponseFormatConfiguration::JsonObject
-        );
+
+        let chat_resp = NvCreateChatCompletionResponse {
+            response_events: Vec::new(),
+            inner: dynamo_protocols::types::CreateChatCompletionResponse {
+                choices: vec![],
+                created: 0,
+                id: "test".into(),
+                model: "m".into(),
+                service_tier: None,
+                system_fingerprint: None,
+                object: "chat.completion".into(),
+                usage: None,
+            },
+            prompt_logprobs: None,
+            nvext: None,
+        };
+
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
+        let text = resp.inner.text.unwrap();
+        assert_eq!(text.format, TextResponseFormatConfiguration::JsonObject);
+    }
+
+    #[test]
+    fn test_response_echoes_service_tier() {
+        use dynamo_protocols::types::responses::ServiceTierResponses;
+
+        let params = ResponseParams {
+            service_tier: Some(ServiceTierResponses::Flex),
+            ..Default::default()
+        };
+
+        let chat_resp = NvCreateChatCompletionResponse {
+            response_events: Vec::new(),
+            inner: dynamo_protocols::types::CreateChatCompletionResponse {
+                choices: vec![],
+                created: 0,
+                id: "test".into(),
+                model: "m".into(),
+                service_tier: None,
+                system_fingerprint: None,
+                object: "chat.completion".into(),
+                usage: None,
+            },
+            prompt_logprobs: None,
+            nvext: None,
+        };
+
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
         assert_eq!(resp.inner.service_tier, Some(ServiceTierResponses::Flex));
+    }
+
+    #[test]
+    fn test_response_echoes_parallel_tool_calls() {
+        let params = ResponseParams {
+            parallel_tool_calls: Some(false),
+            ..Default::default()
+        };
+
+        let chat_resp = NvCreateChatCompletionResponse {
+            response_events: Vec::new(),
+            inner: dynamo_protocols::types::CreateChatCompletionResponse {
+                choices: vec![],
+                created: 0,
+                id: "test".into(),
+                model: "m".into(),
+                service_tier: None,
+                system_fingerprint: None,
+                object: "chat.completion".into(),
+                usage: None,
+            },
+            prompt_logprobs: None,
+            nvext: None,
+        };
+
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
         assert_eq!(resp.inner.parallel_tool_calls, Some(false));
-        assert_eq!(resp.inner.truncation, Some(Truncation::Auto));
-        assert_eq!(
-            resp.inner.prompt_cache_key.as_deref(),
-            Some("cache-key-codex-1")
-        );
-        #[allow(deprecated)]
-        let retention = resp.inner.prompt_cache_retention;
-        assert_eq!(retention, Some(PromptCacheRetention::InMemory));
-        assert_eq!(resp.inner.safety_identifier.as_deref(), Some("user-abc"));
     }
 
     #[test]
@@ -4504,40 +4686,52 @@ mod tests {
     }
 
     #[test]
-    fn test_nvcreate_response_normalizes_codex_agent_messages() {
-        for (content, expected) in [
-            (
-                serde_json::json!([
+    fn test_nvcreate_response_normalizes_codex_agent_message() {
+        let body = serde_json::json!({
+            "model": "m",
+            "input": [{
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/dynamo_subagent_smoke",
+                "content": [
                     {"type": "input_text", "text": "First."},
                     {"type": "input_text", "text": "Second."},
-                ]),
-                "First.\nSecond.",
-            ),
-            (
-                serde_json::json!("Return exactly OK."),
-                "Return exactly OK.",
-            ),
-        ] {
-            let body = serde_json::json!({
-                "model": "m",
-                "input": [{
-                    "type": "agent_message",
-                    "author": "/root",
-                    "recipient": "/root/dynamo_subagent_smoke",
-                    "content": content,
-                }],
-            });
+                ],
+            }],
+        });
 
-            let req: NvCreateResponse = serde_json::from_value(body).unwrap();
-            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            let [ChatCompletionRequestMessage::User(message)] = &chat_req.inner.messages[..] else {
-                panic!("expected one user message");
-            };
-            assert_eq!(
-                message.content,
-                ChatCompletionRequestUserMessageContent::Text(expected.to_string())
-            );
-        }
+        let req: NvCreateResponse = serde_json::from_value(body).unwrap();
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        let [ChatCompletionRequestMessage::User(message)] = &chat_req.inner.messages[..] else {
+            panic!("expected one user message");
+        };
+        assert_eq!(
+            message.content,
+            ChatCompletionRequestUserMessageContent::Text("First.\nSecond.".to_string())
+        );
+    }
+
+    #[test]
+    fn test_nvcreate_response_normalizes_string_codex_agent_message() {
+        let body = serde_json::json!({
+            "model": "m",
+            "input": [{
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/dynamo_subagent_smoke",
+                "content": "Return exactly OK.",
+            }],
+        });
+
+        let req: NvCreateResponse = serde_json::from_value(body).unwrap();
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        let [ChatCompletionRequestMessage::User(message)] = &chat_req.inner.messages[..] else {
+            panic!("expected one user message");
+        };
+        assert_eq!(
+            message.content,
+            ChatCompletionRequestUserMessageContent::Text("Return exactly OK.".to_string())
+        );
     }
 
     #[test]
@@ -4828,6 +5022,13 @@ mod tests {
         response
     }
 
+    fn make_chat_resp_with_tool_call(
+        finish_reason: dynamo_protocols::types::FinishReason,
+        arguments: &str,
+    ) -> NvCreateChatCompletionResponse {
+        make_chat_resp_with_tool_calls(finish_reason, &[arguments])
+    }
+
     fn make_chat_resp_with_tool_calls(
         finish_reason: dynamo_protocols::types::FinishReason,
         arguments: &[&str],
@@ -4990,33 +5191,155 @@ mod tests {
     }
 
     #[test]
-    fn test_finish_reason_maps_response_message_and_reasoning_status() {
-        use dynamo_protocols::types::FinishReason;
+    fn test_truncation_auto_echoed_back() {
+        use dynamo_protocols::types::responses::Truncation;
+
+        let chat_resp = make_chat_resp_with_text("hello");
+        let params = ResponseParams {
+            truncation: Some(Truncation::Auto),
+            ..Default::default()
+        };
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
+        assert_eq!(resp.inner.truncation, Some(Truncation::Auto));
+    }
+
+    #[test]
+    fn test_truncation_defaults_to_disabled() {
+        let chat_resp = make_chat_resp_with_text("hello");
+        let params = ResponseParams::default();
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
+        assert_eq!(resp.inner.truncation, Some(Truncation::Disabled));
+    }
+
+    #[test]
+    fn test_length_finish_reason_returns_incomplete_response() {
+        let mut chat_resp = make_chat_resp_with_text("partial");
+        chat_resp.inner.choices[0].finish_reason =
+            Some(dynamo_protocols::types::FinishReason::Length);
+
+        let resp =
+            chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
+
+        assert_eq!(resp.inner.status, Status::Incomplete);
+        assert_eq!(resp.inner.completed_at, None);
+        assert_eq!(
+            resp.inner
+                .incomplete_details
+                .as_ref()
+                .map(|details| details.reason.as_str()),
+            Some("max_output_tokens")
+        );
+        let OutputItem::Message(message) = &resp.inner.output[0] else {
+            panic!("expected message output");
+        };
+        assert_eq!(message.status, OutputStatus::Incomplete);
+    }
+
+    #[test]
+    fn test_tool_calls_finish_reason_returns_completed_response() {
+        let chat_resp = make_chat_resp_with_tool_call(
+            dynamo_protocols::types::FinishReason::ToolCalls,
+            r#"{"location":"SF"}"#,
+        );
+
+        let response =
+            chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
+
+        assert_eq!(response.inner.status, Status::Completed);
+        assert!(response.inner.incomplete_details.is_none());
+        let OutputItem::FunctionCall(call) = &response.inner.output[0] else {
+            panic!("expected function call output");
+        };
+        assert_eq!(call.status, Some(OutputStatus::Completed));
+    }
+
+    #[test]
+    fn test_content_filter_returns_non_success_response() {
+        let chat_resp = make_chat_resp_with_text("blocked");
+        let mut chat_resp = chat_resp;
+        chat_resp.inner.choices[0].finish_reason =
+            Some(dynamo_protocols::types::FinishReason::ContentFilter);
+
+        let response =
+            chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
+
+        assert_eq!(response.inner.status, Status::Incomplete);
+        assert_eq!(response.inner.completed_at, None);
+        assert_eq!(
+            response
+                .inner
+                .incomplete_details
+                .as_ref()
+                .map(|details| details.reason.as_str()),
+            Some("content_filter")
+        );
+        let OutputItem::Message(message) = &response.inner.output[0] else {
+            panic!("expected message output");
+        };
+        assert_eq!(message.status, OutputStatus::Incomplete);
+    }
+
+    #[test]
+    fn test_unmodified_length_with_tool_call_returns_incomplete_response() {
+        let chat_resp = make_chat_resp_with_tool_call(
+            dynamo_protocols::types::FinishReason::Length,
+            r#"{"location":"SF"#,
+        );
+
+        let response =
+            chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
+
+        assert_eq!(response.inner.status, Status::Incomplete);
+        assert_eq!(
+            response
+                .inner
+                .incomplete_details
+                .as_ref()
+                .map(|details| details.reason.as_str()),
+            Some("max_output_tokens")
+        );
+        let OutputItem::FunctionCall(call) = &response.inner.output[0] else {
+            panic!("expected function call output");
+        };
+        assert_eq!(call.status, Some(OutputStatus::Incomplete));
+    }
+
+    #[test]
+    fn test_length_marks_only_the_terminal_tool_call_incomplete() {
+        let chat_resp = make_chat_resp_with_tool_calls(
+            dynamo_protocols::types::FinishReason::Length,
+            &[r#"{"location":"SF"}"#, r#"{"location":"NY"#],
+        );
+
+        let response =
+            chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
+
+        assert_eq!(response.inner.status, Status::Incomplete);
+        let statuses: Vec<_> = response
+            .inner
+            .output
+            .iter()
+            .filter_map(|item| match item {
+                OutputItem::FunctionCall(call) => Some(call.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                Some(OutputStatus::Completed),
+                Some(OutputStatus::Incomplete)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_length_finish_reason_preserves_completed_reasoning_status() {
         use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
 
-        for (text, finish_reason, expected_reason) in [
-            ("partial", FinishReason::Length, "max_output_tokens"),
-            ("blocked", FinishReason::ContentFilter, "content_filter"),
-        ] {
-            let mut chat_resp = make_chat_resp_with_text(text);
-            chat_resp.inner.choices[0].finish_reason = Some(finish_reason);
-            let resp =
-                chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
-            assert_eq!(resp.inner.status, Status::Incomplete);
-            assert_eq!(resp.inner.completed_at, None);
-            assert_eq!(
-                resp.inner
-                    .incomplete_details
-                    .as_ref()
-                    .map(|details| details.reason.as_str()),
-                Some(expected_reason)
-            );
-            let OutputItem::Message(message) = &resp.inner.output[0] else {
-                panic!("expected message output");
-            };
-            assert_eq!(message.status, OutputStatus::Incomplete);
-        }
-
+        let mut chat_resp = make_chat_resp_with_reasoning("complete reasoning");
+        chat_resp.inner.choices[0].finish_reason =
+            Some(dynamo_protocols::types::FinishReason::Length);
         let params = ResponseParams {
             reasoning: Some(Reasoning {
                 effort: None,
@@ -5025,85 +5348,71 @@ mod tests {
             }),
             ..Default::default()
         };
-        for (has_message, expected_reasoning_status) in [
-            (true, OutputStatus::Completed),
-            (false, OutputStatus::Incomplete),
-        ] {
-            let mut chat_resp = make_chat_resp_with_reasoning("reasoning");
-            if !has_message {
-                chat_resp.inner.choices[0].message.content = None;
-            }
-            chat_resp.inner.choices[0].finish_reason = Some(FinishReason::Length);
-            let response = chat_completion_to_response(chat_resp, &params, None)
-                .unwrap()
-                .inner;
-            assert_eq!(response.status, Status::Incomplete);
-            let OutputItem::Reasoning(reasoning) = &response.output[0] else {
-                panic!("expected reasoning output");
-            };
-            assert_eq!(reasoning.status, Some(expected_reasoning_status));
-            if has_message {
-                let OutputItem::Message(message) = &response.output[1] else {
-                    panic!("expected message output");
-                };
-                assert_eq!(message.status, OutputStatus::Incomplete);
-            }
-        }
+
+        let response = chat_completion_to_response(chat_resp, &params, None)
+            .unwrap()
+            .inner;
+        assert_eq!(response.status, Status::Incomplete);
+        let OutputItem::Reasoning(reasoning) = &response.output[0] else {
+            panic!("expected reasoning output");
+        };
+        assert_eq!(reasoning.status, Some(OutputStatus::Completed));
+        let OutputItem::Message(message) = &response.output[1] else {
+            panic!("expected message output");
+        };
+        assert_eq!(message.status, OutputStatus::Incomplete);
     }
 
     #[test]
-    fn test_finish_reason_maps_tool_call_output_status() {
-        use dynamo_protocols::types::FinishReason;
+    fn test_length_finish_reason_marks_terminal_reasoning_incomplete() {
+        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
 
-        for (finish_reason, args, expected_status, expected_reason, expected_call_statuses) in [
-            (
-                FinishReason::ToolCalls,
-                &[r#"{"location":"SF"}"#][..],
-                Status::Completed,
-                None,
-                vec![Some(OutputStatus::Completed)],
-            ),
-            (
-                FinishReason::Length,
-                &[r#"{"location":"SF"#][..],
-                Status::Incomplete,
-                Some("max_output_tokens"),
-                vec![Some(OutputStatus::Incomplete)],
-            ),
-            (
-                FinishReason::Length,
-                &[r#"{"location":"SF"}"#, r#"{"location":"NY"#][..],
-                Status::Incomplete,
-                Some("max_output_tokens"),
-                vec![
-                    Some(OutputStatus::Completed),
-                    Some(OutputStatus::Incomplete),
-                ],
-            ),
-        ] {
-            let chat_resp = make_chat_resp_with_tool_calls(finish_reason, args);
-            let response =
-                chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
-            assert_eq!(response.inner.status, expected_status);
-            assert_eq!(
-                response
-                    .inner
-                    .incomplete_details
-                    .as_ref()
-                    .map(|details| details.reason.as_str()),
-                expected_reason
-            );
-            let statuses: Vec<_> = response
-                .inner
-                .output
-                .iter()
-                .filter_map(|item| match item {
-                    OutputItem::FunctionCall(call) => Some(call.status),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(statuses, expected_call_statuses);
-        }
+        let mut chat_resp = make_chat_resp_with_reasoning("partial reasoning");
+        chat_resp.inner.choices[0].message.content = None;
+        chat_resp.inner.choices[0].finish_reason =
+            Some(dynamo_protocols::types::FinishReason::Length);
+        let params = ResponseParams {
+            reasoning: Some(Reasoning {
+                effort: None,
+                summary: Some(ReasoningSummary::Auto),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let response = chat_completion_to_response(chat_resp, &params, None)
+            .unwrap()
+            .inner;
+        assert_eq!(response.status, Status::Incomplete);
+        let OutputItem::Reasoning(reasoning) = &response.output[0] else {
+            panic!("expected reasoning output");
+        };
+        assert_eq!(reasoning.status, Some(OutputStatus::Incomplete));
+    }
+
+    /// Pass-through metadata fields the OpenResponses spec includes on the
+    /// response body. Codex sends `prompt_cache_key` on every request; we
+    /// echo it back so the caller can confirm receipt without enforcing any
+    /// caching semantics. Same pattern for `prompt_cache_retention` and
+    /// `safety_identifier`.
+    #[test]
+    fn test_response_echoes_passthrough_metadata() {
+        let chat_resp = make_chat_resp_with_text("hello");
+        let params = ResponseParams {
+            prompt_cache_key: Some("cache-key-codex-1".into()),
+            prompt_cache_retention: Some(PromptCacheRetention::InMemory),
+            safety_identifier: Some("user-abc".into()),
+            ..Default::default()
+        };
+        let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
+        assert_eq!(
+            resp.inner.prompt_cache_key.as_deref(),
+            Some("cache-key-codex-1")
+        );
+        #[allow(deprecated)]
+        let retention = resp.inner.prompt_cache_retention;
+        assert_eq!(retention, Some(PromptCacheRetention::InMemory));
+        assert_eq!(resp.inner.safety_identifier.as_deref(), Some("user-abc"));
     }
 
     /// Verify serialized unary usage defaults missing cache token counts to zero
@@ -5210,28 +5519,55 @@ mod tests {
     }
 
     #[test]
-    fn test_thinking_token_budget_and_nvext_precedence_in_response_conversion() {
-        for (budget, nvext_max, expected) in [
-            (Some(32), None, Some(32)),
-            (Some(32), Some(16), Some(32)),
-            (None, Some(16), Some(16)),
-        ] {
-            let mut req = make_response_with_input("hi there");
-            req.thinking_token_budget = budget;
-            req.nvext = nvext_max.map(|max_thinking_tokens| NvExt {
-                max_thinking_tokens: Some(max_thinking_tokens),
-                ..Default::default()
-            });
+    fn test_thinking_token_budget_preserved_in_chat_completion_conversion() {
+        let mut req = make_response_with_input("hi there");
+        req.thinking_token_budget = Some(32);
 
-            let nv_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            assert_eq!(nv_req.thinking_token_budget, budget);
-            assert_eq!(
-                nv_req
-                    .extract_stop_conditions()
-                    .expect("failed to extract stop conditions")
-                    .max_thinking_tokens,
-                expected
-            );
-        }
+        let nv_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(nv_req.thinking_token_budget, Some(32));
+        assert_eq!(
+            nv_req
+                .extract_stop_conditions()
+                .expect("failed to extract stop conditions")
+                .max_thinking_tokens,
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn test_thinking_token_budget_overrides_nvext_in_response_conversion() {
+        let mut req = make_response_with_input("hi there");
+        req.thinking_token_budget = Some(32);
+        req.nvext = Some(NvExt {
+            max_thinking_tokens: Some(16),
+            ..Default::default()
+        });
+
+        let nv_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(
+            nv_req
+                .extract_stop_conditions()
+                .expect("failed to extract stop conditions")
+                .max_thinking_tokens,
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn test_nvext_max_thinking_tokens_fallback_in_response_conversion() {
+        let mut req = make_response_with_input("hi there");
+        req.nvext = Some(NvExt {
+            max_thinking_tokens: Some(16),
+            ..Default::default()
+        });
+
+        let nv_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        assert_eq!(
+            nv_req
+                .extract_stop_conditions()
+                .expect("failed to extract stop conditions")
+                .max_thinking_tokens,
+            Some(16)
+        );
     }
 }

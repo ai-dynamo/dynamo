@@ -675,20 +675,36 @@ mod parsing_options_tests {
     }
 
     #[test]
-    fn disabling_tool_calls_retains_whole_response_decoders() {
-        for (tool, reasoning) in [
-            ("harmony", Some("gpt_oss")),
-            ("kimi_k3", Some("kimi_k3")),
-            ("kimi-k3", Some("kimi_k3")),
-            ("muse_glimmer", None),
-            ("muse", None),
-        ] {
+    fn disabling_tool_calls_retains_harmony_for_content_decoding() {
+        let options = ParsingOptions::new(Some("harmony".to_string()), Some("gpt_oss".to_string()))
+            .with_tool_call_parsing_enabled(false);
+
+        assert_eq!(options.tool_call_parser.as_deref(), Some("harmony"));
+        assert_eq!(options.reasoning_parser.as_deref(), Some("gpt_oss"));
+        assert!(options.suppress_tool_calls);
+    }
+
+    #[test]
+    fn disabling_tool_calls_retains_kimi_k3_for_content_decoding() {
+        for parser in ["kimi_k3", "kimi-k3"] {
             let options =
-                ParsingOptions::new(Some(tool.to_string()), reasoning.map(str::to_string))
+                ParsingOptions::new(Some(parser.to_string()), Some("kimi_k3".to_string()))
                     .with_tool_call_parsing_enabled(false);
 
-            assert_eq!(options.tool_call_parser.as_deref(), Some(tool));
-            assert_eq!(options.reasoning_parser.as_deref(), reasoning);
+            assert_eq!(options.tool_call_parser.as_deref(), Some(parser));
+            assert_eq!(options.reasoning_parser.as_deref(), Some("kimi_k3"));
+            assert!(options.suppress_tool_calls);
+        }
+    }
+
+    #[test]
+    fn disabling_tool_calls_retains_muse_for_content_decoding() {
+        for parser in ["muse_glimmer", "muse"] {
+            let options = ParsingOptions::new(Some(parser.to_string()), None)
+                .with_tool_call_parsing_enabled(false);
+
+            assert_eq!(options.tool_call_parser.as_deref(), Some(parser));
+            assert_eq!(options.reasoning_parser, None);
             assert!(options.suppress_tool_calls);
         }
     }

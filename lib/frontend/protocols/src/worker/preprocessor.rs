@@ -1075,10 +1075,13 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_token_ids_accepts_sequence_and_rejects_odd_bytes() {
-        let odd_payload = rmp_serde::to_vec_named(&PackedTokenIds(&[1, 0, 0])).unwrap();
-        assert!(rmp_serde::from_slice::<TokenIdsOnly>(&odd_payload).is_err());
+    fn packed_token_ids_reject_odd_byte_length() {
+        let payload = rmp_serde::to_vec_named(&PackedTokenIds(&[1, 0, 0])).unwrap();
+        assert!(rmp_serde::from_slice::<TokenIdsOnly>(&payload).is_err());
+    }
 
+    #[test]
+    fn sequence_token_ids_still_deserialize() {
         #[derive(serde::Serialize)]
         struct Seq {
             token_ids: Vec<TokenIdType>,
@@ -1401,25 +1404,11 @@ mod tests {
 
     /// `encoder_result` is the multimodal encoder handoff payload set by
     /// the frontend when forwarding a request to a downstream
-    /// Prefill/Aggregated worker. It defaults to `None` (absent from wire via
-    /// `skip_serializing_if`) and round-trips byte-identically when set.
+    /// Prefill/Aggregated worker. The wire shape is engine-opaque -- the
+    /// framework must round-trip the value byte-identical without
+    /// inspecting or wrapping it.
     #[test]
-    fn encoder_result_serde_round_trips_and_omits_none() {
-        let default_req = PreprocessedRequest::builder()
-            .model("test/model".to_string())
-            .token_ids(vec![1, 2, 3])
-            .stop_conditions(StopConditions::default())
-            .sampling_options(SamplingOptions::default())
-            .output_options(OutputOptions::default())
-            .build()
-            .unwrap();
-        assert!(default_req.encoder_result.is_none());
-        let json = serde_json::to_value(&default_req).unwrap();
-        assert!(
-            !json.as_object().unwrap().contains_key("encoder_result"),
-            "encoder_result must be absent from wire when None; got {json}"
-        );
-
+    fn encoder_result_round_trips_through_serde() {
         let payload = serde_json::json!({
             "embedding_handle": {
                 "shape": [1, 1024],
@@ -1428,13 +1417,41 @@ mod tests {
             },
             "processed_token_ids": [128_000_u32, 200_001_u32, 200_002_u32],
         });
-        let mut req = default_req;
-        req.encoder_result = Some(payload.clone());
+        let req = PreprocessedRequest::builder()
+            .model("test/model".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .encoder_result(Some(payload.clone()))
+            .build()
+            .unwrap();
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["encoder_result"], payload);
 
         let back: PreprocessedRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back.encoder_result, Some(payload));
+    }
+
+    /// `encoder_result` defaults to `None` and is absent from the
+    /// serialized payload when unset (via `skip_serializing_if`), matching
+    /// the convention used by sibling optional fields like `prefill_result`.
+    #[test]
+    fn encoder_result_is_absent_when_none() {
+        let req = PreprocessedRequest::builder()
+            .model("test/model".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        assert!(req.encoder_result.is_none());
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            !json.as_object().unwrap().contains_key("encoder_result"),
+            "encoder_result must be absent from wire when None; got {json}"
+        );
     }
 
     #[test]

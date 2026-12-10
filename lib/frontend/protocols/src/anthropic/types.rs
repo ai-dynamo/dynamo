@@ -2004,75 +2004,120 @@ mod tests {
     }
 
     #[test]
-    fn test_reasoning_segments_shapes_across_tool_calls() {
-        for (blocks, expected_segments, expected_flat, expected_tool_ids) in [
-            (
-                vec![thinking("A"), tool_use("t1"), thinking("B"), tool_use("t2")],
-                Some(&["A", "B", ""][..]),
-                Some("A\nB"),
-                &["t1", "t2"][..],
-            ),
-            (
-                vec![thinking("A"), tool_use("t1"), thinking("B")],
-                Some(&["A", "B"][..]),
-                Some("A\nB"),
-                &["t1"][..],
-            ),
-            (
-                vec![tool_use("t1"), thinking("A"), tool_use("t2")],
-                Some(&["", "A", ""][..]),
-                Some("A"),
-                &["t1", "t2"][..],
-            ),
-            (
-                vec![thinking("A"), thinking("B"), tool_use("t1"), tool_use("t2")],
-                Some(&["A\nB", "", ""][..]),
-                Some("A\nB"),
-                &["t1", "t2"][..],
-            ),
-            (
-                vec![tool_use("t1"), tool_use("t2")],
-                None,
-                None,
-                &["t1", "t2"][..],
-            ),
-        ] {
-            let msg = make_req(blocks);
-            match expected_segments {
-                Some(expected) => {
-                    let segs = msg
-                        .reasoning_content
-                        .as_ref()
-                        .expect("reasoning_content should be set")
-                        .segments()
-                        .expect("should be Segments variant");
-                    let actual: Vec<&str> = segs.iter().map(String::as_str).collect();
-                    assert_eq!(actual.as_slice(), expected);
-                    assert_eq!(
-                        msg.reasoning_content
-                            .as_ref()
-                            .unwrap()
-                            .to_flat_string()
-                            .as_str(),
-                        expected_flat.unwrap()
-                    );
-                }
-                None => {
-                    assert!(
-                        msg.reasoning_content.is_none(),
-                        "no reasoning means no reasoning_content"
-                    );
-                }
-            }
-            let tool_ids: Vec<&str> = msg
-                .tool_calls
-                .as_ref()
-                .expect("tool_calls should be set")
-                .iter()
-                .map(|tc| tc.id.as_str())
-                .collect();
-            assert_eq!(tool_ids.as_slice(), expected_tool_ids);
-        }
+    fn test_interleaved_thinking_and_tool_calls() {
+        // [Thinking("A"), ToolUse("t1"), Thinking("B"), ToolUse("t2")]
+        // segments = ["A", "B", ""] (trailing empty), tool_calls = [t1, t2]
+        let msg = make_req(vec![
+            thinking("A"),
+            tool_use("t1"),
+            thinking("B"),
+            tool_use("t2"),
+        ]);
+
+        let segs = msg
+            .reasoning_content
+            .as_ref()
+            .expect("reasoning_content should be set")
+            .segments()
+            .expect("should be Segments variant");
+        assert_eq!(segs.len(), 3); // tool_calls.len() + 1
+        assert_eq!(segs[0], "A");
+        assert_eq!(segs[1], "B");
+        assert_eq!(segs[2], ""); // no trailing reasoning
+
+        assert_eq!(
+            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
+            "A\nB"
+        );
+
+        let tcs = msg.tool_calls.as_ref().expect("tool_calls should be set");
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0].id, "t1");
+        assert_eq!(tcs[1].id, "t2");
+    }
+
+    #[test]
+    fn test_trailing_reasoning_preserved_in_segments() {
+        // [Thinking("A"), ToolUse("t1"), Thinking("B")]
+        // segments = ["A", "B"], trailing reasoning "B" must appear in segments[1]
+        let msg = make_req(vec![thinking("A"), tool_use("t1"), thinking("B")]);
+
+        let segs = msg
+            .reasoning_content
+            .as_ref()
+            .expect("reasoning_content should be set")
+            .segments()
+            .expect("should be Segments variant");
+        assert_eq!(segs.len(), 2); // 1 tool call + 1 trailing
+        assert_eq!(segs[0], "A");
+        assert_eq!(segs[1], "B"); // trailing reasoning preserved
+
+        assert_eq!(
+            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
+            "A\nB"
+        );
+    }
+
+    #[test]
+    fn test_tool_use_before_thinking() {
+        // [ToolUse("t1"), Thinking("A"), ToolUse("t2")]
+        // segments = ["", "A", ""] — empty first segment, reasoning before t2
+        let msg = make_req(vec![tool_use("t1"), thinking("A"), tool_use("t2")]);
+
+        let segs = msg
+            .reasoning_content
+            .as_ref()
+            .expect("reasoning_content should be set")
+            .segments()
+            .expect("should be Segments variant");
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0], ""); // no reasoning before t1
+        assert_eq!(segs[1], "A");
+        assert_eq!(segs[2], ""); // no trailing
+
+        assert_eq!(
+            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
+            "A"
+        );
+    }
+
+    #[test]
+    fn test_all_thinking_then_all_tools() {
+        // [Thinking("A"), Thinking("B"), ToolUse("t1"), ToolUse("t2")]
+        // segments = ["A\nB", "", ""] — all reasoning before first tool
+        let msg = make_req(vec![
+            thinking("A"),
+            thinking("B"),
+            tool_use("t1"),
+            tool_use("t2"),
+        ]);
+
+        let segs = msg
+            .reasoning_content
+            .as_ref()
+            .expect("reasoning_content should be set")
+            .segments()
+            .expect("should be Segments variant");
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0], "A\nB");
+        assert_eq!(segs[1], "");
+        assert_eq!(segs[2], "");
+
+        assert_eq!(
+            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
+            "A\nB"
+        );
+    }
+
+    #[test]
+    fn test_tool_calls_no_thinking_produces_no_segments() {
+        // [ToolUse("t1"), ToolUse("t2")] — all empty segments → reasoning_content = None
+        let msg = make_req(vec![tool_use("t1"), tool_use("t2")]);
+
+        assert!(
+            msg.reasoning_content.is_none(),
+            "no reasoning means no reasoning_content"
+        );
     }
 
     #[test]
@@ -2099,67 +2144,75 @@ mod tests {
     }
 
     #[test]
-    fn test_optional_anthropic_request_fields_deserialization() {
-        let cache_req: AnthropicCreateMessageRequest = serde_json::from_str(
-            r#"{
-                "model": "test",
-                "max_tokens": 100,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Hello", "cache_control": {"type": "ephemeral"}},
-                        {"type": "text", "text": "World"}
-                    ]
-                }],
-                "system": "You are helpful."
-            }"#,
-        )
-        .unwrap();
-        let system = cache_req.system.as_ref().unwrap();
-        assert_eq!(system.text, "You are helpful.");
-        assert!(system.cache_control.is_none());
-        match &cache_req.messages[0].content {
+    fn test_per_block_cache_control_deserialization() {
+        let json = r#"{
+            "model": "test",
+            "max_tokens": 100,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "World"}
+                ]
+            }]
+        }"#;
+        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
+        match &req.messages[0].content {
             AnthropicMessageContent::Blocks { content } => {
-                assert!(matches!(
-                    &content[0],
-                    AnthropicContentBlock::Text {
-                        cache_control: Some(_),
-                        ..
+                match &content[0] {
+                    AnthropicContentBlock::Text { cache_control, .. } => {
+                        assert!(cache_control.is_some());
                     }
-                ));
-                assert!(matches!(
-                    &content[1],
-                    AnthropicContentBlock::Text {
-                        cache_control: None,
-                        ..
+                    other => panic!("expected Text, got {other:?}"),
+                }
+                match &content[1] {
+                    AnthropicContentBlock::Text { cache_control, .. } => {
+                        assert!(cache_control.is_none());
                     }
-                ));
+                    other => panic!("expected Text, got {other:?}"),
+                }
             }
             _ => panic!("expected blocks"),
         }
+    }
 
-        let citations_req: AnthropicCreateMessageRequest = serde_json::from_str(
-            r#"{
-                "model": "test",
-                "max_tokens": 100,
-                "messages": [{
-                    "role": "assistant",
-                    "content": [{
+    #[test]
+    fn test_system_string_no_cache_control() {
+        let json = r#"{
+            "model": "test",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "system": "You are helpful."
+        }"#;
+        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
+        let system = req.system.as_ref().unwrap();
+        assert_eq!(system.text, "You are helpful.");
+        assert!(system.cache_control.is_none());
+    }
+
+    #[test]
+    fn test_text_block_with_citations() {
+        let json = r#"{
+            "model": "test",
+            "max_tokens": 100,
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {
                         "type": "text",
                         "text": "According to the document...",
                         "citations": [
                             {"type": "char_location", "cited_text": "relevant text", "document_index": 0, "start_char_index": 0, "end_char_index": 13}
                         ]
-                    }]
-                }],
-                "tools": [{"name": "get_weather", "description": "Get weather", "input_schema": {"type": "object"}}],
-                "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
-            }"#,
-        )
-        .unwrap();
-        match &citations_req.messages[0].content {
+                    }
+                ]
+            }]
+        }"#;
+        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
+        match &req.messages[0].content {
             AnthropicMessageContent::Blocks { content } => match &content[0] {
                 AnthropicContentBlock::Text { citations, .. } => {
+                    assert!(citations.is_some());
                     let cites = citations.as_ref().unwrap();
                     assert_eq!(cites.len(), 1);
                     assert_eq!(cites[0]["type"], "char_location");
@@ -2168,7 +2221,19 @@ mod tests {
             },
             _ => panic!("expected blocks"),
         }
-        match &citations_req.tool_choice {
+    }
+
+    #[test]
+    fn test_disable_parallel_tool_use() {
+        let json = r#"{
+            "model": "test",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [{"name": "get_weather", "description": "Get weather", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
+        }"#;
+        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
+        match &req.tool_choice {
             Some(AnthropicToolChoice::Simple(s)) => {
                 assert_eq!(s.choice_type, AnthropicToolChoiceMode::Auto);
                 assert_eq!(s.disable_parallel_tool_use, Some(true));
@@ -2705,46 +2770,78 @@ mod anthropic_types_tests {
     }
 
     #[test]
-    fn recover_completed_members_handles_boundaries_escapes_and_prefixes() {
+    fn final_member_without_closing_brace_is_recovered_when_provably_complete() {
         assert_eq!(
             tool_use_input("record_literal", r#"{"label":"done""#, true),
             Some(serde_json::json!({"label": "done"}))
         );
-        for (raw, expected) in [
-            (r#"{"count": 2 "#, Some(serde_json::json!({"count": 2}))),
-            (r#"{"ok": true "#, Some(serde_json::json!({"ok": true}))),
-            (r#"{"ok": false "#, Some(serde_json::json!({"ok": false}))),
-            (
-                r#"{"value": null "#,
-                Some(serde_json::json!({"value": null})),
-            ),
-            // Undelimited scalar prefixes are not provably complete.
-            (r#"{"count": 2"#, None),
-            (r#"{"ok": tru"#, None),
-            (r#"{"value": nul"#, None),
-            // Truncated inside the FIRST value or not an object: nothing completed.
-            (r#"{"label": "customer-eo"#, None),
-            ("{", None),
-            ("", None),
-            (r#"["a", "b""#, None),
-            // Commas inside strings or nested values are not top-level boundaries.
-            (
-                r#"{"a": "x, y", "b": "unterminated"#,
-                Some(serde_json::json!({"a": "x, y"})),
-            ),
-            (
-                r#"{"a": {"p": 1, "q": 2}, "b": [1, 2], "c": "cut"#,
-                Some(serde_json::json!({"a": {"p": 1, "q": 2}, "b": [1, 2]})),
-            ),
-            // Escaped quotes do not close the string value.
-            (
-                r#"{"a": "he said \"hi\", ok", "b": "cut"#,
-                Some(serde_json::json!({"a": r#"he said "hi", ok"#})),
-            ),
-        ] {
-            let actual = recover_completed_members(raw).map(serde_json::Value::Object);
-            assert_eq!(actual, expected, "{raw}");
-        }
+        assert_eq!(
+            recover_completed_members(r#"{"count": 2 "#).unwrap()["count"],
+            2
+        );
+        assert_eq!(
+            recover_completed_members(r#"{"ok": true "#).unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            recover_completed_members(r#"{"ok": false "#).unwrap()["ok"],
+            false
+        );
+        assert_eq!(
+            recover_completed_members(r#"{"value": null "#).unwrap()["value"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn undelimited_scalar_prefix_is_not_recovered() {
+        assert_eq!(recover_completed_members(r#"{"count": 2"#), None);
+        assert_eq!(recover_completed_members(r#"{"ok": tru"#), None);
+        assert_eq!(recover_completed_members(r#"{"value": nul"#), None);
+    }
+
+    #[test]
+    fn nothing_is_recovered_before_the_first_member_closes() {
+        // Truncated inside the FIRST value: no member ever completed, so there is
+        // nothing to show and inventing one would fabricate an argument.
+        assert_eq!(recover_completed_members(r#"{"label": "customer-eo"#), None);
+        assert_eq!(recover_completed_members("{"), None);
+        assert_eq!(recover_completed_members(""), None);
+        // Not an object at all.
+        assert_eq!(recover_completed_members(r#"["a", "b""#), None);
+    }
+
+    #[test]
+    fn commas_inside_strings_and_nested_values_are_not_member_boundaries() {
+        // A comma inside a string value must not be mistaken for a member boundary.
+        let raw = r#"{"a": "x, y", "b": "unterminated"#;
+        let recovered = recover_completed_members(raw).expect("`a` completed");
+        assert_eq!(recovered.get("a").and_then(|v| v.as_str()), Some("x, y"));
+        assert_eq!(recovered.len(), 1);
+
+        // A comma inside a nested object or array belongs to that value, not the
+        // top-level member list.
+        let raw = r#"{"a": {"p": 1, "q": 2}, "b": [1, 2], "c": "cut"#;
+        let recovered = recover_completed_members(raw).expect("`a` and `b` completed");
+        assert_eq!(
+            recovered.get("a"),
+            Some(&serde_json::json!({"p": 1, "q": 2}))
+        );
+        assert_eq!(recovered.get("b"), Some(&serde_json::json!([1, 2])));
+        assert!(!recovered.contains_key("c"));
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_end_the_string() {
+        // The `\"` must not be read as closing the value, which would make the
+        // following comma look like a top-level boundary.
+        let raw = r#"{"a": "he said \"hi\", ok", "b": "cut"#;
+        let recovered = recover_completed_members(raw).expect("`a` completed");
+        assert_eq!(
+            recovered.get("a").and_then(|v| v.as_str()),
+            Some(r#"he said "hi", ok"#)
+        );
+        assert_eq!(recovered.len(), 1);
     }
 }
 
@@ -2765,29 +2862,53 @@ mod thinking_control_tests {
     }
 
     #[test]
-    fn thinking_modes_map_to_chat_template_args() {
-        for (thinking, expected_enable_thinking) in [
-            (
-                Some(serde_json::json!({"type": "enabled", "budget_tokens": 1024})),
-                Some(true),
-            ),
-            (Some(serde_json::json!({"type": "disabled"})), Some(false)),
-            (None, None),
-            (Some(serde_json::Value::Null), None),
-            (Some(serde_json::json!({"type": "adaptive"})), None),
-            (Some(serde_json::json!({"type": "unknown"})), None),
-        ] {
-            let converted =
-                NvCreateChatCompletionRequest::try_from(request_with_thinking(thinking.clone()))
-                    .unwrap();
-            match expected_enable_thinking {
-                Some(expected) => assert_eq!(
-                    converted.chat_template_args.unwrap()["enable_thinking"],
-                    expected,
-                    "{thinking:?}"
-                ),
-                None => assert!(converted.chat_template_args.is_none(), "{thinking:?}"),
-            }
+    fn enabled_thinking_survives_conversion() {
+        let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
+            serde_json::json!({"type": "enabled", "budget_tokens": 1024}),
+        )))
+        .unwrap();
+        assert_eq!(
+            converted.chat_template_args.unwrap()["enable_thinking"],
+            true
+        );
+    }
+
+    #[test]
+    fn disabled_thinking_survives_conversion() {
+        let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
+            serde_json::json!({"type": "disabled"}),
+        )))
+        .unwrap();
+        assert_eq!(
+            converted.chat_template_args.unwrap()["enable_thinking"],
+            false
+        );
+    }
+
+    #[test]
+    fn omitted_thinking_keeps_template_default() {
+        let converted =
+            NvCreateChatCompletionRequest::try_from(request_with_thinking(None)).unwrap();
+        assert!(converted.chat_template_args.is_none());
+    }
+
+    #[test]
+    fn null_thinking_keeps_template_default() {
+        let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
+            serde_json::Value::Null,
+        )))
+        .unwrap();
+        assert!(converted.chat_template_args.is_none());
+    }
+
+    #[test]
+    fn other_thinking_modes_keep_existing_behavior() {
+        for mode in ["adaptive", "unknown"] {
+            let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
+                serde_json::json!({"type": mode}),
+            )))
+            .unwrap();
+            assert!(converted.chat_template_args.is_none(), "{mode}");
         }
     }
 

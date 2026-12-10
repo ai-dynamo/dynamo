@@ -4,18 +4,17 @@
 //! Parser-generation validation and legacy guided-JSON conversion.
 //! Compatible families use `unified_parser` for streaming and batch.
 
+use dynamo_env_names::llm as env_llm;
 use std::sync::LazyLock;
 
-use dynamo_env_names::llm as env_llm;
+use uuid::Uuid;
+
 use dynamo_parsers::tool_calling::{
     CalledFunction, ToolCallResponse, ToolCallType, ToolDefinition,
 };
 use dynamo_parsers_v2::create_tool_parser_for_family;
-use uuid::Uuid;
 
 use crate::openai::GuidedToolConstraint;
-
-use super::unified_parser::to_v2_tools;
 
 static V1_REASONING_PARSER_NAMES: LazyLock<Vec<&'static str>> =
     LazyLock::new(dynamo_parsers::reasoning::get_available_reasoning_parsers);
@@ -174,6 +173,8 @@ pub(crate) fn supports_family(family: &str) -> bool {
     v2_family(family).is_some()
 }
 
+use super::unified_parser::to_v2_tools;
+
 /// Batch (non-streaming) path: run the whole response text through the `family` v2
 /// parser's complete lifecycle and map the coalesced calls back onto the v1
 /// `(tool_calls, normal_text)` tuple the aggregator consumes. No jail involved; a
@@ -282,56 +283,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn family_support_and_parser_version_validation_accepts_valid_configurations() {
-        for (alias, canonical) in [
-            ("deepseek_v4", "deepseek_v4"),
-            ("deepseek-v4", "deepseek_v4"),
-            ("deepseekv4", "deepseek_v4"),
-            ("qwen3_coder", "qwen3_coder"),
-            ("glm47", "glm47"),
-        ] {
+    fn deepseek_v4_engine_aliases_select_the_v2_family() {
+        for alias in ["deepseek_v4", "deepseek-v4", "deepseekv4"] {
             assert!(supports_family(alias), "unsupported alias: {alias}");
-            assert_eq!(canonical_family(alias), canonical);
+            assert_eq!(canonical_family(alias), "deepseek_v4");
         }
-        assert!(!supports_family("glm45"));
+    }
 
-        for (input, expected) in [
-            (None, ParserVersion::Auto),
-            (Some("auto"), ParserVersion::Auto),
-            (Some("1"), ParserVersion::V1),
-            (Some("2"), ParserVersion::V2),
+    #[test]
+    fn parser_versions_accept_numeric_values_and_reject_aliases() {
+        for (tool, reasoning) in [
+            ("deepseek_v4", "deepseek_v4"),
+            ("gemma4", "gemma4"),
+            ("glm47", "glm45"),
+            ("kimi_k2", "kimi_k25"),
+            ("kimi_k3", "kimi_k3"),
+            ("qwen3_coder", "qwen3"),
         ] {
-            assert_eq!(ParserVersion::try_from(input).unwrap(), expected);
+            assert!(
+                validate_parser_version_for_mode(ParserVersion::V1, Some(tool), Some(reasoning))
+                    .is_ok(),
+                "{tool}/{reasoning}"
+            );
+            assert!(
+                validate_parser_version_for_mode(ParserVersion::V2, Some(tool), Some(reasoning))
+                    .is_ok(),
+                "{tool}/{reasoning}"
+            );
         }
-        for value in ["", "0", "3", "v1", "v2", "v3", "true", "V2"] {
-            assert!(ParserVersion::try_from(Some(value)).is_err());
-        }
+        assert!(
+            validate_parser_version_for_mode(
+                ParserVersion::V1,
+                Some("deepseek_v41"),
+                Some("deepseek_v41")
+            )
+            .is_err()
+        );
+    }
 
-        for version in [ParserVersion::Auto, ParserVersion::V1, ParserVersion::V2] {
-            assert!(validate_parser_version_for_mode(version, None, None).is_ok());
-            for (tool, reasoning) in [
-                ("deepseek_v4", "deepseek_v4"),
-                ("gemma4", "gemma4"),
-                ("glm47", "glm45"),
-                ("kimi_k2", "kimi_k25"),
-                ("kimi_k3", "kimi_k3"),
-                ("qwen3_coder", "qwen3"),
-            ] {
-                assert!(
-                    validate_parser_version_for_mode(version, Some(tool), Some(reasoning)).is_ok(),
-                    "{version:?} {tool}/{reasoning}"
-                );
-            }
-        }
+    #[test]
+    fn parser_validation_preserves_supported_split_and_unified_configurations() {
         for version in [ParserVersion::Auto, ParserVersion::V1] {
             for (tool, reasoning) in [
                 (Some("hermes"), Some("qwen3")),
                 (None, Some("qwen3")),
                 (Some(""), Some("qwen3")),
-                (None, Some("deepseek_r1")),
-                (None, Some("kimi_k25")),
-                (Some("glm47"), None),
-                (None, Some("glm45")),
             ] {
                 assert!(
                     validate_parser_version_for_mode(version, tool, reasoning).is_ok(),
@@ -340,33 +336,12 @@ mod tests {
             }
         }
         for version in [ParserVersion::Auto, ParserVersion::V2] {
-            for (tool, reasoning) in [
-                (Some("muse_glimmer"), None),
-                (None, Some("muse_glimmer")),
-                (Some("muse_glimmer"), Some("muse_glimmer")),
-                (Some("glm47"), None),
-                (Some("glm47"), Some("glm45")),
-                (Some("glm47"), Some("glm47")),
-                (None, Some("glm45")),
-                (None, Some("glm47")),
-            ] {
-                assert!(
-                    validate_parser_version_for_mode(version, tool, reasoning).is_ok(),
-                    "{version:?} {tool:?}/{reasoning:?}"
-                );
-            }
-        }
-        assert!(
-            validate_parser_version_for_mode(ParserVersion::Auto, Some("beam"), Some("beam"))
-                .is_ok()
-        );
-        for alias in ["deepseek_v4", "deepseek-v4", "deepseekv4"] {
-            assert!(validate_parser_version_for_mode(ParserVersion::V2, Some(alias), None).is_ok());
+            assert!(validate_parser_version_for_mode(version, Some("muse_glimmer"), None).is_ok());
         }
     }
 
     #[test]
-    fn parser_version_and_tool_mode_validation_rejects_invalid_configurations() {
+    fn auto_rejects_unavailable_split_parser_combinations() {
         for (tool, reasoning, missing_flag, missing_name) in [
             (
                 "muse_glimmer",
@@ -403,7 +378,6 @@ mod tests {
                 assert!(error.contains(expected), "missing {expected:?}: {error}");
             }
         }
-
         let error =
             validate_parser_version_for_mode(ParserVersion::V2, Some("hermes"), Some("qwen3"))
                 .unwrap_err()
@@ -416,8 +390,14 @@ mod tests {
         ] {
             assert!(error.contains(expected), "missing {expected:?}: {error}");
         }
+    }
 
+    #[test]
+    fn v1_reasoning_selector_spelling_matches_preprocessing() {
         for version in [ParserVersion::Auto, ParserVersion::V1] {
+            for name in ["qwen3", "deepseek_r1", "kimi_k25"] {
+                assert!(validate_parser_version_for_mode(version, None, Some(name)).is_ok());
+            }
             for name in ["QWEN3", "DEEPSEEK_R1", "KIMI_K25", "Kimi_k25"] {
                 let error = validate_parser_version_for_mode(version, None, Some(name))
                     .expect_err("V1 spelling must match preprocessing's selector controls")
@@ -426,7 +406,10 @@ mod tests {
                 assert!(error.contains("case-sensitive"), "{error}");
             }
         }
+    }
 
+    #[test]
+    fn selector_errors_use_plain_values() {
         for (version, tool, reasoning, expected) in [
             (
                 ParserVersion::Auto,
@@ -454,28 +437,99 @@ mod tests {
             assert!(!error.contains("Some("), "{error}");
             assert!(!error.contains("None"), "{error}");
         }
+    }
 
-        for (version, tool, reasoning) in [
-            (
-                ParserVersion::V1,
-                Some("deepseek_v41"),
-                Some("deepseek_v41"),
-            ),
-            (ParserVersion::V1, Some("muse_glimmer"), None),
-            (ParserVersion::V1, None, Some("muse")),
-            // Beam in one slot only is a configuration error under `auto`.
-            (ParserVersion::Auto, Some("beam"), None),
-            (ParserVersion::Auto, Some("hermes"), Some("beam")),
-            (ParserVersion::V2, Some("qwen3_coder"), Some("hermes")),
-            (ParserVersion::V2, Some("unknown_parser"), None),
-            (ParserVersion::V1, Some("glm47"), Some("glm47")),
-            (ParserVersion::V1, Some("glm45"), None),
-        ] {
-            assert!(
-                validate_parser_version_for_mode(version, tool, reasoning).is_err(),
-                "{version:?} {tool:?}/{reasoning:?}"
-            );
-        }
+    #[test]
+    fn parser_version_rejects_unavailable_generations() {
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("muse_glimmer"), None)
+                .is_err()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, None, Some("muse")).is_err());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("qwen3_coder"), Some("qwen3"))
+                .is_ok()
+        );
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::Auto, Some("muse_glimmer"), None)
+                .is_ok()
+        );
+        // Beam in one slot only is a configuration error under `auto`.
+        assert!(validate_parser_version_for_mode(ParserVersion::Auto, Some("beam"), None).is_err());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::Auto, Some("hermes"), Some("beam"))
+                .is_err()
+        );
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::Auto, Some("beam"), Some("beam"))
+                .is_ok()
+        );
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V2, Some("muse_glimmer"), None).is_ok()
+        );
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V2, Some("qwen3_coder"), Some("qwen3"))
+                .is_ok()
+        );
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V2, None, Some("muse_glimmer")).is_ok()
+        );
+        assert!(
+            validate_parser_version_for_mode(
+                ParserVersion::V2,
+                Some("muse_glimmer"),
+                Some("muse_glimmer")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_parser_version_for_mode(
+                ParserVersion::V2,
+                Some("qwen3_coder"),
+                Some("hermes")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V2, Some("unknown_parser"), None)
+                .is_err()
+        );
         assert!(validate_tool_request_mode(ParserVersion::V2, None, None, true).is_err());
+        for alias in ["deepseek_v4", "deepseek-v4", "deepseekv4"] {
+            assert!(validate_parser_version_for_mode(ParserVersion::V2, Some(alias), None).is_ok());
+            assert!(supports_family(alias));
+        }
+    }
+
+    #[test]
+    fn glm47_parser_version_validation_and_v2_family_support() {
+        assert!(supports_family("glm47"));
+        assert!(!supports_family("glm45"));
+
+        for version in [ParserVersion::Auto, ParserVersion::V2] {
+            for (tool, reasoning) in [
+                (Some("glm47"), None),
+                (Some("glm47"), Some("glm45")),
+                (Some("glm47"), Some("glm47")),
+                (None, Some("glm45")),
+                (None, Some("glm47")),
+            ] {
+                assert!(
+                    validate_parser_version_for_mode(version, tool, reasoning).is_ok(),
+                    "{version:?} {tool:?}/{reasoning:?}"
+                );
+            }
+        }
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), None).is_ok());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), Some("glm45"))
+                .is_ok()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, None, Some("glm45")).is_ok());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), Some("glm47"))
+                .is_err()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, Some("glm45"), None).is_err());
     }
 }

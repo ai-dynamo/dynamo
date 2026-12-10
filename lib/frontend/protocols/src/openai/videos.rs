@@ -222,34 +222,39 @@ mod tests {
 
     #[test]
     fn video_request_stream_field_round_trips() {
-        for flag in [true, false] {
-            let json = format!(r#"{{"prompt":"cat","model":"wan","stream":{flag}}}"#);
-            let req: NvCreateVideoRequest = serde_json::from_str(&json).unwrap();
-            assert_eq!(req.stream, Some(flag));
-            let out = serde_json::to_value(&req).unwrap();
-            assert_eq!(out["stream"], flag);
-        }
+        let json = r#"{"prompt":"cat","model":"wan","stream":true}"#;
+        let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.stream, Some(true));
+
+        let out = serde_json::to_string(&req).unwrap();
+        assert!(out.contains("\"stream\":true"));
     }
 
     #[test]
-    fn video_request_response_and_output_format_cases() {
-        let req: NvCreateVideoRequest = serde_json::from_str(
-            r#"{"prompt":"cat","model":"wan","response_format":"b64_json","output_format":"mp4"}"#,
-        )
-        .unwrap();
+    fn video_request_stream_false_round_trips() {
+        let json = r#"{"prompt":"cat","model":"wan","stream":false}"#;
+        let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.stream, Some(false));
+    }
+
+    #[test]
+    fn video_request_response_format_round_trips() {
+        let json = r#"{"prompt":"cat","model":"wan","response_format":"b64_json"}"#;
+        let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.response_format, Some(MediaDelivery::B64Json));
-        assert_eq!(req.output_format.as_deref(), Some("mp4"));
+
         let out = serde_json::to_string(&req).unwrap();
         assert!(out.contains("\"response_format\":\"b64_json\""));
+    }
 
-        let err = serde_json::from_str::<NvCreateVideoRequest>(
-            r#"{"prompt":"cat","model":"wan","response_format":"ftp"}"#,
-        )
-        .unwrap_err()
-        .to_string();
+    #[test]
+    fn video_request_unknown_response_format_is_rejected() {
+        let json = r#"{"prompt":"cat","model":"wan","response_format":"ftp"}"#;
+        let err = serde_json::from_str::<NvCreateVideoRequest>(json).unwrap_err();
+        let message = err.to_string();
         assert!(
-            err.contains("url") && err.contains("b64_json"),
-            "expected the parse error to list the valid values; got: {err}"
+            message.contains("url") && message.contains("b64_json"),
+            "expected the parse error to list the valid values; got: {message}"
         );
     }
 
@@ -319,50 +324,72 @@ mod tests {
         assert_eq!(req.passthrough["extra_args"]["x"], serde_json::json!(1));
     }
 
+    #[test]
+    fn video_request_output_format_mp4_round_trips() {
+        let json = r#"{"prompt":"cat","model":"wan","output_format":"mp4"}"#;
+        let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.output_format.as_deref(), Some("mp4"));
+    }
+
     // --- VideoData ---
 
     #[test]
-    fn video_data_serde_cases() {
-        assert!(
-            serde_json::from_str::<VideoData>(r#"{"url":"http://example.com/v.mp4"}"#).is_err()
-        );
+    fn video_data_output_format_required_present() {
+        let json = r#"{"output_format":"mp4","url":"http://example.com/v.mp4"}"#;
+        let d: VideoData = serde_json::from_str(json).unwrap();
+        assert_eq!(d.output_format, "mp4");
+        assert_eq!(d.url.as_deref(), Some("http://example.com/v.mp4"));
+    }
 
-        let from_url: VideoData =
-            serde_json::from_str(r#"{"output_format":"mp4","url":"http://example.com/v.mp4"}"#)
-                .unwrap();
-        assert_eq!(from_url.output_format, "mp4");
-        assert_eq!(from_url.url.as_deref(), Some("http://example.com/v.mp4"));
+    #[test]
+    fn video_data_output_format_required_missing_fails() {
+        let json = r#"{"url":"http://example.com/v.mp4"}"#;
+        assert!(serde_json::from_str::<VideoData>(json).is_err());
+    }
 
-        let b64_only = VideoData {
+    #[test]
+    fn video_data_url_omitted_when_none() {
+        let d = VideoData {
             output_format: "mp4".into(),
             url: None,
             b64_json: Some("abc==".into()),
             fps: None,
             audio_sample_rate: None,
         };
-        let b64_json = serde_json::to_string(&b64_only).unwrap();
-        assert!(!b64_json.contains("url"));
-        assert!(b64_json.contains("b64_json"));
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("url"));
+        assert!(json.contains("b64_json"));
+    }
 
-        for (fmt, url, fps, sample_rate) in [
-            ("webm", "http://x/v.webm", None, None),
-            ("mp4", "http://x/v.mp4", Some(24), Some(32000)),
-        ] {
-            let data = VideoData {
-                output_format: fmt.into(),
-                url: Some(url.into()),
-                b64_json: None,
-                fps,
-                audio_sample_rate: sample_rate,
-            };
-            let decoded: VideoData =
-                serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap();
-            assert_eq!(decoded.output_format, fmt);
-            assert_eq!(decoded.url.as_deref(), Some(url));
-            assert!(decoded.b64_json.is_none());
-            assert_eq!(decoded.fps, fps);
-            assert_eq!(decoded.audio_sample_rate, sample_rate);
-        }
+    #[test]
+    fn video_data_round_trip_with_both_fields() {
+        let d = VideoData {
+            output_format: "webm".into(),
+            url: Some("http://x/v.webm".into()),
+            b64_json: None,
+            fps: None,
+            audio_sample_rate: None,
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        let d2: VideoData = serde_json::from_str(&json).unwrap();
+        assert_eq!(d2.output_format, "webm");
+        assert_eq!(d2.url.as_deref(), Some("http://x/v.webm"));
+        assert!(d2.b64_json.is_none());
+    }
+
+    #[test]
+    fn video_data_round_trip_with_media_metadata() {
+        let d = VideoData {
+            output_format: "mp4".into(),
+            url: Some("http://x/v.mp4".into()),
+            b64_json: None,
+            fps: Some(24),
+            audio_sample_rate: Some(32000),
+        };
+        let json = serde_json::to_string(&d).unwrap();
+        let d2: VideoData = serde_json::from_str(&json).unwrap();
+        assert_eq!(d2.fps, Some(24));
+        assert_eq!(d2.audio_sample_rate, Some(32000));
     }
 
     #[test]

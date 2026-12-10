@@ -748,7 +748,6 @@ mod tests {
     #[test]
     fn test_ttft_ms() {
         let tracker = RequestTracker::new();
-        assert!(tracker.ttft_ms().is_none());
         thread::sleep(Duration::from_millis(10));
         tracker.record_first_token();
 
@@ -757,16 +756,13 @@ mod tests {
     }
 
     #[test]
-    fn test_avg_itl_ms() {
-        let single_tok = RequestTracker::new();
-        single_tok.record_first_token();
-        single_tok.record_osl(1);
-        single_tok.record_finish();
-        assert!(
-            single_tok.avg_itl_ms().is_none(),
-            "avg ITL should be None with < 2 output tokens"
-        );
+    fn test_ttft_ms_none_before_first_token() {
+        let tracker = RequestTracker::new();
+        assert!(tracker.ttft_ms().is_none());
+    }
 
+    #[test]
+    fn test_avg_itl_ms() {
         let tracker = RequestTracker::new();
         tracker.record_first_token();
         thread::sleep(Duration::from_millis(20));
@@ -778,20 +774,37 @@ mod tests {
     }
 
     #[test]
-    fn test_kv_hit_rate() {
-        let zero_isl = RequestTracker::new();
-        zero_isl.record_kv_hit(0.0, 0);
-        assert!(
-            zero_isl.kv_hit_rate().is_none(),
-            "KV hit rate should be None when isl_blocks is 0"
-        );
+    fn test_avg_itl_ms_none_with_single_token() {
+        let tracker = RequestTracker::new();
+        tracker.record_first_token();
+        tracker.record_osl(1);
+        tracker.record_finish();
 
+        assert!(
+            tracker.avg_itl_ms().is_none(),
+            "avg ITL should be None with < 2 output tokens"
+        );
+    }
+
+    #[test]
+    fn test_kv_hit_rate() {
         let tracker = RequestTracker::new();
         tracker.record_kv_hit(3.0, 10);
+
         let rate = tracker.kv_hit_rate().unwrap();
         assert!(
             (rate - 0.3).abs() < f64::EPSILON,
             "KV hit rate should be 0.3, got {rate}"
+        );
+    }
+
+    #[test]
+    fn test_kv_hit_rate_zero_isl() {
+        let tracker = RequestTracker::new();
+        tracker.record_kv_hit(0.0, 0);
+        assert!(
+            tracker.kv_hit_rate().is_none(),
+            "KV hit rate should be None when isl_blocks is 0"
         );
     }
 
@@ -963,26 +976,58 @@ mod tests {
     }
 
     #[test]
-    fn test_kv_transfer_estimated_latency_cases() {
-        let no_first_tok = RequestTracker::new();
-        assert!(no_first_tok.kv_transfer_estimated_latency_secs().is_none());
-        assert!(no_first_tok.record_prefill_complete());
-        assert!(!no_first_tok.record_prefill_complete()); // OnceLock first-write-wins
-        assert!(no_first_tok.kv_transfer_estimated_latency_secs().is_none());
+    fn test_kv_transfer_estimated_latency() {
+        let tracker = RequestTracker::new();
+        // Before any timestamps: returns None
+        assert!(tracker.kv_transfer_estimated_latency_secs().is_none());
 
-        let no_prefill = RequestTracker::new();
-        no_prefill.record_decode_first_token();
-        assert!(no_prefill.kv_transfer_estimated_latency_secs().is_none());
-
+        tracker.record_prefill_complete();
         thread::sleep(Duration::from_millis(10));
-        no_first_tok.record_decode_first_token();
-        let latency_secs = no_first_tok.kv_transfer_estimated_latency_secs().unwrap();
+        tracker.record_decode_first_token();
+
+        let latency = tracker.kv_transfer_estimated_latency_secs().unwrap();
         assert!(
-            latency_secs >= 0.005,
-            "latency should be at least 5ms, got {latency_secs}"
+            latency >= 0.005,
+            "latency should be at least 5ms, got {latency}"
         );
-        let latency_ms = no_first_tok
-            .get_timing_info()
+    }
+
+    #[test]
+    fn test_kv_transfer_estimated_latency_none_without_first_token() {
+        let tracker = RequestTracker::new();
+        tracker.record_prefill_complete();
+        assert!(
+            tracker.kv_transfer_estimated_latency_secs().is_none(),
+            "Should return None when decode_first_token_time is not set"
+        );
+    }
+
+    #[test]
+    fn test_kv_transfer_estimated_latency_none_without_prefill_complete() {
+        let tracker = RequestTracker::new();
+        tracker.record_decode_first_token();
+        assert!(
+            tracker.kv_transfer_estimated_latency_secs().is_none(),
+            "Should return None when prefill_complete_time is not set"
+        );
+    }
+
+    #[test]
+    fn test_kv_transfer_estimated_latency_oncelock_first_write_wins() {
+        let tracker = RequestTracker::new();
+        assert!(tracker.record_prefill_complete()); // first call returns true
+        assert!(!tracker.record_prefill_complete()); // second call returns false (OnceLock)
+    }
+
+    #[test]
+    fn test_timing_info_includes_kv_transfer_estimated_latency() {
+        let tracker = RequestTracker::new();
+        tracker.record_prefill_complete();
+        thread::sleep(Duration::from_millis(10));
+        tracker.record_decode_first_token();
+
+        let info = tracker.get_timing_info();
+        let latency_ms = info
             .kv_transfer_estimated_latency_ms
             .expect("should be Some");
         assert!(

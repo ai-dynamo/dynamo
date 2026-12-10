@@ -1027,172 +1027,141 @@ mod tests {
     }
 
     #[test]
-    fn test_guided_decoding_options_validated_and_from_optional_table() {
-        type Case = (
-            Option<serde_json::Value>,
-            Option<String>,
-            Option<Vec<String>>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<serde_json::Value>,
-            bool, // valid
-            bool, // engages `from_optional` -> Some(_)
+    fn test_guided_decoding_options_new_and_exclusive() {
+        // Only JSON set
+        let json_val = serde_json::json!({"type": "object"});
+        let backend = Some("xgrammar".to_string());
+        let opts = GuidedDecodingOptions::validated(
+            Some(json_val.clone()),
+            None,
+            None,
+            None,
+            backend.clone(),
+            None,
+            None,
         );
-        // `whitespace_pattern` modifies a constraint rather than being one, and an empty
-        // `choice` vector does not count as set — neither may engage `from_optional` on its own.
-        let cases: Vec<Case> = vec![
-            (
-                Some(serde_json::json!({"type": "object"})),
-                None,
-                None,
-                None,
-                Some("xgrammar".to_string()),
-                None,
-                None,
-                true,
-                true,
-            ),
-            (
-                None,
-                Some(r"\d+".to_string()),
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                true,
-            ),
-            (
-                None,
-                None,
-                Some(vec!["A".to_string(), "B".to_string()]),
-                None,
-                None,
-                None,
-                None,
-                true,
-                true,
-            ),
-            (
-                None,
-                None,
-                None,
-                Some("root ::= 'yes' | 'no'".to_string()),
-                None,
-                None,
-                None,
-                true,
-                true,
-            ),
-            (
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(r"\s+".to_string()),
-                None,
-                true,
-                false,
-            ),
-            (
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(serde_json::json!({"type": "structural_tag"})),
-                true,
-                true,
-            ),
-            (
-                None,
-                None,
-                Some(vec![]),
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-            ),
-            (None, None, None, None, None, None, None, true, false),
-            (
-                Some(serde_json::json!({})),
-                Some(r"\d+".to_string()),
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-            ),
-            (
-                None,
-                Some(r"\d+".to_string()),
-                Some(vec!["A".to_string()]),
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-            ),
-            (
-                Some(serde_json::json!({})),
-                None,
-                Some(vec!["A".to_string()]),
-                Some("root ::= 'yes'".to_string()),
-                None,
-                None,
-                None,
-                false,
-                false,
-            ),
-        ];
+        assert!(opts.is_ok());
+        let opts = opts.unwrap();
+        assert_eq!(opts.json, Some(json_val));
+        assert!(opts.regex.is_none());
+        assert!(opts.choice.is_none());
+        assert!(opts.grammar.is_none());
+        assert_eq!(opts.backend, backend);
+        assert!(opts.whitespace_pattern.is_none());
+        assert!(opts.structural_tag.is_none());
 
-        for (json, regex, choice, grammar, backend, ws, tag, valid, engages_optional) in cases {
-            let validated = GuidedDecodingOptions::validated(
-                json.clone(),
-                regex.clone(),
-                choice.clone(),
-                grammar.clone(),
-                backend.clone(),
-                ws.clone(),
-                tag.clone(),
-            );
-            let optional = GuidedDecodingOptions::from_optional(
-                json.clone(),
-                regex.clone(),
-                choice.clone(),
-                grammar.clone(),
-                backend.clone(),
-                ws.clone(),
-                tag.clone(),
-            );
+        // Only regex set
+        let regex = Some(r"\d+".to_string());
+        let opts =
+            GuidedDecodingOptions::validated(None, regex.clone(), None, None, None, None, None);
+        assert!(opts.is_ok());
+        let opts = opts.unwrap();
+        assert_eq!(opts.regex, regex);
+        assert!(opts.json.is_none());
+        assert!(opts.choice.is_none());
+        assert!(opts.grammar.is_none());
+        assert!(opts.whitespace_pattern.is_none());
 
-            if !valid {
-                assert!(validated.is_err());
-                assert!(optional.is_err());
-                continue;
-            }
+        // Only choice set
+        let choice = Some(vec!["A".to_string(), "B".to_string()]);
+        let opts =
+            GuidedDecodingOptions::validated(None, None, choice.clone(), None, None, None, None);
+        assert!(opts.is_ok());
+        let opts = opts.unwrap();
+        assert_eq!(opts.choice, choice);
+        assert!(opts.json.is_none());
+        assert!(opts.regex.is_none());
+        assert!(opts.grammar.is_none());
+        assert!(opts.whitespace_pattern.is_none());
 
-            let opts = validated.expect("expected valid GuidedDecodingOptions");
-            assert_eq!(opts.json, json);
-            assert_eq!(opts.regex, regex);
-            assert_eq!(opts.choice, choice);
-            assert_eq!(opts.grammar, grammar);
-            assert_eq!(opts.backend, backend);
-            assert_eq!(opts.whitespace_pattern, ws);
-            assert_eq!(opts.structural_tag, tag);
+        // Only grammar set
+        let grammar = Some("root ::= 'yes' | 'no'".to_string());
+        let opts =
+            GuidedDecodingOptions::validated(None, None, None, grammar.clone(), None, None, None);
+        assert!(opts.is_ok());
+        let opts = opts.unwrap();
+        assert_eq!(opts.grammar, grammar);
+        assert!(opts.json.is_none());
+        assert!(opts.regex.is_none());
+        assert!(opts.choice.is_none());
+        assert!(opts.whitespace_pattern.is_none());
 
-            let opt = optional.expect("expected valid from_optional");
-            assert_eq!(opt.is_some(), engages_optional);
-        }
+        // Only whitespace_pattern set
+        let whitespace_pattern = Some(r"\s+".to_string());
+        let opts = GuidedDecodingOptions::validated(
+            None,
+            None,
+            None,
+            None,
+            None,
+            whitespace_pattern.clone(),
+            None,
+        );
+        assert!(opts.is_ok());
+        let opts = opts.unwrap();
+        assert_eq!(opts.whitespace_pattern, whitespace_pattern);
+        assert!(opts.json.is_none());
+        assert!(opts.regex.is_none());
+        assert!(opts.choice.is_none());
+        assert!(opts.grammar.is_none());
+
+        // Only structural_tag set
+        let structural_tag = Some(serde_json::json!({"type": "structural_tag"}));
+        let opts = GuidedDecodingOptions::validated(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            structural_tag.clone(),
+        );
+        assert!(opts.is_ok());
+        let opts = opts.unwrap();
+        assert_eq!(opts.structural_tag, structural_tag);
+        assert!(opts.json.is_none());
+        assert!(opts.regex.is_none());
+        assert!(opts.choice.is_none());
+        assert!(opts.grammar.is_none());
+        assert!(opts.whitespace_pattern.is_none());
+
+        // Multiple fields set (should error)
+        let opts = GuidedDecodingOptions::validated(
+            Some(serde_json::json!({})),
+            Some(r"\d+".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(opts.is_err());
+
+        let opts = GuidedDecodingOptions::validated(
+            None,
+            Some(r"\d+".to_string()),
+            Some(vec!["A".to_string()]),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(opts.is_err());
+
+        let opts = GuidedDecodingOptions::validated(
+            Some(serde_json::json!({})),
+            None,
+            Some(vec!["A".to_string()]),
+            Some("root ::= 'yes'".to_string()),
+            None,
+            None,
+            None,
+        );
+        assert!(opts.is_err());
+
+        // All fields None (should be ok, but not useful)
+        let opts = GuidedDecodingOptions::validated(None, None, None, None, None, None, None);
+        assert!(opts.is_ok());
     }
 
     #[test]
@@ -1220,6 +1189,92 @@ mod tests {
         let decoded = rmp_serde::from_slice::<GuidedDecodingOptions>(&msgpack).unwrap();
         assert_eq!(decoded.grammar, options.grammar);
         assert!(decoded.ebnf_full_assistant);
+    }
+
+    #[test]
+    fn test_guided_decoding_options_from_optional() {
+        // All None returns Ok(None)
+        let opts = GuidedDecodingOptions::from_optional(None, None, None, None, None, None, None);
+        assert!(opts.is_ok());
+        assert!(opts.unwrap().is_none());
+
+        // Only one set returns Ok(Some)
+        let regex = Some(r"\w+".to_string());
+        let opts =
+            GuidedDecodingOptions::from_optional(None, regex.clone(), None, None, None, None, None);
+        assert!(opts.is_ok());
+        let val = opts.unwrap();
+        assert!(val.is_some());
+        let val = val.unwrap();
+        assert_eq!(val.regex, regex);
+
+        // Only structural_tag set returns Ok(Some)
+        let structural_tag = Some(serde_json::json!({"type": "structural_tag"}));
+        let opts = GuidedDecodingOptions::from_optional(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            structural_tag.clone(),
+        );
+        assert!(opts.is_ok());
+        let val = opts.unwrap();
+        assert!(val.is_some());
+        let val = val.unwrap();
+        assert_eq!(val.structural_tag, structural_tag);
+
+        // Multiple set returns Err
+        let opts = GuidedDecodingOptions::from_optional(
+            Some(serde_json::json!({})),
+            Some(r"\d+".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(opts.is_err());
+
+        // Choice set but empty vector should not count as set
+        let opts =
+            GuidedDecodingOptions::from_optional(None, None, Some(vec![]), None, None, None, None);
+        assert!(opts.is_ok());
+        let val = opts.unwrap();
+        assert!(val.is_none());
+
+        // whitespace_pattern modifies a constraint rather than being one, so on its own it
+        // must not engage guided decoding. Returning Some here would hand the backend a
+        // constraint-less object, which vLLM rejects and which disables request migration.
+        let opts = GuidedDecodingOptions::from_optional(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(r"[\n ]?".to_string()),
+            None,
+        );
+        assert!(opts.is_ok());
+        let val = opts.unwrap();
+        assert!(val.is_none());
+
+        // Choice set with non-empty vector
+        let opts = GuidedDecodingOptions::from_optional(
+            None,
+            None,
+            Some(vec!["A".to_string()]),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(opts.is_ok());
+        let val = opts.unwrap();
+        assert!(val.is_some());
+        let val = val.unwrap();
+        assert_eq!(val.choice, Some(vec!["A".to_string()]));
     }
 
     #[test]
@@ -1253,24 +1308,27 @@ mod tests {
     }
 
     #[test]
-    fn test_guided_grammar_nesting_depth_boundary() {
-        for (depth, valid) in [(500, true), (501, false)] {
-            let grammar = "(".repeat(depth) + "a" + &")".repeat(depth);
-            let result = validate_grammar(&grammar);
-            if valid {
-                assert!(result.is_ok());
-            } else {
-                let error = result.unwrap_err();
-                let dynamo_error = error
-                    .downcast_ref::<dynamo_error::DynamoError>()
-                    .expect("guided grammar depth must remain typed for HTTP 400 mapping");
-                assert_eq!(
-                    dynamo_error.error_type(),
-                    dynamo_error::ErrorType::InvalidArgument
-                );
-                assert!(dynamo_error.message().contains("nesting depth"));
-            }
-        }
+    fn test_guided_grammar_deep_nesting_rejected() {
+        let grammar = "(".repeat(501) + "a" + &")".repeat(501);
+        let result =
+            GuidedDecodingOptions::validated(None, None, None, Some(grammar), None, None, None);
+        let error = result.unwrap_err();
+        let dynamo_error = error
+            .downcast_ref::<dynamo_error::DynamoError>()
+            .expect("guided grammar depth must remain typed for HTTP 400 mapping");
+        assert_eq!(
+            dynamo_error.error_type(),
+            dynamo_error::ErrorType::InvalidArgument
+        );
+        assert!(dynamo_error.message().contains("nesting depth"));
+    }
+
+    #[test]
+    fn test_guided_grammar_acceptable_nesting_ok() {
+        let grammar = "(".repeat(500) + "a" + &")".repeat(500);
+        let result =
+            GuidedDecodingOptions::validated(None, None, None, Some(grammar), None, None, None);
+        assert!(result.is_ok());
     }
 
     fn validate_grammar(grammar: &str) -> Result<GuidedDecodingOptions> {

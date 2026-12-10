@@ -6762,6 +6762,34 @@ pub(crate) mod tests {
         assert_eq!(content, r#"{"answer":42}"#);
     }
 
+    #[test]
+    fn batch_native_marker_overrides_a_reconstructed_guided_constraint() {
+        for constraint in [
+            GuidedToolConstraint::GuidedJsonRequired,
+            GuidedToolConstraint::GuidedJsonNamed {
+                tool_name: "get_weather".to_string(),
+            },
+        ] {
+            assert_eq!(
+                batch_tool_output_mode(
+                    QWEN3_UNIFIED_FAMILY,
+                    "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+                    &constraint,
+                ),
+                UnifiedToolOutputMode::Native,
+            );
+        }
+        assert_eq!(
+            batch_tool_output_mode(
+                QWEN3_UNIFIED_FAMILY,
+                r#"[{"name":"get_weather","parameters":{"literal":"<tool_call>"}}]"#,
+                &GuidedToolConstraint::GuidedJsonRequired,
+            ),
+            UnifiedToolOutputMode::GuidedJson { named_tool: None },
+            "a marker inside JSON arguments remains payload data",
+        );
+    }
+
     #[tokio::test]
     async fn every_valid_utf8_split_matches_whole_input_across_output_modes() {
         let cases = [
@@ -11571,26 +11599,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unmatched_quotes_before_real_reasoning_close_do_not_expose_reasoning() {
-        // Leading with a space keeps the single-quote case a genuine quote-open
-        // candidate rather than the in-word apostrophe exception (e.g. "it's").
-        for (input, expected_reasoning) in [
-            (
-                r#"hidden "unfinished</think>visible"#,
-                r#"hidden "unfinished"#,
-            ),
-            ("hidden 'unfinished</think>visible", "hidden 'unfinished"),
-            ("hidden `unfinished</think>visible", "hidden `unfinished"),
-        ] {
+    fn unmatched_quote_before_real_reasoning_close_does_not_expose_reasoning() {
+        for quote in ['"', '\'', '`'] {
+            let input = format!("hidden {quote}unfinished</think>visible");
             let parsed = parse_complete(
                 QWEN3_UNIFIED_FAMILY,
-                input,
+                &input,
                 &GuidedToolConstraint::None,
                 &[],
             )
             .unwrap();
-            assert_eq!(parsed.reasoning, expected_reasoning, "{input}");
-            assert_eq!(parsed.text, "visible", "{input}");
+            assert_eq!(parsed.reasoning, format!("hidden {quote}unfinished"));
+            assert_eq!(parsed.text, "visible");
         }
     }
 
@@ -11682,6 +11702,10 @@ pub(crate) mod tests {
     // TODO: Extend early-progress checks to literal native tool-call opener cases.
     #[test]
     fn quoted_marker_in_tool_arguments_releases_following_content_before_close() {
+        assert_quoted_marker_tool_arguments(true);
+    }
+
+    fn assert_quoted_marker_tool_arguments(require_early_progress: bool) {
         let tools = vec![Tool {
             name: "write_file".to_string(),
             description: None,
@@ -11733,10 +11757,12 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect();
-            assert!(
-                arguments.contains(&body),
-                "{mode:?}: argument body must stream before its quote closes"
-            );
+            if require_early_progress {
+                assert!(
+                    arguments.contains(&body),
+                    "{mode:?}: argument body must stream before its quote closes"
+                );
+            }
             events.extend(progress);
             events.extend(state.push(suffix));
             events.extend(state.finish());
@@ -11909,6 +11935,10 @@ pub(crate) mod tests {
     // from reasoning controls.
     #[tokio::test]
     async fn quoted_control_markers_follow_quote_policy_in_batch_and_streaming() {
+        assert_quoted_control_markers(true, true).await;
+    }
+
+    async fn assert_quoted_control_markers(check_streaming: bool, include_deferred: bool) {
         for family in [
             "deepseek_v4",
             "deepseek_v41",
@@ -11919,6 +11949,9 @@ pub(crate) mod tests {
             "kimi_k3",
             "muse_glimmer",
         ] {
+            if matches!(family, "gemma4" | "kimi_k3" | "muse_glimmer") && !include_deferred {
+                continue;
+            }
             let (opener, closer) = match family {
                 "kimi_k3" => ("<|open|>think<|sep|>", "<|close|>think<|sep|>"),
                 "muse_glimmer" => ("<|start|>assistant to=self<|message|>", "<|eom|>"),
@@ -11933,7 +11966,10 @@ pub(crate) mod tests {
                 assert_eq!(parsed.text, text, "{family} quote {quote}");
                 assert_eq!(parsed.reasoning, reasoning, "{family} quote {quote}");
                 assert!(parsed.tool_calls.is_empty(), "{family} quote {quote}");
-                assert_quoted_literal_streams_as(family, &literal, &text, &reasoning).await;
+
+                if check_streaming {
+                    assert_quoted_literal_streams_as(family, &literal, &text, &reasoning).await;
+                }
             }
         }
 
@@ -11950,8 +11986,10 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(parsed.text, text, "quote {quote}");
             assert_eq!(parsed.reasoning, reasoning, "quote {quote}");
-            assert_quoted_literal_streams_as(QWEN3_UNIFIED_FAMILY, &literal, &text, &reasoning)
-                .await;
+            if check_streaming {
+                assert_quoted_literal_streams_as(QWEN3_UNIFIED_FAMILY, &literal, &text, &reasoning)
+                    .await;
+            }
         }
     }
 
@@ -14492,13 +14530,6 @@ pub(crate) mod tests {
                 },
                 GuidedToolConstraint::GuidedJsonRequired,
             ] {
-                if family == QWEN3_UNIFIED_FAMILY {
-                    assert_eq!(
-                        batch_tool_output_mode(family, input, &constraint),
-                        UnifiedToolOutputMode::Native,
-                        "{family}"
-                    );
-                }
                 let parsed = parse_complete(family, input, &constraint, &weather_tools()).unwrap();
                 assert_eq!(parsed.tool_calls.len(), 1, "{family}");
                 assert_eq!(
@@ -14515,15 +14546,6 @@ pub(crate) mod tests {
                 );
             }
         }
-        assert_eq!(
-            batch_tool_output_mode(
-                QWEN3_UNIFIED_FAMILY,
-                r#"[{"name":"get_weather","parameters":{"literal":"<tool_call>"}}]"#,
-                &GuidedToolConstraint::GuidedJsonRequired,
-            ),
-            UnifiedToolOutputMode::GuidedJson { named_tool: None },
-            "a marker inside JSON arguments remains payload data",
-        );
         let (_, input) = all_family_native_calls()
             .into_iter()
             .find(|(family, _)| *family == "kimi_k3")

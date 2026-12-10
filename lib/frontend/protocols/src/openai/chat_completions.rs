@@ -1084,22 +1084,45 @@ mod tests {
     }
 
     #[test]
-    fn test_skip_special_tokens_options() {
-        for expected in [None, Some(true), Some(false)] {
-            let mut body = json!({
+    fn test_skip_special_tokens_none() {
+        let json_str = json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "Hello"}
+            ]
+        });
+
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(json_str).expect("Failed to deserialize request");
+
+        assert_eq!(request.common.skip_special_tokens, None);
+
+        let output_options = request
+            .extract_output_options()
+            .expect("Failed to extract output options");
+
+        assert_eq!(output_options.skip_special_tokens, None);
+    }
+
+    #[test]
+    fn test_skip_special_tokens_propagates() {
+        for skip_value in [true, false] {
+            let json_str = json!({
                 "model": "test-model",
-                "messages": [{"role": "user", "content": "Hello"}]
+                "messages": [
+                    {"role": "user", "content": "Hello"}
+                ],
+                "skip_special_tokens": skip_value
             });
-            if let Some(skip_value) = expected {
-                body["skip_special_tokens"] = json!(skip_value);
-            }
+
             let request: NvCreateChatCompletionRequest =
-                serde_json::from_value(body).expect("Failed to deserialize request");
-            assert_eq!(request.common.skip_special_tokens, expected);
+                serde_json::from_value(json_str).expect("Failed to deserialize request");
+
             let output_options = request
                 .extract_output_options()
                 .expect("Failed to extract output options");
-            assert_eq!(output_options.skip_special_tokens, expected);
+
+            assert_eq!(output_options.skip_special_tokens, Some(skip_value));
         }
     }
 
@@ -1593,27 +1616,45 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_max_tokens_bounds() {
-        for (max_tokens, expected_err) in [
-            (0, Some("Max tokens")),
-            (1_048_576, None),
-            (1_048_577, Some("must not exceed 1048576")),
-        ] {
-            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "Hello"}],
-                "max_tokens": max_tokens
-            }))
-            .expect("Failed to deserialize request");
+    fn test_validate_rejects_zero_max_tokens() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 0
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
 
-            match expected_err {
-                None => assert!(ValidateRequest::validate(&request).is_ok()),
-                Some(substr) => {
-                    let err = ValidateRequest::validate(&request).unwrap_err();
-                    assert!(err.to_string().contains(substr), "unexpected error: {err}");
-                }
-            }
-        }
+        let err = ValidateRequest::validate(&request).expect_err("max_tokens: 0 must be rejected");
+        assert!(err.to_string().contains("Max tokens"));
+    }
+
+    #[test]
+    fn test_validate_accepts_max_tokens_at_upper_bound() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 1_048_576
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
+
+        assert!(ValidateRequest::validate(&request).is_ok());
+    }
+
+    #[test]
+    fn test_validate_rejects_max_tokens_above_upper_bound() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 1_048_577
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
+
+        let err = ValidateRequest::validate(&request)
+            .expect_err("max_tokens above the upper bound must be rejected");
+        assert!(err.to_string().contains("must not exceed 1048576"));
     }
 
     #[test]
@@ -1782,44 +1823,79 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_continue_final_message_and_add_generation_prompt() {
-        let two_turns = json!([
-            {"role": "user", "content": "Continue this sentence"},
-            {"role": "assistant", "content": "LLM-Native Interaction"}
-        ]);
-        for (messages, add_generation_prompt, should_succeed) in [
-            (two_turns.clone(), Some(true), false),
-            (two_turns.clone(), None, false),
-            (two_turns, Some(false), true),
-            (
-                json!([{"role": "user", "content": "Hello"}]),
-                Some(false),
-                true,
-            ),
-        ] {
-            let mut body = json!({
-                "model": "test-model",
-                "messages": messages,
-                "continue_final_message": true
-            });
-            if let Some(flag) = add_generation_prompt {
-                body["add_generation_prompt"] = json!(flag);
-            }
-            let request: NvCreateChatCompletionRequest =
-                serde_json::from_value(body).expect("Failed to deserialize request");
+    fn test_validate_continue_final_message_rejects_both_true() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "Continue this sentence"},
+                {"role": "assistant", "content": "LLM-Native Interaction"}
+            ],
+            "add_generation_prompt": true,
+            "continue_final_message": true
+        }))
+        .expect("Failed to deserialize request");
 
-            if should_succeed {
-                ValidateRequest::validate(&request).expect("combination should validate");
-            } else {
-                let err = ValidateRequest::validate(&request).unwrap_err();
-                assert!(
-                    err.to_string().contains(
-                        "Cannot set both `continue_final_message` and `add_generation_prompt`"
-                    ),
-                    "unexpected error: {err}"
-                );
-            }
-        }
+        let err = ValidateRequest::validate(&request)
+            .expect_err("continue_final_message and add_generation_prompt cannot both be true");
+        assert!(
+            err.to_string()
+                .contains("Cannot set both `continue_final_message` and `add_generation_prompt`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_continue_final_message_accepts_last_user() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "add_generation_prompt": false,
+            "continue_final_message": true
+        }))
+        .expect("Failed to deserialize request");
+
+        ValidateRequest::validate(&request)
+            .expect("continue_final_message must accept a final user message");
+    }
+
+    #[test]
+    fn test_validate_continue_final_message_omitted_add_generation_prompt_rejected() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "Continue this sentence"},
+                {"role": "assistant", "content": "LLM-Native Interaction"}
+            ],
+            "continue_final_message": true
+        }))
+        .expect("Failed to deserialize request");
+
+        let err = ValidateRequest::validate(&request).expect_err(
+            "omitted add_generation_prompt defaults to true and conflicts with continue_final_message",
+        );
+        assert!(
+            err.to_string()
+                .contains("Cannot set both `continue_final_message` and `add_generation_prompt`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_continue_final_message_with_explicit_false_add_generation_prompt() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "Continue this sentence"},
+                {"role": "assistant", "content": "LLM-Native Interaction"}
+            ],
+            "add_generation_prompt": false,
+            "continue_final_message": true
+        }))
+        .expect("Failed to deserialize request");
+
+        ValidateRequest::validate(&request).expect(
+            "add_generation_prompt=false with continue_final_message=true must be accepted",
+        );
     }
 
     #[test]
@@ -2333,48 +2409,125 @@ mod tests {
     }
 
     #[test]
-    fn test_thinking_token_budget_and_nvext_precedence() {
-        for (extra, expected) in [
-            (json!({"thinking_token_budget": 32}), Some(32)),
-            (
-                json!({"thinking_token_budget": 32, "nvext": {"max_thinking_tokens": 16}}),
-                Some(32),
-            ),
-            (json!({"nvext": {"max_thinking_tokens": 16}}), Some(16)),
-            (json!({}), None),
-        ] {
-            let request = chat_request_with(&extra);
-            ValidateRequest::validate(&request).expect("request must validate");
-            let stop_conditions = request
-                .extract_stop_conditions()
-                .expect("Failed to extract stop conditions");
-            assert_eq!(stop_conditions.max_thinking_tokens, expected, "{extra}");
-        }
+    fn test_thinking_token_budget_reaches_stop_conditions() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "thinking_token_budget": 32
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
+
+        ValidateRequest::validate(&request).expect("thinking_token_budget must be valid");
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("Failed to extract stop conditions");
+        assert_eq!(stop_conditions.max_thinking_tokens, Some(32));
     }
 
     #[test]
-    fn test_preserve_thinking_serde_and_validation() {
-        for (extra, expected) in [
-            (json!({}), None),
-            (json!({"preserve_thinking": true}), Some(true)),
-            (json!({"preserve_thinking": false}), Some(false)),
-        ] {
-            let request = chat_request_with(&extra);
-            assert_eq!(request.preserve_thinking, expected);
-            assert!(request.unsupported_fields.is_empty());
-            ValidateRequest::validate(&request).unwrap();
-            let value = serde_json::to_value(&request).unwrap();
-            match expected {
-                None => assert!(value.get("preserve_thinking").is_none()),
-                Some(flag) => {
-                    assert_eq!(value["preserve_thinking"], json!(flag));
-                    let back: NvCreateChatCompletionRequest =
-                        serde_json::from_value(value).unwrap();
-                    assert_eq!(back.preserve_thinking, Some(flag));
-                }
-            }
-        }
+    fn test_thinking_token_budget_overrides_nvext() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "thinking_token_budget": 32,
+            "nvext": {"max_thinking_tokens": 16}
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
 
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("Failed to extract stop conditions");
+        assert_eq!(stop_conditions.max_thinking_tokens, Some(32));
+    }
+
+    #[test]
+    fn test_nvext_max_thinking_tokens_fallback() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "nvext": {"max_thinking_tokens": 16}
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
+
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("Failed to extract stop conditions");
+        assert_eq!(stop_conditions.max_thinking_tokens, Some(16));
+    }
+
+    #[test]
+    fn test_omitted_thinking_token_budget_is_none() {
+        let request_json = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(request_json).expect("Failed to deserialize request");
+
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("Failed to extract stop conditions");
+        assert_eq!(stop_conditions.max_thinking_tokens, None);
+    }
+}
+
+#[cfg(test)]
+mod preserve_thinking_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chat_request_with(extra: &serde_json::Value) -> NvCreateChatCompletionRequest {
+        let mut body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 20
+        });
+        for (key, value) in extra.as_object().expect("fixture is an object") {
+            body[key] = value.clone();
+        }
+        serde_json::from_value(body).expect("Failed to deserialize request")
+    }
+
+    #[test]
+    fn preserve_thinking_omitted_is_none_and_not_serialized() {
+        let request = chat_request_with(&json!({}));
+        assert_eq!(request.preserve_thinking, None);
+        assert!(request.unsupported_fields.is_empty());
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("preserve_thinking")
+                .is_none()
+        );
+        ValidateRequest::validate(&request).unwrap();
+    }
+
+    #[test]
+    fn preserve_thinking_true_roundtrips_and_validates() {
+        let request = chat_request_with(&json!({"preserve_thinking": true}));
+        assert_eq!(request.preserve_thinking, Some(true));
+        assert!(request.unsupported_fields.is_empty());
+        ValidateRequest::validate(&request).unwrap();
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["preserve_thinking"], json!(true));
+        let back: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(back.preserve_thinking, Some(true));
+    }
+
+    #[test]
+    fn preserve_thinking_false_roundtrips_and_validates() {
+        let request = chat_request_with(&json!({"preserve_thinking": false}));
+        assert_eq!(request.preserve_thinking, Some(false));
+        ValidateRequest::validate(&request).unwrap();
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["preserve_thinking"], json!(false));
+    }
+
+    #[test]
+    fn preserve_thinking_rejects_non_bool_values() {
         for bad in [json!("true"), json!(1), json!({})] {
             let body = json!({
                 "model": "test-model",
