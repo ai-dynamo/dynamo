@@ -3324,7 +3324,7 @@ class TestRoutedEnginePath:
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        processor.output_processor = module._create_output_processor(tokenizer, 1)
         response_stream = processor._generate_and_stream(
             "external", request, _base_preproc(), vllm_preproc, posts
         )
@@ -3498,7 +3498,7 @@ class TestRoutedEnginePath:
             [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
         )
         processor = _make_processor(module, engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        processor.output_processor = module._create_output_processor(tokenizer, 1)
 
         steps = [
             step
@@ -3604,7 +3604,7 @@ class TestRoutedEnginePath:
         items.append({"token_ids": [42], "index": 0})
         routed_engine = _FakeRoutedEngine(items)
         processor = _make_processor(module, routed_engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        processor.output_processor = module._create_output_processor(tokenizer, 1)
         if other_request:
             processor.output_processor.add_request(
                 module.msgspec_replace(
@@ -7613,3 +7613,41 @@ def test_create_installed_output_processor(
         assert processor.collect_stats is False
     else:
         assert processor.log_stats is False
+
+
+class _LogStatsOutputProcessor:
+    """Output processor with the statistics keyword vLLM used before the rename."""
+
+    def __init__(self, tokenizer, *, log_stats, stream_interval=1):
+        self.stats = log_stats
+        self.stream_interval = stream_interval
+
+
+class _CollectStatsOutputProcessor:
+    """Output processor with the statistics keyword vLLM uses after the rename."""
+
+    def __init__(self, tokenizer, *, collect_stats, stream_interval=1):
+        self.stats = collect_stats
+        self.stream_interval = stream_interval
+
+
+@pytest.mark.parametrize(
+    "output_processor", [_LogStatsOutputProcessor, _CollectStatsOutputProcessor]
+)
+def test_create_output_processor_picks_stats_keyword(
+    real_vllm_processor_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    output_processor: type,
+) -> None:
+    """Pass the statistics keyword the constructor declares.
+
+    Args:
+        real_vllm_processor_module: The real frontend module without engine mocks.
+        monkeypatch: Replaces the output processor class for one test.
+        output_processor: A constructor declaring one of the two keywords.
+    """
+    module = real_vllm_processor_module
+    monkeypatch.setattr(module, "OutputProcessor", output_processor)
+    processor = module._create_output_processor(None, 3)
+    assert processor.stats is False
+    assert processor.stream_interval == 3
