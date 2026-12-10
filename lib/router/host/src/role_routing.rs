@@ -107,7 +107,6 @@ fn without_block_tracking(mut config: KvRouterConfig) -> Result<KvRouterConfig, 
     config.finalize_policy_config()?;
     config.router_track_active_blocks = false;
     config.router_track_output_blocks = false;
-    config.disable_queueing = false;
     Ok(config)
 }
 
