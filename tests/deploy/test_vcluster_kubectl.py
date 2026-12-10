@@ -102,7 +102,7 @@ HELM_RELEASE_WRITE_EOF = (
     "Error: create: failed to create: unexpected error when reading response body. Please retry. "
     "Original error: unexpected EOF"
 )
-# helm builds hooks after it writes the release, with the OpenAPI check.
+# helm builds hooks after it writes the release, and downloads OpenAPI for them.
 HELM_HOOK_OPENAPI_REFUSED = (
     "Error: failed pre-install: unable to build kubernetes object for pre-install hook "
     'dynamo-platform/templates/upgrade-preflight/upgrade-path.yaml: error validating "": error validating '
@@ -1527,7 +1527,8 @@ def test_hostpath_mapper_cleans_pending_release_only_as_owner(
     # it: the rollout wait reads the DaemonSet, not the release.
     adopted = "vcluster-hpm was installed concurrently; adopting it" in result.stdout
     assert adopted == ("uninstall" not in expected)
-    # The chart goes to the host cluster, so helm keeps its schema check there.
+    # The chart goes to the host cluster, and this step keeps helm's OpenAPI
+    # download.
     assert "--disable-openapi-validation" not in helm_calls(stubs)[-1]["args"]
     # The step has a hard limit, and the helm attempt its own.
     assert (
@@ -1641,17 +1642,24 @@ def test_platform_step_adopts_another_jobs_pending_install_after_a_failed_attemp
 
 
 def test_setup_steps_skip_openapi_downloads_only_where_pinned():
-    # The flags skip an OpenAPI download through the tunnel. The API server
-    # checks fields itself, so kubectl and helm make no schema check of their
-    # own with or without them. This pins the steps that carry the flags.
+    # The flags skip an OpenAPI download: through the tunnel, or through the
+    # host API for "Create host namespace". Both API servers check fields
+    # themselves, so kubectl and helm make no schema check of their own with
+    # or without the flags. This pins the commands that carry the flags, so
+    # comment lines do not count.
     skipped = {"--validate=false": set(), "--disable-openapi-validation": set()}
     for action in ("connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"):
         steps = yaml.safe_load((ACTIONS / action / "action.yml").read_text())["runs"][
             "steps"
         ]
         for step in steps:
+            script = "\n".join(
+                line
+                for line in step.get("run", "").splitlines()
+                if not line.lstrip().startswith("#")
+            )
             for flag, names in skipped.items():
-                if flag in step.get("run", ""):
+                if flag in script:
                     names.add(step["name"])
     # Server-side apply calls through retry_kubectl.
     assert skipped["--validate=false"] == {
