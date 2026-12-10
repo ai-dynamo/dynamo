@@ -1057,29 +1057,25 @@ async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session
         }
     };
 
-    // Wait until both replicas are admitted so least-loaded sees both.
+    // Wait until the router's own worker view holds both replicas. Two endpoint records do
+    // not show that: a replica publishes its endpoint before its card, and the router admits
+    // it on the card. With one replica admitted, both sessions below would land on it.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if drt
-                .discovery()
-                .list(DiscoveryQuery::Endpoint {
-                    namespace: "direct-action-least-loaded".to_string(),
-                    component: "backend".to_string(),
-                    endpoint: "generate".to_string(),
-                })
-                .await
-                .unwrap()
-                .len()
-                == 2
-                && manager.select_action_engine(None).is_ok()
-            {
+            let routable = manager.worker_inventory().iter().any(|(group, observed)| {
+                manager
+                    .worker_group_available_ids(group, &observed.endpoint)
+                    .len()
+                    == 2
+            });
+            if routable {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("both direct action policies must register");
+    .expect("the router must admit both direct action policies");
 
     let (first_label, tx1, mut s1) = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
