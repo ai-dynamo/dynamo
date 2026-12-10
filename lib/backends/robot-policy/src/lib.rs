@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
@@ -15,20 +15,16 @@ use bytes::Bytes;
 use dynamo_backend_common::{
     DynamoError, EngineConfig, EngineKind, ModelInput, WorkerConfig,
     direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec},
-    error::{cannot_connect, engine_shutdown, invalid_argument},
-    experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
+    error::{cannot_connect, engine_shutdown},
+    experimental::actions::{
+        ActionFrame, OPENPI_PREDICTION_CONTRACT, PolicyEngine, PolicyOperation,
+    },
     transport::{GrpcEndpoint, lazy_channel},
 };
-use dynamo_runtime::{
-    engine::{AsyncEngineContextProvider, ResponseStream},
-    pipeline::{ManyIn, ManyOut},
-};
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use openpi::PolicyRequest;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
-use uuid::Uuid;
 
 mod wire {
     tonic::include_proto!("robotics.scheduler.v1");
@@ -50,9 +46,6 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 // Sized for 1-16 MiB camera observation frames without stalling on default 64 KiB HTTP/2 windows.
 const HTTP2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 const HTTP2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
-const MAX_PENDING_PER_SESSION: usize = 4;
-/// WebSocket close code 1012, Service Restart.
-const REPLICA_STOPPED: u16 = 1012;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Room for the bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
@@ -63,12 +56,14 @@ const SERVING: u8 = 1;
 const NOT_SERVING: u8 = 2;
 
 /// Why a replica cannot serve.
+#[derive(Debug)]
 enum ProbeFailure {
     NoAnswer,
     Status(tonic::Status),
     EmptyModel,
     OtherModel { expected: String, actual: String },
     NoBatch,
+    OtherMetadata,
 }
 
 impl std::fmt::Display for ProbeFailure {
@@ -80,18 +75,19 @@ impl std::fmt::Display for ProbeFailure {
             Self::OtherModel { expected, actual } => {
                 write!(f, "serves model {actual:?} instead of {expected:?}")
             }
+            Self::OtherMetadata => f.write_str("handshake metadata changed"),
             Self::NoBatch => f.write_str("reports max_batch 0"),
         }
     }
 }
 
-/// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`ActionEngine`].
+/// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`PolicyEngine`].
 struct PolicyReplica {
     url: String,
     client: Client,
     state: AtomicU8,
-    model: RwLock<Option<String>>,
-    metadata: RwLock<Bytes>,
+    /// Model and handshake bytes published in this worker's discovery contract.
+    contract: OnceLock<(String, Bytes)>,
     estimated_finish_ms: Arc<AtomicU64>,
     closed: CancellationToken,
 }
@@ -102,8 +98,7 @@ impl PolicyReplica {
             url,
             client,
             state: AtomicU8::new(UNKNOWN),
-            model: RwLock::new(None),
-            metadata: RwLock::new(Bytes::new()),
+            contract: OnceLock::new(),
             estimated_finish_ms: Arc::new(AtomicU64::new(0)),
             closed: CancellationToken::new(),
         }
@@ -155,19 +150,22 @@ impl PolicyReplica {
             Ok(Err(status)) => return Err(ProbeFailure::Status(status)),
             Ok(Ok(info)) => info.into_inner(),
         };
+        if let Some((model, metadata)) = self.contract.get() {
+            if &info.model != model {
+                return Err(ProbeFailure::OtherModel {
+                    expected: model.clone(),
+                    actual: info.model,
+                });
+            }
+            if info.metadata != metadata {
+                return Err(ProbeFailure::OtherMetadata);
+            }
+        }
         if info.model.is_empty() {
             return Err(ProbeFailure::EmptyModel);
         }
         if info.max_batch == 0 {
             return Err(ProbeFailure::NoBatch);
-        }
-        if let Some(expected) = self.model.read().unwrap().as_deref()
-            && info.model != expected
-        {
-            return Err(ProbeFailure::OtherModel {
-                expected: expected.to_string(),
-                actual: info.model,
-            });
         }
         Ok(info)
     }
@@ -176,38 +174,37 @@ impl PolicyReplica {
         cannot_connect(format!("{}: {failure}", self.url))
     }
 
-    async fn check(&self) -> Result<(), DynamoError> {
+    async fn check(&self) -> Result<(), ProbeFailure> {
         match self.describe().await {
             Ok(info) => {
                 self.estimated_finish_ms
                     .store(info.estimated_finish_ms, Ordering::Relaxed);
-                *self.metadata.write().unwrap() = info.metadata;
                 self.observed(None);
                 Ok(())
             }
             Err(failure) => {
                 self.observed(Some(&failure));
-                Err(self.unserved(&failure))
+                Err(failure)
             }
         }
     }
 }
 
 /// Runs one health round per `HEALTH_CHECK_INTERVAL` and returns the error of the round
-/// that makes `LOST_AFTER_FAILED_ROUNDS` failed rounds in a row.
+/// that changes the published contract or completes `LOST_AFTER_FAILED_ROUNDS` failures in a row.
 ///
-/// One failed round is not a lost replica: a scheduler that is busy in a long forward, or whose
-/// connection was reset, answers the next one, and withdrawing the replica ends every open
-/// episode on it.
-async fn lost_after<F>(mut round: impl FnMut() -> F) -> DynamoError
+/// Transient transport failures can recover on the next round. A changed model or metadata
+/// invalidates the replica's advertised prediction contract immediately.
+async fn lost_after<F>(mut round: impl FnMut() -> F) -> ProbeFailure
 where
-    F: Future<Output = Result<(), DynamoError>>,
+    F: Future<Output = Result<(), ProbeFailure>>,
 {
     let mut failed = 0;
     loop {
         tokio::time::sleep(HEALTH_CHECK_INTERVAL).await;
         match round().await {
             Ok(()) => failed = 0,
+            Err(e @ (ProbeFailure::OtherModel { .. } | ProbeFailure::OtherMetadata)) => return e,
             Err(e) => {
                 failed += 1;
                 if failed == LOST_AFTER_FAILED_ROUNDS {
@@ -218,11 +215,11 @@ where
     }
 }
 
-/// Build one [`ActionEngine`] per listed gRPC policy-scheduler endpoint.
+/// Build one [`PolicyEngine`] per listed gRPC policy-scheduler endpoint.
 ///
 /// Each replica registers its own Actions card under its reported model name and joins the
 /// same `WorkerSet`, so the frontend's router (`round-robin`, `random`, or `least-loaded`)
-/// handles session placement and discovery handles per-replica withdrawal and recovery.
+/// routes predictions and discovery handles per-replica withdrawal and recovery.
 pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactory {
     Arc::new(move |spec: &DirectEngineSpec| {
         let options = options.clone();
@@ -236,14 +233,14 @@ pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactor
                 ..WorkerConfig::default()
             };
             options.apply(&mut config);
-            Ok((EngineKind::Action(Arc::new(replica)), config))
+            Ok((EngineKind::Policy(Arc::new(replica)), config))
         }
         .boxed()
     })
 }
 
 #[async_trait::async_trait]
-impl ActionEngine for PolicyReplica {
+impl PolicyEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
         let info = self.describe().await.map_err(|failure| {
             self.observed(Some(&failure));
@@ -252,16 +249,37 @@ impl ActionEngine for PolicyReplica {
         self.observed(None);
         self.estimated_finish_ms
             .store(info.estimated_finish_ms, Ordering::Relaxed);
-        *self.metadata.write().unwrap() = info.metadata;
-        *self.model.write().unwrap() = Some(info.model.clone());
+        let (model, metadata) = self.contract.get_or_init(|| (info.model, info.metadata));
+        let contract = vec![model.clone(), blake3::hash(metadata).to_hex().to_string()];
         Ok(EngineConfig {
-            model: info.model,
+            model: model.clone(),
+            runtime_data: [(OPENPI_PREDICTION_CONTRACT.to_owned(), contract.into())].into(),
             ..Default::default()
         })
     }
 
+    async fn policy_operation(&self, op: PolicyOperation) -> Result<ActionFrame, DynamoError> {
+        if self.closed.is_cancelled() {
+            return Err(engine_shutdown("policy replica stopped"));
+        }
+        let (_, metadata) = self
+            .contract
+            .get()
+            .ok_or_else(|| cannot_connect("policy replica has not started"))?;
+        match op {
+            PolicyOperation::Metadata => Ok(ActionFrame::binary(metadata.clone())),
+            PolicyOperation::Predict(observation) => tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => Err(engine_shutdown("policy replica stopped")),
+                frame = PolicyRequest::from(observation).predict(self.client.clone(), UNBUDGETED_PREDICT_TIMEOUT) => Ok(frame),
+            },
+        }
+    }
+
     async fn engine_lost(&self) -> DynamoError {
-        lost_after(|| self.check()).await
+        let failure = lost_after(|| self.check()).await;
+        self.closed.cancel();
+        self.unserved(&failure)
     }
 
     fn advisory_load_handle(&self) -> Option<Arc<AtomicU64>> {
@@ -271,86 +289,6 @@ impl ActionEngine for PolicyReplica {
     async fn cleanup(&self) -> Result<(), DynamoError> {
         self.closed.cancel();
         Ok(())
-    }
-
-    async fn generate(
-        &self,
-        frames: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        if self.closed.is_cancelled() {
-            return Err(engine_shutdown("policy replica stopped"));
-        }
-        let client = self.client.clone();
-        let metadata = self.metadata.read().unwrap().clone();
-        let closed = self.closed.clone();
-        let context = frames.context();
-        let stop = context.clone();
-        let input = frames
-            .into_parts()
-            .0
-            .take()
-            .ok_or_else(|| invalid_argument("session has no input"))?;
-        let session = Uuid::new_v4().to_string();
-        let stream = async_stream::stream! {
-            yield ActionResponse::from_data(ActionFrame::binary(metadata));
-            // Stock clients match replies to requests by order. Each stock frame, and a
-            // frame this engine rejects, takes a turn in arrival order and waits for the
-            // turn before it. The turn is taken while the frame is mapped, because the order
-            // in which the buffered futures are first polled is not specified. Tagged
-            // requests take no turn: they can return a busy or superseded status while an
-            // earlier forward is still running.
-            let mut last_turn: Option<oneshot::Receiver<()>> = None;
-            // Limit both outstanding observations and buffered replies per robot.
-            let replies = input.enumerate().map(|(index, frame)| {
-                let client = client.clone();
-                let client_close = frame.kind == ActionFrameKind::Close;
-                let request = PolicyRequest::decode(frame, &session, index as u64);
-                let turn = match &request {
-                    Ok(request) if request.tagged => None,
-                    // The client's own Close ends the session at once. The route forwards
-                    // nothing after it, so a turn would only keep earlier forwards running
-                    // for replies that are dropped.
-                    Err(_) if client_close => None,
-                    _ => {
-                        let (done, next) = oneshot::channel::<()>();
-                        Some((last_turn.replace(next), done))
-                    }
-                };
-                async move {
-                    // Dropping `_done` with this reply starts the next turn.
-                    let (before, _done) = turn.unzip();
-                    if let Some(before) = before.flatten() {
-                        let _ = before.await;
-                    }
-                    match request {
-                        Ok(request) => request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await,
-                        Err(close) => close,
-                    }
-                }
-            }).buffer_unordered(MAX_PENDING_PER_SESSION);
-            // Built once per session. A new pair per reply would lock the replica's waiter list
-            // twice and box `stopped` again.
-            let cancelled = closed.cancelled();
-            let stopped = stop.stopped();
-            futures::pin_mut!(replies, cancelled, stopped);
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    // 1012, so the client and the route span see a withdrawn replica, not a
-                    // finished session.
-                    _ = &mut cancelled => ActionFrame::close(
-                        Some(REPLICA_STOPPED),
-                        Some("policy replica stopped".into()),
-                    ),
-                    _ = &mut stopped => break,
-                    frame = replies.next() => match frame { Some(f) => f, None => break },
-                };
-                let done = frame.kind == ActionFrameKind::Close;
-                yield ActionResponse::from_data(frame);
-                if done { break; }
-            }
-        };
-        Ok(ResponseStream::new(Box::pin(stream), context))
     }
 }
 

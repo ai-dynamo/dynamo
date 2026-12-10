@@ -14,7 +14,10 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::experimental::actions::{
+    ActionEngine, ActionFrame, ActionResponse, OPENPI_PREDICTION_CONTRACT, PolicyEngine,
+    PolicyOperation,
+};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
     LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
@@ -960,27 +963,20 @@ struct AdvisoryEchoPolicy {
 }
 
 #[async_trait]
-impl ActionEngine for AdvisoryEchoPolicy {
+impl PolicyEngine for AdvisoryEchoPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
+            runtime_data: [(OPENPI_PREDICTION_CONTRACT.into(), "test-policy".into())].into(),
             ..EngineConfig::default()
         })
     }
 
-    async fn generate(
-        &self,
-        frames: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let context = frames.context();
-        let (frames, _) = frames.into_parts();
-        let frames = frames.take().expect("a session's frames are taken once");
-        let label = self.label;
-        let out = futures::stream::once(futures::future::ready(ActionResponse::from_data(
-            ActionFrame::text(label),
-        )))
-        .chain(frames.map(ActionResponse::from_data));
-        Ok(ResponseStream::new(Box::pin(out), context))
+    async fn policy_operation(&self, op: PolicyOperation) -> Result<ActionFrame, DynamoError> {
+        Ok(match op {
+            PolicyOperation::Metadata => ActionFrame::binary(b"metadata".as_slice()),
+            PolicyOperation::Predict(_) => ActionFrame::binary(self.label.as_bytes()),
+        })
     }
 
     fn advisory_load_handle(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
@@ -1037,7 +1033,7 @@ worker_selection:
         ..WorkerConfig::default()
     };
     let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
-        let engine: Arc<dyn ActionEngine> = if spec.url == A {
+        let engine: Arc<dyn PolicyEngine> = if spec.url == A {
             Arc::new(AdvisoryEchoPolicy {
                 label: "A",
                 load: load_a_for_factory.clone(),
@@ -1048,7 +1044,7 @@ worker_selection:
                 load: load_b_for_factory.clone(),
             })
         };
-        futures::future::ready(Ok((EngineKind::Action(engine), config.clone()))).boxed()
+        futures::future::ready(Ok((EngineKind::Policy(engine), config.clone()))).boxed()
     });
     let specs = [A, B]
         .map(|url| DirectEngineSpec {
@@ -1102,29 +1098,42 @@ worker_selection:
     .await
     .expect("both action policies must register");
 
-    let pick_label = |manager: &Arc<ModelManager>| {
-        let manager = manager.clone();
-        async move {
-            let policy = manager.select_action_engine(None).unwrap();
-            let input = Context::new(RequestStream::new(Box::pin(futures::stream::empty())));
-            let mut stream = policy.generate(input).await.unwrap();
-            let hello = stream.next().await.unwrap().0.data.unwrap();
-            String::from_utf8(hello.data.to_vec()).unwrap()
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let policy = manager.select_action_engine(None).unwrap();
+        let frames = Context::new(RequestStream::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )));
+        let mut replies = policy.generate(frames).await.unwrap();
+        let handshake = replies.next().await.unwrap().0.data.unwrap();
+        assert_eq!(handshake.data.as_ref(), b"metadata");
+
+        // Both frame formats follow the current estimate on the same connection.
+        let tagged = rmp_serde::to_vec(&(
+            "predict/1",
+            "request",
+            "robot",
+            "episode",
+            1u64,
+            Some(100u32),
+            bytes::Bytes::from_static(&[0x80]),
+        ))
+        .unwrap();
+        for (a, b, expected) in [(10, 300, "A"), (250, 15, "B")] {
+            load_a.store(a, Ordering::Relaxed);
+            load_b.store(b, Ordering::Relaxed);
+            for frame in [
+                ActionFrame::binary(vec![0x80]),
+                ActionFrame::binary(tagged.clone()),
+            ] {
+                tx.send(frame).await.unwrap();
+                let reply = replies.next().await.unwrap().0.data.unwrap();
+                assert_eq!(reply.data.as_ref(), expected.as_bytes());
+            }
         }
-    };
-
-    // B has lower estimated_finish_ms (15 vs 250).
-    for _ in 0..4 {
-        assert_eq!(pick_label(&manager).await, "B");
-    }
-
-    // Flip advisory load: A is now 10 ms, B is 300 ms.
-    load_a.store(10, Ordering::Relaxed);
-    load_b.store(300, Ordering::Relaxed);
-    for _ in 0..4 {
-        assert_eq!(pick_label(&manager).await, "A");
-    }
-
+    })
+    .await
+    .expect("predictions on the open session must finish");
     drt.shutdown();
 }
 

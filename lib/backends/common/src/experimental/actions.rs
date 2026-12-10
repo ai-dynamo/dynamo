@@ -1,17 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engines that serve robot action policies: one bidirectional stream of opaque frames per
-//! client session.
+//! Direct engines for bidirectional action sessions and unary OpenPI policy operations.
 
 use std::sync::{Arc, atomic::AtomicU64};
 
 use async_trait::async_trait;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
-pub use dynamo_frontend_protocols::types::experimental::actions::{
+pub use dynamo_frontend_protocols::experimental::actions::{
     ActionFrame, ActionFrameKind, ActionResponse,
 };
+
+pub use dynamo_frontend_protocols::experimental::policy::{
+    PolicyObservation, PolicyOperation, policy_replies, tagged_policy_reply,
+};
+pub use dynamo_model_card::local_model::runtime_config::OPENPI_PREDICTION_CONTRACT;
 
 use crate::engine::EngineConfig;
 use crate::error::DynamoError;
@@ -82,5 +86,32 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// [`generate`](Self::generate) returned, so only the engine can end them. One
     /// session can still reach `generate` after this call starts, which no later
     /// `cleanup` would end; `generate` must refuse it.
+    async fn cleanup(&self) -> Result<(), DynamoError>;
+}
+
+/// An OpenPI scheduler replica. Each operation can be routed independently.
+#[async_trait]
+pub trait PolicyEngine: Send + Sync + 'static {
+    /// Return the model and its [`OPENPI_PREDICTION_CONTRACT`] entry in
+    /// [`EngineConfig::runtime_data`] so discovery can group compatible replicas.
+    async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;
+
+    /// Return the handshake metadata or serve one prediction. Fail once cleanup starts.
+    async fn policy_operation(
+        &self,
+        operation: PolicyOperation,
+    ) -> Result<ActionFrame, DynamoError>;
+
+    /// Resolves when the replica stops serving. See [`ActionEngine::engine_lost`].
+    async fn engine_lost(&self) -> DynamoError {
+        std::future::pending().await
+    }
+
+    /// Optional worker load for the hosted picker. See [`ActionEngine::advisory_load_handle`].
+    fn advisory_load_handle(&self) -> Option<Arc<AtomicU64>> {
+        None
+    }
+
+    /// Cancel in-flight operations and release the replica's resources.
     async fn cleanup(&self) -> Result<(), DynamoError>;
 }

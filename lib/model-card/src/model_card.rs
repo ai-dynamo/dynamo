@@ -1558,6 +1558,12 @@ impl ModelDeploymentCard {
                     crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
                 );
 
+                append_runtime_contract_checksum(
+                    &mut bytes_to_hash,
+                    &self.runtime_config,
+                    crate::local_model::runtime_config::OPENPI_PREDICTION_CONTRACT,
+                );
+
                 // Tower/connector LoRA changes vLLM's multimodal cache identity.
                 // Isolate such workers from the default/missing=false WorkerSet
                 // without changing checksums for existing deployments.

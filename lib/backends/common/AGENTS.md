@@ -15,7 +15,7 @@ drives one of two engine traits, selected by request modality:
   contract is modality-neutral: a new media modality is a new
   `RawEngine`, not a new framework path.
 
-A third trait is experimental and has no compatibility guarantee:
+The direct host also supports two experimental engine traits:
 
 - `ActionEngine` (`experimental::actions`) — robot action policies.
   `generate` takes one bidirectional stream of opaque `ActionFrame`s per
@@ -26,6 +26,8 @@ A third trait is experimental and has no compatibility guarantee:
   action card under any mode except round-robin, random, and least-loaded: a
   frontend that hosts one must refuse the other modes at startup. A `Worker`
   rejects one.
+- `PolicyEngine` (`experimental::actions`) serves OpenPI metadata and individual
+  predictions. The frontend owns the WebSocket and routes each prediction.
 
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
@@ -593,8 +595,8 @@ Also available: `testing::mock_context()` and
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
-| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineKind`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
-| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` holds the `ActionEngine` trait and re-exports its frame types. |
+| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineKind`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine` and `PolicyEngine`. |
+| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` defines `ActionEngine` and `PolicyEngine` and re-exports their protocol types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
 | `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |

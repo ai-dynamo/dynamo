@@ -16,8 +16,8 @@
 //! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
 //! through the token pipeline, and an experimental
 //! [`ActionEngine`](crate::experimental::actions::ActionEngine) through
-//! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
-//! is not served in direct mode yet.
+//! one bidirectional stream per session, or a [`PolicyEngine`] through unary OpenPI
+//! operations. A [`RawEngine`](crate::RawEngine) is not served in direct mode yet.
 //!
 //! An engine that stops serving ([`EngineKind`]'s `engine_lost`) leaves
 //! discovery and is probed again until it serves, then registered again. An
@@ -57,7 +57,10 @@ use crate::adapter::EngineAdapter;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use crate::experimental::actions::{
+    ActionEngine, ActionFrame, ActionResponse, OPENPI_PREDICTION_CONTRACT, PolicyEngine,
+    PolicyOperation,
+};
 use crate::worker::{
     EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
     validate_llm_model_input,
@@ -135,6 +138,8 @@ pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
     /// Action engines, which serve their sessions without an adapter.
     actions: parking_lot::RwLock<HashMap<u64, Arc<dyn ActionEngine>>>,
+    /// OpenPI replicas serving unary metadata and prediction operations.
+    policies: parking_lot::RwLock<HashMap<u64, Arc<dyn PolicyEngine>>>,
     /// One supervisor per engine. Nothing waits for them on shutdown: an
     /// engine's cleanup releases only this process's client, not the engine,
     /// which runs elsewhere.
@@ -233,6 +238,39 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
 }
 
 #[async_trait]
+impl StreamingDispatch<PolicyOperation, ActionResponse> for DirectDispatch {
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<PolicyOperation>>,
+    ) -> Result<ManyOut<ActionResponse>, Error> {
+        let (addressed, context) = request.transfer(());
+        let (op, _, instance) = addressed.into_parts();
+        let engine = instance
+            .and_then(|instance| self.policies.read().get(&instance.id()).cloned())
+            .ok_or_else(|| error(ErrorType::CannotConnect, "policy scheduler is not serving"))?;
+        let context = context.context();
+        let reply = match engine.policy_operation(op).await {
+            Ok(frame) => Some(ActionResponse::from_data(frame)),
+            Err(_) if context.is_stopped() || context.is_killed() => None,
+            Err(error) => return Err(action_dispatch_error(error).into()),
+        };
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::iter(reply)),
+            context,
+        ))
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _: Instance,
+        _: String,
+        _: ManyIn<PolicyOperation>,
+    ) -> Result<ManyOut<ActionResponse>, Error> {
+        Err(crate::error::invalid_argument("policy operations are unary").into())
+    }
+}
+
+#[async_trait]
 impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
     async fn generate(
         &self,
@@ -273,7 +311,7 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
                 Box::pin(futures::stream::empty()),
                 session,
             )),
-            Err(setup_error) => Err(action_session_open_error(setup_error).into()),
+            Err(setup_error) => Err(action_dispatch_error(setup_error).into()),
         }
     }
 }
@@ -354,6 +392,9 @@ async fn serve_engines(
     drt.register_direct_dispatch::<PreprocessedRequest, Annotated<LLMEngineOutput>>(
         dispatch.clone(),
     )
+    .and_then(|()| {
+        drt.register_direct_dispatch::<PolicyOperation, ActionResponse>(dispatch.clone())
+    })
     .and_then(|()| drt.register_direct_dispatch::<ActionFrame, ActionResponse>(dispatch.clone()))
     .map_err(|register_error| {
         error(
@@ -408,8 +449,7 @@ struct HostedEngine {
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
     /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
-    /// for an action engine: its `cleanup` ends its sessions, which do not
-    /// migrate.
+    /// for action or policy engines, whose cleanup ends their sessions or operations.
     engine_cleanup: CancellationToken,
 }
 
@@ -440,6 +480,25 @@ impl DirectEngineHost {
 
         let engine_cleanup = CancellationToken::new();
         let mut advisory_load = None;
+        let handle = match &engine {
+            EngineKind::Action(engine) => engine.advisory_load_handle(),
+            EngineKind::Policy(engine) => engine.advisory_load_handle(),
+            _ => None,
+        };
+        if let Some(handle) = handle {
+            let component_name = config
+                .disaggregation_mode
+                .registration_component(&config.component);
+            if let Ok(ns) = self.drt.namespace(&config.namespace)
+                && let Ok(component) = ns.component(component_name)
+            {
+                let ep = component.endpoint(&config.endpoint);
+                let state = get_or_create_routing_occupancy_state(&ep).await;
+                state.register_advisory_load(self.instance_id, handle);
+                advisory_load = Some(state);
+            }
+        }
+
         match &engine {
             EngineKind::Llm(llm) => {
                 let adapter = Arc::new(
@@ -452,23 +511,16 @@ impl DirectEngineHost {
                     .insert(self.instance_id, adapter);
             }
             EngineKind::Action(action) => {
-                if let Some(handle) = action.advisory_load_handle() {
-                    let component_name = config
-                        .disaggregation_mode
-                        .registration_component(&config.component);
-                    if let Ok(ns) = self.drt.namespace(&config.namespace)
-                        && let Ok(component) = ns.component(component_name)
-                    {
-                        let ep = component.endpoint(&config.endpoint);
-                        let state = get_or_create_routing_occupancy_state(&ep).await;
-                        state.register_advisory_load(self.instance_id, handle);
-                        advisory_load = Some(state);
-                    }
-                }
                 self.dispatch
                     .actions
                     .write()
                     .insert(self.instance_id, action.clone());
+            }
+            EngineKind::Policy(policy) => {
+                self.dispatch
+                    .policies
+                    .write()
+                    .insert(self.instance_id, policy.clone());
             }
             // `validate_direct_engine` rejected it before `start`.
             EngineKind::Raw(_) => {}
@@ -512,14 +564,16 @@ impl DirectEngineHost {
         if let Some(state) = &hosted.advisory_load {
             state.unregister_advisory_load(self.instance_id);
         }
-        // Only the map `start` put this engine in: every LLM request reads
-        // `adapters`, and every session open reads `actions`.
+        // Each request type has its own dispatch map.
         match &hosted.engine {
             EngineKind::Llm(_) => {
                 self.dispatch.adapters.write().remove(&self.instance_id);
             }
             EngineKind::Action(_) => {
                 self.dispatch.actions.write().remove(&self.instance_id);
+            }
+            EngineKind::Policy(_) => {
+                self.dispatch.policies.write().remove(&self.instance_id);
             }
             EngineKind::Raw(_) => {}
         }
@@ -635,9 +689,18 @@ impl DirectEngineHost {
             config.model_name = engine_config.model.clone();
         }
         let card = match engine {
-            EngineKind::Action(_) => {
+            EngineKind::Action(_) | EngineKind::Policy(_) => {
+                if matches!(engine, EngineKind::Policy(_))
+                    && !engine_config
+                        .runtime_data
+                        .contains_key(OPENPI_PREDICTION_CONTRACT)
+                {
+                    return Err(crate::error::invalid_argument(format!(
+                        "a PolicyEngine must advertise {OPENPI_PREDICTION_CONTRACT}"
+                    )));
+                }
                 // An action policy has no LLM artifacts for Dynamo to fetch,
-                // and serves its sessions as one aggregated worker.
+                // and serves as one aggregated worker.
                 let local_model = build_local_model(&config, engine_config, true, None).await?;
                 let mut card = local_model.into_card();
                 card.model_type = ModelType::Actions;
@@ -713,11 +776,13 @@ enum ProbeError {
 /// Check an engine this frontend built before starting it. As the sidecar
 /// `Worker` checks, an `LLMEngine` needs token input, since only the token
 /// pipeline's requests have a direct dispatch to reach it. An action engine
-/// serves its sessions as one aggregated worker.
+/// serves as one aggregated worker.
 fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
-        EngineKind::Action(_) if config.disaggregation_mode != DisaggregationMode::Aggregated => {
+        EngineKind::Action(_) | EngineKind::Policy(_)
+            if config.disaggregation_mode != DisaggregationMode::Aggregated =>
+        {
             Err(error(
                 ErrorType::Backend(BackendError::InvalidArgument),
                 format!(
@@ -726,7 +791,7 @@ fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<
                 ),
             ))
         }
-        EngineKind::Action(_) => Ok(()),
+        EngineKind::Action(_) | EngineKind::Policy(_) => Ok(()),
         EngineKind::Raw(_) => Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
             "a RawEngine is not served in direct mode",
@@ -881,7 +946,7 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
 /// build, as `Internal`.
 const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 
-/// The error the router gets for an action session its engine failed to open.
+/// Classify a failed action session open or unary policy operation for the router.
 ///
 /// An engine types its errors `Backend(..)`, and the router's fault detection
 /// reads top-level types: it reports the instance down for `CannotConnect`,
@@ -905,7 +970,7 @@ const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 /// has engines type their errors. A canonical class is top-level whatever its
 /// reason: `Unavailable` with `backend.cannot_connect` passes unchanged, and
 /// the router does not report an instance down for it.
-fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
+fn action_dispatch_error(setup_error: DynamoError) -> DynamoError {
     // Read once: `error_type` checks the error's class against its reason.
     let engine_type = setup_error.error_type();
     let unclassified = matches!(
