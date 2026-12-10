@@ -774,17 +774,16 @@ struct RemotePrefill {
     backend_priority: Option<i32>,
 }
 
+/// `migration_state` is the request's, or `None` when the request may not be replayed.
 fn park_or_abort_lifecycle(
     lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
     migration_state: Option<&MigrationState>,
-    allows_replay: bool,
     error: &(dyn std::error::Error + Send + Sync + 'static),
 ) {
     let Some(mut lifecycle) = lifecycle else {
         return;
     };
     if crate::migration::is_migratable(error)
-        && allows_replay
         && let Some(state) = migration_state
     {
         lifecycle.prepare_retry();
@@ -910,31 +909,36 @@ impl PrefillRouter {
             );
         }
 
-        let allows_replay = crate::lora_routing::allows_replay(&req);
-        let migration_state = req.migration_state.clone();
         let classifier_runtime = self.classifier_runtime.get().cloned().or_else(|| {
             binding
                 .router
                 .kv_router_if_enabled()
                 .and_then(|kv| kv.request_classifier_runtime())
         });
-        let mut request_lifecycle = if let Some(runtime) = classifier_runtime {
-            let mut lifecycle = migration_state
+        let mut request_lifecycle = None;
+        // Where a failed attempt parks the lifecycle for its retry: the request's migration
+        // state, unless the request may not be replayed. Read only with a lifecycle, and
+        // captured here because `req` moves into the decode request.
+        let mut migration_state = None;
+        if let Some(runtime) = classifier_runtime {
+            let mut lifecycle = match req
+                .migration_state
                 .as_ref()
-                .and_then(MigrationState::take_request_lifecycle);
-            if lifecycle.is_none() {
-                lifecycle = Some(Box::new(runtime.begin_request(engine_ctx.id()).map_err(
-                    |error| classifier_failure_response(engine_ctx.id(), &error.into()),
-                )?));
-            }
-            if let Some(lc) = lifecycle.as_mut() {
-                lc.observe_context_tokens(req.expanded_prompt_token_count());
-                tracker.set_classifier_progress(lc.progress_updater());
-            }
-            lifecycle
-        } else {
-            None
-        };
+                .and_then(MigrationState::take_request_lifecycle)
+            {
+                Some(parked) => parked,
+                None => Box::new(runtime.begin_request(engine_ctx.id()).map_err(|error| {
+                    classifier_failure_response(engine_ctx.id(), &error.into())
+                })?),
+            };
+            lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
+            tracker.set_classifier_progress(lifecycle.progress_updater());
+            request_lifecycle = Some(lifecycle);
+            migration_state = req
+                .migration_state
+                .clone()
+                .filter(|_| crate::lora_routing::allows_replay(&req));
+        }
 
         let mut selected_prefill_worker = None;
         let prefill_result = async {
@@ -975,12 +979,7 @@ impl PrefillRouter {
                             classifier_error,
                         ));
                     }
-                    park_or_abort_lifecycle(
-                        Some(lc),
-                        migration_state.as_ref(),
-                        allows_replay,
-                        error.as_ref(),
-                    );
+                    park_or_abort_lifecycle(Some(lc), migration_state.as_ref(), error.as_ref());
                 }
                 log_prefill_failure(&error);
                 return Err(error);
@@ -1067,7 +1066,7 @@ impl PrefillRouter {
                     response_stream,
                     engine_ctx,
                     lifecycle,
-                    migration_state.filter(|_| allows_replay),
+                    migration_state,
                 ),
                 None => response_stream,
             }),
@@ -1075,7 +1074,6 @@ impl PrefillRouter {
                 park_or_abort_lifecycle(
                     request_lifecycle,
                     migration_state.as_ref(),
-                    allows_replay,
                     error.as_ref(),
                 );
                 Err(error)
