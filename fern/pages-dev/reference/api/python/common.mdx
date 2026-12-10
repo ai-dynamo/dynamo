@@ -2613,7 +2613,7 @@ engine_args_as_written(engine_args: str | Mapping[str, Any] | None, *, engine_ar
 Engine args that already write ``engine.timing_model`` are an error that
 names ``engine_args_name`` and ``perf_model_name`` as the user wrote them.
 
-[`components/src/dynamo/common/ais_perf_model.py#L270`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L270)
+[`components/src/dynamo/common/ais_perf_model.py#L275`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L275)
 </Accordion>
 
 <Accordion id="api-dynamo-common-ais-perf-model-engine-perf-config" title="engine_perf_config (function)">
@@ -2630,7 +2630,7 @@ engine_perf_config(value: Any, worker_type: str, *, fill: Mapping[str, Any] | No
 ``fill`` is passed to ``resolve_entry``. No default is added for a key the
 value does not give.
 
-[`components/src/dynamo/common/ais_perf_model.py#L186`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L186)
+[`components/src/dynamo/common/ais_perf_model.py#L189`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L189)
 </Accordion>
 
 <Accordion id="api-dynamo-common-rl-admin-env-bool" title="env_bool (function)">
@@ -2658,7 +2658,7 @@ from dynamo.common.ais_perf_model import env_value
 env_value(name: str = AIS_PERF_MODEL_ENV) -> str | None
 ```
 
-[`components/src/dynamo/common/ais_perf_model.py#L71`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L71)
+[`components/src/dynamo/common/ais_perf_model.py#L74`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L74)
 </Accordion>
 
 <Accordion id="api-dynamo-common-http-fetch-bytes" title="fetch_bytes (function)">
@@ -2988,7 +2988,7 @@ has_relative_paths(value: Any) -> bool
 
 Not meant for a string value: a file path is opened.
 
-[`components/src/dynamo/common/ais_perf_model.py#L248`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L248)
+[`components/src/dynamo/common/ais_perf_model.py#L253`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L253)
 </Accordion>
 
 <Accordion id="api-dynamo-common-ais-perf-model-load-document" title="load_document (function)">
@@ -3007,7 +3007,7 @@ load_document(value: Any, *, base_dir: str | os.PathLike[str] | None = None) -> 
 ``base_dir`` (the working directory when ``None``); those inside a file
 start at that file's folder. A wrong value raises ``ValueError``.
 
-[`components/src/dynamo/common/ais_perf_model.py#L76`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L76)
+[`components/src/dynamo/common/ais_perf_model.py#L79`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L79)
 </Accordion>
 
 <Accordion id="api-dynamo-common-recv-forward-pass-metrics-main" title="main (function)">
@@ -3069,7 +3069,7 @@ normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]
 A missing or empty ``backend``, ``system``, ``model`` or ``worker_type``
 and a key that class does not know are a ``ValueError``.
 
-[`components/src/dynamo/common/ais_perf_model.py#L199`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L199)
+[`components/src/dynamo/common/ais_perf_model.py#L202`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L202)
 </Accordion>
 
 <Accordion id="api-dynamo-common-token-budget-publish-token-budget" title="publish_token_budget (function)">
@@ -3178,7 +3178,7 @@ each ``fill`` key are added when missing and must equal a written value.
 dataset or state snapshot ``from``, ``worker_type`` and ``fill`` are only
 compared and ``defaults`` are ignored.
 
-[`components/src/dynamo/common/ais_perf_model.py#L136`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L136)
+[`components/src/dynamo/common/ais_perf_model.py#L139`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L139)
 </Accordion>
 
 <Accordion id="api-dynamo-common-ais-perf-model-router-perf-config" title="router_perf_config (function)">
@@ -3194,7 +3194,7 @@ router_perf_config(value: Any, worker_type: str | None = None, *, base_dir: str 
 
 Raises the errors of ``normalized_config``.
 
-[`components/src/dynamo/common/ais_perf_model.py#L169`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L169)
+[`components/src/dynamo/common/ais_perf_model.py#L172`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L172)
 </Accordion>
 
 <Accordion id="api-dynamo-common-recv-forward-pass-metrics-run" title="run (function)">
@@ -3255,7 +3255,7 @@ state goes to the new folder ``path``, which a value restores with
 A workload that has observations but no usable fit, and a model without
 any observation, are a ``ValueError``; nothing is saved then.
 
-[`components/src/dynamo/common/ais_perf_model.py#L216`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L216)
+[`components/src/dynamo/common/ais_perf_model.py#L219`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L219)
 </Accordion>
 
 <Accordion id="api-dynamo-common-ais-perf-model-select-router-entry" title="select_router_entry (function)">
@@ -3273,7 +3273,7 @@ select_router_entry(document: AisPerfModelDocument, worker_type: str | None = No
 ``None`` the document must name exactly one of the two. Pass the same
 ``worker_type`` to ``resolve_entry``.
 
-[`components/src/dynamo/common/ais_perf_model.py#L89`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L89)
+[`components/src/dynamo/common/ais_perf_model.py#L92`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L92)
 </Accordion>
 
 <Accordion id="api-dynamo-common-ais-perf-model-set-timing-model" title="set_timing_model (function)">
@@ -3289,7 +3289,7 @@ set_timing_model(engine_args: str | Mapping[str, Any] | None, config: Mapping[st
 
 Raises the errors of ``engine_args_as_written``.
 
-[`components/src/dynamo/common/ais_perf_model.py#L307`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L307)
+[`components/src/dynamo/common/ais_perf_model.py#L312`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L312)
 </Accordion>
 
 <Accordion id="api-dynamo-common-ais-perf-model-timing-model" title="timing_model (function)">
@@ -3303,7 +3303,7 @@ from dynamo.common.ais_perf_model import timing_model
 timing_model(config: Mapping[str, Any]) -> dict[str, Any]
 ```
 
-[`components/src/dynamo/common/ais_perf_model.py#L261`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L261)
+[`components/src/dynamo/common/ais_perf_model.py#L266`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/ais_perf_model.py#L266)
 </Accordion>
 
 <Accordion id="api-dynamo-common-storage-upload-to-fs" title="upload_to_fs (function)">
