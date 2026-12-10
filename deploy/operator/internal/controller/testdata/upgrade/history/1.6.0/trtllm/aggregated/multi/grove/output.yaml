@@ -578,21 +578,25 @@ data:
     \ \"DNS resolution failed\", None, None\n    try:\n        req = urllib.request.Request(\n\
     \            f\"{_k8s_api()}?fieldSelector=status.podIP={ip}\",\n            headers=_k8s_headers(),\n\
     \        )\n        resp = json.loads(urllib.request.urlopen(req, context=_k8s_ctx(),\
-    \ timeout=5).read())\n        pods = resp.get(\"items\", [])\n        if not pods:\n\
-    \            return False, f\"no pod found with IP {ip}\", None, ip\n        pod\
-    \ = pods[0]\n        name = pod[\"metadata\"].get(\"name\", \"unknown\")\n   \
-    \     uid = pod[\"metadata\"].get(\"uid\", \"unknown\")\n        phase = pod.get(\"\
-    status\", {}).get(\"phase\")\n        deletion_ts = pod[\"metadata\"].get(\"deletionTimestamp\"\
-    )\n        info = f\"ip={ip} pod={name} uid={uid} phase={phase} deletionTimestamp={deletion_ts}\"\
-    \n        if deletion_ts:\n            return False, f\"pod {name} is terminating\"\
-    , info, ip\n        if phase != \"Running\":\n            return False, f\"pod\
-    \ {name} phase is {phase}\", info, ip\n        return True, \"\", info, ip\n \
-    \   except Exception as e:\n        # Fall back to TCP-only when the API is unavailable\
-    \ (e.g. 403 no RBAC)\n        return True, f\"K8s API unavailable ({e}), falling\
-    \ back to TCP\", f\"ip={ip}\", ip\n\nprint(f\"Waiting for leader master port at\
-    \ {host}:{port}...\", flush=True)\ntime.sleep(5)\nstart = time.monotonic()\nlast_status\
-    \ = start\nlast_err = \"\"\nwhile True:\n    healthy, reason, pod_info, leader_ip\
-    \ = leader_pod_is_healthy()\n    if healthy:\n        try:\n            s = socket.create_connection((leader_ip,\
+    \ timeout=5).read())\n        # A Succeeded or Failed pod keeps its old podIP,\
+    \ which may now belong to the leader.\n        pods = [\n            p for p in\
+    \ resp.get(\"items\", [])\n            if p.get(\"status\", {}).get(\"phase\"\
+    ) not in (\"Succeeded\", \"Failed\")\n        ]\n        if not pods:\n      \
+    \      return False, f\"no running or pending pod found with IP {ip}\", None,\
+    \ ip\n        pod = pods[0]\n        name = pod[\"metadata\"].get(\"name\", \"\
+    unknown\")\n        uid = pod[\"metadata\"].get(\"uid\", \"unknown\")\n      \
+    \  phase = pod.get(\"status\", {}).get(\"phase\")\n        deletion_ts = pod[\"\
+    metadata\"].get(\"deletionTimestamp\")\n        info = f\"ip={ip} pod={name} uid={uid}\
+    \ phase={phase} deletionTimestamp={deletion_ts}\"\n        if deletion_ts:\n \
+    \           return False, f\"pod {name} is terminating\", info, ip\n        if\
+    \ phase != \"Running\":\n            return False, f\"pod {name} phase is {phase}\"\
+    , info, ip\n        return True, \"\", info, ip\n    except Exception as e:\n\
+    \        # Fall back to TCP-only when the API is unavailable (e.g. 403 no RBAC)\n\
+    \        return True, f\"K8s API unavailable ({e}), falling back to TCP\", f\"\
+    ip={ip}\", ip\n\nprint(f\"Waiting for leader master port at {host}:{port}...\"\
+    , flush=True)\ntime.sleep(5)\nstart = time.monotonic()\nlast_status = start\n\
+    last_err = \"\"\nwhile True:\n    healthy, reason, pod_info, leader_ip = leader_pod_is_healthy()\n\
+    \    if healthy:\n        try:\n            s = socket.create_connection((leader_ip,\
     \ port), timeout=2)\n            s.close()\n            elapsed = time.monotonic()\
     \ - start\n            print(f\"Leader master port ready (waited {elapsed:.1f}s)\
     \ [{pod_info}]\", flush=True)\n            break\n        except Exception as\
@@ -605,7 +609,7 @@ kind: ConfigMap
 metadata:
   annotations:
     nvidia.com/last-applied-generation: '1'
-    nvidia.com/last-applied-hash: a615bfc016f57bef619ea5c67d88da24755349bb07efff9da0b2c79f18d6d076
+    nvidia.com/last-applied-hash: 8d67e39c46bcc314c87859a821e1ca803d8f19fe3e2fcf0c23ac50be07a92a18
   creationTimestamp: $ignore
   labels:
     nvidia.com/dynamo-graph-deployment-name: workers
