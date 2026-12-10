@@ -88,13 +88,6 @@ pub fn min_initial_workers_from_env() -> anyhow::Result<usize> {
     }
 }
 
-// Default-valued post-v1.3 fields are omitted so v1.3 frontends can read v1.4 MDCs during
-// rolling upgrades. Non-default values still serialize and fail closed on the older frontend.
-// TODO(v1.5): Remove these compatibility skips when v1.3 falls outside the N-1 window.
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    value == &T::default()
-}
-
 fn validate_min(field: &str, value: f64, min: f64) -> Result<(), String> {
     if value >= min {
         return Ok(());
@@ -374,11 +367,6 @@ struct KvRouterConfigSerde {
     disk_cache_hit_weight: f64,
     router_temperature: f64,
     use_kv_events: bool,
-    // Compatibility with v1.3 MDCs during v1.4 rolling upgrades. These fields remain private
-    // because the removed JetStream behavior is not supported by the current router.
-    // TODO(v1.5): Remove when v1.3 falls outside the N-1 window.
-    #[serde(rename = "durable_kv_events")]
-    legacy_durable_kv_events: bool,
     router_replica_sync: bool,
     router_track_active_blocks: bool,
     router_track_output_blocks: bool,
@@ -426,7 +414,6 @@ impl Default for KvRouterConfigSerde {
             disk_cache_hit_weight: config.disk_cache_hit_weight,
             router_temperature: config.router_temperature,
             use_kv_events: config.use_kv_events,
-            legacy_durable_kv_events: false,
             router_replica_sync: config.router_replica_sync,
             router_track_active_blocks: config.router_track_active_blocks,
             router_track_output_blocks: config.router_track_output_blocks,
@@ -484,7 +471,7 @@ pub struct KvRouterConfig {
     /// Block-equivalent cost added for each active request on a candidate
     /// worker. This can balance decode batch size when per-request decode
     /// compute matters more than resident KV footprint. Defaults to 0.0.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub decode_active_request_weight: f64,
 
     #[serde(default = "default_host_cache_hit_weight")]
@@ -519,7 +506,7 @@ pub struct KvRouterConfig {
     pub router_track_prefill_tokens: bool,
 
     /// Hash algorithm used for router-derived active-sequence identities.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub router_tracking_hash: TrackingHashAlgorithm,
 
     /// File containing the 32-byte provider key used by keyed tracking mode.
@@ -594,7 +581,7 @@ pub struct KvRouterConfig {
     pub serve_indexer: bool,
 
     /// Enable bounded per-session logical prefix tracking.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub enable_session_prefix_index: bool,
 
     /// Deprecated default-policy parameter. `None` lets the policy choose its default.
@@ -617,25 +604,19 @@ pub struct KvRouterConfig {
 
     /// Enable conditional-disagg bypass. When true, the `PrefillRouter`
     /// may short-circuit selected requests to prefill+decode on a decode worker.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub conditional_disagg_enabled: bool,
 
     /// Which conditional-disagg policy to run.
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub conditional_disagg_policy: ConditionalDisaggPolicyKind,
 
     /// `IslBoundingPolicy` absolute effective-ISL cutoff in tokens.
-    #[serde(
-        default = "default_conditional_disagg_eff_isl_threshold",
-        skip_serializing_if = "is_default_conditional_disagg_eff_isl_threshold"
-    )]
+    #[serde(default = "default_conditional_disagg_eff_isl_threshold")]
     pub conditional_disagg_eff_isl_threshold: usize,
 
     /// `IslBoundingPolicy` effective-ISL/prompt-token ratio cutoff.
-    #[serde(
-        default = "default_conditional_disagg_eff_isl_ratio_threshold",
-        skip_serializing_if = "is_default_conditional_disagg_eff_isl_ratio_threshold"
-    )]
+    #[serde(default = "default_conditional_disagg_eff_isl_ratio_threshold")]
     pub conditional_disagg_eff_isl_ratio_threshold: f64,
 
     /// `PrefillLoadPolicy` busy-line fraction for the chosen prefill worker.
@@ -647,14 +628,6 @@ pub struct KvRouterConfig {
     /// the guard is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_disagg_decode_busy_threshold: Option<f64>,
-}
-
-fn is_default_conditional_disagg_eff_isl_threshold(value: &usize) -> bool {
-    *value == default_conditional_disagg_eff_isl_threshold()
-}
-
-fn is_default_conditional_disagg_eff_isl_ratio_threshold(value: &f64) -> bool {
-    *value == default_conditional_disagg_eff_isl_ratio_threshold()
 }
 
 impl Default for KvRouterConfig {
@@ -709,10 +682,6 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
     type Error = String;
 
     fn try_from(compat: KvRouterConfigSerde) -> Result<Self, Self::Error> {
-        if compat.legacy_durable_kv_events {
-            return Err("durable_kv_events=true is not supported by this runtime".to_string());
-        }
-
         let mut overlap_score_credit = compat.overlap_score_credit;
         let mut prefill_load_scale = compat.prefill_load_scale;
 
@@ -2199,31 +2168,59 @@ worker_selection:
     }
 
     #[test]
-    fn kv_router_config_preserves_v1_3_wire_compatibility() {
+    fn kv_router_config_serializes_defaults_and_rejects_durable_kv_events() {
         let _: KvRouterConfig = serde_json::from_value(serde_json::json!({
-            "durable_kv_events": false,
             "router_snapshot_threshold": 1_000_000,
             "router_reset_states": false,
         }))
         .unwrap();
 
-        let value = serde_json::to_value(KvRouterConfig::default()).unwrap();
-        for post_v1_3_field in [
-            "decode_active_request_weight",
-            "router_tracking_hash",
+        let config = KvRouterConfig::default();
+        let value = serde_json::to_value(&config).unwrap();
+        for (field, expected) in [
+            (
+                "decode_active_request_weight",
+                serde_json::json!(config.decode_active_request_weight),
+            ),
+            (
+                "router_tracking_hash",
+                serde_json::to_value(config.router_tracking_hash).unwrap(),
+            ),
+            (
+                "enable_session_prefix_index",
+                serde_json::json!(config.enable_session_prefix_index),
+            ),
+            (
+                "conditional_disagg_enabled",
+                serde_json::json!(config.conditional_disagg_enabled),
+            ),
+            (
+                "conditional_disagg_policy",
+                serde_json::to_value(config.conditional_disagg_policy).unwrap(),
+            ),
+            (
+                "conditional_disagg_eff_isl_threshold",
+                serde_json::json!(config.conditional_disagg_eff_isl_threshold),
+            ),
+            (
+                "conditional_disagg_eff_isl_ratio_threshold",
+                serde_json::json!(config.conditional_disagg_eff_isl_ratio_threshold),
+            ),
+        ] {
+            assert_eq!(value.get(field), Some(&expected), "{field}");
+        }
+        for absent_field in [
             "router_tracking_key_file",
             "router_tracking_key_id",
-            "conditional_disagg_enabled",
-            "conditional_disagg_policy",
-            "conditional_disagg_eff_isl_threshold",
-            "conditional_disagg_eff_isl_ratio_threshold",
             "conditional_disagg_prefill_busy_threshold",
             "conditional_disagg_decode_busy_threshold",
-            "enable_session_prefix_index",
+            "router_approximate_cache_policy",
         ] {
-            assert!(value.get(post_v1_3_field).is_none(), "{post_v1_3_field}");
+            assert!(value.get(absent_field).is_none(), "{absent_field}");
         }
-        assert!(value.get("router_approximate_cache_policy").is_none());
+
+        let decoded: KvRouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
 
         let frontend_config = KvRouterConfig {
             router_prefill_policy: Some("prefill-policy".to_string()),
@@ -2234,15 +2231,17 @@ worker_selection:
         assert!(value.get("router_prefill_policy").is_none());
         assert!(value.get("router_decode_policy").is_none());
 
-        let error = serde_json::from_value::<KvRouterConfig>(serde_json::json!({
-            "durable_kv_events": true,
-        }))
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("durable_kv_events=true is not supported")
-        );
+        for durable_kv_events in [false, true] {
+            let error = serde_json::from_value::<KvRouterConfig>(serde_json::json!({
+                "durable_kv_events": durable_kv_events,
+            }))
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("unknown field `durable_kv_events`"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
