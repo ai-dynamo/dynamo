@@ -624,6 +624,17 @@ async fn run_listener(
         }
     }
 
+    // Include any layout re-declared during peer recovery before admitting attention.
+    if record.has_recurrent_checkpoints {
+        let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            result = indexer.wait_for_checkpoint_updates(worker) => {
+                result.map_err(|error| error.to_string())?;
+            }
+        }
+    }
+
     if !record.try_mark_active(generation) {
         tracing::debug!(
             worker_id,

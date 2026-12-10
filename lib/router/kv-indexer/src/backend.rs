@@ -684,6 +684,18 @@ impl Indexer {
         }
     }
 
+    /// Wait for the rank's queued checkpoint changes before admitting attention events.
+    pub async fn wait_for_checkpoint_updates(
+        &self,
+        worker: WorkerWithDpRank,
+    ) -> Result<(), KvRouterError> {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            let owner = crate::prelude::ResidencyOwner::worker(worker);
+            checkpoints_applied(lower_tier.checkpoint_lanes().applied(&[owner])).await?;
+        }
+        Ok(())
+    }
+
     /// Forget the layout of a worker rank that left discovery on a remote primary.
     pub fn retire_recurrent_layout(&self, worker: WorkerWithDpRank) {
         self.retire_recurrent_layouts(&[worker]);

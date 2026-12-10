@@ -159,6 +159,7 @@ pub struct ListenerRecord {
     pub(super) mm_request_cache_scope: bool,
     pub(super) checkpoint_block_ids: AtomicBool,
     pub(super) idempotent_stores: bool,
+    pub(super) has_recurrent_checkpoints: bool,
     pub(super) block_size: u32,
     indexer: Indexer,
     pub(super) watermark: Arc<AtomicU64>,
@@ -181,6 +182,7 @@ impl ListenerRecord {
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
         idempotent_stores: bool,
+        has_recurrent_checkpoints: bool,
         block_size: u32,
         indexer: Indexer,
         watermark: Arc<AtomicU64>,
@@ -192,6 +194,7 @@ impl ListenerRecord {
             mm_request_cache_scope,
             checkpoint_block_ids: AtomicBool::new(mm_request_cache_scope),
             idempotent_stores,
+            has_recurrent_checkpoints,
             block_size,
             indexer,
             watermark,
@@ -236,6 +239,15 @@ impl ListenerRecord {
 
     pub(super) fn indexer(&self) -> Indexer {
         self.indexer.clone()
+    }
+
+    pub(super) fn prepare_recurrent_ingress(&self, worker: WorkerWithDpRank) -> Result<()> {
+        if self.has_recurrent_checkpoints {
+            self.indexer.declare_recurrent_layout(worker);
+        } else {
+            self.indexer.allow_recurrent_stores(worker)?;
+        }
+        Ok(())
     }
 
     pub(super) fn watermark(&self) -> Arc<AtomicU64> {
@@ -700,6 +712,37 @@ impl WorkerRegistry {
         mm_request_cache_scope: bool,
         idempotent_stores: bool,
     ) -> Result<()> {
+        self.register_with_layout(
+            instance_id,
+            endpoint,
+            dp_rank,
+            model_name,
+            routing_group,
+            block_size,
+            replay_endpoint,
+            engine_owned_mm_identity,
+            mm_request_cache_scope,
+            idempotent_stores,
+            false,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn register_with_layout(
+        &self,
+        instance_id: WorkerId,
+        endpoint: String,
+        dp_rank: u32,
+        model_name: String,
+        routing_group: String,
+        block_size: u32,
+        replay_endpoint: Option<String>,
+        engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
+        idempotent_stores: bool,
+        has_recurrent_checkpoints: bool,
+    ) -> Result<()> {
         let _worker = self.lock_worker_operation(instance_id).await;
         let key = RoutingPartitionId::new(model_name, routing_group);
         let registration = self.index.lock_lifecycle().await;
@@ -725,15 +768,14 @@ impl WorkerRegistry {
             engine_owned_mm_identity,
             mm_request_cache_scope,
             idempotent_stores,
+            has_recurrent_checkpoints,
             block_size,
             indexer,
             Arc::new(AtomicU64::new(u64::MAX)),
         ));
         self.restore_listener(&key, instance_id, dp_rank, &record)
             .await?;
-        record
-            .indexer()
-            .allow_recurrent_stores(WorkerWithDpRank::new(instance_id, dp_rank))?;
+        record.prepare_recurrent_ingress(WorkerWithDpRank::new(instance_id, dp_rank))?;
         self.watermarks
             .insert((instance_id, dp_rank), record.watermark());
         // Start before the record is visible in the map, so a deregistration that finds the
@@ -1878,6 +1920,55 @@ mod tests {
         register_for_test(&registry, 1, 0, &publisher.endpoint, None).await;
         indexer.try_apply_event(checkpoint(3)).await.unwrap();
         assert_eq!(indexed_events(&indexer, 1, 0).await, 1);
+    }
+
+    #[tokio::test]
+    async fn direct_ingress_declares_recurrent_layout_before_indexing_attention() {
+        use crate::services::selection::ZmqDirectIngress;
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+        use dynamo_scheduler::host::{KvEventIngress, WorkerCatalogRecord, WorkerRequest};
+
+        let ingress = ZmqDirectIngress::default();
+        let index = Arc::new(IndexRegistry::new(
+            2,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+        ));
+        ingress.attach(&index, CancellationToken::new());
+        let publisher = TestPublisher::bind();
+        let dense = WorkerCatalogRecord::new(WorkerRequest {
+            worker_id: 1,
+            kv_events_endpoint: Some(publisher.endpoint.clone()),
+            block_size: Some(4),
+            ..WorkerRequest::default()
+        });
+        let hybrid = WorkerCatalogRecord {
+            has_recurrent_checkpoints: true,
+            ..dense.clone()
+        };
+        index.signal_ready();
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        for (previous, record, expected) in [(None, &dense, Some(1)), (Some(&dense), &hybrid, None)]
+        {
+            ingress.reconcile(previous, record).await.unwrap();
+            let indexer = index.indexer(&record.key()).unwrap();
+            let counts = indexer.track_resident_blocks().unwrap();
+            tokio::time::timeout(WATCHDOG, async {
+                while counts.load().get(worker) != Some(1) {
+                    publisher.publish(0, root_batch(0, &[1]));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("listener never indexed the attention block");
+            let hashes = compute_block_hash_for_seq(&[1; 4], 4, BlockHashOptions::default());
+            let matches = indexer.find_matches(hashes).await.unwrap();
+            assert_eq!(matches.scores.get(&worker).copied(), expected);
+        }
+
+        let indexer = index.indexer(&hybrid.key()).unwrap();
+        ingress.detach(&hybrid).await;
+        assert!(indexer.dump_events().await.unwrap().is_empty());
     }
 
     /// Events of `worker_id`'s `dp_rank` the indexer holds, after everything queued so far.

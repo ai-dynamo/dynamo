@@ -193,6 +193,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         engine_owned_mm_identity: None,
         mm_request_cache_scope: None,
         idempotent_stores: None,
+        has_recurrent_checkpoints: false,
     }
 }
 
