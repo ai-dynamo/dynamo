@@ -271,43 +271,16 @@ mod monitor_tests {
         f.assert_killed().await;
     }
 
-    #[tokio::test]
-    async fn completion_normal_eof_marks_success_and_disarms() {
-        normal_eof::<NvCreateCompletionResponse>(Endpoint::Completions).await;
+    async fn run_all_monitor_cases<T>(endpoint: Endpoint) {
+        normal_eof::<T>(endpoint).await;
+        context_stop::<T>(endpoint).await;
+        drop_unconsumed::<T>(endpoint).await;
+        drop_partly_consumed::<T>(endpoint).await;
     }
 
     #[tokio::test]
-    async fn tensor_normal_eof_marks_success_and_disarms() {
-        normal_eof::<NvCreateTensorResponse>(Endpoint::Tensor).await;
-    }
-
-    #[tokio::test]
-    async fn completion_context_stop_ends_stream_without_success() {
-        context_stop::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-    }
-
-    #[tokio::test]
-    async fn tensor_context_stop_ends_stream_without_success() {
-        context_stop::<NvCreateTensorResponse>(Endpoint::Tensor).await;
-    }
-
-    #[tokio::test]
-    async fn completion_drop_unconsumed_cancels() {
-        drop_unconsumed::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-    }
-
-    #[tokio::test]
-    async fn tensor_drop_unconsumed_cancels() {
-        drop_unconsumed::<NvCreateTensorResponse>(Endpoint::Tensor).await;
-    }
-
-    #[tokio::test]
-    async fn completion_drop_partly_consumed_cancels() {
-        drop_partly_consumed::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-    }
-
-    #[tokio::test]
-    async fn tensor_drop_partly_consumed_cancels() {
-        drop_partly_consumed::<NvCreateTensorResponse>(Endpoint::Tensor).await;
+    async fn grpc_monitor_lifecycle_across_completion_and_tensor_endpoints() {
+        run_all_monitor_cases::<NvCreateCompletionResponse>(Endpoint::Completions).await;
+        run_all_monitor_cases::<NvCreateTensorResponse>(Endpoint::Tensor).await;
     }
 }

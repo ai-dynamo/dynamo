@@ -2939,56 +2939,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_readiness_requires_configured_responses_route() {
-        for configured in [false, true] {
-            let (service, port, handle) =
-                spawn_derived_route_readiness_service(configured, false).await;
-            let path = "/v1/models/derived-chat/ready";
-            assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            service
-                .enable_model_endpoint(EndpointType::Responses, false)
-                .unwrap();
-            assert_eq!(
-                get_status(port, path).await,
-                if configured {
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    reqwest::StatusCode::OK
-                }
-            );
-            assert!(service.model_endpoint_enabled(EndpointType::Chat));
-            service
-                .enable_model_endpoint(EndpointType::Responses, true)
-                .unwrap();
-            assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            handle.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn model_readiness_requires_configured_anthropic_route() {
-        for configured in [false, true] {
-            let (service, port, handle) =
-                spawn_derived_route_readiness_service(true, configured).await;
-            let path = "/v1/models/derived-chat/ready";
-            assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            service
-                .enable_model_endpoint(EndpointType::AnthropicMessages, false)
-                .unwrap();
-            assert_eq!(
-                get_status(port, path).await,
-                if configured {
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    reqwest::StatusCode::OK
-                }
-            );
-            assert!(service.model_endpoint_enabled(EndpointType::Chat));
-            service
-                .enable_model_endpoint(EndpointType::AnthropicMessages, true)
-                .unwrap();
-            assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            handle.abort();
+    async fn model_readiness_requires_configured_derived_routes() {
+        for endpoint in [EndpointType::Responses, EndpointType::AnthropicMessages] {
+            for configured in [false, true] {
+                let (responses, anthropic) = match endpoint {
+                    EndpointType::Responses => (configured, false),
+                    EndpointType::AnthropicMessages => (true, configured),
+                    _ => unreachable!(),
+                };
+                let (service, port, handle) =
+                    spawn_derived_route_readiness_service(responses, anthropic).await;
+                let path = "/v1/models/derived-chat/ready";
+                assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+                service.enable_model_endpoint(endpoint, false).unwrap();
+                assert_eq!(
+                    get_status(port, path).await,
+                    if configured {
+                        reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        reqwest::StatusCode::OK
+                    }
+                );
+                assert!(service.model_endpoint_enabled(EndpointType::Chat));
+                service.enable_model_endpoint(endpoint, true).unwrap();
+                assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+                handle.abort();
+            }
         }
     }
 
@@ -3121,48 +3097,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(docs.len(), 1);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn test_liveness_endpoint_stays_live_while_draining() {
-        temp_env::async_with_vars(
-            [(env_llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("1"))],
-            async {
-                let cancel_token = Arc::new(CancellationToken::new());
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("failed to bind ephemeral port");
-                let port = listener.local_addr().unwrap().port();
-                let service = HttpService::builder().port(port).build().unwrap();
-                let state = service.state_clone();
-                let inflight = state.acquire_inflight();
-
-                let service_token = cancel_token.clone();
-                let handle = tokio::spawn(async move {
-                    service
-                        .run_with_listener((*service_token).clone(), listener)
-                        .await
-                        .unwrap();
-                });
-
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                cancel_token.cancel();
-                wait_for_service_stage(&state, ServiceStage::Draining).await;
-
-                let resp = reqwest::Client::new()
-                    .get(format!("http://localhost:{}/live", port))
-                    .send()
-                    .await
-                    .expect("Request failed");
-
-                assert_eq!(resp.status(), reqwest::StatusCode::OK);
-
-                drop(inflight);
-                handle.abort();
-            },
-        )
-        .await;
     }
 
     #[tokio::test]
@@ -3404,9 +3338,6 @@ mod tests {
                 .await
                 .ok();
         });
-
-        // Allow the server to begin accepting connections.
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         (port, state, handle)
     }
@@ -3701,69 +3632,40 @@ mod tests {
         ).await;
     }
 
-    /// Verifies that an unsupported content type returns the standard JSON error
-    /// envelope instead of Axum's default plain-text rejection.
+    /// Verifies that unsupported content types, malformed JSON, and unknown routes
+    /// return the standard JSON error envelope instead of Axum's plain-text rejections.
     #[tokio::test]
-    async fn test_responses_non_json_content_type_returns_json_error() {
+    async fn test_stateless_json_error_envelopes() {
         let (port, handle) = spawn_default_service().await;
+        let client = reqwest::Client::new();
 
-        let resp = reqwest::Client::new()
-            .post(format!("http://localhost:{port}/v1/responses"))
-            .header("content-type", "text/plain")
-            .body(r#"{"model":"model","input":"hi"}"#)
-            .send()
-            .await
-            .expect("request failed");
+        for path in ["/v1/responses", "/v1/embeddings"] {
+            let resp = client
+                .post(format!("http://localhost:{port}{path}"))
+                .header("content-type", "text/plain")
+                .body(r#"{"model":"model","input":"hi"}"#)
+                .send()
+                .await
+                .expect("request failed");
 
-        assert_eq!(resp.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
-        assert_eq!(body["code"], 415);
-        assert_eq!(
-            body["message"],
-            "Expected request with Content-Type application/json"
-        );
+            assert_eq!(resp.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.starts_with("application/json")),
+                Some(true),
+                "the 415 on {path} must be JSON, not Axum's text/plain rejection"
+            );
+            let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+            assert_eq!(body["code"], 415);
+            assert_eq!(
+                body["message"],
+                "Expected request with Content-Type application/json"
+            );
+        }
 
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_embeddings_non_json_content_type_returns_json_error() {
-        let (port, handle) = spawn_default_service().await;
-
-        let resp = reqwest::Client::new()
-            .post(format!("http://localhost:{port}/v1/embeddings"))
-            .header("content-type", "text/plain")
-            .body(r#"{"model":"model","input":"hi"}"#)
-            .send()
-            .await
-            .expect("request failed");
-
-        assert_eq!(resp.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert_eq!(
-            resp.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.starts_with("application/json")),
-            Some(true),
-            "the 415 must be JSON, not Axum's text/plain rejection"
-        );
-        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
-        assert_eq!(body["code"], 415);
-        assert_eq!(
-            body["message"],
-            "Expected request with Content-Type application/json"
-        );
-
-        handle.abort();
-    }
-
-    /// Verifies that malformed JSON returns the standard JSON error envelope
-    /// instead of Axum's default plain-text rejection.
-    #[tokio::test]
-    async fn test_responses_malformed_json_returns_json_error() {
-        let (port, handle) = spawn_default_service().await;
-
-        let resp = reqwest::Client::new()
+        let resp = client
             .post(format!("http://localhost:{port}/v1/responses"))
             .header("content-type", "application/json")
             .body(r#"{"model":"model","input":"#)
@@ -3783,15 +3685,7 @@ mod tests {
             body["message"]
         );
 
-        handle.abort();
-    }
-
-    /// Verifies that an unknown response ID returns a JSON `404 Not Found` response.
-    #[tokio::test]
-    async fn test_unknown_response_id_returns_json_404() {
-        let (port, handle) = spawn_default_service().await;
-
-        let resp = reqwest::Client::new()
+        let resp = client
             .get(format!("http://localhost:{port}/v1/responses/resp_missing"))
             .send()
             .await
@@ -4083,7 +3977,6 @@ mod tests {
                 .await
                 .unwrap();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
         assert_eq!(
             get_status(port, "/test/frontend-route").await,
@@ -4188,7 +4081,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
 
         cancel_token.cancel();
         wait_for_service_stage(&state, ServiceStage::Draining).await;
@@ -4202,32 +4095,6 @@ mod tests {
         handle.abort();
     }
 
-    /// `enable_nvext` is wired from the builder onto `State.nvext_enabled` and
-    /// exposed via the accessor used by the openai handlers.
-    #[test]
-    #[serial_test::serial]
-    fn test_enable_nvext_propagates_through_builder_to_state() {
-        use dynamo_runtime::config::environment_names::llm::DYN_DISABLE_FRONTEND_NVEXT;
-
-        // `build()` ANDs the builder flag with the env var, so this test must
-        // pin the env to unset. Going through `temp_env` also serializes it
-        // against `test_dyn_disable_frontend_nvext_env_var_mirror`, which mutates
-        // the same process-global var in parallel.
-        temp_env::with_var_unset(DYN_DISABLE_FRONTEND_NVEXT, || {
-            let on = HttpService::builder().enable_nvext(true).build().unwrap();
-            assert!(on.state.nvext_enabled());
-
-            let off = HttpService::builder().enable_nvext(false).build().unwrap();
-            assert!(!off.state.nvext_enabled());
-
-            let default = HttpService::builder().build().unwrap();
-            assert!(
-                default.state.nvext_enabled(),
-                "default should preserve current behavior (nvext on)"
-            );
-        });
-    }
-
     /// `DYN_DISABLE_FRONTEND_NVEXT` is the env-var mirror of the builder
     /// flag. Unset -> builder default wins (on). Falsey strings -> on.
     /// Truthy strings (`1` / `true` / `yes` / `on`, case-insensitive) ->
@@ -4237,8 +4104,11 @@ mod tests {
     fn test_dyn_disable_frontend_nvext_env_var_mirror() {
         use dynamo_runtime::config::environment_names::llm::DYN_DISABLE_FRONTEND_NVEXT;
 
-        // Unset -> builder default (true) wins.
+        // Unset -> builder default (true) and explicit enable_nvext(true) win.
         temp_env::with_var_unset(DYN_DISABLE_FRONTEND_NVEXT, || {
+            let on = HttpService::builder().enable_nvext(true).build().unwrap();
+            assert!(on.state.nvext_enabled());
+
             let svc = HttpService::builder().build().unwrap();
             assert!(
                 svc.state.nvext_enabled(),

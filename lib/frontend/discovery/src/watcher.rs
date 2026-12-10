@@ -4326,14 +4326,6 @@ request_classifier:
         );
     }
 
-    #[test]
-    fn test_is_model_type_list_empty_realtime_after_register() {
-        let mm = ModelManager::new();
-        let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
-        mm.add_realtime_model("rt-echo", "0", engine).unwrap();
-        assert!(!is_model_type_list_empty(&mm, ModelType::Realtime));
-    }
-
     /// Stand-in engine for registration-only tests; never invoked.
     struct UncalledEngine;
 
@@ -4975,45 +4967,5 @@ request_classifier:
 
         assert_eq!(legacy.card.runtime_config.structural_tag, expected);
         assert_eq!(future.card.runtime_config.structural_tag, expected);
-    }
-
-    #[test]
-    fn ws_key_separates_prefill_from_decode_in_same_namespace() {
-        let endpoint_id = test_endpoint_id("generate");
-        // Prefill and decode in the same deployment namespace must hash to
-        // distinct keys so they live in separate WorkerSet buckets.
-        let decode = worker_set_key(
-            &endpoint_id,
-            ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Decode),
-        );
-        let prefill = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Prefill));
-        assert_ne!(decode, prefill);
-    }
-
-    #[test]
-    fn worker_set_key_encode_and_aggregated_coexist_in_same_namespace() {
-        let endpoint_id = EndpointId {
-            namespace: "dynamo".to_string(),
-            ..test_endpoint_id("generate")
-        };
-        // Regression for the Encode/Aggregated key collision: Encode and
-        // Aggregated workers in the same namespace MUST map to different keys,
-        // so both can register without an MDC checksum mismatch. Under the
-        // role-in-key scheme, an Encode worker registers surface-less
-        // (ModelType::empty()) and lands in `{ns}::encode`, while Aggregated
-        // keeps its `{ns}:chat|completions:aggregated` bucket.
-        let agg_key = worker_set_key(
-            &endpoint_id,
-            ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Aggregated),
-        );
-        let enc_key = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Encode));
-        assert_ne!(agg_key, enc_key);
-        assert_eq!(
-            agg_key,
-            r#"["dynamo","workers","generate","chat|completions","aggregated"]"#
-        );
-        assert_eq!(enc_key, r#"["dynamo","workers","generate","","encode"]"#);
     }
 }

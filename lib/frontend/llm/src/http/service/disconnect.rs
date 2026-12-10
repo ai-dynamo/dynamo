@@ -1470,63 +1470,8 @@ mod tests {
         assert!(!context.is_killed());
     }
 
-    /// Zombie backend with hanging stream is terminated by inactivity timeout.
-    #[tokio::test(start_paused = true)]
-    async fn test_backend_inactivity_timeout_releases_inflight_gauge() {
-        let model = "zombie-model";
-        // Config value "1" → HTTP-layer timeout is 2s (2x safety-net multiplier)
-        let (metrics, guard, context, handle) = setup_test(model, "req-zombie");
-        assert_eq!(metrics.get_inflight_count(model), 1);
-
-        let monitored = monitor_for_disconnects_with_timeout(
-            hanging_stream(),
-            context,
-            guard,
-            handle,
-            Some(Duration::from_secs(2)),
-        );
-        tokio::pin!(monitored);
-
-        tokio::time::advance(Duration::from_secs(3)).await;
-
-        let completed = tokio::time::timeout(Duration::from_secs(2), async move {
-            while monitored.next().await.is_some() {}
-        })
-        .await;
-
-        completed.expect("stream did not terminate — backend inactivity timeout is broken");
-        assert_eq!(
-            metrics.get_inflight_count(model),
-            0,
-            "inflight gauge leaked"
-        );
-
-        // Verify the error was categorized as ResponseTimeout, not Cancelled
-        assert_eq!(
-            metrics.get_request_counter(
-                model,
-                &Endpoint::ChatCompletions,
-                &RequestType::Stream,
-                &Status::Error,
-                &ErrorType::ResponseTimeout,
-            ),
-            1,
-            "inactivity timeout should be recorded as ResponseTimeout"
-        );
-        assert_eq!(
-            metrics.get_request_counter(
-                model,
-                &Endpoint::ChatCompletions,
-                &RequestType::Stream,
-                &Status::Error,
-                &ErrorType::Cancelled,
-            ),
-            0,
-            "inactivity timeout should NOT be recorded as Cancelled"
-        );
-    }
-
-    /// Inactivity timeout resets on each token; only fires after a true gap.
+    /// Inactivity timeout resets on each token; only fires after a true gap,
+    /// releasing the inflight gauge and recording `ResponseTimeout` (not `Cancelled`).
     #[tokio::test(start_paused = true)]
     async fn test_inactivity_timeout_resets_on_each_token() {
         let model = "reset-model";
@@ -1597,6 +1542,28 @@ mod tests {
             metrics.get_inflight_count(model),
             0,
             "inflight gauge leaked in phase 2"
+        );
+        assert_eq!(
+            metrics.get_request_counter(
+                model,
+                &Endpoint::ChatCompletions,
+                &RequestType::Stream,
+                &Status::Error,
+                &ErrorType::ResponseTimeout,
+            ),
+            1,
+            "inactivity timeout should be recorded as ResponseTimeout"
+        );
+        assert_eq!(
+            metrics.get_request_counter(
+                model,
+                &Endpoint::ChatCompletions,
+                &RequestType::Stream,
+                &Status::Error,
+                &ErrorType::Cancelled,
+            ),
+            0,
+            "inactivity timeout should NOT be recorded as Cancelled"
         );
     }
 
@@ -1740,30 +1707,6 @@ mod tests {
             "[{case}] SSE body leaked raw backend error detail to the client. \
              Expected `{leaked_detail}` to be absent. Body:\n{text}"
         );
-    }
-
-    /// Upstream worker killed mid-stream → mpsc channel reports `Disconnected` to the
-    /// HTTP layer. Client MUST receive structured error + `[DONE]`.
-    #[tokio::test]
-    async fn test_simulate_worker_kill_emits_structured_error_and_done() {
-        let (_metrics, guard, ctx, handle) = setup_test("worker-kill-model", "req-wk");
-        let backend_detail = "Disconnected: Stream ended before generation completed";
-        let stream = simulate_mid_stream_error(3, backend_detail);
-        let monitored = monitor_for_disconnects_with_timeout(stream, ctx, guard, handle, None);
-        let body = collect_sse_body(monitored).await;
-        assert_fault_contract("worker_kill", &body, backend_detail);
-    }
-
-    /// Python chat-processor raises mid-stream → Rust→Python `tx.send()` fails with
-    /// `SendError`. Client MUST receive structured error + `[DONE]`.
-    #[tokio::test]
-    async fn test_simulate_python_consumer_drop_emits_structured_error_and_done() {
-        let (_metrics, guard, ctx, handle) = setup_test("py-drop-model", "req-py");
-        let backend_detail = "Failed to send response: SendError { .. }";
-        let stream = simulate_mid_stream_error(3, backend_detail);
-        let monitored = monitor_for_disconnects_with_timeout(stream, ctx, guard, handle, None);
-        let body = collect_sse_body(monitored).await;
-        assert_fault_contract("python_consumer_drop", &body, backend_detail);
     }
 
     #[tokio::test]

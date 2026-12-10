@@ -1956,3 +1956,60 @@ async fn input_tokens_path_normalizes_a_trailing_slash_parent() {
     )
     .await;
 }
+
+/// AIPerf multimodal `/v1/responses` payloads both without top-level `type`
+/// (`EasyInputMessage` shadow, pre-AIPerf-PR-#931, issue #9468) and with
+/// explicit `type: "message"` must deserialize cleanly, return 200 OK, and
+/// reach the backend engine.
+#[tokio::test]
+#[serial]
+async fn aiperf_multimodal_easy_and_explicit_message_payloads_succeed() {
+    temp_env::async_with_vars(ENV, async {
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let payloads = [
+            json!({
+                "model": MODEL,
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Describe"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,abc"}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "What about a different one?"}]
+                    }
+                ]
+            }),
+            json!({
+                "model": MODEL,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": "data:image/png;base64,abc"}
+                        ]
+                    }
+                ]
+            }),
+        ];
+
+        for body in payloads {
+            let svc = HarnessService::start([script.clone()]).await;
+            let resp = post_responses(&svc, &body).await;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::OK,
+                "AIPerf multimodal payload failed: {text}"
+            );
+            assert_eq!(svc.engine.take_requests().await.len(), 1);
+            svc.shutdown().await;
+        }
+    })
+    .await;
+}

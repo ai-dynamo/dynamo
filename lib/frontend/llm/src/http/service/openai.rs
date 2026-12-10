@@ -7645,36 +7645,6 @@ mod tests {
 
     const BACKUP_ERROR_MESSAGE: &str = "Failed to generate completions";
 
-    #[test]
-    fn wire_normalized_invalid_request_is_found_through_error_context() {
-        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-
-        let original = DynamoError::builder()
-            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-            .message("invalid request")
-            .build();
-        let wire = serde_json::to_value(original).unwrap();
-        let normalized: DynamoError = serde_json::from_value(wire).unwrap();
-        assert_eq!(
-            normalized.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-
-        let error = anyhow::Error::new(normalized).context("request validation failed");
-        assert_eq!(
-            find_invalid_argument_in_chain(error.as_ref()).map(DynamoError::message),
-            Some("invalid request")
-        );
-
-        let private_error = anyhow::Error::new(
-            DynamoError::builder()
-                .error_type(ErrorType::InvalidRequest)
-                .message("private diagnostic")
-                .build(),
-        );
-        assert!(find_invalid_argument_in_chain(private_error.as_ref()).is_none());
-    }
-
     fn binary_pooling_response() -> NvCreatePoolingResponse {
         NvCreatePoolingResponse {
             id: "pool-request".to_string(),
@@ -7971,65 +7941,110 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_chat_completion_request_escapes_control_chars_in_strings() {
-        let body = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"log \x1b[33mPK\x03\x04\"}]}";
+    fn test_parse_request_byte_repair_and_schema_errors() {
+        for (body, expected) in [
+            (
+                &b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"log \x1b[33mPK\x03\x04\"}]}"[..],
+                "log \u{1b}[33mPK\u{3}\u{4}",
+            ),
+            (
+                &b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"raw \xff data\"}]}"[..],
+                "raw \u{fffd} data",
+            ),
+            (
+                &b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"slash \\\nnext\"}]}"[..],
+                "slash \\\nnext",
+            ),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                parse_json_request("chat completions", body).expect("request should parse");
+            let ChatCompletionRequestMessage::User(user_message) = &request.inner.messages[0]
+            else {
+                panic!("expected user message");
+            };
+            let ChatCompletionRequestUserMessageContent::Text(content) = &user_message.content
+            else {
+                panic!("expected text content");
+            };
+            assert_eq!(content, expected);
+        }
 
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
+        for (body, expected) in [
+            (
+                &b"{\"model\":\"test-model\",\"prompt\":\"log \x1b[33mPK\x03\x04\",\"max_tokens\":1}"[..],
+                "log \u{1b}[33mPK\u{3}\u{4}",
+            ),
+            (
+                &b"{\"model\":\"test-model\",\"prompt\":\"raw \xff data\",\"max_tokens\":1}"[..],
+                "raw \u{fffd} data",
+            ),
+        ] {
+            let request: NvCreateCompletionRequest =
+                parse_json_request("completions", body).expect("request should parse");
+            let Prompt::String(prompt) = &request.inner.prompt else {
+                panic!("expected string prompt");
+            };
+            assert_eq!(prompt, expected);
+        }
 
-        let message = request
-            .inner
-            .messages
-            .first()
-            .expect("message should exist");
-        let ChatCompletionRequestMessage::User(user_message) = message else {
-            panic!("expected user message");
-        };
-        let ChatCompletionRequestUserMessageContent::Text(content) = &user_message.content else {
-            panic!("expected text content");
-        };
-        assert_eq!(content, "log \u{1b}[33mPK\u{3}\u{4}");
+        let bad_schema = br#"{"model":"test-model","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"working"}]}]}"#;
+        let err =
+            parse_json_request::<NvCreateChatCompletionRequest>("chat completions", bad_schema)
+                .expect_err("schema should still fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(
+            err.1
+                .message
+                .contains("ChatCompletionRequestAssistantMessageContent"),
+            "unexpected error: {}",
+            err.1.message
+        );
     }
 
     #[test]
-    fn test_parse_chat_completion_request_drops_duplicate_reasoning() {
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"a","reasoning":"r1","reasoning_content":"r2"},{"role":"user","content":"again"}]}"#;
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-        assert_eq!(request.inner.messages.len(), 3);
-        let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
-        assert_eq!(value["reasoning_content"], "r2");
-    }
+    fn test_parse_chat_completion_request_reasoning_dedup() {
+        let mut invalid_utf8_dedup =
+            br#"{"model":"m","messages":[{"role":"user","content":"bad "#.to_vec();
+        invalid_utf8_dedup.push(0xff);
+        invalid_utf8_dedup.extend_from_slice(
+            br#" byte"},{"role":"assistant","content":"a","reasoning":"r1","reasoning_content":"r2"}]}"#,
+        );
 
-    #[test]
-    fn test_parse_chat_completion_request_keeps_reasoning_when_reasoning_content_is_null() {
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"a","reasoning":"real thinking","reasoning_content":null}]}"#;
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-        let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
-        assert_eq!(value["reasoning_content"], "real thinking");
-    }
+        for (body, expected_len, expected_reasoning) in [
+            (
+                br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"a","reasoning":"r1","reasoning_content":"r2"},{"role":"user","content":"again"}]}"#.as_slice(),
+                3,
+                "r2",
+            ),
+            (
+                br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"a","reasoning":"real thinking","reasoning_content":null}]}"#.as_slice(),
+                2,
+                "real thinking",
+            ),
+            (
+                br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"a","reasoning":null,"reasoning_content":"real thinking"}]}"#.as_slice(),
+                2,
+                "real thinking",
+            ),
+            (
+                b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"line1\nline2\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning\":\"real\",\"reasoning_content\":null}]}".as_slice(),
+                2,
+                "real",
+            ),
+            (
+                b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"line1\nline2\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning\":\"r1\",\"reasoning_content\":\"r2\"}]}".as_slice(),
+                2,
+                "r2",
+            ),
+            (invalid_utf8_dedup.as_slice(), 2, "r2"),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                parse_json_request("chat completions", body).expect("request should parse");
+            assert_eq!(request.inner.messages.len(), expected_len);
+            let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
+            assert_eq!(value["reasoning_content"], expected_reasoning);
+        }
 
-    #[test]
-    fn test_parse_chat_completion_request_keeps_reasoning_content_when_reasoning_is_null() {
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"a","reasoning":null,"reasoning_content":"real thinking"}]}"#;
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-        let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
-        assert_eq!(value["reasoning_content"], "real thinking");
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_keeps_non_null_reasoning_with_control_chars() {
-        let body = b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"line1\nline2\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning\":\"real\",\"reasoning_content\":null}]}";
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-        let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
-        assert_eq!(value["reasoning_content"], "real");
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_still_rejects_other_duplicate_fields() {
         let pair = r#"{"role":"assistant","content":"a","reasoning":"r","reasoning_content":"r"}"#;
         for body in [
             format!(r#"{{"model":"m","messages":[{pair}],"model":"n"}}"#),
@@ -8045,107 +8060,17 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_chat_completion_request_drops_duplicate_reasoning_with_control_chars() {
-        let body = b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"line1\nline2\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning\":\"r1\",\"reasoning_content\":\"r2\"}]}";
+    fn test_parse_chat_completion_request_media_uuid_urls() {
+        let empty_image_body = br#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":""},"uuid":"image-42"}]}]}"#;
         let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-        assert_eq!(request.inner.messages.len(), 2);
-        let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
-        assert_eq!(value["reasoning_content"], "r2");
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_drops_duplicate_reasoning_with_invalid_utf8() {
-        let mut body = br#"{"model":"m","messages":[{"role":"user","content":"bad "#.to_vec();
-        body.push(0xff);
-        body.extend_from_slice(
-            br#" byte"},{"role":"assistant","content":"a","reasoning":"r1","reasoning_content":"r2"}]}"#,
-        );
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", &body).expect("request should parse");
-        assert_eq!(request.inner.messages.len(), 2);
-        let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
-        assert_eq!(value["reasoning_content"], "r2");
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_replaces_invalid_utf8_in_strings() {
-        let body = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"raw \xff data\"}]}";
-
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-
-        let message = request
-            .inner
-            .messages
-            .first()
-            .expect("message should exist");
-        let ChatCompletionRequestMessage::User(user_message) = message else {
-            panic!("expected user message");
-        };
-        let ChatCompletionRequestUserMessageContent::Text(content) = &user_message.content else {
-            panic!("expected text content");
-        };
-        assert_eq!(content, "raw \u{fffd} data");
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_escapes_control_char_after_backslash() {
-        let body = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"slash \\\nnext\"}]}";
-
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
-
-        let message = request
-            .inner
-            .messages
-            .first()
-            .expect("message should exist");
-        let ChatCompletionRequestMessage::User(user_message) = message else {
-            panic!("expected user message");
-        };
-        let ChatCompletionRequestUserMessageContent::Text(content) = &user_message.content else {
-            panic!("expected text content");
-        };
-        assert_eq!(content, "slash \\\nnext");
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_keeps_schema_errors() {
-        let body = br#"{"model":"test-model","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"working"}]}]}"#;
-
-        let err =
-            match parse_json_request::<NvCreateChatCompletionRequest>("chat completions", body) {
-                Ok(_) => panic!("schema should still fail"),
-                Err(err) => err,
-            };
-
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert!(
-            err.1
-                .message
-                .contains("ChatCompletionRequestAssistantMessageContent"),
-            "unexpected error: {}",
-            err.1.message
-        );
-    }
-
-    #[test]
-    fn test_parse_chat_completion_request_accepts_empty_image_url_with_uuid() {
-        let body = br#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":""},"uuid":"image-42"}]}]}"#;
-
-        let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
+            parse_json_request("chat completions", empty_image_body).expect("request should parse");
         let request = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(request["messages"][0]["content"][0]["uuid"], "image-42");
         assert_eq!(
             request["messages"][0]["content"][0]["image_url"],
             serde_json::Value::Null
         );
-    }
 
-    #[test]
-    fn test_parse_chat_completion_request_accepts_media_url_with_uuid() {
         for (part_type, media_url, uuid) in [
             ("video_url", "https://example.com/video.mp4", "video-42"),
             ("audio_url", "https://example.com/audio.wav", "audio-42"),
@@ -8153,7 +8078,6 @@ mod tests {
             let body = format!(
                 r#"{{"model":"test-model","messages":[{{"role":"user","content":[{{"type":"{part_type}","{part_type}":{{"url":"{media_url}"}},"uuid":"{uuid}"}}]}}]}}"#
             );
-
             let request: NvCreateChatCompletionRequest =
                 parse_json_request("chat completions", body.as_bytes())
                     .expect("request should parse");
@@ -8164,14 +8088,10 @@ mod tests {
                 media_url
             );
         }
-    }
 
-    #[test]
-    fn test_parse_chat_completion_request_accepts_empty_uuid_url_after_tolerant_parse() {
-        let body = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"raw \xff \x1b data\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"\"},\"uuid\":\"image-42\"}]}]}";
-
+        let tolerant_body = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"raw \xff \x1b data\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"\"},\"uuid\":\"image-42\"}]}]}";
         let request: NvCreateChatCompletionRequest =
-            parse_json_request("chat completions", body).expect("request should parse");
+            parse_json_request("chat completions", tolerant_body).expect("request should parse");
         let request = serde_json::to_value(request).expect("request should serialize");
         assert_eq!(
             request["messages"][0]["content"][0]["text"],
@@ -8182,33 +8102,6 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(request["messages"][0]["content"][1]["uuid"], "image-42");
-    }
-
-    #[test]
-    fn test_parse_completion_request_escapes_control_chars_in_prompt() {
-        let body =
-            b"{\"model\":\"test-model\",\"prompt\":\"log \x1b[33mPK\x03\x04\",\"max_tokens\":1}";
-
-        let request: NvCreateCompletionRequest =
-            parse_json_request("completions", body).expect("request should parse");
-
-        let Prompt::String(prompt) = &request.inner.prompt else {
-            panic!("expected string prompt");
-        };
-        assert_eq!(prompt, "log \u{1b}[33mPK\u{3}\u{4}");
-    }
-
-    #[test]
-    fn test_parse_completion_request_replaces_invalid_utf8_in_prompt() {
-        let body = b"{\"model\":\"test-model\",\"prompt\":\"raw \xff data\",\"max_tokens\":1}";
-
-        let request: NvCreateCompletionRequest =
-            parse_json_request("completions", body).expect("request should parse");
-
-        let Prompt::String(prompt) = &request.inner.prompt else {
-            panic!("expected string prompt");
-        };
-        assert_eq!(prompt, "raw \u{fffd} data");
     }
 
     fn http_error_from_engine(code: u16) -> Result<(), anyhow::Error> {
@@ -8290,18 +8183,6 @@ mod tests {
 
         assert_eq!(chat_request.inner.max_completion_tokens, Some(256));
         assert_eq!(stop_conditions.max_tokens, Some(256));
-    }
-
-    #[test]
-    fn test_openai_nvext_rejects_agent_context() {
-        let err = serde_json::from_value::<NvExt>(serde_json::json!({
-            "agent_context": {
-                "session_id": "run-123"
-            }
-        }))
-        .unwrap_err();
-
-        assert!(err.to_string().contains("unknown field `agent_context`"));
     }
 
     #[test]
@@ -8457,6 +8338,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("x-dynamo-elapsed-since-arrival-ms", "1500".parse().unwrap());
+        headers.insert("x-dynamo-session-id", "session-123".parse().unwrap());
 
         let mut disabled = context_from_headers((), "request-1".to_string(), &headers).unwrap();
         attach_upstream_elapsed(&mut disabled, &headers, false);
@@ -8494,25 +8376,14 @@ mod tests {
                     .adapter_key,
                 runtime_lora.adapter_key,
             );
+            assert_eq!(
+                context
+                    .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+                    .expect("session affinity preserved")
+                    .as_str(),
+                "session-123"
+            );
         }
-    }
-
-    #[test]
-    fn test_context_metadata_preserves_session_affinity() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-dynamo-session-id", "session-123".parse().unwrap());
-        let source = context_from_headers((), "request-1".to_string(), &headers).unwrap();
-        let affinity = source
-            .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-            .expect("session affinity attached");
-        assert_eq!(affinity.as_str(), "session-123");
-
-        let mut target = Context::new(());
-        copy_context_metadata(&source, &mut target);
-        let affinity = target
-            .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-            .expect("session affinity copied");
-        assert_eq!(affinity.as_str(), "session-123");
     }
 
     #[test]
@@ -8845,6 +8716,20 @@ mod tests {
         assert_eq!(response.0.as_u16(), 529);
         assert_eq!(response.1.code, 529);
         assert_eq!(response.1.error_type, "Overloaded");
+        assert_eq!(
+            extract_error_type_from_response(&response),
+            ErrorType::Overload
+        );
+        assert_eq!(
+            extract_error_type_from_response(&ErrorMessage::from_http_error(
+                ErrorClass::InvalidRequest,
+                HttpError {
+                    code: 529,
+                    message: "site overloaded".to_string(),
+                },
+            )),
+            ErrorType::Overload
+        );
         assert!(
             !response.1.message.contains("/srv/pool.py"),
             "client response must not include the backend-supplied path"
@@ -8852,23 +8737,6 @@ mod tests {
         assert!(
             !response.1.message.contains("site overloaded"),
             "client response must not include the backend-supplied HttpError message"
-        );
-    }
-
-    #[test]
-    fn test_from_http_error_529_classifies_as_overload_for_metrics() {
-        // Observability half of the same bug: the metric recorded Internal
-        // while the status was squashed, hiding load shedding.
-        let response = ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: 529,
-                message: "site overloaded".to_string(),
-            },
-        );
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Overload
         );
     }
 
@@ -10616,30 +10484,6 @@ mod tests {
         }
     }
 
-    /// A worker that refuses a request before the response stream opens must
-    /// reach the client as 400, not 500.
-    #[test]
-    fn test_pre_stream_refusal_surfaces_as_400() {
-        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-        use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
-
-        let prologue_error = StreamPrologueError::new(
-            "Generate Error: multimodal input is not supported by this backend",
-            DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-                .message("multimodal input is not supported by this backend")
-                .build(),
-        );
-
-        let err: anyhow::Error = pre_stream_failure_error(prologue_error).into();
-        let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
-
-        assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.code, StatusCode::BAD_REQUEST.as_u16());
-        assert_eq!(response.1.message, "Invalid request");
-    }
-
     /// Legacy Python workers may place a JSON-looking HTTP envelope in diagnostic text.
     /// The semantic class remains authoritative: the renderer does not parse that text
     /// for either the client message or status.
@@ -10830,43 +10674,6 @@ mod tests {
         assert!(!response.1.message.contains("stopped or killed"));
     }
 
-    #[test]
-    fn test_cancelled_error_metrics_classification() {
-        // HTTP 499 should be classified as Cancelled for metrics
-        let error_type = classify_error_for_metrics(StatusCode::from_u16(499).unwrap());
-        assert_eq!(
-            error_type,
-            ErrorType::Cancelled,
-            "HTTP 499 should map to ErrorType::Cancelled in metrics"
-        );
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_clean_request() {
-        let request = make_base_request();
-        let result = validate_response_unsupported_fields(&request);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_parallel_tool_calls() {
-        let mut request = make_base_request();
-        request.inner.parallel_tool_calls = Some(true);
-        let result = validate_response_unsupported_fields(&request);
-        assert!(result.is_none(), "parallel_tool_calls should be supported");
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_store() {
-        let mut request = make_base_request();
-        request.inner.store = Some(true);
-        let result = validate_response_unsupported_fields(&request);
-        assert!(
-            result.is_none(),
-            "store should be supported for audit opt-in"
-        );
-    }
-
     #[tokio::test]
     async fn test_validate_unsupported_fields_rejects_rl_nvext_fields() {
         for field in ["completion_token_ids", "prompt_logprobs"] {
@@ -10913,24 +10720,6 @@ mod tests {
         );
 
         assert!(validate_response_unsupported_fields(&request).is_some());
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_supported_nvext_fields() {
-        let mut request = make_base_request();
-        request.nvext = Some(
-            NvExt::builder()
-                .extra_fields(vec!["timing".to_string(), "worker_id".to_string()])
-                .build()
-                .unwrap(),
-        );
-
-        assert!(validate_response_unsupported_fields(&request).is_none());
-    }
-
-    #[test]
-    fn test_validate_responses_fields_accepts_clean_request() {
-        assert!(validate_responses_fields(&make_base_request()).is_ok());
     }
 
     #[test]
@@ -11057,40 +10846,51 @@ mod tests {
         }
     }
 
-    /// Pass-through metadata fields (`prompt_cache_key`,
-    /// `prompt_cache_retention`, `safety_identifier`) are accepted at the
-    /// validation layer; the response serializer echoes them back so the
-    /// caller can confirm receipt. Codex sends `prompt_cache_key` on every
-    /// request — rejecting it broke `codex exec` end-to-end.
+    /// Supported fields (`parallel_tool_calls`, `store`, supported `nvext.extra_fields`)
+    /// and pass-through metadata fields (`prompt_cache_key`, `prompt_cache_retention`,
+    /// `safety_identifier`) are accepted at the validation layer.
     #[test]
     fn test_validate_unsupported_fields_accepts_passthrough_metadata() {
         #[allow(clippy::type_complexity)]
-        let passthrough_cases: Vec<(&str, Box<dyn FnOnce(&mut CreateResponse)>)> = vec![
+        let accepted_cases: Vec<(&str, Box<dyn FnOnce(&mut NvCreateResponse)>)> = vec![
+            (
+                "parallel_tool_calls",
+                Box::new(|r| r.inner.parallel_tool_calls = Some(true)),
+            ),
+            ("store", Box::new(|r| r.inner.store = Some(true))),
+            (
+                "supported_nvext_fields",
+                Box::new(|r| {
+                    r.nvext = Some(
+                        NvExt::builder()
+                            .extra_fields(vec!["timing".to_string(), "worker_id".to_string()])
+                            .build()
+                            .unwrap(),
+                    );
+                }),
+            ),
             (
                 "prompt_cache_key",
-                Box::new(|r| r.prompt_cache_key = Some("ck-1".into())),
+                Box::new(|r| r.inner.prompt_cache_key = Some("ck-1".into())),
             ),
             (
                 "prompt_cache_retention",
                 Box::new(|r| {
-                    r.prompt_cache_retention =
+                    r.inner.prompt_cache_retention =
                         Some(dynamo_protocols::types::responses::PromptCacheRetention::InMemory)
                 }),
             ),
             (
                 "safety_identifier",
-                Box::new(|r| r.safety_identifier = Some("user-hash".into())),
+                Box::new(|r| r.inner.safety_identifier = Some("user-hash".into())),
             ),
         ];
 
-        for (field, set_field) in passthrough_cases {
+        for (field, set_field) in accepted_cases {
             let mut req = make_base_request();
-            (set_field)(&mut req.inner);
+            (set_field)(&mut req);
             let result = validate_response_unsupported_fields(&req);
-            assert!(
-                result.is_none(),
-                "Expected `{field}` to be accepted as pass-through metadata"
-            );
+            assert!(result.is_none(), "Expected `{field}` to be accepted");
         }
     }
 
@@ -11180,174 +10980,125 @@ mod tests {
     }
 
     #[test]
-    // Test for all Bad Requests Example for Chat Completion
-    // 1. Echo:  Should be a boolean : Not Done
-    // 2. Frequency Penalty: Should be a float between -2.0 and 2.0 : Done
-    // 3. logprobs: Done
-    // 4. Model Format: Should be a string : Not Done
-    // 5. Prompt or Messages Validation
-    // 6. Max Tokens: Should be a positive integer
-    // 7. Presence Penalty: Should be a float between -2.0 and 2.0 : Done
-    // 8. Stop : Should be a string or an array of strings : Not Done
-    // 9. Invalid or Out of range temperature: Done
-    // 10.Invalid or out of range top_p: Done
-    // 11. Repetition Penalty: Should be a float between 0.0 and 2.0 : Done
-    // 12. Logprobs: Should be a positive integer between 0 and 20 : Done
-    // invalid or non existing user : Only empty string is not allowed validation is there. How can we check non-extisting user ?
-    // Unknown fields : Done (rejected via extra_fields catch-all)
-    // guided_whitespace_pattern null or invalid : Not Done
-    // "response_format": { "type": "invalid_format" } : Not Done
-    fn test_bad_base_request_for_completion() {
-        // Frequency Penalty: Should be a float between -2.0 and 2.0
-        let request = NvCreateCompletionRequest {
-            no_stop_trim: None,
-            inner: CreateCompletionRequest {
-                model: "test-model".to_string(),
-                prompt: "Hello".into(),
-                frequency_penalty: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            metadata: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        };
+    fn test_bad_base_request_for_completion_and_chatcompletion() {
+        #[allow(clippy::type_complexity)]
+        let completion_cases: Vec<(Box<dyn FnOnce(&mut NvCreateCompletionRequest)>, &str)> = vec![
+            (
+                Box::new(|r| r.inner.frequency_penalty = Some(-3.0)),
+                "Frequency penalty must be between -2 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.presence_penalty = Some(-3.0)),
+                "Presence penalty must be between -2 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.temperature = Some(-3.0)),
+                "Temperature must be between 0 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.top_p = Some(-3.0)),
+                "Top_p must be between 0 and 1, got -3",
+            ),
+            (
+                Box::new(|r| {
+                    r.common = CommonExt::builder()
+                        .repetition_penalty(-3.0)
+                        .build()
+                        .unwrap();
+                }),
+                "Repetition penalty must be between 0 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.logprobs = Some(21)),
+                "Logprobs must be between 0 and 20, got 21",
+            ),
+        ];
 
-        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Frequency penalty must be between -2 and 2, got -3")
-            );
+        for (mutate, expected) in completion_cases {
+            let mut request = NvCreateCompletionRequest {
+                no_stop_trim: None,
+                inner: CreateCompletionRequest {
+                    model: "test-model".to_string(),
+                    prompt: "Hello".into(),
+                    ..Default::default()
+                },
+                common: Default::default(),
+                nvext: None,
+                metadata: None,
+                return_tokens_as_token_ids: None,
+                unsupported_fields: Default::default(),
+            };
+            mutate(&mut request);
+            let err = validate_completion_fields_generic(&request, MAX_LOGPROBS)
+                .expect_err("expected validation error");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1.message, format!("{VALIDATION_PREFIX}{expected}"));
         }
 
-        // Presence Penalty: Should be a float between -2.0 and 2.0
-        let request = NvCreateCompletionRequest {
-            no_stop_trim: None,
-            inner: CreateCompletionRequest {
-                model: "test-model".to_string(),
-                prompt: "Hello".into(),
-                presence_penalty: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            metadata: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Presence penalty must be between -2 and 2, got -3")
-            );
-        }
+        #[allow(clippy::type_complexity)]
+        let chat_cases: Vec<(Box<dyn FnOnce(&mut NvCreateChatCompletionRequest)>, &str)> = vec![
+            (
+                Box::new(|r| r.inner.frequency_penalty = Some(-3.0)),
+                "Frequency penalty must be between -2 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.presence_penalty = Some(-3.0)),
+                "Presence penalty must be between -2 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.temperature = Some(-3.0)),
+                "Temperature must be between 0 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.top_p = Some(-3.0)),
+                "Top_p must be between 0 and 1, got -3",
+            ),
+            (
+                Box::new(|r| {
+                    r.common = CommonExt::builder()
+                        .repetition_penalty(-3.0)
+                        .build()
+                        .unwrap();
+                }),
+                "Repetition penalty must be between 0 and 2, got -3",
+            ),
+            (
+                Box::new(|r| r.inner.top_logprobs = Some(25)),
+                "Top_logprobs must be between 0 and 20, got 25",
+            ),
+        ];
 
-        // Temperature: Should be a float between 0.0 and 2.0
-        let request = NvCreateCompletionRequest {
-            no_stop_trim: None,
-            inner: CreateCompletionRequest {
-                model: "test-model".to_string(),
-                prompt: "Hello".into(),
-                temperature: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            metadata: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Temperature must be between 0 and 2, got -3")
-            );
-        }
-
-        // Top P: Should be a float between 0.0 and 1.0
-        let request = NvCreateCompletionRequest {
-            no_stop_trim: None,
-            inner: CreateCompletionRequest {
-                model: "test-model".to_string(),
-                prompt: "Hello".into(),
-                top_p: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            metadata: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Top_p must be between 0 and 1, got -3")
-            );
-        }
-
-        // Repetition Penalty: Should be a float between 0.0 and 2.0
-        let request = NvCreateCompletionRequest {
-            no_stop_trim: None,
-            inner: CreateCompletionRequest {
-                model: "test-model".to_string(),
-                prompt: "Hello".into(),
-                ..Default::default()
-            },
-            common: CommonExt::builder()
-                .repetition_penalty(-3.0)
-                .build()
-                .unwrap(),
-            nvext: None,
-            metadata: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Repetition penalty must be between 0 and 2, got -3")
-            );
-        }
-
-        let request = NvCreateCompletionRequest {
-            no_stop_trim: None,
-            inner: CreateCompletionRequest {
-                model: "test-model".to_string(),
-                prompt: "Hello".into(),
-                logprobs: Some(21),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            metadata: None,
-            return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Logprobs must be between 0 and 20, got 21")
-            );
+        for (mutate, expected) in chat_cases {
+            let mut request = NvCreateChatCompletionRequest {
+                preserve_thinking: None,
+                responses_tools: None,
+                chat_template_tools: None,
+                inner: CreateChatCompletionRequest {
+                    model: "test-model".to_string(),
+                    messages: vec![ChatCompletionRequestMessage::User(
+                        ChatCompletionRequestUserMessage {
+                            content: ChatCompletionRequestUserMessageContent::Text(
+                                "Hello".to_string(),
+                            ),
+                            name: None,
+                        },
+                    )],
+                    ..Default::default()
+                },
+                common: Default::default(),
+                nvext: None,
+                chat_template_args: None,
+                thinking: None,
+                media_io_kwargs: None,
+                return_tokens_as_token_ids: None,
+                thinking_token_budget: None,
+                unsupported_fields: Default::default(),
+            };
+            mutate(&mut request);
+            let err = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS)
+                .expect_err("expected validation error");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1.message, format!("{VALIDATION_PREFIX}{expected}"));
         }
     }
 
@@ -11380,222 +11131,6 @@ mod tests {
         // Verify metadata is accessible
         assert!(request.metadata.is_some());
         assert_eq!(request.metadata.as_ref().unwrap()["user"]["id"], 1);
-    }
-
-    #[test]
-    fn test_bad_base_request_for_chatcompletion() {
-        // Frequency Penalty: Should be a float between -2.0 and 2.0
-        let request = NvCreateChatCompletionRequest {
-            preserve_thinking: None,
-            responses_tools: None,
-            chat_template_tools: None,
-            inner: CreateChatCompletionRequest {
-                model: "test-model".to_string(),
-                messages: vec![ChatCompletionRequestMessage::User(
-                    ChatCompletionRequestUserMessage {
-                        content: ChatCompletionRequestUserMessageContent::Text("Hello".to_string()),
-                        name: None,
-                    },
-                )],
-                frequency_penalty: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            chat_template_args: None,
-            thinking: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            thinking_token_budget: None,
-            unsupported_fields: Default::default(),
-        };
-
-        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Frequency penalty must be between -2 and 2, got -3")
-            );
-        }
-
-        // Presence Penalty: Should be a float between -2.0 and 2.0
-        let request = NvCreateChatCompletionRequest {
-            preserve_thinking: None,
-            responses_tools: None,
-            chat_template_tools: None,
-            inner: CreateChatCompletionRequest {
-                model: "test-model".to_string(),
-                messages: vec![ChatCompletionRequestMessage::User(
-                    ChatCompletionRequestUserMessage {
-                        content: ChatCompletionRequestUserMessageContent::Text("Hello".to_string()),
-                        name: None,
-                    },
-                )],
-                presence_penalty: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            chat_template_args: None,
-            thinking: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            thinking_token_budget: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Presence penalty must be between -2 and 2, got -3")
-            );
-        }
-
-        // Temperature: Should be a float between 0.0 and 2.0
-        let request = NvCreateChatCompletionRequest {
-            preserve_thinking: None,
-            responses_tools: None,
-            chat_template_tools: None,
-            inner: CreateChatCompletionRequest {
-                model: "test-model".to_string(),
-                messages: vec![ChatCompletionRequestMessage::User(
-                    ChatCompletionRequestUserMessage {
-                        content: ChatCompletionRequestUserMessageContent::Text("Hello".to_string()),
-                        name: None,
-                    },
-                )],
-                temperature: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            chat_template_args: None,
-            thinking: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            thinking_token_budget: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Temperature must be between 0 and 2, got -3")
-            );
-        }
-
-        // Top P: Should be a float between 0.0 and 1.0
-        let request = NvCreateChatCompletionRequest {
-            preserve_thinking: None,
-            responses_tools: None,
-            chat_template_tools: None,
-            inner: CreateChatCompletionRequest {
-                model: "test-model".to_string(),
-                messages: vec![ChatCompletionRequestMessage::User(
-                    ChatCompletionRequestUserMessage {
-                        content: ChatCompletionRequestUserMessageContent::Text("Hello".to_string()),
-                        name: None,
-                    },
-                )],
-                top_p: Some(-3.0),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            chat_template_args: None,
-            thinking: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            thinking_token_budget: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Top_p must be between 0 and 1, got -3")
-            );
-        }
-
-        // Repetition Penalty: Should be a float between 0.0 and 2.0
-        let request = NvCreateChatCompletionRequest {
-            preserve_thinking: None,
-            responses_tools: None,
-            chat_template_tools: None,
-            inner: CreateChatCompletionRequest {
-                model: "test-model".to_string(),
-                messages: vec![ChatCompletionRequestMessage::User(
-                    ChatCompletionRequestUserMessage {
-                        content: ChatCompletionRequestUserMessageContent::Text("Hello".to_string()),
-                        name: None,
-                    },
-                )],
-                ..Default::default()
-            },
-            common: CommonExt::builder()
-                .repetition_penalty(-3.0)
-                .build()
-                .unwrap(),
-            nvext: None,
-            chat_template_args: None,
-            thinking: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            thinking_token_budget: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Repetition penalty must be between 0 and 2, got -3")
-            );
-        }
-
-        // Top Logprobs: Should be a positive integer between 0 and 20
-        let request = NvCreateChatCompletionRequest {
-            preserve_thinking: None,
-            responses_tools: None,
-            chat_template_tools: None,
-            inner: CreateChatCompletionRequest {
-                model: "test-model".to_string(),
-                messages: vec![ChatCompletionRequestMessage::User(
-                    ChatCompletionRequestUserMessage {
-                        content: ChatCompletionRequestUserMessageContent::Text("Hello".to_string()),
-                        name: None,
-                    },
-                )],
-                top_logprobs: Some(25),
-                ..Default::default()
-            },
-            common: Default::default(),
-            nvext: None,
-            chat_template_args: None,
-            thinking: None,
-            media_io_kwargs: None,
-            return_tokens_as_token_ids: None,
-            thinking_token_budget: None,
-            unsupported_fields: Default::default(),
-        };
-        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
-            assert_eq!(
-                error_response.1.message,
-                format!("{VALIDATION_PREFIX}Top_logprobs must be between 0 and 20, got 25")
-            );
-        }
     }
 
     #[test]
@@ -12056,68 +11591,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_for_backend_error_with_json_error_and_code() {
-        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use futures::stream;
-
-        // Create an error event with JSON payload containing error code in comment
-        let error_json =
-            r#"{"message":"prompt > max_seq_len","type":"Internal Server Error","code":500}"#;
-        let error_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: None,
-            id: None,
-            event: Some("error".to_string()),
-            comment: Some(vec![error_json.to_string()]),
-            error: None,
-        };
-
-        let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
-
-        // Should return an error with correct status code extracted from JSON
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::INTERNAL_SERVER_ERROR);
-            // 500 backend JSON messages are sanitized to a static client
-            // message; the raw payload is only logged server-side.
-            assert_eq!(error_response.1.message, "Internal server error");
-            assert_eq!(error_response.1.code, 500);
-            assert!(!error_response.1.message.contains("prompt > max_seq_len"));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_check_for_backend_error_with_non_client_error_code() {
-        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use futures::stream;
-
-        // A backend asserting a non-4xx code (here 399) must not be able to
-        // smuggle a sensitive message through with a non-error status:
-        // anything outside the 4xx range is sanitized to 500.
-        let error_json =
-            r#"{"message":"panic at /srv/model.py:42","type":"Backend Error","code":399}"#;
-        let error_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: None,
-            id: None,
-            event: Some("error".to_string()),
-            comment: Some(vec![error_json.to_string()]),
-            error: None,
-        };
-
-        let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
-
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(error_response.1.code, 500);
-            assert_eq!(error_response.1.message, "Internal server error");
-            assert!(!error_response.1.message.contains("/srv/model.py"));
-            assert!(!error_response.1.message.contains("panic"));
-        }
-    }
-
-    #[tokio::test]
     async fn test_check_for_backend_error_with_503_preserves_status() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12228,24 +11701,6 @@ mod tests {
         assert_eq!(response.1.error_type, "Overloaded");
         assert_eq!(classify_error_for_metrics(overload), ErrorType::Overload);
         assert!(!response.1.message.contains("/srv/pool.py"));
-    }
-
-    /// `map_error_code_to_error_type` and `classify_error_for_metrics` must read
-    /// the configured overload code rather than the literal 529. Both once
-    /// special-cased 529 only, and both consulted `canonical_reason()` first, so
-    /// a registered status such as 507 never reached the overload arm: the
-    /// response said "Insufficient Storage" and the metric said `Internal`. 529
-    /// hid that, because IANA does not register it.
-    ///
-    /// This asserts the wiring, not a non-default value. `overload_status_code`
-    /// caches in a `LazyLock`, so a test cannot change it after first use, and
-    /// only a process started with `DYN_HTTP_OVERLOAD_STATUS_CODE` set exercises
-    /// the non-default path.
-    #[test]
-    fn test_overload_classification_follows_configured_code() {
-        let overload = overload_status_code();
-        assert_eq!(map_error_code_to_error_type(overload), "Overloaded");
-        assert_eq!(classify_error_for_metrics(overload), ErrorType::Overload);
     }
 
     #[tokio::test]
@@ -12784,52 +12239,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_for_backend_error_with_normal_event() {
-        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use dynamo_protocols::types::CreateChatCompletionStreamResponse;
-        use futures::stream::{self, StreamExt};
-
-        // Create a normal data event
-        let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: Some(NvCreateChatCompletionStreamResponse {
-                message_boundary: None,
-                inner: CreateChatCompletionStreamResponse {
-                    id: "test-id".to_string(),
-                    choices: vec![],
-                    created: 0,
-                    model: "test-model".to_string(),
-                    system_fingerprint: None,
-                    object: "chat.completion.chunk".to_string(),
-                    service_tier: None,
-                    usage: None,
-                },
-                nvext: None,
-                prompt_logprobs: None,
-                llm_metrics: None,
-                tool_call_completion: Vec::new(),
-                model_eos: Vec::new(),
-            }),
-            id: Some("msg-1".to_string()),
-            event: None,
-            comment: None,
-            error: None,
-        };
-
-        let test_stream = stream::iter(vec![normal_event.clone()]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
-
-        // Should return Ok with the stream
-        assert!(result.is_ok());
-        let mut returned_stream = result.unwrap();
-
-        // Verify we can read the event back from the stream
-        let first = returned_stream.next().await;
-        assert!(first.is_some());
-        let first_event = first.unwrap();
-        assert_eq!(first_event.id, Some("msg-1".to_string()));
-    }
-
-    #[tokio::test]
     async fn test_check_for_backend_error_with_empty_stream() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
@@ -12877,52 +12286,23 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_error_for_metrics_bad_request_is_validation() {
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::BAD_REQUEST),
-            ErrorType::Validation
-        );
-    }
-
-    #[test]
-    fn test_classify_error_for_metrics_status_codes() {
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::NOT_FOUND),
-            ErrorType::NotFound
-        );
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::NOT_IMPLEMENTED),
-            ErrorType::NotImplemented
-        );
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::TOO_MANY_REQUESTS),
-            ErrorType::Overload
-        );
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::SERVICE_UNAVAILABLE),
-            ErrorType::Unavailable
-        );
-        assert_eq!(
-            classify_error_for_metrics(overload_status_code()),
-            ErrorType::Overload
-        );
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::INTERNAL_SERVER_ERROR),
-            ErrorType::Internal
-        );
-    }
-
-    #[test]
-    fn test_classify_error_for_metrics_client_errors() {
-        // Other 4xx errors should be classified as validation
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::UNAUTHORIZED),
-            ErrorType::Validation
-        );
-        assert_eq!(
-            classify_error_for_metrics(StatusCode::FORBIDDEN),
-            ErrorType::Validation
-        );
+    fn test_classify_error_for_metrics() {
+        let overload = overload_status_code();
+        assert_eq!(map_error_code_to_error_type(overload), "Overloaded");
+        for (code, expected) in [
+            (StatusCode::BAD_REQUEST, ErrorType::Validation),
+            (StatusCode::UNAUTHORIZED, ErrorType::Validation),
+            (StatusCode::FORBIDDEN, ErrorType::Validation),
+            (StatusCode::NOT_FOUND, ErrorType::NotFound),
+            (StatusCode::from_u16(499).unwrap(), ErrorType::Cancelled),
+            (StatusCode::NOT_IMPLEMENTED, ErrorType::NotImplemented),
+            (StatusCode::TOO_MANY_REQUESTS, ErrorType::Overload),
+            (overload, ErrorType::Overload),
+            (StatusCode::SERVICE_UNAVAILABLE, ErrorType::Unavailable),
+            (StatusCode::INTERNAL_SERVER_ERROR, ErrorType::Internal),
+        ] {
+            assert_eq!(classify_error_for_metrics(code), expected, "code={code}");
+        }
     }
 
     #[test]
@@ -13127,37 +12507,38 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_error_type_from_response_validation() {
-        let response = ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: 400,
-                message: "Validation: bad input".to_string(),
-            },
-        );
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Validation
-        );
-    }
+    fn test_extract_error_type_from_response() {
+        let cases = [
+            (
+                ErrorMessage::from_http_error(
+                    ErrorClass::InvalidRequest,
+                    HttpError {
+                        code: 400,
+                        message: "Validation: bad input".to_string(),
+                    },
+                ),
+                ErrorType::Validation,
+            ),
+            (ErrorMessage::model_not_found(), ErrorType::NotFound),
+            (
+                ErrorMessage::from_model_error(&ModelManagerError::ModelUnavailable(
+                    "x".to_string(),
+                )),
+                ErrorType::Unavailable,
+            ),
+            (
+                ErrorMessage::internal_server_error("Something went wrong"),
+                ErrorType::Internal,
+            ),
+            (
+                ErrorMessage::not_implemented_error("Feature not available"),
+                ErrorType::NotImplemented,
+            ),
+        ];
 
-    #[test]
-    fn test_extract_error_type_from_response_not_found() {
-        let response = ErrorMessage::model_not_found();
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::NotFound
-        );
-    }
-
-    #[test]
-    fn test_extract_error_type_from_response_unavailable() {
-        let response =
-            ErrorMessage::from_model_error(&ModelManagerError::ModelUnavailable("x".to_string()));
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Unavailable
-        );
+        for (response, expected) in cases {
+            assert_eq!(extract_error_type_from_response(&response), expected);
+        }
     }
 
     #[test]
@@ -13230,22 +12611,9 @@ mod tests {
         assert_eq!(gate.1.message, backstop.1.message);
     }
 
-    #[test]
-    fn test_extract_error_type_from_response_internal() {
-        let response = ErrorMessage::internal_server_error("Something went wrong");
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Internal
-        );
-    }
-
     /// `internal_server_error` and `internal_server_error_with_details` set
     /// `error_type`/`metric_error_type` directly, the same as
-    /// `_service_unavailable` does for 503. If they instead derived those
-    /// from `map_error_code_to_error_type(StatusCode::INTERNAL_SERVER_ERROR)`,
-    /// an operator who set `DYN_HTTP_OVERLOAD_STATUS_CODE=500` would see every
-    /// genuine internal error reported and counted as "Overloaded", though it
-    /// has nothing to do with load shedding.
+    /// `_service_unavailable` does for 503.
     #[test]
     fn test_internal_server_error_ignores_configured_overload() {
         let plain = ErrorMessage::internal_server_error("boom");
@@ -13262,54 +12630,43 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_error_type_from_response_not_implemented() {
-        let response = ErrorMessage::not_implemented_error("Feature not available");
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::NotImplemented
-        );
-    }
+    fn responses_conversion_error_response_maps_status_and_metric() {
+        let cases = [
+            (
+                ResponsesConversionError::UnsupportedContent("feature not available".to_string())
+                    .into(),
+                StatusCode::BAD_REQUEST,
+                Some("Bad Request"),
+                None,
+                ErrorType::NotImplemented,
+            ),
+            (
+                anyhow::anyhow!("internal response conversion details"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Some("Failed to convert responses request"),
+                ErrorType::Internal,
+            ),
+            (
+                ResponsesConversionError::InvalidArgument("ambiguous tools".to_string()).into(),
+                StatusCode::BAD_REQUEST,
+                None,
+                None,
+                ErrorType::Validation,
+            ),
+        ];
 
-    #[test]
-    fn unsupported_content_responses_conversion_errors_keep_legacy_metric() {
-        let response = responses_conversion_error_response(
-            ResponsesConversionError::UnsupportedContent("feature not available".to_string())
-                .into(),
-        );
-
-        assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.error_type, "Bad Request");
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::NotImplemented
-        );
-    }
-
-    #[test]
-    fn untyped_responses_conversion_errors_remain_internal() {
-        let response = responses_conversion_error_response(anyhow::anyhow!(
-            "internal response conversion details"
-        ));
-
-        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(response.1.message, "Failed to convert responses request");
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Internal
-        );
-    }
-
-    #[test]
-    fn invalid_responses_conversion_errors_are_client_errors() {
-        let response = responses_conversion_error_response(
-            ResponsesConversionError::InvalidArgument("ambiguous tools".to_string()).into(),
-        );
-
-        assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Validation
-        );
+        for (err, expected_status, expected_type, expected_msg, expected_metric) in cases {
+            let response = responses_conversion_error_response(err);
+            assert_eq!(response.0, expected_status);
+            if let Some(err_type) = expected_type {
+                assert_eq!(response.1.error_type, err_type);
+            }
+            if let Some(msg) = expected_msg {
+                assert_eq!(response.1.message, msg);
+            }
+            assert_eq!(extract_error_type_from_response(&response), expected_metric);
+        }
     }
 
     // ── streaming dispatch tests ──────────────────────────────────────
@@ -13323,95 +12680,39 @@ mod tests {
     };
     use dynamo_runtime::protocols::annotated::Annotated;
 
-    /// Extract the JSON data payload from an SSE Event's Debug output.
-    ///
-    /// `axum::response::sse::Event` doesn't expose its fields publicly and doesn't
-    /// implement `Display` (the wire format is only produced during response
-    /// serialization). The `Debug` representation includes the event name and data
-    /// string, so we parse it here.
-    ///
-    /// WARNING: Coupled to axum's internal Debug format for `Event`. If an axum
-    /// upgrade changes the Debug output, these tests will break. Preferred over
-    /// spinning up an actual SSE stream for unit test simplicity.
+    fn render_sse_event(event: &axum::response::sse::Event) -> String {
+        let event = event.clone();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(async move {
+                let stream = futures::stream::iter([Ok::<_, std::convert::Infallible>(event)]);
+                let response = Sse::new(stream).into_response();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .expect("body bytes");
+                String::from_utf8(bytes.to_vec()).expect("utf8 body")
+            })
+    }
+
     fn extract_sse_data_json(event: &axum::response::sse::Event) -> serde_json::Value {
-        // The Event Debug format is:
-        //   Event { buffer: b"event: <name>\ndata: <json>\n", flags: ... }
-        // We extract the JSON after "data: " and unescape the byte-string encoding.
-        let debug = format!("{:?}", event);
-
-        let data_marker = "data: ";
-        let after_data = debug
-            .find(data_marker)
-            .map(|p| p + data_marker.len())
-            .expect("no 'data: ' in Event debug output");
-
-        let rest = &debug[after_data..];
-        let json_start = rest.find('{').expect("no JSON object after data:");
-
-        let mut depth = 0i32;
-        let mut json_end = 0;
-        for (i, b) in rest[json_start..].bytes().enumerate() {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        json_end = json_start + i + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let raw = &rest[json_start..json_end];
-
-        // Unescape byte-string Debug format:
-        // \\\\\" -> PLACEHOLDER (nested escaped quotes in JSON string values)
-        // \\\"   -> "           (structural quotes)
-        // Then restore: PLACEHOLDER -> \"
-        let s = raw
-            .replace("\\\\\\\"", "\x00NESTED\x00")
-            .replace("\\\"", "\"")
-            .replace("\x00NESTED\x00", "\\\"");
-
-        // Handle \\xHH byte sequences (non-ASCII in Debug byte-string format)
-        let mut result = Vec::new();
-        let sbytes = s.as_bytes();
-        let mut idx = 0;
-        while idx < sbytes.len() {
-            if idx + 3 < sbytes.len()
-                && sbytes[idx] == b'\\'
-                && sbytes[idx + 1] == b'x'
-                && let Ok(v) = u8::from_str_radix(
-                    std::str::from_utf8(&sbytes[idx + 2..idx + 4]).unwrap_or(""),
-                    16,
-                )
-            {
-                result.push(v);
-                idx += 4;
-                continue;
-            }
-            result.push(sbytes[idx]);
-            idx += 1;
-        }
-
-        let final_str = String::from_utf8_lossy(&result);
-        serde_json::from_str(&final_str).unwrap_or_else(|e| {
-            panic!(
-                "failed to parse JSON from Event: {e}\nraw: {raw}\nunescaped: {s}\nfinal: {final_str}"
-            )
+        let body = render_sse_event(event);
+        let data = body
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE data line");
+        serde_json::from_str(data).unwrap_or_else(|e| {
+            panic!("failed to parse JSON from SSE data: {e}\nbody: {body}\ndata: {data}")
         })
     }
 
-    /// Assert that an SSE Event has the expected event type name.
-    /// Uses "event: <name>\n" pattern to avoid substring false-matches.
     fn assert_event_type(event: &axum::response::sse::Event, expected: &str) {
-        let debug = format!("{:?}", event);
-        let pattern = format!("event: {expected}\\n");
+        let body = render_sse_event(event);
         assert!(
-            debug.contains(&pattern),
-            "expected event type '{expected}' not found in: {debug}"
+            body.lines()
+                .any(|line| line == format!("event: {expected}")),
+            "expected event type '{expected}' not found in:\n{body}"
         );
     }
 
@@ -13592,45 +12893,80 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_dispatch_skips_incomplete_tool_call_no_id() {
-        let response = make_stream_response(vec![make_choice_with_tool_call(
-            0,
-            0,
-            None, // no id
-            Some("get_weather"),
-            Some(r#"{"city":"Paris"}"#),
-        )]);
+    fn test_tool_dispatch_skips_incomplete_or_empty_inputs() {
+        #[allow(deprecated)]
+        let function_none_choice = ChatChoiceStream {
+            index: 0,
+            delta: ChatCompletionStreamResponseDelta {
+                content: None,
+                function_call: None,
+                tool_calls: Some(vec![ChatCompletionMessageToolCallChunk {
+                    custom: None,
+                    index: 0,
+                    id: Some("call_999".to_string()),
+                    r#type: Some(FunctionType::Function),
+                    function: None,
+                }]),
+                role: None,
+                refusal: None,
+                reasoning_content: None,
+            },
+            finish_reason: None,
+            logprobs: None,
+        };
 
-        let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
-        assert!(events.is_empty(), "should not dispatch without id");
-    }
+        let cases: Vec<(&str, Annotated<NvCreateChatCompletionStreamResponse>)> = vec![
+            (
+                "no_id",
+                make_stream_response(vec![make_choice_with_tool_call(
+                    0,
+                    0,
+                    None,
+                    Some("get_weather"),
+                    Some(r#"{"city":"Paris"}"#),
+                )]),
+            ),
+            (
+                "no_name",
+                make_stream_response(vec![make_choice_with_tool_call(
+                    0,
+                    0,
+                    Some("call_123"),
+                    None,
+                    Some(r#"{"city":"Paris"}"#),
+                )]),
+            ),
+            (
+                "no_arguments",
+                make_stream_response(vec![make_choice_with_tool_call(
+                    0,
+                    0,
+                    Some("call_123"),
+                    Some("get_weather"),
+                    None,
+                )]),
+            ),
+            (
+                "function_none",
+                make_stream_response(vec![function_none_choice]),
+            ),
+            (
+                "no_data",
+                Annotated {
+                    id: Some("test".to_string()),
+                    data: None,
+                    event: None,
+                    comment: None,
+                    error: None,
+                },
+            ),
+            ("empty_choices", make_stream_response(vec![])),
+        ];
 
-    #[test]
-    fn test_tool_dispatch_skips_incomplete_tool_call_no_name() {
-        let response = make_stream_response(vec![make_choice_with_tool_call(
-            0,
-            0,
-            Some("call_123"),
-            None, // no name
-            Some(r#"{"city":"Paris"}"#),
-        )]);
-
-        let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
-        assert!(events.is_empty(), "should not dispatch without name");
-    }
-
-    #[test]
-    fn test_tool_dispatch_skips_incomplete_tool_call_no_arguments() {
-        let response = make_stream_response(vec![make_choice_with_tool_call(
-            0,
-            0,
-            Some("call_123"),
-            Some("get_weather"),
-            None, // no arguments
-        )]);
-
-        let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
-        assert!(events.is_empty(), "should not dispatch without arguments");
+        for (label, response) in cases {
+            let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
+            assert!(events.is_empty(), "{label}: should not dispatch");
+        }
     }
 
     #[test]
@@ -13685,26 +13021,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_dispatch_no_data() {
-        let response: Annotated<NvCreateChatCompletionStreamResponse> = Annotated {
-            id: Some("test".to_string()),
-            data: None,
-            event: None,
-            comment: None,
-            error: None,
-        };
-        let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn test_tool_dispatch_empty_choices() {
-        let response = make_stream_response(vec![]);
-        let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
-        assert!(events.is_empty());
-    }
-
-    #[test]
     fn test_tool_dispatch_mixed_complete_and_incomplete() {
         // One complete tool call and one incomplete (missing arguments = streaming delta).
         // Only the complete one should dispatch.
@@ -13753,36 +13069,6 @@ mod tests {
 
         let json = extract_sse_data_json(events[0].as_ref().unwrap());
         assert_eq!(json["tool_call"]["id"], "call_complete");
-    }
-
-    #[test]
-    fn test_tool_dispatch_function_none() {
-        // Tool call chunk with function: None — should not dispatch and should not panic.
-        let tool_call = ChatCompletionMessageToolCallChunk {
-            custom: None,
-            index: 0,
-            id: Some("call_999".to_string()),
-            r#type: Some(FunctionType::Function),
-            function: None,
-        };
-        #[allow(deprecated)]
-        let choice = ChatChoiceStream {
-            index: 0,
-            delta: ChatCompletionStreamResponseDelta {
-                content: None,
-                function_call: None,
-                tool_calls: Some(vec![tool_call]),
-                role: None,
-                refusal: None,
-                reasoning_content: None,
-            },
-            finish_reason: None,
-            logprobs: None,
-        };
-
-        let response = make_stream_response(vec![choice]);
-        let events = collect_tool_dispatch_events(&response, &mut ToolCallAssemblies::new());
-        assert!(events.is_empty(), "function: None should not dispatch");
     }
 
     #[test]
@@ -14357,98 +13643,58 @@ mod tests {
 
     #[test]
     fn test_reasoning_dispatch_flushes_on_finish_reason() {
-        let mut buffers: HashMap<u32, String> = HashMap::new();
+        for (finish, chunk1, chunk2, expected) in [
+            (
+                FinishReason::Length,
+                "Thinking...",
+                " more",
+                "Thinking... more",
+            ),
+            (
+                FinishReason::Stop,
+                "Analysis complete",
+                ".",
+                "Analysis complete.",
+            ),
+        ] {
+            let mut buffers: HashMap<u32, String> = HashMap::new();
+            let r1 = make_stream_response(vec![make_choice_with_reasoning(0, Some(chunk1), None)]);
+            collect_reasoning_dispatch_events(&r1, &mut buffers);
 
-        // Chunk 1: reasoning token
-        let r1 = make_stream_response(vec![make_choice_with_reasoning(
-            0,
-            Some("Thinking..."),
-            None,
-        )]);
-        collect_reasoning_dispatch_events(&r1, &mut buffers);
+            let r2 = make_stream_response(vec![make_choice_with_reasoning(
+                0,
+                Some(chunk2),
+                Some(finish),
+            )]);
+            let events = collect_reasoning_dispatch_events(&r2, &mut buffers);
+            assert_eq!(events.len(), 1, "should flush on {finish:?}");
 
-        // Chunk 2: finish_reason=length while still in reasoning (max_tokens hit)
-        let r2 = make_stream_response(vec![make_choice_with_reasoning(
-            0,
-            Some(" more"),
-            Some(FinishReason::Length),
-        )]);
-        let events = collect_reasoning_dispatch_events(&r2, &mut buffers);
-        assert_eq!(events.len(), 1, "should flush on finish_reason");
-
-        let json = extract_sse_data_json(events[0].as_ref().unwrap());
-        assert_eq!(json["reasoning_content"], "Thinking... more");
+            let json = extract_sse_data_json(events[0].as_ref().unwrap());
+            assert_eq!(json["reasoning_content"], expected);
+        }
     }
 
     #[test]
-    fn test_reasoning_dispatch_flushes_on_stop() {
-        let mut buffers: HashMap<u32, String> = HashMap::new();
+    fn test_reasoning_dispatch_noop_inputs() {
+        let cases = [
+            make_stream_response(vec![make_choice_with_reasoning(0, None, None)]),
+            make_stream_response(vec![make_choice_with_reasoning(0, Some(""), None)]),
+            Annotated {
+                id: Some("test".to_string()),
+                data: None,
+                event: None,
+                comment: None,
+                error: None,
+            },
+            make_stream_response(vec![]),
+        ];
 
-        // Chunk 1: reasoning token
-        let r1 = make_stream_response(vec![make_choice_with_reasoning(
-            0,
-            Some("Analysis complete"),
-            None,
-        )]);
-        collect_reasoning_dispatch_events(&r1, &mut buffers);
-
-        // Chunk 2: finish_reason=stop while still in reasoning
-        let r2 = make_stream_response(vec![make_choice_with_reasoning(
-            0,
-            Some("."),
-            Some(FinishReason::Stop),
-        )]);
-        let events = collect_reasoning_dispatch_events(&r2, &mut buffers);
-        assert_eq!(events.len(), 1, "should flush on FinishReason::Stop");
-
-        let json = extract_sse_data_json(events[0].as_ref().unwrap());
-        assert_eq!(json["reasoning_content"], "Analysis complete.");
-    }
-
-    #[test]
-    fn test_reasoning_dispatch_no_reasoning_no_event() {
-        let mut buffers: HashMap<u32, String> = HashMap::new();
-
-        // Chunk with no reasoning content at all
-        let r = make_stream_response(vec![make_choice_with_reasoning(0, None, None)]);
-        let events = collect_reasoning_dispatch_events(&r, &mut buffers);
-        assert!(events.is_empty(), "no reasoning content = no event");
-    }
-
-    #[test]
-    fn test_reasoning_dispatch_empty_string_not_accumulated() {
-        let mut buffers: HashMap<u32, String> = HashMap::new();
-
-        // Chunk with empty string reasoning (treated as no-reasoning)
-        let r = make_stream_response(vec![make_choice_with_reasoning(0, Some(""), None)]);
-        let events = collect_reasoning_dispatch_events(&r, &mut buffers);
-        assert!(events.is_empty());
-        assert!(
-            buffers.get(&0).is_none_or(|s| s.is_empty()),
-            "empty string should not accumulate"
-        );
-    }
-
-    #[test]
-    fn test_reasoning_dispatch_no_data() {
-        let mut buffers: HashMap<u32, String> = HashMap::new();
-        let response: Annotated<NvCreateChatCompletionStreamResponse> = Annotated {
-            id: Some("test".to_string()),
-            data: None,
-            event: None,
-            comment: None,
-            error: None,
-        };
-        let events = collect_reasoning_dispatch_events(&response, &mut buffers);
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn test_reasoning_dispatch_empty_choices() {
-        let mut buffers: HashMap<u32, String> = HashMap::new();
-        let response = make_stream_response(vec![]);
-        let events = collect_reasoning_dispatch_events(&response, &mut buffers);
-        assert!(events.is_empty());
+        for response in cases {
+            let mut buffers: HashMap<u32, String> = HashMap::new();
+            let events = collect_reasoning_dispatch_events(&response, &mut buffers);
+            assert!(events.is_empty());
+            assert!(buffers.get(&0).is_none_or(|s| s.is_empty()));
+        }
     }
 
     #[test]

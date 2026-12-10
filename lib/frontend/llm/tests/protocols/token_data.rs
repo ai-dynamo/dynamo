@@ -8,8 +8,6 @@ use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionR
 
 #[test]
 fn test_request_json_structure() -> Result<()> {
-    // Test that the JSON structure matches what clients will send
-
     let json_input = r#"{
         "model": "qwen",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -21,7 +19,6 @@ fn test_request_json_structure() -> Result<()> {
 
     let request: NvCreateChatCompletionRequest = serde_json::from_str(json_input)?;
 
-    // Verify parsing
     assert!(request.nvext.is_some());
     let nvext = request.nvext.as_ref().unwrap();
     assert_eq!(nvext.backend_instance_id, Some(12345));
