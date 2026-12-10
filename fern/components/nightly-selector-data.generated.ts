@@ -39,9 +39,9 @@ export const NIGHTLY_BACKEND_BUILDS: NightlyBackendBuild[] = [
 ];
 
 export const NIGHTLY_BUILDS: NightlyBuild[] = [
+  { version: "1.9.0.dev20261210", date: "Dec 10, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
   { version: "1.9.0.dev20261209", date: "Dec 9, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
   { version: "1.9.0.dev20261208", date: "Dec 8, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
-  { version: "1.9.0.dev20261207", date: "Dec 7, 2026", packages: ["ai-dynamo", "ai-dynamo-runtime"] },
 ];
 
 export default NIGHTLY_BACKEND_BUILDS;
