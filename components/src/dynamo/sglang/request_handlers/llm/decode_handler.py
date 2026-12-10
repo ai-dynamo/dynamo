@@ -1161,6 +1161,18 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if submitted_request_id is None:
                         self._abort_requests(request_ids, context)
                     continue
+                finish_reason = (
+                    meta_info.get("finish_reason")
+                    if isinstance(meta_info, dict)
+                    else None
+                )
+                if isinstance(finish_reason, dict):
+                    raise_if_sglang_kv_transfer_error(
+                        finish_reason,
+                        is_disaggregated_decode=(
+                            self.serving_mode == DisaggregationMode.DECODE
+                        ),
+                    )
                 if not first_output_seen and (
                     native_response.get("output_ids") or native_response.get("text")
                 ):
@@ -1187,11 +1199,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 "sglang_response": public_response,
                             },
                         }
-                finish_reason = (
-                    meta_info.get("finish_reason")
-                    if isinstance(meta_info, dict)
-                    else None
-                )
                 if isinstance(finish_reason, dict):
                     output = {
                         **output,

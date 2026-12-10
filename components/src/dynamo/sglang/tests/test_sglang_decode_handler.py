@@ -1063,6 +1063,64 @@ async def test_native_generate_stream_maps_terminal_finish_reason(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    ("serving_mode", "status_code", "message", "should_migrate"),
+    [
+        (
+            DisaggregationMode.DECODE,
+            500,
+            "Decode transfer failed for request rank=0 rid=request-id",
+            True,
+        ),
+        (
+            DisaggregationMode.AGGREGATED,
+            500,
+            "Decode transfer failed for request rank=0 rid=request-id",
+            False,
+        ),
+        (
+            DisaggregationMode.DECODE,
+            400,
+            "Decode transfer failed for request rank=0 rid=request-id",
+            False,
+        ),
+        (
+            DisaggregationMode.DECODE,
+            500,
+            "Grammar compiler failed internally",
+            False,
+        ),
+    ],
+)
+async def test_native_generate_transfer_abort_migrates_only_disaggregated_server_failure(
+    serving_mode, status_code, message, should_migrate, abort_context
+):
+    response = _abort_chunk(
+        {"type": "abort", "status_code": status_code, "message": message}
+    )
+    snapshot = deepcopy(response)
+    chunk = {
+        "token_ids": response["output_ids"],
+        "engine_data": {"sglang_response": response},
+    }
+    handler = _new_decode_handler(serving_mode=serving_mode)
+    stream = handler._process_native_generate_stream(_stream([chunk]), abort_context)
+
+    if should_migrate:
+        with pytest.raises(KvTransferFailed, match=message):
+            await anext(stream)
+        abort_context.notify_first_token.assert_not_called()
+    else:
+        output = await anext(stream)
+        assert output["finish_reason"] == f"error: {message}"
+        assert output["engine_data"]["sglang_response"] is response
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert response == snapshot
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("usage", "expected"),
     [
