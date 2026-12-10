@@ -584,6 +584,12 @@ impl WorkerSet {
         self.generate_engine = Some(engine);
     }
 
+    /// Install the System One pooling pipeline directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_pooling_engine(&mut self, engine: OpenAIPoolingStreamingEngine) {
+        self.pooling_engine = Some(engine);
+    }
+
     /// Install an action-policy engine directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_action_engine(&mut self, engine: ActionBidirectionalEngine) {

@@ -17,6 +17,7 @@ pub mod local_model;
 pub mod media_config;
 pub mod model_card;
 pub mod model_type;
+pub mod pooling_decision;
 pub mod readiness;
 pub mod reasoning_field;
 pub mod request_template;
