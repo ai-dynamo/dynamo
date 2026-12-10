@@ -77,7 +77,7 @@ Streams Qwen3-ASR transcription over the `/v1/realtime` WebSocket. See the [vLLM
 
 **Architecture:**
 - `Frontend`: OpenAI-compatible API server. Realtime models do not tokenize in the frontend, so it needs no chat processor.
-- `worker`: Single worker with `--realtime` and the `Qwen3ASRRealtimeGeneration` architecture selected through `--hf-overrides`. A realtime worker cannot also serve `/v1/chat/completions`; deploy `agg_asr.yaml` for that. The worker resamples audio with `scipy`, which the official vLLM runtime image includes; in a custom or minimal image without it, install `scipy` (see [Image Requirements](../../../../docs/fern/pages/use-cases/speech/voice-pipelines.md#image-requirements)).
+- `worker`: Single worker with `--realtime` and the `Qwen3ASRRealtimeGeneration` architecture selected through `--hf-overrides`. A realtime worker cannot also serve `/v1/chat/completions`; deploy `agg_asr.yaml` for that. The worker resamples audio with `scipy`, which is included in the Dynamo vLLM runtime image.
 
 ## CRD Structure
 

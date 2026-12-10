@@ -118,23 +118,20 @@ is processed:
 
 ### Image Requirements
 
-The Dynamo vLLM runtime images ship `scipy` (needed by `agg_asr_realtime.yaml` to
-resample the 24 kHz stream to 16 kHz), but omit **PyAV** (needed when decoding
-compressed audio codecs or resampling via PyAV in `agg_asr.yaml`; the frontend
-runs the Python chat processor too, so run both components from the same image).
+The Dynamo vLLM runtime images include `scipy` (used by `agg_asr_realtime.yaml`
+to resample the 24 kHz stream to 16 kHz), but omit **PyAV** (needed when
+decoding compressed audio codecs or resampling via PyAV in `agg_asr.yaml`; the
+frontend runs the Python chat processor too, so run both components from the
+same image).
 
-A `pip install` in a running pod does not survive a restart, so bake PyAV into an
-image and set it as each component's `image`:
+A `pip install` in a running pod does not survive a restart, so bake PyAV into
+an image and set it as each component's `image`:
 
 ```dockerfile
 FROM nvcr.io/nvidia/ai-dynamo/vllm-runtime:x.y.z
 # Additional audio decoders / PyAV (agg_asr.yaml)
 RUN python -m dynamo.common.utils.install_media_decoders vllm
 ```
-
-In custom or minimal images built without `scipy`, also install `scipy>=1.14,<2`
-for `agg_asr_realtime.yaml`. Without it, realtime streaming sessions that
-resample audio can fail or stall instead of returning a transcript.
 
 See [Additional Media Decoders](../image-understanding/additional-media-decoders.md#kubernetes)
 for what the installer changes.
