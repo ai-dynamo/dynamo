@@ -64,6 +64,39 @@ HELM_RESOURCE_CHECK_REFUSED = (
     'dynamo-platform-dynamo-operator-validating": dial tcp 127.0.0.1:8443: connect: connection refused - '
     "error from a previous attempt: unexpected EOF"
 )
+# More errors from before the release write, from the census logs: the
+# install of the chart's crds/ files, the API group read, and a lookup call
+# in template rendering.
+HELM_CRD_INSTALL_EOF = (
+    "Error: failed to install CRD crds/grove.io_podcliques.yaml: 1 error occurred:\n"
+    '\t* Post "https://127.0.0.1:8443/apis/apiextensions.k8s.io/v1/customresourcedefinitions'
+    '?fieldManager=helm": unexpected EOF'
+)
+HELM_API_VERSIONS_REFUSED = (
+    "Error: could not get apiVersions from Kubernetes: could not get apiVersions from Kubernetes: "
+    'Get "https://127.0.0.1:8443/apis?timeout=32s": dial tcp 127.0.0.1:8443: connect: connection '
+    "refused - error from a previous attempt: unexpected EOF"
+)
+HELM_TEMPLATE_LOOKUP_EOF = (
+    "Error: template: dynamo-platform/charts/grove/templates/webhook-server-cert-secret.yaml:9:23: "
+    'executing "dynamo-platform/charts/grove/templates/webhook-server-cert-secret.yaml" at <lookup '
+    '"v1" "Secret" .Release.Namespace "grove-webhook-server-cert">: error calling lookup: unable to '
+    "get apiresource from unstructured: /v1, Kind=Secret: unexpected error when reading response "
+    "body. Please retry. Original error: unexpected EOF"
+)
+# The namespace build of --create-namespace, from the census logs.
+HELM_CREATE_NAMESPACE_OPENAPI_REFUSED = (
+    'Error: error validating "": error validating data: failed to download openapi: Get '
+    '"https://127.0.0.1:8443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:8443: connect: connection '
+    "refused"
+)
+# The release history read after the reachability check. The text comes from
+# helm's secrets driver; the census logs have no example.
+HELM_HISTORY_QUERY_REFUSED = (
+    'Error: query: failed to query with labels: Get "https://127.0.0.1:8443/api/v1/namespaces/'
+    'default/secrets?labelSelector=name%3Ddynamo-platform%2Cowner%3Dhelm": dial tcp 127.0.0.1:8443: '
+    "connect: connection refused"
+)
 # The release record write lost its answer: the record may exist.
 HELM_RELEASE_WRITE_EOF = (
     "Error: create: failed to create: unexpected error when reading response body. Please retry. "
@@ -119,6 +152,11 @@ TRANSIENT_ERRORS = {
     "helm-unreachable-eof": HELM_UNREACHABLE_EOF,
     "helm-resource-check-refused": HELM_RESOURCE_CHECK_REFUSED,
     "helm-hook-openapi-refused": HELM_HOOK_OPENAPI_REFUSED,
+    "helm-history-query-refused": HELM_HISTORY_QUERY_REFUSED,
+    "helm-crd-install-eof": HELM_CRD_INSTALL_EOF,
+    "helm-api-versions-refused": HELM_API_VERSIONS_REFUSED,
+    "helm-template-lookup-eof": HELM_TEMPLATE_LOOKUP_EOF,
+    "helm-create-namespace-openapi-refused": HELM_CREATE_NAMESPACE_OPENAPI_REFUSED,
     # The OpenAPI download is retried for each transport cause.
     "openapi-eof": 'error: error validating "STDIN": error validating data: failed to download openapi: '
     'Get "https://10.0.0.1:443/openapi/v2?timeout=32s": unexpected EOF',
@@ -1030,10 +1068,11 @@ def test_helm_pending_revision_after_an_unreadable_history_is_not_own(
 
 
 # A new pending revision counts as this call's only after a retried attempt
-# that may have got past the release write. helm 3 runs the reachability
-# check, the server version read, the build of the release manifest (with its
-# OpenAPI download) and the check for existing resources before that write,
-# and the pre-install hooks after it.
+# that may have got past the release write. helm 3 runs these steps before
+# that write: the reachability check, the release history read, the install
+# of crds/ files, the server version and API group reads, template rendering,
+# the manifest builds and checks, and the check for existing resources.
+# The pre-install hooks and the resource creates come after it.
 @pytest.mark.parametrize(
     "error,own",
     [
@@ -1043,23 +1082,47 @@ def test_helm_pending_revision_after_an_unreadable_history_is_not_own(
             "dial tcp 127.0.0.1:8443: connect: connection refused",
             False,
         ),
+        (HELM_HISTORY_QUERY_REFUSED, False),
+        (HELM_CRD_INSTALL_EOF, False),
         (HELM_EOF_THEN_REFUSED, False),
+        (HELM_API_VERSIONS_REFUSED, False),
+        (HELM_TEMPLATE_LOOKUP_EOF, False),
         (HELM_OPENAPI_REFUSED, False),
+        (
+            'Error: UPGRADE FAILED: error validating "": error validating data: failed to download '
+            'openapi: Get "https://127.0.0.1:8443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:8443: '
+            "connect: connection refused",
+            False,
+        ),
+        (HELM_CREATE_NAMESPACE_OPENAPI_REFUSED, False),
         (HELM_RESOURCE_CHECK_REFUSED, False),
         (HELM_RELEASE_WRITE_EOF, True),
         (HELM_HOOK_OPENAPI_REFUSED, True),
         (TRANSIENT_ERRORS["helm-hook-refused"], True),
+        (
+            "Error: 38 errors occurred:\n"
+            '\t* Post "https://127.0.0.1:8443/apis/rbac.authorization.k8s.io/v1/clusterroles'
+            '?fieldManager=helm": unexpected EOF',
+            True,
+        ),
         (TRANSIENT_ERRORS["record-release-eof"], True),
     ],
     ids=[
         "unreachable",
         "upgrade-unreachable",
+        "history-query",
+        "crd-install",
         "server-version",
+        "api-versions",
+        "template-lookup",
         "release-manifest-openapi",
+        "upgrade-manifest-openapi",
+        "create-namespace-openapi",
         "resource-check",
         "release-write",
         "hook-openapi",
         "hook-create",
+        "resource-create",
         "record-release",
     ],
 )
@@ -1420,8 +1483,8 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
     ]
     assert len(upgrades) == 2
     assert upgrades[0] == upgrades[1]
-    # The chart comes from another repository, so helm keeps its schema check.
-    assert "--disable-openapi-validation" not in upgrades[0]
+    # helm skips the release manifest's OpenAPI download through the tunnel.
+    assert "--disable-openapi-validation" in upgrades[0]
     assert len(marker_lines(result.stderr)) == 1
 
 
@@ -1527,32 +1590,44 @@ def test_platform_step_does_not_wait_for_its_own_pending_revision(stubs, monkeyp
 
 
 @pytest.mark.parametrize(
-    "revisions,history_error",
+    "revisions,history_error,error",
     [
         # H1: another job's install was pending before this step started.
-        ([{"revision": 1, "status": "pending-install"}], None),
+        (
+            [{"revision": 1, "status": "pending-install"}],
+            None,
+            HELM_UNREACHABLE_EOF,
+        ),
         # H1b: another job's install started while this step waited to retry.
-        ([], None),
+        ([], None, HELM_UNREACHABLE_EOF),
         # H1b with the tunnel down from the start: no history to compare.
-        ([], HELM_UNREACHABLE_EOF),
+        ([], HELM_UNREACHABLE_EOF, HELM_UNREACHABLE_EOF),
+        # H1b after the other steps that come before the release write.
+        ([], None, HELM_HISTORY_QUERY_REFUSED),
+        ([], None, HELM_CRD_INSTALL_EOF),
+        ([], None, HELM_API_VERSIONS_REFUSED),
+        ([], None, HELM_TEMPLATE_LOOKUP_EOF),
     ],
     ids=[
         "h1-pending-before-the-call",
         "h1b-pending-during-the-call",
         "h1b-unreadable-history",
+        "h1b-after-history-query",
+        "h1b-after-crd-install",
+        "h1b-after-api-versions",
+        "h1b-after-template-lookup",
     ],
 )
 def test_platform_step_adopts_another_jobs_pending_install_after_a_failed_attempt(
-    stubs, monkeypatch, revisions, history_error
+    stubs, monkeypatch, revisions, history_error, error
 ):
-    # The first attempt failed at helm's reachability check, before it could
-    # read or write the release.
+    # The first attempt failed before it could write the release.
     monkeypatch.setenv("REVISIONS", json.dumps(revisions))
     if not revisions:
         monkeypatch.setenv("LEAVE_PENDING", "pending-install")
     if history_error:
         monkeypatch.setenv("HISTORY_ERROR", history_error)
-    monkeypatch.setenv("ERROR", HELM_UNREACHABLE_EOF)
+    monkeypatch.setenv("ERROR", error)
     monkeypatch.setenv("FAILURES", "1")
     monkeypatch.setenv("STATUS_DEPLOYED_AFTER", "2")
 
@@ -1565,7 +1640,10 @@ def test_platform_step_adopts_another_jobs_pending_install_after_a_failed_attemp
     assert release_calls == ["history", "upgrade", "upgrade"] + ["status"] * 3
 
 
-def test_schema_checks_are_skipped_only_for_generated_manifests_and_owned_charts():
+def test_setup_steps_skip_openapi_downloads_only_where_pinned():
+    # The flags skip an OpenAPI download through the tunnel. The API server
+    # checks fields itself, so kubectl and helm make no schema check of their
+    # own with or without them. This pins the steps that carry the flags.
     skipped = {"--validate=false": set(), "--disable-openapi-validation": set()}
     for action in ("connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"):
         steps = yaml.safe_load((ACTIONS / action / "action.yml").read_text())["runs"][
@@ -1575,16 +1653,17 @@ def test_schema_checks_are_skipped_only_for_generated_manifests_and_owned_charts
             for flag, names in skipped.items():
                 if flag in step.get("run", ""):
                     names.add(step["name"])
-    # Manifests that the steps write or that helm show crds renders.
+    # Server-side apply calls through retry_kubectl.
     assert skipped["--validate=false"] == {
         "Create host namespace",
         "Create HF token secret",
         "Create shared model cache PV/PVC",
         "Install snapshot CRDs for checkpoint",
     }
-    # The platform chart is in this repo; the snapshot chart is not.
+    # helm installs through retry_helm.
     assert skipped["--disable-openapi-validation"] == {
-        "Install Dynamo platform via Helm"
+        "Install Dynamo platform via Helm",
+        "Install snapshot-agent",
     }
 
 

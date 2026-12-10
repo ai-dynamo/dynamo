@@ -89,13 +89,16 @@ runs:
         # concurrent run otherwise exhausts node CPU. Limits are unchanged.
         # One job at a time installs this release into a vCluster, so a retry
         # may clean a pending revision that its own failed attempt left.
-        # The chart comes from another repository, so helm keeps its schema
-        # check; a retry covers a failed OpenAPI download.
+        # --disable-openapi-validation skips helm's OpenAPI download through
+        # the tunnel, as in the Dynamo platform install of
+        # setup-dynamo-operator. On a first install, helm still downloads it to
+        # build the namespace of --create-namespace, and a retry covers that.
         retry_helm --reset-pending=true "${RELEASE_NAME}" "${NAMESPACE}" -- \
           upgrade --install "${RELEASE_NAME}" oci://ghcr.io/ai-dynamo/snapshot/snapshot \
           --version "${CHART_VERSION}" \
           --namespace "${NAMESPACE}" \
           --create-namespace \
+          --disable-openapi-validation \
           --wait \
           --timeout 15m \
           --set storage.pvc.name="${STORAGE_PVC_NAME}" \

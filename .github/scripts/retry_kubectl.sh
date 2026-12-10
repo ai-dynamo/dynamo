@@ -387,15 +387,22 @@ _ci_helm_clean_before_attempt() {
 # case the pending revision is another job's.
 CI_HELM_OWN_PENDING_MESSAGE='retry_helm: the pending revision may come from this call'
 
-# The steps that helm 3 runs before it writes the release record
-# (pkg/action/install.go and upgrade.go run them before Releases.Create):
-# the reachability check, which is helm's first request, so that a refused
-# connection before any request shows as "Kubernetes cluster unreachable";
-# the server version read; the build of the release manifest, which holds
-# the OpenAPI download; and the check for resources that already exist.
-# helm builds its hooks after the write, so an OpenAPI error in a hook does
-# not count.
-CI_HELM_BEFORE_WRITE='Kubernetes cluster unreachable|could not get server version from Kubernetes|unable to build kubernetes objects from (new |current )?release manifest|Unable to continue with (install|update)'
+# The errors of the steps that helm 3 runs before it writes the release
+# record (pkg/action/install.go and upgrade.go run them before
+# Releases.Create):
+# - the reachability check, which is helm's first request, and the release
+#   history read ("query: failed to query with labels");
+# - the install of the chart's crds/ files;
+# - the server version and API group reads;
+# - template rendering, which runs the chart's lookup calls;
+# - the manifest builds and checks, which can download OpenAPI ("unable to
+#   build kubernetes objects", and "error validating" from the manifest
+#   check of an upgrade and the namespace build of --create-namespace);
+# - the check for resources that already exist.
+# Errors from hooks come after the write. A failed namespace create of
+# --create-namespace prints the same error list as a failed create after
+# the write, so it counts as past the write.
+CI_HELM_BEFORE_WRITE='Kubernetes cluster unreachable|query: failed to query with labels|failed to install CRD |could not get (server version|apiVersions) from Kubernetes|template: |unable to build kubernetes objects from (new |current )?release manifest|error validating |Unable to continue with (install|update)'
 
 # Succeed when every helm error in file $1 comes from a step before the
 # release write. An attempt stopped at its limit prints no error, so it

@@ -150,11 +150,12 @@ runs:
         # Client-side apply is a GET followed by a POST, so concurrent callers
         # both create and the loser fails. Server-side apply is one atomic
         # create-or-update request.
-        # This step writes the manifest, so it skips kubectl's schema check and
-        # its OpenAPI download (--validate=false). Server-side apply still
-        # checks the object on the server: it rejects a field that is not in
-        # the schema or has the wrong type, a missing or invalid value, and
-        # what admission refuses.
+        # --validate=false skips kubectl's OpenAPI download. kubectl checks
+        # fields against that download only when the API server cannot check
+        # them itself. This server can, so kubectl makes no schema check of
+        # its own either way. Server-side apply still checks the object on the
+        # server: it rejects a field that is not in the schema or has the
+        # wrong type, a missing or invalid value, and what admission refuses.
         NAMESPACE_MANIFEST="$(mktemp)"
         kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml > "${NAMESPACE_MANIFEST}"
         retry_kubectl apply --server-side --force-conflicts --field-manager=ci-setup \
@@ -364,9 +365,9 @@ runs:
         RESET_EXISTING: ${{ inputs.reset_existing }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        # retry_helm ends within 990 s (helm's 10m plus 390 s) and the rollout
-        # wait within its 600 s --timeout: 1590 s of the 27-minute (1620 s)
-        # cap.
+        # retry_helm ends within 990 s (helm's 10m plus 390 s). The rollout
+        # wait watches for up to its 600 s --timeout, but its first GET runs
+        # outside that limit, so the 27-minute (1620 s) cap bounds the step.
         timeout --verbose --kill-after=10s 27m bash -euo pipefail /dev/fd/3 3<<'HPM_INSTALL'
         # Defer shell termination while a foreground command handles TERM, so
         # timeout can still kill the process group if that command does not exit.
@@ -443,9 +444,8 @@ runs:
           create secret generic hf-token-secret \
           --from-literal=HF_TOKEN="${HF_TOKEN}" \
           -n default --dry-run=client -o yaml > "${SECRET_MANIFEST}"
-        # kubectl wrote the manifest, so --validate=false skips only kubectl's
-        # schema check; server-side apply checks it as in "Create host
-        # namespace".
+        # --validate=false skips only kubectl's OpenAPI download; server-side
+        # apply checks the secret as in "Create host namespace".
         retry_kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
           apply --server-side --force-conflicts --field-manager=ci-setup \
           --validate=false -f "${SECRET_MANIFEST}"
@@ -495,9 +495,8 @@ runs:
             requests:
               storage: 1024Gi
         EOF
-        # This step wrote the manifest, so --validate=false skips only
-        # kubectl's schema check; server-side apply checks it as in "Create
-        # host namespace".
+        # --validate=false skips only kubectl's OpenAPI download; server-side
+        # apply checks the PV and PVC as in "Create host namespace".
         retry_kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
           apply --server-side --force-conflicts --field-manager=ci-setup \
           --validate=false -f "${CACHE_MANIFEST}"
@@ -531,9 +530,8 @@ runs:
         CRD_MANIFEST="$(mktemp)"
         helm show crds oci://ghcr.io/ai-dynamo/snapshot/snapshot \
           --version "${SNAPSHOT_CHART_VERSION}" > "${CRD_MANIFEST}"
-        # Only the CRDs that helm show crds rendered from the pinned chart, so
-        # --validate=false skips only kubectl's schema check; server-side
-        # apply checks them as in "Create host namespace".
+        # --validate=false skips only kubectl's OpenAPI download; server-side
+        # apply checks the CRDs as in "Create host namespace".
         retry_kubectl --kubeconfig="${VKUBECONFIG}" \
           apply --server-side --force-conflicts --field-manager=ci-setup \
           --validate=false -f "${CRD_MANIFEST}"
@@ -603,14 +601,14 @@ runs:
         # callers both choose install and the loser collides on the same release.
         # Only a reset_existing caller owns the release, so only it may clean a
         # pending revision.
-        # This chart and its dynamo-operator subchart are in this repo, and its
-        # Grove subchart is pinned in Chart.yaml, so helm skips its schema
-        # check of the release manifest and the OpenAPI download through the
-        # tunnel (--disable-openapi-validation). helm 3 sends no
-        # fieldValidation, so the API server still rejects a wrong type, a
+        # --disable-openapi-validation skips helm's OpenAPI download through
+        # the tunnel. helm checks fields against that download only when the
+        # API server cannot check them itself. This server can, so helm makes
+        # no schema check of its own, with or without the flag. helm 3 sends
+        # no fieldValidation either way, so the server rejects a wrong type, a
         # missing or invalid value and what admission refuses, but drops an
-        # unknown field, and keeps the last of a duplicate one, with a warning.
-        # helm still checks its hooks, after it writes the release.
+        # unknown field with a warning. helm still downloads OpenAPI for its
+        # hooks, after the release write.
         HELM_LOG="$(mktemp)"
         if ! KUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster \
              retry_helm --reset-pending="${RESET_EXISTING}" dynamo-platform default -- \
@@ -634,7 +632,8 @@ runs:
           # never finishes, so waiting for it below would only use up 600 s.
           # retry_helm prints the message only for a revision newer than the
           # release before the call, after an attempt that failed past the
-          # release write; any other pending revision is another job's.
+          # release write or was stopped at its time limit. Any other pending
+          # revision is another job's.
           if grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HELM_LOG}"; then
             echo "::error::dynamo-platform is pending after a failed attempt of this job; not waiting for it"
             exit 1
