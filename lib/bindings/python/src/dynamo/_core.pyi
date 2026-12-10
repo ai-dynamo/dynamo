@@ -330,6 +330,15 @@ class PyAsyncRequestStream:
     def __aiter__(self) -> "PyAsyncRequestStream": ...
     async def __anext__(self) -> JsonLike: ...
 
+class RuntimeConfigWatch:
+    """
+    The async iterator ``Client.watch_runtime_configs()`` returns. Each item
+    maps instance ID to ``ModelRuntimeConfig``; see that method.
+    """
+
+    def __aiter__(self) -> "RuntimeConfigWatch": ...
+    async def __anext__(self) -> Dict[int, "ModelRuntimeConfig"]: ...
+
 class TransportType:
     """
     A read-only view of an instance's transport, wrapping the runtime
@@ -425,6 +434,32 @@ class Client:
         """
         Wait until at least min_count instances have MDC runtime_data containing the
         given string value, and return their sorted instance IDs.
+        """
+        ...
+
+    def watch_runtime_configs(self) -> RuntimeConfigWatch:
+        """
+        Watch the runtime config of each instance of this endpoint.
+
+        Returns an async iterator. Each item is a dict from instance ID to the
+        ``ModelRuntimeConfig`` that instance registered with its model. It
+        holds every instance that is available on the endpoint and has
+        registered a base model; LoRA adapter registrations are left out. This
+        is the same set the router reads. A new item comes after the dict
+        changes: an instance joins or leaves, or its config changes, for
+        example its taints. Changes close together can arrive as one item.
+
+        Instances that are already running arrive in the first items, possibly
+        over several of them. While no instance has registered, no item comes.
+        Each config is a copy: changing it does not change what the instance
+        published.
+
+        The watch stops when the runtime shuts down, or once the iterator is
+        deleted and no ``anext`` call on it is pending::
+
+            async for configs in client.watch_runtime_configs():
+                for instance_id, config in configs.items():
+                    address = config.get_engine_specific("side_channel")
         """
         ...
 
@@ -1095,7 +1130,11 @@ class ModelRuntimeConfig:
         ...
 
     def get_engine_specific(self, key: str) -> Any | None:
-        """Get an engine-specific runtime configuration value"""
+        """
+        Get an engine-specific runtime configuration value: the JSON value
+        stored under ``key`` as a Python object (str, int, float, bool, list,
+        dict or None), or None when the key is not set.
+        """
         ...
 
     def set_structural_tag(self, structural_tag: dict[str, Any] | None) -> None:
@@ -1374,6 +1413,8 @@ class KvEventPublisher:
         video_token_id: Optional[int] = None,
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
+        recurrent_groups: Optional[List[int]] = None,
+        mm_request_cache_scope: bool = False,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1402,6 +1443,14 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            recurrent_groups: KV cache group indexes of the model's recurrent state.
+                When set, the publisher joins the events of these groups into one
+                tagged event per complete checkpoint. When None, events of recurrent
+                groups are filtered.
+            mm_request_cache_scope: Translate SGLang routing-label spans so
+                every block of the source gets a Dynamo canonical ID.
+                A ZMQ source rejects this option together with recurrent groups
+                because recurrent checkpoints require native block IDs.
         """
 
     def publish_stored(
@@ -2326,6 +2375,7 @@ async def register_model(
     max_gpu_lora_count: Optional[int] = None,
     model_aliases: Optional[List[str]] = None,
     skip_model_assets: bool = False,
+    indexer_identity: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> None:
     """
     Attach the model at path to the given endpoint, and advertise it as model_type.
@@ -2345,6 +2395,15 @@ async def register_model(
     or tokenizer files. Audio models retain their metadata by default; external
     audio adapters must explicitly opt in. Audio aliases are preserved in both paths,
     and so are the aliases of an Actions model.
+
+    `indexer_identity` optionally supplies `semantics` and/or `routing_scope`
+    dictionaries of non-empty strings. Each present dictionary replaces that
+    identity dimension's derived defaults; absent dimensions keep their defaults.
+    In particular, custom semantics must retain a model identity, and custom
+    routing scope must retain any required deployment isolation. KV block size
+    and query-hash format always remain part of cache semantics. Invalid maps
+    raise ValueError before registration. The default None preserves existing
+    cohort and indexer identities.
 
     Model serving readiness:
         `worker_type` and `needs` describe the worker's processing stage and
@@ -2840,6 +2899,45 @@ def run_mocker_synthetic_trace_replay(
     """
     ...
 
+def run_mocker_offline_replay(
+    traffic: Mapping[str, Any],
+    *,
+    extra_engine_args: Optional[Mapping[str, Any]] = None,
+    prefill_engine_args: Optional[Mapping[str, Any]] = None,
+    decode_engine_args: Optional[Mapping[str, Any]] = None,
+    router_config: Optional[KvRouterConfig] = None,
+    ais_perf_config: Optional[AisPerfConfig] = None,
+    num_workers: int = 1,
+    num_prefill_workers: int = 1,
+    num_decode_workers: int = 1,
+    router_mode: Literal["round_robin", "kv_router"] = "round_robin",
+    report_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    model_name: Optional[str] = None,
+    sla_ttft_ms: Optional[float] = None,
+    sla_itl_ms: Optional[float] = None,
+    sla_e2e_ms: Optional[float] = None,
+    capture_per_request: bool = False,
+    capture_planner_details: bool = True,
+    scaling_policy: Optional[Any] = None,
+    capture_telemetry: bool = False,
+    telemetry_sample_interval_ms: float = 1_000.0,
+    telemetry_callback: Optional[ReplayTelemetryCallback] = None,
+    telemetry_jsonl_path: Optional[str | os.PathLike[str]] = None,
+    kv_event_lag_ms: Optional[float] = None,
+    deterministic: bool = False,
+    conversation_affinity: Optional[Dict[str, Any]] = None,
+) -> _OfflineReplayResult:
+    """Replay offline the workload AISim's traffic builder makes from ``traffic``.
+
+    ``traffic`` is the payload AISim's engine stack sends to that builder
+    (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
+    same requests. The traffic carries its cap on the requests in flight and
+    its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
+    workers' KV capacity. The other arguments work as in
+    ``run_mocker_trace_replay``.
+    """
+    ...
+
 class PoolRelay:
     def __init__(
         self,
@@ -3272,11 +3370,13 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
-            direct_backend: Engine family the frontend dials directly ("sglang"); set
-                only in --direct mode, where the dynamic engine serves the external
-                engines listed in engine_urls instead of discovered workers
-            engine_urls: Engine gRPC endpoints in --direct mode; each engine
-                reports its own role
+            direct_backend: Engine type the frontend dials directly: a linked engine
+                plugin, such as "sglang", or "policy-scheduler"; set only in --direct
+                mode, where the dynamic engine serves the external engines listed in
+                engine_urls instead of discovered workers. An unknown type, or one
+                that does not support direct mode, raises ValueError
+            engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
+                where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor
         """
