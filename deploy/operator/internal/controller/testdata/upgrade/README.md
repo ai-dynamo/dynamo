@@ -126,6 +126,18 @@ with `"2000-01-01T00:00:00Z"`. It omits `metadata.managedFields`. These are conc
 values, not golden directives. Generation, generation annotations, origins,
 hashes, workload templates and status remain unchanged by recording.
 
+At publication, an existing non-headless Service keeps its previous concrete
+`spec.clusterIP` and `spec.clusterIPs` when its identity and entire remaining
+spec are unchanged. This removes allocation noise from recapture; replay already
+reallocates those addresses. New Services, headless Services and changed specs
+retain the captured values. Export provenance records the pinned predecessor,
+raw and published input digests, and the number of preserved Services. Raw release
+observations remain unchanged; no golden field is ignored by this policy.
+
+`hack/normalize_upgrade_service_ips.py --baseline-ref <pinned-ref> --check`
+reports address-only export changes; `--apply` publishes them with updated
+locks. `--audit-dir` can retain the original exports outside the fixture tree.
+
 Snapshot restoration identifies owners by namespace, API version, kind and name,
 then replaces their placeholder UIDs with the referenced objects' actual API
 UIDs. Missing owners and duplicate object identities are rejected. Several
@@ -155,6 +167,70 @@ code may differ from the release. Formal capture verifies the local tag against
 the published, non-draft, non-prerelease GitHub release and rejects tracked or
 untracked production changes. `gh` access is required for capture, not ordinary
 checks. The selected module runs with `GOWORK=off`.
+
+## v1.7.0 capture
+
+The active history was reconciled by published `v1.7.0`, revision
+`1a96a04cc606e5f36c5a473f5127cf9b860679c2`. The released operator advanced all
+16 existing historical inputs and admitted the complete 27-scenario required
+matrix in its final historical namespaces. The resulting 43 inputs and both
+compatibility scenarios record that release in their provenance locks.
+
+The golden writer quotes numeric-looking hash strings, including leading-zero
+decimal values, to preserve their Kubernetes string type in Go's YAML parser.
+The recorded API inputs and their provenance hashes remain frozen.
+
+Operator 1.8 consumes this released 1.7 baseline. Historical origins, their
+absence where applicable, and runtime images remain unchanged. Current `latest`
+goldens use origin 1.8 and its environment ordering; their Grove spec-hash
+bindings use the same origin-gated list-order policy as production.
+
+Formal capture runs the existing history, current CREATE cases, promoted CREATE
+cases, and independent safety checks sequentially. Its overall timeout is
+40 minutes; per-scenario convergence deadlines are unchanged. The capture used
+the release's own harness with only that total timeout increased. Reproduce it
+in a dedicated `v1.7.0` checkout using the same timeout and
+`clustertest-upgrade-fixtures-regen UPGRADE_RELEASE_TAG=v1.7.0`.
+
+## Pre-1.6 multinode history
+
+Two additional `history/1.5.0/sglang/aggregated/multi/{grove,component}` cases
+cover the disabled side of `MultinodeTopologyAliases`. Each DGD was created
+by the published 1.5.0 operator, then reconciled on the same API server by
+published 1.6.0 and 1.7.0. Their origin stays 1.5.0 and runtime images stay
+1.5.0. The active history now contains 45 inputs. The 16 historical and two
+compatibility inputs already present before the 1.7 capture are byte-identical
+to their predecessor after the address-export policy above.
+
+The Grove graph contains distinct frontend, worker-leader and worker templates.
+The Component graph contains a frontend Deployment and both templates of a
+two-node LeaderWorkerSet. Neither graph contains `DYNAMO_LEADER_ADDRESS` or
+`DYNAMO_RANK`. Takeover preserves workload UIDs, generations, specs and worker
+hashes. Full strict goldens and the independent replay safety checks enforce
+those expectations on the current operator.
+
+Each directory includes authored `create.yaml` and `provenance.json` with the
+three released revisions, observation hashes, harness hashes and capture mode.
+The recorded Grove case uses isolated envtest; Component uses an exclusive
+disposable Kind cluster. Reproduce the staging captures from `deploy/operator`:
+
+```bash
+KUBEBUILDER_ASSETS=/absolute/path/to/envtest/bin \
+  python3 hack/capture_multinode_history.py grove --output /new/grove-capture
+make clustertest-upgrade-multinode-capture \
+  UPGRADE_CAPTURE_PROGRAM=component UPGRADE_CAPTURE_OUTPUT=/new/lws-capture
+```
+
+The LWS harness invokes each released DCD reconciler for every child before
+observing the graph. It installs dependency CRDs pinned by that release and
+uses the corresponding upstream LWS admission defaulter. It does not adapt
+the released operator's lowering or rewrite any captured origin or hash.
+The LWS capture blocks runtime workloads with the replay's ResourceQuota and
+waits for the real Deployment controller's quota condition. Its status is
+recorded concretely, matching the replay environment without relaxing goldens.
+Kind transport is explicit and independent of child stages reusing an envtest
+API server. Before installing release CRDs, the Kind path validates the named
+context against the owned node and uses a private, minimized kubeconfig.
 
 ## Scoped v1.6.0 capture
 
@@ -259,6 +335,43 @@ main preserves those existing templates through the runtime-and-origin gate in
 #17182: only newly created workloads with operator origin 1.7 or later and a
 supported frontend runtime receive the generated default. Historical origins
 remain concrete and unchanged during replay.
+
+The released 1.6 operator also field-merged an authored `frontendSidecar` probe
+with its frontend defaults, where main replaces it as a complete value. The
+`compatibility/frontend-sidecar-probes` snapshot holds such a workload as 1.6.0
+rendered it. Its replay fails unless the `FrontendSidecarProbeReplacement` origin
+gate keeps the merge for 1.6-origin workloads. `latest/frontend-sidecar-probes`
+is the same authored workload created by the development operator; its golden
+shows the complete-value replacement that origin 1.7 workloads receive.
+
+Feature-specific shapes like this one live under `compatibility/` with their own
+provenance; the canonical matrix under `history/` covers topologies. Each
+compatibility scenario is declared in `hack/capture_compatibility.py`, which runs
+the pinned released operators on the authored DGD and records the result, and is
+replayed by `TestClusterOperatorUpgrade/<scenario>` through the shared takeover,
+the safety assertion, the complete owned resource golden in its `output.yaml`,
+and any scenario-specific checks registered in
+`upgrade_compatibility_clustertest_test.go`. The golden holds literal origin and
+worker hash values, since a compatibility snapshot asserts fixed historical
+values rather than development bindings. To add a scenario, add its entry to
+the capture script, run the capture, commit the directory, and add its input
+digest to `compatibility.lock.json`. Then seed the golden before the first
+replay, because the fixture preflight rejects a missing `output.yaml` and the
+matcher fails before the replay exports a capture:
+
+```bash
+cd deploy/operator && python3 -c '
+import sys, yaml; sys.path.insert(0, "hack")
+import generate_upgrade_fixtures as g
+d = g.FIXTURES / "compatibility/<scenario>"
+g.write_golden(d / "output.yaml", list(yaml.safe_load_all((d / "input.yaml").read_text())))'
+```
+
+The seed is the released graph with server-owned fields as `$ignore`. Replay
+the scenario; if the development operator changes anything else, the matcher
+writes `output.yaml.new`, and that diff is the semantic review. Accept it only
+after the independent safety assertion has passed. Release regeneration
+rewrites the compatibility goldens together with the history goldens.
 
 Main already reports operator 1.7.0. The complete released-1.6 history replaces the
 one-time 1.7-on-1.5 history exception from #17153; subsequent minor transitions
