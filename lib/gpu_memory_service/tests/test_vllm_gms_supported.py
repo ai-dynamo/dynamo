@@ -13,13 +13,16 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from _deps import HAS_GMS
+from _deps import HAS_GMS, HAS_TORCH
 
 if not HAS_GMS:
     pytest.skip(
         "gpu_memory_service package is not available in this test image",
         allow_module_level=True,
     )
+
+if not HAS_TORCH:
+    pytest.skip("torch is required", allow_module_level=True)
 
 from gpu_memory_service.integrations.vllm.model_loader import check_gms_supported
 
