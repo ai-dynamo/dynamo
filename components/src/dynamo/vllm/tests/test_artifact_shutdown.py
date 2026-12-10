@@ -69,7 +69,10 @@ def _patch_worker_startup(vllm_main, monkeypatch, tmp_path, *, factory_create):
         response_plane=None,
     )
     lifecycle = SimpleNamespace(close=AsyncMock())
-    factory = SimpleNamespace(create=AsyncMock(side_effect=factory_create))
+    factory = SimpleNamespace(
+        create=AsyncMock(side_effect=factory_create),
+        drain_in_flight_requests=AsyncMock(),
+    )
     signal_handlers = Mock()
 
     monkeypatch.setattr(

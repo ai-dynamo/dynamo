@@ -1943,6 +1943,7 @@ class WorkerFactory:
                 factory,
                 fpm_worker_id=fpm_worker_id,
             )
+        self.engine_clients.append(engine_client)
         await configure_kv_event_block_size(engine_client, vllm_config)
         _, dp_size = get_dp_range_for_worker(vllm_config)
         num_gpu_blocks = per_rank_kv_blocks(
@@ -2197,6 +2198,7 @@ class WorkerFactory:
                 stat_logger_factory,
                 fpm_worker_id=fpm_worker_id,
             )
+        self.engine_clients.append(engine_client)
         _, dp_size = get_dp_range_for_worker(vllm_config)
         stat_logger_factory.set_num_gpu_blocks_all(
             per_rank_kv_blocks(vllm_config.cache_config.num_gpu_blocks, dp_size) or 0
@@ -2319,6 +2321,7 @@ class WorkerFactory:
             engine_cleanup_resource,
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
+        self.engine_clients.append(engine_client)
         configure_vllm_media_connector(vllm_config.model_config)
 
         handler = EmbeddingWorkerHandler(
@@ -2407,6 +2410,7 @@ class WorkerFactory:
             _prometheus_temp_dir,
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
+        self.engine_clients.append(engine_client)
 
         handler = ClassifyWorkerHandler(
             runtime=runtime,

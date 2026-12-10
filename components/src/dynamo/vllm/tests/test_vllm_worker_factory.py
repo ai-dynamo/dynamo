@@ -1100,6 +1100,7 @@ async def test_classify_worker_registers_classify_and_pooling(
     assert registered_model_type.supports_classify()
     assert registered_model_type.supports_pooling()
     assert not registered_model_type.supports_embedding()
+    assert factory.engine_clients == [engine_client]
     assert register_args[2:] == (
         endpoint,
         config,
@@ -5211,6 +5212,7 @@ async def test_transcription_worker_reuses_snapshot_engine(
     setup_vllm_engine.assert_not_called()
     stat_logger_factory.bind_endpoint.assert_called_once_with(endpoint)
     sync_fpm_worker_id.assert_awaited_once_with(engine_client, vllm_config, "worker-1")
+    assert factory.engine_clients == [engine_client]
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     assert register_vllm_model.await_args.args[4] is engine_client
     assert register_vllm_model.await_args.args[5] is vllm_config
@@ -5274,7 +5276,6 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
 
 
 def test_drain_waits_until_every_engine_is_idle():
-    """A stopping worker drains every engine it set up before shutdown goes on."""
     factory = WorkerFactory(Mock(), Mock(), Mock(), Mock(), Mock())
     busy = Mock(get_num_unfinished_requests=Mock(side_effect=[2, 0, 0]))
     idle_later = Mock(get_num_unfinished_requests=Mock(side_effect=[1, 0]))

@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import signal
 from typing import Any, Callable, Coroutine, Iterable, Optional
@@ -27,6 +28,8 @@ def _seconds_from_env(name: str, default: float) -> float:
     try:
         parsed = float(value)
     except ValueError:
+        parsed = math.nan
+    if not math.isfinite(parsed):
         logger.warning("Invalid %s=%r; using default %s", name, value, default)
         return default
     if parsed < 0:
