@@ -329,7 +329,12 @@ impl DisaggFixture {
             .endpoint("generate");
         let prefill_client = prefill_ep.client().await.unwrap();
         prefill_ep.register_endpoint_instance().await.unwrap();
-        let prefill_worker_id = prefill_client.wait_for_instances().await.unwrap()[0].id();
+        let prefill_worker_id =
+            tokio::time::timeout(Duration::from_secs(5), prefill_client.wait_for_instances())
+                .await
+                .expect("timed out waiting for the prefill instance")
+                .unwrap()[0]
+                .id();
         let (prefill_workers_tx, prefill_workers) = watch::channel(HashMap::from([(
             prefill_worker_id,
             ModelRuntimeConfig::default(),
