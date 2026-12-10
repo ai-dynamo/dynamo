@@ -715,3 +715,71 @@ def test_both_kv_router_plan_shapes_expand_knob_domains_identically() -> None:
     )
     assert flat.fragment.log_float_ranges_by_branch["agg"] == []
     assert conditional.log_float_ranges == []
+
+
+@_old_router_section
+@pytest.mark.parametrize(
+    ("speculation", "expected"),
+    [
+        pytest.param(
+            {
+                "kind": "ngram",
+                "num_speculative_tokens": 2,
+                "acceptance_rates": [0.8, 0.5],
+                "seed": 42,
+            },
+            {"kind": "ngram", "params": {"num_speculative_tokens": 2}},
+            id="ngram",
+        ),
+        pytest.param(
+            {
+                "kind": "mtp",
+                "params": {"depth": 3},
+                "expected_accepted_tokens": 2.0,
+                "seed": 42,
+            },
+            {"kind": "mtp", "params": {"depth": 3}},
+            id="mtp",
+        ),
+        pytest.param(
+            {
+                "kind": "draft_model",
+                "params": {"depth": 2},
+                "draft_model_path": "/models/draft",
+                "draft_config": {"hidden_size": 512},
+                "expected_accepted_tokens": 1.5,
+                "seed": 42,
+            },
+            {
+                "kind": "draft_model",
+                "params": {"depth": 2},
+                "draft_model_path": "/models/draft",
+                "draft_config": {"hidden_size": 512},
+            },
+            id="draft_model",
+        ),
+    ],
+)
+def test_public_router_ais_load_model_preserves_canonical_speculation(
+    speculation: dict[str, object], expected: dict[str, object]
+) -> None:
+    replay_spec = create_provider().compile_prediction(
+        {"policy": "kv_router", "prefill_load_model": {"type": "ais"}},
+        PredictionAdapterContext(
+            engine={
+                "mode": "aggregated",
+                "model": "example/model",
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.11.0",
+                "speculation": speculation,
+                "workers": {"aggregated": {}},
+            },
+            traffic={},
+            evaluation={},
+        ),
+    )
+
+    assert replay_spec.runtime_hooks[0].config["ais_perf_config"]["speculation"] == (
+        expected
+    )

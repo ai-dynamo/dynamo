@@ -112,6 +112,46 @@ def _pad_nextn_accept_rates(
     return rates
 
 
+_U32_MAX = 2**32 - 1
+
+
+def _u32(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _U32_MAX else None
+
+
+def resolve_speculative_nextn(speculation, nextn: int = 0) -> int:
+    """Draft tokens a decode step verifies, resolved like `resolve_nextn` in Rust.
+
+    Without a speculation kind, `nextn` applies. `ngram` reads a nonnegative
+    `num_speculative_tokens`, `mtp` a positive `depth`, and other kinds the
+    AISimulate replay depth. A missing or invalid depth is an error.
+    """
+    if not isinstance(speculation, dict) or not speculation.get("kind"):
+        return nextn
+    kind = speculation["kind"]
+    params = speculation.get("params") or {}
+    if not isinstance(params, dict):
+        raise ValueError("speculation params must be a mapping")
+    if kind == "none":
+        return 0
+    if kind == "ngram":
+        depth = _u32(params.get("num_speculative_tokens"))
+        if depth is None:
+            raise ValueError("ngram num_speculative_tokens must be a nonnegative u32")
+        return depth
+    if kind == "mtp":
+        depth = _u32(params.get("depth"))
+        if not depth:
+            raise ValueError("mtp depth must be a positive u32")
+        return depth
+    # aisim_core is optional: import it only for kinds that need its replay depth.
+    from aisim_core.sdk.speculation.base import SpeculationConfig
+
+    return int(SpeculationConfig(**speculation).replay_depth())
+
+
 class AisSession:
     """One canonical AISimulate estimator with static latency query adapters.
 
@@ -131,12 +171,9 @@ class AisSession:
             raise ValueError(
                 "config.worker_type conflicts with the requested worker role"
             )
-        self._nextn = int(payload.get("nextn", 0))
-        speculation = payload.get("speculation") or {}
-        if speculation.get("kind") == "ngram":
-            self._nextn = int(
-                speculation.get("params", {}).get("num_speculative_tokens", 0)
-            )
+        self._nextn = resolve_speculative_nextn(
+            payload.get("speculation"), int(payload.get("nextn", 0))
+        )
         self._estimator = RustForwardPassPerfModel.best_available(payload)
         diagnostics = self._estimator.diagnostics()
         provenance = diagnostics.get("provenance") or {}

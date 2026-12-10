@@ -17,6 +17,7 @@ try:
     from dynamo.mocker.config import normalize_mocker_config
 except ImportError:
     pytest.skip("dynamo mocker bindings not available", allow_module_level=True)
+from dynamo.common.ais_perf_model import timing_model
 from dynamo.profiler.utils import replay_optimize
 from dynamo.profiler.utils.replay_optimize import (
     DenseAggReplayState,
@@ -462,6 +463,48 @@ def test_example_engine_args_build_candidates(worker_type) -> None:
     assert config["engine"]["worker_type"] == worker_type
     assert config["engine"]["block_size"] == 512
     assert config["engine"]["enable_prefix_caching"] is True
+
+
+@pytest.mark.parametrize("worker_type", ["aggregated", "prefill", "decode"])
+def test_candidate_engine_args_preserve_canonical_mtp_host_offload(worker_type) -> None:
+    speculation = {"kind": "mtp", "params": {"depth": 3}}
+    base_args = _base_agg_args()
+    base_args["engine"].update(
+        kv_cache_bytes_per_token=4096,
+        native_host_offload={"num_host_blocks": 64},
+        aic_nextn_accept_rates="0.8,0.6,0.4",
+        timing_model=timing_model(
+            {
+                "model": _AIS_MODEL,
+                "system": _AIS_SYSTEM,
+                "backend": "vllm",
+                "worker_type": "aggregated",
+                "tp": 1,
+                "speculation": speculation,
+            }
+        ),
+    )
+    original = json.dumps(base_args, sort_keys=True)
+
+    config = replay_optimize._build_candidate_engine_args(
+        base_args=base_args,
+        tp_size=2,
+        worker_type=worker_type,
+        backend="vllm",
+        system=_AIS_SYSTEM,
+        model=_AIS_MODEL,
+    )
+
+    engine = config["engine"]
+    timing = engine["timing_model"]
+    assert timing["provider"] == "aic"
+    assert timing["config"]["speculation"] == speculation
+    assert timing["config"]["worker_type"] == engine["worker_type"] == worker_type
+    assert timing["config"]["tp"] == config["tensor_parallel_size"] == 2
+    assert engine["native_host_offload"]["num_host_blocks"] == 64
+    assert engine["aic_nextn"] == 3
+    assert engine["aic_nextn_accept_rates"] == "0.8,0.6,0.4"
+    assert json.dumps(base_args, sort_keys=True) == original
 
 
 def test_candidate_engine_args_do_not_synthesize_base_only_fields(monkeypatch) -> None:

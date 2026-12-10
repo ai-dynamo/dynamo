@@ -192,3 +192,23 @@ def test_ngram_worker_depth_preserves_native_speculation_identity() -> None:
     capabilities.speculative_nextn = 3
     with pytest.raises(ValueError, match="speculation depth conflicts"):
         model.update_capabilities(capabilities)
+
+
+def test_mtp_worker_depth_reads_canonical_speculation_depth() -> None:
+    config = _config()
+    config.ais_perf_model.roles["decode"]["speculation"] = {
+        "kind": "mtp",
+        "params": {"depth": 3},
+    }
+    capabilities = _capabilities()
+    capabilities.speculative_nextn = 3
+    model = PlannerEnginePerfModel(
+        worker_type="decode", config=config, capabilities=capabilities
+    )
+    assert model.has_sufficient_data()
+    identity = model._engine_diagnostics()["provenance"]["config"]
+    assert identity["speculation"]["params"]["depth"] == 3
+
+    capabilities.speculative_nextn = 2
+    with pytest.raises(ValueError, match="speculation depth conflicts"):
+        model.update_capabilities(capabilities)

@@ -15,6 +15,7 @@ from dynamo.common.ais_perf_model import (
     engine_args_as_written,
     engine_perf_config,
     set_timing_model,
+    timing_model,
 )
 from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
 from dynamo.common.utils.topology import apply_topology_config
@@ -197,11 +198,7 @@ def build_mocker_engine_args(args: argparse.Namespace) -> dict:
     if canonical is not None:
         if profile is not None:
             raise ValueError("choose one timing provider: AIS or planner_profile_data")
-        rank["timing_model"] = {
-            "type": "external",
-            "provider": "ais",
-            "config": canonical,
-        }
+        rank["timing_model"] = timing_model(canonical)
     elif profile is not None:
         rank["timing_model"] = {
             "type": "external",
@@ -250,7 +247,7 @@ def load_mocker_engine_args(args: argparse.Namespace) -> dict:
                 "perf_model_name": _ais_perf_model_source(args),
             }
             written = engine_args_as_written(text, **names)
-            worker_type = normalize_mocker_config(written)["engine"]["worker_type"]
+            worker_type = written.get("engine", {}).get("worker_type", "aggregated")
             entry = engine_perf_config(value, worker_type)
             config = _normalize_with_ais_perf_model(
                 set_timing_model(written, entry, **names)

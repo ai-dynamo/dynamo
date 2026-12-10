@@ -216,7 +216,7 @@ def test_engine_keyword_creates_aggregated_engine_args(replay):
     # The engine gets the config as resolved, without the defaults that its
     # normalized form adds.
     assert AGGREGATED_ENTRY != normalized(AGGREGATED_ENTRY)
-    timing = {"type": "external", "provider": "ais", "config": AGGREGATED_ENTRY}
+    timing = {"type": "external", "provider": "aic", "config": AGGREGATED_ENTRY}
     expected = {"engine": {"timing_model": timing}}
 
     from_keyword = replay(ais_perf_model=IDENTITY)
@@ -529,4 +529,26 @@ def test_router_and_engine_keywords_run_native_kv_router_replay():
     )
 
     assert isinstance(report, ReplayReport)
+    assert report.summary["completed_requests"] == 4
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(30)
+def test_engine_keyword_runs_canonical_mtp_with_host_offload():
+    config = {
+        **_KNOWN_MODEL_CONFIG,
+        "speculation": {"kind": "mtp", "params": {"depth": 3}},
+    }
+    report = _native_synthetic_replay(
+        ais_perf_model=config,
+        extra_engine_args={
+            "engine": {
+                "num_gpu_blocks": 128,
+                "aic_nextn_accept_rates": "0.8,0.6,0.4",
+                "kv_cache_bytes_per_token": 4096,
+                "native_host_offload": {"num_host_blocks": 64},
+            }
+        },
+    )
+
     assert report.summary["completed_requests"] == 4

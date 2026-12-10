@@ -262,7 +262,8 @@ def timing_model(config: Mapping[str, Any]) -> dict[str, Any]:
     """Return the ``engine.timing_model`` value for AIS with a copy of ``config``."""
     return {
         "type": "external",
-        "provider": "ais",
+        # AISimulate uses this engine wire identity for canonical MTP validation.
+        "provider": "aic",
         "config": copy.deepcopy(dict(config)),
     }
 
