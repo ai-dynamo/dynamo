@@ -666,34 +666,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bidirectional_generate_rejects_unsupported_load_aware_modes() {
+    async fn bidirectional_generate_rejects_device_aware_weighted() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
         let ns = drt.namespace("test_bidi_load_aware".to_string()).unwrap();
         let component = ns.component("test_component".to_string()).unwrap();
-
-        for mode in [RouterMode::DeviceAwareWeighted] {
-            let endpoint = component.endpoint("test_endpoint".to_string());
-            let client = endpoint.client().await.unwrap();
-            let router = PushRouter::<u64, TestResponse>::for_test(client, mode)
+        let endpoint = component.endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client, RouterMode::DeviceAwareWeighted)
                 .await
                 .unwrap();
 
-            let input: ManyIn<u64> =
-                Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
-            let result = router.generate(input).await;
-            assert!(
-                result.is_err(),
-                "bidirectional generate must reject {mode:?} (not yet supported)"
-            );
-            let err_msg = format!("{:?}", result.unwrap_err());
-            assert!(
-                err_msg.contains("not yet supported for bidirectional dispatch"),
-                "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
-            );
-        }
+        let input: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        let result = router.generate(input).await;
+        assert!(
+            result.is_err(),
+            "bidirectional generate must reject DeviceAwareWeighted (not yet supported)"
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("not yet supported for bidirectional dispatch"),
+            "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
+        );
 
         rt.shutdown();
     }
