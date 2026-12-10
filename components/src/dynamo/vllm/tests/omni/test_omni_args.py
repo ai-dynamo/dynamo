@@ -8,30 +8,40 @@ import contextlib
 import dataclasses
 import logging
 import sys
+import warnings
 from types import SimpleNamespace
 
 import pytest
 
-try:
-    import vllm.platforms as vllm_platforms
-    from vllm.engine.arg_utils import _compute_kwargs
-    from vllm.platforms.interface import UnspecifiedPlatform
+from dynamo.common.configuration.groups.runtime_args import DynamoRuntimeArgGroup
 
-    from dynamo.vllm import main as vllm_main
-    from dynamo.vllm.omni.args import (
-        FlexibleArgumentParser,
-        OmniArgGroup,
-        OmniConfig,
-        OmniDiffusionKwargs,
-        OmniEngineArgs,
-        OmniParallelKwargs,
-        parse_omni_args,
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore", message="'audioop' is deprecated", category=DeprecationWarning
     )
-except ImportError:
-    pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
+    try:
+        import vllm.platforms as vllm_platforms
+        from vllm.engine.arg_utils import _compute_kwargs
+        from vllm.platforms.interface import UnspecifiedPlatform
+        from vllm_omni.config.config_factory import StageConfigFactory
+
+        from dynamo.vllm import main as vllm_main
+        from dynamo.vllm.omni.args import (
+            FlexibleArgumentParser,
+            OmniArgGroup,
+            OmniConfig,
+            OmniDiffusionKwargs,
+            OmniEngineArgs,
+            OmniParallelKwargs,
+            parse_omni_args,
+        )
+        from dynamo.vllm.omni.utils import resolve_realtime_deploy_config
+    except ImportError:
+        pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
 pytestmark = [
     pytest.mark.unit,
+    pytest.mark.filterwarnings("ignore:'audioop' is deprecated:DeprecationWarning"),
     pytest.mark.vllm,
     pytest.mark.multimodal,
     pytest.mark.gpu_0,
@@ -106,6 +116,48 @@ def _make_omni_config(**overrides) -> OmniConfig:
 def test_omni_config_valid_defaults():
     config = _make_omni_config()
     config.validate()
+
+
+@pytest.mark.parametrize(
+    ("env_value", "cli_args", "expected"),
+    [
+        (None, [], 6),
+        ("0", [], 0),
+        ("9", [], 9),
+        (None, ["--image-png-compression-level", "0"], 0),
+        (None, ["--image-png-compression-level", "9"], 9),
+        ("9", ["--image-png-compression-level", "0"], 0),
+    ],
+)
+def test_image_png_compression_config(monkeypatch, env_value, cli_args, expected):
+    monkeypatch.delenv("DYN_OMNI_IMAGE_PNG_COMPRESSION_LEVEL", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("DYN_OMNI_IMAGE_PNG_COMPRESSION_LEVEL", env_value)
+    parser = argparse.ArgumentParser()
+    DynamoRuntimeArgGroup().add_arguments(parser)
+    OmniArgGroup().add_arguments(parser)
+
+    config = OmniConfig.from_cli_args(parser.parse_args(cli_args))
+    config.validate()
+
+    assert config.image_png_compression_level == expected
+
+
+@pytest.mark.parametrize("source", ["cli", "environment"])
+@pytest.mark.parametrize("level", ["-1", "10", "1.5"])
+def test_invalid_image_png_compression_rejected(monkeypatch, source, level):
+    monkeypatch.delenv("DYN_OMNI_IMAGE_PNG_COMPRESSION_LEVEL", raising=False)
+    argv = ["--image-png-compression-level", level]
+    if source == "environment":
+        monkeypatch.setenv("DYN_OMNI_IMAGE_PNG_COMPRESSION_LEVEL", level)
+        argv = []
+
+    with pytest.raises((ValueError, SystemExit)):
+        parser = argparse.ArgumentParser()
+        DynamoRuntimeArgGroup().add_arguments(parser)
+        OmniArgGroup().add_arguments(parser)
+        config = OmniConfig.from_cli_args(parser.parse_args(argv))
+        config.validate()
 
 
 def test_startup_lora_paths_parse_as_diffusion_options():
@@ -205,6 +257,69 @@ def test_diffusion_bool_environment_option_is_parsed(monkeypatch):
     assert args.vae_use_tiling is False
 
 
+@pytest.mark.parametrize(
+    ("env_value", "options", "expected"),
+    [
+        (None, [], None),
+        (None, ["--no-guardrails"], {"guardrails": False}),
+        ("true", [], {"guardrails": False}),
+        ("false", [], None),
+        ("false", ["--no-guardrails"], {"guardrails": False}),
+    ],
+)
+def test_guardrail_option_builds_native_model_config(
+    monkeypatch, tmp_path, env_value, options, expected
+):
+    monkeypatch.delenv("DYN_OMNI_NO_GUARDRAILS", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("DYN_OMNI_NO_GUARDRAILS", env_value)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dynamo.vllm.omni", "--model", str(tmp_path), *options],
+    )
+
+    config = parse_omni_args()
+
+    assert config.diffusion.model_config == expected
+
+
+def test_invalid_guardrail_environment_value_rejected(monkeypatch):
+    monkeypatch.setenv("DYN_OMNI_NO_GUARDRAILS", "maybe")
+
+    with pytest.raises(argparse.ArgumentTypeError, match="expected one of"):
+        OmniArgGroup().add_arguments(argparse.ArgumentParser())
+
+
+def test_guardrail_option_preserves_other_model_settings(monkeypatch):
+    monkeypatch.delenv("DYN_OMNI_NO_GUARDRAILS", raising=False)
+    parser = argparse.ArgumentParser()
+    OmniArgGroup().add_arguments(parser)
+    args = parser.parse_args(["--no-guardrails"])
+    original = {"guardrails": True, "offload_guardrail_models": True}
+    args.model_config = original
+
+    config = OmniConfig.from_cli_args(args)
+
+    assert config.diffusion.model_config == {
+        "guardrails": False,
+        "offload_guardrail_models": True,
+    }
+    assert original == {"guardrails": True, "offload_guardrail_models": True}
+
+
+@pytest.mark.parametrize("mode", ["stage_id", "omni_router", "realtime"])
+def test_guardrail_option_rejected_for_other_worker_modes(tmp_path, mode):
+    config = _make_omni_config(
+        no_guardrails=True,
+        stage_configs_path=str(tmp_path / "stages.yaml"),
+        **{mode: 0 if mode == "stage_id" else True},
+    )
+
+    with pytest.raises(ValueError, match="only supported by aggregated Omni workers"):
+        config.validate()
+
+
 @pytest.mark.parametrize("fps", [0, -1, -100])
 def test_omni_config_invalid_video_fps(fps):
     config = _make_omni_config(default_video_fps=fps)
@@ -285,6 +400,145 @@ def test_omni_router_with_stage_configs_path_valid(tmp_path):
         omni_router=True, stage_configs_path=str(tmp_path / "stages.yaml")
     )
     config.validate()
+
+
+# --- realtime deploy profile selection ---
+
+
+@pytest.mark.parametrize(
+    ("endpoint_env", "legacy_env", "options", "expected_types"),
+    [
+        (None, None, [], "chat,completions"),
+        (None, None, ["--endpoint-types", "realtime"], "none"),
+        ("realtime", None, [], "none"),
+        (None, None, ["--endpoint-types", " Realtime "], "none"),
+        (None, None, ["--realtime"], "none"),
+        (None, "true", [], "none"),
+        (None, "false", [], "chat,completions"),
+        (None, "true", ["--no-realtime"], "chat,completions"),
+        ("realtime", None, ["--endpoint-types", "chat"], "chat"),
+        (None, "true", ["--endpoint-types", "chat"], "chat"),
+        ("chat", "true", [], "chat"),
+        ("chat", None, ["--realtime"], "none"),
+        ("realtime", None, ["--no-realtime"], "chat,completions"),
+        (None, None, ["--realtime", "--endpoint-types", "chat"], "chat"),
+    ],
+)
+def test_realtime_endpoint_selector(
+    monkeypatch, tmp_path, endpoint_env, legacy_env, options, expected_types
+):
+    monkeypatch.delenv("DYN_ENDPOINT_TYPES", raising=False)
+    monkeypatch.delenv("DYN_OMNI_REALTIME", raising=False)
+    if endpoint_env is not None:
+        monkeypatch.setenv("DYN_ENDPOINT_TYPES", endpoint_env)
+    if legacy_env is not None:
+        monkeypatch.setenv("DYN_OMNI_REALTIME", legacy_env)
+    monkeypatch.setattr(
+        sys, "argv", ["dynamo.vllm.omni", "--model", str(tmp_path), *options]
+    )
+    legacy_used = legacy_env is not None or any(
+        option in {"--realtime", "--no-realtime"} for option in options
+    )
+    warning = (
+        pytest.warns(FutureWarning, match="deprecated.*--endpoint-types realtime")
+        if legacy_used
+        else contextlib.nullcontext()
+    )
+
+    with warning:
+        config = parse_omni_args()
+
+    assert config.realtime is (expected_types == "none")
+    assert config.endpoint_types == expected_types
+
+
+@pytest.mark.parametrize("source", ["cli", "environment"])
+@pytest.mark.parametrize(
+    "endpoint_types", ["chat,realtime", "realtime,completions", "none,realtime"]
+)
+def test_realtime_rejects_mixed_endpoint_types(
+    monkeypatch, tmp_path, source, endpoint_types
+):
+    monkeypatch.delenv("DYN_ENDPOINT_TYPES", raising=False)
+    monkeypatch.delenv("DYN_OMNI_REALTIME", raising=False)
+    options = ["--endpoint-types", endpoint_types]
+    if source == "environment":
+        monkeypatch.setenv("DYN_ENDPOINT_TYPES", endpoint_types)
+        options = []
+    monkeypatch.setattr(
+        sys, "argv", ["dynamo.vllm.omni", "--model", str(tmp_path), *options]
+    )
+
+    with pytest.raises(
+        ValueError, match="cannot combine realtime.*alone.*separate worker"
+    ):
+        parse_omni_args()
+
+
+@pytest.fixture
+def qwen3_omni_pipeline(monkeypatch):
+    """Resolve any model to the Qwen3-Omni pipeline, without a model download."""
+    pipeline = SimpleNamespace(
+        duplex_plugin="qwen3_omni_plugin",
+        default_deploy_config_name="qwen3_omni_moe.yaml",
+        default_session_mode="turn",
+    )
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: pipeline)
+    return pipeline
+
+
+def test_realtime_defaults_to_the_duplex_profile(qwen3_omni_pipeline):
+    path = resolve_realtime_deploy_config(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        trust_remote_code=True,
+        deploy_config_path=None,
+    )
+    assert path.endswith("/deploy/qwen3_omni_duplex_mrv2.yaml")
+
+
+def test_realtime_keeps_an_explicit_duplex_profile(qwen3_omni_pipeline, tmp_path):
+    profile = tmp_path / "my_duplex.yaml"
+    profile.write_text("session_mode: duplex\n")
+    path = resolve_realtime_deploy_config(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        trust_remote_code=True,
+        deploy_config_path=str(profile),
+    )
+    assert path == str(profile)
+
+
+def test_realtime_keeps_an_explicit_turn_profile(qwen3_omni_pipeline, tmp_path):
+    profile = tmp_path / "turn.yaml"
+    profile.write_text("session_mode: turn\n")
+    assert resolve_realtime_deploy_config(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        trust_remote_code=True,
+        deploy_config_path=str(profile),
+    ) == str(profile)
+
+
+@pytest.mark.parametrize(
+    "default_profile", ["minicpmo_4_5.yaml", "aura_omni.yaml", "haru.yaml"]
+)
+def test_realtime_keeps_upstream_default_profile(qwen3_omni_pipeline, default_profile):
+    qwen3_omni_pipeline.default_deploy_config_name = default_profile
+    qwen3_omni_pipeline.default_session_mode = "duplex"
+    assert (
+        resolve_realtime_deploy_config(
+            "upstream-duplex-model", trust_remote_code=True, deploy_config_path=None
+        )
+        is None
+    )
+
+
+def test_realtime_leaves_missing_pipeline_to_engine(monkeypatch):
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: None)
+    assert (
+        resolve_realtime_deploy_config(
+            "unknown-model", trust_remote_code=True, deploy_config_path=None
+        )
+        is None
+    )
 
 
 # --- parse_omni_args() on a host with no accelerator ---
@@ -520,12 +774,9 @@ def test_omni_engine_args_importable():
 
 
 def test_omni_engine_args_add_cli_args_no_extra_params():
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm_omni.engine.arg_utils import OmniEngineArgs
 
-    try:
-        from vllm.utils import FlexibleArgumentParser
-    except ImportError:
-        from vllm.utils.argparse_utils import FlexibleArgumentParser
     parser = FlexibleArgumentParser(add_help=False)
     OmniEngineArgs.add_cli_args(parser)
 

@@ -4,15 +4,18 @@
 """Unit tests for encode-worker multimodal helpers."""
 
 import asyncio
+import base64
 import gc
 import importlib.util
 import logging
 import weakref
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 import torch
 from PIL import Image
+from vllm.multimodal.media.image import ImageMediaIO
 
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
@@ -163,6 +166,22 @@ async def test_failed_transfer_is_logged_and_released(caplog):
     assert not handler._pending_sends
     assert "Embedding transfer failed" in caplog.text
     assert "nixl write failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_encode_worker_image_matches_vllm_loader(monkeypatch):
+    handler = _encode_handler_with_cache_env(monkeypatch, "8")
+    image = Image.new("RGBA", (4, 2))
+    image.putpixel((0, 0), (0, 0, 0, 255))
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    content = buf.getvalue()
+    url = "data:image/png;base64," + base64.b64encode(content).decode()
+
+    loaded = await handler.image_loader.load_image(url)
+
+    expected = ImageMediaIO(image_mode="RGB").load_bytes(content).media
+    assert (loaded.mode, loaded.tobytes()) == (expected.mode, expected.tobytes())
 
 
 def test_prepare_embedding_transfers_coalesces_uneven_images():

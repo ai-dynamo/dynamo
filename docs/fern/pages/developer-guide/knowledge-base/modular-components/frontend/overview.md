@@ -18,7 +18,7 @@ The Dynamo Frontend is the API gateway for serving LLM inference requests. It pr
 | OpenAI Models API (`/v1/models`) | ✅ Supported |
 | Image Generation (`/v1/images/generations`) | ✅ Supported |
 | Video Generation (`/v1/videos/generations`) | ✅ Supported |
-| Anthropic Messages API (`/v1/messages`) | 🧪 Experimental |
+| Anthropic Messages API (`/v1/messages`) | ✅ Supported |
 | KServe gRPC v2 API | ✅ Supported |
 | Streaming responses (SSE) | ✅ Supported |
 | Multi-model serving | ✅ Supported |
@@ -66,14 +66,15 @@ kind: DynamoGraphDeployment
 metadata:
   name: frontend-example
 spec:
-  graphs:
-    - name: frontend
+  services:
+    Frontend:
+      componentType: frontend
       replicas: 1
-      services:
-        - name: Frontend
-          image: nvcr.io/nvidia/dynamo/dynamo-vllm:latest
+      extraPodSpec:
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
           command:
-            - python
+            - python3
             - -m
             - dynamo.frontend
             - --http-port
@@ -86,7 +87,7 @@ spec:
 |-----------|---------|-------------|
 | `--http-port` | 8000 | HTTP server port |
 | `--kserve-grpc-server` | false | Enable KServe gRPC server |
-| `--router-mode` | `round-robin` | Routing strategy: `round-robin`, `random`, `power-of-two`, `kv`, `direct`, `least-loaded`, `device-aware-weighted` (`power-of-two` and `least-loaded` use synchronous prefill fallback in disaggregated prefill mode) |
+| `--router-mode` | `round-robin` | Routing strategy: `round-robin`, `random`, `kv`, `direct`, `least-loaded`, `device-aware-weighted` (`least-loaded` uses synchronous prefill fallback in disaggregated prefill mode) |
 
 See the [KServe gRPC Frontend](frontend-guide.md) page for KServe configuration options.
 

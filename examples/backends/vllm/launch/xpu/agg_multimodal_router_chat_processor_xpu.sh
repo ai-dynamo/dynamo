@@ -12,9 +12,9 @@
 # expansion and `mm_hash` computation, builds `mm_routing_info`, and feeds
 # `KvRouter` directly. This is the original MM-aware routing path.
 #
-# The default script (`agg_multimodal_router.sh`) uses the Rust frontend with
-# the `lightseek-mm` feature instead — pure-Rust per-image token-count via
-# the `llm-multimodal` crate, no PyO3/GIL on the routing hot path. Use this
+# The default script (`agg_multimodal_router.sh`) uses the Rust frontend
+# instead: pure-Rust per-image token counts from the `dynamo-multimodal` crate,
+# with no PyO3/GIL on the routing hot path. Use this
 # `_chat_processor` variant when you specifically want the vLLM Python path
 # (e.g., to take advantage of `DYNAMO_MM_TRANSFER` shm/NIXL pre-rendered
 # `mm_kwargs`).
@@ -69,7 +69,7 @@ export DYN_MM_IMAGE_CACHE_SIZE="${DYN_MM_IMAGE_CACHE_SIZE:-32}"
 #   nixl  — NIXL RDMA transfer. Required for cross-node deployments.
 # Set DYNAMO_DISABLE_NIXL_MM=1 to disable the transfer channel entirely; the
 # backend then re-downloads + reprocesses the image from the original URL.
-# See docs/fern/pages/use-cases/multimodal-serving/multimodal-kv-routing.md for details.
+# See docs/fern/pages/use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md for details.
 export DYNAMO_MM_TRANSFER="${DYNAMO_MM_TRANSFER:-shm}"
 
 # Extra args (word-splitting is intentional for shell-style overrides)
@@ -90,7 +90,7 @@ while [[ $# -gt 0 ]]; do
             cat <<EOF
 Usage: $0 [--model NAME] [--num-workers N] [--single-gpu] [EXTRA_VLLM_ARGS...]
 
-See docs/fern/pages/use-cases/multimodal-serving/multimodal-kv-routing.md for env vars.
+See docs/fern/pages/use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md for env vars.
 EOF
             exit 0
             ;;

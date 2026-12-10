@@ -3,14 +3,21 @@
 
 """Realtime (bidirectional) Omni worker initialization.
 
-Serves a ``ModelType.Realtime`` model backed by vLLM-Omni's streaming engine
-via ``serve_bidirectional_endpoint``. The frontend discovers it and installs a
-typed realtime PushRouter; see ``realtime_handler.RealtimeOmniHandler`` for the
-event translation.
+Serves a ``ModelType.Realtime`` model backed by vLLM-Omni's duplex engine
+(``DuplexOmni``) via ``serve_bidirectional_endpoint``. The frontend discovers it
+and installs a typed realtime PushRouter; see
+``realtime_handler.RealtimeOmniHandler`` for the session bridge.
 """
 
 import asyncio
+import base64
 import logging
+from importlib.metadata import version
+from typing import Any
+
+import numpy as np
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
 from dynamo import prometheus_names
 from dynamo.common.model_taints import register_model_taint_route
@@ -19,12 +26,48 @@ from dynamo.runtime import DistributedRuntime
 from dynamo.vllm.main import setup_metrics_collection
 from dynamo.vllm.omni.base_handler import BaseOmniHandler
 from dynamo.vllm.omni.realtime_handler import RealtimeOmniHandler
-from dynamo.vllm.realtime.factories import build_realtime_serving
 
 from .args import OmniConfig
-from .utils import streaming_sampling_params
+from .utils import resolve_realtime_deploy_config
 
 logger = logging.getLogger(__name__)
+
+
+class RealtimeDuplexOmni(DuplexOmni):
+    """Use a PCM16 encoder for the vLLM-Omni 0.34.0 runtime image."""
+
+    def _create_engine(self, **engine_kwargs) -> DuplexOmniEngine:
+        if version("vllm-omni") != "0.34.0":
+            return super()._create_engine(**engine_kwargs)
+        # In 0.34.0, audio_encoding.py imports entrypoints.openai ->
+        # media_utils.py -> av, which the runtime image excludes. Remove this
+        # workaround once upstream decouples audio encoding from av.
+        return DuplexOmniEngine(
+            duplex_audio_encoder=encode_model_audio, **engine_kwargs
+        )
+
+
+def encode_model_audio(
+    audio_data: Any,
+    sample_rate_hz: int,
+    response_format: str,
+    speed: float | None,
+) -> str | None:
+    """Encode model audio as PCM16 at its original rate, without changing speed."""
+    if audio_data is None:
+        return None
+    if response_format not in ("pcm", "pcm16"):
+        logger.warning(
+            "realtime omni: unsupported output audio format %r", response_format
+        )
+        return None
+    if hasattr(audio_data, "detach"):
+        audio_data = audio_data.detach().float().cpu().numpy()
+    audio = np.asarray(audio_data, dtype=np.float32).reshape(-1)
+    if not audio.size:
+        return None
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+    return base64.b64encode(pcm16.tobytes()).decode("utf-8")
 
 
 async def init_omni_realtime(
@@ -39,24 +82,29 @@ async def init_omni_realtime(
     )
     shutdown_endpoints[:] = [generate_endpoint]
 
-    # BaseOmniHandler builds the AsyncOmni engine from the same kwargs the unary
-    # Omni worker uses; we only need its engine_client for the realtime bridge.
+    # Realtime turns run as duplex sessions, which need a session_mode: duplex
+    # deploy profile; resolved before the engine reads stage_configs_path.
+    config.stage_configs_path = resolve_realtime_deploy_config(
+        config.model,
+        trust_remote_code=config.engine_args.trust_remote_code,
+        deploy_config_path=config.stage_configs_path,
+    )
+    logger.info("Realtime Omni deploy profile: %s", config.stage_configs_path)
+
+    # BaseOmniHandler builds the engine from the same kwargs the unary Omni
+    # worker uses; we only need its engine_client for the realtime bridge.
     base = BaseOmniHandler(
         runtime=runtime,
         config=config,
         default_sampling_params={},
         shutdown_event=shutdown_event,
+        engine_class=RealtimeDuplexOmni,
     )
-
-    sampling_params_list = streaming_sampling_params(base.engine_client)
-    model_name = config.served_model_name or config.model
-    streaming_input_factory = build_streaming_input_factory(config, base.engine_client)
 
     handler = RealtimeOmniHandler(
         engine_client=base.engine_client,
-        model_name=model_name,
-        streaming_input_factory=streaming_input_factory,
-        default_sampling_params_list=sampling_params_list,
+        model_name=config.served_model_name or config.model,
+        default_output_modalities=config.output_modalities,
     )
 
     logger.info("Realtime Omni worker initialized for model: %s", config.model)
@@ -105,15 +153,7 @@ async def init_omni_realtime(
         raise
     finally:
         logger.debug("Cleaning up realtime Omni worker")
-        base.cleanup()
-
-
-def build_streaming_input_factory(config: OmniConfig, engine_client):
-    """Build the audio-to-streaming-input adapter from vLLM's realtime serving."""
-    model_name = config.served_model_name or config.model
-    serving_realtime = build_realtime_serving(
-        engine_client=engine_client,
-        model_name=model_name,
-        model_path=config.model,
-    )
-    return serving_realtime.transcribe_realtime
+        try:
+            await base.engine_client.close_all_sessions(reason="shutdown")
+        finally:
+            base.cleanup()

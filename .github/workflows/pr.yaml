@@ -21,7 +21,7 @@ jobs:
   # SETUP & DETECTION JOBS
   # ============================================================================
   changed-files:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       core: ${{ steps.changes.outputs.core }}
       dev_images: ${{ steps.changes.outputs.dev_images }}
@@ -123,13 +123,14 @@ jobs:
           echo "builder_name=${{ env.BUILDER_NAME }}" >> $GITHUB_OUTPUT
 
   backend-status-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - changed-files
       - operator
       - operator-integration
       - helm-chart-tests
       - power-agent
+      - mocker-parity
       - sidecar-build
       - vllm-build
       - vllm-local-dev-build
@@ -167,10 +168,11 @@ jobs:
           echo '${{ toJson(needs) }}' | jq -e 'to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .))'
 
   deploy-status-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - changed-files
       - deploy-operator
+      - power-cap-smoke
       - deploy-test-vllm
       - deploy-test-sglang
       - deploy-test-trtllm
@@ -192,8 +194,28 @@ jobs:
     if: always() && !cancelled()
     steps:
       - name: Check all deploy test jobs
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
         run: |
-          echo '${{ toJson(needs) }}' | jq -e 'to_entries | map(.value.result) | all(. as $result | ["success", "skipped"] | any($result == .))'
+          {
+            echo "### Deploy job results"
+            echo
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$NEEDS_JSON"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          errors=$(jq -r '
+            to_entries[]
+            | select(.value.result != "success" and .value.result != "skipped")
+            | "::error::Deploy dependency \(.key) finished with result: \(.value.result)"
+          ' <<< "$NEEDS_JSON")
+          if [[ -n "$errors" ]]; then
+            printf '%s\n' "$errors"
+            exit 1
+          fi
+
+          echo "All deploy dependencies succeeded or were skipped."
 
   dynamo-status-check:
     runs-on: ubuntu-slim
@@ -224,7 +246,7 @@ jobs:
       needs.changed-files.outputs.snapshot_sglang == 'true' ||
       needs.changed-files.outputs.snapshot_trtllm == 'true'
     name: Operator
-    runs-on: prod-default-v2
+    runs-on: dynamo-cpu-4gi-amd64
     # actions: read lets the compliance step download a prior run's baseline
     # operator compliance artifact to diff the OSRB CSV against. Missing -> the
     # diff soft-degrades, build stays green.
@@ -270,7 +292,7 @@ jobs:
     needs: changed-files
     if: needs.changed-files.outputs.operator == 'true'
     name: Helm Chart Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -278,6 +300,11 @@ jobs:
         uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
         with:
           version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+      - name: Set up Go for Helm upgrade-action tests
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        with:
+          go-version-file: deploy/operator/go.mod
+          cache: false
       - name: Lint and test
         run: make -C deploy/helm/charts/platform lint test
 
@@ -289,7 +316,7 @@ jobs:
     needs: changed-files
     if: needs.changed-files.outputs.power_agent == 'true'
     name: Power Agent
-    runs-on: prod-default-v2
+    runs-on: dynamo-cpu-4gi-amd64
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -339,6 +366,19 @@ jobs:
 # Sidecar
 # ============================================================================
 
+  mocker-parity:
+    name: mocker-parity
+    needs: changed-files
+    permissions:
+      actions: read
+      contents: read
+    uses: $/.github/workflows/shared-mocker-parity.yml
+    with:
+      base_sha: ${{ needs.changed-files.outputs.merge_base_sha }}
+      builder_name: ${{ needs.changed-files.outputs.builder_name }}
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
   sidecar-build:
     name: dynamo-sidecar
     needs: changed-files
@@ -355,6 +395,10 @@ jobs:
       # build exceed 60m with room to spare in run 34547963529.
       build_timeout_minutes: 90
       artifact_retention_days: '7'
+      # Nothing in PR CI runs these binaries; the build checks that the image
+      # and its license policy still build. Post-merge builds the shipping
+      # profile, including the LTO link.
+      fast_release_profile: true
       diff_event_context: pr
       diff_current_branch: ${{ github.ref_name }}
       diff_base_branch: ${{ needs.changed-files.outputs.base_ref }}
@@ -529,7 +573,7 @@ jobs:
     with:
       framework: trtllm
       target: runtime
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       inline_compliance: true
@@ -557,7 +601,7 @@ jobs:
     with:
       framework: trtllm
       target: dev
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       push_image: false
@@ -572,7 +616,7 @@ jobs:
     with:
       framework: trtllm
       target: local-dev
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       push_image: false
@@ -663,7 +707,7 @@ jobs:
     with:
       framework: trtllm
       target: runtime
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       make_efa: true
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
@@ -702,6 +746,8 @@ jobs:
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
+      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      aisim_data_image: ${{ needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.dgdr == 'true' }}
       # OSRB CSV diff baseline: the target branch selects the rule, while the
       # merge-base pins PR->main diffs to the PR's fork point.
       diff_event_context: pr
@@ -805,7 +851,7 @@ jobs:
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: Test
-      amd_runner: prod-tester-amd-gpu-v2 # This runner is overridden for ARM platform
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
@@ -822,7 +868,7 @@ jobs:
       gpu_test_markers: pre_merge and vllm and gpu_1 and not sidecar
       gpu_test_timeout_minutes: 45
       # Profiled tests run in the parallel stage; unprofiled fall through to sequential.
-      # 24 GiB admits all currently profiled vLLM tests (max is ~20.4 GiB) on a 48 GiB GPU.
+      # 24 GiB admits all profiled vLLM tests on the smallest GPU fallback.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
     secrets: inherit
@@ -840,7 +886,7 @@ jobs:
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: 2-GPU Test
-      amd_runner: prod-tester-amd-gpu-2-v2
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64"]' # No ARM GPUs available
@@ -858,7 +904,7 @@ jobs:
       test_suite_name: sglang
       framework: sglang  # matches the framework passed to sglang-build
       test_type: Test
-      amd_runner: prod-tester-amd-gpu-v2 # This runner is overridden for ARM platform
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
@@ -866,9 +912,11 @@ jobs:
       cpu_only_test_markers: pre_merge and sglang and gpu_0
       # Plain runtime images do not include sidecar binaries.
       gpu_test_markers: pre_merge and sglang and gpu_1 and not sidecar
+      # Datadog attempt-to-fix repeats a selected test 20 times.
+      gpu_test_timeout_minutes: ${{ contains(github.event.head_commit.message, 'DD_') && 60 || 30 }}
       # Profiled tests run in the VRAM-aware GPU stage; unprofiled fall through to sequential.
-      # Current single-GPU runners are 24 GiB, so this cap admits the profiled SGLang pool
-      # while yielding one auto slot today. Larger runners will get more slots from the same markers.
+      # Keep the per-test cap compatible with the smallest GPU fallback.
+      # Larger GPUs get more slots from the same markers.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
     secrets: inherit
@@ -886,7 +934,7 @@ jobs:
       test_suite_name: sglang
       framework: sglang  # matches the framework passed to sglang-build
       test_type: 2-GPU Test
-      amd_runner: prod-tester-amd-gpu-2-v2
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64"]' # No ARM GPUs available
@@ -904,9 +952,9 @@ jobs:
       test_suite_name: trtllm
       framework: trtllm  # matches the framework passed to trtllm-build
       test_type: Test
-      amd_runner: prod-tester-amd-gpu-v2 # This runner is overridden for ARM platform
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
       cpu_only_test_markers: pre_merge and trtllm and gpu_0
@@ -932,9 +980,9 @@ jobs:
       test_suite_name: trtllm
       framework: trtllm  # matches the framework passed to trtllm-build
       test_type: 2-GPU Test
-      amd_runner: prod-tester-amd-gpu-2-v2
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: pre_merge and trtllm and gpu_2
@@ -970,7 +1018,7 @@ jobs:
   #   with:
   #     test_suite_name: triton
   #     test_type: QA Test
-  #     amd_runner: prod-tester-amd-gpu-v2
+  #     amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
   #     target_tag_plain: ${{ needs.triton-build.outputs.target_tag_plain }}
   #     cuda_version: '[""]'
   #     platform: '["amd64"]' # @whoisj to enable ARM64 support in a future patch.
@@ -1037,6 +1085,27 @@ jobs:
             echo "::error::One or more shared libraries required by /epp are missing from the frontend image (see ldd output above)"
             exit 1
           fi
+      # The AISim wheel no longer ships its operation-latency tables, and the
+      # smoke below runs offline. The cache is the one shared-test.yml keeps.
+      - name: Read the AISim data revision
+        id: aisim-data
+        run: |
+          revision="$(python -c "from aisim_core.data.default_systems import op_latency_pin; print(op_latency_pin()[1])")"
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "AISIM_DATA_CACHE=${RUNNER_TEMP}/aisim-data" >> "$GITHUB_ENV"
+      - name: Restore the AISim operation-latency tables
+        id: aisim-data-cache
+        # A cache failure only costs the download in the next step.
+        continue-on-error: true
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/aisim-data
+          key: aisim-data-${{ steps.aisim-data.outputs.revision }}
+      - name: Fetch the AISim operation-latency tables
+        if: ${{ steps.aisim-data-cache.outputs.cache-hit != 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
       - name: Validate router-side AIC in the frontend image
         working-directory: /workspace
         run: python tests/frontend/router_ais_image_smoke.py
@@ -1059,6 +1128,7 @@ jobs:
       needs.changed-files.outputs.benchmarks == 'true'
     uses: $/.github/workflows/dynamo-pipeline.yml
     with:
+      gpu_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       build_timeout_minutes: 60
       # `defaulted` is applied by the repository-root conftest.py to any test that
@@ -1124,7 +1194,7 @@ jobs:
     with:
       framework: trtllm
       target: runtime
-      cuda_version: '13.1'
+      cuda_version: '13.4'
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
       baseline_sbom_file: ${{ needs.trtllm-build.outputs.baseline_sbom_file }}
 
@@ -1223,7 +1293,9 @@ jobs:
       needs.planner-build.result == 'success'
     uses: $/.github/workflows/shared-copy.yml
     with:
-      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}
+      # Only the DGDR deploy tests use this copy. The CI-only -aisim-data image
+      # holds the AISim tables, so their pods do not download them.
+      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       target_image: ai-dynamo/dynamo-planner
       cuda_version: '[""]'
       override_arch: amd64 # Deploy tests only use AMD64 images.
@@ -1269,9 +1341,8 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
-      override_arch: amd64 # We are using AMD64 images only on the rest of the clusters.
-      copy_timeout_minutes: 10
+      cuda_version: '["13.4"]'
+      copy_timeout_minutes: 20
     secrets: inherit
 
   # ============================================================================
@@ -1317,6 +1388,62 @@ jobs:
           # endpoint; empty vars -> no cache (workers download from HuggingFace).
           model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
           model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
+
+  power-cap-smoke:
+    name: Live Worker Power Cap Smoke
+    needs: [changed-files, deploy-operator]
+    if: |
+      needs.changed-files.outputs.run_deploy_tests == 'true' &&
+      !cancelled() &&
+      needs.deploy-operator.result == 'success' &&
+      (needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.deploy == 'true')
+    runs-on: prod-deploy-tester-v1
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check vCluster availability
+        id: vcluster-check
+        uses: $/.github/actions/check-vcluster-exists
+        with:
+          vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+          vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+      - name: Recover vCluster on job rerun
+        if: steps.vcluster-check.outputs.exists != 'true'
+        uses: $/.github/actions/setup-dynamo-operator
+        with:
+          vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+          vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          repository: ${{ vars.ACR_REPOSITORY }}
+          operator_tag: ${{ needs.deploy-operator.outputs.operator_tag }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+          model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
+          model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
+      - name: Connect to vCluster
+        uses: $/.github/actions/connect-vcluster
+        with:
+          vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+          vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+      - name: Set up Go for CPU power-cap smoke
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        with:
+          go-version-file: deploy/operator/go.mod
+          cache-dependency-path: deploy/operator/go.sum
+      - name: Compile CPU power-cap smoke
+        working-directory: deploy/operator
+        run: go test -c -tags=clustertest ./internal/testing/powercap -o "$RUNNER_TEMP/powercap-smoke.test"
+      - name: Verify live cap propagation with real Deployment and Grove controllers
+        # Two serial tests each have four minutes for assertions and one for cleanup.
+        timeout-minutes: 12
+        env:
+          KUBECONFIG: ${{ github.workspace }}/.kubeconfig-vcluster
+          DYNAMO_POWERCAP_TEST_NAMESPACE: default
+        run: '"$RUNNER_TEMP/powercap-smoke.test" -test.v -test.timeout=11m'
 
   deploy-test-vllm:
     name: vllm Deploy Test
@@ -1406,6 +1533,8 @@ jobs:
       DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
       DD_API_KEY: ${{ secrets.DD_API_KEY }}
 
+  # Serialize checkpoint lifecycles through cleanup: each Snapshot install
+  # reserves resources on the same GPU nodes until its namespace is deleted.
   deploy-operator-checkpoint-vllm:
     name: vLLM Snapshot Operator Setup
     if: |
@@ -1450,8 +1579,12 @@ jobs:
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_sglang == 'true') &&
-      needs.operator.result == 'success'
-    needs: [changed-files, operator]
+      needs.operator.result == 'success' &&
+      (needs.deploy-cleanup-checkpoint-vllm.result == 'success' ||
+       (needs.deploy-cleanup-checkpoint-vllm.result == 'skipped' &&
+        needs.changed-files.outputs.snapshot != 'true' &&
+        needs.changed-files.outputs.snapshot_vllm != 'true'))
+    needs: [changed-files, operator, deploy-cleanup-checkpoint-vllm]
     runs-on: prod-deploy-tester-v1
     permissions:
       contents: read
@@ -1480,6 +1613,8 @@ jobs:
           model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
           model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
 
+  # Check both cleanups so a failed vLLM cleanup cannot be bypassed when
+  # the blocked SGLang lifecycle only runs its no-op cleanup.
   deploy-operator-checkpoint-trtllm:
     name: TRTLLM Snapshot Operator Setup
     if: |
@@ -1487,8 +1622,16 @@ jobs:
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_trtllm == 'true') &&
-      needs.operator.result == 'success'
-    needs: [changed-files, operator]
+      needs.operator.result == 'success' &&
+      (needs.deploy-cleanup-checkpoint-vllm.result == 'success' ||
+       (needs.deploy-cleanup-checkpoint-vllm.result == 'skipped' &&
+        needs.changed-files.outputs.snapshot != 'true' &&
+        needs.changed-files.outputs.snapshot_vllm != 'true')) &&
+      (needs.deploy-cleanup-checkpoint-sglang.result == 'success' ||
+       (needs.deploy-cleanup-checkpoint-sglang.result == 'skipped' &&
+        needs.changed-files.outputs.snapshot != 'true' &&
+        needs.changed-files.outputs.snapshot_sglang != 'true'))
+    needs: [changed-files, operator, deploy-cleanup-checkpoint-vllm, deploy-cleanup-checkpoint-sglang]
     runs-on: prod-deploy-tester-v1
     permissions:
       contents: read
@@ -1905,7 +2048,7 @@ jobs:
     if: |
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always()
-    needs: [changed-files, deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
+    needs: [changed-files, deploy-operator, power-cap-smoke, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
     runs-on: prod-deploy-tester-v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -1979,6 +2122,7 @@ jobs:
       - changed-files
       - operator
       - power-agent
+      - mocker-parity
       - sidecar-build
       - planner-test
       - planner-copy-to-acr

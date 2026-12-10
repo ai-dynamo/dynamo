@@ -21,7 +21,7 @@ use axum::{
     body::Bytes,
     extract::{Json, Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{any, delete, get, post},
     serve::Listener,
 };
@@ -176,6 +176,8 @@ impl SystemStatusState {
 pub struct LoadLoraRequest {
     pub lora_name: String,
     pub source: LoraSource,
+    #[serde(default)]
+    pub load_inplace: bool,
 }
 
 /// Source information for loading a LoRA
@@ -304,7 +306,7 @@ fn build_system_status_router(
             "/engine/{*path}",
             any({
                 let state = Arc::clone(&server_state);
-                move |path, body| engine_route_handler(state, path, body)
+                move |path, method, body| engine_route_handler(state, path, method, body)
             }),
         );
 
@@ -639,6 +641,7 @@ async fn load_lora_handler(
             "source": {
                 "uri": request.source.uri
             },
+            "load_inplace": request.load_inplace,
         }),
     )
     .await
@@ -910,67 +913,10 @@ fn parse_lora_response(response_data: &serde_json::Value) -> LoraResponse {
 async fn engine_route_handler(
     state: Arc<SystemStatusState>,
     Path(path): Path<String>,
+    method: axum::http::Method,
     body: Bytes,
-) -> impl IntoResponse {
-    tracing::trace!("Engine route request to /engine/{path}");
-
-    // Parse body as JSON (empty object for GET/empty body)
-    let body_json: serde_json::Value = if body.is_empty() {
-        serde_json::json!({})
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(json) => json,
-            Err(e) => {
-                tracing::warn!("Invalid JSON in request body: {e}");
-                return (
-                    StatusCode::BAD_REQUEST,
-                    json!({
-                        "error": "Invalid JSON",
-                        "message": format!("{}", e)
-                    })
-                    .to_string(),
-                )
-                    .into_response();
-            }
-        }
-    };
-
-    // Look up callback
-    let callback = match state.drt().engine_routes().get(&path) {
-        Some(cb) => cb,
-        None => {
-            tracing::debug!("Route /engine/{path} not found");
-            return (
-                StatusCode::NOT_FOUND,
-                json!({
-                    "error": "Route not found",
-                    "message": format!("Route /engine/{} not found", path)
-                })
-                .to_string(),
-            )
-                .into_response();
-        }
-    };
-
-    // Call callback (it's async, so await it)
-    match callback(body_json).await {
-        Ok(response) => {
-            tracing::trace!("Engine route handler succeeded for /engine/{path}");
-            (StatusCode::OK, response.to_string()).into_response()
-        }
-        Err(e) => {
-            tracing::error!("Engine route handler error for /engine/{}: {}", path, e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({
-                    "error": "Handler error",
-                    "message": format!("{}", e)
-                })
-                .to_string(),
-            )
-                .into_response()
-        }
-    }
+) -> Response {
+    crate::engine_routes::dispatch(state.drt().engine_routes(), path, method, body).await
 }
 
 // Regular tests: cargo test system_status_server --lib
@@ -1015,14 +961,25 @@ mod tests {
             let last = Arc::new(tokio::sync::Mutex::new(LastScrape::default()));
             let scrape = |last: &Arc<tokio::sync::Mutex<LastScrape>>| {
                 let (last, registry) = (last.clone(), registry.clone());
-                tokio::spawn(async move { render_scrape_at(last, registry, Instant::now()).await })
+                // Sample arrival here: the task's first poll can land after the next render starts.
+                let requested_at = Instant::now();
+                tokio::spawn(async move { render_scrape_at(last, registry, requested_at).await })
             };
 
             // First scrape starts a render, then its request is cancelled.
             let first = scrape(&last);
-            started.recv().await.expect("first render started");
+            tokio::time::timeout(Duration::from_secs(5), started.recv())
+                .await
+                .expect("first render started")
+                .expect("started");
             first.abort();
-            let _ = first.await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), first)
+                .await
+                .expect("cancelled scrape settled");
+            assert!(
+                last.try_lock().is_err(),
+                "cancelling the request must not release the gate"
+            );
 
             // Two scrapes arrive during that render. They must wait on the gate,
             // leaving the pool's other thread free for unrelated work.
@@ -1036,10 +993,21 @@ mod tests {
             // Releasing the cancelled render lets the second scrape render; the
             // third arrived before that render started and shares it.
             release.send(()).unwrap();
-            started.recv().await.expect("second render started");
+            tokio::time::timeout(Duration::from_secs(5), started.recv())
+                .await
+                .expect("second render started")
+                .expect("started");
             release.send(()).unwrap();
-            let second = second.await.expect("task").expect("render");
-            let third = third.await.expect("task").expect("render");
+            let second = tokio::time::timeout(Duration::from_secs(5), second)
+                .await
+                .expect("second scrape finished")
+                .expect("task")
+                .expect("render");
+            let third = tokio::time::timeout(Duration::from_secs(5), third)
+                .await
+                .expect("third scrape finished")
+                .expect("task")
+                .expect("render");
             assert_eq!(second, third);
             assert!(
                 std::str::from_utf8(&second)
