@@ -251,9 +251,6 @@ def load_vision_model(
         device_map="auto",
         torch_dtype=torch.float16,
         trust_remote_code=trust_remote_code,
-        # Transformers 5.25+ defaults use_kernels=True, which tries to fetch Hub
-        # kernels (e.g. kernels-community/activation) and fails in offline mode.
-        use_kernels=False,
     )
 
 

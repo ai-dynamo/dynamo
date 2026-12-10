@@ -77,23 +77,6 @@ class TestLoadVisionModel:
         assert kwargs["mm_device_do_normalize"] is False
         assert loaded is fake_visual
 
-    def test_automodel_encoder_disables_hub_kernels(self, monkeypatch):
-        fake_model = object()
-        fake_from_pretrained = MagicMock(return_value=fake_model)
-
-        monkeypatch.setattr(model_module, "VLLM_ENCODER", 0)
-        monkeypatch.setattr(
-            model_module.AutoModel, "from_pretrained", fake_from_pretrained
-        )
-
-        loaded = model_module.load_vision_model(
-            "llava-hf/llava-1.5-7b-hf", trust_remote_code=True
-        )
-
-        assert loaded is fake_model
-        assert fake_from_pretrained.call_args.kwargs["use_kernels"] is False
-        assert fake_from_pretrained.call_args.kwargs["trust_remote_code"] is True
-
     @pytest.mark.skipif(
         model_module.reserve_mm_ipc_gpu_memory is None,
         reason="vLLM has no multimodal GPU memory reservation",
