@@ -811,7 +811,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
-enum ResponseItemOutcome {
+pub(crate) enum ResponseItemOutcome {
     /// The stream is healthy and must keep running.
     Healthy,
     /// Terminal by finish reason only; withheld while the stream drains for a trailing error.
@@ -820,7 +820,7 @@ enum ResponseItemOutcome {
     Failed,
 }
 
-fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
+pub(crate) fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
     if item.error.is_some() || item.event.as_deref() == Some("error") {
         return ResponseItemOutcome::Failed;
     }

@@ -28,8 +28,8 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{
-        PrefillDispatch, cancelled_error, classification_failure, classifier_abort_error,
-        classifier_failure_response,
+        PrefillDispatch, ResponseItemOutcome, cancelled_error, classification_failure,
+        classifier_abort_error, classifier_failure_response, classify_response_item,
     },
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
@@ -794,6 +794,9 @@ fn park_or_abort_lifecycle(
     }
 }
 
+/// Drives the classifier lifecycle from the decode response stream, as decode's own
+/// `monitor_response_stream` judges it: the stream completed only if it ended without an error
+/// item and without a terminal frame whose finish reason reports a failure.
 fn observe_classifier_lifecycle(
     mut response_stream: ManyOut<Annotated<LLMEngineOutput>>,
     context: Arc<dyn AsyncEngineContext>,
@@ -804,31 +807,17 @@ fn observe_classifier_lifecycle(
     let wrapped = async_stream::stream! {
         let stopped = stream_ctx.stopped();
         tokio::pin!(stopped);
-        let mut completed = true;
-        loop {
+        // Decode withholds a failed terminal frame until its stream ends, so one that is
+        // still the last frame at EOF ended the request.
+        let mut failed_terminal = false;
+        let completed = loop {
             tokio::select! {
                 biased;
-                _ = &mut stopped => {
-                    completed = false;
-                    lifecycle.abort(None);
-                    break;
-                }
+                _ = &mut stopped => break false,
                 item = response_stream.next() => {
                     let Some(item) = item else {
-                        break;
+                        break !failed_terminal;
                     };
-                    if let Some(error) = item.error.as_ref() {
-                        if crate::migration::is_migratable(error)
-                            && let Some(state) = migration_state.as_ref()
-                        {
-                            lifecycle.prepare_retry();
-                            state.store_request_lifecycle(lifecycle);
-                        } else {
-                            lifecycle.abort(Some(owned_abort_error(error)));
-                        }
-                        yield item;
-                        return;
-                    }
                     lifecycle.responding();
                     if let Some(data) = item.data.as_ref() {
                         lifecycle.observe_output_tokens(data.token_ids.len());
@@ -840,12 +829,32 @@ fn observe_classifier_lifecycle(
                             lifecycle.observe_context_tokens(total_tokens);
                         }
                     }
+                    match classify_response_item(&item) {
+                        ResponseItemOutcome::Failed => {
+                            let migratable = item
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| crate::migration::is_migratable(error));
+                            if migratable && let Some(state) = migration_state.as_ref() {
+                                lifecycle.prepare_retry();
+                                state.store_request_lifecycle(lifecycle);
+                            } else {
+                                lifecycle.abort(item.error.as_ref().map(|error| owned_abort_error(error)));
+                            }
+                            yield item;
+                            return;
+                        }
+                        ResponseItemOutcome::DrainableTerminal => failed_terminal = true,
+                        ResponseItemOutcome::Healthy => failed_terminal = false,
+                    }
                     yield item;
                 }
             }
-        }
+        };
         if completed {
             lifecycle.complete();
+        } else {
+            lifecycle.abort(None);
         }
     };
     ResponseStream::new(Box::pin(wrapped), context)

@@ -228,6 +228,15 @@ fn decode_immediate_response(tokens: Vec<u32>) -> MockResponseFn {
     })
 }
 
+fn decode_stream_response(items: Vec<Annotated<LLMEngineOutput>>) -> MockResponseFn {
+    Box::new(move |_req, ctx| {
+        Ok(ResponseStream::new(
+            Box::pin(stream::iter(items.clone())),
+            ctx,
+        ))
+    })
+}
+
 async fn shared_drt(runtime: Runtime, store_path: &std::path::Path) -> DistributedRuntime {
     DistributedRuntime::new(
         runtime,
@@ -778,6 +787,82 @@ async fn decode_failure_migration_retry_reuses_one_prefill_classifier_lifecycle(
             context_tokens: Some(5),
         }
     );
+}
+
+#[tokio::test]
+async fn decode_stream_that_ends_in_failure_aborts_prefill_classifier_lifecycle() {
+    // Neither stream carries a typed error item, and neither completed the request.
+    let failed_terminal = Annotated::from_data(LLMEngineOutput {
+        token_ids: vec![41],
+        finish_reason: Some(FinishReason::Error("decode failed".to_string())),
+        ..Default::default()
+    });
+    let mut error_event = Annotated::from_data(LLMEngineOutput::default());
+    error_event.event = Some("error".to_string());
+
+    for (namespace, last_item) in [
+        ("test-prefill-cls-failed-terminal", failed_terminal),
+        ("test-prefill-cls-error-event", error_event),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let healthy = Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![40],
+            ..Default::default()
+        });
+        let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
+        let decode_dispatch =
+            ScriptedDispatch::new(vec![decode_stream_response(vec![healthy, last_item])]);
+
+        let fixture = DisaggFixture::new(
+            namespace,
+            RouterMode::KV,
+            Box::new(RecordingClassifier {
+                events: tx,
+                backend_priority: None,
+                reject_with: None,
+            }),
+            prefill_dispatch,
+            decode_dispatch,
+        )
+        .await;
+
+        let stream = fixture
+            .run("req-decode-fail", test_request(vec![1, 2, 3]))
+            .await
+            .unwrap();
+        assert_eq!(stream.collect::<Vec<_>>().await.len(), 2, "{namespace}");
+
+        let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Classify {
+                request_id: "req-decode-fail".to_string()
+            }
+        );
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Sent {
+                request_id: "req-decode-fail".to_string(),
+                worker: prefill_worker,
+            }
+        );
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Responding {
+                request_id: "req-decode-fail".to_string(),
+                worker: prefill_worker,
+            }
+        );
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Aborted {
+                request_id: "req-decode-fail".to_string(),
+                worker: Some(prefill_worker),
+                has_error: false,
+            },
+            "{namespace}"
+        );
+    }
 }
 
 #[tokio::test]
