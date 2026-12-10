@@ -863,7 +863,6 @@ fn test_deserialize_sequence_accepts_main_attention_kind_with_nonzero_group_idx(
 
 #[test]
 fn test_deserialize_sequence_rejects_kind_in_group_idx_slot() {
-    // The compact v1.2 form put the kind text where group_idx belongs.
     for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
         let encoded =
             sequence_with_cache_spec_kind_without_group_idx_slot(event_kind, "full_attention");
