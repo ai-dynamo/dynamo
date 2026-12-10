@@ -129,6 +129,26 @@ Enable experimental live retune per deployment with `retune.executor: dgdr` in t
 
 #### CRD and admission breaking changes
 
+##### DynamoPoolRelay cluster IDs are DNS-1123 subdomains
+
+**Change:** A `DynamoPoolRelay`'s `spec.clusterId` must be a DNS-1123 subdomain of at most 128
+characters: lowercase letters, digits, `-` and `.`, starting and ending with a letter or digit.
+This is the format of a cluster's ID in its ClusterSet, which the operator compares `clusterId`
+with. Earlier operators accepted any value of 1 to 128 characters without surrounding white space.
+
+**Affected:** Relays whose `clusterId` has another character, such as an uppercase letter, `_`,
+`/`, or a space.
+
+**Action:** Give such a relay a `clusterId` in the format before you create it again or set
+`globalDiscovery` on it. Changing `clusterId` restarts the relay's Pods.
+
+**Existing deployments:** Installing the CRDs does not rewrite stored relays, and the operator
+keeps running such a relay. The API server accepts other updates to it while `clusterId` is
+unchanged, through CRD validation ratcheting: the `CRDValidationRatcheting` feature gate, on by
+default from Kubernetes 1.30 and always on from 1.33. The platform's CRDs need that feature;
+without it, the API server rejects the `DynamoGraphDeployment` CRD. The API server still rejects
+`globalDiscovery` on such a relay until its `clusterId` has the format.
+
 ##### Reserved DGDR null-deletion directives
 
 **Affected:** Existing DGDR v1beta2 Requests and Runs whose
@@ -150,6 +170,21 @@ Valid stored override documents are not rewritten and serving workloads are not
 rolled by this change.
 
 #### Operator behavior breaking changes
+
+##### PoolRelay Deployments drop fields that their spec no longer sets
+
+**Change:** The operator now removes a field from a `DynamoPoolRelay`'s Deployment once the
+relay's spec stops setting it. Earlier operators kept every field that the Deployment was created
+with.
+
+**Affected:** A relay whose spec changed since its Deployment was created, so that the Deployment
+kept a field the spec no longer sets: for example, an env entry removed from `podTemplate`,
+narrowed resources, or an image moved off `:latest`, which kept `imagePullPolicy: Always`. The
+first reconcile after the upgrade removes that field, and the relay's Pods restart once. Relays
+whose Deployments match their spec do not restart.
+
+**Action:** None. To see beforehand which relays restart, compare each relay's `podTemplate` with
+its `<name>-pool-relay` Deployment.
 
 ##### LPX units-only deployment contract
 
@@ -218,9 +253,9 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 #### Dependency compatibility
 
-##### AISimulate 0.15.0.dev202611230000000114
+##### AISimulate 0.15.0.dev202612010000000115
 
-**Change:** Dynamo now pins AISimulate `0.15.0.dev202611230000000114`, replacing
+**Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
 `0.15.0.dev202611130000000104`. Planner, the DGDR profiler, and mocker workers run the AISimulate
 that their image installs. On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sxm`, `h200_sxm`,
 `l40s`, and `rtx_pro_6000_server`, the new release accepts these backend versions:
@@ -237,6 +272,14 @@ execution profile loads only when the pinned release compiles the same engine as
 the profile, so profiles generated with the old pin can fail to load, although both releases use
 engine spec schema version 30.
 
+The new release no longer packages its operation-latency tables. The first process in a container
+that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
+revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim/data`), and verifies their
+hashes. The download is about 250 MiB, and the tables that the process then writes next to it take
+about 250 MiB more. Later processes that share the cache make no network call. Without the tables,
+a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=1`, fails with
+`MissingDataError`.
+
 **Affected:**
 
 - Planner configurations whose `ais_perf_model` entries set a `backend_version` that the new
@@ -244,6 +287,10 @@ engine spec schema version 30.
 - Planner configurations that load an execution-profile dataset generated with the old pin. Loading
   can fail with `compiled baseline differs from the profile basis`.
 - Mocker workers whose `--ais-perf-model` sets a version that the new release no longer accepts.
+- Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model, and frontend
+  and standalone router Pods that run with `--router-prefill-load-model ais`, when they cannot
+  reach `huggingface.co` or set `HF_HUB_OFFLINE=1`. Every `deploy-v1beta1*.template.yaml` under
+  `recipes/templates/` sets `HF_HUB_OFFLINE=1` on every component.
 
 **Action:**
 
@@ -265,6 +312,13 @@ engine spec schema version 30.
    This field selects AISimulate performance data. It does not upgrade the inference engine. The
    new release has no data for the versions that it no longer accepts. If your workers keep such a
    version, select the accepted version that is closest to it.
+3. Where those Pods cannot reach `huggingface.co` or set `HF_HUB_OFFLINE=1`, download the dataset
+   revision that the release pins on a host that can, mount it into the Pods, and set
+   `AISIM_OP_LATENCY_LOCAL` to that directory. `aisim data fetch --category op-latency` downloads
+   that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and
+   `aisim_core.data.default_systems.op_latency_pin()` returns the repository and the commit.
+   `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts elsewhere,
+   point `AISIM_DATA_CACHE` at a persistent volume.
 
 **Existing deployments:** A running DGD keeps the AISimulate version of the images that it names
 until you change those images. An operator upgrade alone moves new profiling work to the new pin:
