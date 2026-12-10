@@ -795,19 +795,19 @@ struct RemotePrefill {
 fn park_or_abort_lifecycle(
     lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
     migration_state: Option<&MigrationState>,
-    error: &(dyn std::error::Error + Send + Sync + 'static),
+    error: Option<&(dyn std::error::Error + Send + Sync + 'static)>,
 ) {
     let Some(mut lifecycle) = lifecycle else {
         return;
     };
     // Most requests carry no migration state: ask for it before walking the error chain.
     if let Some(state) = migration_state
-        && crate::migration::is_migratable(error)
+        && error.is_some_and(|error| crate::migration::is_migratable(error))
     {
         lifecycle.prepare_retry();
         state.store_request_lifecycle(lifecycle);
     } else {
-        lifecycle.abort(Some(owned_abort_error(error)));
+        lifecycle.abort(error.map(owned_abort_error));
     }
 }
 
@@ -848,17 +848,11 @@ fn observe_classifier_lifecycle(
                     }
                     match classify_response_item(&item) {
                         ResponseItemOutcome::Failed => {
-                            if let Some(state) = migration_state.as_ref()
-                                && item
-                                    .error
-                                    .as_ref()
-                                    .is_some_and(|error| crate::migration::is_migratable(error))
-                            {
-                                lifecycle.prepare_retry();
-                                state.store_request_lifecycle(lifecycle);
-                            } else {
-                                lifecycle.abort(item.error.as_ref().map(|error| owned_abort_error(error)));
-                            }
+                            park_or_abort_lifecycle(
+                                Some(lifecycle),
+                                migration_state.as_ref(),
+                                item.error.as_ref().map(|error| error as _),
+                            );
                             yield item;
                             return;
                         }
@@ -894,7 +888,7 @@ fn drive_lifecycle(
             None => response_stream,
         }),
         Err(error) => {
-            park_or_abort_lifecycle(lifecycle, migration_state.as_ref(), error.as_ref());
+            park_or_abort_lifecycle(lifecycle, migration_state.as_ref(), Some(error.as_ref()));
             Err(error)
         }
     }
@@ -1084,7 +1078,11 @@ impl PrefillRouter {
                             classifier_error,
                         ));
                     }
-                    park_or_abort_lifecycle(Some(lc), migration_state.as_ref(), error.as_ref());
+                    park_or_abort_lifecycle(
+                        Some(lc),
+                        migration_state.as_ref(),
+                        Some(error.as_ref()),
+                    );
                 }
                 log_prefill_failure(&error);
                 return Err(error);
