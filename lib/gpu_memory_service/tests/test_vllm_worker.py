@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -98,7 +99,7 @@ def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
     reason="this vLLM has no deferred free-memory check",
 )
 def test_v1_worker_measures_startup_memory_after_taking_the_weights_lock(
-    monkeypatch, caplog
+    monkeypatch,
 ):
     import torch
     from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
@@ -144,18 +145,26 @@ def test_v1_worker_measures_startup_memory_after_taking_the_weights_lock(
     )
     worker._external_weight_charges = SimpleNamespace(fallback_bytes=0, current_bytes=0)
 
-    with caplog.at_level("INFO", logger=gms_v1_worker.__name__):
+    # A handler on the worker's own logger sees the record whether or not an
+    # ancestor logger propagates.
+    records = []
+    handler = logging.Handler(level=logging.INFO)
+    handler.emit = records.append
+    worker_logger = logging.getLogger(gms_v1_worker.__name__)
+    level = worker_logger.level
+    worker_logger.addHandler(handler)
+    worker_logger.setLevel(logging.INFO)
+    try:
         worker.init_device()
+    finally:
+        worker_logger.setLevel(level)
+        worker_logger.removeHandler(handler)
     # vLLM runs its free-memory check here, against the startup snapshot.
     worker.disable_extensible_kv_cache()
 
     assert worker.init_snapshot.free_memory == 263 * gib
     assert worker.requested_memory <= worker.init_snapshot.free_memory
-    assert [
-        (record.levelname, record.getMessage())
-        for record in caplog.records
-        if record.name == gms_v1_worker.__name__
-    ] == [
+    assert [(record.levelname, record.getMessage()) for record in records] == [
         (
             "WARNING",
             "GMS V1 re-measured vLLM's startup memory after taking the weights "
