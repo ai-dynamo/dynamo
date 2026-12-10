@@ -685,11 +685,14 @@ async fn prefill_classifier_terminal_one_token_prefill_completes_lifecycle() {
     )
     .await;
 
-    let stream = fixture
-        .run("req-term", test_request(vec![1, 2, 3]))
-        .await
-        .unwrap();
+    let mut request = test_request(vec![1, 2, 3]);
+    let tracker = request.ensure_tracker().clone();
+    let stream = fixture.run("req-term", request).await.unwrap();
     assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    assert!(
+        tracker.classifier_progress().is_some(),
+        "the frontend records how the reply ended through the tracker, on this path too"
+    );
     assert_eq!(prefill_dispatch.calls(), 1);
     assert_eq!(decode_dispatch.calls(), 0);
 
