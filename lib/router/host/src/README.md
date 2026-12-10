@@ -125,11 +125,11 @@ Successful consumption adds no cleanup wait.
 
 ### Classifier ownership in disaggregated serving
 
-- `PrefillRouter` installs the classifier on each KV-routed prefill binding. The bindings of
-  one `PrefillRouter` share one classifier runtime, so the classifier keeps its state when the
-  prefill target is rebuilt. Its context reports the workers and the block size of the
-  binding that activated last; a classifier reads `block_size()` where it uses it. The runtime
-  is scoped to the router's cancellation token.
+- `PrefillRouter` installs the classifier, when the frontend configures one, on each
+  KV-routed prefill binding. The bindings of one `PrefillRouter` share one classifier runtime,
+  so the classifier keeps its state when the prefill target is rebuilt. Its context reports
+  the workers and the block size of the binding that activated last; a classifier reads
+  `block_size()` where it uses it. The runtime is scoped to the router's cancellation token.
 - `PrefillRouter` starts the lifecycle, or resumes the one a failed attempt parked in
   `migration_state`, before prefill selection. The prefill scheduler classifies, queues and
   gates the request. `PrefillRouter` then emits `Sent(prefill_worker)` and judges the decode
@@ -137,8 +137,9 @@ Successful consumption adds no cleanup wait.
   a clean end, and `Aborted` on a client stop, a failed terminal frame, or an error item. An
   error that migration can retry parks the lifecycle instead. A prefill that finishes the
   whole request completes the lifecycle directly.
-- Every event names the prefill worker, also while a decode worker streams the response. The
-  classifier's worker view and its gate's targets are prefill workers.
+- No event names a decode worker. `Sent`, `Responding` and `Completed` name the prefill
+  worker, also while a decode worker streams the response, and `Aborted` names it when one
+  was selected. The classifier's worker view and its gate's targets are prefill workers.
 - A retry is not classified again, and `PrefillRouter` resumes its parked lifecycle on
   whatever path the retry takes, so decode never resumes it. Only a binding with the
   classifier reports a worker. With no prefill target the retry passes through to decode. On

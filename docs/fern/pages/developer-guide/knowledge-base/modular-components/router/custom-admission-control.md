@@ -33,7 +33,7 @@ flowchart TD
 
 A classifier can work with either built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo enforces worker eligibility, hard pins, and reservations.
 
-This guide uses the embedded KV router in `dynamo.frontend`. Classification runs on aggregated routing and, in disaggregated serving, on the prefill hop: Dynamo classifies, queues, and gates a request before remote prefill starts, and the decode hop does not queue it again. The prefill hop must use KV routing. While no prefill worker set is active, or when the prefill hop uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. Standalone selection, including standalone EPP, does not support a configured classifier.
+This guide uses the embedded KV router in `dynamo.frontend`. Classification runs on aggregated routing and, in disaggregated serving, on the prefill hop: Dynamo classifies, queues, and gates a request before remote prefill starts, and the decode hop does not queue it again. The prefill hop must use KV routing. When the decode worker set has no prefill worker set to pair with, or when the prefill hop uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. While a paired prefill worker set is still activating, requests fail with a retryable error instead. Standalone selection, including standalone EPP, does not support a configured classifier.
 
 ## Build the Classifier
 
@@ -374,7 +374,7 @@ Implement `on_event` when the classifier tracks active requests or session capac
 | `Completed` | Release request state and read final context-token usage when available |
 | `Aborted` | Release request state after rejection, cancellation, or failure |
 
-In disaggregated serving, `worker` in every event is the prefill worker that received the request, including while a decode worker streams the response. The decode worker is not reported, and the `workers` view and a gate's targets are prefill workers.
+In disaggregated serving, an event's `worker` is a prefill worker, including while a decode worker streams the response. The decode worker is not reported, and the `workers` view and a gate's targets are prefill workers. `Sent`, `Responding`, and `Completed` name the prefill worker that received the request. `Aborted` names the prefill worker that was selected, also when dispatch to it failed, and names none when the request failed before selection. No retry is classified again. A retry on a KV-routed prefill hop reports the prefill worker it is sent to. A retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, reports no worker of its own, and its final event names the prefill worker of the classified attempt.
 
 Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/thunderagent/request_classifier/mod.rs).
 
