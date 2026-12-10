@@ -20,7 +20,7 @@ use dynamo_protocols::types::{
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use futures::StreamExt;
 
-#[path = "../../../../runtime/src/test_utils.rs"]
+#[path = "../../../runtime/src/test_utils.rs"]
 mod test_utils;
 
 fn get_text(content: &ChatCompletionMessageContent) -> &str {
@@ -130,6 +130,7 @@ async fn test_openai_chat_edge_case_invalid_deserialize_error() {
     .await;
 
     assert!(result.is_err());
+    // insta::assert_debug_snapshot!(result);
 }
 
 // =============================
@@ -144,6 +145,7 @@ async fn test_openai_cmpl_stream() {
             .await
             .unwrap();
 
+    // todo: provide a cleaner way to extract the content from choices
     assert_eq!(
         result.inner.choices.first().unwrap().content(),
         " This is a question that is often asked by those outside of AI research and development"
@@ -821,7 +823,10 @@ async fn test_muse_unified_batch_finalize_suppresses_calls_when_disabled() {
 
 /// Fix A: a guided-JSON response that legitimately contains zero tool calls
 /// (`[]` under `tool_choice: "required"`) must not wipe the batch's original raw
-/// text.
+/// text. Before the fix, the muse unified block's guided-JSON success arm
+/// (`Ok((calls, String::new(), String::new()))`) fed into an unconditional
+/// `choice.text = content`, which always blanked `choice.text` to empty
+/// regardless of whether the guided parse actually produced any calls.
 #[tokio::test]
 async fn test_muse_unified_batch_guided_json_zero_calls_preserves_original_text() {
     let raw = "[]";
@@ -847,6 +852,13 @@ async fn test_muse_unified_batch_guided_json_zero_calls_preserves_original_text(
     );
 }
 
+/// Devin Review finding (PR #12576): the muse batch finalize's zero-calls guard
+/// must only preserve raw text for the guided-JSON placeholder-content case
+/// (Fix A). A plain muse turn with NO tool call at all is the common case for
+/// muse responses and must have its markup stripped just like the sibling
+/// Qwen3 block does unconditionally — before this fix, ANY zero-calls result
+/// (not just the guided-JSON placeholder) skipped `choice.text = content`,
+/// leaking raw `<|start|>...<|message|>` control tokens to the client.
 #[tokio::test]
 async fn test_muse_unified_batch_toolless_response_strips_markup() {
     let raw = "<|start|>assistant to=user<|message|>Hello there.<|eot|>";
@@ -871,6 +883,9 @@ async fn test_muse_unified_batch_toolless_response_strips_markup() {
     );
 }
 
+/// Build a stream delta that carries ONLY `reasoning_content`, no visible text —
+/// used to pre-populate `choice.reasoning_content` via the normal per-delta
+/// aggregation path before the muse unified finalize block runs.
 #[allow(deprecated)]
 fn make_stream_delta_with_reasoning(
     reasoning_content: &str,
@@ -907,6 +922,12 @@ fn make_stream_delta_with_reasoning(
     })
 }
 
+/// Fix B: the muse unified finalize's reasoning merge must APPEND newly recovered
+/// reasoning onto any `reasoning_content` the normal per-delta aggregation already
+/// populated, not overwrite-only-if-`None`. Before the fix,
+/// `if choice.reasoning_content.is_none() && !reasoning.is_empty()` meant any
+/// pre-existing `reasoning_content` silently discarded whatever the unified parse
+/// step went on to recover.
 #[tokio::test]
 async fn test_muse_unified_batch_finalize_appends_to_existing_reasoning_content() {
     let mut deltas = vec![make_stream_delta_with_reasoning("Pre-populated. ")];
@@ -929,6 +950,15 @@ async fn test_muse_unified_batch_finalize_appends_to_existing_reasoning_content(
     );
 }
 
+/// Fix C: a COMPLETE `<tool_call>...</tool_call>` span that only appears inside a
+/// quoted parameter value must not be misclassified as real native tool-call
+/// markup by the guided-JSON failure fallback. Before the fix,
+/// `parse_complete_tool_output` used
+/// `dynamo_parsers::tool_calling::detect_tool_call_start`, which does a naive
+/// substring search: it would false-positive on `<tool_call>` appearing only as
+/// quoted illustrative text, misrouting prose that never contained a real
+/// tool-call request into the native hermes parser, which would then actually
+/// extract and execute the quoted example as a bogus tool call.
 #[tokio::test]
 async fn test_hermes_batch_guided_json_failure_ignores_quoted_marker_substring() {
     // Pins the parser's quote-aware compatibility policy (not the default).
@@ -989,6 +1019,13 @@ async fn test_batch_experimental_flag_rejects_unsupported_v2_parser() {
     assert!(error.to_string().contains("DYN_PARSER_VERSION=2"));
 }
 
+/// CodeRabbit finding (PR #12576, Major): the native-fallback-after-guided-error
+/// path can recover real reasoning/content while finding zero tool calls (e.g. a
+/// guided-JSON-required request whose model output isn't valid JSON at all, but
+/// carries recognizable native muse markup). Before the fix this shared the same
+/// `!calls_is_empty` gate as the guided-JSON placeholder case, so the recovered
+/// content was discarded and raw markup stayed in `choice.text` even though this
+/// branch's `content` is real stripped text, not a synthetic placeholder.
 #[tokio::test]
 async fn test_muse_unified_batch_native_fallback_zero_calls_still_strips_markup() {
     let raw = "<|start|>assistant to=self<|message|>Look it up.<|eom|>\

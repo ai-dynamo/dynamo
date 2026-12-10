@@ -8,11 +8,12 @@ use dynamo_frontend_protocols::{
         common_ext::{CommonExt, CommonExtProvider},
         completions::NvCreateCompletionRequest,
     },
-    worker::{SamplingOptionsProvider, StopConditionsProvider},
+    worker::StopConditionsProvider,
 };
 
 #[test]
 fn test_chat_completions_ignore_eos_from_common() {
+    // Test that ignore_eos can be specified at root level
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -51,11 +52,14 @@ fn test_completions_include_stop_str_in_output_from_common() {
 
     let request: NvCreateCompletionRequest = serde_json::from_str(json_str).unwrap();
     assert_eq!(request.common.include_stop_str_in_output, Some(true));
+    // When exposed on completions, this should also be available via the provider
     assert_eq!(request.get_include_stop_str_in_output(), Some(true));
 }
 
 #[test]
 fn test_sampling_parameters_include_stop_str_in_output_extraction() {
+    use dynamo_frontend_protocols::worker::SamplingOptionsProvider;
+
     let request = NvCreateChatCompletionRequest {
         responses_tools: None,
         chat_template_tools: None,
@@ -79,6 +83,7 @@ fn test_sampling_parameters_include_stop_str_in_output_extraction() {
 }
 
 fn chat_request_with_top_p(top_p: f32) -> NvCreateChatCompletionRequest {
+    // helper to create a chat request with a specific top_p value for testing
     serde_json::from_value(serde_json::json!({
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -89,6 +94,9 @@ fn chat_request_with_top_p(top_p: f32) -> NvCreateChatCompletionRequest {
 
 #[test]
 fn test_sampling_options_reject_zero_top_p() {
+    // Test that top_p = 0 is rejected
+    use dynamo_frontend_protocols::worker::SamplingOptionsProvider;
+
     let error = chat_request_with_top_p(0.0)
         .extract_sampling_options()
         .expect_err("top_p = 0 must be rejected");
@@ -101,6 +109,9 @@ fn test_sampling_options_reject_zero_top_p() {
 
 #[test]
 fn test_sampling_options_accept_valid_top_p() {
+    // Test that valid top_p values are accepted
+    use dynamo_frontend_protocols::worker::SamplingOptionsProvider;
+
     for top_p in [0.0001, 0.5, 1.0] {
         let sampling = chat_request_with_top_p(top_p)
             .extract_sampling_options()
@@ -111,6 +122,7 @@ fn test_sampling_options_accept_valid_top_p() {
 
 #[test]
 fn test_chat_completions_guided_decoding_from_common() {
+    // Test that guided_json can be specified at root level
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -128,6 +140,7 @@ fn test_chat_completions_guided_decoding_from_common() {
         Some(serde_json::json!({"key": "value"}))
     );
 
+    // Test guided_regex can be specified at root level
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -139,6 +152,7 @@ fn test_chat_completions_guided_decoding_from_common() {
     assert_eq!(request.common.guided_regex, Some("*".to_string()));
     assert_eq!(request.get_guided_regex(), Some("*".to_string()));
 
+    // Test guided_grammar can be specified at root level
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -150,6 +164,7 @@ fn test_chat_completions_guided_decoding_from_common() {
     assert_eq!(request.common.guided_grammar, Some("::=[1-9]".to_string()));
     assert_eq!(request.get_guided_grammar(), Some("::=[1-9]".to_string()));
 
+    // Test guided_choice can be specified at root level
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -167,6 +182,7 @@ fn test_chat_completions_guided_decoding_from_common() {
         Some(vec!["choice1".to_string(), "choice2".to_string()])
     );
 
+    // Test guided_decoding_backend can be specified at root level
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -187,6 +203,7 @@ fn test_chat_completions_guided_decoding_from_common() {
 
 #[test]
 fn test_chat_completions_common_values() {
+    // Test that ignore_eos and guided_regex are read from common (root level)
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -200,6 +217,7 @@ fn test_chat_completions_common_values() {
     assert_eq!(request.common.ignore_eos, Some(false));
     assert_eq!(request.common.guided_regex, Some(".*".to_string()));
     assert_eq!(request.get_guided_regex(), Some(".*".to_string()));
+    // Verify extraction through stop conditions
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.ignore_eos, Some(false));
     assert_eq!(stop_conditions.min_tokens, Some(50));
@@ -207,6 +225,7 @@ fn test_chat_completions_common_values() {
 
 #[test]
 fn test_max_thinking_tokens_extraction() {
+    // Test that max_thinking_tokens is extracted from nvext to StopConditions
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -217,14 +236,17 @@ fn test_max_thinking_tokens_extraction() {
 
     let request: NvCreateChatCompletionRequest = serde_json::from_str(json_str).unwrap();
 
+    // Verify nvext parsing
     assert_eq!(
         request.nvext.as_ref().unwrap().max_thinking_tokens,
         Some(1024)
     );
 
+    // Verify extraction to StopConditions
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.max_thinking_tokens, Some(1024));
 
+    // Test with None value
     let json_str_none = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}]
@@ -237,6 +259,7 @@ fn test_max_thinking_tokens_extraction() {
 
 #[test]
 fn test_chat_completions_no_common_values() {
+    // Test that when no common values are set, we get None
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}]
@@ -247,6 +270,7 @@ fn test_chat_completions_no_common_values() {
     assert_eq!(request.common.ignore_eos, None);
     assert_eq!(request.common.guided_json, None);
     assert_eq!(request.get_guided_json(), None);
+    // Verify through stop conditions extraction
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.ignore_eos, None);
     assert_eq!(stop_conditions.min_tokens, None);
@@ -254,6 +278,7 @@ fn test_chat_completions_no_common_values() {
 
 #[test]
 fn test_completions_ignore_eos_from_common() {
+    // Test that ignore_eos can be specified at root level for completions
     let json_str = r#"{
         "model": "test-model",
         "prompt": "Hello world",
@@ -266,6 +291,7 @@ fn test_completions_ignore_eos_from_common() {
     assert_eq!(request.common.ignore_eos, Some(true));
     assert_eq!(request.common.min_tokens, Some(200));
 
+    // Verify through stop conditions extraction
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.ignore_eos, Some(true));
     assert_eq!(stop_conditions.min_tokens, Some(200));
@@ -273,6 +299,7 @@ fn test_completions_ignore_eos_from_common() {
 
 #[test]
 fn test_completions_common_values() {
+    // Test that root-level ignore_eos is read from common for completions
     let json_str = r#"{
         "model": "test-model",
         "prompt": "Hello world",
@@ -283,6 +310,7 @@ fn test_completions_common_values() {
     let request: NvCreateCompletionRequest = serde_json::from_str(json_str).unwrap();
 
     assert_eq!(request.common.ignore_eos, Some(false));
+    // Verify extraction through stop conditions
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.ignore_eos, Some(false));
     assert_eq!(stop_conditions.min_tokens, Some(75));
@@ -290,6 +318,7 @@ fn test_completions_common_values() {
 
 #[test]
 fn test_serialization_preserves_structure() {
+    // Test that serialization preserves the flattened structure
     let request = NvCreateChatCompletionRequest {
         preserve_thinking: None,
         responses_tools: None,
@@ -325,11 +354,13 @@ fn test_serialization_preserves_structure() {
 
     let json = serde_json::to_value(&request).unwrap();
 
+    // Check that fields are at the expected levels
     assert_eq!(json["model"], "test-model");
-    assert_eq!(json["ignore_eos"], true);
-    assert_eq!(json["min_tokens"], 100);
-    assert_eq!(json["nvext"]["greed_sampling"], false);
+    assert_eq!(json["ignore_eos"], true); // From common (flattened)
+    assert_eq!(json["min_tokens"], 100); // From common (flattened)
+    assert_eq!(json["nvext"]["greed_sampling"], false); // From nvext
 
+    // Verify extraction through stop conditions
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.ignore_eos, Some(true));
     assert_eq!(stop_conditions.min_tokens, Some(100));
@@ -337,6 +368,7 @@ fn test_serialization_preserves_structure() {
 
 #[test]
 fn test_min_tokens_only_at_root_level() {
+    // Test that min_tokens is only available at root level, not in nvext
     let json_str = r#"{
         "model": "test-model",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -347,12 +379,18 @@ fn test_min_tokens_only_at_root_level() {
 
     assert_eq!(request.common.min_tokens, Some(150));
 
+    // Verify through stop conditions extraction
     let stop_conditions = request.extract_stop_conditions().unwrap();
     assert_eq!(stop_conditions.min_tokens, Some(150));
 }
 
 #[test]
 fn test_sampling_parameters_extraction() {
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+    use dynamo_frontend_protocols::openai::common_ext::CommonExt;
+    use dynamo_frontend_protocols::worker::SamplingOptionsProvider;
+
+    // Test that top_k and repetition_penalty are extracted in sampling options when passed a top level
     let request = NvCreateChatCompletionRequest {
         responses_tools: None,
         chat_template_tools: None,

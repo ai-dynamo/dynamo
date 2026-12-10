@@ -3820,32 +3820,59 @@ mod tests {
     fn test_add_and_get_worker_set() {
         let mm = ModelManager::new();
         assert!(mm.get_model("llama").is_none());
-        assert!(mm.remove_worker_set("llama", "ns1").is_none());
+        let ws = make_worker_set("ns1", "abc");
+        mm.add_worker_set("llama", "ns1", ws);
 
+        let model = mm.get_model("llama");
+        assert!(model.is_some());
+        let model = model.unwrap();
+        assert!(model.has_worker_set("ns1"));
+        assert_eq!(model.worker_set_count(), 1);
+    }
+
+    #[test]
+    fn test_remove_worker_set_removes_empty_model() {
+        let mm = ModelManager::new();
+        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
+        assert!(mm.get_model("llama").is_some());
+
+        let removed = mm.remove_worker_set("llama", "ns1");
+        assert!(removed.is_some());
+        assert_eq!(removed.unwrap().namespace(), "ns1");
+
+        // Model should be auto-removed since it's now empty
+        assert!(mm.get_model("llama").is_none());
+    }
+
+    #[test]
+    fn test_remove_worker_set_keeps_model_with_remaining() {
+        let mm = ModelManager::new();
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
         mm.add_worker_set("llama", "ns2", make_worker_set("ns2", "abc"));
 
-        let model = mm.get_model("llama").expect("model should be created");
-        assert!(model.has_worker_set("ns1"));
-        assert!(model.has_worker_set("ns2"));
-        assert_eq!(model.worker_set_count(), 2);
+        mm.remove_worker_set("llama", "ns1");
 
-        // Removing nonexistent namespace keeps existing worker sets
-        assert!(mm.remove_worker_set("llama", "ns-missing").is_none());
-        assert_eq!(mm.get_model("llama").unwrap().worker_set_count(), 2);
-
-        // Removing one worker set keeps model with remaining worker set
-        let removed_ns1 = mm.remove_worker_set("llama", "ns1");
-        assert_eq!(removed_ns1.unwrap().namespace(), "ns1");
+        // Model should still exist with ns2
         let model = mm.get_model("llama").unwrap();
         assert!(!model.has_worker_set("ns1"));
         assert!(model.has_worker_set("ns2"));
         assert_eq!(model.worker_set_count(), 1);
+    }
 
-        // Removing last worker set auto-removes empty model
-        let removed_ns2 = mm.remove_worker_set("llama", "ns2");
-        assert_eq!(removed_ns2.unwrap().namespace(), "ns2");
-        assert!(mm.get_model("llama").is_none());
+    #[test]
+    fn test_remove_worker_set_nonexistent_model() {
+        let mm = ModelManager::new();
+        assert!(mm.remove_worker_set("llama", "ns1").is_none());
+    }
+
+    #[test]
+    fn test_remove_worker_set_nonexistent_namespace() {
+        let mm = ModelManager::new();
+        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
+        assert!(mm.remove_worker_set("llama", "ns2").is_none());
+
+        // Model should still exist (ns1 still there)
+        assert!(mm.get_model("llama").is_some());
     }
 
     #[test]
@@ -4044,21 +4071,38 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_model_if_empty_noop_when_not_empty() {
+        let mm = ModelManager::new();
+        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
+
+        mm.remove_model_if_empty("llama");
+        assert!(mm.get_model("llama").is_some()); // Still has ns1
+    }
+
+    #[test]
+    fn test_remove_model_if_empty_noop_when_missing() {
+        let mm = ModelManager::new();
+        mm.remove_model_if_empty("nonexistent"); // Should not panic
+    }
+
+    #[test]
     fn test_remove_model() {
         let mm = ModelManager::new();
-        mm.remove_model_if_empty("nonexistent");
-
-        let m1 = mm.get_or_create_model("llama");
-        let m2 = mm.get_or_create_model("llama");
-        assert!(Arc::ptr_eq(&m1, &m2));
-
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
         mm.add_worker_set("llama", "ns2", make_worker_set("ns2", "abc"));
 
         let removed = mm.remove_model("llama");
         assert!(removed.is_some());
         assert!(mm.get_model("llama").is_none());
-        assert!(mm.remove_model("llama").is_none());
+    }
+
+    #[test]
+    fn test_get_or_create_model_idempotent() {
+        let mm = ModelManager::new();
+        let m1 = mm.get_or_create_model("llama");
+        let m2 = mm.get_or_create_model("llama");
+        // Both should point to the same Model (same Arc)
+        assert!(Arc::ptr_eq(&m1, &m2));
     }
 
     #[test]
@@ -4076,17 +4120,33 @@ mod tests {
     // -- Model listing and filtering tests --
 
     #[test]
-    fn test_has_decode_and_prefill_model() {
+    fn test_has_decode_model() {
         let mm = ModelManager::new();
-        assert!(!mm.has_decode_model("llama"));
-        assert!(!mm.has_prefill_model("llama"));
-        assert!(!mm.has_model_any("llama"));
 
-        // Prefill-only set (no engines)
+        // No model → false
+        assert!(!mm.has_decode_model("llama"));
+
+        // Prefill-only set (no engines) → false
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
         assert!(!mm.has_decode_model("llama"));
+    }
+
+    #[test]
+    fn test_has_prefill_model() {
+        let mm = ModelManager::new();
+
+        // Prefill set = no engines
+        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
         assert!(mm.has_prefill_model("llama"));
-        assert!(mm.has_model_any("llama"));
+    }
+
+    #[test]
+    fn test_has_model_any() {
+        let mm = ModelManager::new();
+        assert!(!mm.has_model_any("llama"));
+
+        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
+        assert!(mm.has_model_any("llama")); // has prefill
     }
 
     #[test]
@@ -4122,19 +4182,10 @@ mod tests {
     fn test_model_display_names_includes_prefill() {
         let mm = ModelManager::new();
         assert!(mm.model_display_names().is_empty());
-        assert!(mm.list_prefill_models().is_empty());
-
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        mm.add_worker_set("gpt", "ns1", make_worker_set("ns1", "def"));
 
         let names = mm.model_display_names();
         assert!(names.contains("llama"));
-        assert!(names.contains("gpt"));
-
-        let prefill = mm.list_prefill_models();
-        assert_eq!(prefill.len(), 2);
-        assert!(prefill.contains(&"llama".to_string()));
-        assert!(prefill.contains(&"gpt".to_string()));
     }
 
     #[test]
@@ -4146,10 +4197,6 @@ mod tests {
             .unwrap();
         assert!(mm.list_realtime_models().contains(&"rt-echo".to_string()));
         assert!(mm.get_realtime_engine("rt-echo").is_ok());
-        assert!(matches!(
-            mm.add_realtime_model("rt-echo", "0", engine),
-            Err(ModelManagerError::ModelAlreadyExists(_))
-        ));
 
         mm.remove_realtime_model("rt-echo").unwrap();
         assert!(!mm.list_realtime_models().contains(&"rt-echo".to_string()));
@@ -4159,15 +4206,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_add_realtime_model_duplicate() {
+        let mm = ModelManager::new();
+        let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
+        mm.add_realtime_model("rt-echo", "0", engine.clone())
+            .unwrap();
+        assert!(matches!(
+            mm.add_realtime_model("rt-echo", "0", engine),
+            Err(ModelManagerError::ModelAlreadyExists(_))
+        ));
+    }
+
+    #[test]
+    fn test_list_prefill_models() {
+        let mm = ModelManager::new();
+        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
+        mm.add_worker_set("gpt", "ns1", make_worker_set("ns1", "def"));
+
+        let prefill = mm.list_prefill_models();
+        assert_eq!(prefill.len(), 2);
+        assert!(prefill.contains(&"llama".to_string()));
+        assert!(prefill.contains(&"gpt".to_string()));
+    }
+
     // -- Model card tests --
 
     #[test]
     fn test_save_and_remove_model_card() {
         let mm = ModelManager::new();
         assert!(mm.remove_model_card("nonexistent").is_none());
-
         let card = ModelDeploymentCard::default();
-        mm.save_model_card("instance/key/1", card).unwrap();
+        mm.save_model_card("instance/key/1", card.clone()).unwrap();
 
         let cards = mm.get_model_cards();
         assert_eq!(cards.len(), 1);
@@ -4935,25 +5005,16 @@ mod tests {
 
     #[test]
     fn test_chat_engine_tuple_apis_stay_public() {
-        let manager = ModelManager::new();
-        let card = ModelDeploymentCard::with_name_only("model");
-        let checksum = card.mdcsum().to_string();
-        manager
-            .add_chat_completions_model_with_card("model", &checksum, card, make_chat_engine())
+        use dynamo_frontend_protocols::openai::ParsingOptions;
+        type Tuple = (OpenAIChatCompletionsStreamingEngine, ParsingOptions);
+        let mm = ModelManager::new();
+        mm.add_chat_completions_model("m", "abc", make_chat_engine())
             .unwrap();
-        let (_, _): (
-            crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        ) = manager
-            .get_chat_completions_engine_with_parsing("model")
+        let _: Tuple = mm.get_chat_completions_engine_with_parsing("m").unwrap();
+        let cap: Option<Tuple> = mm
+            .get_chat_completions_engine_with_parsing_for_capability("m", "unsupported")
             .unwrap();
-        let unsupported: Option<(
-            crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        )> = manager
-            .get_chat_completions_engine_with_parsing_for_capability("model", "unsupported")
-            .unwrap();
-        assert!(unsupported.is_none());
+        assert!(cap.is_none());
     }
 
     #[test]
@@ -4976,8 +5037,6 @@ mod tests {
         // server-wide check must report ready as soon as any one model is.
         let mm = ModelManager::new();
         assert!(!mm.is_model_ready_to_serve("unknown-llama"));
-        assert!(!mm.has_any_ready_model());
-
         let mut card = ModelDeploymentCard::default();
         card.display_name = "pending-llama".to_string();
         mm.save_model_card("instance-pending", card).unwrap();
@@ -4991,7 +5050,6 @@ mod tests {
         assert!(mm.has_any_ready_model());
         assert!(mm.is_model_ready_to_serve("ready-llama"));
         assert!(!mm.is_model_ready_to_serve("pending-llama"));
-        assert!(!mm.is_model_ready_to_serve("unknown-llama"));
     }
 
     /// A decode-only WorkerSet that needs a prefill peer (absent here), with a

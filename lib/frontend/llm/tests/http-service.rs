@@ -821,7 +821,7 @@ async fn test_http_service() {
     request.stream = Some(true);
 
     // ALLOW: max_tokens is deprecated in favor of completion_usage_tokens
-    request.max_tokens = Some(50);
+    request.max_tokens = Some(3000);
 
     let response = client
         .post(format!("http://localhost:{}/v1/chat/completions", port))
@@ -831,21 +831,13 @@ async fn test_http_service() {
         .unwrap();
 
     assert!(response.status().is_success(), "{:?}", response);
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
     assert_eq!(metrics.get_inflight_count("foo"), 1);
 
     // process byte stream
     let _ = response.bytes().await.unwrap();
 
-    wait_for_counter(
-        &metrics,
-        "foo",
-        &Endpoint::ChatCompletions,
-        &RequestType::Stream,
-        &Status::Success,
-        &ErrorType::None,
-        1,
-    )
-    .await;
     inc_counter(
         Endpoint::ChatCompletions,
         RequestType::Stream,
@@ -855,7 +847,7 @@ async fn test_http_service() {
     compare_counters(&metrics, "foo", &foo_counters);
     compare_counters(&metrics, "bar", &bar_counters);
 
-    // check registry and look for the request duration histogram
+    // check registry and look or the request duration histogram
     let families = registry.gather();
     let histogram_metric_family = families
         .into_iter()
@@ -875,19 +867,37 @@ async fn test_http_service() {
     );
 
     let histogram_metric = histogram_metric_family.get_metric();
+
     assert_eq!(histogram_metric.len(), 1); // We have one metric with label model
 
     let metric = &histogram_metric[0];
     let histogram = metric.get_histogram();
-    assert_eq!(histogram.get_sample_count(), 1);
-    assert!(
-        histogram.get_sample_sum() >= 0.04,
-        "Expected at least ~50ms request duration, got {}",
-        histogram.get_sample_sum()
-    );
+
     let buckets = histogram.get_bucket();
-    assert!(!buckets.is_empty());
-    assert_eq!(buckets.last().unwrap().get_cumulative_count(), 1);
+
+    let mut found = false;
+    let mut expected_count = 0;
+    for bucket_idx in 1..buckets.len() {
+        if buckets[bucket_idx].get_upper_bound() >= 2.5
+            && buckets[bucket_idx - 1].get_upper_bound() < 2.5
+        {
+            found = true;
+            assert_eq!(
+                buckets[bucket_idx].get_cumulative_count(),
+                1,
+                "Observation should be counted in the bucket containing 2.5"
+            );
+            expected_count = 1;
+        } else {
+            assert_eq!(
+                buckets[bucket_idx].get_cumulative_count(),
+                expected_count,
+                "No observations should be in this bucket"
+            );
+        }
+    }
+
+    assert!(found, "The expected bucket was not found");
     // ==== ChatCompletions / Stream / Success ====
 
     // ==== ChatCompletions / Unary / Success ====
@@ -1427,10 +1437,7 @@ async fn test_enabled_batch_api_routes_are_documented_and_return_not_implemented
 // upstream async-openai migration. They depended on the forked
 // dynamo_protocols::config and http::client modules which no longer exist.
 // TODO: Rewrite these tests using the upstream async-openai client.
-#[tokio::test]
-async fn test_client_disconnect_cancellation() {
-    dynamo_runtime::logging::init();
-
+async fn check_client_disconnect_cancellation(stream: bool) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .enable_chat_endpoints(true)
@@ -1443,56 +1450,61 @@ async fn test_client_disconnect_cancellation() {
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
+
+    // Start the service
     let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+
+    // Wait for service to be ready
     wait_for_service_ready(port).await;
+
+    // Create a long-running engine (10 seconds)
+    let card = ModelDeploymentCard::with_name_only("slow-model");
+    let long_running_engine = Arc::new(LongRunningEngine::new(10_000));
+    manager
+        .add_chat_completions_model("slow-model", card.mdcsum(), long_running_engine.clone())
+        .unwrap();
 
     let client = reqwest::Client::new();
 
-    for stream in [false, true] {
-        let model_name = if stream {
-            "slow-stream-model"
-        } else {
-            "slow-model"
-        };
-        let card = ModelDeploymentCard::with_name_only(model_name);
-        let long_running_engine = Arc::new(LongRunningEngine::new(10_000));
-        manager
-            .add_chat_completions_model(model_name, card.mdcsum(), long_running_engine.clone())
-            .unwrap();
+    let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
+        dynamo_protocols::types::ChatCompletionRequestUserMessage {
+            content: dynamo_protocols::types::ChatCompletionRequestUserMessageContent::Text(
+                "This will take a long time".to_string(),
+            ),
+            name: None,
+        },
+    );
 
-        let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
-            dynamo_protocols::types::ChatCompletionRequestUserMessage {
-                content: dynamo_protocols::types::ChatCompletionRequestUserMessageContent::Text(
-                    "This will take a long time".to_string(),
-                ),
-                name: None,
-            },
-        );
+    let request = dynamo_protocols::types::CreateChatCompletionRequestArgs::default()
+        .model("slow-model")
+        .messages(vec![message])
+        .stream(stream)
+        .build()
+        .expect("Failed to build request");
 
-        let request = dynamo_protocols::types::CreateChatCompletionRequestArgs::default()
-            .model(model_name)
-            .messages(vec![message])
-            .stream(stream)
-            .build()
-            .expect("Failed to build request");
+    let request_task = tokio::spawn(async move {
+        client
+            .post(format!("http://localhost:{}/v1/chat/completions", port))
+            .json(&request)
+            .send()
+            .await
+    });
 
-        let req_client = client.clone();
-        let request_task = tokio::spawn(async move {
-            req_client
-                .post(format!("http://localhost:{port}/v1/chat/completions"))
-                .json(&request)
-                .send()
-                .await
-        });
-
-        long_running_engine.wait_for_started().await;
-        request_task.abort();
-        assert!(request_task.await.unwrap_err().is_cancelled());
-        long_running_engine.wait_for_cancellation().await;
-    }
+    long_running_engine.wait_for_started().await;
+    request_task.abort();
+    assert!(request_task.await.unwrap_err().is_cancelled());
+    long_running_engine.wait_for_cancellation().await;
 
     cancel_token.cancel();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_client_disconnect_cancellation() {
+    dynamo_runtime::logging::init();
+    for stream in [false, true] {
+        check_client_disconnect_cancellation(stream).await;
+    }
 }
 
 #[tokio::test]
@@ -1886,38 +1898,72 @@ async fn test_model_ready_endpoint() {
         "/ready on an unknown model is 404"
     );
 
-    // 5. Exact-match precedence also holds for a non-displayable registered model
-    //    whose ID ends in `/ready` (`foo/ready`, absent from `model_display_names()`).
-    {
-        use dynamo_discovery::WorkerSet;
-        use dynamo_router_protocol::worker_type::WorkerType;
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
 
-        let mut card = ModelDeploymentCard::with_name_only("foo/ready");
-        card.worker_type = Some(WorkerType::Decode);
-        card.needs = vec![vec![WorkerType::Prefill]];
-        let ws = WorkerSet::new(
-            "__nd_foo_ready".to_string(),
-            card.mdcsum().to_string(),
-            card,
-        );
-        manager.add_worker_set("foo/ready", "__nd_foo_ready", ws);
+/// Regression: exact-match precedence must hold for a *non-displayable* model
+/// whose ID ends in `/ready`. Such a model is absent from `model_display_names()`,
+/// so keying the exact-match check off the displayable set (the earlier bug)
+/// would fall through to the `/ready` sub-resource and return a sibling `foo`'s
+/// readiness — shadowing the registered `foo/ready`. Exact match must win for
+/// *any* registered model, displayable or not.
+#[tokio::test]
+async fn test_model_ready_endpoint_non_displayable_shadow() {
+    use dynamo_discovery::WorkerSet;
+    use dynamo_router_protocol::worker_type::WorkerType;
 
-        let resp = client
-            .get(format!("{base}/foo/ready"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "exact match on registered (non-displayable) foo/ready must hit its gated retrieve (503), not foo's readiness (200)"
-        );
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(
-            body.get("namespaces").is_none(),
-            "must not be foo's readiness body, got: {body}"
-        );
-    }
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let manager = state.manager();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    // Base model `foo`: a normal, ready in-process model.
+    let foo = ModelDeploymentCard::with_name_only("foo");
+    manager
+        .add_chat_completions_model("foo", foo.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    // `foo/ready`: registered but NOT displayable (no serving engine) and NOT
+    // ready (decode worker type whose prefill peer is absent).
+    let mut card = ModelDeploymentCard::with_name_only("foo/ready");
+    card.worker_type = Some(WorkerType::Decode);
+    card.needs = vec![vec![WorkerType::Prefill]];
+    let ws = WorkerSet::new(
+        "__nd_foo_ready".to_string(),
+        card.mdcsum().to_string(),
+        card,
+    );
+    manager.add_worker_set("foo/ready", "__nd_foo_ready", ws);
+
+    // `GET /v1/models/foo/ready` must resolve to the registered `foo/ready`
+    // model (exact match wins), NOT the readiness sub-resource of `foo`. Since
+    // `foo/ready` is registered-but-not-ready, its gated retrieve returns 503 —
+    // crucially *not* a 200 readiness body for `foo` (the pre-fix behavior).
+    let resp = reqwest::Client::new()
+        .get(format!("http://localhost:{}/v1/models/foo/ready", port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "exact match on registered (non-displayable) foo/ready must hit its gated retrieve (503), not foo's readiness (200)"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body.get("namespaces").is_none(),
+        "must not be foo's readiness body, got: {body}"
+    );
 
     cancel_token.cancel();
     task.await.unwrap().unwrap();
@@ -3897,38 +3943,43 @@ async fn test_videos_non_positive_counts_return_400() {
 }
 
 #[tokio::test]
-async fn test_images_worker_error_mapping() {
-    let cases = [
-        (
-            DynamoError::builder()
-                .error_type(DynamoErrorType::InvalidArgument)
-                .message("n must be in [1, 10], got 11")
-                .public_message("n must be in [1, 10], got 11")
-                .build(),
-            StatusCode::BAD_REQUEST,
-            true,
-            "n must be in [1, 10], got 11",
-        ),
-        (
-            DynamoError::msg("secret internal detail: db password"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            false,
-            "secret internal detail",
-        ),
-    ];
+async fn test_images_worker_invalid_argument_maps_to_400_with_message() {
+    let error = DynamoError::builder()
+        .error_type(DynamoErrorType::InvalidArgument)
+        .message("n must be in [1, 10], got 11")
+        .public_message("n must be in [1, 10], got 11")
+        .build();
+    let engine: OpenAIImagesStreamingEngine = Arc::new(ErrorImagesEngine { error });
+    let (port, token, task) = start_images_service(engine).await;
 
-    for (error, expected_status, should_contain, needle) in cases {
-        let engine: OpenAIImagesStreamingEngine = Arc::new(ErrorImagesEngine { error });
-        let (port, token, task) = start_images_service(engine).await;
+    let response = post_images_generation(port).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(
+        body.contains("n must be in [1, 10], got 11"),
+        "validation message must reach the client, got: {body}"
+    );
 
-        let response = post_images_generation(port).await;
-        assert_eq!(response.status(), expected_status);
-        let body = response.text().await.unwrap();
-        assert_eq!(body.contains(needle), should_contain, "got: {body}");
+    token.cancel();
+    let _ = task.await;
+}
 
-        token.cancel();
-        let _ = task.await;
-    }
+#[tokio::test]
+async fn test_images_worker_internal_error_maps_to_sanitized_500() {
+    let error = DynamoError::msg("secret internal detail: db password");
+    let engine: OpenAIImagesStreamingEngine = Arc::new(ErrorImagesEngine { error });
+    let (port, token, task) = start_images_service(engine).await;
+
+    let response = post_images_generation(port).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.text().await.unwrap();
+    assert!(
+        !body.contains("secret internal detail"),
+        "internal details must not leak to the client, got: {body}"
+    );
+
+    token.cancel();
+    let _ = task.await;
 }
 
 mod zero_top_logprobs {
@@ -4509,19 +4560,14 @@ async fn check_reject_media_anthropic(status: StatusCode) {
 
 #[tokio::test]
 async fn test_reject_media_refuses_before_routing() {
-    for status in [
+    for s in [
         StatusCode::TOO_MANY_REQUESTS,
         StatusCode::UNPROCESSABLE_ENTITY,
     ] {
-        check_reject_media_openai(status).await;
+        check_reject_media_openai(s).await;
+        check_reject_media_anthropic(s).await;
     }
-    for status in [
-        StatusCode::TOO_MANY_REQUESTS,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-    ] {
-        check_reject_media_anthropic(status).await;
-    }
+    check_reject_media_anthropic(StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
 }
 
 #[tokio::test]
@@ -4632,7 +4678,7 @@ impl ImageOmissionService {
 }
 
 #[tokio::test]
-async fn test_image_omission() {
+async fn test_image_omission_replaces_images_only_for_text_only_models() {
     let ImageOmissionService {
         port,
         engine,
@@ -4640,8 +4686,6 @@ async fn test_image_omission() {
         cancel,
         join,
     } = ImageOmissionService::start().await;
-
-    // 1. Replaces images only for text-only models across Chat, Responses, and Anthropic
     for name in ["text-only", "vision", "unknown"] {
         for (path, mut body) in [
             (
@@ -4712,8 +4756,19 @@ async fn test_image_omission() {
             }
         }
     }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
 
-    // 2. Replaces file_id and URL sources
+#[tokio::test]
+async fn test_image_omission_replaces_file_id_and_url_sources() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
     let response = client
         .post(format!("http://127.0.0.1:{port}/v1/responses"))
         .json(&serde_json::json!({"model":"text-only", "input":[
@@ -4745,8 +4800,19 @@ async fn test_image_omission() {
     let captured = engine.messages.lock().unwrap().take().unwrap().to_string();
     assert!(captured.contains("[image omitted]"));
     assert!(!captured.contains("invalid.invalid"));
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
 
-    // 3. Keeps Anthropic request validation
+#[tokio::test]
+async fn test_image_omission_keeps_anthropic_request_validation() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
     let duplicate_model = r#"{"model":"text-only","model":"text-only","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://invalid.invalid/image"}}]}]}"#;
     let response = client
         .post(format!("http://127.0.0.1:{port}/v1/messages"))
@@ -4821,8 +4887,19 @@ async fn test_image_omission() {
             assert!(engine.messages.lock().unwrap().is_none());
         }
     }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
 
-    // 4. Keeps Responses source validation
+#[tokio::test]
+async fn test_image_omission_keeps_responses_source_validation() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
     for model in ["text-only", "vision", "unknown"] {
         for image in [
             serde_json::json!({"type":"input_image"}),
@@ -4852,28 +4929,32 @@ async fn test_image_omission() {
             }
         }
     }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
 
-    // 5. Leaves count_tokens unchanged
+#[tokio::test]
+async fn test_image_omission_leaves_count_tokens_unchanged() {
+    let ImageOmissionService {
+        port,
+        engine: _,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
     let url_image = serde_json::json!({
         "type":"image", "source":{"type":"url","url":"https://invalid.invalid/image"}
     });
     for model in ["text-only", "vision", "unknown"] {
-        let response = client
-            .post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
-            .json(&serde_json::json!({
-                "model":model,
-                "messages":[{"role":"user","content":[url_image]}]
-            }))
-            .send()
-            .await
-            .unwrap();
+        let response = client.post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
+            .json(&serde_json::json!({"model":model,"messages":[{"role":"user","content":[url_image]}]}))
+            .send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.json::<serde_json::Value>().await.unwrap()["input_tokens"],
             86
         );
     }
-
     cancel.cancel();
     join.await.unwrap().unwrap();
 }

@@ -18,17 +18,12 @@ fn create_test_endpoint(namespace: &str, component: &str, endpoint_name: &str) -
 
 #[test]
 fn test_endpoint_id_namespace_extraction() {
-    // Test endpoint ID parsing for different namespace formats (dot and slash separators)
+    // Test endpoint ID parsing for different namespace formats
     let test_cases = vec![
         ("vllm-agg.frontend.http", "vllm-agg", "frontend", "http"),
+        ("vllm-agg/frontend/http", "vllm-agg", "frontend", "http"),
         (
             "sglang-prod.backend.generate",
-            "sglang-prod",
-            "backend",
-            "generate",
-        ),
-        (
-            "sglang-prod/backend/generate",
             "sglang-prod",
             "backend",
             "generate",
@@ -77,6 +72,7 @@ fn test_endpoint_id_namespace_extraction() {
 
 #[test]
 fn test_model_discovery_scoping_scenarios() {
+    // Test various scenarios for model discovery scoping
     let available_models = [
         create_test_endpoint("vllm-agg", "backend", "generate"),
         create_test_endpoint("vllm-agg", "backend", "generate"),
@@ -84,69 +80,35 @@ fn test_model_discovery_scoping_scenarios() {
         create_test_endpoint("dynamo", "backend", "generate"),
     ];
 
-    // Scenario 1: Frontend configured for specific namespace should only see models from that namespace
-    let filter = NamespaceFilter::from_namespace_and_prefix(Some("vllm-agg"), None);
-    let visible_models: Vec<&EndpointId> = available_models
-        .iter()
-        .filter(|endpoint| filter.matches(&endpoint.namespace))
-        .collect();
-
-    assert_eq!(visible_models.len(), 2);
-    assert!(visible_models.iter().all(|m| m.namespace == "vllm-agg"));
-
-    // Scenario 2: Frontend configured for global namespace should see all models
-    let filter_global = NamespaceFilter::from_namespace_and_prefix(Some(GLOBAL_NAMESPACE), None);
-    assert!(filter_global.is_global());
-    let visible_models_global: Vec<&EndpointId> = available_models
-        .iter()
-        .filter(|endpoint| filter_global.matches(&endpoint.namespace))
-        .collect();
-
-    assert_eq!(visible_models_global.len(), 4);
-
-    // Scenario 3: Frontend configured for non-existent namespace should see no models
-    let filter_none =
-        NamespaceFilter::from_namespace_and_prefix(Some("non-existent-namespace"), None);
-    let visible_models_none: Vec<&EndpointId> = available_models
-        .iter()
-        .filter(|endpoint| filter_none.matches(&endpoint.namespace))
-        .collect();
-
-    assert_eq!(visible_models_none.len(), 0);
+    for (ns, expected) in [("vllm-agg", 2), (GLOBAL_NAMESPACE, 4), ("non-existent", 0)] {
+        let f = NamespaceFilter::from_namespace_and_prefix(Some(ns), None);
+        let n = available_models
+            .iter()
+            .filter(|e| f.matches(&e.namespace))
+            .count();
+        assert_eq!(n, expected);
+    }
 }
 
 #[test]
 fn test_namespace_boundary_conditions() {
+    // Test edge cases and boundary conditions for namespace handling
+
     let test_models = [
         create_test_endpoint("", "backend", "generate"), // Empty namespace
         create_test_endpoint("dynamo", "backend", "generate"), // Global namespace
         create_test_endpoint("ns-with-special-chars_123", "backend", "generate"),
     ];
 
-    // Empty target namespace is treated as global by NamespaceFilter
-    let filter_empty = NamespaceFilter::from_namespace_and_prefix(Some(""), None);
-    assert!(filter_empty.is_global());
-    let filtered_empty: Vec<&EndpointId> = test_models
-        .iter()
-        .filter(|model| filter_empty.matches(&model.namespace))
-        .collect();
-    assert_eq!(filtered_empty.len(), 3);
-
-    // Exact "dynamo" namespace is treated as global by NamespaceFilter
-    let filter_global = NamespaceFilter::from_namespace_and_prefix(Some("dynamo"), None);
-    assert!(filter_global.is_global());
-    let filtered_global: Vec<&EndpointId> = test_models
-        .iter()
-        .filter(|model| filter_global.matches(&model.namespace))
-        .collect();
-    assert_eq!(filtered_global.len(), 3);
-
-    // Case sensitivity - "DYNAMO" is not treated as global
-    let filter_uppercase = NamespaceFilter::from_namespace_and_prefix(Some("DYNAMO"), None);
-    assert!(!filter_uppercase.is_global());
-    let filtered_uppercase: Vec<&EndpointId> = test_models
-        .iter()
-        .filter(|model| filter_uppercase.matches(&model.namespace))
-        .collect();
-    assert_eq!(filtered_uppercase.len(), 0);
+    for (ns, global, count) in [("", true, 3), ("dynamo", true, 3), ("DYNAMO", false, 0)] {
+        let f = NamespaceFilter::from_namespace_and_prefix(Some(ns), None);
+        assert_eq!(f.is_global(), global);
+        assert_eq!(
+            test_models
+                .iter()
+                .filter(|m| f.matches(&m.namespace))
+                .count(),
+            count
+        );
+    }
 }

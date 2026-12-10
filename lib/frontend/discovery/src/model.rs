@@ -1390,7 +1390,6 @@ mod tests {
         assert_eq!(model.name(), "llama");
         assert!(model.is_empty());
         assert_eq!(model.worker_set_count(), 0);
-
         let ws = make_worker_set("ns1", "abc");
         model.add_worker_set("ns1".to_string(), ws);
         assert!(!model.is_empty());
@@ -1441,17 +1440,37 @@ mod tests {
     }
 
     #[test]
-    fn test_is_checksum_compatible() {
+    fn test_is_checksum_compatible_no_existing_worker_set() {
         let model = Model::new("llama".to_string());
         // No WorkerSet exists yet — any checksum is compatible
         assert!(model.is_checksum_compatible("ns1", "abc"));
         assert!(model.is_checksum_compatible("ns1", "xyz"));
+    }
 
+    #[test]
+    fn test_is_checksum_compatible_matching_checksum() {
+        let model = Model::new("llama".to_string());
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        // Same ws_key: matching checksum compatible, mismatched incompatible
+
+        // Same ws_key, same checksum → compatible
         assert!(model.is_checksum_compatible("ns1", "abc"));
+    }
+
+    #[test]
+    fn test_is_checksum_compatible_mismatched_checksum() {
+        let model = Model::new("llama".to_string());
+        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
+
+        // Same ws_key, different checksum → incompatible
         assert!(!model.is_checksum_compatible("ns1", "def"));
-        // Different ws_key: any checksum is compatible
+    }
+
+    #[test]
+    fn test_is_checksum_compatible_different_ws_key() {
+        let model = Model::new("llama".to_string());
+        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
+
+        // Different ws_key — no existing WorkerSet for "ns2", so any checksum is fine
         assert!(model.is_checksum_compatible("ns2", "def"));
         assert!(model.is_checksum_compatible("ns2", "abc"));
     }
@@ -2024,76 +2043,72 @@ mod tests {
     }
 
     #[test]
-    fn test_total_workers() {
+    fn test_total_workers_no_watcher() {
         // In-process WorkerSets (no watcher) default to worker_count=1
-        let in_proc = Model::new("llama".to_string());
-        assert_eq!(in_proc.total_workers(), 0);
-        in_proc.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        assert_eq!(in_proc.total_workers(), 1);
-        in_proc.add_worker_set("ns2".to_string(), make_worker_set("ns2", "abc"));
-        assert_eq!(in_proc.total_workers(), 2);
+        let model = Model::new("llama".to_string());
+        assert_eq!(model.total_workers(), 0); // empty model
 
-        // Discovery-watched WorkerSets reflect live watcher counts and update dynamically
-        let watched = Model::new("llama".to_string());
-        let (ws1, tx1) = make_worker_set_with_count("ns1", "abc", vec![1, 2, 3]);
-        let (ws2, tx2) = make_worker_set_with_count("ns2", "abc", vec![10, 20]);
-        watched.add_worker_set("ns1".to_string(), ws1);
-        watched.add_worker_set("ns2".to_string(), ws2);
-        assert_eq!(watched.total_workers(), 5);
+        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
+        assert_eq!(model.total_workers(), 1);
 
+        model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "abc"));
+        assert_eq!(model.total_workers(), 2);
+    }
+
+    #[test]
+    fn test_total_workers_with_watcher() {
+        let model = Model::new("llama".to_string());
+
+        let (ws1, _tx1) = make_worker_set_with_count("ns1", "abc", vec![1, 2, 3]);
+        let (ws2, _tx2) = make_worker_set_with_count("ns2", "abc", vec![10, 20]);
+        model.add_worker_set("ns1".to_string(), ws1);
+        model.add_worker_set("ns2".to_string(), ws2);
+
+        assert_eq!(model.total_workers(), 5); // 3 + 2
+    }
+
+    #[test]
+    fn test_total_workers_updates_dynamically() {
+        let model = Model::new("llama".to_string());
+
+        let (ws1, tx1) = make_worker_set_with_count("ns1", "abc", vec![1, 2]);
+        model.add_worker_set("ns1".to_string(), ws1);
+        assert_eq!(model.total_workers(), 2);
+
+        // Workers leave
         tx1.send(vec![1]).unwrap();
-        assert_eq!(watched.total_workers(), 3);
+        assert_eq!(model.total_workers(), 1);
+
+        // All workers gone
         tx1.send(vec![]).unwrap();
-        tx2.send(vec![]).unwrap();
-        assert_eq!(watched.total_workers(), 0);
+        assert_eq!(model.total_workers(), 0);
     }
 
     #[test]
     fn test_zero_worker_single_set_filtered() {
         let model = Model::new("llama".to_string());
         let (ws, tx) = ws_serving_role("ns1", "abc", WorkerType::Aggregated, vec![], vec![]);
-        let expected_engine = ws.chat_engine.clone().unwrap();
+        let expected = ws.chat_engine.clone().unwrap();
         model.add_worker_set("ns1".to_string(), ws);
-
-        // Real chat_engine is attached, yet 0 workers filters selection to Err.
         assert!(model.get_chat_engine().is_err());
-
-        // When a worker joins, the attached engine is selectable; custom count_workers=0
-        // still filters it out even while namespace readiness is true.
         tx.send(vec![1]).unwrap();
-        let selected = model.get_chat_engine().unwrap();
-        assert!(Arc::ptr_eq(&selected, &expected_engine));
-        assert!(
-            model
-                .select_worker_set_with_worker_count(|ws| ws.chat_engine.clone(), |_| 0)
-                .is_none()
-        );
+        assert!(Arc::ptr_eq(&model.get_chat_engine().unwrap(), &expected));
+        let custom = model.select_worker_set_with_worker_count(|ws| ws.chat_engine.clone(), |_| 0);
+        assert!(custom.is_none());
     }
 
     #[test]
     fn test_zero_worker_multi_set_filtered() {
         let model = Model::new("llama".to_string());
-
-        // Both sets share the ready namespace "ns1" and carry distinct chat engines,
-        // so only the per-set `worker_count == 0` guard skips `ws_zero`.
-        let (ws_zero, _tx_zero) =
-            ws_serving_role("ns1", "abc", WorkerType::Aggregated, vec![], vec![]);
-        let (ws_live, tx_live) =
-            ws_serving_role("ns1", "def", WorkerType::Aggregated, vec![], vec![1]);
-        let zero_engine = ws_zero.chat_engine.clone().unwrap();
-        let live_engine = ws_live.chat_engine.clone().unwrap();
-
-        model.add_worker_set("ns1:zero".to_string(), ws_zero);
-        model.add_worker_set("ns1:live".to_string(), ws_live);
-
+        let (ws1, _tx1) = ws_serving_role("ns1", "abc", WorkerType::Aggregated, vec![], vec![]);
+        let (ws2, tx2) = ws_serving_role("ns1", "def", WorkerType::Aggregated, vec![], vec![1]);
+        let live = ws2.chat_engine.clone().unwrap();
+        model.add_worker_set("ns1".to_string(), ws1);
+        model.add_worker_set("ns2".to_string(), ws2);
         for _ in 0..16 {
-            let selected = model.get_chat_engine().expect("live set must be selected");
-            assert!(Arc::ptr_eq(&selected, &live_engine));
-            assert!(!Arc::ptr_eq(&selected, &zero_engine));
+            assert!(Arc::ptr_eq(&model.get_chat_engine().unwrap(), &live));
         }
-
-        // Scaling the live set down to 0 workers leaves both sets at 0 → Err.
-        tx_live.send(vec![]).unwrap();
+        tx2.send(vec![]).unwrap();
         assert!(model.get_chat_engine().is_err());
     }
 

@@ -188,12 +188,11 @@ fn test_batch_prompt_utilities() {
         Prompt::IntegerArray(vec![6, 7, 8, 9])
     );
 
-    // Single element array works like a regular prompt
-    let single_in_array = Prompt::StringArray(vec!["Single prompt".to_string()]);
-    assert_eq!(get_prompt_batch_size(&single_in_array), 1);
+    let single = Prompt::StringArray(vec!["Single".into()]);
+    assert_eq!(get_prompt_batch_size(&single), 1);
     assert_eq!(
-        extract_single_prompt(&single_in_array, 0),
-        Prompt::String("Single prompt".to_string())
+        extract_single_prompt(&single, 0),
+        Prompt::String("Single".into())
     );
 }
 
@@ -208,6 +207,10 @@ fn test_total_choices_validation() {
     assert!(validate_total_choices(128, 1).is_ok());
     assert!(validate_total_choices(1, 128).is_ok());
 
+    // Edge case: exactly at the limit
+    assert!(validate_total_choices(128, 1).is_ok());
+    assert!(validate_total_choices(64, 2).is_ok());
+
     // Invalid cases: exceeds limit
     assert!(validate_total_choices(129, 1).is_err());
     assert!(validate_total_choices(65, 2).is_err());
@@ -215,7 +218,9 @@ fn test_total_choices_validation() {
     assert!(validate_total_choices(2, 100).is_err());
 
     // Test error message
-    let err = validate_total_choices(100, 2).unwrap_err();
+    let result = validate_total_choices(100, 2);
+    assert!(result.is_err());
+    let err = result.unwrap_err();
     assert!(
         err.to_string()
             .contains("Total choices (batch_size × n = 100 × 2 = 200) exceeds maximum of 128")

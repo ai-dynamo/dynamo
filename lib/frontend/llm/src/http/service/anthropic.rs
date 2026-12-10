@@ -1827,77 +1827,145 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(failure_metrics)]
-    async fn anthropic_backend_error_rewrap_public_message_and_context_length() {
-        use dynamo_runtime::error::{
-            DynamoError, ErrorClass, ErrorReason, ErrorType, PublicDetails,
+    async fn anthropic_backend_error_rewrap_preserves_safe_public_message() {
+        use dynamo_runtime::error::{DynamoError, ErrorClass, ErrorReason};
+
+        let error = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .reason(ErrorReason::new("request.invalid_argument").unwrap())
+            .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
+            .public_message("CLIENT_SAFE_MESSAGE")
+            .build();
+        let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let response = match super::super::openai::check_for_backend_error(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        {
+            Err(response) => anthropic_backend_error_response(response),
+            Ok(_) => panic!("typed backend failure must fail preflight"),
         };
 
-        let cases = [
-            (
-                DynamoError::builder()
-                    .class(ErrorClass::InvalidRequest)
-                    .reason(ErrorReason::new("request.invalid_argument").unwrap())
-                    .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
-                    .public_message("CLIENT_SAFE_MESSAGE")
-                    .build(),
-                "CLIENT_SAFE_MESSAGE",
-            ),
-            (
-                DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
-                    .public_details(PublicDetails::ContextLength {
-                        limit: 8192,
-                        actual: Some(9000),
-                        prompt_tokens: Some(9000),
-                    })
-                    .build(),
-                "prompt is too long: this model's maximum context length is 8192 tokens, but the \
-                 prompt contains 9000 tokens. Please reduce the length of the messages.",
-            ),
-            (
-                DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
-                    .public_details(PublicDetails::ContextLength {
-                        limit: 8192,
-                        actual: Some(9000),
-                        prompt_tokens: Some(4000),
-                    })
-                    .build(),
-                "this model's maximum context length is 8192 tokens. However, the request would use \
-                 4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
-                 reduce the length of the messages or the requested output.",
-            ),
-        ];
-
-        for (error, expected_message) in cases {
-            let event = Annotated::<NvCreateChatCompletionStreamResponse> {
-                data: None,
-                id: None,
-                event: Some("error".to_string()),
-                comment: None,
-                error: Some(error),
-            };
-            let response = match super::super::openai::check_for_backend_error(
-                futures::stream::iter([event]),
-                BackendErrorCheck::UntilFirstEvent,
-            )
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
             .await
-            {
-                Err(response) => anthropic_backend_error_response(response),
-                Ok(_) => panic!("typed backend failure must fail preflight"),
-            };
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(body.error.message, "CLIENT_SAFE_MESSAGE");
+        assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
+    }
 
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let body = axum::body::to_bytes(response.into_body(), get_body_limit())
-                .await
-                .unwrap();
-            let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body.error.error_type, "invalid_request_error");
-            assert_eq!(body.error.message, expected_message);
-            assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
-        }
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn anthropic_backend_error_rewrap_renders_context_length_wording() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(9000),
+            })
+            .build();
+        let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let response = match super::super::openai::check_for_backend_error(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        {
+            Err(response) => anthropic_backend_error_response(response),
+            Ok(_) => panic!("typed backend failure must fail preflight"),
+        };
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(
+            body.error.message,
+            "prompt is too long: this model's maximum context length is 8192 tokens, but the \
+             prompt contains 9000 tokens. Please reduce the length of the messages."
+        );
+        assert!(
+            body.error
+                .message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.error.message.contains("prompt is too long"));
+        assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn anthropic_backend_error_rewrap_reports_prompt_tokens_for_combined_budget() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(4000),
+            })
+            .build();
+        let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let response = match super::super::openai::check_for_backend_error(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        {
+            Err(response) => anthropic_backend_error_response(response),
+            Ok(_) => panic!("typed backend failure must fail preflight"),
+        };
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(
+            body.error.message,
+            "this model's maximum context length is 8192 tokens. However, the request would use \
+             4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
+             reduce the length of the messages or the requested output."
+        );
+        assert!(
+            body.error
+                .message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.error.message.contains("4000 prompt tokens"));
+        assert!(body.error.message.contains("5000 requested output tokens"));
+        assert!(!body.error.message.contains("prompt is too long"));
+        assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
     }
 
     #[test]
@@ -2055,72 +2123,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_semantic_error_mapping() {
-        use dynamo_runtime::error::{
-            DynamoError, ErrorClass, ErrorReason, ErrorType, PublicDetails,
-        };
+    async fn anthropic_semantic_error_hides_private_diagnostic() {
+        use dynamo_runtime::error::{DynamoError, ErrorType};
 
-        let cases = [
-            (
-                DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .diagnostic("PRIVATE_DIAGNOSTIC_SENTINEL")
-                    .build(),
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                Some("Invalid request"),
-            ),
-            (
-                DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .diagnostic("PRIVATE_DIAGNOSTIC_SENTINEL")
-                    .public_details(PublicDetails::ContextLength {
-                        limit: 8192,
-                        actual: Some(9000),
-                        prompt_tokens: Some(4000),
-                    })
-                    .build(),
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                Some(
-                    "this model's maximum context length is 8192 tokens. However, the request would use \
-                     4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
-                     reduce the length of the messages or the requested output.",
-                ),
-            ),
-            (
-                DynamoError::builder()
-                    .class(ErrorClass::Conflict)
-                    .reason(ErrorReason::new("request.conflict").unwrap())
-                    .build(),
-                StatusCode::CONFLICT,
-                "conflict_error",
-                None,
-            ),
-            (
-                DynamoError::builder()
-                    .class(ErrorClass::DeadlineExceeded)
-                    .reason(ErrorReason::new("request.deadline_exceeded").unwrap())
-                    .build(),
-                StatusCode::GATEWAY_TIMEOUT,
-                "timeout_error",
-                None,
-            ),
-        ];
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_DIAGNOSTIC_SENTINEL")
+            .build();
+        let response = anthropic_semantic_error(&error).expect("invalid request response");
 
-        for (error, expected_status, expected_type, expected_message) in cases {
-            let response = anthropic_semantic_error(&error).expect("client response");
-            assert_eq!(response.status(), expected_status);
-            let body = axum::body::to_bytes(response.into_body(), get_body_limit())
-                .await
-                .unwrap();
-            let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body.error.error_type, expected_type);
-            assert!(!body.error.message.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
-            if let Some(msg) = expected_message {
-                assert_eq!(body.error.message, msg);
-            }
-        }
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("Invalid request"));
+        assert!(!body.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_error_renders_context_length_details() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_DIAGNOSTIC_SENTINEL")
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(4000),
+            })
+            .build();
+        let response = anthropic_semantic_error(&error).expect("invalid request response");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(
+            body.error.message,
+            "this model's maximum context length is 8192 tokens. However, the request would use \
+             4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
+             reduce the length of the messages or the requested output."
+        );
+        assert!(
+            body.error
+                .message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.error.message.contains("4000 prompt tokens"));
+        assert!(body.error.message.contains("5000 requested output tokens"));
+        assert!(!body.error.message.contains("prompt is too long"));
+        assert!(!body.error.message.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_conflict_uses_invalid_request_type() {
+        let error = dynamo_runtime::error::DynamoError::builder()
+            .class(dynamo_runtime::error::ErrorClass::Conflict)
+            .reason(dynamo_runtime::error::ErrorReason::new("request.conflict").unwrap())
+            .build();
+        let response = anthropic_semantic_error(&error).expect("client response");
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "conflict_error");
+    }
+
+    #[tokio::test]
+    async fn anthropic_semantic_deadline_uses_timeout_type() {
+        let error = dynamo_runtime::error::DynamoError::builder()
+            .class(dynamo_runtime::error::ErrorClass::DeadlineExceeded)
+            .reason(dynamo_runtime::error::ErrorReason::new("request.deadline_exceeded").unwrap())
+            .build();
+        let response = anthropic_semantic_error(&error).expect("client response");
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "timeout_error");
     }
 
     #[tokio::test]

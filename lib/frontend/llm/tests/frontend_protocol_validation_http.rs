@@ -211,35 +211,42 @@ async fn chat_custom_malformed_output_preserves_valid_siblings_over_http() {
     }).await;
 }
 
-async fn check_chat_custom_unsupported_grammar_and_wrong_choice(svc: &HarnessService) {
-    for streaming in [false, true] {
-        let mut grammar = custom_chat_request(streaming);
-        grammar["tools"][0]["custom"]["format"] =
-            json!({"type":"grammar","grammar":{"syntax":"regex","definition":".*"}});
-        assert_openai_error(
-            post_json(svc, "/v1/chat/completions", grammar).await,
-            ExpectedError::Validation,
-            "grammar formats are not supported",
-        )
-        .await;
-        let mut wrong = custom_chat_request(streaming);
-        wrong["tool_choice"] = json!({"type":"custom","custom":{"name":"lookup"}});
-        assert_openai_error(
-            post_json(svc, "/v1/chat/completions", wrong).await,
-            ExpectedError::Validation,
-            "not present in tools",
-        )
-        .await;
-        let mut ambiguous = custom_chat_request(streaming);
-        ambiguous["tools"][1]["function"]["name"] = json!("run_python");
-        assert_openai_error(
-            post_json(svc, "/v1/chat/completions", ambiguous).await,
-            ExpectedError::Validation,
-            "both custom and function",
-        )
-        .await;
-    }
-    assert!(svc.engine.take_requests().await.is_empty());
+#[tokio::test]
+#[serial]
+async fn chat_custom_unsupported_grammar_and_wrong_choice_do_not_reach_engine() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        for streaming in [false, true] {
+            let mut grammar = custom_chat_request(streaming);
+            grammar["tools"][0]["custom"]["format"] =
+                json!({"type":"grammar","grammar":{"syntax":"regex","definition":".*"}});
+            assert_openai_error(
+                post_json(&svc, "/v1/chat/completions", grammar).await,
+                ExpectedError::Validation,
+                "grammar formats are not supported",
+            )
+            .await;
+            let mut wrong = custom_chat_request(streaming);
+            wrong["tool_choice"] = json!({"type":"custom","custom":{"name":"lookup"}});
+            assert_openai_error(
+                post_json(&svc, "/v1/chat/completions", wrong).await,
+                ExpectedError::Validation,
+                "not present in tools",
+            )
+            .await;
+            let mut ambiguous = custom_chat_request(streaming);
+            ambiguous["tools"][1]["function"]["name"] = json!("run_python");
+            assert_openai_error(
+                post_json(&svc, "/v1/chat/completions", ambiguous).await,
+                ExpectedError::Validation,
+                "both custom and function",
+            )
+            .await;
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -411,69 +418,65 @@ async fn conflicting_tool_schemas_are_checked_for_callable_tools() {
     }).await;
 }
 
-async fn check_responses_conflicts_keep_wire_paths(svc: &HarnessService) {
-    let first = json!({
-        "type":"function","name":"lookup","parameters":{
-            "type":"object","properties":{"city":{"type":"string"}}
-        }
-    });
-    let second = json!({
-        "type":"function","name":"lookup","parameters":{
-            "type":"object","properties":{"order_id":{"type":"integer"}}
-        }
-    });
-    let cities = json!({"type":"namespace","name":"cities","description":"Cities","tools":[first]});
-    let allowed = json!({
-        "type":"allowed_tools","mode":"auto",
-        "tools":[{"type":"function","namespace":"orders","name":"lookup"}]
-    });
-    for (tools, input, locations) in [
-        (
-            json!([cities, {"type":"namespace","name":"orders","description":"Orders","tools":[first, second]}]),
-            json!("Look up an order."),
-            "tools[1].tools[0] and tools[1].tools[1]",
-        ),
-        (
-            json!([
-                {"type":"tool_search","execution":"client","description":"Discover tools.",
-                    "parameters":{"type":"object","properties":{"query":{"type":"string"}},
-                        "required":["query"],"additionalProperties":false}},
-                cities,
-                {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
-            ]),
-            json!([
-                {"role":"user","content":"Look up an order."},
-                {"type":"additional_tools","tools":[
+#[tokio::test]
+#[serial]
+async fn responses_conflicts_keep_wire_paths_after_tool_selection_and_replay() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        let first = json!({
+            "type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"city":{"type":"string"}}
+            }
+        });
+        let second = json!({
+            "type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"order_id":{"type":"integer"}}
+            }
+        });
+        let cities = json!({"type":"namespace","name":"cities","description":"Cities","tools":[first]});
+        let allowed = json!({
+            "type":"allowed_tools","mode":"auto",
+            "tools":[{"type":"function","namespace":"orders","name":"lookup"}]
+        });
+        for (tools, input, locations) in [
+            (
+                json!([cities, {"type":"namespace","name":"orders","description":"Orders","tools":[first, second]}]),
+                json!("Look up an order."),
+                "tools[1].tools[0] and tools[1].tools[1]",
+            ),
+            (
+                json!([
+                    {"type":"tool_search","execution":"client","description":"Discover tools.",
+                        "parameters":{"type":"object","properties":{"query":{"type":"string"}},
+                            "required":["query"],"additionalProperties":false}},
+                    cities,
                     {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
-                ]},
-                {"type":"tool_search_call","execution":"client","call_id":"search-1","status":"completed","arguments":{"query":"order lookup"}},
-                {"type":"tool_search_output","execution":"client","call_id":"search-1","status":"completed","tools":[
-                    {"type":"namespace","name":"orders","description":"Orders","tools":[first]}
-                ]}
-            ]),
-            "input[3].tools[0].tools[0] and input[1].tools[0].tools[0]",
-        ),
-    ] {
-        let response = post_json(
-            svc,
-            "/v1/responses",
-            json!({
+                ]),
+                json!([
+                    {"role":"user","content":"Look up an order."},
+                    {"type":"additional_tools","tools":[
+                        {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
+                    ]},
+                    {"type":"tool_search_call","execution":"client","call_id":"search-1","status":"completed","arguments":{"query":"order lookup"}},
+                    {"type":"tool_search_output","execution":"client","call_id":"search-1","status":"completed","tools":[
+                        {"type":"namespace","name":"orders","description":"Orders","tools":[first]}
+                    ]}
+                ]),
+                "input[3].tools[0].tools[0] and input[1].tools[0].tools[0]",
+            ),
+        ] {
+            let response = post_json(&svc, "/v1/responses", json!({
                 "model":MODEL,"input":input,"tools":tools,"tool_choice":allowed
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-        let body: Value = bounded(response.json()).await.unwrap();
-        let message = body["message"].as_str().unwrap();
-        assert!(
-            message.contains(&format!(
-                "Conflicting definitions for tool 'orders.lookup' in {locations}"
-            )),
-            "{body}"
-        );
-        assert!(!message.contains("orders__lookup"), "{body}");
-    }
-    assert!(svc.engine.take_requests().await.is_empty());
+            })).await;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = bounded(response.json()).await.unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(&format!("Conflicting definitions for tool 'orders.lookup' in {locations}")), "{body}");
+            assert!(!message.contains("orders__lookup"), "{body}");
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    }).await;
 }
 
 #[tokio::test]
@@ -1102,29 +1105,36 @@ async fn strict_tool_schema_compatibility_retains_basic_validation() {
     .await;
 }
 
-async fn check_strict_tool_schema_diagnostics_are_bounded(svc: &HarnessService) {
-    let name = "x".repeat(1 << 20);
-    for (path, body) in strict_tool_requests(json!({
-        "name": "search", "strict": true, "parameters": {
-            "type": "object", "additionalProperties": false, "properties": {name: true}
+#[tokio::test]
+#[serial]
+async fn strict_tool_schema_diagnostics_are_bounded() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start(Vec::new()).await;
+        let name = "x".repeat(1 << 20);
+        for (path, body) in strict_tool_requests(json!({
+            "name": "search", "strict": true, "parameters": {
+                "type": "object", "additionalProperties": false, "properties": {name: true}
+            }
+        })) {
+            for stream in [false, true] {
+                let mut body = body.clone();
+                body["stream"] = json!(stream);
+                let response = post_json(&svc, path, body).await;
+                assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+                let bytes = bounded(response.bytes()).await.unwrap();
+                assert!(bytes.len() <= 4096, "error body is {} bytes", bytes.len());
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["code"], 400);
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("In context=#/required"));
+                assert!(message.contains("must include property"));
+                assert!(message.contains("..."));
+                assert!(svc.engine.take_requests().await.is_empty());
+            }
         }
-    })) {
-        for stream in [false, true] {
-            let mut body = body.clone();
-            body["stream"] = json!(stream);
-            let response = post_json(svc, path, body).await;
-            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-            let bytes = bounded(response.bytes()).await.unwrap();
-            assert!(bytes.len() <= 4096, "error body is {} bytes", bytes.len());
-            let error: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(error["code"], 400);
-            let message = error["message"].as_str().unwrap();
-            assert!(message.contains("In context=#/required"));
-            assert!(message.contains("must include property"));
-            assert!(message.contains("..."));
-            assert!(svc.engine.take_requests().await.is_empty());
-        }
-    }
+        svc.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1633,38 +1643,49 @@ async fn anthropic_handler_errors_record_classification_with_response() {
     .await;
 }
 
-async fn check_completion_endpoints_reject_invalid_logit_bias_keys(svc: &HarnessService) {
-    for stream in [false, true] {
-        for (path, body) in [
-            (
-                "/v1/chat/completions",
-                json!({
-                    "model": MODEL,
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "stream": stream,
-                    "logit_bias": {"not-a-token": 1.0}
-                }),
-            ),
-            (
-                "/v1/completions",
-                json!({
-                    "model": MODEL,
-                    "prompt": "ping",
-                    "stream": stream,
-                    "logit_bias": {"not-a-token": 1.0}
-                }),
-            ),
-        ] {
-            let response = post_json(svc, path, body).await;
-            assert_openai_error(
-                response,
-                ExpectedError::Validation,
-                "Logit bias key must be a non-negative 32-bit integer token id",
-            )
-            .await;
+/// Invalid keys must produce HTTP 400 before generation, including before HTTP
+/// 200 streaming headers can be committed for a streaming request.
+#[tokio::test]
+#[serial]
+async fn completion_endpoints_reject_invalid_logit_bias_keys() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start(Vec::new()).await;
+
+        for stream in [false, true] {
+            for (path, body) in [
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": MODEL,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "stream": stream,
+                        "logit_bias": {"not-a-token": 1.0}
+                    }),
+                ),
+                (
+                    "/v1/completions",
+                    json!({
+                        "model": MODEL,
+                        "prompt": "ping",
+                        "stream": stream,
+                        "logit_bias": {"not-a-token": 1.0}
+                    }),
+                ),
+            ] {
+                let response = post_json(&svc, path, body).await;
+                assert_openai_error(
+                    response,
+                    ExpectedError::Validation,
+                    "Logit bias key must be a non-negative 32-bit integer token id",
+                )
+                .await;
+            }
         }
-    }
-    assert!(svc.engine.take_requests().await.is_empty());
+
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
 }
 
 /// A model whose workers publish `max_logprobs` takes log-probability counts
@@ -1850,28 +1871,35 @@ async fn responses_auto_tool_choice_without_tools_reaches_backend() {
     .await;
 }
 
-async fn check_responses_reject_empty_input_and_required_tool_choice_without_tools(
-    svc: &HarnessService,
-) {
-    for (body, message) in [
-        (
-            json!({"model": MODEL, "input": [], "max_tokens": 10}),
-            "messages",
-        ),
-        (
-            json!({
-                "model": MODEL,
-                "input": "ping",
-                "tools": [],
-                "tool_choice": "required"
-            }),
-            "tool_choice is \"required\"",
-        ),
-    ] {
-        let response = post_json(svc, "/v1/responses", body).await;
-        assert_openai_error(response, ExpectedError::Validation, message).await;
-    }
-    assert!(svc.engine.take_requests().await.is_empty());
+#[tokio::test]
+#[serial]
+async fn responses_reject_empty_input_and_required_tool_choice_without_tools() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start(Vec::new()).await;
+
+        for (body, message) in [
+            (
+                json!({"model": MODEL, "input": [], "max_tokens": 10}),
+                "messages",
+            ),
+            (
+                json!({
+                    "model": MODEL,
+                    "input": "ping",
+                    "tools": [],
+                    "tool_choice": "required"
+                }),
+                "tool_choice is \"required\"",
+            ),
+        ] {
+            let response = post_json(&svc, "/v1/responses", body).await;
+            assert_openai_error(response, ExpectedError::Validation, message).await;
+        }
+
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
 }
 
 fn chat_allowed_tools_request(mode: &str, function: &str, stream: bool) -> Value {
@@ -2067,21 +2095,30 @@ async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
     .await;
 }
 
-async fn check_chat_completions_reject_empty_tools(svc: &HarnessService) {
-    let body = json!({
-        "model": MODEL,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 10,
-        "tools": []
-    });
-    let response = post_json(svc, "/v1/chat/completions", body).await;
-    assert_openai_error(
-        response,
-        ExpectedError::Validation,
-        "tools array cannot be empty; omit the field entirely to disable tool use",
-    )
+#[tokio::test]
+#[serial]
+async fn chat_completions_reject_empty_tools() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start(Vec::new()).await;
+
+        let body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 10,
+            "tools": []
+        });
+        let response = post_json(&svc, "/v1/chat/completions", body).await;
+        assert_openai_error(
+            response,
+            ExpectedError::Validation,
+            "tools array cannot be empty; omit the field entirely to disable tool use",
+        )
+        .await;
+
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
     .await;
-    assert!(svc.engine.take_requests().await.is_empty());
 }
 
 #[tokio::test]
@@ -2197,65 +2234,30 @@ async fn tool_name_limit_is_shared_across_protocols() {
     .await;
 }
 
-async fn check_responses_rejects_custom_kind_mismatch(svc: &HarnessService) {
-    let function = json!({"type":"function","name":"run","parameters":{"type":"object"}});
-    let custom = json!({"type":"custom","name":"run"});
-    let search = json!({"type":"tool_search","execution":"client","parameters":{"type":"object","properties":{"query":{"type":"string"}}}});
-    for stream in [false, true] {
-        for (tools, choice) in [
-            (
-                json!([function.clone()]),
-                json!({"type":"custom","name":"run"}),
-            ),
-            (
-                json!([custom.clone()]),
-                json!({"type":"function","name":"run"}),
-            ),
-            (json!([function.clone(), custom.clone()]), json!("auto")),
-            (json!([custom.clone(), function.clone()]), json!("auto")),
-            (
-                json!([search.clone()]),
-                json!({"type":"custom","name":"tool_search"}),
-            ),
-            (
-                json!([search.clone()]),
-                json!({"type":"allowed_tools","mode":"required","tools":[{"type":"custom","name":"tool_search"}]}),
-            ),
-            (json!([]), json!({"type":"custom","name":"missing"})),
-            (
-                json!([function.clone()]),
-                json!({"type":"custom","name":"missing"}),
-            ),
-        ] {
-            let response = post_json(
-                svc,
-                "/v1/responses",
-                json!({"model":MODEL,"input":"hi","tools":tools,"tool_choice":choice,"stream":stream}),
-            )
-            .await;
-            assert_eq!(
-                response.status(),
-                reqwest::StatusCode::BAD_REQUEST,
-                "kind mismatch dispatched"
-            );
-        }
-    }
-    assert!(svc.engine.take_requests().await.is_empty());
-}
-
 #[tokio::test]
 #[serial]
-async fn pre_dispatch_400_protocol_validations_do_not_reach_engine() {
+async fn responses_rejects_custom_kind_mismatch_before_dispatch() {
     temp_env::async_with_vars(BASE_ENV, async {
-        let svc = HarnessService::start(Vec::new()).await;
-        check_chat_custom_unsupported_grammar_and_wrong_choice(&svc).await;
-        check_responses_conflicts_keep_wire_paths(&svc).await;
-        check_strict_tool_schema_diagnostics_are_bounded(&svc).await;
-        check_completion_endpoints_reject_invalid_logit_bias_keys(&svc).await;
-        check_responses_reject_empty_input_and_required_tool_choice_without_tools(&svc).await;
-        check_chat_completions_reject_empty_tools(&svc).await;
-        check_responses_rejects_custom_kind_mismatch(&svc).await;
+        let svc=HarnessService::start([]).await;
+        let function=json!({"type":"function","name":"run","parameters":{"type":"object"}});
+        let custom=json!({"type":"custom","name":"run"});
+        let search=json!({"type":"tool_search","execution":"client","parameters":{"type":"object","properties":{"query":{"type":"string"}}}});
+        for stream in [false,true] {
+            for (tools,choice) in [
+                (json!([function.clone()]),json!({"type":"custom","name":"run"})),
+                (json!([custom.clone()]),json!({"type":"function","name":"run"})),
+                (json!([function.clone(),custom.clone()]),json!("auto")),
+                (json!([custom.clone(),function.clone()]),json!("auto")),
+                (json!([search.clone()]),json!({"type":"custom","name":"tool_search"})),
+                (json!([search.clone()]),json!({"type":"allowed_tools","mode":"required","tools":[{"type":"custom","name":"tool_search"}]})),
+                (json!([]),json!({"type":"custom","name":"missing"})),
+                (json!([function.clone()]),json!({"type":"custom","name":"missing"}))
+            ] {
+                let response=post_json(&svc,"/v1/responses",json!({"model":MODEL,"input":"hi","tools":tools,"tool_choice":choice,"stream":stream})).await;
+                assert_eq!(response.status(),reqwest::StatusCode::BAD_REQUEST,"kind mismatch dispatched");
+            }
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
         svc.shutdown().await;
-    })
-    .await;
+    }).await;
 }
