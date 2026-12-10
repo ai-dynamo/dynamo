@@ -54,11 +54,12 @@ struct CachedCapacity {
     captured_at: Instant,
 }
 
-struct CachedGateDecision {
-    epoch: u64,
-    winner: Option<(String, Option<WorkerWithDpRank>, Option<i32>)>,
-    hold_until: Option<Instant>,
+struct RankedAdmissions {
+    // Best last so draining the highest-ranked candidate is a pop.
+    candidates: Vec<(String, Instant, Option<f64>)>,
     valid_until: Instant,
+    alpha_wake: Option<Instant>,
+    established: usize,
 }
 
 struct DuruInnerState {
@@ -66,18 +67,30 @@ struct DuruInnerState {
     live_u: LiveU,
     history: SessionBlockHistory,
     requests: HashMap<String, RequestMeta>,
-    epoch: u64,
-    cached_gate: Option<CachedGateDecision>,
+    ranking: Option<RankedAdmissions>,
+    winner: Option<(String, Option<WorkerWithDpRank>, Option<i32>, usize)>,
+    hold_until: Option<Instant>,
 }
 
 impl DuruInnerState {
     fn invalidate_gate_cache(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.cached_gate = None;
+        self.ranking = None;
+        self.winner = None;
+    }
+
+    fn refresh_cache_credit(&mut self, request_id: &str, block_size: usize) {
+        if let Some(meta) = self.requests.get_mut(request_id) {
+            meta.standalone_cached_tokens = self.history.cached_tokens(
+                &meta.session_id,
+                meta.progress.prompt_sequence_hashes().unwrap_or_default(),
+                meta.prompt_tokens,
+                block_size,
+            );
+        }
     }
 
     fn sync_expired_programs(&mut self, now: Instant) {
-        if !self.ta.expire_retained_programs_list(now).is_empty() {
+        if self.ta.expire_retained_programs(now) {
             self.invalidate_gate_cache();
         }
     }
@@ -111,8 +124,9 @@ impl SharedState {
                 live_u: LiveU::new(initial_capacity),
                 history: SessionBlockHistory::default(),
                 requests: HashMap::new(),
-                epoch: 0,
-                cached_gate: None,
+                ranking: None,
+                winner: None,
+                hold_until: None,
             }),
             capacity_provider,
             cached_capacity: Mutex::new(None),
@@ -134,6 +148,12 @@ impl SharedState {
             captured_at: now,
         });
         snapshot
+    }
+
+    fn capacity(&self, snapshot: &WorkerCapacitySnapshot) -> f64 {
+        self.config
+            .capacity_override
+            .unwrap_or_else(|| snapshot.live_worker_count().max(1) as f64)
     }
 
     fn notify_recheck(&self) {
@@ -213,6 +233,7 @@ impl RequestClassifier for DuruClassifier {
         )
         .with_pinned_worker(info.pinned_worker());
 
+        let capacities = self.inner.capacities();
         let now = Instant::now();
         let ingress_score = {
             let mut inner = self.inner.state.lock();
@@ -231,6 +252,9 @@ impl RequestClassifier for DuruClassifier {
             let root_id = inner
                 .history
                 .resolve_root_id(session, self.inner.explicit_root(session));
+            inner
+                .live_u
+                .set_capacity(self.inner.capacity(&capacities), now);
             inner.live_u.start_request(&root_id, &session_id, now);
             let score = inner.live_u.effective_score(
                 &root_id,
@@ -268,6 +292,12 @@ impl RequestClassifier for DuruClassifier {
         let should_notify = {
             let mut inner = self.inner.state.lock();
             inner.sync_expired_programs(now);
+            inner
+                .live_u
+                .set_capacity(self.inner.capacity(&capacities), now);
+            if let ClassifyEvent::Sent { request_id, .. } = &event {
+                inner.refresh_cache_credit(request_id, self.inner.block_size);
+            }
             match &event {
                 ClassifyEvent::Completed {
                     request_id,
@@ -336,12 +366,18 @@ impl RequestClassifier for DuruClassifier {
                 }
                 ClassifyEvent::Sent { .. } | ClassifyEvent::Responding { .. } | _ => {}
             }
+            let terminal = matches!(
+                event,
+                ClassifyEvent::Completed { .. } | ClassifyEvent::Aborted { .. }
+            );
             let freed = inner
                 .ta
                 .on_event_without_greedy_resume(event, &capacities, now);
             inner.sync_expired_programs(now);
-            inner.invalidate_gate_cache();
-            freed || inner.ta.has_queued_requests()
+            if freed || terminal {
+                inner.invalidate_gate_cache();
+            }
+            freed || (terminal && inner.ta.has_queued_requests())
         };
         if should_notify {
             self.inner.notify_recheck();
@@ -364,170 +400,161 @@ impl DispatchGate for DuruGate {
         let _ = self.inner.recheck.set(recheck);
     }
 
+    fn prepare(&self, can_dispatch: &mut dyn FnMut(&str, &str, Option<WorkerWithDpRank>) -> bool) {
+        let capacities = self.inner.capacities();
+        let now = Instant::now();
+        let mut inner = self.inner.state.lock();
+        inner.sync_expired_programs(now);
+        let capacity_changed = inner
+            .live_u
+            .update_capacity(self.inner.capacity(&capacities), now);
+        if capacity_changed {
+            inner.invalidate_gate_cache();
+        }
+        let config = &self.inner.config;
+        let ranking = inner
+            .ranking
+            .take()
+            .filter(|r| now < r.valid_until)
+            .unwrap_or_else(|| {
+                inner.live_u.advance(now);
+                let mut alpha_wake = None;
+                let mut established = 0;
+                let mut candidates: Vec<_> = inner
+                    .ta
+                    .queued_admissions()
+                    .filter_map(|(id, session, arrival, first)| {
+                        let meta = inner.requests.get(id)?;
+                        let cached = inner.history.cached_tokens(
+                            session,
+                            meta.progress.prompt_sequence_hashes().unwrap_or_default(),
+                            meta.prompt_tokens,
+                            self.inner.block_size,
+                        );
+                        let score = inner.live_u.effective_score(
+                            &meta.root_id,
+                            meta.prompt_tokens,
+                            cached,
+                            &self.inner.cost_model,
+                            config.prefill_budget,
+                        );
+                        if let Some(alpha) = config.alpha
+                            && !DuruPolicy::may_force_admit(Some(alpha), score)
+                        {
+                            let lookahead = self.inner.cost_model.next_five_secs(
+                                meta.prompt_tokens,
+                                cached,
+                                config.prefill_budget,
+                            );
+                            if let Some(at) = inner.live_u.next_alpha_crossing(
+                                &meta.root_id,
+                                lookahead,
+                                alpha,
+                                now,
+                            ) {
+                                alpha_wake =
+                                    Some(alpha_wake.map_or(at, |prev: Instant| prev.min(at)));
+                            }
+                        }
+                        established += usize::from(!first);
+                        Some((id.to_owned(), arrival, score))
+                    })
+                    .collect();
+                candidates.sort_unstable_by(|a, b| {
+                    DuruPolicy::cmp_candidates(b.2, b.1, &b.0, a.2, a.1, &a.0)
+                });
+                let deadline = now + CAPACITY_SNAPSHOT_TTL;
+                RankedAdmissions {
+                    candidates,
+                    established,
+                    alpha_wake,
+                    valid_until: alpha_wake.map_or(deadline, |at| at.min(deadline)),
+                }
+            });
+        let ceiling = (ranking.established > 0).then(|| inner.ta.resume_ceiling());
+        let mut hold_until = inner
+            .ta
+            .next_retention_expiry()
+            .into_iter()
+            .chain(ranking.alpha_wake)
+            .min();
+        inner.winner = None;
+        for (index, (id, _, score)) in ranking.candidates.iter().enumerate().rev() {
+            let decision = inner.ta.check_with_policy(
+                id,
+                &capacities,
+                now,
+                ceiling,
+                DuruPolicy::may_force_admit(config.alpha, *score),
+                true,
+            );
+            match decision {
+                DispatchDecision::Go { target, .. } => {
+                    let Some(meta) = inner.requests.get(id) else {
+                        continue;
+                    };
+                    if can_dispatch(&meta.session_id, id, target) {
+                        inner.winner =
+                            Some((id.clone(), target, config.quantize_priority(*score), index));
+                        break;
+                    }
+                    // Capacity changes normally wake the host. A gate-held lane also needs
+                    // a deadline if the winning pin is busy or its turn is still hidden.
+                    hold_until = Some(
+                        hold_until.map_or(ranking.valid_until, |at| at.min(ranking.valid_until)),
+                    );
+                }
+                DispatchDecision::Hold { until } => {
+                    hold_until = hold_until.into_iter().chain(until).min();
+                }
+            }
+        }
+        inner.ranking = Some(ranking);
+        inner.hold_until = hold_until;
+    }
+
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
         let info = head.info();
-        let (Some(request_id), Some(_)) = (info.request_id(), info.session_context()) else {
+        let (Some(id), Some(_)) = (info.request_id(), info.session_context()) else {
             return DispatchDecision::go(None);
         };
         let capacities = self.inner.capacities();
         let now = Instant::now();
         let mut inner = self.inner.state.lock();
-        inner.sync_expired_programs(now);
-
-        if inner.ta.is_immediate_admission(request_id) {
-            return inner.ta.check(request_id, &capacities, now);
-        }
-
-        if let Some(cached) = inner.cached_gate.as_ref()
-            && cached.epoch == inner.epoch
-            && now < cached.valid_until
-        {
-            if let Some((winner_id, target, priority)) = &cached.winner
-                && winner_id == request_id
-            {
-                return DispatchDecision::Go {
-                    target: *target,
-                    backend_priority: *priority,
-                };
-            }
-            return DispatchDecision::Hold {
-                until: cached.hold_until,
-            };
-        }
-
-        let dynamic_capacity = self
-            .inner
-            .config
-            .capacity_override
-            .unwrap_or_else(|| capacities.live_worker_count().max(1) as f64);
-        inner.live_u.set_capacity(dynamic_capacity, now);
-
-        let heads = inner.ta.queued_admission_heads();
-        if heads.is_empty() {
-            return inner.ta.check(request_id, &capacities, now);
-        }
-
-        let has_established_waiters = heads.iter().any(|(_, _, _, first)| !*first);
-        let new_program_ceiling = has_established_waiters.then(|| inner.ta.resume_ceiling());
-
-        let mut next_alpha_wake: Option<Instant> = None;
-        let mut ranked: Vec<(String, Instant, Option<f64>)> = heads
-            .into_iter()
-            .map(|(req_id, session_id, registered_at, _first)| {
-                let (root_id, prompt_tokens, standalone_cached_tokens) = inner
-                    .requests
-                    .get(&req_id)
-                    .map(|meta| {
-                        (
-                            meta.root_id.as_str(),
-                            meta.prompt_tokens,
-                            meta.standalone_cached_tokens,
-                        )
-                    })
-                    .unwrap_or((session_id.as_str(), 1, 0));
-                let score = inner.live_u.effective_score(
-                    root_id,
-                    prompt_tokens,
-                    standalone_cached_tokens,
-                    &self.inner.cost_model,
-                    self.inner.config.prefill_budget,
-                );
-                if let Some(alpha) = self.inner.config.alpha
-                    && !DuruPolicy::may_force_admit(Some(alpha), score)
-                {
-                    let lookahead = self.inner.cost_model.next_five_secs(
-                        prompt_tokens,
-                        standalone_cached_tokens,
+        if inner.ta.is_immediate_admission(id) {
+            let decision = inner.ta.check(id, &capacities, now);
+            if let DispatchDecision::Go { target, .. } = decision {
+                inner.refresh_cache_credit(id, self.inner.block_size);
+                inner
+                    .live_u
+                    .set_capacity(self.inner.capacity(&capacities), now);
+                if let Some(meta) = inner.requests.get(id) {
+                    let score = inner.live_u.effective_score(
+                        &meta.root_id,
+                        meta.prompt_tokens,
+                        meta.standalone_cached_tokens,
+                        &self.inner.cost_model,
                         self.inner.config.prefill_budget,
                     );
-                    if let Some(crossing) = inner
-                        .live_u
-                        .next_alpha_crossing(root_id, lookahead, alpha, now)
-                    {
-                        next_alpha_wake =
-                            Some(next_alpha_wake.map_or(crossing, |cur| cur.min(crossing)));
-                    }
-                }
-                (req_id, registered_at, score)
-            })
-            .collect();
-
-        ranked.sort_by(|a, b| DuruPolicy::cmp_candidates(a.2, a.1, &a.0, b.2, b.1, &b.0));
-
-        let mut hold_until = inner.ta.next_retention_expiry();
-        if let Some(alpha_at) = next_alpha_wake {
-            hold_until = Some(hold_until.map_or(alpha_at, |cur| cur.min(alpha_at)));
-        }
-
-        // Pick the highest-U candidate that can dispatch (normal fit, resume timeout, or alpha
-        // exception). Lower-U candidates that fit only win as backfill when higher-U candidates
-        // do not fit.
-        let mut winner: Option<(String, Option<WorkerWithDpRank>, Option<i32>)> = None;
-        for (candidate_id, _arrival, score) in ranked {
-            let decision = inner.ta.check_with_policy(
-                &candidate_id,
-                &capacities,
-                now,
-                new_program_ceiling,
-                false,
-                true,
-            );
-            match decision {
-                DispatchDecision::Go { target, .. } => {
-                    winner = Some((
-                        candidate_id,
+                    return DispatchDecision::Go {
                         target,
-                        self.inner.config.quantize_priority(score),
-                    ));
-                    break;
-                }
-                DispatchDecision::Hold { until } => {
-                    if let Some(until) = until {
-                        hold_until = Some(hold_until.map_or(until, |cur| cur.min(until)));
-                    }
+                        backend_priority: self.inner.config.quantize_priority(score),
+                    };
                 }
             }
-            if DuruPolicy::may_force_admit(self.inner.config.alpha, score) {
-                let forced = inner.ta.check_with_policy(
-                    &candidate_id,
-                    &capacities,
-                    now,
-                    new_program_ceiling,
-                    true,
-                    true,
-                );
-                if let DispatchDecision::Go { target, .. } = forced {
-                    winner = Some((
-                        candidate_id,
-                        target,
-                        self.inner.config.quantize_priority(score),
-                    ));
-                    break;
-                }
-            }
+            return decision;
         }
-
-        let valid_until = {
-            let snapshot_until = now + CAPACITY_SNAPSHOT_TTL;
-            hold_until.map_or(snapshot_until, |until| snapshot_until.min(until))
-        };
-        let decision = match &winner {
-            Some((winner_id, target, priority)) if winner_id == request_id => {
-                DispatchDecision::Go {
-                    target: *target,
-                    backend_priority: *priority,
-                }
-            }
-            _ => DispatchDecision::Hold { until: hold_until },
-        };
-        let epoch = inner.epoch;
-        inner.cached_gate = Some(CachedGateDecision {
-            epoch,
-            winner,
-            hold_until,
-            valid_until,
-        });
-        decision
+        if let Some((winner, target, priority, _)) = &inner.winner
+            && winner == id
+        {
+            return DispatchDecision::Go {
+                target: *target,
+                backend_priority: *priority,
+            };
+        }
+        DispatchDecision::Hold {
+            until: inner.hold_until,
+        }
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -537,10 +564,27 @@ impl DispatchGate for DuruGate {
         let capacities = self.inner.capacities();
         let has_remaining = {
             let mut inner = self.inner.state.lock();
-            inner
-                .ta
-                .dispatched(request_id, target, &capacities, Instant::now());
-            inner.invalidate_gate_cache();
+            inner.refresh_cache_credit(request_id, self.inner.block_size);
+            let established = inner
+                .requests
+                .get(request_id)
+                .is_some_and(|m| inner.ta.programs.contains_key(&m.session_id));
+            let changed = inner.ta.dispatched_with_options(
+                request_id,
+                target,
+                &capacities,
+                Instant::now(),
+                false,
+            );
+            if changed {
+                inner.invalidate_gate_cache();
+            } else if let Some((id, _, _, index)) = inner.winner.take()
+                && id == request_id
+                && let Some(ranking) = &mut inner.ranking
+            {
+                ranking.candidates.remove(index);
+                ranking.established = ranking.established.saturating_sub(usize::from(established));
+            }
             inner.ta.has_queued_requests()
         };
         if has_remaining {
@@ -600,7 +644,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn standalone_block_history_credits_only_uncached_work() {
         use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
         use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
@@ -608,7 +652,10 @@ mod tests {
         use dynamo_scheduler::ScheduleRequest;
         use tokio_util::sync::CancellationToken;
 
-        let classifier = test_classifier(DuruConfig::default());
+        let classifier = test_classifier(DuruConfig {
+            backend_priority_scale: Some(100.0),
+            ..Default::default()
+        });
         assert_eq!(
             classifier.required_request_inputs(),
             RequestInputs::OUTPUT_HASHES
@@ -644,22 +691,33 @@ mod tests {
         first.sent(WorkerWithDpRank::new(1, 0));
         first.observe_context_tokens(48);
         first.observe_output_sequence_hashes([300]);
-        first.complete();
+        // Classify the continuation before its predecessor has completed.
+        let mut second = scheduler.begin_request_lifecycle("r2").unwrap().unwrap();
+        second.observe_prompt_sequence_hashes(vec![100, 200, 300, 400]);
+        let request = turn("r2", 64);
+        let queued = tokio::spawn({
+            let scheduler = Arc::clone(&scheduler);
+            async move { scheduler.schedule_request_admitted(request).await }
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
-            while shared.state.lock().requests.contains_key("r1") {
+            while !shared.state.lock().requests.contains_key("r2") {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("classifier should process the first completion");
-
-        // Turn 2: 64 prompt tokens reusing the first 3 blocks (48 tokens) -> only 16 uncached.
-        let mut second = scheduler.begin_request_lifecycle("r2").unwrap().unwrap();
-        second.observe_prompt_sequence_hashes(vec![100, 200, 300, 400]);
-        scheduler
-            .schedule_request_admitted(turn("r2", 64))
-            .await
-            .unwrap();
+        .unwrap();
+        assert_eq!(
+            shared.state.lock().requests["r2"].standalone_cached_tokens,
+            0
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        first.complete();
+        let admitted = queued.await.unwrap().unwrap();
+        let score = shared.state.lock().live_u.measured("s1");
+        assert_eq!(
+            admitted.backend_priority,
+            shared.config.quantize_priority(score)
+        );
         assert_eq!(
             shared.state.lock().requests["r2"].standalone_cached_tokens,
             48
@@ -732,8 +790,12 @@ mod tests {
                       agent: &str,
                       parent: Option<&str>,
                       root: Option<&str>| {
-            let mut session =
-                SessionContext::new(agent.into(), parent.map(str::to_owned), None, None);
+            let mut session = SessionContext::new(
+                agent.into(),
+                parent.map(str::to_owned),
+                Some(id == "b1"),
+                None,
+            );
             if let Some(root) = root {
                 session = session.with_agent_headers(Arc::new(
                     [("x-root".to_owned(), vec![root.to_owned()])].into(),
@@ -763,6 +825,38 @@ mod tests {
             "other"
         );
         assert_eq!(submit(&mut classifier, "e1", "E", Some("D"), None), "other");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_winner_backfills_an_available_lane_and_is_reconsidered() {
+        let mut classifier = test_classifier(DuruConfig::default());
+        let gate = classifier.dispatch_gate().unwrap();
+        let a = SessionContext::new("a".into(), None, None, None);
+        let b = SessionContext::new("b".into(), None, None, None);
+        classify(
+            &mut classifier,
+            classify_request(32, Some("a"), Some(a.clone()), None),
+        )
+        .unwrap();
+        classify(
+            &mut classifier,
+            classify_request(32, Some("b"), Some(b.clone()), None),
+        )
+        .unwrap();
+        let t = Instant::now();
+        let a_head = DispatchHead::new(Some("a"), Some(&a), 32, None, "default", t);
+        let b_head = DispatchHead::new(Some("b"), Some(&b), 32, None, "default", t);
+        let mut probes = Vec::new();
+        gate.prepare(&mut |_, id, _| {
+            probes.push(id.to_owned());
+            id == "b"
+        });
+        assert_eq!(probes, ["a", "b"]);
+        assert!(matches!(gate.check(&a_head), DispatchDecision::Hold { .. }));
+        assert!(matches!(gate.check(&b_head), DispatchDecision::Go { .. }));
+        gate.dispatched(&b_head, Some(WorkerWithDpRank::new(1, 0)));
+        gate.prepare(&mut |_, _, _| true);
+        assert!(matches!(gate.check(&a_head), DispatchDecision::Go { .. }));
     }
 
     #[test]
