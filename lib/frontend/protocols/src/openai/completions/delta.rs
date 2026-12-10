@@ -427,11 +427,12 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         let needs_nvext_prompt_logprobs = self.state.options().response_fields.prompt_logprobs
             && !self.prompt_logprobs_emitted
             && self.prompt_logprobs.is_none();
-        let chunk_prompt_logprobs = if wants_echo_logprobs || needs_nvext_prompt_logprobs {
-            worker::llm_backend::prompt_logprobs_from_engine_data(delta.engine_data.as_deref())?
-        } else {
-            None
-        };
+        let chunk_prompt_logprobs =
+            if wants_echo_logprobs || self.state.options().response_fields.prompt_logprobs {
+                worker::llm_backend::prompt_logprobs_from_engine_data(delta.engine_data.as_deref())?
+            } else {
+                None
+            };
         if wants_echo_logprobs
             && let Some(echo) = self.echo.as_mut()
             && let Some(choice) = response
@@ -766,6 +767,26 @@ mod tests {
                     .contains("invalid prompt_logprobs payload")
             );
         }
+
+        // A malformed prompt_logprobs payload on a later chunk must still fail even after
+        // an earlier valid payload was stashed.
+        let mut generator =
+            create_test_request_with_extra_fields(vec!["prompt_logprobs".to_string()])
+                .response_generator("req-prompt-logprobs-later-invalid".to_string());
+        generator
+            .choice_from_postprocessor(prompt_logprobs_output(false))
+            .expect("valid first chunk stashes prompt_logprobs");
+        let mut later_invalid = final_backend_output();
+        later_invalid.engine_data =
+            Some(Box::new(serde_json::json!({"prompt_logprobs": "invalid"})));
+        let error = generator
+            .choice_from_postprocessor(later_invalid)
+            .expect_err("later malformed prompt logprobs must still fail");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid prompt_logprobs payload")
+        );
     }
 
     #[test]
@@ -1438,7 +1459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_echo_and_nvext_prompt_logprobs_both_emit_from_first_chunk() {
+    async fn test_echo_prompt_logprobs_emit_early_and_nvext_on_terminal() {
         use crate::{
             Annotated,
             openai::{ParsingOptions, completions::aggregator::DeltaAggregator},

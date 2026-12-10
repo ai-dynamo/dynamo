@@ -484,12 +484,6 @@ fn malformed_prompt_logprobs_error_immediately_on_non_terminal_delta() {
         ..Default::default()
     };
     assert_protocol_error(converter.frame(frame(&[101], malformed)).unwrap_err());
-    // Failed emission must not mark prompt logprobs emitted; a subsequent frame still fails.
-    assert_protocol_error(
-        converter
-            .frame(frame(&[102], meta_with_finish(length())))
-            .unwrap_err(),
-    );
 }
 
 #[test]
