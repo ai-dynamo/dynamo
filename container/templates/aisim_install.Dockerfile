@@ -33,4 +33,4 @@ RUN {{ aisim_installer }} --constraint /tmp/aisim-constraints.txt \
         /opt/dynamo/wheelhouse/aisim-*.whl && \
     rm /tmp/aisim-constraints.txt && \
     aisimulate --version && \
-    {{ aisim_python }} -c 'import dynamo.replay.simulation'
+    {{ aisim_python }} -c 'import dynamo.replay.simulation, aisim_core.sdk.memory.kv_cache, aisim.replay.dashboard'
