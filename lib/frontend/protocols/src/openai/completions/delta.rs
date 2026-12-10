@@ -31,6 +31,7 @@ impl NvCreateCompletionRequest {
         let options = DeltaGeneratorOptions::new(
             self.inner.stream_options.as_ref(),
             self.return_tokens_as_token_ids,
+            self.common.return_token_ids,
             self.inner.logprobs.is_some(),
             self.nvext(),
         );
@@ -41,6 +42,11 @@ impl NvCreateCompletionRequest {
 pub struct DeltaGenerator {
     state: DeltaGeneratorState,
     echo: Option<EchoState>,
+    /// Choice indices that have already carried `prompt_token_ids`.
+    ///
+    /// For /v1/completions the prompt ids are a PER-CHOICE field and vLLM gates
+    /// them on `has_echoed[i]`, indexed by choice.
+    emitted_prompt_token_ids: HashSet<u32>,
 }
 
 /// What `echo: true` needs to rebuild the prompt side of a choice: the prompt the
@@ -168,6 +174,7 @@ impl DeltaGenerator {
                 options,
             ),
             echo: None,
+            emitted_prompt_token_ids: HashSet::new(),
         }
     }
 
@@ -293,6 +300,8 @@ impl DeltaGenerator {
             model: self.state.model().to_string(),
             system_fingerprint: self.state.system_fingerprint().cloned(),
             choices: vec![dynamo_protocols::types::Choice {
+                token_ids: None,
+                prompt_token_ids: None,
                 text: text.unwrap_or_default(),
                 index,
                 finish_reason,
@@ -378,6 +387,28 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
             } else {
                 None
             };
+        // vLLM's `return_token_ids`. /v1/completions differs from chat: BOTH the
+        // generated ids and the prompt ids go on EACH choice. Clone before
+        // create_logprobs takes ownership of delta.token_ids.
+        let return_token_ids = self.state.options().return_token_ids;
+        let chunk_token_ids: Option<Vec<crate::types::TokenIdType>> =
+            return_token_ids.then(|| delta.token_ids.clone());
+        let choice_index = delta.index.unwrap_or(0);
+        // This endpoint has no messages, so it cannot carry media, so the prompt
+        // this frontend rendered is always the one the engine runs. The capture is
+        // therefore engine-exact whenever it exists, and no completions request
+        // ever asks a worker to report its own (`return_prompt_token_ids` is set
+        // only for a media prompt). Chat owns the engine-report path.
+        let choice_prompt_token_ids: Option<Vec<crate::types::TokenIdType>> =
+            if return_token_ids && !self.emitted_prompt_token_ids.contains(&choice_index) {
+                self.state
+                    .tracker_ref()
+                    .engine_exact_prompt_token_ids()
+                    .map(<[crate::types::TokenIdType]>::to_vec)
+            } else {
+                None
+            };
+
         let logprobs = self.create_logprobs(
             delta.tokens,
             delta.token_ids,
@@ -400,6 +431,20 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         // create choice
         let index = delta.index.unwrap_or(0);
         let mut response = self.create_choice(index, delta.text.clone(), finish_reason, logprobs);
+
+        if chunk_token_ids.is_some() || choice_prompt_token_ids.is_some() {
+            for choice in response.inner.choices.iter_mut() {
+                if let Some(ref ids) = chunk_token_ids {
+                    choice.token_ids = Some(ids.clone());
+                }
+                if let Some(ref ids) = choice_prompt_token_ids {
+                    choice.prompt_token_ids = Some(ids.clone());
+                }
+            }
+            if choice_prompt_token_ids.is_some() {
+                self.emitted_prompt_token_ids.insert(choice_index);
+            }
+        }
 
         // Record finish for timing/ITL accounting even when timing is not returned to the client.
         // Kept at call site because it's a side effect on the tracker — not a gating decision.

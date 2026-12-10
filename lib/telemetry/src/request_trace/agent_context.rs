@@ -898,10 +898,12 @@ mod tests {
 
         let responses = vec![
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
                     choices: vec![ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: ChatCompletionStreamResponseDelta {
                             content: None,
@@ -937,10 +939,12 @@ mod tests {
                 model_eos: Vec::new(),
             }),
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
                     choices: vec![ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: ChatCompletionStreamResponseDelta {
                             content: None,
@@ -1045,6 +1049,8 @@ mod tests {
                 model: "test-model".to_string(),
                 system_fingerprint: None,
                 choices: vec![Choice {
+                    token_ids: None,
+                    prompt_token_ids: None,
                     text: "".to_string(),
                     index: 0,
                     logprobs: None,

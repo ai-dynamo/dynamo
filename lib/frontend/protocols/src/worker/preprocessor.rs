@@ -903,6 +903,47 @@ impl PreprocessedEmbeddingRequest {
 mod tests {
     use super::*;
 
+    /// Cross-version for `OutputOptions::return_prompt_token_ids` over the
+    /// wrapper a worker actually receives. The option is nested, so the
+    /// request's own round trip is what a worker sees.
+    #[test]
+    fn return_prompt_token_ids_rides_the_preprocessed_request() {
+        let asked = serde_json::json!({
+            "model": "test-model",
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {},
+            "sampling_options": {},
+            "output_options": {"return_prompt_token_ids": true},
+            "annotations": []
+        });
+        let request: PreprocessedRequest = serde_json::from_value(asked).unwrap();
+        assert_eq!(request.output_options.return_prompt_token_ids, Some(true));
+
+        // msgpack-named, as the transport encodes it.
+        let encoded = rmp_serde::to_vec_named(&request).unwrap();
+        let decoded: PreprocessedRequest = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.output_options.return_prompt_token_ids, Some(true));
+
+        // An older frontend sends no such key, in a request that is otherwise
+        // identical; the worker reads it as not asked for.
+        let older = serde_json::json!({
+            "model": "test-model",
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {},
+            "sampling_options": {},
+            "output_options": {},
+            "annotations": []
+        });
+        let decoded: PreprocessedRequest = serde_json::from_value(older).unwrap();
+        assert_eq!(decoded.output_options.return_prompt_token_ids, None);
+        assert!(
+            serde_json::to_value(&decoded).unwrap()["output_options"]
+                .get("return_prompt_token_ids")
+                .is_none(),
+            "an un-opted request must not emit the key"
+        );
+    }
+
     #[test]
     fn base64_blocks_match_scalar_for_all_bytes_and_tails() {
         for length in [0, 1, 31, 32, 33, 63, 64, 65] {

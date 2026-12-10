@@ -953,10 +953,12 @@ mod tests {
         token_logprobs: Vec<ChatCompletionTokenLogprob>,
     ) -> NvCreateChatCompletionStreamResponse {
         NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -996,6 +998,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, token_logprobs)| ChatChoiceStream {
+                token_ids: None,
                 index: i as u32,
                 delta: ChatCompletionStreamResponseDelta {
                     content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -1016,6 +1019,7 @@ mod tests {
             .collect();
 
         NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1351,10 +1355,12 @@ mod tests {
     fn test_logprob_extractor_with_missing_data() {
         // Test with choice that has no logprobs
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -1587,6 +1593,7 @@ mod tests {
         // In practice, this would have real logprobs data
 
         NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),

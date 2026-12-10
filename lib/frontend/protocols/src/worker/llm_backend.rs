@@ -459,6 +459,29 @@ pub(crate) fn prompt_logprobs_from_engine_data(
         .map_err(|error| anyhow::anyhow!("invalid prompt_logprobs payload: {error}"))
 }
 
+/// The prompt the ENGINE received, as the worker reported it.
+///
+/// Rides `engine_data` the same way `prompt_logprobs` does: the field is
+/// Dynamo-internal and is only ever serialized to a client that opted into
+/// `nvext.extra_fields=["engine_data"]`, so reading it here publishes nothing
+/// on its own.
+///
+/// Deliberately NOT `engine_data.prompt_token_ids`. That key is the legacy
+/// nvext payload, and the worker falls back to filling it from the REQUEST's
+/// unexpanded prompt when the engine does not report one -- a reader of that
+/// key cannot tell the engine's sequence from the fallback. The root field's
+/// whole contract is that it is the engine's, so it takes a key that only the
+/// engine ever writes.
+pub(crate) fn engine_prompt_token_ids_from_engine_data(
+    engine_data: Option<&serde_json::Value>,
+) -> Option<Vec<TokenIdType>> {
+    let value = engine_data.and_then(|data| data.get("engine_prompt_token_ids"))?;
+    // A malformed payload degrades to omitting the field. It is a response
+    // field on an otherwise healthy generation: failing the request over it
+    // would discard correct generated tokens.
+    serde_json::from_value(value.clone()).ok()
+}
+
 impl MaybeError for LLMEngineOutput {
     fn from_err(err: impl std::error::Error + 'static) -> Self {
         LLMEngineOutput::error(err.to_string())
@@ -487,6 +510,33 @@ pub struct EmbeddingsEngineOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_prompt_token_ids_read_only_the_engine_key() {
+        let engine = serde_json::json!({"engine_prompt_token_ids": [1, 9, 9, 3]});
+        assert_eq!(
+            engine_prompt_token_ids_from_engine_data(Some(&engine)),
+            Some(vec![1, 9, 9, 3])
+        );
+
+        // The legacy nvext key carries the REQUEST's prompt when the engine
+        // reported none, so it must never answer for the engine.
+        let legacy = serde_json::json!({"prompt_token_ids": [1, 2, 3]});
+        assert_eq!(
+            engine_prompt_token_ids_from_engine_data(Some(&legacy)),
+            None
+        );
+
+        assert_eq!(engine_prompt_token_ids_from_engine_data(None), None);
+
+        // A malformed payload omits the response field rather than failing a
+        // generation whose tokens are fine.
+        let malformed = serde_json::json!({"engine_prompt_token_ids": "nope"});
+        assert_eq!(
+            engine_prompt_token_ids_from_engine_data(Some(&malformed)),
+            None
+        );
+    }
 
     fn checkpoint_output(checkpoint: Option<DecoderCheckpoint>) -> BackendOutput {
         BackendOutput {

@@ -356,6 +356,13 @@ pub struct NvCreateChatCompletionResponse {
     pub inner: dynamo_protocols::types::CreateChatCompletionResponse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_logprobs: Option<Arc<crate::worker::llm_backend::PromptLogprobs>>,
+    /// vLLM's `return_token_ids` response field. Chat puts the PROMPT ids at the
+    /// response root (unlike /v1/completions, which puts them on each choice);
+    /// the generated ids live on `choices[].token_ids`. In streaming this rides
+    /// the first chunk only, matching vLLM's
+    /// "return prompt_token_ids at the first chunk ever".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_token_ids: Option<Vec<crate::types::TokenIdType>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nvext: Option<serde_json::Value>,
 }
@@ -395,6 +402,13 @@ pub struct NvCreateChatCompletionStreamResponse {
         deserialize_with = "deserialize_prompt_logprobs"
     )]
     pub prompt_logprobs: Option<Arc<crate::worker::llm_backend::PromptLogprobs>>,
+    /// vLLM's `return_token_ids` response field. Chat puts the PROMPT ids at the
+    /// response root (unlike /v1/completions, which puts them on each choice);
+    /// the generated ids live on `choices[].token_ids`. In streaming this rides
+    /// the first chunk only, matching vLLM's
+    /// "return prompt_token_ids at the first chunk ever".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_token_ids: Option<Vec<crate::types::TokenIdType>>,
     /// Internal frontend metrics payload. This must never be serialized to
     /// client-facing OpenAI-compatible streams.
     #[serde(default, skip_serializing)]
@@ -486,7 +500,33 @@ pub fn scrub_synthetic_chunk_metadata(
     data.model_eos.clear();
     data.nvext = None;
     data.prompt_logprobs = None;
+    // `prompt_token_ids` rides a choice's FIRST chunk only (vLLM emits the
+    // prompt once per stream). A synthetic chunk cloned from an envelope that
+    // already carried it would hand the client the prompt a second time.
+    data.prompt_token_ids = None;
     Some(())
+}
+
+/// Clear the per-chunk fields from a choice CLONED to stand in for a chunk that
+/// produced no tokens of its own.
+///
+/// The response-level [`scrub_synthetic_chunk_metadata`] cannot do this: it is
+/// handed an envelope whose choices may be a mix of real and synthetic, and only
+/// the caller rebuilding the choice list knows which is which.
+///
+/// Recovery paths clone a real choice to carry buffered text that the parser
+/// withheld earlier -- an EOF flush, a reasoning prefix emitted ahead of the
+/// answer, a drained partial marker. The bytes are real; the token ids are not.
+/// They belong to the chunk the clone was taken from, which either already went
+/// out carrying them or is about to.
+pub fn scrub_synthetic_choice_metadata(choice: &mut dynamo_protocols::types::ChatChoiceStream) {
+    choice.logprobs = None;
+    // `token_ids` is vLLM's `return_token_ids` GENERATED-id delta for one chunk.
+    // Replaying it hands a token-level consumer the same ids twice: duplicated
+    // in the stream, and concatenated twice by the unary aggregator -- so the
+    // sequence no longer lines up with the text, which is the one failure such a
+    // consumer cannot detect.
+    choice.token_ids = None;
 }
 
 /// Synthetic terminal choices must not repeat accounting from the template's usage chunk.
@@ -502,6 +542,7 @@ pub(super) fn stream_choice_chunk_from_template(
     let mut response = template.clone();
     #[allow(deprecated)]
     let choice = ChatChoiceStream {
+        token_ids: None,
         index,
         delta: ChatCompletionStreamResponseDelta {
             role: None,
@@ -537,6 +578,13 @@ impl NvExtProvider for NvCreateChatCompletionRequest {
     /// Returns `None`, as raw prompt extraction is not implemented.
     fn raw_prompt(&self) -> Option<String> {
         None
+    }
+
+    /// `return_token_ids` returns the prompt ids, so the processed prompt must
+    /// be retained on the tracker. Deliberately separate from
+    /// `nvext.extra_fields`, which would also emit `nvext.prompt_token_ids`.
+    fn wants_prompt_token_ids(&self) -> bool {
+        self.common.return_token_ids == Some(true)
     }
 
     fn unsupported_fields(&self) -> Option<&std::collections::HashMap<String, serde_json::Value>> {

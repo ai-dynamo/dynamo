@@ -720,6 +720,23 @@ pub struct OutputOptions {
     /// When true, logprob token fields are returned as "token_id:`<id>`"
     /// instead of decoded text.
     pub return_tokens_as_token_ids: Option<bool>,
+
+    /// Ask the engine to report the prompt it actually received, so the
+    /// frontend can serve vLLM's `return_token_ids` root field for a request
+    /// whose prompt the frontend cannot reconstruct.
+    ///
+    /// Only a multimodal prompt needs this: the frontend renders ONE
+    /// placeholder token per medium and the engine's input processor expands
+    /// each into its full feature span, so only the engine knows the sequence
+    /// that was run. The reply rides `engine_data.engine_prompt_token_ids`,
+    /// which is Dynamo-internal and never reaches a client that did not ask
+    /// for the field.
+    ///
+    /// Omitted by older frontends, and ignored by engines that do not
+    /// implement it -- both degrade to omitting the response field rather
+    /// than to publishing a sequence that does not line up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_prompt_token_ids: Option<bool>,
 }
 
 // Struct for log probability information
@@ -877,6 +894,64 @@ impl From<CompletionContext> for PromptType {
 mod tests {
 
     use super::*;
+
+    /// The pre-`return_prompt_token_ids` shape of `OutputOptions`, as an engine
+    /// adapter at an earlier version reads it. Not `deny_unknown_fields`: the
+    /// new field relies on an unknown key being ignored, and this pins that.
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct LegacyOutputOptions {
+        #[serde(default)]
+        logprobs: Option<u32>,
+        #[serde(default)]
+        prompt_logprobs: Option<u32>,
+        #[serde(default)]
+        skip_special_tokens: Option<bool>,
+    }
+
+    /// Cross-version for the engine-report opt-in: an older frontend's request
+    /// reads into the new type, and the new type's output reads back into the
+    /// older engine's shape.
+    #[test]
+    fn return_prompt_token_ids_is_compatible_in_both_directions() {
+        // An older frontend omits the key entirely.
+        let old_shape = serde_json::json!({
+            "logprobs": 2,
+            "prompt_logprobs": null,
+            "skip_special_tokens": true,
+            "formatted_prompt": null,
+            "return_tokens_as_token_ids": null
+        });
+        let new: OutputOptions = serde_json::from_value(old_shape).unwrap();
+        assert_eq!(new.logprobs, Some(2));
+        assert_eq!(
+            new.return_prompt_token_ids, None,
+            "an absent opt-in must not become an opt-in"
+        );
+
+        // Not asked for: the key is absent from the wire, so an engine adapter
+        // that rejects unknown keys sees the request it has always seen.
+        let wire = serde_json::to_value(&new).unwrap();
+        assert!(wire.get("return_prompt_token_ids").is_none());
+
+        // Asked for: an older engine keeps every option it knows and ignores
+        // the one it does not -- it then reports no prompt, and the frontend
+        // omits the response field rather than publishing a sequence that does
+        // not line up.
+        let opted_in = OutputOptions {
+            return_prompt_token_ids: Some(true),
+            ..new
+        };
+        let wire = serde_json::to_value(&opted_in).unwrap();
+        assert_eq!(wire["return_prompt_token_ids"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<LegacyOutputOptions>(wire).unwrap(),
+            LegacyOutputOptions {
+                logprobs: Some(2),
+                prompt_logprobs: None,
+                skip_special_tokens: Some(true),
+            }
+        );
+    }
 
     fn all_finish_reasons() -> Vec<FinishReason> {
         vec![
