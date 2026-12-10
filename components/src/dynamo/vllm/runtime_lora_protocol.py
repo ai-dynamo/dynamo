@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from dynamo.common.lora.manager import get_lora_manager
 from dynamo.common.lora.runtime import RuntimeLoRAConfigurationError
-from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.env import env_bool, runtime_lora_enabled
 from dynamo.llm import HttpError, ModelRuntimeConfig, WorkerType
 
 if TYPE_CHECKING:
@@ -208,7 +208,7 @@ def publish_runtime_lora_capability(
     worker_type: WorkerType,
 ) -> None:
     """Publish capability only after the configured resolver validates."""
-    if not env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED"):
+    if not runtime_lora_enabled():
         return
     if not env_bool("DYN_LORA_ENABLED") or not handler_config.engine_args.enable_lora:
         raise RuntimeLoRAConfigurationError(

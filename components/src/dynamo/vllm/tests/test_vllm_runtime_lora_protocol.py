@@ -553,9 +553,10 @@ def test_resident_capacity_can_exceed_gpu_slots_with_larger_cpu_capacity(monkeyp
     assert settings.max_resident_runtime_loras == 5
 
 
-def test_capability_updates_real_runtime_binding(monkeypatch, tmp_path):
+@pytest.mark.parametrize("enabled", ["true", " ON "])
+def test_capability_updates_real_runtime_binding(monkeypatch, tmp_path, enabled):
     monkeypatch.setenv("DYN_LORA_ENABLED", "true")
-    monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
+    monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", enabled)
     monkeypatch.setattr(
         protocol_mod,
         "get_lora_manager",
