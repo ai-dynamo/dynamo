@@ -40,6 +40,31 @@ use dynamo_runtime::transports::event_plane::MsgpackCodec;
 
 // for inter-router comms
 pub const ACTIVE_SEQUENCES_SUBJECT: &str = "active_sequences_events";
+pub const SEQUENCE_REPLICA_SYNC_V2_ENV: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
+
+fn sequence_replica_sync_v2_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
+    match value {
+        None => false,
+        Some(raw) => {
+            let text = raw.to_string_lossy();
+            match dynamo_runtime::config::parse_bool_opt(&text) {
+                Some(enabled) => enabled,
+                None => {
+                    tracing::warn!(
+                        env = SEQUENCE_REPLICA_SYNC_V2_ENV,
+                        value = %text,
+                        "invalid active-sequence replica sync v2 flag; defaulting to legacy path"
+                    );
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn sequence_replica_sync_v2_enabled() -> bool {
+    sequence_replica_sync_v2_enabled_from(std::env::var_os(SEQUENCE_REPLICA_SYNC_V2_ENV).as_deref())
+}
 
 // Match the existing standalone replica-sync queue. Lifecycle callers enqueue without awaiting;
 // if the queue is full, the newest event is dropped without blocking the local mutation.
@@ -355,12 +380,34 @@ impl SequenceSubscriber for RuntimeSequenceSubscriber {
 /// forwarded; outbound events are published only when `publishes_outbound` is
 /// set. The inbound leg runs when the returned [`ReplicaIngress`] is started,
 /// so the caller can install every consumer of lifecycle events first.
+///
+/// When `DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2` is truthy, routes through
+/// [`host_replica_channels_via_bus`] (`EventPlaneSubjectBus` +
+/// `BatchedStateSyncHandle`); otherwise uses the legacy implementation.
 pub async fn host_replica_channels(
     endpoint: &Endpoint,
     router_id: u64,
     publishes_outbound: bool,
     cancellation_token: CancellationToken,
 ) -> Result<(dynamo_scheduler::host::HostReplicaChannels, ReplicaIngress)> {
+    if sequence_replica_sync_v2_enabled() {
+        let (channels, ingress) = host_replica_channels_via_bus(
+            endpoint,
+            router_id,
+            publishes_outbound,
+            cancellation_token.clone(),
+        );
+        return Ok((
+            channels,
+            ReplicaIngress {
+                inner: ReplicaIngressInner::V2 {
+                    ingress,
+                    cancellation_token,
+                },
+            },
+        ));
+    }
+
     let transport_kind = endpoint.drt().default_event_transport_kind();
     let (event_sender, local_publisher_id) = if publishes_outbound {
         let (event_sender, event_rx) = mpsc::channel(REPLICA_EVENT_CHANNEL_CAPACITY);
@@ -395,10 +442,12 @@ pub async fn host_replica_channels(
 
     let (inbound_tx, inbound_rx) = mpsc::channel(REPLICA_EVENT_CHANNEL_CAPACITY);
     let ingress = ReplicaIngress {
-        endpoint: endpoint.clone(),
-        inbound_tx: inbound_tx.clone(),
-        local_publisher_id,
-        cancellation_token,
+        inner: ReplicaIngressInner::Legacy {
+            endpoint: endpoint.clone(),
+            inbound_tx: inbound_tx.clone(),
+            local_publisher_id,
+            cancellation_token,
+        },
     };
     Ok((
         dynamo_scheduler::host::HostReplicaChannels {
@@ -412,46 +461,83 @@ pub async fn host_replica_channels(
     ))
 }
 
+enum ReplicaIngressInner {
+    Legacy {
+        endpoint: Endpoint,
+        inbound_tx: mpsc::Sender<ActiveSequenceEvent>,
+        local_publisher_id: Option<u64>,
+        cancellation_token: CancellationToken,
+    },
+    V2 {
+        ingress: BusReplicaIngress,
+        cancellation_token: CancellationToken,
+    },
+}
+
 /// The inbound leg of [`host_replica_channels`]: peer replica events and
 /// worker-origin completion marks feed `inbound_tx` from the direct-ZMQ
 /// fan-in or the runtime subscriber, whichever the transport selects.
 pub struct ReplicaIngress {
-    endpoint: Endpoint,
-    inbound_tx: mpsc::Sender<ActiveSequenceEvent>,
-    local_publisher_id: Option<u64>,
-    cancellation_token: CancellationToken,
+    inner: ReplicaIngressInner,
 }
 
 impl ReplicaIngress {
     pub async fn start(self) {
-        let transport_kind = self.endpoint.drt().default_event_transport_kind();
-        let direct = direct_zmq::DirectZmqSequenceConfig::from_env();
-        let ingress_result = if direct.should_use_direct(transport_kind) {
-            direct_zmq::start(
-                self.endpoint,
-                self.inbound_tx,
-                direct.rcvhwm,
-                self.local_publisher_id,
-                self.cancellation_token,
-            )
-            .await
-            .map(|_supervisor| ())
-        } else {
-            RuntimeSequenceSubscriber::for_endpoint(&self.endpoint)
-                .await
-                .map(|subscriber| {
-                    tokio::spawn(forward_replica_events(
-                        subscriber,
-                        self.inbound_tx,
-                        self.cancellation_token,
-                    ));
-                })
-        };
-        if let Err(error) = ingress_result {
-            tracing::warn!(
-                %error,
-                "active-sequence event ingress unavailable; continuing with response-side cleanup"
-            );
+        match self.inner {
+            ReplicaIngressInner::Legacy {
+                endpoint,
+                inbound_tx,
+                local_publisher_id,
+                cancellation_token,
+            } => {
+                let transport_kind = endpoint.drt().default_event_transport_kind();
+                let direct = direct_zmq::DirectZmqSequenceConfig::from_env();
+                let ingress_result = if direct.should_use_direct(transport_kind) {
+                    direct_zmq::start(
+                        endpoint,
+                        inbound_tx,
+                        direct.rcvhwm,
+                        local_publisher_id,
+                        cancellation_token,
+                    )
+                    .await
+                    .map(|_supervisor| ())
+                } else {
+                    RuntimeSequenceSubscriber::for_endpoint(&endpoint)
+                        .await
+                        .map(|subscriber| {
+                            tokio::spawn(forward_replica_events(
+                                subscriber,
+                                inbound_tx,
+                                cancellation_token,
+                            ));
+                        })
+                };
+                if let Err(error) = ingress_result {
+                    tracing::warn!(
+                        %error,
+                        "active-sequence event ingress unavailable; continuing with response-side cleanup"
+                    );
+                }
+            }
+            ReplicaIngressInner::V2 {
+                ingress,
+                cancellation_token,
+            } => match ingress.start().await {
+                Ok(Some(handle)) => {
+                    tokio::spawn(async move {
+                        cancellation_token.cancelled().await;
+                        drop(handle);
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "active-sequence v2 replica sync unavailable; continuing with response-side cleanup"
+                    );
+                }
+            },
         }
     }
 }
@@ -1326,6 +1412,104 @@ mod tests {
 
                 drop(recv_only_handle);
                 cancel.cancel();
+                distributed.shutdown();
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[test]
+    fn sequence_replica_sync_v2_flag_defaults_false_and_parses_truthy_values() {
+        use std::ffi::OsStr;
+
+        assert!(!sequence_replica_sync_v2_enabled_from(None));
+        for falsy in ["0", "false", "FALSE", "no", "off", "invalid", ""] {
+            assert!(
+                !sequence_replica_sync_v2_enabled_from(Some(OsStr::new(falsy))),
+                "expected `{falsy}` to select legacy path"
+            );
+        }
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(
+                sequence_replica_sync_v2_enabled_from(Some(OsStr::new(truthy))),
+                "expected `{truthy}` to select v2 path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn host_replica_channels_routes_through_v2_when_flag_enabled() -> Result<()> {
+        temp_env::async_with_vars(
+            [
+                ("DYN_EVENT_PLANE", Some("zmq")),
+                ("DYN_ZMQ_BROKER_ENABLED", None::<&str>),
+                ("DYN_ZMQ_BROKER_URL", None::<&str>),
+                (SEQUENCE_REPLICA_SYNC_V2_ENV, Some("1")),
+            ],
+            async {
+                let runtime = dynamo_runtime::Runtime::from_current()?;
+                let distributed = dynamo_runtime::DistributedRuntime::new(
+                    runtime,
+                    dynamo_runtime::distributed::DistributedConfig::process_local(),
+                )
+                .await?;
+                let endpoint = distributed
+                    .namespace(format!("seq-v2-flag-{}", uuid::Uuid::new_v4()))?
+                    .component("workers")?
+                    .endpoint("generate");
+                let cancel = CancellationToken::new();
+
+                let (ch_a, ingress_a) =
+                    host_replica_channels(&endpoint, 1, true, cancel.clone()).await?;
+                let (mut ch_b, ingress_b) =
+                    host_replica_channels(&endpoint, 2, false, cancel.clone()).await?;
+                assert!(matches!(ingress_a.inner, ReplicaIngressInner::V2 { .. }));
+                assert!(matches!(ingress_b.inner, ReplicaIngressInner::V2 { .. }));
+
+                ingress_a.start().await;
+                ingress_b.start().await;
+
+                let out_a = ch_a.outbound.as_ref().unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let _ = out_a.try_send(add_event("v2-flag-event"));
+                        if let Ok(Some(ev)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(25),
+                            ch_b.inbound_rx.recv(),
+                        )
+                        .await
+                            && ev.request_id == "v2-flag-event"
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("v2 path enabled via env flag should deliver events");
+
+                let query = dynamo_runtime::discovery::DiscoveryQuery::EventChannels(
+                    dynamo_runtime::discovery::EventChannelQuery::endpoint_topic(
+                        endpoint.id(),
+                        ACTIVE_SEQUENCES_SUBJECT,
+                    ),
+                );
+                cancel.cancel();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !distributed
+                        .discovery()
+                        .list(query.clone())
+                        .await?
+                        .is_empty()
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .expect("cancelling token must tear down v2 handle and unregister publisher")?;
+
                 distributed.shutdown();
                 Ok(())
             },
