@@ -772,7 +772,9 @@ impl LLMEngine for VllmEngine {
             )
             .await?;
         // `None`: this vLLM has no `readiness` service, so nothing is followed.
-        let is_ready = client.check_readiness(startup_deadline).await?;
+        let is_ready = client
+            .check_readiness(startup_deadline, self.transport.retry_interval)
+            .await?;
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;

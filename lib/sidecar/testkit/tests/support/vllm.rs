@@ -6,6 +6,7 @@ use tonic_v14 as tonic;
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
@@ -50,6 +51,7 @@ pub struct Fixture {
     readiness: watch::Sender<Option<bool>>,
     health_received: watch::Receiver<bool>,
     health: tonic_health::server::HealthReporter,
+    readiness_check_failures: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -82,6 +84,12 @@ impl Fixture {
     pub async fn remove_readiness(&self) {
         let mut health = self.health.clone();
         health.clear_service_status(READINESS_SERVICE).await;
+    }
+
+    /// Fails the next `count` `Check`s of the `readiness` health service with
+    /// UNAVAILABLE, as a transient error does. `Watch` is not affected.
+    pub fn fail_readiness_checks(&self, count: usize) {
+        self.readiness_check_failures.store(count, Ordering::SeqCst);
     }
 
     pub fn set_reasoning_parser(&self, parser: &str) {
@@ -144,10 +152,12 @@ impl SidecarFixture for Fixture {
             .await;
         let (readiness, is_healthy) = watch::channel(Some(true));
         let (health_requested, health_received) = watch::channel(false);
+        let readiness_check_failures = Arc::new(AtomicUsize::new(0));
         let health_service = HealthServer::new(ControlledHealth {
             inner: tonic_health::server::HealthService::from_health_reporter(health.clone()),
             is_healthy,
             health_requested,
+            readiness_check_failures: readiness_check_failures.clone(),
         });
         let server = TestServer::start(move |listener, shutdown| async move {
             tonic::transport::Server::builder()
@@ -176,6 +186,7 @@ impl SidecarFixture for Fixture {
             readiness,
             health_received,
             health,
+            readiness_check_failures,
         }
     }
 
@@ -484,6 +495,8 @@ struct ControlledHealth {
     inner: tonic_health::server::HealthService,
     is_healthy: watch::Receiver<Option<bool>>,
     health_requested: watch::Sender<bool>,
+    /// How many more `readiness` checks fail ([`Fixture::fail_readiness_checks`]).
+    readiness_check_failures: Arc<AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -492,6 +505,16 @@ impl Health for ControlledHealth {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
+        if request.get_ref().service == READINESS_SERVICE
+            && self
+                .readiness_check_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(Status::unavailable("injected readiness check failure"));
+        }
         if request.get_ref().service != InferenceServer::<ControlledService>::NAME {
             return self.inner.check(request).await;
         }

@@ -850,6 +850,52 @@ async fn vllm_without_a_readiness_service_reports_none() {
     finish(&mut fixture, &engine).await;
 }
 
+/// A `readiness` check that fails at start is retried, so one transient error
+/// does not fail start.
+#[tokio::test]
+async fn vllm_readiness_check_error_at_start_is_retried() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(1);
+    engine.start(0).await.unwrap();
+    let readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow());
+    finish(&mut fixture, &engine).await;
+}
+
+/// A failed check is not read as "not ready": once the retry reaches a vLLM
+/// without a `readiness` service, the engine reports none, as without the
+/// failure.
+#[tokio::test]
+async fn vllm_readiness_check_error_without_a_readiness_service_reports_none() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.remove_readiness().await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(1);
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    finish(&mut fixture, &engine).await;
+}
+
+/// Start fails only when the `readiness` check still fails at the startup
+/// deadline (5 s in this fixture).
+#[tokio::test]
+async fn vllm_readiness_check_failing_until_the_startup_deadline_fails_start() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(usize::MAX);
+    let error = engine.start(0).await.unwrap_err();
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::CannotConnect)
+    );
+    assert!(error.to_string().contains("readiness"), "{error}");
+    finish(&mut fixture, &engine).await;
+}
+
 #[tokio::test]
 async fn sglang_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {

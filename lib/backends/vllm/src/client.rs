@@ -140,42 +140,58 @@ impl VllmClient {
     }
 
     /// Whether vLLM takes new requests now, by its `readiness` health service,
-    /// or `None` when vLLM has no such service (before vLLM 0.34.0).
+    /// or `None` when vLLM has no such service (before vLLM 0.34.0). A failed
+    /// check is retried every `retry_interval` until `deadline`, like the
+    /// checks in [`Self::wait_for_services`]: one transient error does not fail
+    /// start, and is not taken for vLLM's answer.
     pub(crate) async fn check_readiness(
         &self,
         deadline: Instant,
+        retry_interval: Duration,
     ) -> Result<Option<bool>, DynamoError> {
-        let mut client = HealthClient::new(self.pool.next_channel());
-        let response = timeout_at(
-            deadline,
-            client.check(HealthCheckRequest {
-                service: READINESS_SERVICE.to_string(),
-            }),
-        )
-        .await
-        .map_err(|_| {
-            dynamo_backend_common::error::connection_timeout(format!(
-                "{READINESS_SERVICE} health check exceeded the total vLLM startup deadline"
-            ))
-        })?;
-        match response {
-            Ok(response) => Ok(Some(
-                ServingStatus::try_from(response.into_inner().status)
-                    .is_ok_and(|status| status == ServingStatus::Serving),
-            )),
-            Err(status)
-                if matches!(
-                    status.code(),
-                    tonic::Code::NotFound | tonic::Code::Unimplemented
-                ) =>
+        let started = Instant::now();
+        loop {
+            let mut client = HealthClient::new(self.pool.next_channel());
+            let last_status = match timeout_at(
+                deadline,
+                client.check(HealthCheckRequest {
+                    service: READINESS_SERVICE.to_string(),
+                }),
+            )
+            .await
             {
-                tracing::info!(
-                    %status,
-                    "vLLM reports no `{READINESS_SERVICE}` gRPC health service (added in vLLM 0.34.0); the worker stays registered until engine loss or shutdown"
-                );
-                Ok(None)
+                Ok(Ok(response)) => {
+                    return Ok(Some(
+                        ServingStatus::try_from(response.into_inner().status)
+                            .is_ok_and(|status| status == ServingStatus::Serving),
+                    ));
+                }
+                Ok(Err(status))
+                    if matches!(
+                        status.code(),
+                        tonic::Code::NotFound | tonic::Code::Unimplemented
+                    ) =>
+                {
+                    tracing::info!(
+                        %status,
+                        "vLLM reports no `{READINESS_SERVICE}` gRPC health service (added in vLLM 0.34.0); the worker stays registered until engine loss or shutdown"
+                    );
+                    return Ok(None);
+                }
+                Ok(Err(status)) => format!("health check failed: {status}"),
+                Err(_) => "health check exceeded the startup deadline".to_string(),
+            };
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(dynamo_backend_common::error::cannot_connect(format!(
+                    "{READINESS_SERVICE} could not be read before the total vLLM startup deadline after {:?}: {last_status}",
+                    started.elapsed()
+                )));
             }
-            Err(status) => Err(status_to_dynamo("Health.Check(readiness)", status)),
+            tracing::debug!(%last_status, "vLLM readiness could not be read at start; retrying");
+            let retry_at = now.checked_add(retry_interval).unwrap_or(deadline);
+            sleep_until(retry_at.min(deadline)).await;
         }
     }
 
