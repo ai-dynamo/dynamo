@@ -195,17 +195,13 @@ async fn apply_dump_inner(
         if entry.events.is_empty() {
             continue;
         }
-        for event in entry.events {
-            // Use the tier-aware dispatcher so HostPinned/Disk events from the
-            // peer's dump land in the matching lower-tier slot rather than the
-            // device primary. The peer side retags lower-tier events in
-            // `Indexer::dump_events`, so the `storage_tier` here is correct.
-            indexer
-                .apply_event_routed(event)
-                .await
-                .context("peer recovery event was rejected by the local indexer")?;
-            total_events += 1;
-        }
+        // List hybrid ranks before attention blocks, with one barrier per lane.
+        // The replay also dispatches each event to its original storage tier.
+        total_events += entry.events.len();
+        indexer
+            .replay_dump(entry.events)
+            .await
+            .context("peer recovery dump was rejected by the local indexer")?;
         indexer
             .flush_residency_events()
             .await
@@ -222,9 +218,88 @@ async fn apply_dump_inner(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::backend::Indexer;
     use super::*;
-    use dynamo_kv_events::residency::StorageTier;
+    use dynamo_kv_events::event::KvCacheEventData;
+    use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
+    use dynamo_kv_indexer::KvIndexerMetrics;
     use dynamo_kv_indexer::testing::store_event;
+
+    /// The recurrent checkpoints a dump lists, as (worker, block hash).
+    fn checkpoints(events: &[RouterEvent]) -> Vec<(u64, u64)> {
+        let mut listed = Vec::new();
+        for event in events {
+            if event.kv_cache_group.is_none() {
+                continue;
+            }
+            if let KvCacheEventData::Stored(store) = &event.event.data {
+                let hashes = store.blocks.iter().map(|block| block.block_hash.0);
+                listed.extend(hashes.map(|hash| (event.worker_id, hash)));
+            }
+        }
+        listed.sort_unstable();
+        listed
+    }
+
+    /// A peer's dump brings back a fleet's hybrid ranks with their recurrent
+    /// checkpoints, and its dense ranks as dense. This indexer declares no
+    /// layout, so the dump's checkpoint stores are all that lists a rank.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_peer_s_dump_restores_hybrid_ranks(#[values(1, 2)] threads: usize) {
+        const BLOCK_SIZE: u32 = 4;
+        const HYBRID: [u64; 3] = [1, 2, 3];
+        const DENSE: u64 = 9;
+        let registry =
+            || IndexRegistry::new(threads, Arc::new(KvIndexerMetrics::new_unregistered()));
+        let key = RoutingPartitionId::new("test-model", "default");
+
+        // Each worker holds two blocks, and a hybrid one a recurrent
+        // checkpoint at each of them.
+        let peer = registry();
+        let source = peer.get_or_create_indexer(key.clone(), BLOCK_SIZE);
+        for worker_id in HYBRID.into_iter().chain([DENSE]) {
+            let blocks = store_event(worker_id, 0, 1, &[], &[11, 12], StorageTier::Device);
+            source.apply_event_routed(blocks.clone()).await.unwrap();
+            if worker_id != DENSE {
+                let checkpoints = blocks.with_kv_cache_group(KvCacheGroupTag {
+                    kind: KvCacheGroupKind::RecurrentCheckpoint,
+                });
+                source.apply_event_routed(checkpoints).await.unwrap();
+            }
+        }
+        let events = source.dump_events().await.unwrap();
+        let event_count = events.len();
+        let peer_checkpoints = checkpoints(&events);
+        assert_eq!(peer_checkpoints.len(), 2 * HYBRID.len());
+        // What the peer's `/dump` serves.
+        let served = serde_json::json!({
+            "test-model:default": { "block_size": BLOCK_SIZE, "events": events },
+        });
+        let dump: HashMap<String, DumpEntry> = serde_json::from_value(served).unwrap();
+
+        let local = registry();
+        apply_dump(dump, &local, None).await.unwrap();
+        let recovered = local.get_or_create_indexer(key, BLOCK_SIZE);
+        let lower_tier = match &recovered {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier
+            }
+            _ => panic!("expected a local indexer"),
+        };
+        let checkpoint_table = lower_tier.group_residency();
+        for worker_id in HYBRID {
+            let worker = WorkerWithDpRank::new(worker_id, 0);
+            assert!(checkpoint_table.is_hybrid(worker), "{worker_id}");
+        }
+        assert!(!checkpoint_table.is_hybrid(WorkerWithDpRank::new(DENSE, 0)));
+        // This indexer dumps the events it was given, with every checkpoint.
+        let recovered_events = recovered.dump_events().await.unwrap();
+        assert_eq!(recovered_events.len(), event_count);
+        assert_eq!(checkpoints(&recovered_events), peer_checkpoints);
+    }
 
     #[rstest::rstest]
     #[case::native_peer_for_scoped_partition(true)]

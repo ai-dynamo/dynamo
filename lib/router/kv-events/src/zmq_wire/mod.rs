@@ -170,6 +170,9 @@ pub enum ZmqEventFilterReason {
     /// indexer's. A checkpoint is named by an indexer block hash, so this
     /// store names nothing a router can match.
     RecurrentBlockSize,
+    /// A declared recurrent group's store that repeats a hash or names its
+    /// own parent. It is malformed, and it changes no checkpoint.
+    RecurrentDuplicateHash,
 }
 
 impl ZmqEventFilterReason {
@@ -190,6 +193,7 @@ impl ZmqEventFilterReason {
             Self::CheckpointUnchanged => "checkpoint_unchanged",
             Self::RecurrentPlaceholder => "recurrent_placeholder",
             Self::RecurrentBlockSize => "recurrent_block_size",
+            Self::RecurrentDuplicateHash => "recurrent_duplicate_hash",
         }
     }
 }
@@ -409,7 +413,13 @@ impl ZmqEventNormalizer {
             None => {}
         }
         if let Some(group_idx) = recurrent_group {
-            if let RawKvEvent::BlockStored { block_size, .. } = &raw {
+            if let RawKvEvent::BlockStored {
+                block_size,
+                block_hashes,
+                parent_block_hash,
+                ..
+            } = &raw
+            {
                 // A store with no block geometry is the placeholder payload
                 // of a publisher without self-describing offload events
                 // (vLLM before vllm-project/vllm#62613). Its group is still
@@ -423,6 +433,13 @@ impl ZmqEventNormalizer {
                 // recurrent store must neither prove it nor be judged by it.
                 if *block_size != self.kv_block_size as usize {
                     return Err(ZmqEventFilterReason::RecurrentBlockSize);
+                }
+                // A store that repeats a hash, or names its own parent, is
+                // malformed. It is filtered here, before the join, so its
+                // group is not remembered as resident.
+                if convert::has_duplicate_block_hashes(block_hashes.as_slice(), *parent_block_hash)
+                {
+                    return Err(ZmqEventFilterReason::RecurrentDuplicateHash);
                 }
             }
             self.check_mm_namespace(&raw)?;
@@ -838,19 +855,8 @@ impl ZmqEventNormalizer {
         // `position` is below 32 and `slot` below `STORAGE_TIERS`.
         let copy_key = |hash: u64| (worker, hash, slot as u8, position as u8);
         match raw {
-            RawKvEvent::BlockStored {
-                block_hashes,
-                parent_block_hash,
-                ..
-            } => {
-                // A store that repeats a hash is malformed. It is left with
-                // no hash, which conversion turns into a no-op that keeps its
-                // event id; its group is not remembered as resident either.
-                if convert::has_duplicate_block_hashes(block_hashes.as_slice(), *parent_block_hash)
-                {
-                    block_hashes.clear();
-                    return true;
-                }
+            // The caller has filtered a store that repeats a hash.
+            RawKvEvent::BlockStored { block_hashes, .. } => {
                 block_hashes.retain(|hash| {
                     let hash = (*hash).into_u64();
                     let resident = &mut presence.entry((worker, hash)).or_default()[slot];
