@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::config::RouterConfigOverride;
 use super::filter::RoutingEligibility;
 use super::overlap::{OverlapSignals, SelectedWorkerTierSnapshot};
+use super::prefill_load::PromptPrefill;
 use crate::kv_hints::{KvCopySource, KvTransferCandidates, KvTransferSourceChoice};
 pub use crate::protocols::PotentialLoad;
 use crate::protocols::{RoutingConstraints, SelectionLogFields, WorkerConfigLike};
@@ -19,7 +20,7 @@ use dynamo_admission::QueueRejection;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
-use dynamo_slot_tracker::WorkerLoadProjection;
+use dynamo_slot_tracker::{PrefillTokenDeltas, WorkerLoadProjection};
 use dynamo_worker_selection::host::CallerHints;
 use dynamo_worker_selection::{SelectionTrace, SharedCacheHits};
 
@@ -498,6 +499,26 @@ impl SchedulingRequest {
             .get(&worker)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// This request's prompt as booking counts it on each rank.
+    pub fn prompt_prefill(&self) -> PromptPrefill<'_> {
+        PromptPrefill::new(
+            self.isl_tokens,
+            self.track_prefill_tokens,
+            &self.overlap.effective_cached_tokens,
+        )
+    }
+
+    /// The prefill tokens booking this request adds to `worker`: its prompt tokens not cached
+    /// there, or none when its prefill is not tracked.
+    pub fn prefill_tokens_for(&self, worker: WorkerWithDpRank) -> usize {
+        self.prompt_prefill().tokens_for(worker)
+    }
+
+    /// [`Self::prefill_tokens_for`] for every rank, as one value a pass over the ranks keeps.
+    pub fn prefill_token_deltas(&self) -> PrefillTokenDeltas {
+        self.prompt_prefill().deltas()
     }
 
     pub(crate) fn raw_cached_tokens_for(&self, worker: WorkerWithDpRank, block_size: u32) -> usize {

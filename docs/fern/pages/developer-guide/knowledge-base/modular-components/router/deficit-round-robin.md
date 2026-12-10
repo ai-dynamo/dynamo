@@ -137,8 +137,10 @@ unbounded burst while preserving work they had already earned.
 ## Dispatchability and Head-of-Line Behavior
 
 A head is dispatchable when the dispatch gate, if one is installed, lets it go
-and its eligible workers are not all above the class busy threshold; a pinned
-head is checked against its pinned worker. If no eligible endpoint remains, the
+and its eligible workers are not all above the class busy threshold once each
+counts, with `--router-track-prefill-tokens` on (the default), the head's own
+prompt tokens not cached on it; a pinned head is checked
+against its pinned worker. If no eligible endpoint remains, the
 candidate proceeds to worker selection so the router can return the appropriate
 error instead of parking it indefinitely. Eligibility continues to enforce exact
 pins, worker allow-lists, DP-rank bounds, taints, and overload filtering.
@@ -148,8 +150,11 @@ blocked shared head. A sessionless pinned request whose worker is full waits in
 that worker's lane and holds only the requests pinned to the same worker. A
 keyed lane does not search past its own blocked head, and a blocked lane does
 not prevent another lane, or a dispatchable shared head, from competing for the
-class. The class's queue policy is not bypassed within any
-individual lane.
+class. Heads that may run on any of the class's workers are each judged on their
+own prompt, so a smaller prompt that fits can go while a larger one waits. Lanes
+of such heads that are refused wait as one group in their own order: a capacity
+change asks only the best of them, and the others wait behind it. The class's
+queue policy is not bypassed within any individual lane.
 
 New arrivals also join an existing backlog in their resolved class instead of
 bypassing queued work. Queue limits, ordering, and DRR charging apply equally
@@ -232,12 +237,12 @@ policy_classes:
   - name: premium
     queue_policy: fcfs
     quantum: 512
-    prefill_busy_threshold: 1536
+    prefill_busy_threshold: 2048
     request_queue_limit_per_worker: 1024
   - name: regular
     queue_policy: fcfs
     quantum: 128
-    prefill_busy_threshold: 1536
+    prefill_busy_threshold: 2048
     request_queue_limit_per_worker: 1024
 ```
 
@@ -252,10 +257,11 @@ python -m dynamo.frontend \
 ```
 
 In this one-output-token, four-wide workload,
-`prefill_busy_threshold: 1536` admits four 512-token requests before sustained
-prefill pressure causes later requests to enter the policy queues. While both
-queues remain backlogged, the `512:128` quantum ratio gives premium four times
-the DRR credit. Tune the threshold to the request sizes and prefill pressure at
+`prefill_busy_threshold: 2048` admits four 512-token requests, the fourth
+reaching 2,048 tokens with its own prompt, before sustained prefill pressure
+causes later requests to enter the policy queues. While both queues remain
+backlogged, the `512:128` quantum ratio gives premium four times the DRR
+credit. Tune the threshold to the request sizes and prefill pressure at
 which queueing should begin in your deployment.
 
 ### Select a Class on Each Request

@@ -67,7 +67,7 @@ use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, SequenceError, SequencePublisher, SequenceRequest,
     WorkerLoadProjection, WorkerLoadReader,
 };
-use dynamo_slot_tracker::{BusyThresholds, FullRankCounts};
+use dynamo_slot_tracker::{BusyThresholds, FullRankCounts, PrefillTokenDeltas};
 use dynamo_worker_selection::WorkerInputs;
 use dynamo_worker_selection::{RuntimePolicyConfig, RuntimePolicyError, RuntimePolicyUpdate};
 use dynamo_worker_selection::{SelectionTrace, SelectionTraceSpec};
@@ -339,15 +339,35 @@ fn reject_limits(provider: Option<&RejectThresholdsProvider>) -> Option<BusyThre
         .filter(BusyThresholds::is_configured)
 }
 
-/// Starts a pass over the ranks judged against `limits`: the counts to record full ranks
-/// into, or None with the counts emptied when there is nothing to judge.
+/// Every rank of `worker_id`, which the reject skip judges as a whole, with the tokens
+/// `request` adds to it.
+fn worker_ranks<C: WorkerConfigLike>(
+    configs: &HashMap<WorkerId, C>,
+    worker_id: WorkerId,
+    request: &SchedulingRequest,
+) -> impl Iterator<Item = (WorkerWithDpRank, usize)> {
+    let ranks = configs.get(&worker_id).map_or(0..0, |config| {
+        let start = config.data_parallel_start_rank();
+        start..start.saturating_add(config.data_parallel_size())
+    });
+    let prompt = request.prompt_prefill();
+    ranks.map(move |rank| {
+        let worker = WorkerWithDpRank::new(worker_id, rank);
+        (worker, prompt.tokens_for(worker))
+    })
+}
+
+/// Starts a pass over the ranks judged against `limits` for a request that adds
+/// `request_tokens` to them: the counts to record full ranks into, or None with the counts
+/// emptied when there is nothing to judge.
 fn reset_full_ranks(
     counts: &mut FullRankCounts,
     limits: Option<BusyThresholds>,
+    request_tokens: impl FnOnce() -> PrefillTokenDeltas,
 ) -> Option<&mut FullRankCounts> {
     match limits {
         Some(limits) => {
-            counts.reset(limits);
+            counts.reset(limits, request_tokens());
             Some(counts)
         }
         None => {
@@ -357,34 +377,52 @@ fn reset_full_ranks(
     }
 }
 
-/// Whether every eligible rank is past `limits`, judged on the same `LOAD` row worker
-/// selection reads.
+/// Whether every eligible rank is past `limits` once it takes `request`'s tokens for it,
+/// judged on the same `LOAD` row worker selection reads: if so, the most tokens the request
+/// adds to any of them, else None. `room` is a rank to ask first, and holds the rank found
+/// with room when the scan finds one.
 fn all_eligible_workers_full<C: WorkerConfigLike>(
     worker_loads: &WorkerLoadReader<'_>,
     configs: &HashMap<WorkerId, C>,
     limits: BusyThresholds,
     eligibility: RoutingEligibility<'_>,
-) -> bool {
-    let has_room = |worker: WorkerWithDpRank, config: &C| {
+    request: &SchedulingRequest,
+    room: &mut Option<WorkerWithDpRank>,
+) -> Option<usize> {
+    let prompt = request.prompt_prefill();
+    let has_room = |worker: WorkerWithDpRank, config: &C, tokens: usize| {
         let load =
             WorkerLoadInput::from_observed(worker_loads.get(worker), WorkerLoadProjection::default);
-        limits.has_room(&load, WorkerCapacity::of(config))
+        limits.has_room(&load, WorkerCapacity::of(config), tokens)
     };
 
     if let Some(worker) = eligibility.pinned_worker() {
-        let Ok(config) = eligibility.validate_worker_rank(configs, worker) else {
-            return false;
-        };
-        return !has_room(worker, config);
+        let config = eligibility.validate_worker_rank(configs, worker).ok()?;
+        let tokens = prompt.tokens_for(worker);
+        return (!has_room(worker, config, tokens)).then_some(tokens);
     }
 
-    let mut checked_any = false;
+    // Only where to look first is kept: the rank's load is read again and judged on this
+    // request's own tokens, since frees and peer bookings can land between two heads.
+    if let Some(worker) = *room
+        && let Ok(config) = eligibility.validate_worker_rank(configs, worker)
+        && has_room(worker, config, prompt.tokens_for(worker))
+    {
+        return None;
+    }
+
+    let mut most_tokens = None;
     let has_available = eligibility.any_eligible_worker_rank(configs, |worker, config| {
-        checked_any = true;
-        has_room(worker, config)
+        let tokens = prompt.tokens_for(worker);
+        most_tokens = most_tokens.max(Some(tokens));
+        let fits = has_room(worker, config, tokens);
+        if fits {
+            *room = Some(worker);
+        }
+        fits
     });
 
-    checked_any && !has_available
+    most_tokens.filter(|_| !has_available)
 }
 
 /// How [`SchedulerQueueActor::admit_one`] ended. Only an admitted request spends its DRR
@@ -515,11 +553,16 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// counted per worker. Refilled by `with_projected_loads`; empty while nothing is full.
     full_ranks: FullRankCounts,
     gate_full_ranks: FullRankCounts,
-    /// Per class, within one dispatch pass: whether an unconstrained head, one with no pin,
-    /// allowed set, LoRA, or exclusive target, has an eligible rank with room. Every such head
-    /// in a class gets the same answer, so a capacity change walks the ranks once per class
-    /// rather than once per blocked lane.
-    class_room: Vec<Option<bool>>,
+    /// Per class, within one dispatch pass: the fewest tokens an unconstrained head, one with
+    /// no pin, allowed set, LoRA, or exclusive target, was refused at, counted as the most it
+    /// would add to an eligible rank. Room only shrinks as a head's tokens grow, so another
+    /// such head that adds at least as many to every rank is refused without walking the
+    /// ranks, whichever order the queue asks heads in.
+    class_refused_at: Vec<Option<usize>>,
+    /// Per class, within one dispatch pass: the rank where an unconstrained head last found
+    /// room. The class's next unconstrained head asks it first, on its own tokens, so heads
+    /// of one size walk the ranks once per class rather than once per lane.
+    class_room: Vec<Option<WorkerWithDpRank>>,
     /// Scratch for the ranks re-read in a prepared load.
     reread_ranks: Vec<WorkerWithDpRank>,
     block_size: u32,
@@ -768,6 +811,7 @@ impl<
             projected_loads: FxHashMap::default(),
             full_ranks: FullRankCounts::default(),
             gate_full_ranks: FullRankCounts::default(),
+            class_refused_at: Vec::new(),
             class_room: Vec::new(),
             reread_ranks: Vec::new(),
             block_size,
@@ -1043,13 +1087,17 @@ impl<
     ) -> R {
         let mut full_ranks = FullRankCounts::default();
         if self.eligibility.exclusive
-            && request.affinity_target.is_some()
+            && let Some(target) = request.affinity_target
             && !request.overlap.effective_cached_tokens.is_empty()
             && let Some(limits) = reject_limits(self.reject_thresholds.as_ref())
         {
-            full_ranks.reset(limits);
-            self.slots
-                .record_full_worker_ranks_at(Instant::now(), &mut full_ranks);
+            full_ranks.reset(limits, PrefillTokenDeltas::none());
+            let configs = self.workers_with_configs.borrow();
+            self.slots.record_full_ranks_at(
+                Instant::now(),
+                worker_ranks(&configs, target.worker_id, request),
+                &mut full_ranks,
+            );
         }
         self.eligibility.with_refresh(
             request,
@@ -2732,8 +2780,9 @@ mod tests {
         let b = WorkerWithDpRank::new(1, 0);
         for source in ["overloaded", "unavailable", "host-full"] {
             let changed = Arc::new(AtomicBool::new(false));
+            // `b`'s 64 booked tokens and a 48-token request reach the limit without passing it.
             let limits = Arc::new(Mutex::new(
-                BusyThresholds::default().with_prefill_busy_threshold(Some(96)),
+                BusyThresholds::default().with_prefill_busy_threshold(Some(112)),
             ));
             let provider = Arc::clone(&limits);
             let (queue, slots, _configs) = make_queue_with_profile_sender_and_reject(
@@ -3516,6 +3565,7 @@ mod tests {
             projected_loads: FxHashMap::with_capacity_and_hasher(8, Default::default()),
             full_ranks: FullRankCounts::default(),
             gate_full_ranks: FullRankCounts::default(),
+            class_refused_at: Vec::new(),
             class_room: Vec::new(),
             reread_ranks: Vec::new(),
             block_size: 16,
@@ -3875,11 +3925,14 @@ mod tests {
         hold_prefill(queue, "held-0-0", WorkerWithDpRank::new(0, 0), 48).await;
         let selected = select("one-rank-full").await.unwrap().best_worker;
         assert_eq!(selected, WorkerWithDpRank::new(0, 1));
+        // Each hold below lands on an idle rank.
+        free_requests(&prepared_queue.slots, &["one-rank-full"]);
 
         // Both ranks full: worker 0's rows are dropped.
         hold_prefill(queue, "held-0-1", WorkerWithDpRank::new(0, 1), 48).await;
         let selected = select("worker-full").await.unwrap().best_worker;
         assert_eq!(selected, WorkerWithDpRank::new(1, 0));
+        free_requests(&prepared_queue.slots, &["worker-full"]);
 
         hold_prefill(queue, "held-1-0", WorkerWithDpRank::new(1, 0), 48).await;
         hold_prefill(queue, "held-1-1", WorkerWithDpRank::new(1, 1), 48).await;
@@ -5170,6 +5223,247 @@ mod tests {
         assert_eq!(again_rx.await.unwrap().unwrap().best_worker, first);
     }
 
+    fn half_budget_reject_provider() -> Option<RejectThresholdsProvider> {
+        Some(Arc::new(|| {
+            BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5))
+        }))
+    }
+
+    #[tokio::test]
+    async fn reject_thresholds_count_the_request_uncached_prompt_tokens() {
+        let profile = PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs);
+        let (queue, _slots, _cfg_tx) = make_queue_with_profile_sender_and_reject(
+            2,
+            16,
+            100,
+            profile,
+            half_budget_reject_provider(),
+        );
+        let first = WorkerWithDpRank::new(0, 0);
+        let second = WorkerWithDpRank::new(1, 0);
+        let pinned = |request_id, isl_tokens, worker, cached_tokens| {
+            let (mut request, rx) = make_request(request_id, isl_tokens);
+            request.pinned_worker = Some(worker);
+            request
+                .overlap
+                .effective_cached_tokens
+                .insert(worker, cached_tokens);
+            (request, rx)
+        };
+
+        // 40 booked tokens leave `first` under the 50-token mark.
+        let (held, held_rx) = pinned("held", 40, first, 0);
+        queue.enqueue(held).await;
+        held_rx.await.unwrap().unwrap();
+
+        // 16 uncached tokens would take it past the mark.
+        let (cold, cold_rx) = pinned("cold", 16, first, 0);
+        queue.enqueue(cold).await;
+        assert!(matches!(
+            cold_rx.await.unwrap(),
+            Err(KvSchedulerError::PinnedWorkerOverloaded { worker_id: 0 })
+        ));
+
+        // With 8 of those tokens cached on `first`, the other 8 fit.
+        let (warm, warm_rx) = pinned("warm", 16, first, 8);
+        queue.enqueue(warm).await;
+        assert_eq!(warm_rx.await.unwrap().unwrap().best_worker, first);
+
+        // A rank with no booked prefill tokens takes a request larger than the mark.
+        let (large, large_rx) = pinned("large", 200, second, 0);
+        queue.enqueue(large).await;
+        assert_eq!(large_rx.await.unwrap().unwrap().best_worker, second);
+    }
+
+    #[tokio::test]
+    async fn class_gate_counts_the_request_tokens_the_reject_skip_counts() {
+        let profile = PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs);
+        let (queue, slots, _cfg_tx) = make_queue_with_profile_sender_and_reject(
+            1,
+            16,
+            100,
+            profile,
+            half_budget_reject_provider(),
+        );
+        let worker = WorkerWithDpRank::new(0, 0);
+        let (held, held_rx) = make_request("held", 40);
+        queue.enqueue(held).await;
+        held_rx.await.unwrap().unwrap();
+
+        // 8 of the request's 16 tokens are cached: 48 tokens pass neither 50-token mark.
+        let (mut warm, warm_rx) = make_request("warm", 16);
+        warm.overlap.effective_cached_tokens.insert(worker, 8);
+        queue.enqueue(warm).await;
+        assert_eq!(warm_rx.await.unwrap().unwrap().best_worker, worker);
+
+        // 16 uncached tokens pass both: the request waits at the router rather than being
+        // refused because every worker is full.
+        let (cold, mut cold_rx) = make_request("cold", 16);
+        queue.enqueue(cold).await;
+        queue.update().await;
+        assert!(
+            cold_rx.try_recv().is_err(),
+            "the class gate must hold what the reject skip would refuse"
+        );
+
+        slots.free(&"held".to_string(), decay_now()).unwrap();
+        queue.update().await;
+        assert_eq!(cold_rx.await.unwrap().unwrap().best_worker, worker);
+    }
+
+    #[tokio::test]
+    async fn class_gate_drops_an_exclusive_target_the_request_would_fill() {
+        let profile = PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs);
+        let (queue, slots, cfg_tx) = make_queue_with_profile_sender_and_reject(
+            2,
+            16,
+            100,
+            profile,
+            half_budget_reject_provider(),
+        );
+        // Worker 1 grows to two ranks; the request targets its first, `b`.
+        cfg_tx.send_modify(|configs| configs.get_mut(&1).unwrap().data_parallel_size = 2);
+        slots.upsert_worker(WorkerDpRange::new(1, 0, 2)).unwrap();
+        set_worker_capacities_from_configs(&slots, &cfg_tx.borrow());
+        let a = WorkerWithDpRank::new(0, 0);
+        let b = WorkerWithDpRank::new(1, 0);
+        for rank in [b, WorkerWithDpRank::new(1, 1)] {
+            let (mut held, held_rx) = make_request(&format!("held-{}", rank.dp_rank), 40);
+            held.pinned_worker = Some(rank);
+            queue.enqueue(held).await;
+            held_rx.await.unwrap().unwrap();
+        }
+
+        // Both ranks of `b`'s worker are under the mark, but not with the request's 16 tokens:
+        // selection would skip the worker, so the gate does not hold the request for it.
+        let (mut soft, mut soft_rx) = make_request("soft", 16);
+        soft.affinity_target = Some(b.into());
+        queue.enqueue(soft).await;
+        queue.update().await;
+        let response = soft_rx
+            .try_recv()
+            .expect("the request must not wait for its full target");
+        assert_eq!(response.unwrap().best_worker, a);
+    }
+
+    #[tokio::test]
+    async fn class_refusal_holds_only_heads_that_add_as_many_tokens() {
+        let profile = PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs);
+        let (queue, _slots, _cfg_tx) =
+            make_queue_with_profile_sender_and_reject(1, 16, 100, profile, None);
+        hold_on(&queue, "held", 0, 40).await;
+
+        // 16 cold tokens on top of 40 pass the 50-token mark: the shared head waits.
+        let (large, mut large_rx) = make_request("large", 16);
+        queue.enqueue(large).await;
+        assert!(large_rx.try_recv().is_err());
+
+        // The pass asks the shared heap first and refuses it. The higher-priority keyed head
+        // adds 8, which fits, so that refusal does not hold it.
+        let (mut small, mut small_rx) = make_request("small", 8);
+        small.caller_hints.strict_priority = 1;
+        in_session(&mut small, "session");
+        queue.enqueue_keyed_by_session_for_test(small).await;
+        let response = small_rx
+            .try_recv()
+            .expect("the smaller head must not wait behind the larger one's refusal");
+        assert_eq!(response.unwrap().best_worker, WorkerWithDpRank::new(0, 0));
+        assert!(large_rx.try_recv().is_err());
+    }
+
+    /// Two workers with a 100-token prefill budget and `booked` prefill tokens held on each.
+    async fn gate_room_fixture(
+        booked: [usize; 2],
+    ) -> (
+        Arc<SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>>,
+        Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
+        watch::Sender<HashMap<u64, SimpleWorkerConfig>>,
+    ) {
+        let profile = PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs);
+        let (queue, slots, cfg_tx) =
+            make_queue_with_profile_sender_and_reject(2, 16, 100, profile, None);
+        for (worker_id, tokens) in booked.into_iter().enumerate() {
+            hold_on(
+                &queue,
+                &format!("held-{worker_id}"),
+                worker_id as u64,
+                tokens,
+            )
+            .await;
+        }
+        (queue, slots, cfg_tx)
+    }
+
+    async fn hold_on(
+        queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
+        request_id: &str,
+        worker_id: u64,
+        tokens: usize,
+    ) {
+        let (mut held, held_rx) = make_request(request_id, tokens);
+        held.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
+        queue.enqueue(held).await;
+        held_rx.await.unwrap().unwrap();
+    }
+
+    /// The class gate's answer for `request` at a 50-token mark, asking `room` first.
+    fn gate_full(
+        slots: &ActiveSequencesMultiWorker<NoopSequencePublisher>,
+        configs: &HashMap<u64, SimpleWorkerConfig>,
+        request: &SchedulingRequest,
+        room: &mut Option<WorkerWithDpRank>,
+    ) -> bool {
+        all_eligible_workers_full(
+            &slots.worker_load_reader(decay_now()),
+            configs,
+            BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5)),
+            request.eligibility(),
+            request,
+            room,
+        )
+        .is_some()
+    }
+
+    #[tokio::test]
+    async fn remembered_room_rank_is_judged_on_each_heads_own_tokens() {
+        let (_queue, slots, cfg_tx) = gate_room_fixture([40, 45]).await;
+        let configs = cfg_tx.borrow().clone();
+        let first = WorkerWithDpRank::new(0, 0);
+        let second = WorkerWithDpRank::new(1, 0);
+
+        // 8 tokens fit beside `first`'s 40.
+        let (small, _rx) = make_request("small", 8);
+        let mut room = None;
+        assert!(!gate_full(&slots, &configs, &small, &mut room));
+        assert_eq!(room, Some(first));
+
+        // 16 cold tokens fit nowhere: the larger head waits rather than taking the smaller
+        // head's room on `first`.
+        let (large, _rx) = make_request("large", 16);
+        assert!(gate_full(&slots, &configs, &large, &mut room));
+
+        // With 12 of them cached on `second`, it scans on and finds room there.
+        let (mut warm, _rx) = make_request("warm", 16);
+        warm.overlap.effective_cached_tokens.insert(second, 12);
+        assert!(!gate_full(&slots, &configs, &warm, &mut room));
+        assert_eq!(room, Some(second));
+    }
+
+    #[tokio::test]
+    async fn remembered_room_rank_is_read_again_after_another_booking() {
+        let (queue, slots, cfg_tx) = gate_room_fixture([40, 45]).await;
+        let configs = cfg_tx.borrow().clone();
+        let (head, _rx) = make_request("head", 8);
+        let mut room = None;
+        assert!(!gate_full(&slots, &configs, &head, &mut room));
+        assert_eq!(room, Some(WorkerWithDpRank::new(0, 0)));
+
+        // Another booking fills the remembered rank before the next head of the same size.
+        hold_on(&queue, "between", 0, 8).await;
+        let (next, _rx) = make_request("next", 8);
+        assert!(gate_full(&slots, &configs, &next, &mut room));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_queueing_under_pressure() {
         let block_size = 16;
@@ -5796,10 +6090,11 @@ mod tests {
         queue.enqueue(req1).await;
         let _ = rx1.await.unwrap().unwrap();
 
-        let (req2, mut rx2) = make_request("req-2", 100);
+        let (req2, mut rx2) = make_request("req-2", 8);
         queue.enqueue(req2).await;
         assert_eq!(queue.pending_count(), 1);
 
+        // 40 booked tokens remain, and with the request's 8 the worker is under its mark.
         tokio::time::advance(Duration::from_secs(6)).await;
         queue.update().await;
 

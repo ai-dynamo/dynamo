@@ -6,7 +6,9 @@
 //! The busy thresholds control when workers are marked as "busy" based on their
 //! KV cache block utilization and prefill token utilization. When all workers
 //! for a model exceed their thresholds, new requests are rejected with a 529
-//! response.
+//! response. With the KV router and prefill tracking on (the default), a worker's
+//! prefill tokens include the request's own prompt tokens not cached on it, and a
+//! worker with no active prefill tokens never exceeds a prefill threshold.
 //!
 //! ## Endpoints
 //!

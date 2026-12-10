@@ -17,8 +17,8 @@ use crate::plugins::worker_selection::config::{RawWorkerSelectionConfig, WorkerS
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::WorkerCapacityExt;
 use dynamo_scheduler::WorkerConfigLike;
-use dynamo_slot_tracker::WorkerLoadProjection;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
+use dynamo_slot_tracker::{PrefillTokenDeltas, WorkerLoadProjection};
 use dynamo_worker_selection::WorkerCapacity;
 
 #[derive(Debug, Error)]
@@ -62,12 +62,14 @@ impl From<AdmissionConfigError> for RouterPolicyConfigError {
 /// Judges a whole worker against [`BusyThresholds`] from its runtime config. Lives beside
 /// [`WorkerConfigLike`] because the slot tracker does not know the config trait.
 pub trait BusyThresholdsExt {
-    /// Whether no configured rank of `worker_id` has room, judged on the `LOAD` rows in `loads`.
+    /// Whether no configured rank of `worker_id` has room for its `request_tokens`, judged on
+    /// the `LOAD` rows in `loads`.
     fn worker_is_full<C: WorkerConfigLike>(
         &self,
         worker_id: WorkerId,
         config: &C,
         loads: &FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
+        request_tokens: &PrefillTokenDeltas,
     ) -> bool;
 }
 
@@ -77,10 +79,12 @@ impl BusyThresholdsExt for BusyThresholds {
         worker_id: WorkerId,
         config: &C,
         loads: &FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
+        request_tokens: &PrefillTokenDeltas,
     ) -> bool {
         let start = config.data_parallel_start_rank();
         let end = start.saturating_add(config.data_parallel_size());
-        self.worker_is_full_in_ranks(worker_id, start..end, WorkerCapacity::of(config), loads)
+        let capacity = WorkerCapacity::of(config);
+        self.worker_is_full_in_ranks(worker_id, start..end, capacity, loads, request_tokens)
     }
 }
 
@@ -671,14 +675,18 @@ models:
     fn has_room_without_limits_or_reported_budget() {
         let mut limits = BusyThresholds::default();
         assert!(!limits.is_configured());
-        assert!(limits.has_room(&prefill_load(usize::MAX), WorkerCapacity::default()));
+        assert!(limits.has_room(&prefill_load(usize::MAX), WorkerCapacity::default(), 0));
 
         // An unreported budget is taken as DEFAULT_MAX_BATCHED_TOKENS.
         limits = limits.with_prefill_busy_threshold_frac(Some(0.5));
         let half_default =
             (dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS / 2) as usize;
-        assert!(limits.has_room(&prefill_load(half_default), WorkerCapacity::default()));
-        assert!(!limits.has_room(&prefill_load(half_default + 1), WorkerCapacity::default()));
+        assert!(limits.has_room(&prefill_load(half_default), WorkerCapacity::default(), 0));
+        assert!(!limits.has_room(
+            &prefill_load(half_default + 1),
+            WorkerCapacity::default(),
+            0
+        ));
     }
 
     #[test]
@@ -706,10 +714,10 @@ policy_classes:
             })
         };
         let kv = |total_kv_blocks| WorkerCapacity::new(None, total_kv_blocks);
-        assert!(limits.has_room(&held(50), kv(Some(100))));
-        assert!(!limits.has_room(&held(51), kv(Some(100))));
+        assert!(limits.has_room(&held(50), kv(Some(100)), 0));
+        assert!(!limits.has_room(&held(51), kv(Some(100)), 0));
         // An unreported KV capacity skips the decode limit.
-        assert!(limits.has_room(&held(1_000_000), kv(None)));
+        assert!(limits.has_room(&held(1_000_000), kv(None), 0));
 
         let invalid = RouterPolicyConfig::from_yaml(
             r#"
@@ -745,9 +753,9 @@ models:
         let exact = config.resolve_profile(Some("exact-model"), Some(7.0), RouterQueuePolicy::Wspt);
         let limits = exact.default_class().busy_thresholds;
         let budget = |tokens| WorkerCapacity::new(Some(tokens), None);
-        assert!(!limits.has_room(&prefill_load(11), budget(10_000_000)));
-        assert!(!limits.has_room(&prefill_load(6), budget(10)));
-        assert!(limits.has_room(&prefill_load(5), budget(10)));
+        assert!(!limits.has_room(&prefill_load(11), budget(10_000_000), 0));
+        assert!(!limits.has_room(&prefill_load(6), budget(10), 0));
+        assert!(limits.has_room(&prefill_load(5), budget(10), 0));
 
         let fallback = config.resolve_profile(Some("other"), Some(7.0), RouterQueuePolicy::Wspt);
         assert_eq!(fallback.default_class().name, SYNTHETIC_POLICY_CLASS);
@@ -1202,21 +1210,33 @@ models:
             active_prefill_tokens: 11,
             ..Default::default()
         };
+        let none = PrefillTokenDeltas::none();
         let mut loads = FxHashMap::default();
 
         loads.insert(WorkerWithDpRank::new(5, 2), busy);
         // Rank 3 has no projection and counts as idle.
-        assert!(limits.rank_is_full(WorkerWithDpRank::new(5, 2), capacity, &loads));
-        assert!(!limits.rank_is_full(WorkerWithDpRank::new(5, 3), capacity, &loads));
-        assert!(!limits.worker_is_full(5, &config, &loads));
+        assert!(limits.rank_is_full(WorkerWithDpRank::new(5, 2), capacity, &loads, &none));
+        assert!(!limits.rank_is_full(WorkerWithDpRank::new(5, 3), capacity, &loads, &none));
+        assert!(!limits.worker_is_full(5, &config, &loads, &none));
 
         loads.insert(WorkerWithDpRank::new(5, 3), busy);
-        assert!(limits.worker_is_full(5, &config, &loads));
+        assert!(limits.worker_is_full(5, &config, &loads, &none));
 
         // A rank outside the worker's range does not stand in for one inside it.
         loads.remove(&WorkerWithDpRank::new(5, 3));
         loads.insert(WorkerWithDpRank::new(5, 0), busy);
-        assert!(!limits.worker_is_full(5, &config, &loads));
+        assert!(!limits.worker_is_full(5, &config, &loads, &none));
+    }
+
+    #[test]
+    fn prefill_limits_count_the_request_uncached_tokens() {
+        let limits = BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5));
+        let budget = WorkerCapacity::new(Some(100), None);
+        // 40 booked tokens are under the 50-token mark; the request's tokens can pass it.
+        assert!(limits.has_room(&prefill_load(40), budget, 10));
+        assert!(!limits.has_room(&prefill_load(40), budget, 11));
+        // A rank with no booked prefill tokens takes a request larger than the mark.
+        assert!(limits.has_room(&prefill_load(0), budget, 1_000));
     }
 
     #[test]
@@ -1233,11 +1253,11 @@ models:
             active_decode_blocks: 1_000,
             ..Default::default()
         });
-        assert!(limits.has_room(&held, WorkerCapacity::new(None, Some(0))));
-        assert!(!limits.has_room(&held, WorkerCapacity::new(None, Some(1_000))));
+        assert!(limits.has_room(&held, WorkerCapacity::new(None, Some(0)), 0));
+        assert!(!limits.has_room(&held, WorkerCapacity::new(None, Some(1_000)), 0));
 
         // A zero prefill budget falls back to the default budget instead of being full at once.
         let limits = BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5));
-        assert!(limits.has_room(&prefill_load(1), WorkerCapacity::new(Some(0), None)));
+        assert!(limits.has_room(&prefill_load(1), WorkerCapacity::new(Some(0), None), 0));
     }
 }

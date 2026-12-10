@@ -629,7 +629,9 @@ class KvRouterArgGroup(ArgGroup):
             help=(
                 "KV Router: Queue threshold fraction for prefill token capacity. "
                 "Requests are queued if all workers exceed this fraction of "
-                "max_num_batched_tokens. Must be >= 0. Use 0.0 for maximum "
+                "max_num_batched_tokens, counting, with prefill tracking on (the "
+                "default), the request's own prompt tokens not cached on each. "
+                "Must be >= 0. Use 0.0 for maximum "
                 "queueing sensitivity (queue once every eligible worker has active "
                 "prefill load). "
                 "Unset by default; setting a numeric value enables router queueing. "

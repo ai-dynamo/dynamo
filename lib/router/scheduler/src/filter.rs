@@ -534,7 +534,10 @@ mod tests {
         };
         let count_full = |ranks: &[WorkerWithDpRank]| {
             let mut counts = FullRankCounts::default();
-            counts.reset(BusyThresholds::default().with_prefill_busy_threshold(Some(10)));
+            counts.reset(
+                BusyThresholds::default().with_prefill_busy_threshold(Some(10)),
+                dynamo_slot_tracker::PrefillTokenDeltas::none(),
+            );
             for &rank in ranks {
                 counts.record(rank, WorkerCapacity::default(), &past_limit);
             }

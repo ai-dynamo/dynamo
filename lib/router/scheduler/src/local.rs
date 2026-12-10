@@ -1777,15 +1777,18 @@ mod tests {
                         .map(|worker| {
                             let info = worker.info();
                             let load = worker.load().expect("LOAD was declared");
+                            let cache = worker.cache().expect("CACHE was declared");
+                            let (_, cached_tokens) = cache.accounting_cache_estimate();
                             (
                                 info.worker(),
-                                worker
-                                    .cache()
-                                    .expect("CACHE was declared")
-                                    .device_overlap_blocks(),
+                                cache.device_overlap_blocks(),
                                 load.is_available(),
                                 load.active_requests(),
-                                thresholds.has_room(load, info.capacity()),
+                                thresholds.has_room(
+                                    load,
+                                    info.capacity(),
+                                    request.info().isl_tokens().saturating_sub(cached_tokens),
+                                ),
                             )
                         })
                         .collect(),

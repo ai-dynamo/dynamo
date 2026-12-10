@@ -42,8 +42,10 @@ fn gate_allows(
 /// One pass over the ready lane heads, asking whether each may dispatch now: the gate
 /// first, then capacity for a class that queues on it, judged on the target the gate named
 /// when it named one. Load is read per head, so a head sees the bookings made earlier in
-/// the drain. The ranks past the host's reject thresholds are recorded at most once per
-/// pass, for the first head with an exclusive affinity target, whichever lane it waits in.
+/// the drain. For each head with an exclusive affinity target, whichever lane it waits in,
+/// the ranks of its target's worker are judged against the host's reject thresholds on the
+/// head's own tokens; a head whose target is full competes for every worker the class gate
+/// finds room on.
 struct DispatchPass<'a, P: SequencePublisher, C> {
     slots: &'a ActorSlots<P>,
     eligibility: &'a QueueEligibility,
@@ -53,10 +55,12 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     gate_recheck_at: &'a Cell<Option<Instant>>,
     reject: Option<&'a RejectThresholdsProvider>,
     full_ranks: &'a mut FullRankCounts,
-    /// Whether this pass has recorded `full_ranks` yet.
-    full_ranks_fresh: bool,
-    /// Per class, the room answer its unconstrained heads share; all None as the pass starts.
-    class_room: &'a mut [Option<bool>],
+    /// Per class, the fewest tokens an unconstrained head was refused at, counted as the most
+    /// it would add to an eligible rank; all None as the pass starts.
+    class_refused_at: &'a mut [Option<usize>],
+    /// Per class, the rank where an unconstrained head last found room, which the class's
+    /// next unconstrained head asks first; all None as the pass starts.
+    class_room: &'a mut [Option<WorkerWithDpRank>],
     decay_now: Instant,
 }
 
@@ -80,21 +84,34 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         let has_exclusive_target = self.eligibility.exclusive && target.is_some();
         let shared_answer =
             !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
-        if shared_answer && let Some(room) = self.class_room[class_index] {
-            return if room {
-                LaneCheck::Dispatch
-            } else {
-                LaneCheck::Blocked(BlockReason::SharedCapacity)
-            };
+        if shared_answer
+            && self.class_refused_at[class_index]
+                .is_some_and(|refused_at| request.prompt_prefill().fewest_tokens() >= refused_at)
+        {
+            return LaneCheck::Blocked(BlockReason::SharedCapacity);
         }
-        if has_exclusive_target && !self.full_ranks_fresh {
-            let rejecting = reset_full_ranks(self.full_ranks, reject_limits(self.reject));
-            if let Some(full_ranks) = rejecting {
-                self.slots
-                    .record_full_worker_ranks_at(self.decay_now, full_ranks);
-            }
-            self.full_ranks_fresh = true;
+        if self.eligibility.exclusive
+            && let Some(target) = target
+            && let Some(full_ranks) = reset_full_ranks(
+                self.full_ranks,
+                reject_limits(self.reject),
+                PrefillTokenDeltas::none,
+            )
+        {
+            let configs = self.workers.borrow();
+            self.slots.record_full_ranks_at(
+                self.decay_now,
+                worker_ranks(&configs, target.worker_id, request),
+                full_ranks,
+            );
         }
+        let mut own_room = None;
+        let room = if shared_answer {
+            &mut self.class_room[class_index]
+        } else {
+            &mut own_room
+        };
+        let mut refused_tokens = None;
         let check = self.eligibility.with_refresh(
             request,
             target,
@@ -103,12 +120,15 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             false,
             queued.eligibility_refresh.as_ref(),
             |configs, routing, _, _, _| {
-                if !all_eligible_workers_full(
+                refused_tokens = all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
                     configs,
                     class.busy_thresholds,
                     routing,
-                ) {
+                    request,
+                    room,
+                );
+                if refused_tokens.is_none() {
                     LaneCheck::Dispatch
                 } else if has_exclusive_target
                     && request.pinned_worker.is_none()
@@ -123,13 +143,15 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                 }
             },
         );
-        if shared_answer {
-            self.class_room[class_index] = Some(check == LaneCheck::Dispatch);
-            if check == LaneCheck::Blocked(BlockReason::Capacity) {
-                // Every unconstrained head of the class shares this refusal, so the queue
-                // probes one of them on the next capacity change.
-                return LaneCheck::Blocked(BlockReason::SharedCapacity);
-            }
+        if shared_answer
+            && check == LaneCheck::Blocked(BlockReason::Capacity)
+            && let Some(tokens) = refused_tokens
+        {
+            // Room only shrinks as a head's tokens grow, so the refusal holds for a head that
+            // adds at least as many to every rank, whichever order the queue asks heads in.
+            let refused_at = &mut self.class_refused_at[class_index];
+            *refused_at = Some(refused_at.map_or(tokens, |at| at.min(tokens)));
+            return LaneCheck::Blocked(BlockReason::SharedCapacity);
         }
         check
     }
@@ -162,9 +184,10 @@ impl<
         })
     }
 
-    /// Runs `ask` over the pending queue with a pass that starts here: no class has a room
-    /// answer and the full ranks are not recorded yet. The earliest recheck the gate asked
-    /// for during the pass is kept. `ask` also gets the queue's refresher, if it has one.
+    /// Runs `ask` over the pending queue with a pass that starts here: no class has a shared
+    /// refusal or a rank found with room. The actor books nothing until `ask` returns. The
+    /// earliest recheck the gate asked for during the pass is kept. `ask` also gets the
+    /// queue's refresher, if it has one.
     fn with_dispatch_pass<R>(
         &mut self,
         gate: Option<&dyn DispatchGate>,
@@ -176,6 +199,9 @@ impl<
         ) -> R,
     ) -> R {
         let gate_recheck_at = Cell::new(self.gate_recheck_at);
+        self.class_refused_at.clear();
+        self.class_refused_at
+            .resize(self.pending.class_count(), None);
         self.class_room.clear();
         self.class_room.resize(self.pending.class_count(), None);
         let mut pass = DispatchPass {
@@ -186,7 +212,7 @@ impl<
             gate_recheck_at: &gate_recheck_at,
             reject: self.reject_thresholds.as_ref(),
             full_ranks: &mut self.gate_full_ranks,
-            full_ranks_fresh: false,
+            class_refused_at: &mut self.class_refused_at,
             class_room: &mut self.class_room,
             decay_now,
         };
