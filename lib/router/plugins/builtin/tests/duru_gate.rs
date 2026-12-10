@@ -158,6 +158,35 @@ impl Harness {
 }
 
 #[tokio::test(start_paused = true)]
+async fn higher_priority_lane_head_can_dispatch_before_an_older_sibling() {
+    let (scheduler, cancel) = scheduler_with_duru(
+        10,
+        "\n    alpha: null\n    thunderagent:\n      buffer_per_program: 0",
+    );
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut blocker = harness
+        .submit(turn("blocker", "other", None, 500, false))
+        .await;
+    assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(worker())));
+    let mut older = harness.submit(turn("older", "s", None, 400, false)).await;
+    let mut urgent = turn("urgent", "s", None, 400, false);
+    urgent.strict_priority = 10;
+    let mut urgent = harness.submit(urgent).await;
+    assert!(poll_once(&mut older).is_pending() && poll_once(&mut urgent).is_pending());
+    harness.finish_with_context("blocker", 500);
+    let mut end = harness.submit(turn("end", "other", None, 10, true)).await;
+    assert_eq!(poll_once(&mut end), Poll::Ready(Some(worker())));
+    harness.finish_with_context("end", 10);
+    harness.settle().await;
+    assert_eq!(poll_once(&mut urgent), Poll::Ready(Some(worker())));
+    assert!(poll_once(&mut older).is_pending());
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn underserved_root_is_admitted_before_heavy_root() {
     // 10 blocks * 64 tokens = 640 token capacity.
     let (scheduler, cancel) = scheduler_with_duru(

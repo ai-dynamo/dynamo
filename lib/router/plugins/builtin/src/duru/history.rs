@@ -9,13 +9,13 @@
 //! session's set. This preserves exact branching and multi-turn reuse semantics at KV-block
 //! granularity while keeping memory 8-32x smaller than storing raw token IDs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::request_classifier::SessionContext;
 use tokio::time::Instant;
 
-const IDLE_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+pub(super) const IDLE_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 struct SessionEntry {
@@ -30,6 +30,7 @@ struct SessionEntry {
 #[derive(Default)]
 pub struct SessionBlockHistory {
     sessions: HashMap<String, SessionEntry>,
+    idle: BTreeSet<(Instant, String)>,
 }
 
 impl SessionBlockHistory {
@@ -47,7 +48,28 @@ impl SessionBlockHistory {
         self.prune_idle(now);
         let entry = self.sessions.entry(session_id.to_owned()).or_default();
         entry.active += 1;
-        entry.last_end = None;
+        if let Some(ended) = entry.last_end.take() {
+            self.idle.remove(&(ended, session_id.to_owned()));
+            // A new use of a final session ID starts a new session. Until then its
+            // root remains available to late-arriving descendants.
+            if entry.closing {
+                entry.closing = false;
+                entry.root_id = None;
+            }
+        }
+        self.cached_tokens(session_id, prompt_hashes, prompt_tokens, block_size)
+    }
+
+    pub fn cached_tokens(
+        &self,
+        session_id: &str,
+        prompt_hashes: &[u64],
+        prompt_tokens: usize,
+        block_size: usize,
+    ) -> usize {
+        let Some(entry) = self.sessions.get(session_id) else {
+            return 0;
+        };
 
         if prompt_tokens <= 1 || block_size == 0 || prompt_hashes.is_empty() {
             return 0;
@@ -106,24 +128,27 @@ impl SessionBlockHistory {
                 entry.blocks.extend(output_hashes.iter().copied());
             }
             entry.active = entry.active.saturating_sub(1);
+            entry.closing |= session_final;
             if entry.active == 0 {
                 entry.last_end = Some(now);
-            }
-            entry.closing |= session_final;
-            if entry.closing && entry.active == 0 {
-                self.sessions.remove(session_id);
+                self.idle.insert((now, session_id.to_owned()));
+                if entry.closing {
+                    entry.blocks = HashSet::new();
+                }
             }
         }
         self.prune_idle(now);
     }
 
     fn prune_idle(&mut self, now: Instant) {
-        self.sessions.retain(|_, entry| {
-            entry.active > 0
-                || entry
-                    .last_end
-                    .is_none_or(|ended| now.saturating_duration_since(ended) < IDLE_SESSION_TTL)
-        });
+        while self
+            .idle
+            .first()
+            .is_some_and(|(end, _)| now.saturating_duration_since(*end) >= IDLE_SESSION_TTL)
+        {
+            let (_, id) = self.idle.pop_first().expect("checked first");
+            self.sessions.remove(&id);
+        }
     }
 }
 

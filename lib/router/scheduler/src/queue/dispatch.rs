@@ -77,6 +77,15 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         {
             return LaneCheck::Blocked(BlockReason::Gate);
         }
+        self.host_capacity(class_index, class, queued)
+    }
+
+    fn host_capacity(
+        &mut self,
+        class_index: usize,
+        class: &PolicyClassConfig,
+        queued: &QueuedRequest,
+    ) -> LaneCheck {
         if !class.queueing_enabled() {
             return LaneCheck::Dispatch;
         }
@@ -195,6 +204,31 @@ impl<
             class_room: &mut self.class_room,
             decay_now,
         };
+        if let Some(gate) = gate {
+            let mut winner = None;
+            gate.prepare(&mut |session, request_id, target| {
+                let key = LaneKey::new(session);
+                for index in 0..self.pending.class_count() {
+                    let Some((class, queued)) = self.pending.keyed_head(index, key) else {
+                        continue;
+                    };
+                    if queued.request.mode.request_id() != Some(request_id) {
+                        continue;
+                    }
+                    let previous = queued.gate_target.replace(target);
+                    let fits = pass.host_capacity(index, class, queued) == LaneCheck::Dispatch;
+                    queued.gate_target.set(previous);
+                    if fits {
+                        winner = Some((index, key));
+                    }
+                    return fits;
+                }
+                false
+            });
+            if let Some((index, key)) = winner {
+                self.pending.wake_keyed_head(index, key);
+            }
+        }
         let result = ask(&mut self.pending, &mut pass, self.head_refresher.as_ref());
         self.gate_recheck_at = gate_recheck_at.get();
         result

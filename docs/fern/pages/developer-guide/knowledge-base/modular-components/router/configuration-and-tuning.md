@@ -120,9 +120,20 @@ link no catalog and reject a configured policy type at startup.
 | `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
-| `duru` | Layers in-process Duru normalized-slowdown (`U = E / W`) fairness accounting, highest-`U` admission ordering, capacity backfill, and optional `alpha` admission exceptions onto the ThunderAgent capacity ledger and worker selector. Enable both `request_classifier` and `worker_selection` roles. |
+| `duru` | Ranks waiting agent roots by normalized slowdown (`U = E / W`) and backfills spare capacity. Enable both `request_classifier` and `worker_selection`. A request with `U >= alpha` can bypass the ThunderAgent capacity check. The default is `alpha: 1.0`. Set `alpha: null` to disable the exception. |
 | `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then prefix overlap on device and in host-pinned (CPU offload) memory. Prefers the worker holding the largest weighted prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce its thresholds exactly. Host-pinned blocks count at the router-wide host cache weight (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `host_cache_hit_weight` under the `router` section; default `0.75`). Set it to `0.0` for device-only ranking. Unlike the default policy, this policy doesn't accept `host_cache_hit_weight` in its own `parameters`; setting it there fails at startup. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+
+Duru accepts the following parameters in addition to `alpha`.
+
+| Parameter | Meaning and default |
+|---|---|
+| `calibration_path` | Path to the prefill and decode timing tables. If omitted, Duru uses `fallback_prefill_ms_per_token` (0.05 ms) and `fallback_decode_ms_per_step` (15 ms). |
+| `prefill_budget` | Maximum prefill tokens per modeled step. Defaults to 512. |
+| `capacity_override` | Fixed capacity for fair-share accounting. Defaults to the live worker count, with a minimum of one. |
+| `root_header` | Optional captured header carrying the agent tree’s root ID. By default, Duru infers the root from session ancestry. |
+| `backend_priority_scale` | Multiplier for converting slowdown to dispatch priority. Disabled by default. `backend_priority_min` and `backend_priority_max` bound the result, with defaults of 0 and 1,000,000. |
+| `thunderagent` | Nested ThunderAgent capacity, placement, and retention settings. |
 
 Name the policy type under each worker role in the same YAML file that `--router-policy-config`
 already points at:

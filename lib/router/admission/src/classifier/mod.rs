@@ -523,6 +523,12 @@ impl std::fmt::Debug for DispatchRecheck {
 /// the host takes the head out of the queue to admit it; admission can still fail, and the
 /// request's lifecycle then ends with [`ClassifyEvent::Aborted`] as for any other failure.
 pub trait DispatchGate: Send + Sync + 'static {
+    /// Before a dispatch pass, a gate that ranks keyed lanes can probe candidates in
+    /// preference order. The host accepts only the current head with room on its target.
+    /// Stop at the first accepted candidate to wake its lane for the ordinary dispatch checks.
+    fn prepare(&self, _can_dispatch: &mut dyn FnMut(&str, &str, Option<WorkerWithDpRank>) -> bool) {
+    }
+
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
 
     /// The host took `head` out of the queue for admission with `target`, the `Go` target

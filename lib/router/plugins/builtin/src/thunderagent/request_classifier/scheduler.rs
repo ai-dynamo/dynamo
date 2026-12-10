@@ -394,44 +394,21 @@ impl State {
             .is_some_and(|program| program.lifecycle == ProgramLifecycle::Active)
     }
 
-    /// Earliest queued head per waiting session that is eligible for new/paused admission.
-    pub(crate) fn queued_admission_heads(&self) -> Vec<(String, String, Instant, bool)> {
-        let mut by_session: HashMap<&str, (&str, Instant)> = HashMap::new();
-        for (req_id, req) in &self.requests {
-            if req.phase != RequestPhase::Queued
-                || self.in_flight.contains_key(&req.session_id)
-                || req.session_final
-            {
-                continue;
-            }
-            if self
-                .programs
-                .get(&req.session_id)
-                .is_some_and(|program| program.lifecycle == ProgramLifecycle::Active)
-            {
-                continue;
-            }
-            by_session
-                .entry(req.session_id.as_str())
-                .and_modify(|existing| {
-                    if (req.registered_at, req_id.as_str()) < (existing.1, existing.0) {
-                        *existing = (req_id.as_str(), req.registered_at);
-                    }
-                })
-                .or_insert((req_id.as_str(), req.registered_at));
-        }
-        by_session
-            .into_iter()
-            .map(|(session_id, (req_id, registered_at))| {
-                let first_admission = !self.programs.contains_key(session_id);
-                (
-                    req_id.to_owned(),
-                    session_id.to_owned(),
-                    registered_at,
-                    first_admission,
-                )
-            })
-            .collect()
+    /// All waiting candidates. Only the host can determine which one heads a keyed lane.
+    pub(crate) fn queued_admissions(&self) -> impl Iterator<Item = (&str, &str, Instant, bool)> {
+        self.requests.iter().filter_map(|(id, req)| {
+            let program = self.programs.get(&req.session_id);
+            (req.phase == RequestPhase::Queued
+                && !req.session_final
+                && !self.in_flight.contains_key(&req.session_id)
+                && program.is_none_or(|p| p.lifecycle != ProgramLifecycle::Active))
+            .then_some((
+                id.as_str(),
+                req.session_id.as_str(),
+                req.registered_at,
+                program.is_none(),
+            ))
+        })
     }
 
     /// The host took `request_id` out of the queue for `target`. Commits the admission the last
@@ -444,6 +421,17 @@ impl State {
         target: Option<WorkerWithDpRank>,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
+    ) -> bool {
+        self.dispatched_with_options(request_id, target, capacities, now, true)
+    }
+
+    pub(crate) fn dispatched_with_options(
+        &mut self,
+        request_id: &str,
+        target: Option<WorkerWithDpRank>,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
     ) -> bool {
         let Some(request) = self.requests.get(request_id) else {
             return false;
@@ -494,7 +482,7 @@ impl State {
             request.prior_program = prior;
             request.began_program = true;
         }
-        self.reconcile(capacities, now) || freed
+        self.reconcile_with_options(capacities, now, allow_greedy_resume) || freed
     }
 
     pub(crate) fn on_event(
@@ -531,7 +519,13 @@ impl State {
             {
                 // The host dispatched without asking the gate (a class that never queues):
                 // commit as if it had, with the worker it chose.
-                return self.dispatched(&request_id, Some(worker), capacities, now);
+                return self.dispatched_with_options(
+                    &request_id,
+                    Some(worker),
+                    capacities,
+                    now,
+                    allow_greedy_resume,
+                );
             }
             ClassifyEvent::Sent { request_id, worker } => self.sent(&request_id, worker),
             ClassifyEvent::Completed {
@@ -567,10 +561,6 @@ impl State {
     /// paused programs that fit, and pauses idle programs on ranks over the threshold. Returns
     /// whether any program changed. Per-rank charges are maintained by every program change,
     /// so this visits only the paused programs and the programs of ranks over their threshold.
-    fn reconcile(&mut self, capacities: &WorkerCapacitySnapshot, now: Instant) -> bool {
-        self.reconcile_with_options(capacities, now, true)
-    }
-
     fn reconcile_with_options(
         &mut self,
         capacities: &WorkerCapacitySnapshot,
@@ -1202,16 +1192,12 @@ impl State {
         Some(acting_since + config.session_retention())
     }
 
-    fn expire_retained_programs(&mut self, now: Instant) -> bool {
-        !self.expire_retained_programs_list(now).is_empty()
-    }
-
-    pub(crate) fn expire_retained_programs_list(&mut self, now: Instant) -> Vec<String> {
+    pub(crate) fn expire_retained_programs(&mut self, now: Instant) -> bool {
         if self
             .next_retention_expiry
             .is_none_or(|deadline| now < deadline)
         {
-            return Vec::new();
+            return false;
         }
 
         let mut expired = Vec::new();
@@ -1235,7 +1221,7 @@ impl State {
         for session_id in &expired {
             self.remove_program(session_id);
         }
-        expired
+        !expired.is_empty()
     }
 
     fn schedule_retention_expiry(&mut self, session_id: &str, now: Instant) {
