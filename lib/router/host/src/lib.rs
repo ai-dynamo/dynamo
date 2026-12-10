@@ -1519,6 +1519,7 @@ impl KvRouter {
             FindBestMatchAdmission::WithAdmission,
             None,
             false,
+            None,
         )
         .await
     }
@@ -1546,6 +1547,7 @@ impl KvRouter {
         admission: FindBestMatchAdmission,
         lora_policy: Option<dynamo_lora::policy::RequestPolicy>,
         needs_uncached_prefill: bool,
+        normalized: Option<Box<dynamo_scheduler::host::NormalizedPrompt>>,
     ) -> anyhow::Result<AdmittedFindBestMatchOutcome> {
         let start = Instant::now();
         if update_states && context_id.is_none() {
@@ -1618,6 +1620,7 @@ impl KvRouter {
                 },
                 !needs_uncached_prefill,
                 refresh,
+                normalized,
             )
             .await;
         if lookup.is_some_and(|lookup| lookup.shared_cache_error)
@@ -3411,6 +3414,7 @@ mod tests {
                     admission,
                     Default::default(),
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3598,6 +3602,7 @@ mod tests {
                     FindBestMatchAdmission::WithAdmission,
                     Default::default(),
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3746,6 +3751,7 @@ mod tests {
                 FindBestMatchAdmission::WithAdmission,
                 Default::default(),
                 false,
+                None,
             )
             .await
             .unwrap();
