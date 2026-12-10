@@ -25,10 +25,12 @@ pub struct PrefillReservation {
 }
 
 impl PrefillReservation {
+    /// The reserved prefill worker.
     pub fn worker_id(&self) -> WorkerId {
         self.worker.worker_id
     }
 
+    /// The worker's data-parallel rank, when selection knew it.
     pub fn dp_rank(&self) -> Option<u32> {
         self.dp_rank
     }

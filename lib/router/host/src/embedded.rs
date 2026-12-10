@@ -42,35 +42,35 @@ use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 /// Inputs the embedded backend needs from the router at construction.
 pub(crate) struct EmbeddedSelectionArgs {
-    pub kv_router_config: KvRouterConfig,
-    pub worker_role: Option<WorkerType>,
-    pub metric_worker_type: &'static str,
-    pub model_name: Option<String>,
-    pub block_size: u32,
-    pub is_eagle: bool,
-    pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    pub overloaded_worker_provider: OverloadedWorkerProvider,
+    pub(crate) kv_router_config: KvRouterConfig,
+    pub(crate) worker_role: Option<WorkerType>,
+    pub(crate) metric_worker_type: &'static str,
+    pub(crate) model_name: Option<String>,
+    pub(crate) block_size: u32,
+    pub(crate) is_eagle: bool,
+    pub(crate) prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    pub(crate) overloaded_worker_provider: OverloadedWorkerProvider,
     /// Live busy thresholds the queue applies at selection.
-    pub reject_thresholds: Option<RejectThresholdsProvider>,
-    pub available_worker_provider: WorkerAvailabilityProvider,
-    pub registration_availability_provider: RegistrationAvailabilityProvider,
-    pub shared_cache: Option<Arc<dyn dynamo_scheduler::host::SharedKvCache>>,
+    pub(crate) reject_thresholds: Option<RejectThresholdsProvider>,
+    pub(crate) available_worker_provider: WorkerAvailabilityProvider,
+    pub(crate) registration_availability_provider: RegistrationAvailabilityProvider,
+    pub(crate) shared_cache: Option<Arc<dyn dynamo_scheduler::host::SharedKvCache>>,
     /// Builds and feeds the router's index from the runtime; the partition
     /// takes its index from it.
-    pub ingress: Arc<dyn KvEventIngress>,
+    pub(crate) ingress: Arc<dyn KvEventIngress>,
     /// Scheduler-owned load snapshots for the worker monitor's overload
     /// detection.
-    pub scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
+    pub(crate) scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
     /// Endpoint whose event plane carries replica sync when
     /// `router_replica_sync` is set.
-    pub endpoint: dynamo_runtime::component::Endpoint,
+    pub(crate) endpoint: dynamo_runtime::component::Endpoint,
     /// This router replica's id (ignored on receipt of its own events).
-    pub router_id: u64,
+    pub(crate) router_id: u64,
     /// Builds the partition's worker-selection policy (see
     /// `SelectionPolicySource::resolve`).
-    pub policy_factory: WorkerSelectionPolicyFactory,
+    pub(crate) policy_factory: WorkerSelectionPolicyFactory,
     /// The partition's hint policies, resolved from router configuration.
-    pub hint_policies: dynamo_kv_router::plugins::host::HintPolicyFactory,
+    pub(crate) hint_policies: dynamo_kv_router::plugins::host::HintPolicyFactory,
 }
 
 fn record_queue_rejection(

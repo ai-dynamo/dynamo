@@ -32,11 +32,11 @@ const DIRECT_ZMQ_RCVHWM: i32 = 1_024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SessionAffinityUpdate {
-    pub session_id: String,
-    pub worker_id: u64,
-    pub dp_rank: Option<u32>,
-    pub sequence: u64,
-    pub writer_id: u64,
+    pub(super) session_id: String,
+    pub(super) worker_id: u64,
+    pub(super) dp_rank: Option<u32>,
+    pub(super) sequence: u64,
+    pub(super) writer_id: u64,
 }
 
 #[derive(Clone)]

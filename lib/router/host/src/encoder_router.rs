@@ -89,6 +89,7 @@ impl Drop for EncoderRouter {
 }
 
 impl EncoderRouter {
+    /// Inspect this router's target while it holds its publication lock.
     pub fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
         let current_target = self.target.lock();
         if current_target.is_none() {
@@ -174,6 +175,7 @@ impl EncoderRouter {
         Self::new_inner(model_name, namespace, RouterMode::KV, None)
     }
 
+    /// Create a discovery-driven router that keeps `task_guard` alive for its task.
     pub fn new_with_task_guard(
         model_name: String,
         namespace: String,
@@ -336,10 +338,12 @@ impl EncoderRouter {
         EncoderLifecycleState::load(self.lifecycle.load(Ordering::Acquire))
     }
 
+    /// Say whether downstream serving requires an encoder.
     pub fn set_needs_encoder(&self, needs_encoder: bool) {
         self.needs_encoder.store(needs_encoder, Ordering::Release);
     }
 
+    /// Whether downstream serving requires an encoder.
     pub fn needs_encoder(&self) -> bool {
         self.needs_encoder.load(Ordering::Acquire)
     }
@@ -385,6 +389,7 @@ impl EncoderRouter {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    /// The targeted endpoint's id, when a target is set.
     pub fn target_endpoint_id(&self) -> Option<dynamo_runtime::protocols::EndpointId> {
         self.target_tx
             .as_ref()

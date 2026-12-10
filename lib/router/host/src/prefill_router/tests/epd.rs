@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::encoder_router::EncoderResultReleaseSupported;
+use crate::prefill_router::PrefillRouterArgs;
 use crate::prefill_router::provider::TestEndpointProvider;
 use dynamo_frontend_protocols::worker::preprocessor::{
     ENCODER_RESULT_RELEASE_SUPPORTED, MultimodalData, REQUIRES_ENCODER_RESULT,
@@ -79,25 +80,22 @@ impl dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<
 fn conditional_router(supports_cancellation: bool) -> Arc<PrefillRouter> {
     let (_activation_tx, activation_rx) = oneshot::channel();
     let router = PrefillRouter::new_with_selection_policy(
-        Some(activation_rx),
-        Arc::new(TestEndpointProvider::default()),
-        RouterMode::KV,
-        supports_cancellation,
-        16,
-        Some(KvRouterConfig {
+        PrefillRouterArgs::new(
+            Arc::new(TestEndpointProvider::default()),
+            RouterMode::KV,
+            16,
+            "model".to_string(),
+            "namespace".to_string(),
+            LoadThresholdHandle::new(Default::default()),
+            CancellationToken::new(),
+        )
+        .with_activation_rx(Some(activation_rx))
+        .with_decode_supports_prefill_cancellation(supports_cancellation)
+        .with_kv_router_config(Some(KvRouterConfig {
             conditional_disagg_enabled: true,
             conditional_disagg_eff_isl_ratio_threshold: 2.0,
             ..Default::default()
-        }),
-        SelectionPolicySource::Registry,
-        None,
-        None,
-        SessionAffinityMode::Hard,
-        "model".to_string(),
-        "namespace".to_string(),
-        LoadThresholdHandle::new(Default::default()),
-        CancellationToken::new(),
-        None,
+        })),
     );
     assert!(router.conditional_disagg_enabled());
     router
@@ -240,7 +238,7 @@ impl ConditionalFixture {
             router_track_active_blocks: false,
             ..Default::default()
         };
-        let chooser = KvRouter::new(
+        let chooser = KvRouter::new_with_worker_role(
             endpoint.clone(),
             client.clone(),
             workers,
@@ -248,6 +246,7 @@ impl ConditionalFixture {
             16,
             SelectionPolicySource::Registry,
             Some(config),
+            None,
             None,
             "decode",
             None,
@@ -260,12 +259,12 @@ impl ConditionalFixture {
         let classifications = Arc::new(AtomicUsize::new(0));
         let aborts = Arc::new(AtomicUsize::new(0));
         let completions = Arc::new(AtomicUsize::new(0));
-        let chooser = chooser
-            .with_request_classifier(CountingClassifier {
+        chooser
+            .install_request_classifier(Box::new(CountingClassifier {
                 classifications: classifications.clone(),
                 aborts: aborts.clone(),
                 completions: completions.clone(),
-            })
+            }))
             .unwrap();
         let dispatch = Arc::new(RecordingDecodeDispatch::default());
         let affinity = crate::session_affinity::AffinityCoordinator::new(

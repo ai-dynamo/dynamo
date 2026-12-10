@@ -45,7 +45,7 @@ pub fn router_plugin_registry() -> RouterPluginRegistry {
 /// The router-mode plugins as `PushRouter` instance selectors, resolved from the installed
 /// catalog. Each call to the returned function builds a fresh plugin, so every router keeps
 /// its own state, such as its round-robin rotation.
-pub fn mode_selectors() -> ModeSelectors {
+pub(crate) fn mode_selectors() -> ModeSelectors {
     Arc::new(|mode| {
         let picker = super::routing_host::hosted_picker(mode)
             .inspect_err(|error| {
@@ -93,10 +93,12 @@ pub struct RouterPluginBuilder {
 }
 
 impl RouterPluginBuilder {
+    /// Wrap a resolved plugin bundle.
     pub fn new(plugins: RouterPlugins) -> Self {
         Self { plugins }
     }
 
+    /// Check that the configuration's request classifier has a plugin to build it.
     pub fn validate_config(
         &self,
         config: &dynamo_kv_router::config::KvRouterConfig,
@@ -111,10 +113,12 @@ impl RouterPluginBuilder {
         Ok(())
     }
 
+    /// Whether the bundle carries its own worker-selection policy.
     pub fn has_custom_worker_selection(&self) -> bool {
         self.plugins.has_custom_worker_selection()
     }
 
+    /// Where a router built with this bundle gets its worker-selection policy.
     pub fn selection_policy(&self) -> SelectionPolicySource {
         self.plugins.worker_selection().cloned().map_or(
             SelectionPolicySource::Registry,
@@ -122,6 +126,7 @@ impl RouterPluginBuilder {
         )
     }
 
+    /// Install the bundle's request classifier on `router`.
     pub fn install(&self, router: &KvRouter) -> anyhow::Result<()> {
         if let Some(factory) = self.plugins.request_classifier() {
             router.install_request_classifier(factory(router.request_classifier_context()))?;

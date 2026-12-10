@@ -21,10 +21,12 @@ use journal::Journal;
 
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A realtime worker's stream ended while its turn can still be recovered.
 #[derive(Debug, thiserror::Error)]
 #[error("realtime worker stream ended unexpectedly")]
 pub struct UnexpectedEnd;
 
+/// Recovery policy for one realtime session: retry budget, replay journal and deadline.
 pub struct RealtimeRecovery {
     journal: Option<Journal>,
     attempts: AttemptBudget,
@@ -32,6 +34,7 @@ pub struct RealtimeRecovery {
 }
 
 impl RealtimeRecovery {
+    /// Start recovery for `session` with at most `migration_limit` retries.
     pub fn new(session: &RealtimeClientEventSessionUpdate, migration_limit: u32) -> Self {
         Self {
             journal: (migration_limit > 0)
@@ -42,6 +45,7 @@ impl RealtimeRecovery {
         }
     }
 
+    /// Take one retry from the budget.
     pub fn start_attempt(&mut self) -> anyhow::Result<()> {
         self.attempts
             .take()
@@ -49,6 +53,7 @@ impl RealtimeRecovery {
             .ok_or_else(|| anyhow::anyhow!("realtime migration limit exhausted"))
     }
 
+    /// Turn a retryable failure into the next replay event, or return the error.
     pub fn retry(&mut self, error: anyhow::Error) -> anyhow::Result<DynamoRealtimeClientEvent> {
         let is_retryable = is_migratable(error.as_ref()) || error.is::<UnexpectedEnd>();
         let Some(journal) = self.journal.as_mut().filter(|j| j.can_recover()) else {
@@ -70,14 +75,17 @@ impl RealtimeRecovery {
             .ok_or_else(|| anyhow::anyhow!("realtime replay unavailable"))
     }
 
+    /// When the recovery window ends, while one is open.
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
+    /// Whether the session is replaying its journal.
     pub fn is_replaying(&self) -> bool {
         self.deadline.is_some()
     }
 
+    /// The next event to replay, while a recovery is in progress.
     pub fn next_replay(&mut self) -> anyhow::Result<Option<DynamoRealtimeClientEvent>> {
         let Some(deadline) = self.deadline else {
             return Ok(None);
@@ -101,12 +109,14 @@ impl RealtimeRecovery {
         Ok(event)
     }
 
+    /// Record a client event in the replay journal.
     pub fn record(&mut self, event: &DynamoRealtimeClientEvent) {
         if let Some(journal) = self.journal.as_mut() {
             journal.record(event);
         }
     }
 
+    /// Reconcile a server event with the replay journal; `false` drops it.
     pub fn reconcile(&mut self, event: &mut RealtimeServerEvent) -> anyhow::Result<bool> {
         match self.journal.as_mut() {
             Some(journal) => journal.reconcile(event).map_err(anyhow::Error::msg),
@@ -114,6 +124,7 @@ impl RealtimeRecovery {
         }
     }
 
+    /// Check the ended stream; an unfinished recoverable turn is `UnexpectedEnd`.
     pub fn stream_ended(&self) -> anyhow::Result<()> {
         if self.journal.as_ref().is_some_and(Journal::can_recover) {
             Err(UnexpectedEnd.into())
