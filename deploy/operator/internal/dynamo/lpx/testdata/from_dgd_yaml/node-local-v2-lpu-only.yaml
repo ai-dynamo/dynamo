@@ -6,6 +6,31 @@ metadata:
     lpx.nvidia.com/deployment-name: node-local-v2-lpu-only
   labels:
     lpx.nvidia.com/deployment-uid: lpx-render-uid
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+  name: node-local-v2-lpu-only-33b1-serve
+  namespace: test
+spec:
+  ports:
+  - name: system
+    port: 9090
+    protocol: TCP
+    targetPort: 18090
+  selector:
+    app.kubernetes.io/part-of: node-local-v2-lpu-only-33b1
+    grove.io/podclique-pod-index: "0"
+    lpx.nvidia.com/serving: "true"
+    nvidia.com/dynamo-component: lpu
+    nvidia.com/dynamo-component-type: lpx
+    nvidia.com/dynamo-namespace: test-node-local-v2-lpu-only
+status:
+  loadBalancer: {}
+---
+metadata:
+  annotations:
+    lpx.nvidia.com/deployment-name: node-local-v2-lpu-only
+  labels:
+    lpx.nvidia.com/deployment-uid: lpx-render-uid
     nvidia.com/dynamo-graph-deployment-name: node-local-v2-lpu-only
   name: node-local-v2-lpu-only-33b1
   namespace: test
@@ -16,6 +41,7 @@ spec:
     cliques:
     - annotations:
         lpx.nvidia.com/deployment-name: node-local-v2-lpu-only
+        nvidia.com/dynamo-discovery-backend: kubernetes
         scheduling.lpu.nvidia.com/compiler-snapshot-digest: sha256:732b9f6d82c0710eb5af219d64eb6035411d9d796e52914095d2048b419eb0d5
         scheduling.lpu.nvidia.com/dynamo-workload-digest: sha256:7cb034a93a830cf4bc54191fae9132e7975827e376e8dc9cb489006640f5256f
         scheduling.lpu.nvidia.com/model: default
@@ -25,6 +51,8 @@ spec:
         lpx.nvidia.com/serving: "true"
         nvidia.com/dynamo-component: lpu
         nvidia.com/dynamo-component-type: lpx
+        nvidia.com/dynamo-discovery-backend: kubernetes
+        nvidia.com/dynamo-discovery-enabled: "true"
         nvidia.com/dynamo-graph-deployment-name: node-local-v2-lpu-only
         nvidia.com/dynamo-namespace: test-node-local-v2-lpu-only
         nvidia.com/metrics-enabled: "true"
@@ -143,6 +171,7 @@ spec:
           securityContext:
             fsGroup: 1000
             fsGroupChangePolicy: OnRootMismatch
+          serviceAccountName: node-local-v2-lpu-only-k8s-service-discovery
           terminationGracePeriodSeconds: 60
           tolerations:
           - key: lpu.nvidia.com/node

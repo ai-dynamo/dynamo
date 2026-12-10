@@ -18,6 +18,7 @@ spec:
     targetPort: system
   selector:
     app.kubernetes.io/part-of: node-local-v3-hx-agent-specdecode-2005
+    grove.io/podclique-pod-index: "0"
     lpx.nvidia.com/serving: "true"
     nvidia.com/dynamo-component: target
     nvidia.com/dynamo-component-type: lpx
