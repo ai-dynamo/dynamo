@@ -523,7 +523,7 @@ language English<asr_text>Yet these thoughts affected Hester Prynne less with ho
 
 Strip the text up to and including `<asr_text>` to keep only the transcript. With `"stream": true`, the prefix arrives in the first chunks.
 
-For Qwen3-ASR, send audio through `/v1/chat/completions` or stream it through `/v1/realtime`. (Dynamo exposes `POST /v1/audio/transcriptions` for dedicated `--transcription-worker` deployments, not multimodal chat workers.)
+Dynamo serves `POST /v1/audio/transcriptions` through a dedicated vLLM `--transcription-worker` (which cannot be combined with `--enable-multimodal`). With the `--enable-multimodal` setup above, send audio through `/v1/chat/completions`, or stream it through `/v1/realtime` with `--realtime`.
 
 #### Audio Sample Rates
 
