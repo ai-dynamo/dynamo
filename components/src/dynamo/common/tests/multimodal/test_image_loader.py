@@ -1723,8 +1723,8 @@ def _noise_png_data_url(side: int) -> str:
 
 async def test_data_url_leaves_the_loop_only_when_large() -> None:
     """Hashing and decoding a large data: URL on the event loop stalls it, so
-    both run on the loader's own two threads, not on asyncio's default
-    executor. A short one is quicker to handle in place."""
+    both run on the data-URL threads, not on asyncio's default executor. A
+    short one is quicker to handle in place."""
     caller_thread = threading.current_thread().name
     seen: dict[str, list[str]] = {"hash": [], "decode": []}
     real_hash, real_decode = il_mod.sha256_hex, il_mod.decode_data_uri
@@ -1738,7 +1738,7 @@ async def test_data_url_leaves_the_loop_only_when_large() -> None:
         return real_decode(url, max_bytes=max_bytes)
 
     small, large = _noise_png_data_url(8), _noise_png_data_url(160)
-    assert len(small) <= il_mod._INLINE_DATA_URL_CHARS < len(large)
+    assert len(small) <= media_source._INLINE_DATA_URL_CHARS < len(large)
     loader = ImageLoader(cache_size=4, session_scoped_cache=False)
 
     with (

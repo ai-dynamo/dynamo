@@ -8,10 +8,8 @@ import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from io import BytesIO
-from typing import Any, Coroutine, Dict, Final, List, Literal, TypeVar, overload
+from typing import Any, Coroutine, Dict, Final, List, Literal, overload
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -38,12 +36,10 @@ from ..http.url_validator import (
     fast_url_scheme,
     validate_media_url,
 )
-from .media_source import decode_data_uri
+from .media_source import decode_data_uri, off_loop_if_large
 from .shared_image_cache import SharedImageCache, SharedImageCacheStats
 
 logger = logging.getLogger(__name__)
-
-_T = TypeVar("_T")
 
 # Constants for multimodal data variants
 URL_VARIANT_KEY: Final = "Url"
@@ -177,27 +173,6 @@ def inkling2_rgb(image: Image.Image) -> Image.Image:
         rgba[:, :, :3] * alpha + background[:, :, None] * (255 - alpha) + 127
     ) // 255
     return Image.fromarray(blended.astype(np.uint8), mode="RGB")
-
-
-# Hashing and decoding a data: URL this short takes under 0.1 ms, about what the
-# hops to a worker thread and back cost. A longer one would stall the event loop.
-_INLINE_DATA_URL_CHARS: Final = 64 * 1024
-
-# Its own small pool, so that a burst of inline images cannot fill asyncio's
-# default executor, which the Pillow decodes and other to_thread callers share.
-# Two threads suffice: hashing and decoding an image takes a small fraction of
-# the time of the Pillow decode that follows.
-_DATA_URL_EXECUTOR: Final = ThreadPoolExecutor(
-    max_workers=2, thread_name_prefix="mm-data-url"
-)
-
-
-async def _off_loop_if_large(func: Callable[..., _T], url: str, **kwargs: Any) -> _T:
-    if len(url) <= _INLINE_DATA_URL_CHARS:
-        return func(url, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(
-        _DATA_URL_EXECUTOR, partial(func, url, **kwargs)
-    )
 
 
 class ImageLoader:
@@ -601,7 +576,7 @@ class ImageLoader:
             # them by content and skip decoding on a hit. The key also includes
             # the byte limit at insert time, so a new limit checks them again.
             max_bytes = self._max_bytes()
-            digest = await _off_loop_if_large(sha256_hex, normalized_url)
+            digest = await off_loop_if_large(sha256_hex, normalized_url)
             key = scope_image_cache_key(
                 f"data:{max_bytes}:sha256:{digest}",
                 cache_scope,
@@ -622,7 +597,7 @@ class ImageLoader:
                     ):
                         raise ValueError("Data URL must be an image type")
 
-                    image_bytes = await _off_loop_if_large(
+                    image_bytes = await off_loop_if_large(
                         decode_data_uri, normalized_url, max_bytes=max_bytes
                     )
                     image_data = BytesIO(image_bytes)

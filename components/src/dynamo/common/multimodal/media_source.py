@@ -21,6 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from typing import Any, Final, TypeVar
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
@@ -36,6 +40,8 @@ from dynamo.common.http.url_validator import (
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 # describe_media_source now lives beside the validators, which have to bound a
 # client-supplied source in their own messages and cannot import this package
 # (it pulls in torch). Re-exported here because callers import it from here.
@@ -45,6 +51,7 @@ __all__ = [
     "decode_data_uri",
     "describe_media_source",
     "is_local_media_url",
+    "off_loop_if_large",
     "read_local_media_bytes",
 ]
 
@@ -108,6 +115,32 @@ def decode_data_uri(url: str, max_bytes: int | None = None) -> bytes:
         return _b64decode(body, start)
     except ValueError as exc:
         raise UrlValidationError(f"Malformed base64 in data URI: {exc}") from exc
+
+
+# Hashing or decoding a data: URL this short takes under 0.1 ms, about what the
+# hops to a worker thread and back cost. A longer one would stall the event loop.
+_INLINE_DATA_URL_CHARS: Final = 64 * 1024
+
+# Its own small pool, so that a burst of inline media cannot fill asyncio's
+# default executor, which the Pillow decodes and other to_thread callers share.
+# Two threads suffice for images: hashing and decoding one takes a small
+# fraction of the time of the Pillow decode that follows.
+_DATA_URL_EXECUTOR: Final = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="mm-data-url"
+)
+
+
+async def off_loop_if_large(func: Callable[..., _T], url: str, **kwargs: Any) -> _T:
+    """Call ``func(url, **kwargs)``, on a data-URL thread when ``url`` is long.
+
+    This spares the event loop only if ``func`` releases the GIL, as
+    :func:`decode_data_uri` does.
+    """
+    if len(url) <= _INLINE_DATA_URL_CHARS:
+        return func(url, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(
+        _DATA_URL_EXECUTOR, partial(func, url, **kwargs)
+    )
 
 
 async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes:

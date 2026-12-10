@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import random
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -24,6 +25,7 @@ from dynamo.common.multimodal.media_source import (
     decode_data_uri,
     describe_media_source,
     is_local_media_url,
+    off_loop_if_large,
     read_local_media_bytes,
 )
 
@@ -237,3 +239,15 @@ def test_decode_data_uri_finds_the_payload_after_non_ascii_metadata() -> None:
     """The payload is handed to the decoder by character index. A non-ASCII
     character before it makes that index differ from the byte offset."""
     assert decode_data_uri("data:image/é;base64,QUJD", max_bytes=3) == b"ABC"
+
+
+async def test_off_loop_if_large_leaves_the_loop_only_for_a_long_url() -> None:
+    def thread_name(url: str, suffix: str) -> str:
+        return threading.current_thread().name + suffix
+
+    caller = threading.current_thread().name
+    limit = media_source_module._INLINE_DATA_URL_CHARS
+
+    assert await off_loop_if_large(thread_name, "x" * limit, suffix="!") == caller + "!"
+    on_thread = await off_loop_if_large(thread_name, "x" * (limit + 1), suffix="!")
+    assert on_thread.startswith("mm-data-url") and on_thread.endswith("!")
