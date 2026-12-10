@@ -527,7 +527,7 @@ mod tests {
     }
 
     /// A least-loaded router answers `device_aware_weighted()` from its own counters, as on
-    /// `main`, and a device-aware router answers `least_loaded()`.
+    /// `main`, and a device-aware router selects by `LeastLoaded`.
     #[tokio::test]
     async fn occupancy_routers_serve_each_others_mode() {
         let (router, _worker, rt) = cache_router(

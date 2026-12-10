@@ -168,7 +168,7 @@ impl RouterMode {
 /// The selectors a router keeps: its configured mode's, required when that mode picks with
 /// one, and round-robin's and random's when the caller provides them. An occupancy mode also
 /// keeps the other occupancy mode's, so a least-loaded router answers `device_aware_weighted()`
-/// and a device-aware router answers `least_loaded()` from the same counters.
+/// and a device-aware router selects by `LeastLoaded` from the same counters.
 fn resolve_selectors(
     router_mode: RouterMode,
     selectors: Option<&ModeSelectors>,
