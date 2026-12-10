@@ -86,23 +86,21 @@ use tokio_util::sync::CancellationToken;
 /// workers, which register with [`ModelType::empty`], end up under
 /// `{ns}::encode` — distinct from a decode `{ns}:chat|completions:decode`.
 ///
-/// `worker_type` arrives as `Option<WorkerType>` because the
-/// serving-readiness fields on the MDC are still optional at the type
-/// level. A card without one is keyed as aggregated so it still has a
-/// bucket; the readiness gate keeps its namespace not ready.
+/// Callers pass [`ModelDeploymentCard::effective_worker_type`], so a card
+/// without a `worker_type` is keyed as aggregated and still has a bucket;
+/// the readiness gate keeps its namespace not ready.
 fn worker_set_key(
     endpoint_id: &EndpointId,
     model_type: ModelType,
-    worker_type: Option<WorkerType>,
+    worker_type: WorkerType,
 ) -> String {
     let mt = model_type.as_vec().join("|");
-    let wt = worker_type.unwrap_or(WorkerType::Aggregated);
     serde_json::to_string(&(
         &endpoint_id.namespace,
         &endpoint_id.component,
         &endpoint_id.name,
         mt,
-        wt.as_str(),
+        worker_type.as_str(),
     ))
     .expect("serializing WorkerSet key strings cannot fail")
 }
@@ -1306,7 +1304,11 @@ impl ControllerHost for ModelWatcher {
         let endpoint_id = model_card_endpoint_id(&mcid);
         let group_key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let mdc_checksum = card.mdcsum().to_string();
         let projection_fingerprint =
@@ -3385,7 +3387,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -3483,7 +3489,11 @@ request_classifier:
             let endpoint_id = model_card_endpoint_id(&mcid);
             let key = GroupKey {
                 model_name: card.name().to_string(),
-                worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+                worker_set_key: worker_set_key(
+                    &endpoint_id,
+                    card.model_type,
+                    card.effective_worker_type(),
+                ),
             };
             let desired = DesiredInstance {
                 key: mcid.to_path(),
@@ -3878,7 +3888,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -3985,7 +3999,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -4077,7 +4095,7 @@ request_classifier:
         let ws_key = worker_set_key(
             &model_card_endpoint_id(&base_mcid),
             base_card.model_type,
-            base_card.worker_type,
+            base_card.effective_worker_type(),
         );
         let instance =
             |mcid: &ModelCardInstanceId, card: &ModelDeploymentCard| DiscoveryInstance::Model {
@@ -4397,7 +4415,7 @@ request_classifier:
         let dk = worker_set_key(
             &endpoint_id,
             ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
         assert_eq!(
             dk,
@@ -4405,28 +4423,21 @@ request_classifier:
         );
 
         // Prefill worker registers with empty ModelType (no OpenAI surface)
-        let pk = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Prefill));
+        let pk = worker_set_key(&endpoint_id, ModelType::empty(), WorkerType::Prefill);
         assert_eq!(pk, r#"["ns1","workers","generate","","prefill"]"#);
 
         // Encode worker, same pattern as prefill
-        let ek = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Encode));
+        let ek = worker_set_key(&endpoint_id, ModelType::empty(), WorkerType::Encode);
         assert_eq!(ek, r#"["ns1","workers","generate","","encode"]"#);
 
         // Aggregated worker
         let ak = worker_set_key(
             &endpoint_id,
             ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Aggregated),
+            WorkerType::Aggregated,
         );
         assert_eq!(
             ak,
-            r#"["ns1","workers","generate","chat|completions","aggregated"]"#
-        );
-
-        // A card with no worker_type is keyed as `aggregated`.
-        let untyped = worker_set_key(&endpoint_id, ModelType::Chat | ModelType::Completions, None);
-        assert_eq!(
-            untyped,
             r#"["ns1","workers","generate","chat|completions","aggregated"]"#
         );
     }
@@ -4436,12 +4447,12 @@ request_classifier:
         let a = worker_set_key(
             &test_endpoint_id("generate-a"),
             ModelType::Chat,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
         let b = worker_set_key(
             &test_endpoint_id("generate-b"),
             ModelType::Chat,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
         assert_ne!(a, b);
     }
@@ -4458,7 +4469,11 @@ request_classifier:
         card.model_type = ModelType::Prefill;
         assert_eq!(card.effective_worker_type(), WorkerType::Aggregated);
         assert_eq!(
-            worker_set_key(&test_endpoint_id("generate"), ModelType::Prefill, None),
+            worker_set_key(
+                &test_endpoint_id("generate"),
+                card.model_type,
+                card.effective_worker_type()
+            ),
             r#"["ns1","workers","generate","prefill","aggregated"]"#
         );
     }
@@ -4853,9 +4868,9 @@ request_classifier:
         let decode = worker_set_key(
             &endpoint_id,
             ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
-        let prefill = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Prefill));
+        let prefill = worker_set_key(&endpoint_id, ModelType::empty(), WorkerType::Prefill);
         assert_ne!(decode, prefill);
     }
 
@@ -4874,9 +4889,9 @@ request_classifier:
         let agg_key = worker_set_key(
             &endpoint_id,
             ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Aggregated),
+            WorkerType::Aggregated,
         );
-        let enc_key = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Encode));
+        let enc_key = worker_set_key(&endpoint_id, ModelType::empty(), WorkerType::Encode);
         assert_ne!(agg_key, enc_key);
         assert_eq!(
             agg_key,

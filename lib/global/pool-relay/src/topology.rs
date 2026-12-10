@@ -1131,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn untyped_card_keeps_the_topology_unavailable() {
+    fn untyped_card_does_not_hide_duplicate_roles() {
         let view = view(vec![
             endpoint("production.old-a.generate", "llama", 1, None, Vec::new()),
             endpoint(
@@ -1155,7 +1155,8 @@ mod tests {
         let topology = entry(&snapshot, "llama");
 
         assert_eq!(topology.state, TopologyReadinessState::Unavailable);
-        // Ambiguity is still evaluated next to an untyped card.
+        // The untyped-only gate is covered by `mixed_and_untyped_only_topologies_are_unavailable`;
+        // this checks that an untyped card does not skip the ambiguity evaluation.
         assert_eq!(topology.duplicate_role_endpoints, vec![WorkerRole::Prefill]);
     }
 

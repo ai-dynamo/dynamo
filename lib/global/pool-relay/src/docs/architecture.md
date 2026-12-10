@@ -231,8 +231,8 @@ evaluation for each shape, rather than separate deployment-specific publication 
 
 Adapter readiness is nested under the base entry and requires a ready base topology plus adapter
 membership on each applicable role (Prefill, Decode, Aggregated). Encode remains a base dependency
-but is not adapter-bearing. Legacy cards produce `pool_roles: [LEGACY]` and activate the fallback
-described above.
+but is not adapter-bearing. Cards without a `worker_type` produce `pool_roles: [LEGACY]` and keep
+the entry not ready, as described above.
 
 ## What the producer deliberately does not publish
 
