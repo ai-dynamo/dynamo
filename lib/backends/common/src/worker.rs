@@ -2165,10 +2165,9 @@ async fn follow_engine_readiness(
     // so the current value is applied again. Following starts registered.
     let mut applied = Some(true);
     loop {
-        let ready = *readiness.borrow_and_update();
-        if applied != Some(ready) {
-            let Some(changed) = apply_engine_readiness(
-                ready,
+        if applied != Some(*readiness.borrow_and_update()) {
+            let Some(now_applied) = apply_engine_readiness(
+                &mut readiness,
                 endpoint,
                 route_lifecycle,
                 route_mutation,
@@ -2178,7 +2177,7 @@ async fn follow_engine_readiness(
             else {
                 return;
             };
-            applied = changed.then_some(ready);
+            applied = now_applied;
         }
         tokio::select! {
             biased;
@@ -2193,16 +2192,20 @@ async fn follow_engine_readiness(
     }
 }
 
-/// Apply one engine readiness value under the discovery-mutation lock. Returns
+/// Apply the engine's current readiness under the discovery-mutation lock. The
+/// value is read only once the lock is held: a value read before waiting for
+/// the lock can be stale by then, and a resume or wake control queued behind
+/// this one registers the endpoint or not by the value recorded here. Returns
 /// `None` once engine routes are shutting down, so nothing registers after
-/// shutdown begins, and `Some(false)` when the discovery change failed.
+/// shutdown begins. Otherwise returns `Some` of the value applied, or
+/// `Some(None)` when the discovery change failed.
 async fn apply_engine_readiness(
-    ready: bool,
+    readiness: &mut tokio::sync::watch::Receiver<bool>,
     endpoint: &dynamo_runtime::component::Endpoint,
     route_lifecycle: &Arc<tokio::sync::RwLock<EngineRouteLifecycle>>,
     route_mutation: &tokio::sync::Mutex<Withdrawal>,
     route_shutdown: &CancellationToken,
-) -> Option<bool> {
+) -> Option<Option<bool>> {
     let mut withdrawal = tokio::select! {
         biased;
         _ = route_shutdown.cancelled() => return None,
@@ -2211,11 +2214,12 @@ async fn apply_engine_readiness(
     let _lifecycle = acquire_engine_route_guard(route_lifecycle.clone(), route_shutdown)
         .await
         .ok()?;
+    let ready = *readiness.borrow_and_update();
     // While a control holds it out of discovery, only its resume or wake
     // control returns it.
     if withdrawal.by_control || withdrawal.is_registered == ready {
         withdrawal.by_engine = !ready;
-        return Some(true);
+        return Some(Some(ready));
     }
     let result = tokio::select! {
         biased;
@@ -2236,7 +2240,7 @@ async fn apply_engine_readiness(
             withdrawal.is_registered = true;
             set_worker_health(endpoint, HealthStatus::Ready);
             tracing::info!("Engine takes new requests again; endpoint registered");
-            Some(true)
+            Some(Some(true))
         }
         Ok(()) => {
             withdrawal.by_engine = true;
@@ -2245,7 +2249,7 @@ async fn apply_engine_readiness(
             tracing::info!(
                 "Engine takes no new requests; endpoint withdrawn, finishing accepted requests"
             );
-            Some(true)
+            Some(Some(false))
         }
         Err(error) => {
             tracing::warn!(
@@ -2253,7 +2257,7 @@ async fn apply_engine_readiness(
                 ready,
                 "Could not follow engine readiness in discovery; retrying"
             );
-            Some(false)
+            Some(None)
         }
     }
 }
@@ -4899,6 +4903,97 @@ mod handoff_and_lifecycle_tests {
             .expect("following must stop once shutdown begins")
             .unwrap();
         assert_eq!(serving_instances(&endpoint).await, 0);
+    }
+
+    /// The test runtime has one thread, so yielding runs the other tasks until
+    /// each waits, for example for a held lock.
+    async fn yield_to_others() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait for the discovery-mutation lock behind the tasks already waiting
+    /// for it (the lock is granted in order), then report `(by_engine,
+    /// is_registered, serving instances)`.
+    fn probe_withdrawal(
+        worker: &Worker,
+        endpoint: &dynamo_runtime::component::Endpoint,
+    ) -> tokio::task::JoinHandle<(bool, bool, usize)> {
+        let mutation = worker.engine_route_mutation.clone();
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            let withdrawal = mutation.lock().await;
+            (
+                withdrawal.by_engine,
+                withdrawal.is_registered,
+                serving_instances(&endpoint).await,
+            )
+        })
+    }
+
+    /// While the follower waits for the lock behind a control, readiness turns
+    /// `true` and then `false`, and a resume waits behind the follower. The
+    /// follower records the latest value, so the resume leaves the endpoint out
+    /// of discovery.
+    #[tokio::test]
+    async fn resume_waits_for_readiness_that_changed_while_following_waited() {
+        let (endpoint, worker) = pausable_worker().await;
+        let (ready, readiness) = tokio::sync::watch::channel(true);
+        let following = follow(&worker, &endpoint, readiness);
+        ready.send_replace(false);
+        wait_for_serving_instances(&endpoint, 0).await;
+        control(&endpoint, "pause_generation").await;
+
+        // The held lock stands for a control that is still running.
+        let held = worker.engine_route_mutation.lock().await;
+        ready.send_replace(true);
+        yield_to_others().await;
+        ready.send_replace(false);
+        let resume = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move { control(&endpoint, "resume_generation").await }
+        });
+        yield_to_others().await;
+        let probe = probe_withdrawal(&worker, &endpoint);
+        yield_to_others().await;
+        drop(held);
+        resume.await.unwrap();
+        assert_eq!(
+            probe.await.unwrap(),
+            (true, false, 0),
+            "a resume must not register an engine whose latest readiness is false"
+        );
+
+        ready.send_replace(true);
+        wait_for_serving_instances(&endpoint, 1).await;
+        worker.begin_engine_route_shutdown().await;
+        following.await.unwrap();
+    }
+
+    /// The follower applies the readiness it reads under the lock, not a value
+    /// that changed while it waited for the lock.
+    #[tokio::test]
+    async fn engine_readiness_never_applies_a_value_that_changed_while_it_waited() {
+        let (endpoint, worker) = pausable_worker().await;
+        let (ready, readiness) = tokio::sync::watch::channel(true);
+        let following = follow(&worker, &endpoint, readiness);
+
+        let held = worker.engine_route_mutation.lock().await;
+        ready.send_replace(false);
+        yield_to_others().await;
+        ready.send_replace(true);
+        let probe = probe_withdrawal(&worker, &endpoint);
+        yield_to_others().await;
+        drop(held);
+        assert_eq!(
+            probe.await.unwrap(),
+            (false, true, 1),
+            "following must not withdraw an engine whose latest readiness is true"
+        );
+
+        worker.begin_engine_route_shutdown().await;
+        following.await.unwrap();
     }
 
     /// The trait default reports no readiness, so the `Worker` follows nothing
