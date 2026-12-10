@@ -231,11 +231,14 @@ def test_mx_source_fails_without_gpus(monkeypatch):
 )
 @pytest.mark.parametrize("publish_error", [None, RuntimeError("port in use")])
 def test_mx_source_stops_advertising_before_releasing_its_weights(
-    monkeypatch, publish_error
+    monkeypatch, tmp_path, publish_error
 ):
     import threading
 
     events = []
+    stop = threading.Event()
+    socket_path = tmp_path / "gms.sock"
+    socket_path.touch()
     ctx = SimpleNamespace(
         mx_client=None,
         nixl_manager=None,
@@ -254,6 +257,7 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
 
     def publish_and_ready(*_args, **_kwargs):
         events.append("publish")
+        stop.set()
         if publish_error is not None:
             raise publish_error
 
@@ -287,14 +291,12 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         strategy_base, "unpublish_metadata", lambda _ctx: events.append("unpublish")
     )
     monkeypatch.setattr(publish, "publish_metadata_and_ready", publish_and_ready)
-    stop = threading.Event()
-    stop.set()
 
     if publish_error is None:
-        mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+        mx_source.serve(str(socket_path), 0, 0, {}, stop)
     else:
         with pytest.raises(RuntimeError, match="port in use"):
-            mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+            mx_source.serve(str(socket_path), 0, 0, {}, stop)
 
     assert events == [
         "publish",
@@ -305,22 +307,7 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     ]
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
-    reason="modelexpress and torch required",
-)
-def test_mx_source_waits_for_the_commit_until_stopped(monkeypatch):
-    import threading
-
-    stop = threading.Event()
-    requested = []
-
-    def not_committed(_path, lock_type, **_kwargs):
-        requested.append(lock_type)
-        if len(requested) == 3:
-            stop.set()
-        raise ConnectionError("Timed out waiting for GMS handshake or lock admission")
-
+def _stub_source_device(monkeypatch):
     vmm = SimpleNamespace(
         ensure_initialized=lambda: None,
         runtime_set_device=lambda _device: None,
@@ -328,11 +315,87 @@ def test_mx_source_waits_for_the_commit_until_stopped(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
+
+
+_needs_mx_and_torch = pytest.mark.skipif(
+    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
+    reason="modelexpress and torch required",
+)
+
+
+@pytest.mark.vllm
+@_needs_mx_and_torch
+def test_mx_source_waits_for_the_commit_until_stopped(monkeypatch, tmp_path):
+    import threading
+
+    stop = threading.Event()
+    requested = []
+    socket_path = tmp_path / "gms.sock"
+    socket_path.touch()
+
+    def not_committed(_path, lock_type, **_kwargs):
+        requested.append(lock_type)
+        if len(requested) == 3:
+            stop.set()
+        raise ConnectionError("Timed out waiting for GMS handshake or lock admission")
+
+    _stub_source_device(monkeypatch)
     monkeypatch.setattr(mx_source, "_GMSClientSession", not_committed)
 
-    mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+    mx_source.serve(str(socket_path), 0, 0, {}, stop)
 
     assert requested == [mx_source.RequestedLockType.RO] * 3
+
+
+@pytest.mark.vllm
+@_needs_mx_and_torch
+def test_mx_source_sees_a_stop_while_the_socket_is_missing(monkeypatch, tmp_path):
+    import threading
+
+    class StopOnFirstWait(threading.Event):
+        waits: list[float | None] = []
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            self.set()
+            return True
+
+    stop = StopOnFirstWait()
+    sessions = []
+    _stub_source_device(monkeypatch)
+    monkeypatch.setattr(
+        mx_source, "_GMSClientSession", lambda *args, **kwargs: sessions.append(args)
+    )
+
+    mx_source.serve(str(tmp_path / "gms.sock"), 0, 0, {}, stop)
+
+    assert stop.waits == [mx_source._SOCKET_POLL_SECONDS]
+    assert sessions == []
+
+
+@pytest.mark.vllm
+@_needs_mx_and_torch
+def test_mx_source_closes_a_lease_granted_after_the_stop(monkeypatch, tmp_path):
+    import threading
+
+    stop = threading.Event()
+    calls = []
+    socket_path = tmp_path / "gms.sock"
+    socket_path.touch()
+
+    def granted_during_stop(_path, _lock_type, **_kwargs):
+        stop.set()
+        return SimpleNamespace(close=lambda: calls.append("close"))
+
+    _stub_source_device(monkeypatch)
+    monkeypatch.setattr(mx_source, "_GMSClientSession", granted_during_stop)
+    monkeypatch.setattr(
+        mx_source, "_list_allocations", lambda _session: calls.append("list")
+    )
+
+    mx_source.serve(str(socket_path), 0, 0, {}, stop)
+
+    assert calls == ["close"]
 
 
 @pytest.mark.skipif(

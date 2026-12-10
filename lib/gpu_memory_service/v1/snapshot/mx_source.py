@@ -36,6 +36,7 @@ from gpu_memory_service.v1.snapshot.weight_artifact import (
 logger = logging.getLogger(__name__)
 
 _ADMISSION_POLL_SECONDS = 5.0
+_SOCKET_POLL_SECONDS = 0.5
 
 
 def _wait_for_commit(
@@ -45,17 +46,25 @@ def _wait_for_commit(
 
     Returns None when stopped first. Each wait is short so a stop is seen.
     """
-    while True:
+    while not stop.is_set():
+        # A session retries a missing socket for its whole connect timeout.
+        if not os.path.exists(socket_path):
+            stop.wait(_SOCKET_POLL_SECONDS)
+            continue
         try:
-            return _GMSClientSession(
+            session = _GMSClientSession(
                 socket_path,
                 RequestedLockType.RO,
                 admission_timeout=_ADMISSION_POLL_SECONDS,
             )
         except ConnectionError:
-            # No sidecar socket yet, or the weights are not committed yet.
-            if stop.is_set():
-                return None
+            # The weights are not committed yet.
+            continue
+        if stop.is_set():
+            session.close()
+            return None
+        return session
+    return None
 
 
 def serve(
