@@ -34,9 +34,7 @@ impl PrefillRouter {
                 if Arc::ptr_eq(&current, expected))
         })
     }
-}
 
-impl PrefillRouter {
     /// Whether `binding` rules out the conditional bypass: its prefill hop classifies the
     /// request and the decode router could not.
     pub(super) fn classifier_suppresses_bypass(
