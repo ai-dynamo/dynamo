@@ -106,8 +106,11 @@ With `--router-session-affinity-mode soft`, a session's binding arrives as `affi
 | `ScoredWorkerCandidate::worker()` | The picker row's worker ID and rank. |
 | `ScoredWorkerCandidate::cost()` | Sum of all scorer costs for the row. |
 | `WorkerInputView::info(row)` | The row's `WorkerInfo`, or `None` out of range. |
+| `WorkerInputView::device(row)` | The row's `WorkerDevice` (`Cpu` or `Accelerator`), or `None` when the host has no device for the worker. |
 
 `WorkerInfo` holds static facts about a rank and needs no input group. `worker()` returns a `WorkerWithDpRank`. `max_num_batched_tokens()` and `total_kv_blocks()` return what the runtime config advertises, or `None` when unreported or zero (vLLM's Ray data-parallel backend registers a zero placeholder); `total_kv_blocks()` is capacity, not free blocks. Values change only when a worker registers again and are looked up on each `info()` call. Classifier rows carry each rank's capacity, 40 bytes per rank, whenever the classifier declares an input group.
+
+`WorkerInputView::device(row)` returns the device type the worker registers in discovery. It is static, so a picker declares no input group to read it. Router-mode pickers (`--router-mode` other than `kv`) receive it; on the KV path it returns `None`. `WorkerDevice` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm. The [`device-aware-weighted` policy](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/router_modes/device_aware_weighted.rs) reads it to split requests between CPU and accelerator workers.
 
 ### Optional Worker Inputs
 
