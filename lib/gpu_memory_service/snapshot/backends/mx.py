@@ -226,7 +226,7 @@ class MXTransferBackend:
 
     Importing ModelExpress and starting its NIXL agent take seconds and need
     no weights memory, so they start with the backend, in the background,
-    while the loader connects and allocates.
+    while the loader allocates.
     """
 
     def __init__(self, *, config: GMSSnapshotConfig) -> None:

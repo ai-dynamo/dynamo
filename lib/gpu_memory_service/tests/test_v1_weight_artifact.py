@@ -362,8 +362,8 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         for mapping in reversed(restored):
             weight_artifact._release_mapping(target_vmm, mapping)
         reader.close()
-    # The second load finds the weights committed: its backend restores nothing.
-    assert [backend.restores for backend in backends] == [1, 0]
+    # The second load finds the weights committed and creates no backend.
+    assert [backend.restores for backend in backends] == [1]
     assert all(backend.closed for backend in backends)
     assert {name for name, _config in backend_calls} == {transfer_backend.value}
     assert {config.device for _name, config in backend_calls} == {0}
@@ -421,6 +421,106 @@ def test_failed_weight_load_does_not_publish_partial_epoch(
         replacement = _GMSClientSession(socket_path, RequestedLockType.RW)
         replacement.close()
     assert backend.closed
+
+
+@pytest.mark.timeout(10)
+def test_transfer_backend_exists_only_under_the_write_lock(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """The loader takes its device and its backend while it is the writer."""
+    artifact = tmp_path / "artifact"
+    _write_test_artifact(artifact)
+    socket_path = str(tmp_path / "weights.sock")
+    vmm = _ByteVMM()
+    _configure_device(monkeypatch, vmm)
+    lock_states = []
+
+    with _server(socket_path, vmm) as manager:
+        set_device = vmm.runtime_set_device
+
+        def set_device_as_writer(device):
+            lock_states.append(("device", manager._sessions.snapshot()))
+            set_device(device)
+
+        monkeypatch.setattr(vmm, "runtime_set_device", set_device_as_writer)
+
+        class _LockRecordingBackend(_Backend):
+            def __init__(self):
+                super().__init__(vmm)
+                lock_states.append(("created", manager._sessions.snapshot()))
+
+            def close(self):
+                lock_states.append(("closed", manager._sessions.snapshot()))
+                super().close()
+
+        monkeypatch.setattr(
+            weight_artifact,
+            "create_transfer_backend",
+            lambda *_args, **_kwargs: _LockRecordingBackend(),
+        )
+        weight_artifact.load_weights(str(artifact), socket_path, 0)
+        assert manager._sessions.snapshot().committed
+
+    assert [event for event, _state in lock_states] == ["device", "created", "closed"]
+    for _event, state in lock_states:
+        assert state.rw_sessions == 1
+        assert not state.committed
+
+
+@pytest.mark.timeout(10)
+def test_committed_weights_load_creates_no_transfer_backend(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """A loader that finds committed weights takes no device and no backend."""
+    artifact = tmp_path / "artifact"
+    _write_test_artifact(artifact)
+    socket_path = str(tmp_path / "weights.sock")
+    vmm = _ByteVMM()
+    _configure_device(monkeypatch, vmm)
+    backends = []
+
+    def create_backend(*_args, **_kwargs):
+        backends.append(_Backend(vmm))
+        return backends[-1]
+
+    monkeypatch.setattr(weight_artifact, "create_transfer_backend", create_backend)
+    with _server(socket_path, vmm) as manager:
+        weight_artifact.load_weights(str(artifact), socket_path, 0)
+        reader = _GMSClientSession(socket_path, RequestedLockType.RO)
+        vmm.calls.clear()
+        weight_artifact.load_weights(str(artifact), socket_path, 0)
+        reader.close()
+        assert manager._sessions.snapshot().committed
+
+    assert [backend.restores for backend in backends] == [1]
+    assert vmm.calls == []
+
+
+@pytest.mark.timeout(10)
+def test_backend_creation_failure_releases_the_write_lock(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """A backend that cannot start fails the load and leaves nothing published."""
+    artifact = tmp_path / "artifact"
+    _write_test_artifact(artifact)
+    socket_path = str(tmp_path / "weights.sock")
+    vmm = _ByteVMM()
+    _configure_device(monkeypatch, vmm)
+
+    def create_backend(*_args, **_kwargs):
+        raise RuntimeError("backend failed to start")
+
+    monkeypatch.setattr(weight_artifact, "create_transfer_backend", create_backend)
+    with _server(socket_path, vmm) as manager:
+        with pytest.raises(RuntimeError, match="backend failed to start"):
+            weight_artifact.load_weights(str(artifact), socket_path, 0)
+        assert not manager._sessions.snapshot().committed
+        assert not vmm.server_handles
+        replacement = _GMSClientSession(socket_path, RequestedLockType.RW)
+        replacement.close()
 
 
 def _write_test_artifact(

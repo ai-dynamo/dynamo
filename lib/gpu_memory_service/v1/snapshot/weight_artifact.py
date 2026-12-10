@@ -265,36 +265,16 @@ def load_weights(
     roots = _normalize_roots(backend_config.get("sharded_ssd_roots"))
     vmm = get_vmm()
     vmm.ensure_initialized()
-    vmm.runtime_set_device(device)
     granularity = int(vmm.get_allocation_granularity(device))
     manifest, sources, integrity_by_path = _load_manifest(
         artifact_dir,
         granularity,
         roots,
     )
-    backend = create_transfer_backend(
-        transfer_backend,
-        GMSSnapshotConfig(
-            device=device,
-            max_workers=max_workers,
-            backend_config={**backend_config, "sharded_ssd_roots": list(roots)},
-        ),
-    )
-    try:
-        session = _GMSClientSession(socket_path, RequestedLockType.RW_OR_RO)
-    except BaseException:
-        try:
-            backend.close()
-        except BaseException:
-            logger.exception(
-                "GMS V1 backend cleanup failed while preserving a session error"
-            )
-        raise
+    session = _GMSClientSession(socket_path, RequestedLockType.RW_OR_RO)
 
     with _Cleanup() as resources:
         resources.callback(session.close)
-        backend_holder = [backend]
-        resources.callback(_close_backend, backend_holder)
         _verify_session_device(session, device)
         if session.lock_type is GrantedLockType.RO:
             logger.info("GMS V1 weights already committed on device=%d", device)
@@ -304,6 +284,21 @@ def load_weights(
             device,
             monotonic() - started_at,
         )
+        # Only a writer maps memory. A CUDA context takes device memory, which
+        # a GPU whose engine is serving may not have left.
+        vmm.runtime_set_device(device)
+        # A backend may hold a transfer agent. Only a writer needs one, and the
+        # write lock keeps it apart from the agents of this server's readers.
+        backend = create_transfer_backend(
+            transfer_backend,
+            GMSSnapshotConfig(
+                device=device,
+                max_workers=max_workers,
+                backend_config={**backend_config, "sharded_ssd_roots": list(roots)},
+            ),
+        )
+        backend_holder = [backend]
+        resources.callback(_close_backend, backend_holder)
 
         mappings: list[tuple[LocalMapping, int]] = []
         targets: dict[str, GMSTransferTarget] = {}

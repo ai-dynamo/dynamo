@@ -138,9 +138,11 @@ On restore, the loader validates the manifest and shard layout, including the
 required digests for version 2. Missing or invalid digests fail the load;
 they do not silently fall back to version-1 behavior. The loader requests
 `RW_OR_RO` on the `weights` socket. If weights are already committed, it gets
-RO and returns without another transfer. Otherwise, it gets RW, recreates the
-saved allocation IDs and sizes, and transfers the shards. Backend selection
-uses `snapshot.transfer.create_transfer_backend` and the existing V0
+RO and returns without creating a CUDA context or a transfer backend, so it
+needs no device memory. Otherwise, it gets RW, creates both, recreates the
+saved allocation IDs and sizes, and transfers the shards. The backend, and any
+transfer agent it holds, exists only while the loader holds RW. Backend
+selection uses `snapshot.transfer.create_transfer_backend` and the existing V0
 configuration:
 
 | Transfer backend | How it verifies the recorded digest |
