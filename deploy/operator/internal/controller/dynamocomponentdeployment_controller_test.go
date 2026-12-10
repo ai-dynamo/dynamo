@@ -171,6 +171,139 @@ func TestDynamoComponentDeploymentReconcileFinalizesDeletingStoredCheckpointInco
 	}
 }
 
+// A superseded worker DCD whose checkpointRef PodSnapshot was deleted cannot
+// render its workload; scaled to zero, it must still stop its Pods so the DGD
+// rolling update can finish.
+func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *testing.T) {
+	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
+	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
+	tests := []struct {
+		name          string
+		multinode     bool
+		replicas      int32
+		workloadOwner string // "dcd", "other", or "" for no existing workload
+		wantErr       string
+		wantReplicas  int32
+	}{
+		{name: "Deployment of a DCD scaled to zero is scaled down", replicas: 0, workloadOwner: "dcd", wantReplicas: 0},
+		{name: "LeaderWorkerSet of a DCD scaled to zero is scaled down", multinode: true, replicas: 0, workloadOwner: "dcd", wantReplicas: 0},
+		{name: "missing Deployment of a DCD scaled to zero needs no scale-down", replicas: 0},
+		{name: "Deployment of a DCD that wants replicas keeps failing", replicas: 1, workloadOwner: "dcd", wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Create a DCD whose checkpointRef names a PodSnapshot that no longer exists")
+			ctx := context.Background()
+			var dcd *v1beta1.DynamoComponentDeployment
+			if tt.multinode {
+				dcd = multinodeLWSTestDCD(t, "worker")
+			} else {
+				dcd = betaDCD(t, &v1alpha1.DynamoComponentDeployment{
+					Name:      "worker",
+					Namespace: "default",
+					Spec: v1alpha1.DynamoComponentDeploymentSpec{
+						BackendFramework: string(dynamo.BackendFrameworkVLLM),
+						DynamoComponentDeploymentSharedSpec: v1alpha1.DynamoComponentDeploymentSharedSpec{
+							ServiceName:     "worker",
+							DynamoNamespace: new("default"),
+							ComponentType:   commonconsts.ComponentTypeWorker,
+							ExtraPodSpec: &v1alpha1.ExtraPodSpec{
+								MainContainer: &corev1.Container{Image: "test-image:latest"},
+							},
+						},
+					},
+				})
+				dcd.UID = "worker-uid"
+			}
+			dcd.Generation = 2
+			dcd.Spec.Replicas = new(tt.replicas)
+			dcd.Spec.Experimental = &v1beta1.ExperimentalSpec{
+				Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, CheckpointRef: new("missing-snapshot")},
+			}
+			if dcd.Spec.PodTemplate.Annotations == nil {
+				dcd.Spec.PodTemplate.Annotations = map[string]string{}
+			}
+			dcd.Spec.PodTemplate.Annotations[commonconsts.SnapshotCandidateCompatibilityHashAnnotation] = "compatibility-v1"
+
+			t.Log("Create the workload still running one replica of the old spec")
+			var workload client.Object
+			if tt.multinode {
+				workload = &leaderworkersetv1.LeaderWorkerSet{
+					Name: leaderworkerset.Name(dcd.Name), Namespace: "default",
+					Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+				}
+			} else {
+				workload = &appsv1.Deployment{
+					Name: dcd.Name, Namespace: "default",
+					Spec:   appsv1.DeploymentSpec{Replicas: new(int32(1))},
+					Status: appsv1.DeploymentStatus{Replicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+				}
+			}
+			owner := dcd
+			if tt.workloadOwner == "other" {
+				owner = multinodeLWSTestDCD(t, "other-component")
+			}
+			workload.SetOwnerReferences([]metav1.OwnerReference{
+				*metav1.NewControllerRef(owner, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment")),
+			})
+			objects := []client.Object{dcd}
+			if tt.workloadOwner != "" {
+				objects = append(objects, workload)
+			}
+			kubeClient := fake.NewClientBuilder().
+				WithScheme(scheme.Scheme).
+				WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
+				WithObjects(objects...).
+				WithStatusSubresource(objects...).
+				Build()
+			reconciler := &DynamoComponentDeploymentReconciler{
+				Client:        kubeClient,
+				Recorder:      events.NewFakeRecorder(100),
+				Config:        &configv1alpha1.OperatorConfiguration{},
+				RuntimeConfig: &controller_common.RuntimeConfig{Gate: features.Gates{Checkpoint: true, LWS: true}},
+				DockerSecretRetriever: &mockDockerSecretRetriever{
+					GetSecretsFunc: func(namespace, imageName string) ([]string, error) { return nil, nil },
+				},
+			}
+
+			t.Log("Reconcile the DCD")
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			t.Log("Check the workload replicas")
+			if tt.workloadOwner != "" {
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(workload), workload))
+				switch live := workload.(type) {
+				case *appsv1.Deployment:
+					require.Equal(t, tt.wantReplicas, *live.Spec.Replicas)
+				case *leaderworkersetv1.LeaderWorkerSet:
+					require.Equal(t, tt.wantReplicas, *live.Spec.Replicas)
+				}
+			}
+			if tt.wantErr != "" {
+				return
+			}
+
+			t.Log("Check the DCD reports the scale-down with the render error and observes its generation")
+			var stored v1beta1.DynamoComponentDeployment
+			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
+			require.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
+			require.NotNil(t, stored.Status.Component)
+			available := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
+			require.NotNil(t, available)
+			require.Equal(t, metav1.ConditionFalse, available.Status)
+			require.Equal(t, dcdReasonScaledDownWithoutRender, available.Reason)
+			require.Contains(t, available.Message, "missing-snapshot")
+		})
+	}
+}
+
 func normalizeLeaderWorkerSetForCompare(lws *leaderworkersetv1.LeaderWorkerSet) *leaderworkersetv1.LeaderWorkerSet {
 	if lws == nil {
 		return nil
