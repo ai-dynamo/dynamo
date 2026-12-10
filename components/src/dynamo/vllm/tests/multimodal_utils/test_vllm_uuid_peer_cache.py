@@ -96,12 +96,14 @@ async def test_mixed_fresh_local_and_peer_slots() -> None:
     refs = [
         None,
         {"uuid": "local", "local": True, "image_grid_thw": [1, 6, 6]},
-        _peer("old", "old"),
+        # The source worker may run on another node.
+        _peer("old", "old", host="10.0.0.2"),
     ]
 
     rendered, transfer = await render_peer_prompt(_engine(renderer), prompt, refs)
 
     assert list(transfer) == ["old"]
+    assert transfer["old"]["peer_host"] == "10.0.0.2"
     assert rendered["mm_hashes"]["image"] == ["local-fresh", "local-local", "old"]
     # The peer slot keeps the metadata-only item; local slots keep the renderer's.
     grids = [
@@ -118,13 +120,13 @@ async def test_mixed_fresh_local_and_peer_slots() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rejects_mismatched_or_remote_references() -> None:
+async def test_rejects_mismatched_or_unaddressable_references() -> None:
     engine = _engine(FakeRenderer())
     prompt = _prompt([None], ["old"])
     with pytest.raises(InvalidArgument, match="does not match"):
         await render_peer_prompt(engine, prompt, [_peer("other", "h")])
-    with pytest.raises(InvalidArgument, match="local peer"):
-        await render_peer_prompt(engine, prompt, [_peer("old", "h", host="10.0.0.2")])
+    with pytest.raises(InvalidArgument, match="IP address"):
+        await render_peer_prompt(engine, prompt, [_peer("old", "h", host="peer-pod")])
     with pytest.raises(InvalidArgument, match="image order"):
         await render_peer_prompt(engine, prompt, [])
 

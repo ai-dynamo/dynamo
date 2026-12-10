@@ -98,7 +98,8 @@ struct Transfer {
 impl Transfer {
     fn valid(&self) -> bool {
         let [t, h, w] = self.metadata.image_grid_thw;
-        self.peer_host == "127.0.0.1"
+        // The source may sit on another node: any IP address it advertises is reachable.
+        self.peer_host.parse::<std::net::IpAddr>().is_ok()
             && self.peer_port != 0
             && self.size_bytes > 0
             && self.shape[1] > 0
@@ -637,6 +638,24 @@ mod tests {
                 .image_grid_thw,
             [1, 2, 2]
         );
+    }
+
+    #[test]
+    fn transfer_accepts_any_ip_address_but_not_a_host_name() {
+        let transfer = |peer_host: &str| Transfer {
+            metadata: Grid {
+                image_grid_thw: [1, 2, 2],
+            },
+            peer_host: peer_host.into(),
+            peer_port: 9000,
+            size_bytes: 1024,
+            shape: [1, 128],
+        };
+        assert!(transfer("127.0.0.1").valid());
+        assert!(transfer("10.0.0.2").valid());
+        assert!(transfer("fd00::2").valid());
+        assert!(!transfer("peer-pod").valid());
+        assert!(!transfer("").valid());
     }
 
     #[test]

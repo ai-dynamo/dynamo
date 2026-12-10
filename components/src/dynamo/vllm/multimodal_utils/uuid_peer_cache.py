@@ -3,6 +3,7 @@
 
 """Render Qwen UUID-only slots for an aggregated worker with a peer CPU cache."""
 
+import ipaddress
 from typing import Any
 
 import torch
@@ -79,8 +80,12 @@ async def _render(
             continue
         transfer = ref["transfer"]
         grids.append(transfer["metadata"]["image_grid_thw"])
-        if transfer["peer_host"] != "127.0.0.1":
-            raise InvalidArgument("UUID peer cache requires a local peer")
+        try:
+            ipaddress.ip_address(transfer["peer_host"])
+        except ValueError:
+            raise InvalidArgument(
+                "UUID peer cache peer host must be an IP address"
+            ) from None
         transfer_params[ref["mm_hash"]] = transfer
 
     renderer = engine.renderer
