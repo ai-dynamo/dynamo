@@ -36,7 +36,6 @@ areas:
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
-  - lib/frontend/preprocessor/src/tools/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/
@@ -249,6 +248,7 @@ areas:
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
   - lib/router/state-sync/
+  - lib/router/state-sync-core/
   - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
@@ -563,6 +563,8 @@ shared:
 - glob: Cargo.lock
   owners:
   - ops
+  - frontend
+  - router
   - runtime
 - glob: Cargo.toml
   owners:

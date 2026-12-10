@@ -48,6 +48,13 @@ where
         self.dispatch_by(RouterMode::Random, request).await
     }
 
+    /// Issue a request with device-aware weighted routing, splitting work between CPU and
+    /// accelerator instances by load.
+    pub async fn device_aware_weighted(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
+        self.dispatch_by(RouterMode::DeviceAwareWeighted, request)
+            .await
+    }
+
     async fn dispatch_by(
         &self,
         mode: RouterMode,
@@ -69,7 +76,7 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by(mode)?;
+        let selected = self.select_by(mode, Some(request.content()))?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -273,9 +280,6 @@ where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
         match self.router_mode {
-            RouterMode::DeviceAwareWeighted => {
-                self.device_aware_weighted_prepared(request, prepare).await
-            }
             RouterMode::KV => anyhow::bail!("KV routing should not call select_and_dispatch"),
             RouterMode::Direct => anyhow::bail!(
                 "Direct routing should use direct_within_prepared instead of select_and_dispatch"
@@ -497,7 +501,6 @@ where
                     "Direct routing should not call generate on PushRouter directly; use RoutingHost"
                 );
             }
-            RouterMode::DeviceAwareWeighted => self.device_aware_weighted(request).await,
             mode => self.dispatch_by(mode, request).await,
         }
     }
@@ -541,7 +544,7 @@ where
             }
         };
 
-        let selected = self.select_by(mode)?;
+        let selected = self.select_by(mode, None)?;
         // The route span that `bidirectional_dispatch` opens records the worker and the mode.
         tracing::debug!(
             router_mode = mode.telemetry_label(),

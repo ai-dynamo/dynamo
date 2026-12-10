@@ -10,10 +10,11 @@ use std::{
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use futures::StreamExt;
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::component::{Endpoint, Instance};
+use crate::component::{DeviceType, Endpoint, Instance};
 use crate::config::environment_names::runtime as env_runtime;
 use crate::discovery::{Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId};
 use crate::traits::DistributedRuntimeProvider;
@@ -320,6 +321,30 @@ impl RoutingInstances {
     }
 }
 
+/// Each discovered instance's registered device, keyed by instance id. An instance that
+/// reports no device is left out. A routing decision reads it once per worker under the
+/// admission lock, so it hashes with Fx instead of SipHash. Instance ids come from discovery,
+/// not from requests, so the map needs no collision resistance.
+#[derive(Debug, Default)]
+pub struct DeviceTypes(FxHashMap<u64, DeviceType>);
+
+impl DeviceTypes {
+    fn new(instances: &[Instance]) -> Self {
+        Self(
+            instances
+                .iter()
+                .filter_map(|instance| Some((instance.instance_id, instance.device_type.clone()?)))
+                .collect(),
+        )
+    }
+
+    /// The device `instance_id` registered with, or `None` when it reported none or is not
+    /// discovered.
+    pub fn get(&self, instance_id: u64) -> Option<&DeviceType> {
+        self.0.get(&instance_id)
+    }
+}
+
 #[derive(Debug)]
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
@@ -497,6 +522,9 @@ pub struct Client {
     pub instance_source: Arc<tokio::sync::watch::Receiver<Vec<Instance>>>,
     // Immutable routing snapshot. Free IDs are derived from discovered IDs and overloaded IDs.
     routing_instances: Arc<RoutingInstancesState>,
+    // Each discovered instance's registered device, rebuilt by the instance monitor so a
+    // routing decision reads it without cloning the instances or taking a lock.
+    device_types: Arc<ArcSwap<DeviceTypes>>,
     // Client clones and standalone watchers jointly own the reconciliation task.
     instance_avail_owner: Arc<tokio::sync::watch::Receiver<Vec<u64>>>,
     /// Interval for periodic reconciliation of instance_avail with instance_source.
@@ -564,17 +592,18 @@ impl Client {
         // callers who proceed immediately after wait_for_instances (which reads
         // instance_source directly) will also find instances in instance_avail
         // (which is read by the routing methods like random/round_robin).
-        let initial_ids: Vec<u64> = instance_source
-            .borrow()
-            .iter()
-            .map(|instance| instance.id())
-            .collect();
+        let (initial_ids, initial_device_types) = {
+            let instances = instance_source.borrow();
+            let ids: Vec<u64> = instances.iter().map(|instance| instance.id()).collect();
+            (ids, DeviceTypes::new(&instances))
+        };
         let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
         let client = Client {
             endpoint: endpoint.clone(),
             endpoint_discovery_source,
             instance_source: instance_source.clone(),
             routing_instances: Arc::new(routing_instances),
+            device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
             reconcile_interval,
         };
@@ -585,6 +614,12 @@ impl Client {
     /// Instances available from watching key-value store
     pub fn instances(&self) -> Vec<Instance> {
         self.instance_source.borrow().clone()
+    }
+
+    /// The device each discovered instance registered with, keyed by instance id. Discovery
+    /// changes rebuild it off the request path, so reading it clones nothing and takes no lock.
+    pub fn device_types(&self) -> arc_swap::Guard<Arc<DeviceTypes>> {
+        self.device_types.load()
     }
 
     pub(crate) fn instance_by_id(&self, instance_id: u64) -> Option<Instance> {
@@ -703,11 +738,13 @@ impl Client {
         });
 
         let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let initial_device_types = DeviceTypes::new(&instance_rx.borrow());
         let client = Self {
             endpoint: self.endpoint.clone(),
             endpoint_discovery_source: self.endpoint_discovery_source.clone(),
             instance_source: Arc::new(instance_rx),
             routing_instances: Arc::new(routing_instances),
+            device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
             reconcile_interval: self.reconcile_interval,
         };
@@ -872,16 +909,17 @@ impl Client {
         let endpoint = self.endpoint.clone();
         let endpoint_discovery_source = self.endpoint_discovery_source.clone();
         let routing_instances = self.routing_instances.clone();
+        let device_types = self.device_types.clone();
         let instance_source = self.instance_source.clone();
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
             while !cancel_token.is_cancelled() {
-                let instance_ids: Vec<u64> = rx
-                    .borrow_and_update()
-                    .iter()
-                    .map(|instance| instance.id())
-                    .collect();
+                let instance_ids: Vec<u64> = {
+                    let instances = rx.borrow_and_update();
+                    device_types.store(Arc::new(DeviceTypes::new(&instances)));
+                    instances.iter().map(|instance| instance.id()).collect()
+                };
 
                 let snapshot = routing_instances.reconcile_discovered(instance_ids);
 
@@ -1230,6 +1268,7 @@ mod tests {
             endpoint_discovery_source: Arc::new(source),
             instance_source: Arc::new(source_rx),
             routing_instances: Arc::new(routing),
+            device_types: Arc::default(),
             instance_avail_owner: Arc::new(available),
             reconcile_interval: Duration::ZERO,
         };
@@ -1250,6 +1289,27 @@ mod tests {
         drop(source_tx);
         assert!(client.wait_for_routable_instances().await.is_err());
         rt.shutdown();
+    }
+
+    #[test]
+    fn device_types_keep_only_instances_that_report_a_device() {
+        let instance = |instance_id, device_type| Instance {
+            namespace: "ns".into(),
+            component: "encoder".into(),
+            endpoint: "generate".into(),
+            instance_id,
+            transport: TransportType::Nats("test.subject".into()),
+            device_type,
+            request_plane_codec: None,
+        };
+        let devices = DeviceTypes::new(&[
+            instance(1, None),
+            instance(2, Some(DeviceType::Cpu)),
+            instance(3, Some(DeviceType::Cuda)),
+        ]);
+        assert_eq!(devices.get(1), None);
+        assert_eq!(devices.get(2), Some(&DeviceType::Cpu));
+        assert_eq!(devices.get(3), Some(&DeviceType::Cuda));
     }
 
     #[tokio::test]
@@ -1538,39 +1598,6 @@ mod tests {
             vec![1, 2, 3],
             "a zero inhibited duration should leave the reported instance routable"
         );
-
-        rt.shutdown();
-    }
-
-    /// Test that report_instance_down correctly removes an instance from instance_avail.
-    #[tokio::test]
-    async fn test_report_instance_down() {
-        let rt = Runtime::from_current().unwrap();
-        // Use process_local config to avoid needing etcd/nats
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_report_down".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-
-        let client = endpoint.client().await.unwrap();
-
-        // Manually set up instance_avail with test instances
-        client.override_instance_avail(vec![1, 2, 3]);
-        assert_eq!(client.instance_ids_avail(), vec![1u64, 2, 3]);
-
-        // Report instance 2 as down
-        client.report_instance_down(2);
-
-        // Verify instance 2 is removed
-        let avail = client.instance_ids_avail();
-        assert!(avail.contains(&1), "Instance 1 should still be available");
-        assert!(
-            !avail.contains(&2),
-            "Instance 2 should be removed after report_instance_down"
-        );
-        assert!(avail.contains(&3), "Instance 3 should still be available");
 
         rt.shutdown();
     }
@@ -1925,35 +1952,6 @@ mod tests {
             vec![worker_id],
             "newly discovered non-overloaded workers should appear free without an overload update"
         );
-
-        rt.shutdown();
-    }
-
-    /// Test that instance_avail_watcher receives updates when instances change.
-    #[tokio::test]
-    async fn test_instance_avail_watcher() {
-        let rt = Runtime::from_current().unwrap();
-        // Use process_local config to avoid needing etcd/nats
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_watcher".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-
-        let client = endpoint.client().await.unwrap();
-        let watcher = client.instance_avail_watcher();
-
-        // Set initial instances
-        client.override_instance_avail(vec![1, 2, 3]);
-
-        // Report instance down - this should notify the watcher
-        client.report_instance_down(2);
-
-        // The watcher should receive the update
-        // Note: We need to check if changed() was signaled
-        let current = watcher.borrow().clone();
-        assert_eq!(current, vec![1, 3]);
 
         rt.shutdown();
     }

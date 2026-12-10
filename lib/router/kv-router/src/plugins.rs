@@ -76,7 +76,7 @@ mod shared {
     // group.
     pub use dynamo_worker_selection::{
         RequestInfo, WorkerCacheInput, WorkerCandidate, WorkerCandidates, WorkerCapacity,
-        WorkerCopyInput, WorkerInfo, WorkerInputs, WorkerLoadInput,
+        WorkerCopyInput, WorkerDevice, WorkerInfo, WorkerInputs, WorkerLoadInput,
     };
 
     // The session a request belongs to.

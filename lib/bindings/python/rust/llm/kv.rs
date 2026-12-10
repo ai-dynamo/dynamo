@@ -296,6 +296,11 @@ struct KvIndexerCli {
     #[arg(long)]
     engine_owned_mm_identity: bool,
 
+    /// Translate initial workers' SGLang routing-label spans so every block
+    /// gets a Dynamo canonical ID
+    #[arg(long)]
+    mm_request_cache_scope: bool,
+
     /// Initial workers registered via --workers send one remove per block however
     /// many times they stored it (SGLang), so repeated stores are not counted
     #[arg(long)]
@@ -351,6 +356,7 @@ where
             model_name: cli.model_name,
             routing_group: cli.routing_group,
             engine_owned_mm_identity: cli.engine_owned_mm_identity,
+            mm_request_cache_scope: cli.mm_request_cache_scope,
             idempotent_stores: cli.idempotent_stores,
             peers: cli.peers,
             access_log: cli.access_log,
@@ -1537,8 +1543,12 @@ impl KvEventPublisher {
     ///         state. When set, the publisher joins the events of these groups
     ///         into one tagged event per complete checkpoint. When None, events
     ///         of recurrent groups are filtered.
+    ///     mm_request_cache_scope: Translate SGLang routing-label spans so
+    ///         every block of the source gets a Dynamo canonical ID.
+    ///         A ZMQ source rejects this option together with recurrent groups
+    ///         because recurrent checkpoints require native block IDs.
     #[new]
-    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None))]
+    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None, mm_request_cache_scope=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Endpoint,
@@ -1555,6 +1565,7 @@ impl KvEventPublisher {
         engine_owned_mm_identity: bool,
         idempotent_stores: bool,
         recurrent_groups: Option<Vec<u32>>,
+        mm_request_cache_scope: bool,
     ) -> PyResult<Self> {
         let source_config = zmq_endpoint.map(|ep| KvEventSourceConfig::Zmq {
             liveness: None,
@@ -1566,6 +1577,7 @@ impl KvEventPublisher {
             engine_owned_mm_identity,
             idempotent_stores,
             recurrent_groups,
+            mm_request_cache_scope,
             recovery: None,
         });
 
