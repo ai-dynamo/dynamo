@@ -13,6 +13,8 @@ if not HAS_TORCH:
     pytest.skip("torch is required", allow_module_level=True)
 pytest.importorskip("vllm")
 
+from gpu_memory_service.common.locks import GrantedLockType  # noqa: E402
+from gpu_memory_service.integrations.vllm import patches as gms_patches  # noqa: E402
 from gpu_memory_service.integrations.vllm import worker as gms_worker  # noqa: E402
 from gpu_memory_service.v1.integrations.vllm import (  # noqa: E402
     backend as gms_v1_backend,
@@ -89,6 +91,77 @@ def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
         worker._maybe_get_memory_pool_context("kv_cache")
         is backend.capture_kv_cache.return_value
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(gms_v1_worker.Worker, "disable_extensible_kv_cache"),
+    reason="this vLLM has no deferred free-memory check",
+)
+def test_v1_worker_measures_startup_memory_after_taking_the_weights_lock(
+    monkeypatch, caplog
+):
+    import torch
+    from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
+    from vllm.utils import mem_utils
+
+    gib = 2**30
+    total = 268 * gib
+    # A previous engine's committed weights are still on the GPU.
+    gpu = SimpleNamespace(free=61 * gib)
+    monkeypatch.setattr(
+        mem_utils, "device_memory_info", lambda _device: (gpu.free, total)
+    )
+    monkeypatch.setattr(torch.accelerator, "memory_stats", lambda _device: {})
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _device: 0)
+    # The V0 worker module imported above patches MemorySnapshot.measure for
+    # the whole process; as a writer it adds nothing.
+    monkeypatch.setattr(
+        gms_patches,
+        "get_gms_client_memory_manager",
+        lambda _tag: SimpleNamespace(granted_lock_type=GrantedLockType.RW),
+    )
+
+    def take_write_lock(_model_config):
+        # The server clears the previous epoch when it admits this writer.
+        gpu.free = 263 * gib
+        return Mock()
+
+    def vllm_init_device(worker):
+        # vLLM's order: the startup snapshot, then the first pool context.
+        worker.init_snapshot = mem_utils.MemorySnapshot(device="cuda:0")
+        worker._maybe_get_memory_pool_context("runtime")
+
+    monkeypatch.setattr(SleepModeBackendFactory, "create_backend", take_write_lock)
+    monkeypatch.setattr(gms_v1_worker.Worker, "init_device", vllm_init_device)
+    monkeypatch.setattr(gms_v1_worker.Worker, "_maybe_get_memory_pool_context", Mock())
+    worker = gms_v1_worker.GMSV1Worker.__new__(gms_v1_worker.GMSV1Worker)
+    worker._sleep_mode_backend = None
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=True)
+    )
+    worker.cache_config = SimpleNamespace(
+        enable_extensible_kv_cache=True, resolved_gpu_memory_utilization=0.95
+    )
+    worker._external_weight_charges = SimpleNamespace(fallback_bytes=0, current_bytes=0)
+
+    with caplog.at_level("INFO", logger=gms_v1_worker.__name__):
+        worker.init_device()
+    # vLLM runs its free-memory check here, against the startup snapshot.
+    worker.disable_extensible_kv_cache()
+
+    assert worker.init_snapshot.free_memory == 263 * gib
+    assert worker.requested_memory <= worker.init_snapshot.free_memory
+    assert [
+        (record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.name == gms_v1_worker.__name__
+    ] == [
+        (
+            "WARNING",
+            "GMS V1 re-measured vLLM's startup memory after taking the weights "
+            f"lock: free_before={61 * gib} free_after={263 * gib}",
+        )
+    ]
 
 
 def test_v1_backend_accepts_level_1_suspend():
