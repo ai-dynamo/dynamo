@@ -35,6 +35,10 @@ tracing = { workspace = true }
 [dev-dependencies]
 dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-slot-tracker = { workspace = true, features = ["testing"] }
+flate2 = "1"
 libc = { workspace = true }
+temp-env = { version = "0.3.6", features = ["async_closure"] }
+tempfile = { workspace = true }
 tmq = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }

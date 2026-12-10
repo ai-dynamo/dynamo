@@ -7,9 +7,11 @@ import copy
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.protocol import Function as SglangFunction
 from sglang.srt.entrypoints.openai.protocol import Tool as SglangTool
 from sglang.srt.entrypoints.openai.protocol import ToolChoice as SglangToolChoice
@@ -25,10 +27,13 @@ from xgrammar import StructuralTag, StructuralTagItem
 
 from dynamo.common.utils.engine_response import trailing_stop_prefix_len
 from dynamo.common.utils.guided_json import admits_only_empty_object
+from dynamo.common.utils.input_params import resolve_thinking_token_budget
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.sglang._compat import template_always_reasons
 
 from .responses_history import responses_history_recipients, responses_tools_request
 from .sglang_deepseek import DeepSeekRecipeOutputParser
+from .sglang_glm import GlmOutputParser
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -134,6 +139,8 @@ def resolve_request_force_reasoning(
     request: dict[str, Any],
     reasoning_parser_name: str | None,
     template_default: bool,
+    *,
+    template: str | None = None,
 ) -> bool:
     """Resolve the effective force_reasoning flag for a single request.
 
@@ -177,6 +184,13 @@ def resolve_request_force_reasoning(
         if reasoning_effort is None:
             reasoning_effort = kwargs.get("reasoning_effort")
         return reasoning_effort is not None and reasoning_effort != "none"
+
+    if (
+        reasoning_parser_name == "glm45"
+        and isinstance(template, str)
+        and template_always_reasons(template)
+    ):
+        return True
 
     if reasoning_parser_name in _THINKING_BY_DEFAULT:
         flag_key = (
@@ -360,7 +374,11 @@ def create_parsers(
     tool_call_parser: ToolCallParserType | None = None
     if sglang_tools and tool_choice != "none":
         if (tool_choice == "required" or _is_named_tool_choice(tool_choice)) and not (
-            guided_decoding is not None and "structural_tag" in guided_decoding
+            guided_decoding is not None
+            and (
+                "structural_tag" in guided_decoding
+                or guided_decoding.get("ebnf_full_assistant") is True
+            )
         ):
             tool_call_parser = JsonArrayParser()
         elif tool_call_parser_name:
@@ -379,10 +397,30 @@ def create_parsers(
     )
     if reasoning_parser_name and (not guided_decoding_active or force_reasoning):
         reasoning_parser_name = _normalize_sglang_parser_name(reasoning_parser_name)
+        native_request_kwargs = {}
+        if reasoning_parser_name == "glm45":
+            template_kwargs = dict(
+                request.get("chat_template_kwargs")
+                or request.get("chat_template_args")
+                or {}
+            )
+            # The XPU SGLang 0.5.11 detector lacks this parser option.
+            if template_kwargs.get("force_nonempty_content") is True and not (
+                _callable_accepts_kwarg(
+                    ReasoningParser.DetectorMap["glm45"], "force_nonempty_content"
+                )
+            ):
+                template_kwargs.pop("force_nonempty_content")
+            native_request_kwargs["request"] = ChatCompletionRequest(
+                model="",
+                messages=[],
+                chat_template_kwargs=template_kwargs,
+            )
         reasoning_parser = ReasoningParser(
             model_type=reasoning_parser_name,
             stream_reasoning=True,
             force_reasoning=force_reasoning,
+            **native_request_kwargs,
             **_parser_tokenizer_kwargs(ReasoningParser, tokenizer),
         )
 
@@ -419,7 +457,10 @@ def _guided_output_requires_reasoning(
     guided_decoding: dict[str, Any] | None = None,
 ) -> bool:
     """Return whether SGLang should reason before guided output."""
-    if not force_reasoning:
+    if (
+        not force_reasoning
+        or (guided_decoding or {}).get("ebnf_full_assistant") is True
+    ):
         return False
 
     tool_choice = request.get("tool_choice", "auto")
@@ -557,6 +598,8 @@ def build_tool_call_guided_decoding(
     structural_tag_mode: str = "off",
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
+    full_assistant_ebnf_supported: bool = False,
+    reasoning_open: bool = False,
 ) -> dict[str, Any] | None:
     """Build native-SGLang-like tool call constraints for guided decoding."""
     if not sglang_tools:
@@ -607,6 +650,39 @@ def build_tool_call_guided_decoding(
         ),
     )
 
+    allow_full_assistant_ebnf = (
+        full_assistant_ebnf_supported
+        and _normalize_sglang_parser_name(tool_call_parser_name) == "glm47"
+        and resolve_thinking_token_budget(request) is None
+    )
+    if allow_full_assistant_ebnf:
+        native_tools = (
+            convert_tools(raw_tools, structural_tag_schema=structural_tag_schema)
+            if attempt_structural_tag
+            else sglang_tools
+        )
+        parser = FunctionCallParser(
+            tools=native_tools,
+            tool_call_parser="glm47",
+            **_parser_tokenizer_kwargs(FunctionCallParser, tokenizer),
+        )
+        native_constraint = _call_structure_constraint(
+            parser.get_structure_constraint,
+            sglang_tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            thinking_mode=reasoning_open,
+        )
+        if (
+            isinstance(native_constraint, tuple)
+            and len(native_constraint) == 2
+            and native_constraint[0] == "full_assistant_ebnf"
+            and isinstance(native_constraint[1], str)
+            and native_constraint[1].strip()
+        ):
+            return _serialize_tool_constraint(
+                native_constraint, allow_full_assistant_ebnf=True
+            )
+
     if attempt_structural_tag and tool_call_parser_name:
         guidance_tools = convert_tools(
             raw_tools,
@@ -654,7 +730,8 @@ def build_tool_call_guided_decoding(
             constraint = None
 
     guided_decoding = _serialize_tool_constraint(
-        constraint, stop_after_first=parallel_tool_calls is False
+        constraint,
+        stop_after_first=parallel_tool_calls is False,
     )
     if guided_decoding is not None:
         return guided_decoding
@@ -680,13 +757,23 @@ def build_tool_call_guided_decoding(
 
 
 def _serialize_tool_constraint(
-    constraint: Any, *, stop_after_first: bool = False
+    constraint: Any,
+    *,
+    stop_after_first: bool = False,
+    allow_full_assistant_ebnf: bool = False,
 ) -> dict[str, Any] | None:
     """Serialize tool guidance for RPC, preserving schemas and single-call limits."""
     if not (isinstance(constraint, tuple) and len(constraint) == 2):
         return None
     if constraint[0] == "json_schema":
         return {"json": constraint[1]}
+    if constraint[0] == "full_assistant_ebnf":
+        if not allow_full_assistant_ebnf:
+            return None
+        return {
+            "grammar": constraint[1],
+            "ebnf_full_assistant": True,
+        }
     if constraint[0] != "structural_tag":
         return None
 
@@ -773,6 +860,7 @@ def preprocess_chat_request(
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
     prompt_renderer: PromptRenderer | None = None,
+    full_assistant_ebnf_supported: bool = False,
 ) -> SglangPreprocessResult:
     """Preprocess a chat request using SGLang tokenizer and parser APIs.
 
@@ -842,6 +930,7 @@ def preprocess_chat_request(
         request,
         reasoning_parser_name,
         template_force_reasoning,
+        template=getattr(tokenizer, "chat_template", None),
     )
 
     # Convert tools to SGLang format (done once, shared with parser creation)
@@ -892,7 +981,14 @@ def preprocess_chat_request(
 
     # A known GLM prompt state overrides the thinking flags, as in the Rust
     # preprocessor; the request's template kwargs stay as rendered.
-    if _normalize_sglang_parser_name(reasoning_parser_name) == "glm45":
+    glm_reasoning_parser = (
+        _normalize_sglang_parser_name(reasoning_parser_name) == "glm45"
+    )
+    glm_open = None
+    if glm_reasoning_parser or (
+        full_assistant_ebnf_supported
+        and _normalize_sglang_parser_name(tool_call_parser_name) == "glm47"
+    ):
         template_kwargs = (
             request.get("chat_template_kwargs")
             or request.get("chat_template_args")
@@ -909,7 +1005,7 @@ def preprocess_chat_request(
                 template_kwargs.get("continue_final_message", False)
             ),
         )
-        if glm_open is not None:
+        if glm_reasoning_parser and glm_open is not None:
             force_reasoning = glm_open
 
     response_format_guided_decoding = build_response_format_guided_decoding(request)
@@ -921,6 +1017,8 @@ def preprocess_chat_request(
         structural_tag_scope=structural_tag_scope,
         structural_tag_schema=structural_tag_schema,
         tokenizer=tokenizer,
+        full_assistant_ebnf_supported=full_assistant_ebnf_supported,
+        reasoning_open=force_reasoning if glm_open is None else glm_open,
     )
     # This path also never reads the legacy guided_json / guided_regex /
     # guided_grammar / guided_choice fields at all, so those are dropped silently
@@ -1116,6 +1214,7 @@ class SglangStreamingPostProcessor:
         sglang_tools: list[SglangTool] | None = None,
         tool_call_parser_name: str | None = None,
         named_zero_arg_tool: str | None = None,
+        named_tool: str | None = None,
         eos_token_ids: list[int] | None = None,
         prompt_token_ids: list[int] | None = None,
         stop_strings: set[str] | None = None,
@@ -1123,6 +1222,7 @@ class SglangStreamingPostProcessor:
         skip_special_tokens: bool | None = None,
         guided_json_is_content: bool = False,
         recipe_parser: DeepSeekRecipeOutputParser | None = None,
+        native_glm_stream: bool | None = None,
         separate_reasoning: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
@@ -1137,6 +1237,7 @@ class SglangStreamingPostProcessor:
             tool_call_parser_name
         )
         self._named_zero_arg_tool = named_zero_arg_tool
+        self._named_tool = named_tool or named_zero_arg_tool
         self._fast_plain_text = tool_call_parser is None and reasoning_parser is None
         # Preserve special tokens when a parser is active so tool-call and
         # reasoning delimiters remain visible during incremental decoding.
@@ -1241,6 +1342,18 @@ class SglangStreamingPostProcessor:
         # finish, so holding the body changes nothing the client sees.
         self._call_pieces: list[tuple[str, list[str]]] = []
         self._released_whole_call = False
+        self._glm_output = (
+            GlmOutputParser(
+                reasoning_parser=reasoning_parser,
+                tool_parser=tool_call_parser,
+                tools=self._sglang_tools,
+                stream=native_glm_stream,
+            )
+            if recipe_parser is None
+            and native_glm_stream is not None
+            and not isinstance(tool_call_parser, JsonArrayParser)
+            else None
+        )
 
     def _strip_matched_stop_token_ids(
         self, token_ids: list[int], stop_reason: Any
@@ -1501,6 +1614,15 @@ class SglangStreamingPostProcessor:
     def has_pending_stop_text(self) -> bool:
         return bool(self._pending_stop_text)
 
+    @property
+    def undecoded_token_count(self) -> int:
+        """Count the latest generated IDs whose text is not decoded yet.
+
+        A stop string found in that text can still drop them, so they are not
+        final. Zero for a request without stop strings.
+        """
+        return len(self._pending_decode_ids) if self._stop_strings else 0
+
     def _matched_stop_string(self, stop_reason: Any) -> str | None:
         if isinstance(stop_reason, str):
             return stop_reason if stop_reason in self._stop_strings else None
@@ -1656,14 +1778,17 @@ class SglangStreamingPostProcessor:
         reasoning_text, normal_text = self.reasoning_parser.parse_stream_chunk(buffered)
         return reasoning_text or None, normal_text or ""
 
-    def process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
+    def process_output(
+        self, engine_response: dict[str, Any]
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Process a single engine response chunk into an OpenAI SSE choice dict.
 
         Args:
             engine_response: Dict with ``token_ids`` and optional ``finish_reason``.
 
         Returns:
-            OpenAI choice dict or ``None`` if nothing to emit yet.
+            OpenAI choice dict, ordered choices when a detector drains buffered
+            events, or ``None`` if nothing is ready.
         """
         if self._locally_finished:
             return None
@@ -1733,6 +1858,7 @@ class SglangStreamingPostProcessor:
         ):
             scored_count = len(log_probs)
         merged: dict[str, Any] | None = None
+        glm_parts: list[tuple[str, list[tuple[int | None, str]]]] = []
         offset = 0
         for index, (ids, marker) in enumerate(segments):
             last = index == len(segments) - 1
@@ -1757,7 +1883,11 @@ class SglangStreamingPostProcessor:
                 generated_ids=segment_generated,
                 trailing_ids=token_ids[offset:],
                 hidden_count=len(hidden_ids),
+                glm_parts=glm_parts if self._glm_output is not None else None,
             )
+            if self._glm_output is not None and (last or self._locally_finished):
+                return choice
+            assert not isinstance(choice, list)
             merged = self._merge_choices(merged, choice)
             if self._locally_finished:
                 break
@@ -1831,6 +1961,17 @@ class SglangStreamingPostProcessor:
             return "", ""
         return "", normal_text
 
+    def _gate_glm_tool_text(
+        self, text: str, positions: list[tuple[int, str]], finish_reason: str | None
+    ) -> list[tuple[str, str]]:
+        pieces = self._split_at_markers(text, positions)
+        return [
+            self._gate_tool_parser_text(
+                piece, markers, finish_reason if index == len(pieces) - 1 else None
+            )
+            for index, (piece, markers) in enumerate(pieces)
+        ]
+
     def _parse_tool_call_chunk(self, text: str) -> tuple[str, list[ToolCallItem]]:
         """Stream-parse *text*; with the delimiter gate, *text* is a whole call.
 
@@ -1895,7 +2036,8 @@ class SglangStreamingPostProcessor:
         generated_ids: list[int],
         trailing_ids: list[int],
         hidden_count: int,
-    ) -> dict[str, Any] | None:
+        glm_parts: list[tuple[str, list[tuple[int | None, str]]]] | None = None,
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Run one run of token ids through the stateful text pipeline.
 
         *marker* is the delimiter whose single token id this segment is, or
@@ -1979,6 +2121,59 @@ class SglangStreamingPostProcessor:
                 stop_reason = self._local_stop_reason
             return self._process_recipe_output(recipe_ids, finish_reason, stop_reason)
 
+        if self._glm_output is not None:
+            if glm_parts is not None:
+                # Keep the original chunk boundary for native reasoning while
+                # retaining the delimiter positions from token-level decoding.
+                glm_parts.append((delta_text, positions))
+                if trailing_ids and not self._locally_finished:
+                    return None
+                positions = []
+                offset = 0
+                for text, marker_positions in glm_parts:
+                    positions.extend(
+                        (offset + index, delimiter)
+                        for index, delimiter in marker_positions
+                        if index is not None
+                    )
+                    offset += len(text)
+                delta_text = "".join(text for text, _ in glm_parts)
+            glm_deltas = self._glm_output.parse(
+                delta_text,
+                finish_reason,
+                positions=positions,
+                gate=self._gate_glm_tool_text if self._marker_by_id else None,
+            )
+            effective_finish = finish_reason
+            if finish_reason == "stop" and self._glm_output.has_calls:
+                effective_finish = "tool_calls"
+            if not glm_deltas and not effective_finish:
+                return None
+            glm_deltas = glm_deltas or [{}]
+            choices = []
+            for index, glm_delta in enumerate(glm_deltas):
+                if not self._separate_reasoning:
+                    reasoning = glm_delta.pop("reasoning_content", None)
+                    if reasoning:
+                        glm_delta["content"] = reasoning + (
+                            glm_delta.get("content") or ""
+                        )
+                for call in glm_delta.get("tool_calls", []):
+                    function = call["function"]
+                    if function.get("name"):
+                        call["id"] = self._tool_call_id(function["name"], call["index"])
+                        call["type"] = "function"
+                last = index == len(glm_deltas) - 1
+                choices.append(
+                    {
+                        "index": 0,
+                        "delta": self._with_initial_role(glm_delta),
+                        "finish_reason": effective_finish if last else None,
+                        "logprobs": self._take_pending_logprobs() if last else None,
+                    }
+                )
+            return choices[0] if len(choices) == 1 else choices
+
         # Text released from the stop-string buffer can hold a delimiter
         # together with text that came before or after it; route each part
         # by the gate state at its own delimiter boundary.
@@ -1992,7 +2187,7 @@ class SglangStreamingPostProcessor:
 
     @staticmethod
     def _split_at_markers(
-        text: str, positions: list[tuple[int | None, str]]
+        text: str, positions: Sequence[tuple[int | None, str]]
     ) -> list[tuple[str, list[str]]]:
         """Cut *text* so each delimiter is its own piece.
 
@@ -2072,8 +2267,9 @@ class SglangStreamingPostProcessor:
             else:
                 parsed_text, tool_calls = self._parse_tool_call_chunk(parser_text)
             content_text = parsed_text
-            if self._named_zero_arg_tool is not None:
-                # The exact regex emits the argument object, not user-visible text.
+            if self._is_json_array_parser:
+                # Forced calls may use native markup when JSON guidance is not
+                # enforced. Hold it for finish-time recovery, not answer text.
                 content_text = ""
 
             for tc in tool_calls:
@@ -2121,9 +2317,14 @@ class SglangStreamingPostProcessor:
             # When guided decoding is not enforced the streaming parser
             # can misidentify words in the prompt (e.g. a person's name)
             # as function names.
+            full_text = "".join(self._tool_text_parts)
+            # JSON-looking or model-native tool output stays hidden if recovery fails.
+            tool_markup = bool(
+                re.match(r'\s*(?:\[\s*(?:\{|]|$)|\{\s*(?:"|}|$))', full_text)
+            )
             known_names = (
-                {self._named_zero_arg_tool}
-                if self._named_zero_arg_tool is not None
+                {self._named_tool}
+                if self._named_tool is not None
                 else (
                     {t.function.name for t in self._sglang_tools}
                     if self._sglang_tools
@@ -2152,20 +2353,25 @@ class SglangStreamingPostProcessor:
                 idx not in self._tool_call_args for idx in self._tool_call_names
             )
             should_reparse = False
-            full_text = ""
+            # A complete early call does not prove streaming saw the whole array.
             # A call released whole by the delimiter gate reaches the
             # streaming parser in one chunk, and that parser reports one
             # event per chunk, so the full text is authoritative.
-            if missing_names or missing_args or self._released_whole_call:
-                full_text = "".join(self._tool_text_parts)
+            if (
+                self._is_json_array_parser
+                or missing_names
+                or missing_args
+                or self._released_whole_call
+            ):
                 # Skip the re-parse when the accumulated text has no
                 # tool-call markers.  Avoids wasted `parse_non_stream`
                 # work on plain-text responses (common when tools are
                 # offered but the model replies without calling any) and
                 # guards against detectors that raise on arbitrary input.
-                should_reparse = bool(
-                    full_text
-                ) and self.tool_call_parser.has_tool_call(full_text)
+                should_reparse = bool(full_text) and (
+                    self._is_json_array_parser
+                    or self.tool_call_parser.has_tool_call(full_text)
+                )
 
             if should_reparse:
                 if self._is_json_array_parser:
@@ -2191,6 +2397,12 @@ class SglangStreamingPostProcessor:
                         not final_calls
                         and self._tool_call_parser_name
                         and self._sglang_tools
+                        # Both Hunyuan dialects start with this prefix. Avoid
+                        # scanning the tokenizer vocabulary for ordinary text.
+                        and (
+                            self._tool_call_parser_name != "hunyuan"
+                            or "<tool_calls" in full_text
+                        )
                     ):
                         try:
                             fcp = FunctionCallParser(
@@ -2200,7 +2412,10 @@ class SglangStreamingPostProcessor:
                                     FunctionCallParser, self.tokenizer
                                 ),
                             )
-                            _, final_calls = fcp.parse_non_stream(full_text)
+                            native_tool_markup = fcp.has_tool_call(full_text)
+                            tool_markup = tool_markup or native_tool_markup
+                            if native_tool_markup:
+                                _, final_calls = fcp.parse_non_stream(full_text)
                         except (
                             ValueError,
                             KeyError,
@@ -2259,21 +2474,24 @@ class SglangStreamingPostProcessor:
                     dropped_names,
                 )
 
-            if self._named_zero_arg_tool is not None and not self._tool_call_names:
-                # A backend that cannot enforce the regex may return ordinary text.
-                # It was held back to avoid leaking the exact `{}` argument payload,
-                # so restore it when no zero-argument tool call was recovered.
-                fallback_content = "".join(self._tool_text_parts)
-                if fallback_content.strip() != "{}":
-                    delta["content"] = (delta.get("content") or "") + fallback_content
+            if self._is_json_array_parser and not self._tool_call_names:
+                # Preserve the zero-argument fallback; other forced choices restore
+                # only ordinary text, never unrecovered tool markup.
+                restore_text = (
+                    full_text.strip() != "{}"
+                    if self._named_zero_arg_tool is not None
+                    else not tool_markup
+                )
+                if restore_text:
+                    delta["content"] = (delta.get("content") or "") + full_text
                     has_content = True
 
         if finish_reason and self._tool_call_names:
             tool_calls_out: list[dict[str, Any]] = []
-            for idx in sorted(self._tool_call_names):
+            for output_index, idx in enumerate(sorted(self._tool_call_names)):
                 tool_calls_out.append(
                     {
-                        "index": idx,
+                        "index": output_index,
                         "id": self._tool_call_ids[idx],
                         "type": "function",
                         "function": {

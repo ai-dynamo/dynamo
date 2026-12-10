@@ -91,7 +91,7 @@ use dynamo_frontend_protocols::openai::{
     rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
     responses::{
         NvCreateResponse, NvResponse, ResponseParams, ResponsesConversionError,
-        chat_completion_to_response,
+        chat_completion_to_response, request_compat::ResponseToolIndices,
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
@@ -659,11 +659,15 @@ impl ErrorMessage {
     /// registered model with no servable worker set (whichever role is missing).
     /// It returns the identical canonical 503 body so both code paths speak with
     /// one voice to the client.
+    ///
+    /// `ModelNameRequired` is the client's to fix by naming a model, so it is a
+    /// 400 that says so, not a 404.
     pub fn from_model_error(e: &dynamo_discovery::ModelManagerError) -> ErrorResponse {
         match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
+            dynamo_discovery::ModelManagerError::ModelNameRequired => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }
@@ -3378,10 +3382,9 @@ pub(super) async fn read_json_request_body(
     axum::body::to_bytes(body, get_body_limit())
         .await
         .map_err(|error| {
-            // `to_bytes` wraps an oversized-body failure in its error source
-            // rather than returning `LengthLimitError` directly.
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<LengthLimitError>())
+            // Decompression can add another wrapper to the body-limit error.
+            if std::iter::successors(std::error::Error::source(&error), |cause| cause.source())
+                .any(|cause| cause.is::<LengthLimitError>())
             {
                 payload_too_large_error()
             } else {
@@ -3684,6 +3687,13 @@ fn is_annotation_frame<T>(e: &Annotated<T>) -> bool {
 /// (currently just `request_id`) fits well under this cap.
 const MAX_LEADING_ANNOTATIONS: usize = 16;
 
+/// Cap on how many leading chat chunks without output
+/// `check_chat_stream_for_backend_error_info` looks past before the response is
+/// committed. A stream can generate tokens for a long time before its first
+/// output (a buffered tool call), and those chunks carry its token accounting
+/// and its activity, so they are neither dropped nor held for long.
+const MAX_LEADING_CHUNKS_WITHOUT_OUTPUT: usize = 16;
+
 /// Inspect the first non-annotation event in the stream for a backend error.
 ///
 /// `BackendErrorCheck::UntilFirstEvent` awaits stream events indefinitely: the
@@ -3706,6 +3716,51 @@ pub(super) async fn check_for_backend_error_info<T>(
 where
     T: serde::Serialize + Send + 'static,
 {
+    check_for_backend_error_before_output(stream, check, |_| true).await
+}
+
+/// [`check_for_backend_error_info`] for a stream of chat chunks, where a chunk
+/// without output does not commit the response either.
+///
+/// A response can open with chunks that carry no output: a role alone, or the
+/// tokens a parser is still withholding. An error right after them is still
+/// the first thing the client would see, so it keeps its HTTP status. Those
+/// chunks are replayed in order like the leading annotations. At most
+/// `MAX_LEADING_CHUNKS_WITHOUT_OUTPUT` of them are looked past; the next one
+/// commits the response.
+///
+/// Only `BackendErrorCheck::Bounded` looks past them, inside its window.
+/// `BackendErrorCheck::UntilFirstEvent` has no deadline, so it commits at the
+/// first chunk: a backend that stalls after it is then the body monitor's to
+/// time out, and the client gets its keep-alives.
+pub(super) async fn check_chat_stream_for_backend_error_info(
+    stream: impl futures::Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>>
+    + Send
+    + 'static,
+    check: BackendErrorCheck,
+) -> Result<BackendResponseStream<NvCreateChatCompletionStreamResponse>, BackendErrorInfo> {
+    check_for_backend_error_before_output(stream, check, chat_chunk_has_output).await
+}
+
+/// True when a streaming chunk has output for the client: generated content or
+/// a finished choice. A role alone is not output.
+fn chat_chunk_has_output(resp: &NvCreateChatCompletionStreamResponse) -> bool {
+    carries_generated_token(resp)
+        || resp
+            .inner
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.is_some())
+}
+
+async fn check_for_backend_error_before_output<T>(
+    stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
+    check: BackendErrorCheck,
+    has_output: fn(&T) -> bool,
+) -> Result<BackendResponseStream<T>, BackendErrorInfo>
+where
+    T: serde::Serialize + Send + 'static,
+{
     use futures::stream::StreamExt;
 
     let mut stream = Box::pin(stream);
@@ -3717,7 +3772,9 @@ where
         BackendErrorCheck::UntilFirstEvent => None,
     };
     let mut buffered: Vec<Annotated<T>> = Vec::new();
+    let mut annotations = 0usize;
     let mut dropped_annotations = 0usize;
+    let mut chunks_without_output = 0usize;
 
     let result: Result<BackendResponseStream<T>, _> = loop {
         let next = match deadline {
@@ -3737,7 +3794,9 @@ where
         };
 
         if is_annotation_frame(&event) {
-            if buffered.len() < MAX_LEADING_ANNOTATIONS {
+            // Counted on their own: the buffer also holds chunks without output.
+            if annotations < MAX_LEADING_ANNOTATIONS {
+                annotations += 1;
                 buffered.push(event);
             } else {
                 dropped_annotations = dropped_annotations.saturating_add(1);
@@ -3749,9 +3808,16 @@ where
             break Err(backend_error);
         }
 
-        // First non-annotation, non-error event — hand back for downstream
-        // consumption with original ordering preserved.
+        let without_output =
+            deadline.is_some() && event.data.as_ref().is_some_and(|data| !has_output(data));
         buffered.push(event);
+        if without_output && chunks_without_output < MAX_LEADING_CHUNKS_WITHOUT_OUTPUT {
+            chunks_without_output += 1;
+            continue;
+        }
+
+        // First event that commits the response — hand back for downstream
+        // consumption with original ordering preserved.
         break Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
     };
     if dropped_annotations > 0 {
@@ -4880,13 +4946,15 @@ async fn chat_completions(
         } else {
             state.streaming_backend_error_check()
         };
-        let stream =
-            until_client_disconnects(check_for_backend_error_info(stream, error_check), &ctx)
-                .await
-                .inspect_err(|err_response| {
-                    log_pre_commit_error(&request_id, err_response);
-                    inflight_guard.mark_error(extract_error_type_from_response(err_response));
-                })?;
+        let stream = until_client_disconnects(
+            check_chat_stream_for_backend_error_info(stream, error_check),
+            &ctx,
+        )
+        .await
+        .inspect_err(|err_response| {
+            log_pre_commit_error(&request_id, err_response);
+            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+        })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
         let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
@@ -5153,14 +5221,14 @@ pub fn validate_chat_completion_unsupported_fields(
     let inner = &request.inner;
 
     if inner.function_call.is_some() {
-        return Err(ErrorMessage::not_implemented_error(
+        return Err(ErrorMessage::unsupported_content_error(
             VALIDATION_PREFIX.to_string()
                 + "`function_call` is deprecated. Please migrate to use `tool_choice` instead.",
         ));
     }
 
     if inner.functions.is_some() {
-        return Err(ErrorMessage::not_implemented_error(
+        return Err(ErrorMessage::unsupported_content_error(
             VALIDATION_PREFIX.to_string()
                 + "`functions` is deprecated. Please migrate to use `tools` instead.",
         ));
@@ -5329,7 +5397,7 @@ async fn handler_responses_input_tokens(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let body = normalize_responses_input("responses input_tokens", &body)?;
+    let (body, _) = normalize_responses_input("responses input_tokens", &body)?;
     let request: CountInputTokensRequest =
         serde_json::from_value(body).map_err(json_deserialize_error)?;
     let tokens = dynamo_frontend_protocols::openai::responses::estimate_input_tokens(request)
@@ -5360,11 +5428,14 @@ fn responses_context_from_headers(
 fn normalize_responses_input(
     endpoint: &'static str,
     body: &[u8],
-) -> Result<serde_json::Value, ErrorResponse> {
+) -> Result<(serde_json::Value, Option<ResponseToolIndices>), ErrorResponse> {
     let UniqueJsonValue(mut body_value) = parse_json_request(endpoint, body)?;
-    dynamo_frontend_protocols::openai::responses::request_compat::normalize_input(&mut body_value)
+    let tool_indices =
+        dynamo_frontend_protocols::openai::responses::request_compat::normalize_input_with_tool_indices(
+            &mut body_value,
+        )
         .map_err(|error| responses_conversion_error_response(error.into()))?;
-    Ok(body_value)
+    Ok((body_value, tool_indices))
 }
 
 /// OpenAI Responses Request Handler
@@ -5376,7 +5447,7 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let body_value = normalize_responses_input("responses", &body)?;
+    let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
@@ -5452,15 +5523,16 @@ async fn handler_responses(
     )
     .await;
 
-    let response =
-        tokio::spawn(responses(state, template, request, stream_handle).in_current_span())
-            .await
-            .map_err(|e| {
-                ErrorMessage::internal_server_error_with_details(
-                    "Failed to await responses task",
-                    format!("{e:?}"),
-                )
-            })?;
+    let response = tokio::spawn(
+        responses(state, template, request, stream_handle, tool_indices).in_current_span(),
+    )
+    .await
+    .map_err(|e| {
+        ErrorMessage::internal_server_error_with_details(
+            "Failed to await responses task",
+            format!("{e:?}"),
+        )
+    })?;
 
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.
@@ -5477,6 +5549,7 @@ async fn responses(
     template: Option<RequestTemplate>,
     mut request: Context<NvCreateResponse>,
     stream_handle: ConnectionHandle,
+    tool_indices: Option<ResponseToolIndices>,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -5635,6 +5708,9 @@ async fn responses(
     // that the stream converter needs for faithful response reconstruction.
     let responses_ctx = unified_request.responses_context().cloned();
     let mut chat_request = unified_request.into_inner();
+    if let Some(indices) = tool_indices {
+        chat_request.restore_responses_tool_locations(&indices);
+    }
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -5765,7 +5841,10 @@ async fn responses(
         // chat_completions above. The long backend-inactivity safety net
         // lives in `monitor_for_disconnects`.
         let engine_stream = until_client_disconnects(
-            check_for_backend_error_info(engine_stream, state.streaming_backend_error_check()),
+            check_chat_stream_for_backend_error_info(
+                engine_stream,
+                state.streaming_backend_error_check(),
+            ),
             &ctx,
         )
         .await
@@ -12587,6 +12666,123 @@ mod tests {
         assert!(stream.next().await.unwrap().error.is_some());
     }
 
+    fn chat_chunk(choice: serde_json::Value) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut choice = choice;
+        choice["index"] = 0.into();
+        Annotated::from_data(
+            serde_json::from_value(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "test-model",
+                "choices": [choice],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// The events the chat pre-commit check hands back, or `None` when it returned the error.
+    async fn chat_precommit(
+        events: Vec<Annotated<NvCreateChatCompletionStreamResponse>>,
+    ) -> Option<Vec<Annotated<NvCreateChatCompletionStreamResponse>>> {
+        use futures::StreamExt;
+
+        // The window never expires here: every stream below ends or fails first.
+        let check = BackendErrorCheck::Bounded(std::time::Duration::from_secs(60));
+        match check_chat_stream_for_backend_error_info(futures::stream::iter(events), check).await {
+            Ok(stream) => Some(stream.collect().await),
+            Err(_) => None,
+        }
+    }
+
+    /// A chat response can open with a role alone and with tokens a parser withholds. An
+    /// error right after those chunks keeps its HTTP status.
+    #[tokio::test]
+    async fn chat_precommit_looks_past_chunks_without_output() {
+        use futures::StreamExt;
+
+        let role_only = || chat_chunk(serde_json::json!({"delta": {"role": "assistant"}}));
+        let withheld = || chat_chunk(serde_json::json!({"delta": {}}));
+        let error = || Annotated::from_error("backend failure");
+
+        assert!(
+            chat_precommit(vec![role_only(), withheld(), error()])
+                .await
+                .is_none()
+        );
+
+        // Without a deadline the first chunk commits the response, so a backend that
+        // stalls after it does not leave the client without a response.
+        let stream = futures::stream::iter(vec![role_only(), error()]);
+        let Ok(stream) =
+            check_chat_stream_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent)
+                .await
+        else {
+            panic!("the first chunk commits a check with no deadline");
+        };
+        assert_eq!(stream.count().await, 2);
+
+        // Other streams commit at their first event, as before.
+        let window = BackendErrorCheck::Bounded(std::time::Duration::from_secs(60));
+        let stream = futures::stream::iter(vec![role_only(), error()]);
+        let Ok(stream) = check_for_backend_error_info(stream, window).await else {
+            panic!("the first event commits the response");
+        };
+        assert_eq!(stream.count().await, 2);
+    }
+
+    /// Output commits the response at once, and so does one chunk more than the cap, so the
+    /// check never holds a long run of chunks.
+    #[tokio::test]
+    async fn chat_precommit_commits_at_output_and_at_the_cap() {
+        let withheld = || chat_chunk(serde_json::json!({"delta": {}}));
+        let error = || Annotated::from_error("backend failure");
+
+        for output in [
+            serde_json::json!({"delta": {"content": "hi"}}),
+            serde_json::json!({"delta": {}, "finish_reason": "stop"}),
+        ] {
+            let events = chat_precommit(vec![withheld(), chat_chunk(output), error()])
+                .await
+                .expect("output commits the response");
+            assert_eq!(events.len(), 3);
+            assert!(events[2].error.is_some());
+        }
+
+        let mut at_cap: Vec<_> = (0..MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        at_cap.push(error());
+        assert!(chat_precommit(at_cap).await.is_none());
+
+        let mut past_cap: Vec<_> = (0..=MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        past_cap.push(error());
+        let events = chat_precommit(past_cap)
+            .await
+            .expect("a chunk past the cap commits the response");
+        assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
+        assert!(events[..events.len() - 1].iter().all(|e| e.data.is_some()));
+        assert!(events.last().unwrap().error.is_some());
+
+        // The chunks looked past do not use up the room kept for annotations.
+        let annotation = Annotated {
+            data: None,
+            id: None,
+            event: Some(ANNOTATION_REQUEST_ID.to_string()),
+            comment: None,
+            error: None,
+        };
+        let mut events: Vec<_> = (0..MAX_LEADING_CHUNKS_WITHOUT_OUTPUT)
+            .map(|_| withheld())
+            .collect();
+        events.push(annotation);
+        events.push(chat_chunk(serde_json::json!({"delta": {"content": "hi"}})));
+        let events = chat_precommit(events).await.expect("output commits");
+        assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
+    }
+
     #[tokio::test]
     async fn test_check_for_backend_error_with_normal_event() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
@@ -12976,6 +13172,18 @@ mod tests {
         assert_eq!(
             ErrorMessage::from_model_error(&unavailable).0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        assert_eq!(
+            ErrorMessage::from_model_error(&ModelManagerError::NoModelRegistered).0,
+            StatusCode::NOT_FOUND
+        );
+        let name_required = ErrorMessage::from_model_error(&ModelManagerError::ModelNameRequired);
+        assert_eq!(name_required.0, StatusCode::BAD_REQUEST);
+        assert!(
+            name_required.1.message.contains("Model name required"),
+            "{}",
+            name_required.1.message
         );
     }
 
