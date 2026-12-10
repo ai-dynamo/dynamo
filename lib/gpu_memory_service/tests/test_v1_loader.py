@@ -394,6 +394,38 @@ def test_mx_source_yields_to_a_waiting_writer_and_serves_the_next_epoch(
 @pytest.mark.vllm
 @_needs_mx_and_torch
 @pytest.mark.timeout(10)
+def test_mx_source_withdraws_its_record_when_a_yield_cleanup_fails(
+    monkeypatch, tmp_path
+):
+    import threading
+
+    events = []
+    socket_path = tmp_path / "gms.sock"
+    socket_path.touch()
+    _fake_mx_source(monkeypatch, events, [[(1, 2, 0), (1, 1, 1)]])
+    monkeypatch.setattr(mx_source, "_LEASE_POLL_SECONDS", 0)
+
+    def fail_to_unmap(*_args):
+        events.append("unmap")
+        raise RuntimeError("unmap failed")
+
+    monkeypatch.setattr(mx_source, "_release_mapping", fail_to_unmap)
+
+    with pytest.raises(RuntimeError, match="unmap failed"):
+        mx_source.serve(str(socket_path), 0, 0, {}, threading.Event())
+
+    assert events == [
+        "publish",
+        "shutdown agent",
+        "unmap",
+        "close session",
+        "unpublish",
+    ]
+
+
+@pytest.mark.vllm
+@_needs_mx_and_torch
+@pytest.mark.timeout(10)
 def test_mx_source_serves_a_restarted_server_that_reuses_an_epoch(
     monkeypatch, tmp_path
 ):

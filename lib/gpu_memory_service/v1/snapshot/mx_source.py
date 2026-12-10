@@ -100,7 +100,24 @@ def _serve_epoch(
     vmm = get_vmm()
     granularity = int(vmm.get_allocation_granularity(device))
     yielded = False
+
+    def withdraw_after_yield() -> None:
+        if not yielded:
+            return
+        logger.info(
+            "Released rank %d on device %d to a waiting writer in %.3fs",
+            rank,
+            device,
+            monotonic() - yield_started,
+        )
+        unpublish_metadata(ctx)
+
     with _Cleanup() as resources:
+        # Registered first, so it runs last and whatever the other steps do. A
+        # waiting writer gets the lease first: its wait is bounded, and
+        # withdrawing the record can take a call to another process. A peer
+        # that still picks the record fails its read and takes another source.
+        resources.callback(withdraw_after_yield)
         resources.callback(session.close)
         _verify_session_device(session, device)
         epoch = (session.identity, session.lease_state().epoch)
@@ -150,19 +167,7 @@ def _serve_epoch(
                 # Stop advertising the source before its agent and mappings
                 # go away.
                 unpublish_metadata(ctx)
-    if not yielded:
-        return None
-    # A waiting writer gets the lease first: its wait is bounded, and
-    # withdrawing the record needs the ModelExpress server. A peer that still
-    # picks the record fails its read and takes another source.
-    logger.info(
-        "Released rank %d on device %d to a waiting writer in %.3fs",
-        rank,
-        device,
-        monotonic() - yield_started,
-    )
-    unpublish_metadata(ctx)
-    return epoch
+    return epoch if yielded else None
 
 
 def serve(
