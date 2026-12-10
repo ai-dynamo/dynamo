@@ -63,7 +63,7 @@ python -m dynamo.frontend \
   --router-policy-config policy.yaml
 ```
 
-A request waits while every eligible worker's active prefill tokens exceed `prefill_busy_threshold_frac` times its `max_num_batched_tokens`. Lower the fraction to queue sooner. Keep `queue_policy` set to `fcfs` or `wspt`: the default, `edf`, ignores `priority` and `strict_priority` when it orders the queue. See [Policy-Class Queues](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#policy-class-queues) for the full schema, including `wspt` ordering and per-worker queue limits.
+A request waits while, on every eligible worker, the active prefill tokens plus the request's own prompt tokens not cached there exceed `prefill_busy_threshold_frac` times the worker's `max_num_batched_tokens`. A worker with no active prefill tokens always has room, so an idle worker still takes a prompt larger than the threshold. Lower the fraction to queue sooner. Keep `queue_policy` set to `fcfs` or `wspt`: the default, `edf`, ignores `priority` and `strict_priority` when it orders the queue. See [Policy-Class Queues](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#policy-class-queues) for the full schema, including `wspt` ordering and per-worker queue limits.
 
 <Note>
 The older `--router-queue-threshold` and `--router-queue-policy` flags are deprecated and are planned for removal in v1.7. Use the policy file instead.

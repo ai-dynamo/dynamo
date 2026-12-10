@@ -5394,7 +5394,6 @@ mod tests {
         (queue, slots, cfg_tx)
     }
 
-    /// Book `tokens` of prefill on `worker_id`'s rank 0, as a pinned request.
     async fn hold_on(
         queue: &SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>,
         request_id: &str,
