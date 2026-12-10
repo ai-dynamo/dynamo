@@ -864,6 +864,11 @@ impl TcpConnection {
 
             match result {
                 Ok(response_msg) => {
+                    // A terminal rejection retires the socket even if its caller was canceled.
+                    if is_size_rejection_ack(&response_msg.data) {
+                        healthy.store(false, Ordering::Relaxed);
+                        writer_notify.notify_one();
+                    }
                     let _ = tx.send(Ok(response_msg.data));
                 }
                 Err(e) => {
@@ -1014,6 +1019,11 @@ fn cannot_connect_error(addr: SocketAddr, error: anyhow::Error) -> anyhow::Error
             .cause(cause)
             .build()
     )
+}
+
+fn is_size_rejection_ack(ack: &[u8]) -> bool {
+    ack.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        || ack.starts_with(LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
 }
 
 /// A request over a TCP size limit, whether the frontend's own or the worker's.
@@ -1722,16 +1732,12 @@ impl RequestPlaneClient for TcpRequestClient {
                     .bytes_received
                     .fetch_add(response.len() as u64, Ordering::Relaxed);
                 TCP_BYTES_RECEIVED_TOTAL.inc_by(response.len() as f64);
-                // Same error as the local size check, so the policy stays in this client.
-                if response.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
-                    || response.starts_with(LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
-                {
-                    // The worker closes after this ACK. Retire the socket before EOF arrives.
-                    conn.healthy.store(false, Ordering::Relaxed);
-                    conn.writer_notify.notify_one();
+                if is_size_rejection_ack(&response) {
+                    const MAX_REJECTION_DETAIL_BYTES: usize = 256;
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
                     TCP_ERRORS_TOTAL.inc();
-                    let reply = String::from_utf8_lossy(&response).into_owned();
+                    let detail = &response[..response.len().min(MAX_REJECTION_DETAIL_BYTES)];
+                    let reply = String::from_utf8_lossy(detail).into_owned();
                     tracing::warn!(%addr, worker_response = %reply, "Request rejected by worker");
                     return Err(max_message_size_error(io::Error::other(reply)));
                 }
@@ -2008,6 +2014,48 @@ mod tests {
             .expect("the follow-up should use a fresh connection");
         assert!(response.is_empty());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_size_rejection_retires_connection_after_caller_cancellation() {
+        use crate::pipeline::network::codec::TcpResponseMessage;
+
+        let (mut worker, reader) = tokio::io::duplex(1024);
+        let queue = Arc::new(SegQueue::new());
+        let healthy = Arc::new(AtomicBool::new(true));
+        let writer_notify = Arc::new(tokio::sync::Notify::new());
+
+        let (first_tx, first_rx) = oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let (last_tx, last_rx) = oneshot::channel();
+        queue.push(first_tx);
+        queue.push(cancelled_tx);
+        queue.push(last_tx);
+        drop(cancelled_rx);
+
+        let reader = tokio::spawn(TcpConnection::reader_task(
+            Box::new(reader),
+            queue,
+            healthy.clone(),
+            writer_notify.clone(),
+        ));
+        let ack = TcpResponseMessage::empty().encode().unwrap();
+        worker.write_all(&ack).await.unwrap();
+        let rejection = TcpResponseMessage::new(Bytes::from_static(b"Request too large: test"))
+            .encode()
+            .unwrap();
+        worker.write_all(&rejection).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(first_rx.await.unwrap().unwrap().is_empty());
+            writer_notify.notified().await;
+            assert!(!healthy.load(Ordering::Relaxed));
+            drop(worker);
+            assert!(last_rx.await.unwrap().is_err());
+            reader.await.unwrap().unwrap();
+        })
+        .await
+        .expect("the reader should retire the socket before the worker closes it");
     }
 
     #[tokio::test]

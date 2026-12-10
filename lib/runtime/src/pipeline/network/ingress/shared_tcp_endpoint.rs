@@ -589,8 +589,8 @@ impl SharedTcpServer {
                 }
                 Err(e) => {
                     tracing::warn!("Failed to read TCP request: {e}");
-                    // Reject an oversized frame rather than ACK it, so the client does not
-                    // wait for a response stream. Other read errors keep the generic reply.
+                    // New frontends recognize the size-rejection ACK and skip the stream wait.
+                    // Other read errors keep the generic reply.
                     let reply = if crate::pipeline::network::codec::is_message_too_large(&e) {
                         format!(
                             "{} {e}",
