@@ -671,6 +671,25 @@ jobs:
       actions: read
     secrets: inherit
 
+  vllm-cuda135-build:
+    name: vllm-runtime-cuda135
+    needs: [changed-files]
+    uses: $/.github/workflows/shared-build-image.yml
+    with:
+      framework: vllm
+      target: runtime
+      cuda_version: '["13.5"]'
+      platform: 'linux/amd64,linux/arm64'
+      builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      build_timeout_minutes: 120
+      inline_compliance: false
+      archive_sources: false
+      image_tag_suffix: '-rubin-cuda135'
+    permissions:
+      contents: read
+      actions: read
+    secrets: inherit
+
   sglang-efa-build:
     name: sglang-runtime-efa
     needs: [changed-files]
@@ -873,6 +892,30 @@ jobs:
       # 24 GiB admits all profiled vLLM tests on the smallest GPU fallback.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
+    secrets: inherit
+
+  vllm-cuda135-test:
+    name: vllm-runtime-cuda135
+    needs: [changed-files, vllm-cuda135-build]
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      test_suite_name: vllm
+      framework: vllm
+      test_type: Test
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
+      target_tag_plain: ${{ needs.vllm-cuda135-build.outputs.target_tag_plain }}
+      cuda_version: '["13.5"]'
+      platform: '["amd64", "arm64"]'
+      run_cpu_only_tests: true
+      cpu_only_test_markers: pre_merge and vllm and gpu_0 and not e2e
+      run_cpu_e2e_tests: true
+      cpu_e2e_test_markers: pre_merge and vllm and gpu_0 and e2e
+      cpu_e2e_test_timeout_minutes: 15
+      gpu_test_markers: pre_merge and vllm and gpu_1 and not sidecar
+      gpu_test_timeout_minutes: 45
+      run_gpu_parallel_tests: true
+      gpu_parallel_max_vram_gib: '24'
+      image_tag_suffix: '-rubin-cuda135'
     secrets: inherit
 
   vllm-multi-gpu-test:
@@ -2135,6 +2178,7 @@ jobs:
       - vllm-copy-to-acr
       - vllm-multi-gpu-test
       - vllm-efa-build
+      - vllm-cuda135-build
       - sglang-dev-build
       - sglang-local-dev-build
       - sglang-copy-to-acr

@@ -304,6 +304,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) %}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -314,6 +315,15 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% else %}
+# No vLLM-Omni release supports this base image (see context.yaml), so the Omni
+# layer is left out. Install the packages Dynamo imports that Omni used to bring.
+RUN --mount=type=bind,source=./container/deps/requirements.vllm.no-omni.txt,target=/tmp/requirements.vllm.no-omni.txt \
+    --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ "--system" if device == "cuda" else "--python /opt/venv/bin/python" }} --no-deps \
+        --requirement /tmp/requirements.vllm.no-omni.txt
+{% endif %}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -505,13 +515,16 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     rm -rf /opt/uv/cache && \
     python3 -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('PyNvVideoCodec') else 'ERROR: the base image no longer ships PyNvVideoCodec')"
 {%- elif device == "cuda" %}
+{# lmcache_from_base keeps the base image's LMCache: skip the pinned floor and its patch. #}
+{% set lmcache_from_base = context.vllm[device_key].get("lmcache_from_base", false) -%}
+{% set vllm_requirements = "/tmp/requirements.vllm.cuda.txt" if lmcache_from_base else "/tmp/requirements.vllm.txt" -%}
 RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/requirements.vllm.txt \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.vllm.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
-    uv pip install {{ pip_target }} \
+    {{ "grep -v -e '^lmcache' /tmp/requirements.vllm.txt > " ~ vllm_requirements ~ " && " if lmcache_from_base }}uv pip install {{ pip_target }} \
         --reinstall-package imageio-ffmpeg --reinstall-package PyNvVideoCodec \
-        --no-deps --requirement /tmp/requirements.vllm.txt && \
+        --no-deps --requirement {{ vllm_requirements }} && \
     rm -rf /opt/uv/cache
 
 # Assert what the removal and install left. The pin is repeated from the
@@ -519,9 +532,11 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
     PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
 
+{% if not lmcache_from_base %}
 # LMCache 0.5.6 fails on vLLM 0.34; remove once the pin moves to a release that supports it.
 RUN --mount=type=bind,source=./container/deps/vllm/patch_lmcache.py,target=/tmp/patch_lmcache.py \
     python3 /tmp/patch_lmcache.py
+{% endif %}
 {% else %}
 # PyNvVideoCodec decodes on NVDEC through libnvcuvid, so it is inert on a
 # non-NVIDIA device. Drop it from the shared requirements rather than ship an

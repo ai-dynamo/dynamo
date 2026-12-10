@@ -510,6 +510,27 @@ jobs:
       dev_version_suffix: ${{ needs.compute-dev-version.outputs.dev_suffix }}
     secrets: inherit
 
+  # vLLM on the CUDA 13.5 upstream nightly base (context.yaml vllm.cuda13.5).
+  # Pushed to internal ECR only: no tests, no NGC publish, not a release gate.
+  vllm-cuda135-build:
+    name: vllm-runtime-cuda135
+    needs: [create-fresh-builder, resolve-source-sha, compute-dev-version]
+    uses: $/.github/workflows/shared-build-image.yml
+    with:
+      framework: vllm
+      target: runtime
+      cuda_version: '["13.5"]'
+      platform: 'linux/amd64,linux/arm64'
+      builder_name: ${{ needs.create-fresh-builder.outputs.builder_name }}
+      build_timeout_minutes: 120
+      # No baseline SBOM for the CUDA 13.5 base yet.
+      inline_compliance: false
+      archive_sources: false
+      source_ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
+      image_tag_suffix: '-rubin-cuda135-nightly'
+      dev_version_suffix: ${{ needs.compute-dev-version.outputs.dev_suffix }}
+    secrets: inherit
+
   sglang-efa-build:
     name: sglang-runtime-efa
     needs: [create-fresh-builder, resolve-source-sha, compute-dev-version]
@@ -1206,6 +1227,33 @@ jobs:
       image_tag_suffix: '-nightly'
     secrets: inherit
 
+  # vLLM on the CUDA 13.5 nightly base: the same single-GPU and CPU suites as
+  # vllm-test. Informational only: not a release gate, not in notify-slack.
+  vllm-cuda135-test:
+    name: vllm-runtime-cuda135
+    needs: [vllm-cuda135-build, resolve-source-sha, compute-release-mode]
+    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      dd_env: nightly
+      dd_flaky_retry_enabled: 'false'
+      test_suite_name: vllm
+      framework: vllm
+      test_type: Test
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
+      target_tag_plain: ${{ needs.vllm-cuda135-build.outputs.target_tag_plain }}
+      cuda_version: '["13.5"]'
+      platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
+      run_cpu_only_tests: true
+      cpu_only_test_markers: vllm and gpu_0
+      gpu_test_markers: vllm and gpu_1 and not h100 and not sidecar
+      gpu_test_timeout_minutes: 240
+      run_gpu_parallel_tests: true
+      gpu_parallel_max_vram_gib: '24'
+      source_ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
+      image_tag_suffix: '-rubin-cuda135-nightly'
+    secrets: inherit
+
   vllm-multi-gpu-test:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [vllm-build, resolve-source-sha, compute-release-mode]
@@ -1844,7 +1892,7 @@ jobs:
     name: Clean K8s builder if exists
     runs-on: prod-default-small-v2
     if: always()
-    needs: [vllm-build, sglang-build, trtllm-build, dynamo-pipeline, operator-build, planner-build, frontend-build, vllm-efa-build, sglang-efa-build, trtllm-efa-build, sidecar-build, mocker-parity, create-fresh-builder]
+    needs: [vllm-build, sglang-build, trtllm-build, dynamo-pipeline, operator-build, planner-build, frontend-build, vllm-efa-build, vllm-cuda135-build, sglang-efa-build, trtllm-efa-build, sidecar-build, mocker-parity, create-fresh-builder]
     permissions:
       contents: read
     steps:
