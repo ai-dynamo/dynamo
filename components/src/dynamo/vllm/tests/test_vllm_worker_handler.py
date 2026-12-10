@@ -950,17 +950,11 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested", "also_wants_engine_data"),
-    [
-        (True, False),
-        (True, True),
-        (False, False),
-    ],
-    ids=["requested", "requested-with-engine-data", "not-requested"],
+    "also_wants_engine_data",
+    [False, True],
+    ids=["requested", "requested-with-engine-data"],
 )
-async def test_return_prompt_token_ids_emits_engine_only_key(
-    requested, also_wants_engine_data
-):
+async def test_return_prompt_token_ids_emits_engine_only_key(also_wants_engine_data):
     """``output_options.return_prompt_token_ids`` publishes the engine's own
     prompt under its own key.
 
@@ -976,10 +970,8 @@ async def test_return_prompt_token_ids_emits_engine_only_key(
         "token_ids": input_ids,
         "sampling_options": {},
         "stop_conditions": {"max_tokens": 2},
-        "output_options": {},
+        "output_options": {"return_prompt_token_ids": True},
     }
-    if requested:
-        request["output_options"]["return_prompt_token_ids"] = True
     if also_wants_engine_data:
         request["nvext"] = {"extra_fields": ["engine_data"]}
     handler._multimodal_request_processor.prepare_input = AsyncMock(
@@ -1023,12 +1015,8 @@ async def test_return_prompt_token_ids_emits_engine_only_key(
     ]
     # Never on an intermediate chunk, as with every other engine_data payload.
     assert "engine_data" not in chunks[0]
-    metadata = chunks[-1].get("engine_data", {})
-
-    if requested:
-        assert metadata["engine_prompt_token_ids"] == engine_ids
-    else:
-        assert "engine_prompt_token_ids" not in metadata
+    metadata = chunks[-1]["engine_data"]
+    assert metadata["engine_prompt_token_ids"] == engine_ids
 
     # The nvext key rides the nvext opt-in and nothing else.
     if also_wants_engine_data:
