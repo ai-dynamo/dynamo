@@ -22,9 +22,7 @@ use tonic::Status;
 const SUBSCRIBER_BACKLOG: usize = 4096;
 
 pub(crate) type KvEventResponses =
-    Pin<Box<dyn Stream<Item = Result<pb::KvEventBatch, Status>> + Send>>;
-pub(crate) type KvSnapshotResponses =
-    Pin<Box<dyn Stream<Item = Result<pb::GetKvSnapshotResponse, Status>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>> + Send>>;
 
 /// The stream's live batches and the device blocks held.
 pub(crate) struct KvEventStream {
@@ -69,12 +67,59 @@ impl KvEventStream {
         &self,
         request: pb::SubscribeKvEventsRequest,
     ) -> Result<KvEventResponses, Status> {
+        use pb::subscribe_kv_events_request::Start;
+        use pb::subscribe_kv_events_response::Item;
+
         self.check_rank(request.data_parallel_rank)?;
-        let mut batches = self.state.lock().unwrap().batches.subscribe();
+        let (snapshot_items, mut batches, next_seq) = {
+            let state = self.state.lock().unwrap();
+            let batches = state.batches.subscribe();
+            let snapshot_items = match request.start {
+                Some(Start::Snapshot(pb::KvSnapshotStart {})) => {
+                    let mut children: HashMap<Option<u64>, Vec<u64>> = HashMap::new();
+                    for (hash, (parent, _)) in &state.held {
+                        children.entry(*parent).or_default().push(*hash);
+                    }
+                    let mut next = children.remove(&None).unwrap_or_default();
+                    let mut items = Vec::new();
+                    while let Some(hash) = next.pop() {
+                        let event = kv_event(&state.held[&hash].1, self.block_size);
+                        items.push(Item::SnapshotBlocks(pb::KvSnapshotBlocks {
+                            events: vec![event],
+                        }));
+                        next.extend(children.remove(&Some(hash)).unwrap_or_default());
+                    }
+                    items.push(Item::SnapshotEnd(pb::KvSnapshotEnd {
+                        next_sequence_number: state.next_sequence,
+                        complete: true,
+                    }));
+                    items
+                }
+                None => Vec::new(),
+            };
+            (snapshot_items, batches, state.next_sequence)
+        };
+        let is_snapshot = !snapshot_items.is_empty();
         Ok(Box::pin(async_stream::stream! {
+            for item in snapshot_items {
+                yield Ok(pb::SubscribeKvEventsResponse { item: Some(item) });
+            }
+            let mut expected_seq = next_seq;
             loop {
                 match batches.recv().await {
-                    Ok(batch) => yield Ok(batch),
+                    Ok(batch) => {
+                        if is_snapshot && batch.sequence_number < expected_seq {
+                            continue;
+                        }
+                        if is_snapshot && batch.sequence_number != expected_seq {
+                            yield Err(Status::data_loss("a batch after the snapshot was lost"));
+                            break;
+                        }
+                        expected_seq = batch.sequence_number.saturating_add(1);
+                        yield Ok(pb::SubscribeKvEventsResponse {
+                            item: Some(Item::Batch(batch)),
+                        });
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         yield Err(Status::data_loss("the subscriber fell behind"));
                         break;
@@ -83,41 +128,6 @@ impl KvEventStream {
                 }
             }
         }))
-    }
-
-    /// The held blocks, each after its parent; a block whose parent is not held is left out.
-    pub(crate) fn snapshot(
-        &self,
-        request: pb::GetKvSnapshotRequest,
-    ) -> Result<KvSnapshotResponses, Status> {
-        use pb::get_kv_snapshot_response::Item;
-        use pb::kv_cache_event::Event;
-        self.check_rank(request.data_parallel_rank)?;
-        let state = self.state.lock().unwrap();
-        let mut children: HashMap<Option<u64>, Vec<u64>> = HashMap::new();
-        for (hash, (parent, _)) in &state.held {
-            children.entry(*parent).or_default().push(*hash);
-        }
-        // From the blocks without a parent down, one block per response.
-        let mut next = children.remove(&None).unwrap_or_default();
-        let mut items = Vec::new();
-        while let Some(hash) = next.pop() {
-            let store = kv_event(&state.held[&hash].1, self.block_size);
-            if let Some(Event::BlockStored(stored)) = store.event {
-                items.push(Item::Blocks(pb::KvSnapshotBlocks {
-                    stored: vec![stored],
-                }));
-            }
-            next.extend(children.remove(&Some(hash)).unwrap_or_default());
-        }
-        items.push(Item::End(pb::KvSnapshotEnd {
-            next_sequence_number: state.next_sequence,
-            complete: true,
-        }));
-        let responses = items
-            .into_iter()
-            .map(|item| Ok(pb::GetKvSnapshotResponse { item: Some(item) }));
-        Ok(Box::pin(futures::stream::iter(responses)))
     }
 
     /// A prefix cache reset's event, which the Mocker's ZMQ format lacks.

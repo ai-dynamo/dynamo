@@ -5,7 +5,7 @@
 //! ZMQ decoder returns for the same events, through the decoder's own helpers.
 
 use anyhow::{Context as _, Result, bail};
-use dynamo_backend_common::kv_events::{KvBatch, KvSnapshotItem};
+use dynamo_backend_common::kv_events::{KvBatch, KvEventStreamItem};
 use dynamo_kv_events::zmq_wire::{
     BlockHashValue, ExtraKeyItem, KvCacheSpecKind, KvEventBatch, Locality, RawKvEvent,
     extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace, mark_first_raw_key_block,
@@ -30,18 +30,25 @@ pub(crate) fn batch(batch: pb::KvEventBatch) -> KvBatch {
     ))
 }
 
-/// The stores or the end of a snapshot response; `None` for a response without either.
-pub(crate) fn snapshot_item(response: pb::GetKvSnapshotResponse) -> Option<Result<KvSnapshotItem>> {
-    use pb::get_kv_snapshot_response::Item;
+/// Converts one response of a unified `SubscribeKvEvents` stream; `None` for an empty response.
+pub(crate) fn stream_item(
+    response: pb::SubscribeKvEventsResponse,
+) -> Option<Result<KvEventStreamItem>> {
+    use pb::subscribe_kv_events_response::Item;
     Some(match response.item? {
-        Item::Blocks(blocks) => {
-            let stores = blocks.stored.into_iter().map(block_stored);
-            stores.collect::<Result<_>>().map(KvSnapshotItem::Stores)
-        }
-        Item::End(end) => Ok(KvSnapshotItem::End {
+        Item::SnapshotBlocks(blocks) => blocks
+            .events
+            .into_iter()
+            .map(event)
+            .collect::<Result<_>>()
+            .map(KvEventStreamItem::SnapshotEvents),
+        Item::SnapshotEnd(end) => Ok(KvEventStreamItem::SnapshotEnd {
             next_sequence: end.next_sequence_number,
             is_complete: end.complete,
         }),
+        Item::Batch(kv_batch) => {
+            batch(kv_batch).map(|(sequence, batch)| KvEventStreamItem::Batch(sequence, batch))
+        }
     })
 }
 
@@ -49,6 +56,7 @@ fn event(event: pb::KvCacheEvent) -> Result<RawKvEvent> {
     use pb::kv_cache_event::Event;
     Ok(
         match event.event.context("KV cache event without a type")? {
+            Event::BlockStored(stored) if stored.reuse_report => RawKvEvent::Ignored,
             Event::BlockStored(stored) => block_stored(stored)?,
             Event::BlockRemoved(removed) => RawKvEvent::BlockRemoved {
                 block_hashes: hashes(removed.block_hashes)?,
@@ -59,6 +67,14 @@ fn event(event: pb::KvCacheEvent) -> Result<RawKvEvent> {
                 locality: removed.locality.as_deref().map(Locality::from_wire),
                 ownership: removed.ownership,
             },
+            Event::AllBlocksCleared(cleared)
+                if cleared
+                    .medium
+                    .as_deref()
+                    .is_some_and(|medium| !medium.eq_ignore_ascii_case("GPU")) =>
+            {
+                RawKvEvent::Ignored
+            }
             Event::AllBlocksCleared(_) => RawKvEvent::AllBlocksCleared { ownership: None },
         },
     )

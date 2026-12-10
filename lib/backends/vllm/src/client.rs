@@ -8,7 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_backend_common::kv_events::{KvEventCalls, grpc_batches, grpc_snapshot};
+use dynamo_backend_common::kv_events::{KvEventCalls, grpc_kv_event_stream};
 use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
 use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
@@ -203,35 +203,29 @@ impl VllmClient {
             .map_err(|status| status_to_dynamo("GetKvEventSources", status))
     }
 
-    /// Rank `dp_rank`'s `KvEvents` calls.
-    pub(crate) fn kv_event_calls(&self, dp_rank: u32) -> KvEventCalls {
+    /// Rank `dp_rank`'s `KvEvents` subscription.
+    pub(crate) fn kv_event_calls(&self, dp_rank: u32, has_snapshot: bool) -> KvEventCalls {
         let channel = self.pool.next_channel();
-        let client = move || {
-            pb::kv_events_client::KvEventsClient::new(channel.clone())
-                .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-        };
-        let subscriber = client.clone();
         KvEventCalls {
-            subscribe: Box::new(move || {
-                let mut client = subscriber();
+            subscribe: Box::new(move |needs_snapshot| {
+                let mut client = pb::kv_events_client::KvEventsClient::new(channel.clone())
+                    .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
                 Box::pin(async move {
+                    let start = needs_snapshot.then_some(
+                        pb::subscribe_kv_events_request::Start::Snapshot(pb::KvSnapshotStart {}),
+                    );
                     let request = pb::SubscribeKvEventsRequest {
                         data_parallel_rank: dp_rank,
+                        start,
                     };
                     let responses = client.subscribe_kv_events(request).await?;
-                    Ok(grpc_batches(responses.into_inner(), kv_event_proto::batch))
+                    Ok(grpc_kv_event_stream(
+                        responses.into_inner(),
+                        kv_event_proto::stream_item,
+                    ))
                 })
             }),
-            snapshot: Box::new(move || {
-                let mut client = client();
-                Box::pin(async move {
-                    let request = pb::GetKvSnapshotRequest {
-                        data_parallel_rank: dp_rank,
-                    };
-                    let responses = client.get_kv_snapshot(request).await?;
-                    grpc_snapshot(responses.into_inner(), kv_event_proto::snapshot_item).await
-                })
-            }),
+            has_snapshot,
         }
     }
 

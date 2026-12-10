@@ -21,7 +21,7 @@ use futures::Stream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
 
-use crate::kv_events::{KvEventResponses, KvEventStream, KvSnapshotResponses};
+use crate::kv_events::{KvEventResponses, KvEventStream};
 use request::{PreparedRequest, SequenceOutputExt};
 
 #[path = "server_request.rs"]
@@ -184,6 +184,7 @@ impl VllmMockerService {
                     data_parallel_rank: Some(DP_RANK),
                     encoding: "protobuf".to_string(),
                     schema_version: 1,
+                    grpc_snapshot: true,
                     ..Default::default()
                 };
                 let zmq = pb::KvEventSource {
@@ -556,18 +557,6 @@ impl pb::kv_events_server::KvEvents for VllmMockerService {
             Status::failed_precondition("the Mocker does not publish KV cache events")
         })?;
         kv_events.subscribe(request.into_inner()).map(Response::new)
-    }
-
-    type GetKvSnapshotStream = KvSnapshotResponses;
-
-    async fn get_kv_snapshot(
-        &self,
-        request: Request<pb::GetKvSnapshotRequest>,
-    ) -> Result<Response<Self::GetKvSnapshotStream>, Status> {
-        let kv_events = self.kv_events.as_ref().ok_or_else(|| {
-            Status::failed_precondition("the Mocker does not publish KV cache events")
-        })?;
-        kv_events.snapshot(request.into_inner()).map(Response::new)
     }
 }
 

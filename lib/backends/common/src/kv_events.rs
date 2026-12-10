@@ -28,35 +28,56 @@ const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// One engine batch with its sequence number, or why it could not be decoded.
 pub type KvBatch = anyhow::Result<(u64, KvEventBatch)>;
 
-/// Engine batches; the stream continues after a batch that could not be decoded.
-pub type KvBatchStream = BoxStream<'static, KvBatch>;
+/// One decoded item from a unified gRPC `SubscribeKvEvents` stream.
+pub enum KvEventStreamItem {
+    /// Snapshot events that recreate held blocks (`BlockStored`, plus any
+    /// `BlockRemoved` for temporarily taught evicted ancestors).
+    SnapshotEvents(Vec<RawKvEvent>),
+    /// End of the snapshot; live batches follow starting at `next_sequence`.
+    SnapshotEnd {
+        next_sequence: u64,
+        is_complete: bool,
+    },
+    /// One live engine batch with its sequence number.
+    Batch(u64, KvEventBatch),
+}
 
-/// What `GetKvSnapshot` returned for one rank.
+/// Error yielded by a [`KvEventStream`].
+pub enum KvStreamError {
+    /// One message could not be decoded; the stream continues.
+    Decode(anyhow::Error),
+    /// The gRPC stream failed and ended.
+    Transport(tonic::Status),
+}
+
+/// Unified stream of optional snapshot items followed by live engine batches.
+pub type KvEventStream = BoxStream<'static, Result<KvEventStreamItem, KvStreamError>>;
+
+/// Snapshot collected from the prefix of a `SubscribeKvEvents(start.snapshot)` stream.
 pub struct KvSnapshot {
-    /// The stores that recreate the blocks the engine holds, parents first.
-    pub stores: Vec<RawKvEvent>,
-    /// The sequence number of the first batch the snapshot does not include.
+    /// The events that recreate the blocks the engine holds, parents first.
+    pub events: Vec<RawKvEvent>,
+    /// The sequence number of the first live batch after the snapshot.
     pub next_sequence: u64,
-    /// False when the engine missed KV events, so blocks may be missing or stale.
+    /// False when the engine missed KV events or shed entries, so blocks may be missing.
     pub is_complete: bool,
 }
 
 /// Opens one rank's `SubscribeKvEvents` stream; resolves once the engine has accepted it.
+/// When `needs_snapshot` is true, the engine starts the stream with snapshot items ending in
+/// [`KvEventStreamItem::SnapshotEnd`] followed by live batches from `next_sequence`.
 pub type Subscribe =
-    Box<dyn FnMut() -> BoxFuture<'static, Result<KvBatchStream, tonic::Status>> + Send>;
+    Box<dyn FnMut(bool) -> BoxFuture<'static, Result<KvEventStream, tonic::Status>> + Send>;
 
-/// Calls one rank's `GetKvSnapshot`.
-pub type GetSnapshot =
-    Box<dyn FnMut() -> BoxFuture<'static, Result<KvSnapshot, tonic::Status>> + Send>;
-
-/// One rank's `KvEvents` calls.
+/// One rank's `KvEvents` subscription configuration.
 pub struct KvEventCalls {
     pub subscribe: Subscribe,
-    pub snapshot: GetSnapshot,
+    /// Whether the engine advertised snapshot support (`grpc_snapshot`).
+    pub has_snapshot: bool,
 }
 
-/// Opens one gRPC stream per rank, with a snapshot of the rank's cache when the
-/// engine serves one, and returns push [`KvEventSource`]s that normalize and
+/// Opens one gRPC stream per rank, starting with a snapshot of the rank's cache when the
+/// engine advertises one, and returns push [`KvEventSource`]s that normalize and
 /// forward each batch through [`KvEventPublisher`].
 ///
 /// Returns `Ok(None)` when `calls` is empty or the engine has no `KvEvents`
@@ -70,7 +91,8 @@ pub async fn grpc_kv_event_sources(
 ) -> Result<Option<Vec<KvEventSource>>, DynamoError> {
     let mut opened = Vec::new();
     for (dp_rank, mut calls) in calls {
-        match open(&mut calls, dp_rank).await {
+        let needs_snapshot = calls.has_snapshot;
+        match open(&mut calls, dp_rank, needs_snapshot).await {
             Ok((snapshot, stream)) => opened.push((dp_rank, snapshot, stream, calls)),
             Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(None),
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
@@ -124,107 +146,95 @@ enum SnapshotOutcome {
     Failed,
 }
 
-/// Opens the rank's stream, then takes a snapshot of its cache: an engine's
-/// snapshot holds every batch it sent a subscriber before the call, so the
-/// stream has every later one.
+/// Opens the rank's unified `SubscribeKvEvents` stream. When `needs_snapshot` is true,
+/// reads the snapshot prefix through `SnapshotEnd` and returns the same stream positioned
+/// at the first live batch; on snapshot unavailability or transient failure, falls back to
+/// a live-only stream.
 async fn open(
     calls: &mut KvEventCalls,
     dp_rank: u32,
-) -> Result<(SnapshotOutcome, KvBatchStream), tonic::Status> {
-    let batches = (calls.subscribe)().await?;
-    let snapshot = match (calls.snapshot)().await {
-        Ok(snapshot) => {
-            if !snapshot.is_complete {
-                tracing::warn!(dp_rank, "The engine's KV snapshot is incomplete");
+    needs_snapshot: bool,
+) -> Result<(SnapshotOutcome, KvEventStream), tonic::Status> {
+    if !needs_snapshot {
+        let stream = (calls.subscribe)(false).await?;
+        return Ok((SnapshotOutcome::Unavailable, stream));
+    }
+
+    match (calls.subscribe)(true).await {
+        Ok(mut stream) => match collect_snapshot(&mut stream).await {
+            Ok(snapshot) => {
+                if !snapshot.is_complete {
+                    tracing::warn!(dp_rank, "The engine's KV snapshot is incomplete");
+                }
+                Ok((SnapshotOutcome::Loaded(snapshot), stream))
             }
-            SnapshotOutcome::Loaded(snapshot)
-        }
-        Err(status) if status.code() == tonic::Code::Unimplemented => {
-            tracing::info!(dp_rank, %status, "The engine serves no KV snapshot");
-            SnapshotOutcome::Unavailable
-        }
+            Err(error) => {
+                tracing::warn!(
+                    dp_rank,
+                    %error,
+                    "KV snapshot stream failed; continuing with live events only"
+                );
+                let live = (calls.subscribe)(false).await?;
+                Ok((SnapshotOutcome::Failed, live))
+            }
+        },
+        Err(status) if status.code() == tonic::Code::Unimplemented => Err(status),
         Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+            let live = (calls.subscribe)(false).await?;
             tracing::warn!(
                 dp_rank,
                 %status,
                 "The engine keeps no KV snapshot, so a restarted sidecar cannot reload its KV \
-                 blocks; set \"grpc_snapshot\": true in the engine's --kv-events-config"
+                 blocks; leave \"grpc_snapshot\" enabled in the engine's --kv-events-config"
             );
-            SnapshotOutcome::Unavailable
+            Ok((SnapshotOutcome::Unavailable, live))
         }
         Err(status) => {
             tracing::warn!(dp_rank, %status, "KV snapshot failed; continuing without it");
-            SnapshotOutcome::Failed
+            let live = (calls.subscribe)(false).await?;
+            Ok((SnapshotOutcome::Failed, live))
         }
-    };
-    let batches = match &snapshot {
-        SnapshotOutcome::Loaded(snapshot) => {
-            let next = snapshot.next_sequence;
-            // The batches the stream delivered while the snapshot was taken are in the snapshot.
-            let is_in_snapshot =
-                move |batch: &KvBatch| matches!(batch, Ok((sequence, _)) if *sequence < next);
-            batches
-                .filter(move |batch| future::ready(!is_in_snapshot(batch)))
-                .boxed()
-        }
-        SnapshotOutcome::Unavailable | SnapshotOutcome::Failed => batches,
-    };
-    Ok((snapshot, batches))
+    }
 }
 
-/// Maps a `SubscribeKvEvents` gRPC response stream into engine batches.
-pub fn grpc_batches<T: Send + 'static>(
-    stream: tonic::Streaming<T>,
-    batch: fn(T) -> KvBatch,
-) -> KvBatchStream {
-    stream
-        .scan((), move |_, response| {
-            future::ready(match response {
-                Ok(response) => Some(batch(response)),
-                Err(status) => {
-                    tracing::warn!(%status, "KV event stream failed");
-                    None
-                }
-            })
-        })
-        .boxed()
-}
-
-/// One response of a `GetKvSnapshot` stream.
-pub enum KvSnapshotItem {
-    Stores(Vec<RawKvEvent>),
-    /// The last response; see [`KvSnapshot`].
-    End {
-        next_sequence: u64,
-        is_complete: bool,
-    },
-}
-
-/// A `GetKvSnapshot` response stream as a snapshot; `item` is `None` for a
-/// response without an item. A stream that ends without its end is an error.
-pub async fn grpc_snapshot<T>(
-    mut responses: tonic::Streaming<T>,
-    item: fn(T) -> Option<anyhow::Result<KvSnapshotItem>>,
-) -> Result<KvSnapshot, tonic::Status> {
-    let mut stores = Vec::new();
-    while let Some(response) = responses.message().await? {
-        match item(response).transpose() {
-            Ok(Some(KvSnapshotItem::Stores(more))) => stores.extend(more),
-            Ok(Some(KvSnapshotItem::End {
+async fn collect_snapshot(stream: &mut KvEventStream) -> anyhow::Result<KvSnapshot> {
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(KvEventStreamItem::SnapshotEvents(more)) => events.extend(more),
+            Ok(KvEventStreamItem::SnapshotEnd {
                 next_sequence,
                 is_complete,
-            })) => {
+            }) => {
                 return Ok(KvSnapshot {
-                    stores,
+                    events,
                     next_sequence,
                     is_complete,
                 });
             }
-            Ok(None) => {}
-            Err(error) => return Err(tonic::Status::internal(format!("{error:#}"))),
+            Ok(KvEventStreamItem::Batch(..)) => {
+                anyhow::bail!("received live KV batch before snapshot_end");
+            }
+            Err(KvStreamError::Decode(error)) => return Err(error),
+            Err(KvStreamError::Transport(status)) => anyhow::bail!("{status}"),
         }
     }
-    Err(tonic::Status::internal("the KV snapshot has no end"))
+    anyhow::bail!("the KV snapshot ended without snapshot_end")
+}
+
+/// Maps a unified `SubscribeKvEvents` gRPC response stream into [`KvEventStreamItem`]s.
+pub fn grpc_kv_event_stream<T: Send + 'static>(
+    stream: tonic::Streaming<T>,
+    item: fn(T) -> Option<anyhow::Result<KvEventStreamItem>>,
+) -> KvEventStream {
+    stream
+        .filter_map(move |response| {
+            future::ready(match response {
+                Ok(response) => item(response).map(|res| res.map_err(KvStreamError::Decode)),
+                Err(status) => Some(Err(KvStreamError::Transport(status))),
+            })
+        })
+        .boxed()
 }
 
 /// Normalizes and pushes each batch for one rank's gRPC KV event stream.
@@ -234,7 +244,7 @@ struct Translator {
     worker: WorkerWithDpRank,
     /// The sequence number the next batch must have, once known.
     next_sequence: Option<u64>,
-    /// Whether the engine can serve snapshots (false only on UNIMPLEMENTED / FAILED_PRECONDITION).
+    /// Whether the engine can serve snapshots (false only when disabled or unsupported).
     has_snapshot_support: bool,
 }
 
@@ -250,13 +260,13 @@ impl Translator {
         }
     }
 
-    async fn run(mut self, mut stream: KvBatchStream, mut calls: KvEventCalls) {
+    async fn run(mut self, mut stream: KvEventStream, mut calls: KvEventCalls) {
         let dp_rank = self.worker.dp_rank;
         tracing::info!(dp_rank, "KV events over gRPC");
         let mut delivered = false;
         loop {
             let is_lost = match stream.next().await {
-                Some(Ok((_, batch)))
+                Some(Ok(KvEventStreamItem::Batch(_, batch)))
                     if batch.data_parallel_rank.map(i32::cast_unsigned) != Some(dp_rank) =>
                 {
                     tracing::warn!(
@@ -266,7 +276,7 @@ impl Translator {
                     );
                     false
                 }
-                Some(Ok((sequence, batch))) => {
+                Some(Ok(KvEventStreamItem::Batch(sequence, batch))) => {
                     let is_next = self.next_sequence.is_none_or(|next| next == sequence);
                     self.next_sequence = sequence.checked_add(1);
                     if !is_next {
@@ -283,11 +293,21 @@ impl Translator {
                     // When snapshots are supported, a stream that skips a batch is lost, like one that ends.
                     !is_next && self.has_snapshot_support
                 }
-                Some(Err(error)) => {
+                Some(Ok(
+                    KvEventStreamItem::SnapshotEvents(_) | KvEventStreamItem::SnapshotEnd { .. },
+                )) => {
+                    tracing::warn!(dp_rank, "Unexpected KV snapshot item on live stream");
+                    true
+                }
+                Some(Err(KvStreamError::Decode(error))) => {
                     tracing::warn!(dp_rank, %error, "Failed to decode KV event batch");
                     // Its sequence number is unknown, so the next batch is not checked against it.
                     self.next_sequence = None;
                     false
+                }
+                Some(Err(KvStreamError::Transport(status))) => {
+                    tracing::warn!(dp_rank, %status, "KV event stream failed");
+                    true
                 }
                 None => true,
             };
@@ -312,14 +332,14 @@ impl Translator {
         &mut self,
         calls: &mut KvEventCalls,
         mut needs_wait: bool,
-    ) -> Option<KvBatchStream> {
+    ) -> Option<KvEventStream> {
         let dp_rank = self.worker.dp_rank;
         loop {
             if needs_wait {
                 tokio::time::sleep(RESUBSCRIBE_DELAY).await;
             }
             needs_wait = true;
-            match open(calls, dp_rank).await {
+            match open(calls, dp_rank, self.has_snapshot_support).await {
                 Ok((snapshot, stream)) => return self.load(snapshot, true).then_some(stream),
                 Err(status)
                     if matches!(
@@ -357,18 +377,28 @@ impl Translator {
                 return true;
             }
         };
-        let blocks = snapshot.stores.iter().map(|store| match store {
-            RawKvEvent::BlockStored { block_hashes, .. } => block_hashes.len(),
-            _ => 0,
-        });
+        let (stored_blocks, removed_blocks) =
+            snapshot
+                .events
+                .iter()
+                .fold((0, 0), |(stored, removed), ev| match ev {
+                    RawKvEvent::BlockStored { block_hashes, .. } => {
+                        (stored + block_hashes.len(), removed)
+                    }
+                    RawKvEvent::BlockRemoved { block_hashes, .. } => {
+                        (stored, removed + block_hashes.len())
+                    }
+                    _ => (stored, removed),
+                });
         tracing::info!(
             dp_rank = self.worker.dp_rank,
-            blocks = blocks.sum::<usize>(),
+            blocks = stored_blocks,
+            removed_blocks,
             next_sequence = snapshot.next_sequence,
             "Loading the engine's KV snapshot"
         );
         let clear = needs_clear.then_some(RawKvEvent::AllBlocksCleared { ownership: None });
-        let events = clear.into_iter().chain(snapshot.stores).collect();
+        let events = clear.into_iter().chain(snapshot.events).collect();
         self.publish(KvEventBatch {
             ts: 0.0,
             events,

@@ -450,6 +450,7 @@ impl pb::control_server::Control for FakeVllm {
                     buffer_steps: 0,
                     hwm: 0,
                     max_queue_size: 0,
+                    grpc_snapshot: false,
                 })
                 .collect(),
         }))

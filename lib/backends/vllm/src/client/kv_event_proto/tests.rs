@@ -142,3 +142,76 @@ fn vllm_proto_events_convert_to_the_zmq_decoders_batch() {
     })]);
     assert!(batch(proto).is_err());
 }
+
+#[test]
+fn stream_item_converts_tiered_snapshot_events_and_filters_reuse_and_non_gpu_clears() {
+    use dynamo_backend_common::kv_events::KvEventStreamItem;
+    use pb::subscribe_kv_events_response::Item;
+
+    let hash = |value| pb::BlockHash {
+        value: Some(pb::block_hash::Value::UnsignedValue(value)),
+    };
+    let ev = |event| pb::KvCacheEvent { event: Some(event) };
+
+    let snap = pb::SubscribeKvEventsResponse {
+        item: Some(Item::SnapshotBlocks(pb::KvSnapshotBlocks {
+            events: vec![
+                ev(pb::kv_cache_event::Event::BlockStored(pb::BlockStored {
+                    block_hashes: vec![hash(1)],
+                    token_ids: vec![10, 20],
+                    block_size: 2,
+                    medium: Some("CPU".to_string()),
+                    locality: Some("LOCAL".to_string()),
+                    ..Default::default()
+                })),
+                ev(pb::kv_cache_event::Event::BlockStored(pb::BlockStored {
+                    block_hashes: vec![hash(2)],
+                    token_ids: vec![30, 40],
+                    block_size: 2,
+                    medium: Some("GPU".to_string()),
+                    reuse_report: true,
+                    ..Default::default()
+                })),
+                ev(pb::kv_cache_event::Event::BlockRemoved(pb::BlockRemoved {
+                    block_hashes: vec![hash(3)],
+                    medium: Some("GPU".to_string()),
+                    group_idx: Some(0),
+                    ..Default::default()
+                })),
+                ev(pb::kv_cache_event::Event::AllBlocksCleared(
+                    pb::AllBlocksCleared {
+                        medium: Some("CPU".to_string()),
+                    },
+                )),
+            ],
+        })),
+    };
+    let KvEventStreamItem::SnapshotEvents(events) = stream_item(snap).unwrap().unwrap() else {
+        panic!("expected SnapshotEvents");
+    };
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        &events[0],
+        RawKvEvent::BlockStored { medium: Some(m), .. } if m == "CPU"
+    ));
+    assert!(matches!(events[1], RawKvEvent::Ignored));
+    assert!(matches!(
+        &events[2],
+        RawKvEvent::BlockRemoved { medium: Some(m), .. } if m == "GPU"
+    ));
+    assert!(matches!(events[3], RawKvEvent::Ignored));
+
+    let end = pb::SubscribeKvEventsResponse {
+        item: Some(Item::SnapshotEnd(pb::KvSnapshotEnd {
+            next_sequence_number: 42,
+            complete: false,
+        })),
+    };
+    assert!(matches!(
+        stream_item(end).unwrap().unwrap(),
+        KvEventStreamItem::SnapshotEnd {
+            next_sequence: 42,
+            is_complete: false
+        }
+    ));
+}
