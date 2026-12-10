@@ -174,14 +174,19 @@ impl PolicyReplica {
         cannot_connect(format!("{}: {failure}", self.url))
     }
 
-    async fn check(&self) -> Result<(), DynamoError> {
+    /// One `Describe` round, at start and in every health round. Records whether the replica
+    /// serves and, when it does, what the answer carries, and returns the model it reports.
+    async fn check(&self) -> Result<String, DynamoError> {
         match self.describe().await {
             Ok(info) => {
                 self.estimated_finish_ms
                     .store(info.estimated_finish_ms, Ordering::Relaxed);
-                *self.metadata.write().unwrap() = info.metadata;
+                let replaced =
+                    std::mem::replace(&mut *self.metadata.write().unwrap(), info.metadata);
+                // Freed here, after the guard: every session open reads this lock.
+                drop(replaced);
                 self.observed(None);
-                Ok(())
+                Ok(info.model)
             }
             Err(failure) => {
                 self.observed(Some(&failure));
@@ -219,23 +224,16 @@ where
 #[async_trait::async_trait]
 impl ActionEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-        let info = self.describe().await.map_err(|failure| {
-            self.observed(Some(&failure));
-            self.unserved(&failure)
-        })?;
-        self.observed(None);
-        self.estimated_finish_ms
-            .store(info.estimated_finish_ms, Ordering::Relaxed);
-        *self.metadata.write().unwrap() = info.metadata;
-        *self.model.write().unwrap() = Some(info.model.clone());
+        let model = self.check().await?;
+        *self.model.write().unwrap() = Some(model.clone());
         Ok(EngineConfig {
-            model: info.model,
+            model,
             ..Default::default()
         })
     }
 
     async fn engine_lost(&self) -> DynamoError {
-        lost_after(|| self.check()).await
+        lost_after(|| async { self.check().await.map(drop) }).await
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
