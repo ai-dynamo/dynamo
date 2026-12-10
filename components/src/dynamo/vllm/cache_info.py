@@ -254,7 +254,10 @@ def recurrent_kv_layout(
     # one store can leave out blocks in the middle of its range. The event
     # does not say where, and the publisher would join the blocks on either
     # side. Dense retention caches every block.
-    if window_groups and getattr(cache, "prefix_cache_retention_interval", None) is not None:
+    if (
+        window_groups
+        and getattr(cache, "prefix_cache_retention_interval", None) is not None
+    ):
         raise ValueError(
             "Sliding-window KV events require dense prefix-cache retention: "
             "set --prefix-cache-retention-interval None"
