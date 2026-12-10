@@ -331,7 +331,6 @@ areas:
   - .gitattributes
   - .github/
   - .gitignore
-  - .lfsconfig
   - .lycheeignore
   - .pre-commit-config.yaml
   - Cargo.lock

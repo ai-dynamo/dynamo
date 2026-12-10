@@ -184,7 +184,6 @@ ci: &ci
 
 core:
   - *ci
-  - '.lfsconfig'
   - 'container/render.py'
   - 'container/Dockerfile.template'
   - 'container/context.yaml'
