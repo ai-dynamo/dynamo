@@ -6,7 +6,7 @@
 use anyhow::{Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1045,6 +1045,7 @@ mod tests {
     use super::*;
     use crate::engine::AsyncEngineContextProvider;
     use crate::pipeline::Context as EngineContext;
+    use futures::StreamExt;
 
     #[test]
     fn response_batch_policy() {
