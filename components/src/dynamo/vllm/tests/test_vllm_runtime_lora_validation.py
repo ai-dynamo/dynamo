@@ -54,6 +54,14 @@ def _assert_invalid(snapshot, cache_root, max_bytes=1024, max_rank=64):
     assert error.value.message == "invalid_lora_adapter"
 
 
+@pytest.mark.asyncio
+async def test_snapshot_validation_rejects_running_event_loop(tmp_path):
+    snapshot = _snapshot(tmp_path)
+
+    with pytest.raises(RuntimeError, match="run it off the event loop"):
+        validate_snapshot(snapshot, tmp_path, 1024, 64, ("base",))
+
+
 @pytest.mark.parametrize("relative_path", ["README.md", "nested/metadata.json"])
 def test_snapshot_rejects_files_outside_vllm_allowlist(tmp_path, relative_path):
     snapshot = _snapshot(tmp_path)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -290,6 +291,13 @@ def validate_snapshot(
     num_experts: int | tuple[int, ...] | None = None,
 ) -> Path:
     """Validate a worker-owned immutable snapshot from a worker thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("validate_snapshot blocks; run it off the event loop")
+
     try:
         if num_experts is not None:
             counts = num_experts if isinstance(num_experts, tuple) else (num_experts,)
