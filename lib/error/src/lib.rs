@@ -847,11 +847,15 @@ impl<'de> Deserialize<'de> for DynamoError {
 
         let (class, reason, public) = match reason {
             Some(reason) if valid_reason => (
-                // Only a worker overload is limited to a rank. Its legacy type
-                // on the wire is the whole-worker one, so the reason names it.
-                match representation.dp_rank {
-                    Some(rank) if reason.as_str() == "capacity.worker_overloaded" => {
+                match (stored_class, reason.as_str(), representation.dp_rank) {
+                    // The legacy type is whole-worker overload.
+                    (_, "capacity.worker_overloaded", Some(rank)) => {
                         ErrorClass::WorkerRankOverloaded(rank)
+                    }
+                    // A legacy-compatible wire type must not turn a reported
+                    // request deadline into a transport fault.
+                    (ErrorClass::ResponseTimeout, "request.deadline_exceeded", _) => {
+                        ErrorClass::DeadlineExceeded
                     }
                     _ => stored_class,
                 },
@@ -1942,6 +1946,25 @@ mod tests {
             assert_eq!(decoded.error_type(), error_type);
             assert_eq!(decoded.class(), ErrorClass::DeadlineExceeded);
         }
+    }
+
+    #[test]
+    fn request_deadline_preserves_its_identity_across_the_wire() {
+        let error = DynamoError::builder()
+            .class(ErrorClass::DeadlineExceeded)
+            .public_message("request deadline exceeded")
+            .build();
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["error_type"], "ResponseTimeout");
+
+        let decoded: DynamoError = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.error_type(), ErrorClass::DeadlineExceeded);
+        assert_eq!(decoded.reason().as_str(), "request.deadline_exceeded");
+        assert_eq!(decoded.public_message(), Some("request deadline exceeded"));
+
+        let legacy: DynamoError =
+            serde_json::from_str(r#"{"error_type":"ResponseTimeout"}"#).unwrap();
+        assert_eq!(legacy.error_type(), ErrorClass::ResponseTimeout);
     }
 
     #[test]
