@@ -137,7 +137,13 @@ Successful consumption adds no cleanup wait.
   error that migration can retry parks the lifecycle instead. A prefill that finishes the
   whole request completes the lifecycle directly.
 - Every event names the prefill worker, also while a decode worker streams the response. The
-  classifier's worker view and its gate's targets are prefill workers.
+  classifier's worker view and its gate's targets are prefill workers. The exception is a
+  retry that passes through because the prefill target went away between attempts. A
+  KV-routed decode host resumes the parked lifecycle and reports its own worker from `Sent`
+  on. A decode host that is not KV-routed never takes the lifecycle, so it stays parked in
+  `migration_state` and gets no event from that attempt. `Migration` aborts it with the cause
+  when the request fails. Otherwise it is dropped with the request and emits `Aborted` with no
+  cause, also after a response that completed.
 - Two states classify and queue nothing, and `PrefillRouter` logs both: no prefill target
   (the request passes through to decode), and a prefill target that is not KV-routed.
 - `decode_busy_threshold_frac` is enforced by neither hop: the decode queue is a pass-through
