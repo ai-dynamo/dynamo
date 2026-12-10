@@ -213,6 +213,14 @@ mod tests {
                 .contains("subagent-affinity-auth-key must not be empty"),
             "{error}"
         );
+        // The sidecar's flag refuses a zero; `validate` refuses it for every other caller.
+        let error = resolve(r#"{"model_path": "org/model", "context_length": 0}"#).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("context-length must be greater than zero"),
+            "{error}"
+        );
     }
 
     #[test]
