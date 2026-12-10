@@ -284,9 +284,14 @@ def _fake_mx_source(
                 epoch=epoch, readers=readers, waiting_writers=waiting_writers
             )
 
+        def close():
+            # A session that closes early did not read what the script says it reads.
+            assert next(states, None) is None
+            events.append("close session")
+
         nonce = server_nonces.pop(0) if server_nonces else "server"
         return SimpleNamespace(
-            close=lambda: events.append("close session"),
+            close=close,
             identity=(nonce, "GPU-a"),
             lease_state=lease_state,
         )
@@ -327,9 +332,9 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     socket_path = tmp_path / "gms.sock"
     socket_path.touch()
     # Stopped while serving: a stop before the lease means nothing is served.
-    _fake_mx_source(
-        monkeypatch, events, [[(1, 1, 0), stop.set, (1, 1, 0)]], publish_error
-    )
+    # A failed publish ends the session before it reads its lease again.
+    states = [(1, 1, 0)] if publish_error else [(1, 1, 0), stop.set, (1, 1, 0)]
+    _fake_mx_source(monkeypatch, events, [states], publish_error)
     monkeypatch.setattr(mx_source, "_LEASE_POLL_SECONDS", 0)
 
     if publish_error is None:
@@ -454,6 +459,28 @@ def test_mx_source_serves_a_restarted_server_that_reuses_an_epoch(
 
 @pytest.mark.vllm
 @_needs_mx_and_torch
+@pytest.mark.timeout(10)
+def test_mx_source_stops_after_a_writer_gave_up(monkeypatch, tmp_path):
+    import threading
+
+    events = []
+    stop = threading.Event()
+    socket_path = tmp_path / "gms.sock"
+    socket_path.touch()
+    # The writer gave up, so epoch 1 stays and is not served; then the stop comes.
+    _fake_mx_source(
+        monkeypatch, events, [[(1, 2, 0), (1, 1, 1)], [stop.set, (1, 1, 0)]]
+    )
+    monkeypatch.setattr(mx_source, "_LEASE_POLL_SECONDS", 0)
+
+    mx_source.serve(str(socket_path), 0, 0, {}, stop)
+
+    assert events.count("close session") == 2
+
+
+@pytest.mark.vllm
+@_needs_mx_and_torch
+@pytest.mark.timeout(10)
 def test_mx_source_waits_for_the_commit_until_stopped(monkeypatch, tmp_path):
     import threading
 
