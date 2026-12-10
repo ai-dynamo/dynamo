@@ -329,7 +329,10 @@ The frontend listens on port 8000 (override with `DYN_HTTP_PORT`). Worker metric
 
 ### Testing with OpenCode
 
-[OpenCode](https://github.com/opencode-ai/opencode) is an open-source AI coding agent with built-in support for subagents, tool calling, and OpenAI-compatible endpoints. The [Dynamo provider fork](https://github.com/ishandhanani/opencode/tree/idhanani/dynamo-provider) injects `nvext.session_control` on subagent requests, giving each spawned agent its own Dynamo streaming session with sticky routing and KV isolation.
+> [!WARNING]
+> This example is temporarily unavailable because its Dynamo provider fork is no longer accessible at the published address. The steps below require an existing checkout of that fork.
+
+[OpenCode](https://github.com/opencode-ai/opencode) is an open-source AI coding agent with built-in support for subagents, tool calling, and OpenAI-compatible endpoints. The Dynamo provider fork injects `nvext.session_control` on subagent requests, giving each spawned agent its own Dynamo streaming session with sticky routing and KV isolation.
 
 ```bash
 # Terminal 1 -- launch Dynamo with session control + tool/reasoning parsers
