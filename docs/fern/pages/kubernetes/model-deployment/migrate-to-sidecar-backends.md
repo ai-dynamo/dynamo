@@ -20,7 +20,7 @@ Before you switch, check the [sidecar support matrix](../../developer-guide/know
 | SGLang | v0.5.23 or later, started with `SGLANG_RUST_SERVER=1`. Earlier SGLang releases serve the `sglang.runtime.v1` gRPC API, which the 1.6.x and 1.7.x sidecars used; it is deprecated, and `sglang.api.v1` is a breaking change from it |
 | TensorRT-LLM | A 1.4.0 release candidate or nightly with OpenEngine gRPC; KV-aware routing needs `1.4.0a0.dev202610180820` or later |
 
-The sidecar and engine each speak a versioned gRPC contract. For the proto version of every Dynamo and engine release, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
+The sidecar and engine each speak a versioned gRPC contract. For the proto version built into each Dynamo release and links to each engine's release notes, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 The example manifests pull the Dynamo images from `nvcr.io/nvidia/ai-dynamo` and leave every image tag as `<tag>`. Set the Dynamo images to a Dynamo release and the engine image to a release that meets the requirements above.
 
@@ -67,7 +67,7 @@ Dynamo parses tool calls and reasoning in the frontend, so set the Dynamo parser
 - **Engine older than `vllm-proto` 0.6.0:** start vLLM with `--reasoning-parser none`. If a Dynamo parser is set, the sidecar refuses to register an older engine that runs a reasoning parser. On these engines, grammars apply from the first generated token and thinking budgets are not available.
 - **Model that does not reason:** start vLLM with `--reasoning-parser none`.
 
-For the `vllm-proto` version of each vLLM release, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
+To find the `vllm-proto` version a vLLM release serves, see the [vLLM release notes](https://github.com/vllm-project/vllm/releases). [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions) lists the version built into each Dynamo sidecar.
 
 ## Examples
 
