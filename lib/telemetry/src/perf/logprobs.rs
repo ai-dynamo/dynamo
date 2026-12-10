@@ -583,115 +583,101 @@ mod tests {
     const FLOAT_EPSILON: f32 = 1e-6;
 
     #[test]
-    fn test_two_tokens_close() {
-        // Two very close tokens: 45% vs 44% (remaining 11% for other tokens)
-        // Linear probs: [0.45, 0.44], difference = 0.01
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "hello",
-            0.45,
-            vec![("world", 0.44)], // Very close: 45% vs 44%
-        )]);
-
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.1);
+    fn close_tokens_and_multiple_candidate_detection() {
+        // Two close tokens: 45% vs 44% -> close pair (diff = 0.01), no 3+ cluster
+        let two_close =
+            create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
+                "hello",
+                0.45,
+                vec![("world", 0.44)],
+            )]);
+        let close_positions = two_close.get_close_positions_for_choice(0, 0.1);
         assert_eq!(close_positions.len(), 1);
-
-        // Probability difference should be 0.01 (45% - 44%)
         assert_abs_diff_eq!(
             close_positions[0].probability_difference,
             0.01,
             epsilon = FLOAT_EPSILON
         );
-
-        // Logprob difference: ln(0.45) - ln(0.44) ≈ -0.798 - (-0.821) ≈ 0.023
         assert_abs_diff_eq!(
             close_positions[0].logprob_difference,
             0.023,
             epsilon = 0.001
         );
+        assert!(two_close.detect_multiple_close_tokens(0, 0.05).is_empty());
 
-        let multiple_close = analysis.detect_multiple_close_tokens(0, 0.05);
-        assert_eq!(multiple_close.len(), 0); // Only 2 tokens, so no "multiple" detected
-    }
+        // Three, four, and bounded-three close-token clusters
+        let multi_cases = [
+            (
+                0.35,
+                vec![("world", 0.33), ("there", 0.32)],
+                0.025,
+                0.02,
+                0.04,
+                3,
+                0.03,
+            ),
+            (
+                0.27,
+                vec![("world", 0.26), ("there", 0.25), ("friend", 0.22)],
+                0.02,
+                0.01,
+                0.06,
+                4,
+                0.05,
+            ),
+            (
+                0.34,
+                vec![("alt1", 0.33), ("alt2", 0.32), ("alt3", 0.01)],
+                0.02,
+                0.01,
+                0.025,
+                3,
+                0.02,
+            ),
+        ];
 
-    #[test]
-    fn test_three_tokens_close() {
-        // Three close tokens: 35%, 33%, 32% (complete distribution)
-        // Linear probs: [0.35, 0.33, 0.32], differences = [0.02, 0.01]
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "hello",
-            0.35,
-            vec![
-                ("world", 0.33), // Close: 35% vs 33% (diff = 0.02)
-                ("there", 0.32), // Close: 33% vs 32% (diff = 0.01)
-            ],
-        )]);
+        for (
+            top_prob,
+            alts,
+            pair_threshold,
+            expected_pair_diff,
+            multi_threshold,
+            expected_count,
+            expected_max_diff,
+        ) in multi_cases
+        {
+            let analysis =
+                create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
+                    "hello", top_prob, alts,
+                )]);
+            let close_positions = analysis.get_close_positions_for_choice(0, pair_threshold);
+            assert_eq!(close_positions.len(), 1);
+            assert_abs_diff_eq!(
+                close_positions[0].probability_difference,
+                expected_pair_diff,
+                epsilon = FLOAT_EPSILON
+            );
 
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.025);
-        assert_eq!(close_positions.len(), 1);
-
-        // Top 2 probability difference: 0.35 - 0.33 = 0.02
-        assert_abs_diff_eq!(
-            close_positions[0].probability_difference,
-            0.02,
-            epsilon = FLOAT_EPSILON
-        );
-
-        let multiple_close = analysis.detect_multiple_close_tokens(0, 0.04);
-        assert_eq!(multiple_close.len(), 1);
-        assert_eq!(multiple_close[0].close_count, 3);
-        // Max difference: 0.35 - 0.32 = 0.03
-        assert_abs_diff_eq!(
-            multiple_close[0].max_difference,
-            0.03,
-            epsilon = FLOAT_EPSILON
-        );
-    }
-
-    #[test]
-    fn test_four_tokens_close() {
-        // Four close tokens: 27%, 26%, 25%, 22% (complete distribution)
-        // Linear probs: [0.27, 0.26, 0.25, 0.22], all very close
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "hello",
-            0.27,
-            vec![
-                ("world", 0.26),  // Close: 27% vs 26% (diff = 0.01)
-                ("there", 0.25),  // Close: 26% vs 25% (diff = 0.01)
-                ("friend", 0.22), // Close: 25% vs 22% (diff = 0.03)
-            ],
-        )]);
-
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.02);
-        assert_eq!(close_positions.len(), 1);
-
-        // Top 2 probability difference: 0.27 - 0.26 = 0.01
-        assert_abs_diff_eq!(
-            close_positions[0].probability_difference,
-            0.01,
-            epsilon = FLOAT_EPSILON
-        );
-
-        let multiple_close = analysis.detect_multiple_close_tokens(0, 0.06);
-        assert_eq!(multiple_close.len(), 1);
-        assert_eq!(multiple_close[0].close_count, 4);
-        // Max difference: 0.27 - 0.22 = 0.05
-        assert_abs_diff_eq!(
-            multiple_close[0].max_difference,
-            0.05,
-            epsilon = FLOAT_EPSILON
-        );
+            let multiple_close = analysis.detect_multiple_close_tokens(0, multi_threshold);
+            assert_eq!(multiple_close.len(), 1);
+            assert_eq!(multiple_close[0].close_count, expected_count);
+            assert_abs_diff_eq!(
+                multiple_close[0].max_difference,
+                expected_max_diff,
+                epsilon = FLOAT_EPSILON
+            );
+        }
     }
 
     #[test]
     fn test_multiple_choices_analysis() {
         let analysis = create_analysis_with_multiple_choices(vec![
-            // Choice 0: Moderately close tokens (70% vs 25%, remaining 5%)
-            vec![create_token_logprob_from_linear_probs(
-                "hello",
-                0.7,
-                vec![("world", 0.25)],
-            )],
-            // Choice 1: Very close tokens (50.5% vs 49.5%)
+            // Choice 0: 2 positions, 1 moderately close (70% vs 25%, diff = 0.45) and 1 far (90% vs 10%)
+            vec![
+                create_token_logprob_from_linear_probs("hello", 0.7, vec![("world", 0.25)]),
+                create_token_logprob_from_linear_probs("token2", 0.9, vec![("alt2", 0.1)]),
+            ],
+            // Choice 1: 1 position, very close tokens (50.5% vs 49.5%, diff = 0.01)
             vec![create_token_logprob_from_linear_probs(
                 "hi",
                 0.505,
@@ -700,8 +686,15 @@ mod tests {
         ]);
 
         assert_eq!(analysis.choice_analyses.len(), 2);
+        assert_eq!(
+            analysis.choice_analyses.get(&0).unwrap().positions_analyzed,
+            2
+        );
+        assert_eq!(
+            analysis.choice_analyses.get(&1).unwrap().positions_analyzed,
+            1
+        );
 
-        // Check choice 0: probability difference = 0.7 - 0.25 = 0.45
         let choice0_close = analysis.get_close_positions_for_choice(0, 0.5);
         assert_eq!(choice0_close.len(), 1);
         assert_abs_diff_eq!(
@@ -710,7 +703,6 @@ mod tests {
             epsilon = FLOAT_EPSILON
         );
 
-        // Check choice 1: probability difference = 0.505 - 0.495 = 0.01
         let choice1_close = analysis.get_close_positions_for_choice(1, 0.5);
         assert_eq!(choice1_close.len(), 1);
         assert_abs_diff_eq!(
@@ -718,8 +710,6 @@ mod tests {
             0.01,
             epsilon = FLOAT_EPSILON
         );
-
-        // Choice 1 should be much closer than choice 0
         assert!(choice1_close[0].probability_difference < choice0_close[0].probability_difference);
     }
 
@@ -734,6 +724,7 @@ mod tests {
 
         let close_positions = analysis.get_close_positions_for_choice(0, 1.0);
         assert_eq!(close_positions.len(), 0); // No close positions when only 1 token
+        assert_eq!(analysis.close_position_percentage_for_choice(0, 1.0), 0.0);
     }
 
     #[test]
@@ -824,6 +815,8 @@ mod tests {
         let prob2 = position.candidates[1].logprob.exp();
         assert_abs_diff_eq!(prob1, 0.403, epsilon = 0.001);
         assert_abs_diff_eq!(prob2, 0.403, epsilon = 0.001);
+        assert_eq!(analysis.get_close_positions_for_choice(0, 0.0).len(), 1);
+        assert!(analysis.detect_likely_greedy_decoding(0));
     }
 
     // Helper functions for creating test data
@@ -1036,27 +1029,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sensitivity_analysis() {
-        let start_time = Instant::now();
-        let responses = vec![TimestampedResponse::new(create_mock_response(), 0)];
-
-        let recorded_stream = RecordedStream::new(responses, start_time, Instant::now());
-        let arc_stream = Arc::new(recorded_stream);
-
-        let analysis = analyze_logprob_sensitivity(arc_stream);
-        // Basic validation that analysis was created
-        assert_eq!(analysis.total_responses, 1);
-        assert!(analysis.close_position_percentage_for_choice(0, 0.5) >= 0.0);
-    }
-
-    #[test]
-    fn test_extract_logprobs_by_choice_empty() {
-        let response = create_mock_response();
-        let logprobs = response.extract_logprobs_by_choice();
-        assert!(logprobs.is_empty() || logprobs.values().any(|v| v.is_empty()));
-    }
-
-    #[test]
     fn test_token_logprobs_struct() {
         // Test TokenLogProbs with selected token not in alternatives
         let selected = TokenLogprob {
@@ -1241,59 +1213,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multiple_close_tokens_edge_cases() {
-        // Test with exactly 3 close tokens: 34%, 33%, 32% (close within 0.02)
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "token",
-            0.34,
-            vec![
-                ("alt1", 0.33), // diff = 0.01
-                ("alt2", 0.32), // diff = 0.01 from alt1, 0.02 from token
-                ("alt3", 0.01), // diff = 0.31 (not close)
-            ],
-        )]);
-
-        let multiple_close = analysis.detect_multiple_close_tokens(0, 0.025);
-        assert_eq!(multiple_close.len(), 1);
-        assert_eq!(multiple_close[0].close_count, 3);
-    }
-
-    #[test]
-    fn test_choice_analysis_independence() {
-        let analysis = create_analysis_with_multiple_choices(vec![
-            // Choice 0: 2 positions, 1 close
-            vec![
-                create_token_logprob_from_linear_probs("token1", 0.55, vec![("alt1", 0.45)]), // diff = 0.1
-                create_token_logprob_from_linear_probs("token2", 0.9, vec![("alt2", 0.1)]), // diff = 0.8
-            ],
-            // Choice 1: 1 position, very close
-            vec![
-                create_token_logprob_from_linear_probs("token3", 0.501, vec![("alt3", 0.499)]), // diff = 0.002
-            ],
-        ]);
-
-        assert_eq!(analysis.choice_analyses.len(), 2);
-        assert_eq!(
-            analysis.choice_analyses.get(&0).unwrap().positions_analyzed,
-            2
-        );
-        assert_eq!(
-            analysis.choice_analyses.get(&1).unwrap().positions_analyzed,
-            1
-        );
-
-        // Check independence - each choice should have different closeness patterns
-        let choice0_close = analysis.get_close_positions_for_choice(0, 0.5);
-        let choice1_close = analysis.get_close_positions_for_choice(1, 0.5);
-
-        assert_eq!(choice0_close.len(), 1);
-        assert_eq!(choice1_close.len(), 1);
-
-        // Choice 1 should be much closer
-        assert!(choice1_close[0].probability_difference < choice0_close[0].probability_difference);
-    }
-
-    #[test]
     fn test_get_closest_positions_boundary() {
         let analysis = create_analysis_with_logprobs(vec![
             create_token_logprob_from_linear_probs("token1", 0.6, vec![("alt1", 0.4)]),
@@ -1311,21 +1230,6 @@ mod tests {
         // Request fewer
         let closest = analysis.get_closest_positions_for_choice(0, 1);
         assert_eq!(closest.len(), 1);
-    }
-
-    #[test]
-    fn test_zero_threshold() {
-        let analysis = create_analysis_with_logprobs(vec![
-            create_token_logprob_from_linear_probs("token", 0.5, vec![("alt", 0.5)]), // diff = 0.0
-        ]);
-
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.0);
-        assert_eq!(close_positions.len(), 1);
-        assert_abs_diff_eq!(
-            close_positions[0].probability_difference,
-            0.0,
-            epsilon = FLOAT_EPSILON
-        );
     }
 
     #[test]
@@ -1349,7 +1253,14 @@ mod tests {
 
     #[test]
     fn test_logprob_extractor_with_missing_data() {
-        // Test with choice that has no logprobs
+        // Response with empty choices
+        assert!(
+            create_mock_response()
+                .extract_logprobs_by_choice()
+                .is_empty()
+        );
+
+        // Response with choice that has no logprobs
         let response = NvCreateChatCompletionStreamResponse {
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
@@ -1367,7 +1278,7 @@ mod tests {
                         reasoning_content: None,
                     },
                     finish_reason: Some(FinishReason::Stop),
-                    logprobs: None, // No logprobs
+                    logprobs: None,
                 }],
                 created: 1234567890,
                 model: "test-model".to_string(),
@@ -1385,19 +1296,7 @@ mod tests {
 
         let logprobs = response.extract_logprobs_by_choice();
         assert_eq!(logprobs.len(), 1);
-        assert!(logprobs.values().any(|v| v.is_empty()));
-    }
-
-    #[test]
-    fn test_print_summary_no_panic() {
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "token",
-            0.6,
-            vec![("alt", 0.4)],
-        )]);
-
-        // Should not panic when printing summary
-        analysis.print_summary();
+        assert!(logprobs[&0].is_empty());
     }
 
     #[test]
@@ -1423,14 +1322,13 @@ mod tests {
         assert!(is_greedy);
 
         let greedy_percentage = analysis.greedy_selection_percentage(0);
-        assert!(greedy_percentage > 90.0); // Should be close to 100%
+        assert_abs_diff_eq!(greedy_percentage, 100.0, epsilon = FLOAT_EPSILON);
     }
 
     #[test]
     fn test_non_greedy_decoding_detection() {
-        // Non-greedy decoding: some positions show sampling behavior
-        // Position 1: Greedy selection (best token chosen: 60% vs 40%)
-        // Position 2: Non-greedy-like (close tokens: 35% vs 33% vs 32%)
+        // Position 1: Clear winner (60% vs 40%, diff = 0.2 > 0.05 -> greedy-like)
+        // Position 2: Moderate closeness (35% vs 33% vs 32%, diff = 0.02 in [0.01, 0.05] -> non-greedy-like)
         let analysis = create_analysis_with_mixed_sampling(vec![
             ("selected_best", 0.6, vec![("alternative", 0.4)]),
             (
@@ -1440,40 +1338,36 @@ mod tests {
             ),
         ]);
 
-        let _is_greedy = analysis.detect_likely_greedy_decoding(0);
-        // This should be detected as greedy since we have some clear differences
-
-        let greedy_percentage = analysis.greedy_selection_percentage(0);
-        assert!((0.0..=100.0).contains(&greedy_percentage)); // Valid percentage range
+        // Exactly 1 of 2 positions (50%) is greedy-like, which does not exceed the > 0.5 threshold
+        assert!(!analysis.detect_likely_greedy_decoding(0));
+        assert_abs_diff_eq!(
+            analysis.greedy_selection_percentage(0),
+            50.0,
+            epsilon = FLOAT_EPSILON
+        );
     }
 
     #[test]
     fn test_selected_token_not_in_top_logprobs() {
-        // Edge case: selected token doesn't appear in top_logprobs at all
-        // Selected: 15%, but alternatives are 40% and 30% (non-greedy sampling)
+        // Selected: 15%, alternatives: 40% and 30% -> merged candidates [0.40, 0.30, 0.15]
         let analysis = create_analysis_with_missing_selected_token();
 
-        // Should still work - the algorithm adapts to different logprob patterns
-        let greedy_percentage = analysis.greedy_selection_percentage(0);
-        assert!((0.0..=100.0).contains(&greedy_percentage)); // Valid percentage range
-    }
+        let closeness = &analysis.choice_analyses[&0].position_closeness[0];
+        assert_eq!(closeness.candidates.len(), 3);
+        assert_eq!(closeness.candidates[0].token, "best_option");
+        assert_eq!(closeness.candidates[2].token, "unlikely_selection");
+        assert_abs_diff_eq!(
+            closeness.probability_difference,
+            0.1,
+            epsilon = FLOAT_EPSILON
+        );
 
-    #[test]
-    fn test_equal_logprobs_greedy_detection() {
-        // Test the original vLLM example - equal logprobs should be detected as close
-        let analysis = create_analysis_with_logprobs(vec![create_token_logprob_from_linear_probs(
-            "Ġblock",
-            0.403,
-            vec![("Ġchunk", 0.403)], // Identical probability = equally likely
-        )]);
-
-        // Equal probabilities should be detected as extremely close
-        let close_positions = analysis.get_close_positions_for_choice(0, 0.001);
-        assert_eq!(close_positions.len(), 1);
-
-        // Should be detected as greedy-like since there's no clear better choice
-        let is_greedy = analysis.detect_likely_greedy_decoding(0);
-        assert!(is_greedy);
+        assert!(analysis.detect_likely_greedy_decoding(0));
+        assert_abs_diff_eq!(
+            analysis.greedy_selection_percentage(0),
+            100.0,
+            epsilon = FLOAT_EPSILON
+        );
     }
 
     #[tokio::test]

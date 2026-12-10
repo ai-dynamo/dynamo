@@ -490,22 +490,11 @@ mod tests {
     }
 
     #[test]
-    fn shared_prefix_yields_shared_leading_hash_ids() {
-        let mut mapper = RollingHashIdMapper::new(2);
-        let prefix = vec![1u32, 2, 3, 4];
-        let extended = vec![1u32, 2, 3, 4, 5, 6];
-
-        let prefix_ids = mapper.hash_token_blocks(&prefix);
-        let extended_ids = mapper.hash_token_blocks(&extended);
-
-        assert_eq!(prefix_ids.len(), 2);
-        assert_eq!(extended_ids.len(), 3);
-        assert_eq!(extended_ids[..2], prefix_ids[..]);
-    }
-
-    #[test]
     fn mapper_state_is_reused_across_requests() {
         let mut mapper = RollingHashIdMapper::new(4);
+        assert_eq!(mapper.block_size(), 4);
+        assert!(mapper.hash_token_blocks(&[]).is_empty());
+
         let request_a = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
         let request_b = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
         let request_c = vec![10u32, 20, 30, 40, 99, 99, 99, 99];
@@ -514,11 +503,25 @@ mod tests {
         let ids_b = mapper.hash_token_blocks(&request_b);
         let ids_c = mapper.hash_token_blocks(&request_c);
 
+        assert_eq!(
+            ids_a.len(),
+            2,
+            "exact block boundary must not add partial id"
+        );
         assert_eq!(ids_a, ids_b);
         assert_eq!(ids_c[0], ids_a[0], "shared first block should keep its id");
         assert_ne!(
             ids_c[1], ids_a[1],
             "diverging tail block must get a fresh id"
+        );
+
+        // Trailing partial blocks preserve replay capacity with distinct tail ids.
+        let mut partial_mapper = RollingHashIdMapper::new(4);
+        assert_eq!(partial_mapper.hash_token_blocks(&[1, 2, 3]), vec![0]);
+        assert_eq!(partial_mapper.hash_token_blocks(&[1, 2, 3, 4]), vec![1]);
+        assert_eq!(
+            partial_mapper.hash_token_blocks(&[1, 2, 3, 4, 5, 6]),
+            vec![1, 2]
         );
     }
 
@@ -544,20 +547,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_token_input_yields_empty_hash_ids() {
-        let mut mapper = RollingHashIdMapper::new(4);
-        assert!(mapper.hash_token_blocks(&[]).is_empty());
-    }
-
-    #[test]
-    fn trailing_partial_block_preserves_replay_capacity() {
-        let mut mapper = RollingHashIdMapper::new(4);
-
-        assert_eq!(mapper.hash_token_blocks(&[1, 2, 3]), vec![0]);
-        assert_eq!(mapper.hash_token_blocks(&[1, 2, 3, 4, 5, 6]), vec![1, 2]);
-    }
-
-    #[test]
     fn trailing_partial_block_uses_shared_chain_contract() {
         let tokens = vec![1u32, 2, 3, 4, 5, 6];
         let request = Request::builder().tokens(tokens.clone()).build().unwrap();
@@ -571,17 +560,6 @@ mod tests {
         expected.push(compute_next_sequence_hash(expected[0], tail_block_hash));
 
         assert_eq!(sequence_hashes_for_tokens(&tokens, 4).unwrap(), expected);
-    }
-
-    #[test]
-    fn exact_block_boundary_does_not_add_partial_hash_id() {
-        let mut mapper = RollingHashIdMapper::new(4);
-
-        assert_eq!(mapper.hash_token_blocks(&[1, 2, 3, 4]), vec![0]);
-        assert_eq!(
-            mapper.hash_token_blocks(&[1, 2, 3, 4, 5, 6, 7, 8]),
-            vec![0, 1]
-        );
     }
 
     #[test]
@@ -604,183 +582,105 @@ mod tests {
     }
 
     #[test]
-    fn row_omits_timestamp_and_delay_when_absent() {
-        let row = MooncakeRow {
-            session_id: Some("s".to_string()),
-            input_length: Some(4),
-            output_length: Some(1),
-            hash_ids: Some(vec![0, 1]),
-            timestamp: None,
-            delay: None,
-            ..Default::default()
-        };
-        let rendered: Value = serde_json::to_value(&row).unwrap();
-        assert!(rendered.get("timestamp").is_none());
-        assert!(rendered.get("delay").is_none());
-        assert_eq!(rendered["hash_ids"], json!([0, 1]));
-    }
-
-    #[test]
-    fn row_serializes_optional_fields_when_set() {
-        let with_timestamp = MooncakeRow {
-            session_id: Some("s".to_string()),
-            input_length: Some(4),
-            output_length: Some(1),
-            hash_ids: Some(vec![]),
-            timestamp: Some(0.0),
-            delay: None,
-            ..Default::default()
-        };
-        let with_delay = MooncakeRow {
-            session_id: Some("s".to_string()),
-            input_length: Some(4),
-            output_length: Some(1),
-            hash_ids: Some(vec![]),
-            timestamp: None,
-            delay: Some(123.0),
-            ..Default::default()
-        };
-        let v_ts: Value = serde_json::to_value(&with_timestamp).unwrap();
-        let v_dl: Value = serde_json::to_value(&with_delay).unwrap();
-        assert_eq!(v_ts["timestamp"], json!(0.0));
-        assert!(v_ts.get("delay").is_none());
-        assert_eq!(v_dl["delay"], json!(123.0));
-        assert!(v_dl.get("timestamp").is_none());
-    }
-
-    #[test]
-    fn row_deserializes_canonical_field_names() {
-        let raw = r#"{"session_id":"s","input_length":4,"output_length":1,"hash_ids":[0,1],"timestamp":12.5,"delay":3.0}"#;
-        let row: MooncakeRow = serde_json::from_str(raw).unwrap();
-        assert_eq!(row.session_id.as_deref(), Some("s"));
-        assert_eq!(row.input_length, Some(4));
-        assert_eq!(row.output_length, Some(1));
-        assert_eq!(row.hash_ids, Some(vec![0, 1]));
-        assert_eq!(row.timestamp, Some(12.5));
-        assert_eq!(row.delay, Some(3.0));
-    }
-
-    #[test]
-    fn row_deserializes_upstream_mooncake_aliases() {
-        let raw = r#"{"input_tokens":4,"output_tokens":1,"hash_ids":[0,1],"created_time":12.5,"delay_ms":3.0}"#;
-        let row: MooncakeRow = serde_json::from_str(raw).unwrap();
-        assert_eq!(row.input_length, Some(4));
-        assert_eq!(row.output_length, Some(1));
-        assert_eq!(row.timestamp, Some(12.5));
-        assert_eq!(row.delay, Some(3.0));
-    }
-
-    #[test]
-    fn row_alias_input_round_trips_to_canonical_fields() {
-        let raw = r#"{"input_tokens":8,"output_tokens":2,"created_time":12.5,"delay_ms":3.0}"#;
-        let mut row: MooncakeRow = serde_json::from_str(raw).unwrap();
-
-        let tokens: Vec<u32> = (0..row.input_length.unwrap() as u32).collect();
-        let mut mapper = RollingHashIdMapper::new(4);
-        row.hash_ids = Some(mapper.hash_token_blocks(&tokens));
-
-        let rendered: Value = serde_json::to_value(&row).unwrap();
-        assert_eq!(rendered["input_length"], json!(8));
-        assert_eq!(rendered["output_length"], json!(2));
-        assert_eq!(rendered["timestamp"], json!(12.5));
-        assert_eq!(rendered["delay"], json!(3.0));
-        assert_eq!(rendered["hash_ids"], json!([0, 1]));
-        assert!(rendered.get("input_tokens").is_none());
-        assert!(rendered.get("output_tokens").is_none());
-        assert!(rendered.get("created_time").is_none());
-        assert!(rendered.get("delay_ms").is_none());
-    }
-
-    #[test]
     fn row_replay_fields_round_trip_canonical_and_alias_inputs() {
+        // Canonical fields round-trip without renaming.
         let canonical = r#"{"request_id":"r1","session_id":"s","input_length":8,"output_length":3,"output_token_ids":[101,102,103],"hash_ids":[0,1],"timestamp":12.5,"delay":3.0}"#;
         let row: MooncakeRow = serde_json::from_str(canonical).unwrap();
         assert_eq!(row.request_id.as_deref(), Some("r1"));
+        assert_eq!(row.session_id.as_deref(), Some("s"));
+        assert_eq!(row.input_length, Some(8));
         assert_eq!(row.output_length, Some(3));
         assert_eq!(row.output_token_ids, Some(vec![101, 102, 103]));
+        assert_eq!(row.hash_ids, Some(vec![0, 1]));
+        assert_eq!(row.timestamp, Some(12.5));
+        assert_eq!(row.delay, Some(3.0));
 
         let rendered: Value = serde_json::to_value(&row).unwrap();
         assert_eq!(rendered["request_id"], json!("r1"));
+        assert_eq!(rendered["input_length"], json!(8));
+        assert_eq!(rendered["output_length"], json!(3));
         assert_eq!(rendered["output_token_ids"], json!([101, 102, 103]));
+        assert_eq!(rendered["timestamp"], json!(12.5));
+        assert_eq!(rendered["delay"], json!(3.0));
+        assert_eq!(rendered["hash_ids"], json!([0, 1]));
+        for alias in ["input_tokens", "output_tokens", "created_time", "delay_ms"] {
+            assert!(rendered.get(alias).is_none());
+        }
         let decoded: MooncakeRow = serde_json::from_value(rendered).unwrap();
         assert_eq!(decoded.request_id.as_deref(), Some("r1"));
         assert_eq!(decoded.output_token_ids, Some(vec![101, 102, 103]));
 
-        let aliased = r#"{"request_id":"r2","input_tokens":4,"output_tokens":2,"output_token_ids":[201,202],"hash_ids":[7],"created_time":1.5,"delay_ms":0.5}"#;
-        let row: MooncakeRow = serde_json::from_str(aliased).unwrap();
-        assert_eq!(row.request_id.as_deref(), Some("r2"));
-        assert_eq!(row.input_length, Some(4));
-        assert_eq!(row.output_length, Some(2));
-        assert_eq!(row.output_token_ids, Some(vec![201, 202]));
-
-        let rendered: Value = serde_json::to_value(&row).unwrap();
-        assert_eq!(rendered["input_length"], json!(4));
-        assert_eq!(rendered["output_length"], json!(2));
-        assert_eq!(rendered["output_token_ids"], json!([201, 202]));
-        assert!(rendered.get("input_tokens").is_none());
-        assert!(rendered.get("output_tokens").is_none());
-    }
-
-    #[test]
-    fn row_canonical_input_round_trips_without_renaming() {
-        let raw = r#"{"input_length":8,"output_length":2,"timestamp":12.5,"delay":3.0}"#;
-        let mut row: MooncakeRow = serde_json::from_str(raw).unwrap();
-
+        // Upstream Mooncake aliases normalize to canonical field names on serialization.
+        let aliased = r#"{"request_id":"r2","input_tokens":8,"output_tokens":2,"output_token_ids":[201,202],"created_time":1.5,"delay_ms":0.5}"#;
+        let mut row: MooncakeRow = serde_json::from_str(aliased).unwrap();
         let tokens: Vec<u32> = (0..row.input_length.unwrap() as u32).collect();
         let mut mapper = RollingHashIdMapper::new(4);
         row.hash_ids = Some(mapper.hash_token_blocks(&tokens));
+        assert_eq!(row.request_id.as_deref(), Some("r2"));
+        assert_eq!(row.input_length, Some(8));
+        assert_eq!(row.output_length, Some(2));
+        assert_eq!(row.output_token_ids, Some(vec![201, 202]));
+        assert_eq!(row.timestamp, Some(1.5));
+        assert_eq!(row.delay, Some(0.5));
 
         let rendered: Value = serde_json::to_value(&row).unwrap();
         assert_eq!(rendered["input_length"], json!(8));
         assert_eq!(rendered["output_length"], json!(2));
-        assert_eq!(rendered["timestamp"], json!(12.5));
-        assert_eq!(rendered["delay"], json!(3.0));
+        assert_eq!(rendered["output_token_ids"], json!([201, 202]));
+        assert_eq!(rendered["timestamp"], json!(1.5));
+        assert_eq!(rendered["delay"], json!(0.5));
         assert_eq!(rendered["hash_ids"], json!([0, 1]));
-        assert!(rendered.get("input_tokens").is_none());
-        assert!(rendered.get("output_tokens").is_none());
-        assert!(rendered.get("created_time").is_none());
-        assert!(rendered.get("delay_ms").is_none());
-    }
+        for alias in ["input_tokens", "output_tokens", "created_time", "delay_ms"] {
+            assert!(rendered.get(alias).is_none());
+        }
 
-    #[test]
-    fn row_deserializes_with_missing_optional_fields() {
-        let raw = r#"{"output_length":2}"#;
-        let row: MooncakeRow = serde_json::from_str(raw).unwrap();
-        assert_eq!(row.session_id, None);
-        assert_eq!(row.input_length, None);
-        assert_eq!(row.output_length, Some(2));
-        assert_eq!(row.hash_ids, None);
-        assert_eq!(row.timestamp, None);
-        assert_eq!(row.delay, None);
-        assert_eq!(row.priority, None);
-        assert_eq!(row.strict_priority, None);
-        assert_eq!(row.policy_class, None);
-        let rendered: Value = serde_json::to_value(&row).unwrap();
-        assert!(rendered.get("priority").is_none());
-        assert!(rendered.get("strict_priority").is_none());
-        assert!(rendered.get("policy_class").is_none());
-        assert!(rendered.get("request_id").is_none());
-        assert!(rendered.get("output_token_ids").is_none());
-    }
+        // Absent optional fields are omitted; individual timestamp/delay and priority fields round-trip.
+        let sparse: MooncakeRow = serde_json::from_str(r#"{"output_length":2}"#).unwrap();
+        assert_eq!(sparse.session_id, None);
+        assert_eq!(sparse.input_length, None);
+        assert_eq!(sparse.output_length, Some(2));
+        assert_eq!(sparse.hash_ids, None);
+        assert_eq!(sparse.timestamp, None);
+        assert_eq!(sparse.delay, None);
+        assert_eq!(sparse.priority, None);
+        assert_eq!(sparse.strict_priority, None);
+        assert_eq!(sparse.policy_class, None);
+        let sparse_json: Value = serde_json::to_value(&sparse).unwrap();
+        for omitted in [
+            "timestamp",
+            "delay",
+            "priority",
+            "strict_priority",
+            "policy_class",
+            "request_id",
+            "output_token_ids",
+        ] {
+            assert!(sparse_json.get(omitted).is_none());
+        }
 
-    #[test]
-    fn row_round_trips_priorities() {
+        let ts_only: Value = serde_json::to_value(MooncakeRow {
+            timestamp: Some(0.0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(ts_only["timestamp"], json!(0.0));
+        assert!(ts_only.get("delay").is_none());
+
         for priority in [Some(7), Some(0), Some(-3)] {
-            let raw = json!({
+            let prio_row: MooncakeRow = serde_json::from_value(json!({
                 "output_length": 2,
                 "priority": priority,
                 "strict_priority": 9,
                 "policy_class": "latency"
-            });
-            let row: MooncakeRow = serde_json::from_value(raw).unwrap();
-            assert_eq!(row.priority, priority);
-            assert_eq!(row.strict_priority, Some(9));
-            assert_eq!(row.policy_class.as_deref(), Some("latency"));
-
-            let rendered: Value = serde_json::to_value(&row).unwrap();
-            assert_eq!(rendered["priority"], json!(priority.unwrap()));
-            assert_eq!(rendered["strict_priority"], json!(9));
-            assert_eq!(rendered["policy_class"], json!("latency"));
+            }))
+            .unwrap();
+            assert_eq!(prio_row.priority, priority);
+            assert_eq!(prio_row.strict_priority, Some(9));
+            assert_eq!(prio_row.policy_class.as_deref(), Some("latency"));
+            let rendered_prio: Value = serde_json::to_value(&prio_row).unwrap();
+            assert_eq!(rendered_prio["priority"], json!(priority.unwrap()));
+            assert_eq!(rendered_prio["strict_priority"], json!(9));
+            assert_eq!(rendered_prio["policy_class"], json!("latency"));
         }
     }
 

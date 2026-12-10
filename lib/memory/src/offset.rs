@@ -106,178 +106,71 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_buffer_new_valid() {
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
-        assert_eq!(offset_buf.offset(), 100);
-        assert_eq!(offset_buf.size(), 200);
-    }
-
-    #[test]
-    fn test_offset_buffer_new_zero_offset() {
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base.clone(), 0, 1024).expect("should succeed");
-        assert_eq!(offset_buf.offset(), 0);
-        assert_eq!(offset_buf.size(), 1024);
-        assert_eq!(offset_buf.addr(), base.addr());
-    }
-
-    #[test]
-    fn test_offset_buffer_new_at_end() {
-        let base = create_test_buffer(1024);
-        // Offset at exact end with zero size should succeed
-        let offset_buf = OffsetBuffer::new(base, 1024, 0).expect("should succeed");
-        assert_eq!(offset_buf.offset(), 1024);
-        assert_eq!(offset_buf.size(), 0);
-    }
-
-    #[test]
-    fn test_offset_buffer_new_invalid_offset() {
-        let base = create_test_buffer(1024);
-        // Offset beyond bounds
-        let result = OffsetBuffer::new(base, 1025, 0);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_offset_buffer_new_invalid_size() {
-        let base = create_test_buffer(1024);
-        // Size exceeds remaining space
-        let result = OffsetBuffer::new(base, 100, 1000);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_offset_buffer_new_size_overflow() {
-        let base = create_test_buffer(1024);
-        // offset + size would overflow usize
-        let result = OffsetBuffer::new(base, usize::MAX, 1);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_offset_buffer_from_inner_address_valid() {
+    fn offset_buffer_new_bounds() {
         let base = create_test_buffer(1024);
         let base_addr = base.addr();
-        let offset_buf =
-            OffsetBuffer::from_inner_address(base, base_addr + 100, 200).expect("should succeed");
-        assert_eq!(offset_buf.offset(), 100);
-        assert_eq!(offset_buf.size(), 200);
+
+        for (offset, size) in [(100, 200), (0, 1024), (1024, 0)] {
+            let offset_buf = OffsetBuffer::new(base.clone(), offset, size).expect("should succeed");
+            assert_eq!(offset_buf.offset(), offset);
+            assert_eq!(offset_buf.size(), size);
+            assert_eq!(offset_buf.addr(), base_addr + offset);
+        }
+
+        // Out-of-bounds offset, out-of-bounds size, and offset + size overflow
+        for (offset, size) in [(1025, 0), (100, 1000), (usize::MAX, 1)] {
+            assert!(OffsetBuffer::new(base.clone(), offset, size).is_err());
+        }
     }
 
     #[test]
-    fn test_offset_buffer_from_inner_address_at_start() {
+    fn offset_buffer_from_inner_address_bounds() {
         let base = create_test_buffer(1024);
         let base_addr = base.addr();
-        let offset_buf = OffsetBuffer::from_inner_address(base.clone(), base_addr, 1024)
-            .expect("should succeed");
-        assert_eq!(offset_buf.offset(), 0);
-        assert_eq!(offset_buf.addr(), base.addr());
+
+        for (addr, size, expected_offset) in [(base_addr + 100, 200, 100), (base_addr, 1024, 0)] {
+            let offset_buf =
+                OffsetBuffer::from_inner_address(base.clone(), addr, size).expect("should succeed");
+            assert_eq!(offset_buf.offset(), expected_offset);
+            assert_eq!(offset_buf.size(), size);
+            assert_eq!(offset_buf.addr(), addr);
+        }
+
+        // Overflow, before base region, and end beyond base region
+        for (addr, size) in [
+            (usize::MAX, 1),
+            (base_addr.saturating_sub(1), 100),
+            (base_addr + 900, 200),
+        ] {
+            assert!(OffsetBuffer::from_inner_address(base.clone(), addr, size).is_err());
+        }
     }
 
     #[test]
-    fn test_offset_buffer_from_inner_address_overflow() {
-        let base = create_test_buffer(1024);
-        // address + size would overflow
-        let result = OffsetBuffer::from_inner_address(base, usize::MAX, 1);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_offset_buffer_from_inner_address_out_of_bounds_before() {
-        let base = create_test_buffer(1024);
-        let base_addr = base.addr();
-        // Address before base region
-        let result = OffsetBuffer::from_inner_address(base, base_addr.saturating_sub(1), 100);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_offset_buffer_from_inner_address_out_of_bounds_after() {
+    fn offset_buffer_descriptors_and_traits() {
         let base = create_test_buffer(1024);
         let base_addr = base.addr();
-        // End address beyond base region
-        let result = OffsetBuffer::from_inner_address(base, base_addr + 900, 200);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_offset_buffer_accessors() {
-        let base = create_test_buffer(1024);
-        let base_addr = base.addr();
+        let base_kind = base.storage_kind();
         let offset_buf = OffsetBuffer::new(base, 256, 512).expect("should succeed");
 
         assert_eq!(offset_buf.offset(), 256);
         assert_eq!(offset_buf.base().addr(), base_addr);
         assert_eq!(offset_buf.base().size(), 1024);
-    }
-
-    #[test]
-    fn test_offset_buffer_memory_descriptor_addr() {
-        let base = create_test_buffer(1024);
-        let base_addr = base.addr();
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
-
-        // addr() should return base_addr + offset
-        assert_eq!(offset_buf.addr(), base_addr + 100);
-    }
-
-    #[test]
-    fn test_offset_buffer_memory_descriptor_size() {
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
-        assert_eq!(offset_buf.size(), 200);
-    }
-
-    #[test]
-    fn test_offset_buffer_memory_descriptor_storage_kind() {
-        let base = create_test_buffer(1024);
-        let base_kind = base.storage_kind();
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
-
-        // storage_kind should match the base
+        assert_eq!(offset_buf.addr(), base_addr + 256);
+        assert_eq!(offset_buf.size(), 512);
         assert_eq!(offset_buf.storage_kind(), base_kind);
-    }
+        assert!(offset_buf.as_any().downcast_ref::<OffsetBuffer>().is_some());
+        // Should return None since base SystemStorage has no NIXL descriptor
+        assert!(offset_buf.nixl_descriptor().is_none());
 
-    #[test]
-    fn test_offset_buffer_as_any() {
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
-
-        // Should be able to downcast to OffsetBuffer
-        let any_ref = offset_buf.as_any();
-        assert!(any_ref.downcast_ref::<OffsetBuffer>().is_some());
-    }
-
-    #[test]
-    fn test_offset_buffer_clone() {
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
         let cloned = offset_buf.clone();
-
         assert_eq!(offset_buf.addr(), cloned.addr());
         assert_eq!(offset_buf.size(), cloned.size());
         assert_eq!(offset_buf.offset(), cloned.offset());
-    }
 
-    #[test]
-    fn test_offset_buffer_debug() {
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
         let debug_str = format!("{:?}", offset_buf);
-
         assert!(debug_str.contains("OffsetBuffer"));
         assert!(debug_str.contains("offset"));
         assert!(debug_str.contains("size"));
-    }
-
-    #[test]
-    fn test_offset_buffer_nixl_descriptor_none() {
-        // SystemStorage doesn't have a NIXL descriptor
-        let base = create_test_buffer(1024);
-        let offset_buf = OffsetBuffer::new(base, 100, 200).expect("should succeed");
-
-        // Should return None since base has no NIXL descriptor
-        assert!(offset_buf.nixl_descriptor().is_none());
     }
 }

@@ -304,28 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn test_no_lora_returns_all_workers() {
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(None, &workers);
-        assert_eq!(result.len(), 3);
-    }
-
-    #[test]
-    fn test_not_in_routing_table_returns_all() {
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("unknown-lora"), &workers);
-        assert_eq!(result.len(), 3);
-    }
-
-    #[test]
     fn test_unknown_runtime_lora_hrw_pins_one_worker() {
         let rt = LoraRoutingTable::new();
         let st = LoraStateTracker::new();
@@ -374,185 +352,67 @@ mod tests {
     }
 
     #[test]
-    fn test_not_in_routing_table_narrows_to_loaded_workers() {
-        // No routing-table entry (controller disabled / pre-first-tick), but the state
-        // tracker knows the adapter is loaded on a subset of workers. The fallback must
-        // narrow to those known-loaded workers rather than scattering to all available.
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-        st.handle_mdc_addition(make_worker(2), &make_lora_info("lora-a"));
-
-        let filter = LoraFilter::new(rt, st);
+    fn filter_base_and_unallocated_lora_fallbacks() {
         let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-a"), &workers);
-        assert_eq!(result.len(), 1);
-        assert!(result.contains_key(&2));
-    }
-
-    #[test]
-    fn test_not_in_routing_table_loaded_worker_unavailable_falls_back_to_all() {
-        // The adapter is known-loaded, but on a worker that is not in the available set.
-        // With no usable loaded worker, the fallback returns all available workers so the
-        // request stays routable.
-        let rt = LoraRoutingTable::new();
         let st = LoraStateTracker::new();
+        let filter = LoraFilter::new(LoraRoutingTable::new(), st.clone());
+
+        // Base model (None) and unknown LoRA both return all available workers
+        assert_eq!(filter.filter_workers_for_lora(None, &workers).len(), 3);
+        assert_eq!(
+            filter
+                .filter_workers_for_lora(Some("unknown-lora"), &workers)
+                .len(),
+            3
+        );
+
+        // Loaded only on an unavailable worker (9) -> falls back to all available workers
         st.handle_mdc_addition(make_worker(9), &make_lora_info("lora-a"));
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-a"), &workers);
-        assert_eq!(result.len(), 3);
-    }
-
-    #[test]
-    fn test_active_lora_filters_to_loaded_workers() {
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-
-        rt.update_allocation(
-            "lora-a".to_string(),
-            LoraReplicaConfig {
-                lora_name: "lora-a".to_string(),
-                replica_factor: 2,
-                replica_set: vec![make_worker(1), make_worker(2)],
-                updated_at: Instant::now(),
-                is_active: true,
-            },
-        );
-        st.handle_mdc_addition(make_worker(1), &make_lora_info("lora-a"));
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-a"), &workers);
-        assert_eq!(result.len(), 1);
-        assert!(result.contains_key(&1));
-    }
-
-    #[test]
-    fn test_active_lora_falls_back_to_replica_set() {
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-
-        rt.update_allocation(
-            "lora-a".to_string(),
-            LoraReplicaConfig {
-                lora_name: "lora-a".to_string(),
-                replica_factor: 2,
-                replica_set: vec![make_worker(1), make_worker(2)],
-                updated_at: Instant::now(),
-                is_active: true,
-            },
-        );
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-a"), &workers);
-        assert_eq!(result.len(), 2);
-        assert!(result.contains_key(&1));
-        assert!(result.contains_key(&2));
-    }
-
-    #[test]
-    fn test_inactive_lora_cold_start_pin() {
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-
-        rt.update_allocation(
-            "lora-b".to_string(),
-            LoraReplicaConfig {
-                lora_name: "lora-b".to_string(),
-                replica_factor: 1,
-                replica_set: vec![make_worker(2)],
-                updated_at: Instant::now(),
-                is_active: false,
-            },
-        );
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-b"), &workers);
-        assert_eq!(result.len(), 1);
-        assert!(result.contains_key(&2));
-    }
-
-    #[test]
-    fn test_inactive_pin_worker_unavailable_uses_bounded_pin() {
-        // Inactive cold-start pin worker is gone and the adapter is loaded nowhere: the fallback
-        // must bound to a SINGLE deterministic HRW-pinned available worker, not scatter to all.
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-
-        rt.update_allocation(
-            "lora-b".to_string(),
-            LoraReplicaConfig {
-                lora_name: "lora-b".to_string(),
-                replica_factor: 1,
-                replica_set: vec![make_worker(5)],
-                updated_at: Instant::now(),
-                is_active: false,
-            },
-        );
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-b"), &workers);
         assert_eq!(
-            result.len(),
-            1,
-            "must bound to one worker, not scatter to all three"
+            filter
+                .filter_workers_for_lora(Some("lora-a"), &workers)
+                .len(),
+            3
         );
-        // Deterministic: the same inputs always resolve to the same single pin.
-        let again = filter.filter_workers_for_lora(Some("lora-b"), &workers);
-        assert_eq!(
-            result.keys().collect::<Vec<_>>(),
-            again.keys().collect::<Vec<_>>(),
-            "bounded HRW pin must be deterministic"
-        );
-    }
 
-    #[test]
-    fn test_active_all_replicas_unavailable_prefers_known_loaded() {
-        // Active entry whose entire replica set is unavailable, but the adapter is still loaded on
-        // a live worker OUTSIDE the replica set: route there (no new load), never scatter.
-        let rt = LoraRoutingTable::new();
-        let st = LoraStateTracker::new();
-        rt.update_allocation(
-            "lora-a".to_string(),
-            LoraReplicaConfig {
-                lora_name: "lora-a".to_string(),
-                replica_factor: 2,
-                replica_set: vec![make_worker(8), make_worker(9)], // both gone
-                updated_at: Instant::now(),
-                is_active: true,
-            },
-        );
-        // Adapter is actually loaded on live worker 2 (not in the replica set).
+        // Loaded on an available worker (2) -> narrows to known-loaded workers
         st.handle_mdc_addition(make_worker(2), &make_lora_info("lora-a"));
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-a"), &workers);
-        assert_eq!(
-            result.len(),
-            1,
-            "must narrow to the known-loaded worker, not scatter"
-        );
-        assert!(result.contains_key(&2));
+        let narrowed = filter.filter_workers_for_lora(Some("lora-a"), &workers);
+        assert_eq!(narrowed.len(), 1);
+        assert!(narrowed.contains_key(&2));
     }
 
     #[test]
-    fn test_active_all_replicas_unavailable_not_loaded_uses_bounded_pin() {
-        // Active entry, entire replica set unavailable, adapter loaded nowhere: bound to a single
-        // deterministic HRW pin rather than scattering cold loads across every worker.
+    fn filter_allocated_active_inactive_and_bounded_fallbacks() {
+        let workers = make_workers_map(&[1, 2, 3]);
         let rt = LoraRoutingTable::new();
         let st = LoraStateTracker::new();
+        let filter = LoraFilter::new(rt.clone(), st.clone());
+
+        // Active LoRA with no loaded workers -> falls back to replica set for lazy load
+        rt.update_allocation(
+            "lora-a".to_string(),
+            LoraReplicaConfig {
+                lora_name: "lora-a".to_string(),
+                replica_factor: 2,
+                replica_set: vec![make_worker(1), make_worker(2)],
+                updated_at: Instant::now(),
+                is_active: true,
+            },
+        );
+        let lazy_set = filter.filter_workers_for_lora(Some("lora-a"), &workers);
+        assert_eq!(lazy_set.len(), 2);
+        assert!(lazy_set.contains_key(&1) && lazy_set.contains_key(&2));
+
+        // Active LoRA with a loaded worker in the replica set -> filters to loaded subset
+        st.handle_mdc_addition(make_worker(1), &make_lora_info("lora-a"));
+        let loaded_in_set = filter.filter_workers_for_lora(Some("lora-a"), &workers);
+        assert_eq!(loaded_in_set.len(), 1);
+        assert!(loaded_in_set.contains_key(&1));
+        st.handle_mdc_removal(make_worker(1), "lora-a");
+
+        // Active LoRA whose replicas [8, 9] are all unavailable:
+        // 1) loaded nowhere -> single bounded HRW pin (no scatter)
         rt.update_allocation(
             "lora-a".to_string(),
             LoraReplicaConfig {
@@ -563,15 +423,51 @@ mod tests {
                 is_active: true,
             },
         );
-
-        let filter = LoraFilter::new(rt, st);
-        let workers = make_workers_map(&[1, 2, 3]);
-
-        let result = filter.filter_workers_for_lora(Some("lora-a"), &workers);
         assert_eq!(
-            result.len(),
-            1,
-            "must bound to one worker, not scatter to all three"
+            filter
+                .filter_workers_for_lora(Some("lora-a"), &workers)
+                .len(),
+            1
+        );
+
+        // 2) loaded on live worker 2 outside replica set -> prefers known-loaded worker
+        st.handle_mdc_addition(make_worker(2), &make_lora_info("lora-a"));
+        let fallback_loaded = filter.filter_workers_for_lora(Some("lora-a"), &workers);
+        assert_eq!(fallback_loaded.len(), 1);
+        assert!(fallback_loaded.contains_key(&2));
+
+        // Inactive LoRA with available cold-start pin -> routes to pin
+        rt.update_allocation(
+            "lora-b".to_string(),
+            LoraReplicaConfig {
+                lora_name: "lora-b".to_string(),
+                replica_factor: 1,
+                replica_set: vec![make_worker(2)],
+                updated_at: Instant::now(),
+                is_active: false,
+            },
+        );
+        let cold_pin = filter.filter_workers_for_lora(Some("lora-b"), &workers);
+        assert_eq!(cold_pin.len(), 1);
+        assert!(cold_pin.contains_key(&2));
+
+        // Inactive LoRA with unavailable cold-start pin (5) -> deterministic bounded HRW pin
+        rt.update_allocation(
+            "lora-b".to_string(),
+            LoraReplicaConfig {
+                lora_name: "lora-b".to_string(),
+                replica_factor: 1,
+                replica_set: vec![make_worker(5)],
+                updated_at: Instant::now(),
+                is_active: false,
+            },
+        );
+        let bounded = filter.filter_workers_for_lora(Some("lora-b"), &workers);
+        let bounded_again = filter.filter_workers_for_lora(Some("lora-b"), &workers);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(
+            bounded.keys().collect::<Vec<_>>(),
+            bounded_again.keys().collect::<Vec<_>>()
         );
     }
 }

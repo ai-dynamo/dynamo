@@ -716,30 +716,18 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_file_uri() {
-        let uri = "file:///path/to/lora";
-        let path = LocalLoRASource::parse_file_uri(uri).unwrap();
-        assert_eq!(path, PathBuf::from("/path/to/lora"));
-    }
+    fn parse_file_and_s3_uris() {
+        assert_eq!(
+            LocalLoRASource::parse_file_uri("file:///path/to/lora").unwrap(),
+            PathBuf::from("/path/to/lora")
+        );
+        assert!(LocalLoRASource::parse_file_uri("http://example.com/lora").is_err());
 
-    #[test]
-    fn test_parse_file_uri_invalid() {
-        let uri = "http://example.com/lora";
-        assert!(LocalLoRASource::parse_file_uri(uri).is_err());
-    }
-
-    #[test]
-    fn test_parse_s3_uri() {
-        let uri = "s3://my-bucket/path/to/lora";
-        let (bucket, key) = S3LoRASource::parse_s3_uri(uri).unwrap();
-        assert_eq!(bucket, "my-bucket");
-        assert_eq!(key, "path/to/lora");
-    }
-
-    #[test]
-    fn test_parse_s3_uri_invalid() {
-        let uri = "file:///path/to/lora";
-        assert!(S3LoRASource::parse_s3_uri(uri).is_err());
+        assert_eq!(
+            S3LoRASource::parse_s3_uri("s3://my-bucket/path/to/lora").unwrap(),
+            ("my-bucket".to_string(), "path/to/lora".to_string())
+        );
+        assert!(S3LoRASource::parse_s3_uri("file:///path/to/lora").is_err());
     }
 
     #[serial_test::serial]
@@ -801,35 +789,18 @@ mod tests {
 
     #[serial_test::serial]
     #[test]
-    fn s3_builder_verifies_tls_by_default() {
-        let builder = s3_builder_with_tls_insecure(None).unwrap();
+    fn s3_builder_tls_insecure_configuration() {
+        for (raw, expected) in [(None, "false"), (Some("true"), "true")] {
+            let builder = s3_builder_with_tls_insecure(raw).unwrap();
+            assert_eq!(
+                builder.get_config_value(&AmazonS3ConfigKey::Client(
+                    ClientConfigKey::AllowInvalidCertificates
+                )),
+                Some(expected.to_string())
+            );
+        }
 
-        assert_eq!(
-            builder.get_config_value(&AmazonS3ConfigKey::Client(
-                ClientConfigKey::AllowInvalidCertificates
-            )),
-            Some("false".to_string())
-        );
-    }
-
-    #[serial_test::serial]
-    #[test]
-    fn s3_builder_skips_tls_verification_when_insecure_enabled() {
-        let builder = s3_builder_with_tls_insecure(Some("true")).unwrap();
-
-        assert_eq!(
-            builder.get_config_value(&AmazonS3ConfigKey::Client(
-                ClientConfigKey::AllowInvalidCertificates
-            )),
-            Some("true".to_string())
-        );
-    }
-
-    #[serial_test::serial]
-    #[test]
-    fn s3_builder_rejects_invalid_tls_insecure_value() {
         let error = s3_builder_with_tls_insecure(Some("maybe")).unwrap_err();
-
         assert!(
             error.to_string().contains(env::DYN_LORA_S3_TLS_INSECURE),
             "unexpected error: {error}"

@@ -582,36 +582,34 @@ mod tests {
     }
 
     #[test]
-    fn preserve_server_error_503_maps_to_overload_types() {
-        // Backend-asserted 503 must surface as the spec-correct overload
-        // type on both protocols, not as a generic api_error /
-        // internal_server_error.
-        let err = SanitizedError::PreserveServerError(StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.anthropic_type(), "overloaded_error");
-        assert_eq!(err.openai_type_slug(), "service_unavailable");
-    }
-
-    #[test]
-    fn preserve_server_error_529_maps_to_overload_types() {
-        // Anthropic uses 529 as an alternative overload signal; mirror
-        // the 503 mapping so clients can apply the same backoff.
-        let err = SanitizedError::PreserveServerError(StatusCode::from_u16(529).unwrap());
-        assert_eq!(err.anthropic_type(), "overloaded_error");
-        assert_eq!(err.openai_type_slug(), "service_unavailable");
-    }
-
-    #[test]
-    fn preserve_server_error_504_maps_to_timeout_type() {
-        let err = SanitizedError::PreserveServerError(StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(err.anthropic_type(), "timeout_error");
-        assert_eq!(err.openai_type_slug(), "internal_server_error");
-    }
-
-    #[test]
-    fn preserve_server_error_500_remains_generic() {
-        let err = SanitizedError::PreserveServerError(StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(err.anthropic_type(), "api_error");
-        assert_eq!(err.openai_type_slug(), "internal_server_error");
+    fn preserve_server_error_protocol_type_mappings() {
+        // Backend-asserted 503/529 surface as spec-correct overload types; 504 as timeout; 500 as generic.
+        for (status, expected_anthropic, expected_openai) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "service_unavailable",
+            ),
+            (
+                StatusCode::from_u16(529).unwrap(),
+                "overloaded_error",
+                "service_unavailable",
+            ),
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout_error",
+                "internal_server_error",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "internal_server_error",
+            ),
+        ] {
+            let err = SanitizedError::PreserveServerError(status);
+            assert_eq!(err.anthropic_type(), expected_anthropic, "{status}");
+            assert_eq!(err.openai_type_slug(), expected_openai, "{status}");
+        }
     }
 
     #[test]
@@ -637,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn triage_keeps_only_retry_bearing_5xx_on_the_status_line() {
+    fn triage_backend_statuses() {
         for status in [
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::GATEWAY_TIMEOUT,
@@ -649,10 +647,7 @@ mod tests {
                 "{status} should keep its status line"
             );
         }
-    }
 
-    #[test]
-    fn triage_coerces_other_5xx_and_reports_the_asserted_status() {
         for code in [500u16, 501, 502, 507, 599] {
             let status = StatusCode::from_u16(code).unwrap();
             assert_eq!(
@@ -661,10 +656,7 @@ mod tests {
                 "{code} should be coerced to 500 with the asserted status reported"
             );
         }
-    }
 
-    #[test]
-    fn triage_leaves_client_errors_and_cancellation_alone() {
         assert_eq!(
             BackendStatusAction::triage(StatusCode::BAD_REQUEST),
             BackendStatusAction::ForwardClientError

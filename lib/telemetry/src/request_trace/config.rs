@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn legacy_jsonl_sink_maps_to_file_sink() {
+    fn legacy_jsonl_and_audit_file_aliases_map_to_file_sink() {
         with_request_trace_env(
             &[
                 (env_request_trace::DYN_REQUEST_TRACE, "1"),
@@ -759,11 +759,7 @@ mod tests {
                 assert_eq!(policy.file_flush_interval_ms, 25);
             },
         );
-    }
 
-    #[test]
-    #[serial_test::serial]
-    fn legacy_jsonl_gz_sink_maps_to_jsonl_gz_file_format() {
         with_request_trace_env(
             &[
                 (env_request_trace::DYN_REQUEST_TRACE, "1"),
@@ -781,114 +777,7 @@ mod tests {
                 assert_eq!(policy.file_roll_lines, Some(20));
             },
         );
-    }
 
-    #[test]
-    #[serial_test::serial]
-    fn legacy_audit_sinks_do_not_enable_request_trace_records() {
-        with_request_trace_env(
-            &[
-                (env_audit::DYN_AUDIT_SINKS, "nats,otel"),
-                (env_audit::DYN_AUDIT_NATS_SUBJECT, "legacy.audit.subject"),
-                (env_audit::DYN_AUDIT_OTEL_MAX_PAYLOAD_BYTES, "5678"),
-            ],
-            || {
-                let policy = load_from_env();
-                assert!(!policy.enabled);
-                assert!(policy.records.is_empty());
-                assert!(policy.sinks.is_empty());
-                assert_eq!(policy.nats_subject, "legacy.audit.subject");
-                assert_eq!(policy.otel_max_payload_bytes, 5678);
-            },
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_audit_force_logging_uses_truthy_values() {
-        for value in ["1", "yes", "on", "true"] {
-            with_request_trace_env(&[(env_audit::DYN_AUDIT_FORCE_LOGGING, value)], || {
-                let policy = load_from_env();
-                assert_eq!(policy.records, vec![RequestTraceRecordKind::RequestPayload]);
-            });
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_audit_force_logging_adds_payload_to_request_trace_defaults() {
-        with_request_trace_env(
-            &[
-                (env_request_trace::DYN_REQUEST_TRACE, "1"),
-                (env_audit::DYN_AUDIT_FORCE_LOGGING, "true"),
-            ],
-            || {
-                let policy = load_from_env();
-                assert_eq!(
-                    policy.records,
-                    vec![
-                        RequestTraceRecordKind::RequestEnd,
-                        RequestTraceRecordKind::Tool,
-                        RequestTraceRecordKind::RequestPayload,
-                    ]
-                );
-            },
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_audit_force_logging_enables_request_payload_records() {
-        with_request_trace_env(&[(env_audit::DYN_AUDIT_FORCE_LOGGING, "true")], || {
-            let policy = load_from_env();
-            assert!(policy.enabled);
-            assert_eq!(policy.records, vec![RequestTraceRecordKind::RequestPayload]);
-            assert!(!policy.emit_request_end_records());
-            assert!(policy.emit_request_payload_records());
-            assert!(!policy.emit_tool_records());
-            assert_eq!(policy.sinks, vec![RequestTraceSinkKind::File]);
-            assert_eq!(policy.file_path.as_deref(), Some(DEFAULT_FILE_PATH));
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_audit_nats_sink_uses_legacy_default_subject_when_payloads_enabled() {
-        with_request_trace_env(
-            &[
-                (env_audit::DYN_AUDIT_FORCE_LOGGING, "true"),
-                (env_audit::DYN_AUDIT_SINKS, "nats"),
-            ],
-            || {
-                let policy = load_from_env();
-                assert!(policy.enabled);
-                assert_eq!(policy.records, vec![RequestTraceRecordKind::RequestPayload]);
-                assert_eq!(policy.sinks, vec![RequestTraceSinkKind::Nats]);
-                assert_eq!(policy.nats_subject, DEFAULT_LEGACY_AUDIT_NATS_SUBJECT);
-            },
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn request_trace_nats_sink_uses_request_trace_default_subject() {
-        with_request_trace_env(
-            &[
-                (env_request_trace::DYN_REQUEST_TRACE, "1"),
-                (env_request_trace::DYN_REQUEST_TRACE_SINKS, "nats"),
-                (env_audit::DYN_AUDIT_SINKS, "nats"),
-            ],
-            || {
-                let policy = load_from_env();
-                assert_eq!(policy.sinks, vec![RequestTraceSinkKind::Nats]);
-                assert_eq!(policy.nats_subject, DEFAULT_NATS_SUBJECT);
-            },
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_audit_jsonl_aliases_map_to_request_trace_file_config() {
         with_request_trace_env(
             &[
                 (env_audit::DYN_AUDIT_SINKS, "jsonl_gz"),
@@ -921,7 +810,89 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn request_trace_sinks_win_over_legacy_audit_sinks() {
+    fn legacy_audit_sinks_do_not_enable_request_trace_records() {
+        with_request_trace_env(
+            &[
+                (env_audit::DYN_AUDIT_SINKS, "nats,otel"),
+                (env_audit::DYN_AUDIT_NATS_SUBJECT, "legacy.audit.subject"),
+                (env_audit::DYN_AUDIT_OTEL_MAX_PAYLOAD_BYTES, "5678"),
+            ],
+            || {
+                let policy = load_from_env();
+                assert!(!policy.enabled);
+                assert!(policy.records.is_empty());
+                assert!(policy.sinks.is_empty());
+                assert_eq!(policy.nats_subject, "legacy.audit.subject");
+                assert_eq!(policy.otel_max_payload_bytes, 5678);
+            },
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn legacy_audit_force_logging_enables_and_merges_payload_records() {
+        for value in ["1", "yes", "on", "true"] {
+            with_request_trace_env(&[(env_audit::DYN_AUDIT_FORCE_LOGGING, value)], || {
+                let policy = load_from_env();
+                assert!(policy.enabled);
+                assert_eq!(policy.records, vec![RequestTraceRecordKind::RequestPayload]);
+                assert!(!policy.emit_request_end_records());
+                assert!(policy.emit_request_payload_records());
+                assert!(!policy.emit_tool_records());
+                assert_eq!(policy.sinks, vec![RequestTraceSinkKind::File]);
+                assert_eq!(policy.file_path.as_deref(), Some(DEFAULT_FILE_PATH));
+            });
+        }
+
+        with_request_trace_env(
+            &[
+                (env_request_trace::DYN_REQUEST_TRACE, "1"),
+                (env_audit::DYN_AUDIT_FORCE_LOGGING, "true"),
+            ],
+            || {
+                let policy = load_from_env();
+                assert_eq!(
+                    policy.records,
+                    vec![
+                        RequestTraceRecordKind::RequestEnd,
+                        RequestTraceRecordKind::Tool,
+                        RequestTraceRecordKind::RequestPayload,
+                    ]
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn request_trace_sinks_and_nats_subject_precedence_over_legacy_audit() {
+        with_request_trace_env(
+            &[
+                (env_audit::DYN_AUDIT_FORCE_LOGGING, "true"),
+                (env_audit::DYN_AUDIT_SINKS, "nats"),
+            ],
+            || {
+                let policy = load_from_env();
+                assert!(policy.enabled);
+                assert_eq!(policy.records, vec![RequestTraceRecordKind::RequestPayload]);
+                assert_eq!(policy.sinks, vec![RequestTraceSinkKind::Nats]);
+                assert_eq!(policy.nats_subject, DEFAULT_LEGACY_AUDIT_NATS_SUBJECT);
+            },
+        );
+
+        with_request_trace_env(
+            &[
+                (env_request_trace::DYN_REQUEST_TRACE, "1"),
+                (env_request_trace::DYN_REQUEST_TRACE_SINKS, "nats"),
+                (env_audit::DYN_AUDIT_SINKS, "nats"),
+            ],
+            || {
+                let policy = load_from_env();
+                assert_eq!(policy.sinks, vec![RequestTraceSinkKind::Nats]);
+                assert_eq!(policy.nats_subject, DEFAULT_NATS_SUBJECT);
+            },
+        );
+
         with_request_trace_env(
             &[
                 (env_request_trace::DYN_REQUEST_TRACE, "1"),

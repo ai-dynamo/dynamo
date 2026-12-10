@@ -822,103 +822,91 @@ mod tests {
         assert_eq!(parsed.system_url.as_deref(), Some("http://worker:8080"));
         assert_eq!(parsed.admin_base_url.as_deref(), Some("http://worker:8120"));
         assert_eq!(parsed.world_size, Some(4));
+
+        // Blank system_url normalizes to None, and world_size alone does not require admin_base_url.
+        let minimal =
+            parse_worker_routes(json!({ "routes": [], "system_url": "   ", "world_size": 1 }))
+                .expect("valid minimal payload");
+        assert!(minimal.routes.is_empty());
+        assert!(minimal.system_url.is_none());
+        assert_eq!(minimal.world_size, Some(1));
+        assert!(minimal.admin_base_url.is_none());
     }
 
     #[test]
-    fn parse_worker_routes_blank_system_url_is_none() {
-        let parsed = parse_worker_routes(json!({ "routes": [], "system_url": "   " }))
-            .expect("valid payload");
-        assert!(parsed.routes.is_empty());
-        assert!(parsed.system_url.is_none());
-    }
-
-    #[test]
-    fn parse_worker_routes_requires_routes_array() {
-        let err = parse_worker_routes(json!({ "system_url": "http://x" })).unwrap_err();
-        assert!(err.to_string().contains("missing 'routes' array"));
-    }
-
-    #[test]
-    fn parse_worker_routes_rejects_non_string_entry() {
-        // Must surface a protocol error, not silently drop the bad entry (finding F4).
-        let err = parse_worker_routes(json!({ "routes": ["pause", 7] })).unwrap_err();
-        assert!(err.to_string().contains("non-string route entry"));
-    }
-
-    #[test]
-    fn parse_worker_routes_rejects_empty_entry() {
-        let err = parse_worker_routes(json!({ "routes": ["pause", ""] })).unwrap_err();
-        assert!(err.to_string().contains("empty route entry"));
-    }
-
-    #[test]
-    fn parse_worker_routes_rejects_invalid_rl_metadata() {
-        let zero = parse_worker_routes(json!({ "routes": [], "world_size": 0 })).unwrap_err();
-        assert!(zero.to_string().contains("world_size"));
-    }
-
-    #[test]
-    fn parse_worker_routes_rejects_invalid_admin_base_url() {
-        for value in [
-            json!("   "),
-            json!(42),
-            json!("https://user:token@worker.example.com/admin"),
-            json!("https://worker.example.com/admin?token=secret"),
-            json!("https://worker.example.com/admin#fragment"),
+    fn parse_worker_routes_edge_cases_and_rejections() {
+        for (payload, expected_err) in [
+            (
+                json!({ "system_url": "http://x" }),
+                "missing 'routes' array",
+            ),
+            (json!({ "routes": ["pause", 7] }), "non-string route entry"),
+            (json!({ "routes": ["pause", ""] }), "empty route entry"),
+            (json!({ "routes": [], "world_size": 0 }), "world_size"),
+            (
+                json!({ "routes": [], "admin_base_url": "http://worker:8120" }),
+                "world_size",
+            ),
+            (
+                json!({ "status": "error", "message": "engine is dead" }),
+                "engine is dead",
+            ),
+            (
+                json!({ "routes": [], "admin_base_url": "   " }),
+                "admin_base_url",
+            ),
+            (
+                json!({ "routes": [], "admin_base_url": 42 }),
+                "admin_base_url",
+            ),
+            (
+                json!({ "routes": [], "admin_base_url": "https://user:token@worker.example.com/admin" }),
+                "admin_base_url",
+            ),
+            (
+                json!({ "routes": [], "admin_base_url": "https://worker.example.com/admin?token=secret" }),
+                "admin_base_url",
+            ),
+            (
+                json!({ "routes": [], "admin_base_url": "https://worker.example.com/admin#fragment" }),
+                "admin_base_url",
+            ),
         ] {
-            let err = parse_worker_routes(json!({
-                "routes": [],
-                "admin_base_url": value,
-            }))
-            .unwrap_err();
-            assert!(err.to_string().contains("admin_base_url"));
+            let err = parse_worker_routes(payload.clone()).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_err),
+                "payload {payload} produced {err}, expected substring {expected_err:?}"
+            );
         }
     }
 
     #[test]
-    fn parse_worker_routes_requires_world_size_with_admin_base_url() {
-        let err = parse_worker_routes(json!({
-            "routes": [],
-            "admin_base_url": "http://worker:8120",
-        }))
-        .unwrap_err();
-        assert!(err.to_string().contains("world_size"));
+    fn model_map_dedupes_skips_lora_and_omits_conflicts() {
+        let key = ("dynamo".to_string(), "backend".to_string(), 1u64);
 
-        let parsed = parse_worker_routes(json!({ "routes": [], "world_size": 1 }))
-            .expect("world size does not require an admin URL");
-        assert_eq!(parsed.world_size, Some(1));
-        assert!(parsed.admin_base_url.is_none());
-    }
+        // Single base model and identical model across endpoints both resolve cleanly.
+        for instances in [
+            vec![model_instance(
+                "dynamo",
+                "backend",
+                "generate",
+                1,
+                "Qwen/Qwen3-0.6B",
+                None,
+            )],
+            vec![
+                model_instance("dynamo", "backend", "generate", 1, "Qwen/Qwen3-0.6B", None),
+                model_instance("dynamo", "backend", "rl", 1, "Qwen/Qwen3-0.6B", None),
+            ],
+        ] {
+            assert_eq!(
+                model_map(instances).get(&key).map(String::as_str),
+                Some("Qwen/Qwen3-0.6B")
+            );
+        }
 
-    #[test]
-    fn parse_worker_routes_propagates_worker_error_status() {
-        let err = parse_worker_routes(json!({ "status": "error", "message": "engine is dead" }))
-            .unwrap_err();
-        assert!(err.to_string().contains("engine is dead"));
-    }
-
-    #[test]
-    fn model_map_associates_single_model_ignoring_endpoint() {
-        let map = model_map(vec![model_instance(
-            "dynamo",
-            "backend",
-            "generate",
-            1,
-            "Qwen/Qwen3-0.6B",
-            None,
-        )]);
-        assert_eq!(
-            map.get(&("dynamo".to_string(), "backend".to_string(), 1u64))
-                .map(String::as_str),
-            Some("Qwen/Qwen3-0.6B")
-        );
-    }
-
-    #[test]
-    fn model_map_omits_instance_with_conflicting_models() {
-        // One instance advertising two distinct base models must be omitted, not
-        // arbitrarily resolved to one of them (finding F5).
-        let map = model_map(vec![
+        // Conflicting base models on the same instance are omitted rather than guessed.
+        let conflicted = model_map(vec![
             model_instance("dynamo", "backend", "generate", 1, "Qwen/Qwen3-0.6B", None),
             model_instance(
                 "dynamo",
@@ -929,25 +917,10 @@ mod tests {
                 None,
             ),
         ]);
-        assert!(!map.contains_key(&("dynamo".to_string(), "backend".to_string(), 1u64)));
-    }
+        assert!(!conflicted.contains_key(&key));
 
-    #[test]
-    fn model_map_dedupes_identical_model_across_endpoints() {
-        let map = model_map(vec![
-            model_instance("dynamo", "backend", "generate", 1, "Qwen/Qwen3-0.6B", None),
-            model_instance("dynamo", "backend", "rl", 1, "Qwen/Qwen3-0.6B", None),
-        ]);
-        assert_eq!(
-            map.get(&("dynamo".to_string(), "backend".to_string(), 1u64))
-                .map(String::as_str),
-            Some("Qwen/Qwen3-0.6B")
-        );
-    }
-
-    #[test]
-    fn model_map_skips_lora_suffix_entries() {
-        let map = model_map(vec![model_instance(
+        // LoRA suffix entries are skipped.
+        let lora_only = model_map(vec![model_instance(
             "dynamo",
             "backend",
             "generate",
@@ -955,7 +928,7 @@ mod tests {
             "adapter",
             Some("lora-1"),
         )]);
-        assert!(map.is_empty());
+        assert!(lora_only.is_empty());
     }
 
     /// A `DistributedRuntime` backed by a private in-memory discovery store, so every test

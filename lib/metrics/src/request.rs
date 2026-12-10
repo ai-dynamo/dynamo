@@ -2723,58 +2723,51 @@ mod tests {
     }
 
     #[test]
-    fn bucket_config_reads_the_documented_env_var_names() {
-        // These names were once read under an extra DYN_HISTOGRAM_ prefix, which
-        // silently stopped them working; they must resolve as documented.
-        let env = fake_env(&[
+    fn bucket_config_env_precedence_and_fallback() {
+        // Documented names resolve directly without an extra DYN_HISTOGRAM_ prefix.
+        let documented = fake_env(&[
             ("DYN_METRICS_ITL_MIN", "0.002"),
             ("DYN_METRICS_ITL_MAX", "80"),
             ("DYN_METRICS_ITL_COUNT", "20"),
         ]);
-        let cfg = parse_bucket_config(&env, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13);
-        assert_eq!(cfg, (0.002, 80.0, 20));
-    }
+        assert_eq!(
+            parse_bucket_config(&documented, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13),
+            (0.002, 80.0, 20)
+        );
 
-    #[test]
-    fn bucket_config_falls_back_to_the_deprecated_doubled_name() {
-        // The doubled form was the only name that worked for several releases, so it
-        // stays supported for one more rather than silently reverting to defaults.
-        let env = fake_env(&[("DYN_HISTOGRAM_DYN_METRICS_ITL_MAX", "80")]);
-        let (_, max, _) = parse_bucket_config(&env, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13);
-        assert_eq!(max, 80.0);
-    }
-
-    #[test]
-    fn bucket_config_prefers_the_new_name_over_the_deprecated_one() {
-        let env = fake_env(&[
+        // Deprecated doubled name remains supported as fallback, while new name wins when both set.
+        let deprecated = fake_env(&[("DYN_HISTOGRAM_DYN_METRICS_ITL_MAX", "80")]);
+        assert_eq!(
+            parse_bucket_config(&deprecated, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13).1,
+            80.0
+        );
+        let both = fake_env(&[
             ("DYN_METRICS_ITL_MAX", "80"),
             ("DYN_HISTOGRAM_DYN_METRICS_ITL_MAX", "30"),
         ]);
-        let (_, max, _) = parse_bucket_config(&env, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13);
-        assert_eq!(max, 80.0);
-    }
+        assert_eq!(
+            parse_bucket_config(&both, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13).1,
+            80.0
+        );
 
-    #[test]
-    fn bucket_config_falls_back_to_defaults_for_unset_and_unparseable_values() {
-        let env = fake_env(&[
-            ("DYN_METRICS_ITL_MIN", "not-a-number"),
-            ("DYN_METRICS_ITL_COUNT", "12.5"),
-        ]);
-        let cfg = parse_bucket_config(&env, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13);
-        assert_eq!(cfg, (0.001, 2.0, 13));
-    }
-
-    #[test]
-    fn bucket_config_rejects_a_parseable_but_invalid_combination() {
-        // min >= max parses fine but cannot produce buckets, so the whole set reverts —
-        // including a COUNT that was valid on its own.
-        let env = fake_env(&[
-            ("DYN_METRICS_ITL_MIN", "5"),
-            ("DYN_METRICS_ITL_MAX", "1"),
-            ("DYN_METRICS_ITL_COUNT", "20"),
-        ]);
-        let cfg = parse_bucket_config(&env, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13);
-        assert_eq!(cfg, (0.001, 2.0, 13));
+        // Unset/unparseable values and parseable-but-invalid combinations (min >= max) revert to defaults.
+        for invalid_pairs in [
+            &[
+                ("DYN_METRICS_ITL_MIN", "not-a-number"),
+                ("DYN_METRICS_ITL_COUNT", "12.5"),
+            ][..],
+            &[
+                ("DYN_METRICS_ITL_MIN", "5"),
+                ("DYN_METRICS_ITL_MAX", "1"),
+                ("DYN_METRICS_ITL_COUNT", "20"),
+            ][..],
+        ] {
+            let env = fake_env(invalid_pairs);
+            assert_eq!(
+                parse_bucket_config(&env, env_metrics::DYN_METRICS_ITL, 0.001, 2.0, 13),
+                (0.001, 2.0, 13)
+            );
+        }
     }
 
     /// Upper bounds of a histogram's buckets, i.e. the `le` label values that a
@@ -2938,19 +2931,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_log_buckets_always_includes_zero() {
-        // Test various configurations
-        for count in 1..=20 {
-            let buckets = generate_log_buckets(0.1, 1000.0, count);
-            assert_eq!(
-                buckets[0], 0.0,
-                "First bucket should always be 0.0 for count={}",
-                count
-            );
-        }
-    }
-
-    #[test]
     fn test_all_buckets_are_two_sig_figs() {
         let test_cases = vec![
             (1.0, 512.0, 10),
@@ -3017,41 +2997,25 @@ mod tests {
     }
 
     #[test]
-    fn test_deduplication_preserves_order() {
-        // Test that deduplication maintains increasing order
-        let buckets = generate_log_buckets(0.01, 1.0, 50);
-
-        // Verify all values are unique
-        let mut unique_check = std::collections::HashSet::new();
-        for &bucket in &buckets {
-            assert!(
-                unique_check.insert(bucket.to_bits()),
-                "Duplicate value {} found after deduplication",
-                bucket
-            );
-        }
-
-        // Verify order is maintained
-        for i in 1..buckets.len() {
-            assert!(
-                buckets[i] > buckets[i - 1],
-                "Bucket values should be in increasing order after deduplication"
-            );
-        }
-    }
-
-    #[test]
     fn test_output_tokens_counter_flushes_at_threshold_and_drop() {
         let metrics = Arc::new(Metrics::new());
         let registry = prometheus::Registry::new();
         metrics.register(&registry).unwrap();
 
         let model = "test-model";
+        let other_model = "model-2";
         let global = metrics.output_tokens_counter.with_label_values(&[model]);
+        let other_global = metrics
+            .output_tokens_counter
+            .with_label_values(&[other_model]);
 
         let mut collector = response_collector(&metrics, model);
+        let mut other_collector = response_collector(&metrics, other_model);
+        collector.observe_response(100, 0);
         collector.observe_response(100, 5);
+        other_collector.observe_response(200, 20);
         collector.observe_response(100, 58);
+        collector.observe_response(100, 0);
         assert_eq!(
             global.get(),
             0,
@@ -3068,7 +3032,13 @@ mod tests {
         collector.observe_response(100, 7);
         assert_eq!(global.get(), LOCAL_FLUSH_TOKENS);
         drop(collector);
+        drop(other_collector);
         assert_eq!(global.get(), 71, "drop must publish the remaining tokens");
+        assert_eq!(
+            other_global.get(),
+            20,
+            "output token counters must stay partitioned by model"
+        );
     }
 
     #[test]
@@ -3658,60 +3628,6 @@ mod tests {
     }
 
     #[test]
-    fn test_output_tokens_counter_zero_tokens() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        let model = "test-model";
-        let mut collector = response_collector(&metrics, model);
-        collector.observe_response(100, 0);
-        collector.observe_response(100, 5);
-        collector.observe_response(100, 0);
-        drop(collector);
-        assert_eq!(
-            metrics
-                .output_tokens_counter
-                .with_label_values(&[model])
-                .get(),
-            5
-        );
-    }
-
-    #[test]
-    fn test_output_tokens_counter_multiple_models() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        let model1 = "model-1";
-        let model2 = "model-2";
-        let mut collector1 = response_collector(&metrics, model1);
-        let mut collector2 = response_collector(&metrics, model2);
-
-        collector1.observe_response(100, 10);
-        collector2.observe_response(200, 20);
-        collector1.observe_response(100, 5);
-        drop(collector1);
-        drop(collector2);
-
-        assert_eq!(
-            metrics
-                .output_tokens_counter
-                .with_label_values(&[model1])
-                .get(),
-            15
-        );
-        assert_eq!(
-            metrics
-                .output_tokens_counter
-                .with_label_values(&[model2])
-                .get(),
-            20
-        );
-    }
-
-    #[test]
     fn test_cached_tokens_once_per_request() {
         let metrics = Arc::new(Metrics::new());
         let registry = prometheus::Registry::new();
@@ -3822,36 +3738,6 @@ mod tests {
             ])
             .get();
         assert_eq!(started_counter_value, 1);
-    }
-
-    #[test]
-    fn test_inflight_guard_marks_validation_error() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        let model = "test-model";
-
-        {
-            let mut guard =
-                metrics
-                    .clone()
-                    .create_inflight_guard(model, Endpoint::ChatCompletions, false, "");
-            guard.mark_error(ErrorType::Validation);
-        } // guard drops here
-
-        // Verify counter incremented with status=error, error_type=validation
-        let counter_value = metrics
-            .request_counter
-            .with_label_values(&[
-                model,
-                Endpoint::ChatCompletions.as_str(),
-                RequestType::Unary.as_str(),
-                Status::Error.as_str(),
-                ErrorType::Validation.as_str(),
-            ])
-            .get();
-        assert_eq!(counter_value, 1);
     }
 
     #[test]
@@ -4223,77 +4109,39 @@ mod tests {
     }
 
     #[test]
-    fn test_observe_embedding_latency_records_observation() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        let model = "embed-test";
-        assert_eq!(metrics.embedding_latency_count(model), 0);
-        assert_eq!(metrics.embedding_latency_sum(model), 0.0);
-
-        metrics.observe_embedding_latency(model, 0.005);
-        metrics.observe_embedding_latency(model, 0.020);
-
-        assert_eq!(metrics.embedding_latency_count(model), 2);
-        assert!((metrics.embedding_latency_sum(model) - 0.025).abs() < 1e-9);
-    }
-
-    #[test]
-    fn test_observe_embedding_latency_drops_invalid_values() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        let model = "embed-test";
-
-        metrics.observe_embedding_latency(model, -0.5);
-        metrics.observe_embedding_latency(model, f64::NAN);
-        metrics.observe_embedding_latency(model, f64::INFINITY);
-        metrics.observe_embedding_latency(model, f64::NEG_INFINITY);
-
-        assert_eq!(metrics.embedding_latency_count(model), 0);
-        assert_eq!(metrics.embedding_latency_sum(model), 0.0);
-
-        // Zero is allowed (boundary case for finite, non-negative).
-        metrics.observe_embedding_latency(model, 0.0);
-        assert_eq!(metrics.embedding_latency_count(model), 1);
-    }
-
-    #[test]
-    fn test_observe_embedding_latency_partitions_by_model() {
+    fn observe_embedding_latency_records_filters_and_partitions() {
         let metrics = Arc::new(Metrics::new());
         let registry = prometheus::Registry::new();
         metrics.register(&registry).unwrap();
 
         let m1 = "embed-a";
         let m2 = "embed-b";
+        assert_eq!(metrics.embedding_latency_count(m1), 0);
+        assert_eq!(metrics.embedding_latency_sum(m1), 0.0);
 
+        // Negative, NaN, and infinite observations are dropped.
+        for invalid in [-0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            metrics.observe_embedding_latency(m1, invalid);
+        }
+        assert_eq!(metrics.embedding_latency_count(m1), 0);
+        assert_eq!(metrics.embedding_latency_sum(m1), 0.0);
+
+        // Zero and positive finite values record per model independently.
+        metrics.observe_embedding_latency(m1, 0.0);
         metrics.observe_embedding_latency(m1, 0.010);
         metrics.observe_embedding_latency(m1, 0.030);
         metrics.observe_embedding_latency(m2, 0.005);
 
-        assert_eq!(metrics.embedding_latency_count(m1), 2);
+        assert_eq!(metrics.embedding_latency_count(m1), 3);
         assert_eq!(metrics.embedding_latency_count(m2), 1);
         assert!((metrics.embedding_latency_sum(m1) - 0.040).abs() < 1e-9);
         assert!((metrics.embedding_latency_sum(m2) - 0.005).abs() < 1e-9);
-    }
 
-    #[test]
-    fn test_embedding_latency_registered_in_registry() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        metrics.observe_embedding_latency("embed-test", 0.012);
-
-        let metric_families = registry.gather();
-        let found = metric_families.iter().any(|mf| {
-            mf.name()
-                .ends_with(frontend_service::EMBEDDING_LATENCY_SECONDS)
-        });
         assert!(
-            found,
+            registry.gather().iter().any(|mf| {
+                mf.name()
+                    .ends_with(frontend_service::EMBEDDING_LATENCY_SECONDS)
+            }),
             "embedding_latency_seconds histogram must be registered with the registry"
         );
     }

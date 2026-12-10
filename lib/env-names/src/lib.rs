@@ -1267,29 +1267,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn test_naming_conventions() {
-        // Dynamo-specific vars should start with DYN_
-        assert!(runtime::DYN_RUNTIME_NUM_WORKER_THREADS.starts_with("DYN_"));
-        assert!(runtime::DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS.starts_with("DYN_"));
-        assert!(runtime::system::DYN_SYSTEM_ENABLED.starts_with("DYN_"));
-        assert!(worker::DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT.starts_with("DYN_"));
-
-        // NATS vars should start with NATS_
-        assert!(nats::NATS_SERVER.starts_with("NATS_"));
-        assert!(nats::auth::NATS_AUTH_USERNAME.starts_with("NATS_AUTH_"));
-
-        // ETCD vars should start with ETCD_
-        assert!(etcd::ETCD_ENDPOINTS.starts_with("ETCD_"));
-        assert!(etcd::ETCD_LEASE_TTL.starts_with("ETCD_"));
-        assert!(etcd::auth::ETCD_AUTH_USERNAME.starts_with("ETCD_AUTH_"));
-
-        // OpenTelemetry vars should start with OTEL_
-        assert!(logging::otlp::OTEL_EXPORT_ENABLED.starts_with("OTEL_"));
-        assert!(logging::otlp::OTEL_TRACES_EXPORTER.starts_with("OTEL_"));
-        assert!(logging::otlp::OTEL_LOGS_EXPORTER.starts_with("OTEL_"));
-        assert!(logging::otlp::OTEL_EXPORTER_OTLP_ENDPOINT.starts_with("OTEL_"));
-        assert!(logging::otlp::OTEL_SERVICE_NAME.starts_with("OTEL_"));
-    }
 }

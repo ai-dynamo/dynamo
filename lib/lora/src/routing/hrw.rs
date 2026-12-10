@@ -182,43 +182,36 @@ mod tests {
     }
 
     #[test]
-    fn test_deterministic() {
-        let worker = WorkerWithDpRank::new(1, 0);
-        let lora_name = "test-lora";
-
-        // Same inputs should always produce same score
-        let score1 = RendezvousHasher::compute_score(lora_name, worker);
-        let score2 = RendezvousHasher::compute_score(lora_name, worker);
-        assert_eq!(score1, score2, "Same inputs should produce same score");
-    }
-
-    #[test]
     fn test_stability_adding_workers() {
-        // Start with 3 workers
         let workers_before = make_workers(3);
-        let hasher = RendezvousHasher;
-        let replica_set_before = hasher.compute_replica_set("test-lora", &workers_before, 2);
-
-        assert_eq!(replica_set_before.len(), 2);
-
-        // Add 2 more workers
         let workers_after = make_workers(5);
-        let replica_set_after = hasher.compute_replica_set("test-lora", &workers_after, 2);
+        let hasher = RendezvousHasher;
 
-        assert_eq!(replica_set_after.len(), 2);
-        let top2_after: Vec<_> = replica_set_after.iter().map(|w| w.worker_id).collect();
+        for idx in 0..20 {
+            let lora_name = format!("test-lora-{idx}");
+            let replica_set_before = hasher.compute_replica_set(&lora_name, &workers_before, 2);
+            let replica_set_after = hasher.compute_replica_set(&lora_name, &workers_after, 2);
 
-        // The top 2 should be the same if they're still in top 2 after adding workers
-        // This tests stability property: adding workers shouldn't change existing placements
-        // (unless the new workers rank higher, which is expected behavior)
+            assert_eq!(replica_set_before.len(), 2);
+            assert_eq!(replica_set_after.len(), 2);
+            assert_eq!(
+                replica_set_after,
+                hasher.compute_replica_set(&lora_name, &workers_after, 2),
+                "Same inputs should produce identical replica sets"
+            );
 
-        // At minimum, verify determinism: same inputs produce same outputs
-        let replica_set_after2 = hasher.compute_replica_set("test-lora", &workers_after, 2);
-        let top2_after2: Vec<_> = replica_set_after2.iter().map(|w| w.worker_id).collect();
-        assert_eq!(
-            top2_after, top2_after2,
-            "Same inputs should produce same outputs"
-        );
+            // HRW minimal disruption: any pre-existing worker (< 3) still selected after adding
+            // workers must have already been in replica_set_before (an unchosen old worker can
+            // never overtake a previously chosen old worker).
+            for worker in replica_set_after.iter().filter(|w| w.worker_id < 3) {
+                assert!(
+                    replica_set_before.contains(worker),
+                    "Surviving old worker {:?} for {lora_name} was not in replica_set_before {:?}",
+                    worker,
+                    replica_set_before
+                );
+            }
+        }
     }
 
     #[test]

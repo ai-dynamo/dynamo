@@ -1463,24 +1463,17 @@ mod tests {
     }
 
     #[test]
-    fn test_from_boxed_std_error() {
-        let std_err = std::io::Error::other("io error");
-        let boxed: Box<dyn std::error::Error> = Box::new(std_err);
-        let dynamo_err = DynamoError::from(boxed);
+    fn from_boxed_errors_preserve_dynamo_and_wrap_std() {
+        let std_boxed: Box<dyn std::error::Error> = Box::new(std::io::Error::other("io error"));
+        let from_std = DynamoError::from(std_boxed);
+        assert_eq!(from_std.class(), ErrorClass::Internal);
+        assert_eq!(from_std.reason().as_str(), "runtime.unclassified");
+        assert_eq!(from_std.message(), "io error");
 
-        assert_eq!(dynamo_err.class(), ErrorClass::Internal);
-        assert_eq!(dynamo_err.reason().as_str(), "runtime.unclassified");
-        assert_eq!(dynamo_err.message(), "io error");
-    }
-
-    #[test]
-    fn test_from_boxed_takes_ownership_of_dynamo_error() {
-        let inner = DynamoError::msg("original");
-        let boxed: Box<dyn std::error::Error> = Box::new(inner);
-        let dynamo_err = DynamoError::from(boxed);
-
-        assert_eq!(dynamo_err.class(), ErrorClass::Internal);
-        assert_eq!(dynamo_err.message(), "original");
+        let dynamo_boxed: Box<dyn std::error::Error> = Box::new(DynamoError::msg("original"));
+        let from_dynamo = DynamoError::from(dynamo_boxed);
+        assert_eq!(from_dynamo.class(), ErrorClass::Internal);
+        assert_eq!(from_dynamo.message(), "original");
     }
 
     #[test]
@@ -1808,34 +1801,21 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_is_bounded_at_utf8_boundary() {
+    fn diagnostic_and_public_message_are_bounded_at_utf8_boundary() {
         let truncation_index = Diagnostic::MAX_BYTES - Diagnostic::TRUNCATION_SUFFIX.len();
-        let diagnostic = Diagnostic::new(
-            "x".repeat(truncation_index - 1) + "é" + &"x".repeat(Diagnostic::MAX_BYTES),
-        );
+        let oversized = "x".repeat(truncation_index - 1) + "é" + &"x".repeat(Diagnostic::MAX_BYTES);
 
-        assert!(diagnostic.as_str().len() <= Diagnostic::MAX_BYTES);
-        assert!(
-            diagnostic
-                .as_str()
-                .is_char_boundary(diagnostic.as_str().len())
-        );
-        assert!(diagnostic.as_str().ends_with(Diagnostic::TRUNCATION_SUFFIX));
-    }
-
-    #[test]
-    fn public_message_is_bounded_at_utf8_boundary() {
-        let truncation_index = Diagnostic::MAX_BYTES - Diagnostic::TRUNCATION_SUFFIX.len();
-        let message = "x".repeat(truncation_index - 1) + "é" + &"x".repeat(Diagnostic::MAX_BYTES);
+        let diagnostic = Diagnostic::new(oversized.clone());
         let error = DynamoError::builder()
             .class(ErrorClass::InvalidRequest)
-            .public_message(message)
+            .public_message(oversized)
             .build();
-        let public_message = error.public_message().unwrap();
 
-        assert!(public_message.len() <= Diagnostic::MAX_BYTES);
-        assert!(public_message.is_char_boundary(public_message.len()));
-        assert!(public_message.ends_with(Diagnostic::TRUNCATION_SUFFIX));
+        for bounded in [diagnostic.as_str(), error.public_message().unwrap()] {
+            assert!(bounded.len() <= Diagnostic::MAX_BYTES);
+            assert!(bounded.is_char_boundary(bounded.len()));
+            assert!(bounded.ends_with(Diagnostic::TRUNCATION_SUFFIX));
+        }
     }
 
     #[test]
@@ -1884,63 +1864,45 @@ mod tests {
     }
 
     #[test]
-    fn backend_class_roundtrips_as_its_canonical_class() {
-        let error = DynamoError::builder()
-            .error_type(ErrorClass::Backend(BackendError::InvalidArgument))
-            .build();
-
-        let serialized = serde_json::to_string(&error).unwrap();
-        assert!(serialized.contains("\"class\":\"InvalidRequest\""));
-
-        let decoded: DynamoError = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(
-            decoded.error_type(),
-            ErrorClass::Backend(BackendError::InvalidArgument)
-        );
-        assert_eq!(decoded.class(), ErrorClass::InvalidRequest);
-        assert_eq!(decoded.reason().as_str(), "backend.invalid_argument");
-    }
-
-    #[test]
-    fn transport_subtype_roundtrips() {
-        let error = DynamoError::builder()
-            .error_type(ErrorClass::CannotConnect)
-            .build();
-
-        let decoded: DynamoError =
-            serde_json::from_str(&serde_json::to_string(&error).unwrap()).unwrap();
-
-        assert_eq!(decoded.error_type(), ErrorClass::CannotConnect);
-        assert_eq!(decoded.class(), ErrorClass::Unavailable);
-        assert_eq!(decoded.reason().as_str(), "transport.cannot_connect");
-    }
-
-    #[test]
-    fn worker_unavailable_roundtrips_with_semantic_identity() {
-        let error = DynamoError::builder()
-            .error_type(ErrorClass::WorkerUnavailable)
-            .build();
-
-        let decoded: DynamoError =
-            serde_json::from_str(&serde_json::to_string(&error).unwrap()).unwrap();
-
-        assert_eq!(decoded.error_type(), ErrorClass::WorkerUnavailable);
-        assert_eq!(decoded.class(), ErrorClass::Unavailable);
-        assert_eq!(decoded.reason().as_str(), "backend.worker_unavailable");
-    }
-
-    #[test]
-    fn response_timeout_subtypes_roundtrip() {
-        for error_type in [
-            ErrorClass::ResponseTimeout,
-            ErrorClass::Backend(BackendError::ResponseTimeout),
+    fn legacy_and_backend_subtypes_roundtrip_with_canonical_class() {
+        for (error_type, expected_class, expected_reason) in [
+            (
+                ErrorClass::Backend(BackendError::InvalidArgument),
+                ErrorClass::InvalidRequest,
+                "backend.invalid_argument",
+            ),
+            (
+                ErrorClass::CannotConnect,
+                ErrorClass::Unavailable,
+                "transport.cannot_connect",
+            ),
+            (
+                ErrorClass::WorkerUnavailable,
+                ErrorClass::Unavailable,
+                "backend.worker_unavailable",
+            ),
+            (
+                ErrorClass::ResponseTimeout,
+                ErrorClass::DeadlineExceeded,
+                "backend.response_timeout",
+            ),
+            (
+                ErrorClass::Backend(BackendError::ResponseTimeout),
+                ErrorClass::DeadlineExceeded,
+                "backend.response_timeout",
+            ),
         ] {
             let error = DynamoError::builder().error_type(error_type).build();
-            let decoded: DynamoError =
-                serde_json::from_str(&serde_json::to_string(&error).unwrap()).unwrap();
+            let serialized = serde_json::to_string(&error).unwrap();
+            assert!(
+                serialized.contains(&format!("\"class\":\"{expected_class}\"")),
+                "{serialized}"
+            );
 
+            let decoded: DynamoError = serde_json::from_str(&serialized).unwrap();
             assert_eq!(decoded.error_type(), error_type);
-            assert_eq!(decoded.class(), ErrorClass::DeadlineExceeded);
+            assert_eq!(decoded.class(), expected_class);
+            assert_eq!(decoded.reason().as_str(), expected_reason);
         }
     }
 

@@ -84,28 +84,25 @@ mod tests {
     }
 
     #[test]
-    fn test_maybe_error_default_implementations() {
-        let dynamo_err = DynamoError::msg("Test error");
-        let err = TestError::from_err(dynamo_err);
-        assert!(err.err().unwrap().to_string().contains("Test error"));
-        assert!(!err.is_ok());
-        assert!(err.is_err());
-    }
+    fn maybe_error_trait_lifecycle() {
+        let from_dynamo = TestError::from_err(DynamoError::msg("Test error"));
+        assert!(
+            from_dynamo
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Test error")
+        );
+        assert!(!from_dynamo.is_ok());
+        assert!(from_dynamo.is_err());
 
-    #[test]
-    fn test_from_std_error() {
-        let std_err = std::io::Error::other("io failure");
-        let test_err = TestError::from_err(std_err);
+        let from_std = TestError::from_err(std::io::Error::other("io failure"));
+        assert!(from_std.is_err());
+        assert!(from_std.err().unwrap().to_string().contains("io failure"));
 
-        assert!(test_err.is_err());
-        assert!(test_err.err().unwrap().to_string().contains("io failure"));
-    }
-
-    #[test]
-    fn test_not_error() {
-        let test = TestError { error: None };
-        assert!(test.is_ok());
-        assert!(!test.is_err());
-        assert!(test.err().is_none());
+        let ok = TestError { error: None };
+        assert!(ok.is_ok());
+        assert!(!ok.is_err());
+        assert!(ok.err().is_none());
     }
 }

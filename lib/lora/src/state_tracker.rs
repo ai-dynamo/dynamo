@@ -601,22 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mdc_update_and_query() {
-        let tracker = LoraStateTracker::new();
-        let w1 = make_worker(1);
-        let lora = make_lora_info("lora-math", Some(8));
-
-        tracker.handle_mdc_addition(w1, &lora);
-
-        assert!(!tracker.is_empty());
-        assert_eq!(tracker.list_workers().len(), 1);
-        assert_eq!(tracker.list_loras(), vec!["lora-math"]);
-        assert!(tracker.is_loaded("lora-math", &w1));
-        assert_eq!(tracker.total_lora_slots(), 8);
-        assert_eq!(tracker.free_slots(&w1), 7);
-    }
-
-    #[test]
     fn replace_worker_projection_reconciles_adapters_and_capacity() {
         let tracker = LoraStateTracker::new();
         let worker = make_worker(1);
@@ -655,85 +639,39 @@ mod tests {
     }
 
     #[test]
-    fn test_multiple_workers_same_lora() {
+    fn state_tracker_mdc_lifecycle_and_slot_accounting() {
         let tracker = LoraStateTracker::new();
         let w1 = make_worker(1);
         let w2 = make_worker(2);
-        let lora = make_lora_info("lora-code", Some(4));
 
-        tracker.handle_mdc_addition(w1, &lora);
-        tracker.handle_mdc_addition(w2, &lora);
-
-        let loaded = tracker.get_loaded_workers("lora-code");
-        assert_eq!(loaded.len(), 2);
-        assert!(loaded.contains(&w1));
-        assert!(loaded.contains(&w2));
-        assert_eq!(tracker.total_lora_slots(), 8);
-    }
-
-    #[test]
-    fn test_mdc_removal() {
-        let tracker = LoraStateTracker::new();
-        let w1 = make_worker(1);
-        let lora = make_lora_info("lora-math", Some(4));
-
-        tracker.handle_mdc_addition(w1, &lora);
+        // Initial addition, query, and slot usage on w1
+        tracker.handle_mdc_addition(w1, &make_lora_info("lora-math", Some(8)));
+        assert!(!tracker.is_empty());
+        assert_eq!(tracker.list_workers(), vec![w1]);
+        assert_eq!(tracker.list_loras(), vec!["lora-math"]);
         assert!(tracker.is_loaded("lora-math", &w1));
+        assert_eq!(tracker.total_lora_slots(), 8);
+        assert_eq!(tracker.free_slots(&w1), 7);
 
+        tracker.handle_mdc_addition(w1, &make_lora_info("lora-code", Some(8)));
+        assert_eq!(tracker.get_worker_slot_usage().get(&w1), Some(&(2, 8)));
+
+        // Same LoRA across multiple workers + full worker filtering (w2 capacity 1 -> 0 free slots)
+        tracker.handle_mdc_addition(w2, &make_lora_info("lora-code", Some(1)));
+        let loaded_code = tracker.get_loaded_workers("lora-code");
+        assert_eq!(loaded_code, HashSet::from([w1, w2]));
+        assert_eq!(tracker.total_lora_slots(), 9);
+        assert_eq!(tracker.workers_with_free_slots(), vec![w1]);
+
+        // MDC removal and worker removal
         tracker.handle_mdc_removal(w1, "lora-math");
         assert!(!tracker.is_loaded("lora-math", &w1));
-        assert!(tracker.list_loras().is_empty());
-    }
-
-    #[test]
-    fn test_worker_removal() {
-        let tracker = LoraStateTracker::new();
-        let w1 = make_worker(1);
-        let lora1 = make_lora_info("lora-a", Some(4));
-        let lora2 = make_lora_info("lora-b", Some(4));
-
-        tracker.handle_mdc_addition(w1, &lora1);
-        tracker.handle_mdc_addition(w1, &lora2);
-
-        assert_eq!(tracker.loaded_count(&w1), 2);
-        assert_eq!(tracker.free_slots(&w1), 2);
+        assert_eq!(tracker.loaded_count(&w1), 1);
 
         tracker.handle_worker_removal(w1);
+        tracker.handle_worker_removal(w2);
         assert!(tracker.is_empty());
         assert!(tracker.list_loras().is_empty());
-    }
-
-    #[test]
-    fn test_slot_usage() {
-        let tracker = LoraStateTracker::new();
-        let w1 = make_worker(1);
-        let lora1 = make_lora_info("lora-a", Some(8));
-        let lora2 = make_lora_info("lora-b", Some(8));
-
-        tracker.handle_mdc_addition(w1, &lora1);
-        tracker.handle_mdc_addition(w1, &lora2);
-
-        let usage = tracker.get_worker_slot_usage();
-        assert_eq!(usage.get(&w1), Some(&(2, 8)));
-    }
-
-    #[test]
-    fn test_workers_with_free_slots() {
-        let tracker = LoraStateTracker::new();
-        let w1 = make_worker(1);
-        let w2 = make_worker(2);
-
-        // w1 has capacity 1, load 1 lora → 0 free slots
-        let lora1 = make_lora_info("lora-a", Some(1));
-        tracker.handle_mdc_addition(w1, &lora1);
-
-        // w2 has capacity 4, load 1 lora → 3 free slots
-        let lora2 = make_lora_info("lora-b", Some(4));
-        tracker.handle_mdc_addition(w2, &lora2);
-
-        let free = tracker.workers_with_free_slots();
-        assert_eq!(free.len(), 1);
-        assert!(free.contains(&w2));
     }
 
     #[test]

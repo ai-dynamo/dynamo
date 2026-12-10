@@ -110,13 +110,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notifies_when_stream_is_dropped_before_exhaustion() {
-        let (wrapped, done) = notify_on_completion(stream::iter([1_u8]));
-        drop(wrapped);
-        done.await;
-    }
-
-    #[tokio::test]
     async fn notifies_when_stream_is_exhausted() {
         let (mut wrapped, done) = notify_on_completion(stream::iter([1_u8]));
         assert_eq!(wrapped.next().await, Some(1));

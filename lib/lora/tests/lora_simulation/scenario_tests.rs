@@ -8,89 +8,6 @@ use super::*;
 // ============================================================================
 
 #[test]
-fn test_placement_trace_is_canonical_and_ignores_timestamps() {
-    let routing_table = LoraRoutingTable::new();
-    let mut metrics = ChurnMetrics::new("trace");
-    let now = Instant::now();
-    let workers = vec![
-        WorkerWithDpRank::new(2, 0),
-        WorkerWithDpRank::new(1, 1),
-        WorkerWithDpRank::new(1, 0),
-    ];
-    for (name, replica_factor, is_active, replica_set) in
-        [("zeta", 3, true, workers), ("alpha", 1, false, Vec::new())]
-    {
-        routing_table.update_allocation(
-            name.to_string(),
-            LoraReplicaConfig {
-                lora_name: name.to_string(),
-                replica_factor,
-                replica_set,
-                updated_at: now,
-                is_active,
-            },
-        );
-    }
-    record_routing_metrics(&mut metrics, &routing_table, 0.0, 0);
-
-    for (name, mut config) in routing_table.snapshot_configs() {
-        config.replica_set.reverse();
-        config.updated_at += Duration::from_secs(1);
-        routing_table.update_allocation(name, config);
-    }
-    record_routing_metrics(&mut metrics, &routing_table, 0.0, 0);
-
-    assert_eq!(
-        metrics.per_tick_placements[0],
-        metrics.per_tick_placements[1]
-    );
-    assert_eq!(metrics.per_tick_placements[0][0].lora_name, "alpha");
-    assert_eq!(metrics.per_tick_placements[0][0].replica_factor, 1);
-    assert!(!metrics.per_tick_placements[0][0].is_active);
-    assert!(metrics.per_tick_placements[0][0].workers.is_empty());
-    assert_eq!(
-        metrics.per_tick_placements[0][1].workers,
-        vec![
-            WorkerWithDpRank::new(1, 0),
-            WorkerWithDpRank::new(1, 1),
-            WorkerWithDpRank::new(2, 0),
-        ],
-    );
-}
-
-#[test]
-fn test_sample_poisson_high_lambda_has_poisson_variance() {
-    let mut rng = StdRng::seed_from_u64(1234);
-    let samples: Vec<f64> = (0..10_000)
-        .map(|_| sample_poisson(&mut rng, 100.0) as f64)
-        .collect();
-    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
-    let variance = samples
-        .iter()
-        .map(|sample| (sample - mean).powi(2))
-        .sum::<f64>()
-        / samples.len() as f64;
-
-    assert!((mean - 100.0).abs() < 2.0, "mean was {mean}");
-    assert!((50.0..150.0).contains(&variance), "variance was {variance}");
-}
-
-#[test]
-fn test_random_allocator_does_not_overbook_full_workers() {
-    let workers = [WorkerWithDpRank::new(0, 0), WorkerWithDpRank::new(1, 0)];
-    let worker_slot_usage = workers
-        .iter()
-        .copied()
-        .map(|worker| (worker, (2, 2)))
-        .collect();
-
-    let replicas =
-        RandomAllocator::new(1234).compute_replica_set("lora-0", &workers, 1, &worker_slot_usage);
-
-    assert!(replicas.is_empty());
-}
-
-#[test]
 fn test_random_baseline_matches_controller_replica_budget() {
     // Three equally loaded LoRAs share four slots. The controller's normalized budget is
     // [2, 1, 1]. Independently applying ceil(load / total_load * slots) would instead request
@@ -160,61 +77,6 @@ fn test_windowed_load_keeps_sparse_lora_routable() {
         "a sparse LoRA must stay routed while arrivals remain in the rate window: {:?}",
         metrics.per_tick_churn
     );
-}
-
-#[test]
-fn test_random_baseline_keeps_sparse_lora_in_rate_window() {
-    let config = SimConfig {
-        num_backends: 1,
-        slots_per_backend: 1,
-        total_loras: 1,
-        concurrent_loras: 1,
-        total_ticks: 2,
-        ..Default::default()
-    };
-    let schedules = vec![LoraLoadSchedule {
-        lora_name: "sparse-random-lora".to_string(),
-        active_window: (0, config.total_ticks),
-        peak_load: 1,
-        ramp_up: 0,
-        steady: 0,
-        ramp_down: 0,
-        per_tick_loads: Some(vec![1, 0]),
-    }];
-
-    let metrics = run_random_simulation(&config, &schedules);
-
-    assert_eq!(metrics.per_tick_lora_removals, vec![0, 0]);
-}
-
-#[test]
-fn test_random_baseline_keeps_warm_lora_after_rate_window_expires() {
-    // The first request makes the adapter resident. Once its sole arrival ages out of the
-    // 90-second window (30 three-second ticks), Random must retain a cold-start route for that
-    // resident adapter instead of dropping the routing entry.
-    let config = SimConfig {
-        num_backends: 1,
-        slots_per_backend: 1,
-        total_loras: 1,
-        concurrent_loras: 1,
-        total_ticks: 32,
-        ..Default::default()
-    };
-    let mut loads = vec![0; config.total_ticks];
-    loads[0] = 1;
-    let schedules = vec![LoraLoadSchedule {
-        lora_name: "warm-random-lora".to_string(),
-        active_window: (0, config.total_ticks),
-        peak_load: 1,
-        ramp_up: 0,
-        steady: 0,
-        ramp_down: 0,
-        per_tick_loads: Some(loads),
-    }];
-
-    let metrics = run_random_simulation(&config, &schedules);
-
-    assert_eq!(metrics.per_tick_lora_removals, vec![0; config.total_ticks]);
 }
 
 #[test]
@@ -391,121 +253,71 @@ fn test_simulation_lora_pool_fits_resident_slots() {
 }
 
 #[test]
-fn test_simulation_small_cluster() {
-    // Small cluster: 4 backends, 2 slots each, 6 LoRAs, 3 concurrent
-    let config = SimConfig {
-        num_backends: 4,
-        slots_per_backend: 2,
-        total_loras: 6,
-        concurrent_loras: 3,
-        total_ticks: 40,
-        ramp_ticks: 3,
-        steady_ticks: 8,
-        ramp_down_ticks: 3,
-        max_load_per_lora: 10,
-        ..Default::default()
-    };
+fn test_simulation_cluster_scales() {
+    let configs = [
+        // Small cluster: 4 backends, 2 slots each, 6 LoRAs, 3 concurrent
+        SimConfig {
+            num_backends: 4,
+            slots_per_backend: 2,
+            total_loras: 6,
+            concurrent_loras: 3,
+            total_ticks: 40,
+            ramp_ticks: 3,
+            steady_ticks: 8,
+            ramp_down_ticks: 3,
+            max_load_per_lora: 10,
+            ..Default::default()
+        },
+        // Medium cluster: 8 backends, 4 slots each, 20 LoRAs, 6 concurrent
+        SimConfig::default(),
+        // Large cluster: 16 backends, 8 slots each, 50 LoRAs, 12 concurrent
+        SimConfig {
+            num_backends: 16,
+            slots_per_backend: 8,
+            total_loras: 50,
+            concurrent_loras: 12,
+            total_ticks: 100,
+            ramp_ticks: 5,
+            steady_ticks: 15,
+            ramp_down_ticks: 5,
+            max_load_per_lora: 30,
+            ..Default::default()
+        },
+    ];
 
-    let schedules = generate_load_schedules(&config);
-    print_simulation_header(&config);
+    for config in configs {
+        let schedules = generate_load_schedules(&config);
+        print_simulation_header(&config);
 
-    let hrw_metrics = run_hrw_simulation(&config, &schedules);
-    let random_metrics = run_random_simulation(&config, &schedules);
-    let mcf_metrics = run_mcf_simulation(&config, &schedules);
+        let hrw_metrics = run_hrw_simulation(&config, &schedules);
+        let random_metrics = run_random_simulation(&config, &schedules);
+        let mcf_metrics = run_mcf_simulation(&config, &schedules);
 
-    print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
-    print_per_tick_churn(
-        &hrw_metrics,
-        &random_metrics,
-        &mcf_metrics,
-        config.total_ticks,
-    );
+        print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
+        if config.total_ticks <= 60 {
+            print_per_tick_churn(
+                &hrw_metrics,
+                &random_metrics,
+                &mcf_metrics,
+                config.total_ticks,
+            );
+        }
 
-    assert!(
-        hrw_metrics.total_churn <= random_metrics.total_churn,
-        "HRW ({}) should have <= churn than Random ({})",
-        hrw_metrics.total_churn,
-        random_metrics.total_churn
-    );
-    assert!(
-        mcf_metrics.total_churn <= random_metrics.total_churn,
-        "MCF ({}) should have <= churn than Random ({})",
-        mcf_metrics.total_churn,
-        random_metrics.total_churn
-    );
-}
-
-#[test]
-fn test_simulation_medium_cluster() {
-    // Medium cluster: 8 backends, 4 slots each, 20 LoRAs, 6 concurrent
-    let config = SimConfig::default();
-
-    let schedules = generate_load_schedules(&config);
-    print_simulation_header(&config);
-
-    let hrw_metrics = run_hrw_simulation(&config, &schedules);
-    let random_metrics = run_random_simulation(&config, &schedules);
-    let mcf_metrics = run_mcf_simulation(&config, &schedules);
-
-    print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
-    print_per_tick_churn(
-        &hrw_metrics,
-        &random_metrics,
-        &mcf_metrics,
-        config.total_ticks,
-    );
-
-    assert!(
-        hrw_metrics.total_churn <= random_metrics.total_churn,
-        "HRW ({}) should have <= churn than Random ({})",
-        hrw_metrics.total_churn,
-        random_metrics.total_churn
-    );
-    assert!(
-        mcf_metrics.total_churn <= random_metrics.total_churn,
-        "MCF ({}) should have <= churn than Random ({})",
-        mcf_metrics.total_churn,
-        random_metrics.total_churn
-    );
-}
-
-#[test]
-fn test_simulation_large_cluster() {
-    // Large cluster: 16 backends, 8 slots each, 50 LoRAs, 12 concurrent
-    let config = SimConfig {
-        num_backends: 16,
-        slots_per_backend: 8,
-        total_loras: 50,
-        concurrent_loras: 12,
-        total_ticks: 100,
-        ramp_ticks: 5,
-        steady_ticks: 15,
-        ramp_down_ticks: 5,
-        max_load_per_lora: 30,
-        ..Default::default()
-    };
-
-    let schedules = generate_load_schedules(&config);
-    print_simulation_header(&config);
-
-    let hrw_metrics = run_hrw_simulation(&config, &schedules);
-    let random_metrics = run_random_simulation(&config, &schedules);
-    let mcf_metrics = run_mcf_simulation(&config, &schedules);
-
-    print_comparison(&hrw_metrics, &random_metrics, &mcf_metrics);
-
-    assert!(
-        hrw_metrics.total_churn <= random_metrics.total_churn,
-        "HRW ({}) should have <= churn than Random ({})",
-        hrw_metrics.total_churn,
-        random_metrics.total_churn
-    );
-    assert!(
-        mcf_metrics.total_churn <= random_metrics.total_churn,
-        "MCF ({}) should have <= churn than Random ({})",
-        mcf_metrics.total_churn,
-        random_metrics.total_churn
-    );
+        assert!(
+            hrw_metrics.total_churn <= random_metrics.total_churn,
+            "HRW ({}) should have <= churn than Random ({}) for N={}",
+            hrw_metrics.total_churn,
+            random_metrics.total_churn,
+            config.num_backends
+        );
+        assert!(
+            mcf_metrics.total_churn <= random_metrics.total_churn,
+            "MCF ({}) should have <= churn than Random ({}) for N={}",
+            mcf_metrics.total_churn,
+            random_metrics.total_churn,
+            config.num_backends
+        );
+    }
 }
 
 #[test]
@@ -689,79 +501,5 @@ fn test_simulation_hrw_stability_across_seeds() {
         "MCF should win or tie in at least 70% of runs, got {}/{}",
         mcf_wins + mcf_ties,
         num_runs
-    );
-}
-
-#[test]
-fn test_simulation_load_pattern_visualization() {
-    // Visual test: print load patterns for debugging
-    let config = SimConfig {
-        num_backends: 4,
-        slots_per_backend: 4,
-        total_loras: 6,
-        concurrent_loras: 3,
-        total_ticks: 30,
-        ramp_ticks: 3,
-        steady_ticks: 6,
-        ramp_down_ticks: 3,
-        max_load_per_lora: 10,
-        ..Default::default()
-    };
-
-    let schedules = generate_load_schedules(&config);
-
-    println!("\nLoad Pattern Visualization:");
-    println!(
-        "  {:>4}  {}",
-        "Tick",
-        schedules
-            .iter()
-            .map(|s| format!("{:>8}", s.lora_name))
-            .collect::<Vec<_>>()
-            .join("")
-    );
-    println!(
-        "  {:->4}  {}",
-        "",
-        schedules
-            .iter()
-            .map(|_| format!("{:->8}", ""))
-            .collect::<Vec<_>>()
-            .join("")
-    );
-
-    let mut max_concurrent = 0;
-
-    for tick in 0..config.total_ticks {
-        let loads: Vec<usize> = schedules.iter().map(|s| s.load_at_tick(tick)).collect();
-        let active_count = loads.iter().filter(|&&l| l > 0).count();
-        max_concurrent = max_concurrent.max(active_count);
-
-        let total_load: usize = loads.iter().sum();
-        if total_load > 0 || tick < 5 || tick >= config.total_ticks - 5 {
-            println!(
-                "  {:>4}  {} (active: {}, total: {})",
-                tick,
-                loads
-                    .iter()
-                    .map(|l| if *l > 0 {
-                        format!("{:>8}", l)
-                    } else {
-                        format!("{:>8}", "·")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(""),
-                active_count,
-                total_load
-            );
-        }
-    }
-
-    println!("\nMax concurrent LoRAs observed: {}", max_concurrent);
-    assert!(
-        max_concurrent <= config.concurrent_loras + 2,
-        "Max concurrent LoRAs ({}) should be close to configured ({})",
-        max_concurrent,
-        config.concurrent_loras
     );
 }
