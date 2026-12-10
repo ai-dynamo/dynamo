@@ -1149,7 +1149,10 @@ impl PrefillRouter {
         if let Some(priority) = backend_priority {
             decode_req.routing_mut().priority = Some(priority);
         }
-        if let Some(policy_class) = policy_class {
+        // Decode resolves the class from this metadata, so it must be the classifier's.
+        if let Some(policy_class) = policy_class
+            && context.metadata().get("policy-class") != Some(&policy_class)
+        {
             context.insert_metadata("policy-class", policy_class);
         }
         if let Some(topology_constraints) = topology_constraints {

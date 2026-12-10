@@ -231,6 +231,10 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
         self
     }
 
+    fn policy_class_override(&self) -> Option<&str> {
+        self.overrides.policy_class.as_deref()
+    }
+
     fn lane_key(&self) -> Option<LaneKey> {
         self.overrides.lane_key
     }

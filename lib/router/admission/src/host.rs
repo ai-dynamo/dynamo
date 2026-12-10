@@ -97,6 +97,9 @@ pub trait ClassifyRequestHostExt: sealed::Sealed + Sized {
     /// The lane the classifier chose for the request within its class, when it chose one.
     fn lane_key(&self) -> Option<LaneKey>;
 
+    /// The policy class the classifier set, and `None` when it left the request's own.
+    fn policy_class_override(&self) -> Option<&str>;
+
     /// What the classifier set on the request. Only these explicit overrides feed the queue:
     /// cache eligibility is recomputed from the current workers at enqueue, because worker
     /// state may have changed while the classification was pending.

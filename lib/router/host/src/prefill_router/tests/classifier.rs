@@ -118,6 +118,8 @@ type MockResponseFn = Box<
 struct ScriptedDispatch {
     calls: AtomicUsize,
     priorities: Mutex<Vec<Option<i32>>>,
+    /// The `policy-class` metadata of each dispatched request's context.
+    policy_classes: Mutex<Vec<Option<String>>>,
     responses: Mutex<VecDeque<MockResponseFn>>,
 }
 
@@ -126,6 +128,7 @@ impl ScriptedDispatch {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
             priorities: Mutex::new(Vec::new()),
+            policy_classes: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
         })
     }
@@ -147,6 +150,9 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Scri
         self.priorities
             .lock()
             .push(req.routing.as_ref().and_then(|r| r.priority));
+        self.policy_classes
+            .lock()
+            .push(context.metadata().get("policy-class").cloned());
         let next = self
             .responses
             .lock()
@@ -277,6 +283,8 @@ struct PrefillWiring {
     /// The prefill binding's router mode; `None` is KV. Only a KV-routed binding can have
     /// the classifier.
     prefill_mode: Option<RouterMode>,
+    /// The policy file of a KV-routed prefill binding's router.
+    policy_file: Option<String>,
 }
 
 impl DisaggFixture {
@@ -332,6 +340,7 @@ impl DisaggFixture {
             use_kv_events: false,
             router_track_active_blocks: false,
             router_track_output_blocks: false,
+            router_policy_config: wiring.policy_file,
             ..Default::default()
         };
         let prefill_mode = wiring.prefill_mode.unwrap_or(RouterMode::KV);
@@ -700,6 +709,67 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
             worker: prefill_worker,
             context_tokens: Some(7),
         }
+    );
+}
+
+/// Moves every request to one policy class.
+struct ClassOverride(&'static str);
+
+#[async_trait]
+impl RequestClassifier for ClassOverride {
+    fn classify(
+        &mut self,
+        mut request: ClassifyRequest,
+        _workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+        request.set_policy_class(self.0);
+        Ok(request)
+    }
+
+    async fn on_event(&mut self, _event: ClassifyEvent) {}
+}
+
+#[tokio::test]
+async fn classifier_policy_class_override_reaches_the_decode_request() {
+    let policy_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        policy_file.path(),
+        r#"
+default_policy_class: interactive
+policy_classes:
+  - name: interactive
+    quantum: 1
+    queue_policy: fcfs
+  - name: batch
+    quantum: 1
+    queue_policy: fcfs
+"#,
+    )
+    .unwrap();
+    let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
+    let decode_dispatch = ScriptedDispatch::new(vec![decode_immediate_response(vec![90])]);
+    let fixture = DisaggFixture::with_wiring(
+        "test-prefill-cls-class-override",
+        RouterMode::RoundRobin,
+        PrefillWiring {
+            classifier: Some(Box::new(ClassOverride("batch"))),
+            policy_file: Some(policy_file.path().display().to_string()),
+            ..Default::default()
+        },
+        prefill_dispatch.clone(),
+        decode_dispatch.clone(),
+    )
+    .await;
+
+    // The client names no class; decode must see the one the classifier chose on prefill.
+    let stream = fixture
+        .run("req-class", test_request(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    assert_eq!(
+        *decode_dispatch.policy_classes.lock(),
+        vec![Some("batch".to_string())]
     );
 }
 

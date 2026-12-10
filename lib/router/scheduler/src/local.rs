@@ -29,6 +29,7 @@ use crate::types::RejectThresholdsProvider;
 use dynamo_admission::PolicyProfile;
 #[cfg(test)]
 use dynamo_admission::RouterQueuePolicy;
+use dynamo_admission::host::ClassifyRequestHostExt;
 use dynamo_admission::{ClassifyRequest, RequestClassifier};
 use dynamo_admission::{RequestClassifierRuntime, RequestLifecycle};
 use dynamo_kv_hashing::LocalBlockHash;
@@ -408,7 +409,7 @@ where
             .and_then(ClassifyRequest::backend_priority);
         let policy_class = classified_request
             .as_ref()
-            .and_then(ClassifyRequest::policy_class)
+            .and_then(ClassifyRequestHostExt::policy_class_override)
             .map(str::to_owned);
         let lifecycle_lease = self
             .queue

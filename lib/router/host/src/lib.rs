@@ -612,6 +612,7 @@ pub struct AdmittedFindBestMatchOutcome {
     pub(crate) advisory_load: Option<dynamo_scheduler::host::AdvisoryWorkerLoad>,
     /// Set by the request classifier; replaces the request's `priority` on dispatch.
     pub(crate) backend_priority: Option<i32>,
+    /// The policy class the request classifier set, when it overrode the request's.
     pub(crate) policy_class: Option<String>,
 }
 

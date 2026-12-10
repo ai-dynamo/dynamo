@@ -678,7 +678,7 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
-        let plan = self
+        let mut plan = self
             .plan_kv_route(
                 &request,
                 RequestPhase::Prefill,
@@ -687,7 +687,7 @@ impl RoutingHost {
             )
             .await?;
         let backend_priority = plan.selection.backend_priority;
-        let policy_class = plan.selection.policy_class.clone();
+        let policy_class = plan.selection.policy_class.take();
         let metadata = match prepare(&mut request, route_target(plan.worker())) {
             Ok(metadata) => metadata,
             Err(error) => {
