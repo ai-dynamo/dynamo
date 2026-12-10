@@ -628,9 +628,10 @@ def test_roofline_models_every_attention_dp_rank_of_the_engines(
     }
     created = _install_fake_mpc_module(monkeypatch)
     capabilities = SimpleNamespace(
+        prefill=None,
         decode=SimpleNamespace(
             max_kv_tokens=4096, max_num_seqs=64, max_num_batched_tokens=2048
-        )
+        ),
     )
     match_runner._build_sim_factory(mpc, topology="agg")(None, capabilities)
     # The limits describe one rank; the model multiplies by the rank count.
@@ -697,7 +698,7 @@ def test_mpc_example_builds_the_real_controller():
         short_output_itl="fail",
     )
     # Every resolved setting must be one the controller's constructor accepts.
-    controller = factory(None, SimpleNamespace(decode=None))
+    controller = factory(None, SimpleNamespace(prefill=None, decode=None))
     assert isinstance(controller, MPCAutoscaler)
     assert isinstance(controller._capacity, AISCapacityModel)
     assert controller._fleet_targets == tuple((0, n) for n in range(1, 9))

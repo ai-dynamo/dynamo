@@ -1310,6 +1310,45 @@ def test_objective_compares_pairs_from_when_new_workers_are_ready():
     )
 
 
+def test_latency_hold_starts_again_when_a_worker_comes_up_late():
+    def booked():
+        mpc = _mpc(
+            _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+            cold_start_s=30.0,
+            scale_up=False,
+            scale_down=False,
+        )
+        mpc._book_d.reconcile(100.0, ready=1, expected=1)
+        mpc._book_d.book(100.0, 2)  # booked for t=130
+        mpc._current_replicas = 2
+        mpc._hold_until = 140.0
+        return mpc
+
+    shape = {"rps": 1.0, "isl": 500, "osl": 40, "queue": 0}
+    # Seen ready at the tick after its booked time: the booked hold stands.
+    mpc = booked()
+    asyncio.run(mpc.tick(*_tick(135.0, ready=2, expected=2, **shape)))
+    assert mpc._hold_until == 140.0
+    # Still starting two ticks after it: it joins the fleet when it is seen.
+    mpc = booked()
+    for at in (130.0, 135.0, 140.0):
+        asyncio.run(mpc.tick(*_tick(at, ready=1, expected=2, **shape)))
+    assert mpc._hold_until == 140.0
+    asyncio.run(mpc.tick(*_tick(145.0, ready=2, expected=2, **shape)))
+    assert mpc._hold_until == pytest.approx(145.0 + mpc._residence_s())
+
+
+def test_prefill_capacity_counts_every_pass_of_a_long_prompt():
+    """As the first-token time does; a prompt within the budget takes one pass."""
+    model = RooflineCapacityModel(prefill_max_batched_tokens=2048)
+    mpc = _mpc(model, mode="disagg", cold_start_s=0)
+    mpc._isl_now = 32768.0
+    assert mpc._mu_prefill() == pytest.approx(1000.0 / (16 * model.prefill_ms(2048)))
+    assert mpc._mu_prefill() < 1000.0 / model.prefill_ms(32768)
+    mpc._isl_now = 1024.0
+    assert mpc._mu_prefill() == pytest.approx(1000.0 / model.prefill_ms(1024))
+
+
 def test_latency_hold_runs_from_when_added_workers_join():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30)
     tick, tick_input = _tick(0.0, ready=1, expected=1, **BACKLOG)
@@ -1644,6 +1683,42 @@ def test_one_token_requests_hold_or_miss_the_itl_as_the_scorer_says(
     assert low <= mpc._good_fraction(100.0, itl_ms) <= high
 
 
+SPLIT = [(300.0, None)] * 4 + [(3000.0, 20.0)] * 4
+
+
+@pytest.mark.parametrize(
+    ("policy", "low", "high"), [("fail", 0.0, 0.15), ("skip", 0.4, 0.6)]
+)
+def test_one_token_policy_meets_the_ttft_of_the_one_token_requests(policy, low, high):
+    """The one-token half holds its TTFT, the other half only its ITL: none holds both."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        cold_start_s=0,
+        short_output_itl=policy,
+    )
+    slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
+    for at in range(0, 121, 5):
+        done = 8 * (at // 5)
+        mpc.on_telemetry(
+            sample(
+                at,
+                p=0,
+                d=1,
+                slo=slo,
+                pairs=SPLIT if at else (),
+                terminal=done,
+                completed=done,
+                good=0,
+                gpu_seconds=at,
+            )
+        )
+        step = _tick(float(at), rps=1.0, isl=500, osl=40, queue=0, ready=1, expected=1)
+        asyncio.run(mpc.tick(*step))
+    mpc._anchor = [0.0, 0.0]
+    # At the mean TTFT these requests were seen at.
+    assert low <= mpc._good_fraction(1650.0, 20.0) <= high
+
+
 def test_a_removal_of_two_workers_needs_the_price_of_two():
     mpc = _mpc(
         _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
@@ -1683,19 +1758,36 @@ def test_requests_waiting_for_a_pass_are_not_a_backlog():
     length, wait, _ = mpc._capacity.prefill_pass(2.0, 8000.0, 0.0)
     waiting = 2.0 * min(wait, length) / 1000.0
     assert waiting > 0
-    # The arrivals of the pass in flight wait for the next one,
-    assert mpc._prefill_backlog(waiting, 2.0) == 0
-    # and what a pass leaves behind is a backlog.
-    assert mpc._prefill_backlog(30, 2.0) == pytest.approx(30 - waiting)
-    # An overloaded pool keeps its queue but what its next pass takes: far
-    # fewer than arrive during that pass.
+    # The arrivals of the pass in flight wait for the next one, however long
+    # the queue behind them is.
+    assert mpc._pass_waiting(waiting, 2.0) == pytest.approx(waiting)
+    assert mpc._pass_waiting(30, 2.0) == pytest.approx(waiting)
+    # In an overloaded pool they are what its next pass takes: far fewer than
+    # arrive during that pass.
     length, _, _ = mpc._capacity.prefill_pass(70.0, 8000.0, 0.0)
     takes = mpc._capacity.prefill_pass_takes(8000.0)
     assert takes == pytest.approx(8.0) and 70 * length / 1000 > 10 * takes
-    assert mpc._prefill_backlog(1000, 70.0) == pytest.approx(1000 - takes)
+    assert mpc._pass_waiting(1000, 70.0) == pytest.approx(takes)
     two = _disagg_at((2, 1))
     two._isl_now, two._osl_ema = 8000.0, 8.0
-    assert two._prefill_backlog(1000, 140.0) == pytest.approx(1000 - 2 * takes)
+    assert two._pass_waiting(1000, 140.0) == pytest.approx(2 * takes)
+
+
+def test_requests_waiting_for_a_pass_are_served_and_owe_no_queue_wait():
+    mpc = _disagg_at((1, 1))
+    mpc._isl_now, mpc._osl_ema = 8000.0, 8.0
+    cap_p, cap_d = mpc._mu_prefill(), mpc._mu_decode()
+    whole = mpc._stage_step(70.0, 1000.0, 0.0, cap_p, cap_d, 100.0)
+    kept = mpc._stage_step(70.0, 1000.0, 0.0, cap_p, cap_d, 100.0, waiting=8.0)
+    # Every request is served or still queued,
+    assert kept[:2] == whole[:2] and kept[3:] == whole[3:]
+    # and only the queue wait leaves the eight out.
+    assert whole[2] - kept[2] == pytest.approx(8.0 / cap_p * 1000.0)
+    forecast = [70.0] * mpc._plan_steps
+    served = [step[2] for step in mpc._plan_disagg(forecast, (1000.0, 0.0), 1, 1)]
+    assert [
+        step[2] for step in mpc._plan_disagg(forecast, (1000.0, 0.0, 8.0), 1, 1)
+    ] == served
 
 
 def test_every_pair_plans_from_the_same_backlog():

@@ -83,7 +83,7 @@ Three corrections tie the model to what the run measures:
   requests that were in flight belong to neither fleet, so no interval that
   begins within one residence time of the change (at most a minute) is
   learned from. For added workers the change is when they are ready, after
-  the cold start.
+  the cold start, or when they are seen ready if they come up late.
 - **Share of good requests.** A request is good when it holds both
   objectives, and requests differ from the mean of their interval. Two
   curves, one for TTFT and one for ITL, give the share of requests within the
@@ -94,10 +94,10 @@ Three corrections tie the model to what the run measures:
   a smooth expectation (half the requests good when the mean equals the
   objective), hears from neighbouring ratios, and is kept non-increasing. The
   expected good share of a candidate is the product of the two curves at its
-  predicted latencies. A request of one output token has no ITL. The share
-  of such requests is tracked beside the ITL curve, which covers the others,
-  and they hold or miss the ITL objective as the scoring profile's
-  `short_output_itl` rule says.
+  predicted latencies. A request of one output token has no ITL. Such
+  requests have their share and their own TTFT curve, and the two curves
+  above cover the others: as the scoring profile's `short_output_itl` rule
+  says, a one-token request is good when it holds its TTFT, or never.
 
 Arrival-rate forecasts use coarse bins of three poll intervals, an
 exponentially weighted level, change-point detection and significant linear
@@ -130,16 +130,18 @@ the controller gives up more good requests for a GPU-second, below one fewer.
 A change of fleet is charged against what it gains, 1.5 worker-seconds at
 `rho` for each worker added and 10 for each worker removed, and a fleet must
 score at least 5% better than the current one to replace it. Fleets are
-compared from the step at which workers ordered now are ready: until then
-the plan is the current fleet's whatever is ordered.
+scored from the step at which workers ordered now are ready. That is the
+scoring window, not the service plan: a fleet that only adds workers serves
+as the current one until they are ready, while a removal changes service in
+the first step, and its guards read the whole plan.
 
 With `target_margin` set the controller uses a constrained form instead: it
 takes the smallest fleet (the cheapest pair in disaggregated mode) whose
 predicted TTFT and ITL stay within `target_margin` times their objectives
 over the plan. A fleet that keeps or adds workers is judged from the step at
-which workers ordered now are ready: no order changes what the plan misses
-before that. If no fleet holds the target, the smallest that comes as close
-as any is taken. A value below one keeps room inside the objectives; a value
+which workers ordered now are ready, since it serves as the current one
+until then; a smaller fleet is judged over the whole plan. If no fleet holds
+the target, the smallest that comes as close as any is taken. A value below one keeps room inside the objectives; a value
 above one accepts latencies beyond them for fewer GPUs.
 
 ### Scale-up and scale-down
@@ -196,11 +198,10 @@ decode_count * decode_rate)`. The first token of a request that meets no
 backlog takes its wait for the prefill pass in flight, its own passes, the KV
 transfer and the decode worker's step that produces the token. A prompt
 beyond the prefill engine's token budget takes full passes and then its last
-one. Requests that
-wait for the pass in flight are therefore not a backlog: the prefill backlog
-is the measured queue without them, counted for the fleet in service, at
-most the arrivals of one pass and at most what its next pass takes, and
-every pair plans from it. The model
+one. Requests that wait for the pass in flight are served like the rest of
+the measured queue, which every pair plans from, but owe no queue wait: the
+first-token time holds theirs. They are counted for the fleet in service, at
+most the arrivals of one pass and at most what its next pass takes. The model
 includes per-pool pending replicas and the GPU cost of each pool.
 Attention-DP throughput and load use each engine's configured parallelism.
 Shared transfer bandwidth is not multiplied by the rank count.

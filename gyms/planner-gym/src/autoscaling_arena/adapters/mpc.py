@@ -700,18 +700,21 @@ class _PoolBook:
     def pending(self) -> int:
         return sum(int(c) for _, c in self.orders)
 
-    def reconcile(self, t_s: float, ready: int, expected: int) -> None:
+    def reconcile(self, t_s: float, ready: int, expected: int) -> bool:
         """Align the order book with the harness's starting-worker count.
 
         Orders that the harness reports as ready are retired oldest-first;
         orders it no longer reports (cancelled by a scale-down we did not
         book, or ready early) are dropped newest-first; starting workers we
-        never ordered get a full cold start from now.
+        never ordered get a full cold start from now. Returns whether a
+        worker came up late: one still starting a tick after its booked time
+        joined the fleet in service only now.
         """
         self.t_s, self.ready, self.expected = t_s, ready, expected
         starting = max(0, expected - ready)
         self.orders.sort(key=lambda o: o[0])
         pending = self.pending
+        late = False
         if pending > starting:
             surplus = pending - starting
             for order in self.orders:
@@ -721,6 +724,7 @@ class _PoolBook:
                     take = min(order[1], surplus)
                     order[1] -= take
                     surplus -= take
+                    late = late or (take > 0 and order[0] < t_s - self._dt - 1e-6)
             for order in reversed(self.orders):
                 if surplus <= 0:
                     break
@@ -730,6 +734,7 @@ class _PoolBook:
             self.orders = [o for o in self.orders if o[1] > 0]
         elif pending < starting:
             self.orders.append([t_s + self._cold_start_s, starting - pending])
+        return late
 
     def book(self, t_s: float, target: int) -> None:
         """Record new orders for a scale-up; cancel pending orders for a scale-down."""
@@ -833,8 +838,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._good_ttft = GoodnessCurve(width=0.3)
         self._good_itl = GoodnessCurve(width=0.15)
         # A request of one output token has no ITL: the scorer waives it or
-        # counts it as missed. The ITL curve covers the other requests.
+        # counts it as missed. These requests have their share and their own
+        # TTFT curve; the two curves above cover the other requests.
         self._short_outputs = FadingShare()
+        self._good_ttft_short = GoodnessCurve(width=0.3)
         # Multiplies the efficiency weight: above one the controller gives up
         # more good completions for a GPU-second, below one fewer.
         self._rho_scale = rho_scale
@@ -1021,11 +1028,23 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         count = len(pairs)
         completed = interval.completed
         mean_ttft = sum(ttft for ttft, _ in pairs) / count
-        within = sum(ttft <= self._slo_ttft for ttft, _ in pairs) / count
-        # A request that ended without completing held no objective.
-        self._good_ttft.observe(
-            mean_ttft / self._slo_ttft, within * completed, interval.terminal, at
-        )
+        # Both kinds of request are recorded under the interval's mean TTFT,
+        # each with its own share within the objective: the ITL rule of a
+        # one-token request must meet that request's TTFT, not the others'.
+        for curve, ttfts in (
+            (self._good_ttft, [ttft for ttft, itl in pairs if itl is not None]),
+            (self._good_ttft_short, [ttft for ttft, itl in pairs if itl is None]),
+        ):
+            if ttfts:
+                share = len(ttfts) / count
+                within = sum(ttft <= self._slo_ttft for ttft in ttfts) / len(ttfts)
+                # A request that ended without completing held no objective.
+                curve.observe(
+                    mean_ttft / self._slo_ttft,
+                    within * share * completed,
+                    share * interval.terminal,
+                    at,
+                )
         itls = [itl for _, itl in pairs if itl is not None]
         measured = len(itls) / count * completed
         self._short_outputs.observe(completed - measured, completed, at)
@@ -1124,23 +1143,21 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     def _good_fraction(self, ttft_ms: float, itl_ms: float) -> float:
         """Expected share of good requests at the predicted mean latencies.
 
-        A request is good when it holds both objectives; the two shares are
-        learned separately and multiplied. The ITL share is that of the
-        requests that have an ITL; those of one output token hold it or miss
-        it as the scorer's policy says.
+        A request with an ITL is good when it holds both objectives; the two
+        shares are learned separately and multiplied. A request of one output
+        token has none: as the scorer's policy says, it is good when it holds
+        its TTFT, or never.
         """
-        ttft_ok = self._good_ttft.fraction(
-            math.exp(self._anchor[0]) * ttft_ms / self._slo_ttft
-        )
+        margin = math.exp(self._anchor[0]) * ttft_ms / self._slo_ttft
+        ttft_ok = self._good_ttft.fraction(margin)
         itl_ok = self._good_itl.fraction(
             math.exp(self._anchor[1]) * itl_ms / self._slo_itl
         )
         short = self._short_outputs.share
-        if self._short_output_itl == "fail":
-            itl_ok *= 1.0 - short
-        else:
-            itl_ok += short * (1.0 - itl_ok)
-        return ttft_ok * itl_ok
+        good = (1.0 - short) * ttft_ok * itl_ok
+        if self._short_output_itl != "fail":
+            good += short * self._good_ttft_short.fraction(margin)
+        return good
 
     def _margin(self, ttft_ms: float, itl_ms: float) -> float:
         """Predicted latency over its objective, the larger of TTFT and ITL."""
@@ -1447,7 +1464,8 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         ready = wc.ready_num_decode if wc is not None else None
         ready = min(expected, ready) if ready is not None else expected
         book = self._book_d
-        book.reconcile(t_s, ready, expected)
+        if book.reconcile(t_s, ready, expected):
+            self._hold_until = max(self._hold_until, t_s + self._residence_s())
         self._observe_outcomes(t_s, (0, expected))
 
         observed_rps = self._observe_traffic(traffic)
@@ -1524,9 +1542,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
 
         # Workers ordered now are ready after the cold start, and until then
-        # the plan is the current fleet's whatever is ordered: the fleets are
-        # compared from that step on. A reduction has passed its guards over
-        # the whole plan.
+        # a fleet that adds workers serves as the current one: the fleets are
+        # scored from that step on. A reduction serves from the first step and
+        # has passed its guards over the whole plan.
         best_cost = float("inf")
         best_action = expected
         current_cost = None
@@ -1619,13 +1637,21 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         bits = self._isl_now * self._kv_bytes_per_token * 8.0
         return bits / (self._kv_transfer_gbps * 1e9) * 1000.0
 
+    def _prefill_work_ms(self) -> float:
+        """A request's own time on a prefill worker: every pass of its prompt.
+
+        Without waiting and without batch mates, so a prompt that fits one
+        pass takes that pass.
+        """
+        return self._capacity.prefill_pass(0.0, self._isl_now, self._kv_hit_ema)[2]
+
     def _mu_prefill(self) -> float:
         """Requests/s one prefill worker sustains: serial prefill plus KV transfer (bias applied)."""
         return self._pool_bias[0] * (
             1000.0
             / max(
                 1e-3,
-                self._prefill_ms() / self._capacity.prefill_parallelism
+                self._prefill_work_ms() / self._capacity.prefill_parallelism
                 + self._kv_transfer_ms(),
             )
         )
@@ -1758,7 +1784,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         transfer and the decode worker's step that produces the token.
         """
         if n_p < 1:
-            return self._prefill_ms() + self._kv_transfer_ms()
+            return self._prefill_work_ms() + self._kv_transfer_ms()
         _, wait, own = self._capacity.prefill_pass(
             rps / n_p, self._isl_now, self._kv_hit_ema
         )
@@ -1773,6 +1799,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         cap_p: float,
         cap_d: float,
         first_token_ms: float,
+        waiting: float = 0.0,
     ) -> tuple[float, float, float, float, bool]:
         """One interval of the prefill -> decode tandem queue.
 
@@ -1781,10 +1808,14 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         waiting at decode, which does not pass through prefill again. Returns
         the two backlogs after the interval, the TTFT of the requests it
         serves, the completed requests, and whether decode ran at capacity.
+
+        ``waiting`` of the prefill queue wait for the pass in flight. They
+        are served like the others, but the first-token time already holds
+        their wait, so the queue wait is counted without them.
         """
         dt = self._poll_interval_s
         ttft = (
-            q_p / max(1e-6, cap_p) + q_d / max(1e-6, cap_d)
+            max(0.0, q_p - waiting) / max(1e-6, cap_p) + q_d / max(1e-6, cap_d)
         ) * 1000.0 + first_token_ms
         prefilled = min(q_p + rps * dt, cap_p * dt)
         offered = q_d + prefilled
@@ -1797,51 +1828,59 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             offered >= cap_d * dt,
         )
 
-    def _prefill_backlog(self, queue: float, rps: float) -> float:
-        """The measured prefill queue without the requests that wait for a pass.
+    def _pass_waiting(self, queue: float, rps: float) -> float:
+        """How many of the measured prefill queue wait for the pass in flight.
 
         Requests that arrive during a pass are prefilled in the next one. They
         wait without being a backlog, and the first-token time of every fleet
         holds that wait. Their number is that of the fleet in service, at most
         the arrivals of one pass and at most what its next pass takes, so
-        every pair plans from the same backlog and an overloaded pool keeps
-        its queue.
+        it is the same for every pair and an overloaded pool keeps its queue.
         """
         ready = self._book_p.ready
         if ready < 1:
-            return float(queue)
+            return 0.0
         length, wait, _ = self._capacity.prefill_pass(
             rps / ready, self._isl_now, self._kv_hit_ema
         )
-        waiting = min(
+        return min(
+            float(queue),
             rps * min(wait, length) / 1000.0,
             ready * self._capacity.prefill_pass_takes(self._isl_now, self._kv_hit_ema),
         )
-        return max(0.0, float(queue) - waiting)
 
     def _plan_disagg(
         self,
         forecast_rps: list[float],
-        queues: tuple[float, float],
+        queues: tuple[float, ...],
         n_p: int,
         n_d: int,
     ) -> list[tuple]:
         """Per-step (backlog_after, ttft_served_ms, served, itl_ms) for the pair.
 
-        ``queues`` is the (prefill, decode) backlog, the same for every pair;
-        the reported backlog is their sum.
+        ``queues`` is the measured (prefill, decode) queue, the same for
+        every pair, and third, when given, how many of the prefill queue wait
+        for the pass in flight. The reported backlog is the sum of the two
+        queues.
         """
         dt = self._poll_interval_s
         sched_p = self._book_p.schedule(n_p)
         sched_d = self._book_d.schedule(n_d)
         mu_p, mu_d = self._mu_prefill(), self._mu_decode()
         q_p, q_d = float(queues[0]), float(queues[1])
+        waiting = float(queues[2]) if len(queues) > 2 else 0.0
         plan = []
         for k in range(self._plan_steps):
             rps = forecast_rps[min(k, len(forecast_rps) - 1)]
             first_token_ms = self._disagg_first_token_ms(rps, sched_p[k], sched_d[k], k)
             q_p, q_d, ttft, served, decode_saturated = self._stage_step(
-                rps, q_p, q_d, sched_p[k] * mu_p, sched_d[k] * mu_d, first_token_ms
+                rps,
+                q_p,
+                q_d,
+                sched_p[k] * mu_p,
+                sched_d[k] * mu_d,
+                first_token_ms,
+                waiting,
             )
             itl = (
                 2.0 * self._slo_itl
@@ -1999,11 +2038,12 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         # A pool with no ready worker has no capacity.
         _, _, ttft, served, saturated_d = self._stage_step(
             observed_rps,
-            self._prefill_backlog(queues[0], self._load_ema),
+            float(queues[0]),
             float(queues[1]),
             self._book_p.ready * self._mu_prefill(),
             self._book_d.ready * self._mu_decode(),
             first_token_ms,
+            self._pass_waiting(queues[0], self._load_ema),
         )
         itl = (
             2.0 * self._slo_itl
@@ -2080,8 +2120,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         ready_d = wc.ready_num_decode if wc is not None else None
         ready_p = min(exp_p, ready_p) if ready_p is not None else exp_p
         ready_d = min(exp_d, ready_d) if ready_d is not None else exp_d
-        self._book_p.reconcile(t_s, ready_p, exp_p)
-        self._book_d.reconcile(t_s, ready_d, exp_d)
+        late_p = self._book_p.reconcile(t_s, ready_p, exp_p)
+        late_d = self._book_d.reconcile(t_s, ready_d, exp_d)
+        if late_p or late_d:
+            self._hold_until = max(self._hold_until, t_s + self._residence_s())
         self._observe_outcomes(t_s, (exp_p, exp_d))
 
         observed_rps = self._observe_traffic(tick_input.traffic)
@@ -2103,9 +2145,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         forecast_rps, forecast_hi = self._forecaster.forecast(
             self._plan_steps, self._poll_interval_s
         )
-        # The plans start from the backlog; the pools' own corrections and the
-        # backlog rule below read the measured queues.
-        queues = (self._prefill_backlog(q_p, self._load_ema), float(q_d))
+        # Every plan serves the measured queues; the requests that wait for
+        # the pass in flight owe no queue wait.
+        queues = (float(q_p), float(q_d), self._pass_waiting(q_p, self._load_ema))
 
         def gpu_cost(n_p: int, n_d: int) -> int:
             return n_p * self._prefill_gpus + n_d * self._gpus_per_worker

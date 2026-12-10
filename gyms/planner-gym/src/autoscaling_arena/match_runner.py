@@ -1652,7 +1652,7 @@ def _build_sim_factory(
         def factory(config, capabilities):
             del config
             decode_caps = capabilities.decode if capabilities is not None else None
-            prefill_caps = getattr(capabilities, "prefill", None)
+            prefill_caps = capabilities.prefill if capabilities is not None else None
             caps_kwargs = {
                 "max_kv_tokens": (
                     decode_caps.max_kv_tokens if decode_caps is not None else None
