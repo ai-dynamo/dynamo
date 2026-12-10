@@ -15,6 +15,7 @@
 
 import logging
 import math
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -32,6 +33,7 @@ from dynamo.planner.monitoring.traffic_metrics import (
     Metrics,
     PrometheusAPIClient,
 )
+from tests.utils.port_utils import allocate_port, deallocate_port
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -67,6 +69,15 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
         self._diag_throughput_metadata_available = {}
         self._diag_throughput_reason = None
         self._diag_engine_rps_prefill = None
+
+
+@pytest.fixture
+def prometheus_port() -> Iterator[int]:
+    port = allocate_port(9090)
+    try:
+        yield port
+    finally:
+        deallocate_port(port)
 
 
 @pytest.fixture
@@ -216,11 +227,11 @@ def test_prometheus_client_configures_request_timeout(mock_prometheus_connect):
     )
 
 
-def test_get_average_metric_none_result():
+def test_get_average_metric_none_result(prometheus_port):
     """Test _get_average_metric when prometheus returns None"""
-    # TODO: Replace hardcoded port with allocate_port() from tests.utils.port_utils
-    #       for xdist-safe parallel execution.
-    client = PrometheusAPIClient("http://localhost:9090", "test_namespace")
+    client = PrometheusAPIClient(
+        f"http://localhost:{prometheus_port}", "test_namespace"
+    )
 
     with patch.object(client.prom, "custom_query") as mock_query:
         mock_query.return_value = None
@@ -590,12 +601,12 @@ def _mocked_frontend_client(namespace: str) -> PrometheusAPIClient:
 
 
 @pytest.fixture
-def router_client():
+def router_client(prometheus_port):
     """PrometheusAPIClient configured with metrics_source='router'."""
-    # TODO: Replace hardcoded port with allocate_port() from tests.utils.port_utils
-    #       for xdist-safe parallel execution.
     client = PrometheusAPIClient(
-        "http://localhost:9090", "test-fe-namespace", metrics_source="router"
+        f"http://localhost:{prometheus_port}",
+        "test-fe-namespace",
+        metrics_source="router",
     )
     client.prom = MagicMock()
     client.prom.custom_query.return_value = [{"value": [0, "42.0"]}]
