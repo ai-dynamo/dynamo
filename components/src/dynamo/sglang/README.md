@@ -31,6 +31,8 @@ See [docs/backends/sglang/](../../../../docs/fern/pages/developer-guide/knowledg
 > also pins its own SGLang base image and Dynamo revisions, so no Dynamo 1.8.0,
 > SGLang, and KVCR version combination is recorded as qualified. See the
 > [KVCR 0.2.0 SGLang Quick Start](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
+> Its build step clones the KVCR default branch, which pins different SGLang and
+> Dynamo revisions. Run `git checkout v0.2.0` in the clone before you build.
 >
 > **Dynamo 1.7.0.** Dynamo 1.7.0 uses [KVCR 0.1.1](https://github.com/ai-dynamo/kvcr/tree/v0.1.1)
 > as its KVCR baseline. KVCR 0.1.1 does not support the SGLang HiCacheStorage or
