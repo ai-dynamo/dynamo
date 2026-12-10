@@ -970,6 +970,7 @@ class TestAggregatedAudioFollowsOutputKind:
         *,
         sampling_params_list=None,
         reuse_formatter=False,
+        stream_audio=False,
     ):
         """Drive the handler over ``stage_outputs`` and collect the responses.
 
@@ -979,6 +980,7 @@ class TestAggregatedAudioFollowsOutputKind:
         so it goes through the same streaming coercion a real request does.
         ``reuse_formatter`` keeps the formatter from a previous call, so a
         second request runs against the state the first one left behind.
+        ``stream_audio`` takes the per-chunk streaming path instead of buffering.
         """
         from contextlib import asynccontextmanager
 
@@ -1007,6 +1009,7 @@ class TestAggregatedAudioFollowsOutputKind:
                 prompt={"prompt": "hi"},
                 request_type=RequestType.AUDIO_GENERATION,
                 sampling_params_list=sampling_params_list,
+                stream_audio=stream_audio,
             )
         )
 
@@ -1096,6 +1099,38 @@ class TestAggregatedAudioFollowsOutputKind:
         )
 
         assert [c["status"] for c in chunks] == ["failed"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stage_output",
+        [
+            pytest.param({"audio": [], "sr": 24000}, id="empty-audio"),
+            pytest.param(None, id="no-audio-stage"),
+        ],
+    )
+    async def test_streamed_request_without_audio_reports_failure(self, stage_output):
+        """A streamed request must fail like a buffered one when no audio comes."""
+        handler = _make_handler()
+        outputs = (
+            [self._audio_output(stage_output["audio"])]
+            if stage_output is not None
+            else [SimpleNamespace(final_output_type="unknown")]
+        )
+        chunks = await self._run(handler, outputs, stream_audio=True)
+
+        assert [c["status"] for c in chunks] == ["failed"]
+        assert chunks[0]["error"] == "No audio generated"
+
+    @pytest.mark.asyncio
+    async def test_streamed_audio_is_not_followed_by_failure(self):
+        handler = _make_handler()
+        chunks = await self._run(
+            handler,
+            [self._audio_output([]), self._audio_output([0.1] * 1200)],
+            stream_audio=True,
+        )
+
+        assert [c["status"] for c in chunks] == ["completed"]
 
     @pytest.mark.asyncio
     async def test_audio_does_not_leak_into_the_next_request(self):

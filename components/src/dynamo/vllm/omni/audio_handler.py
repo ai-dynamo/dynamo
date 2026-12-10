@@ -295,13 +295,12 @@ class AudioGenerationHandler:
         """Whether the worker may emit audio chunks instead of one waveform.
 
         URL delivery, whole-file encoders, and speed adjustment require the
-        complete waveform before the worker can emit a response.
+        complete waveform before the worker can emit a response. The format
+        match is case-sensitive like the frontend's, which serves ``"WAV"`` as
+        one response; streamed WAV chunks carry placeholder header sizes.
         """
         returns_audio_bytes = req.data_source != "url"
-        supports_chunk_encoding = (req.response_format or "wav").lower() in {
-            "pcm",
-            "wav",
-        }
+        supports_chunk_encoding = (req.response_format or "wav") in {"pcm", "wav"}
         uses_default_speed = req.speed == 1.0
         return returns_audio_bytes and supports_chunk_encoding and uses_default_speed
 
