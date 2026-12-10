@@ -217,7 +217,6 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
 				require.LessOrEqual(c, len(pods.Items), 2)
 
-				// Choose the earliest running container from this observation.
 				earliestStart = time.Time{}
 				firstPod = ""
 				for _, pod := range pods.Items {
