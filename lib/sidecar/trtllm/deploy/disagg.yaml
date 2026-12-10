@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL. Disaggregated TensorRT-LLM deployment using the Rust sidecar.
+# Disaggregated TensorRT-LLM deployment using the Rust sidecar.
 #
 # Prefill and decode run as separate worker pods. Each pod has a stock
 # TensorRT-LLM engine named main and a Dynamo native sidecar named runtime.
@@ -26,8 +26,8 @@
 #     the interconnect before running across nodes. On an RDMA fabric, add
 #     `rdma/ib: "1"` to each engine's resource limits and requests. Configure
 #     memory-lock limits and other capabilities as that deployment requires.
-#   - The frontend, operator, and Dynamo runtime images must use compatible
-#     versions; the pinned nightlies below were validated together.
+#   - The frontend, operator, and Dynamo sidecar images must use compatible
+#     versions.
 
 apiVersion: v1
 kind: ConfigMap
@@ -93,7 +93,7 @@ spec:
           image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
           # Readiness via the OpenEngine Control.Health RPC, which reports the
           # engine's own state rather than just a connectable socket.
-          # The pinned engine ships OpenEngine bindings under tensorrt_llm,
+          # The engine ships OpenEngine bindings under tensorrt_llm,
           # but importing them loads TensorRT-LLM for every exec probe.
           # HealthResponse.state is protobuf field 1 (varint); READY is 2.
           # Int32Value decodes that field and skips any other fields.
@@ -189,14 +189,11 @@ spec:
           - /config/config.yaml
         initContainers:
         # Dynamo runtime starts first and receives discovery env and probes.
-        # Replace this nightly image with a matching release when available.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
-          - python3
-          - -m
-          - dynamo.trtllm.sidecar
+          - dynamo-trtllm-sidecar
           args:
           - --disaggregation-mode
           - prefill
@@ -288,12 +285,10 @@ spec:
           - /config/config.yaml
         initContainers:
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
-          - python3
-          - -m
-          - dynamo.trtllm.sidecar
+          - dynamo-trtllm-sidecar
           args:
           - --disaggregation-mode
           - decode
