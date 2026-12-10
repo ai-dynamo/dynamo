@@ -87,6 +87,20 @@ def test_non_object_json_is_skipped(tmp_path: Path) -> None:
     assert result.ttft_p50_ms == 120
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"request_throughput": {"avg": 5}},
+        {"time_to_first_token": None, "inter_token_latency": None},
+    ],
+    ids=["throughput_only", "null_latencies"],
+)
+def test_export_without_latencies_is_not_a_result(tmp_path: Path, data: dict) -> None:
+    _write(tmp_path / "profile_export_aiperf.json", data)
+
+    assert parse_aiperf_json(tmp_path) is None
+
+
 def test_compare_missing_candidate_result_has_no_verdict(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
