@@ -319,10 +319,22 @@ the frontend reads the header today, so the request is rejected.
 `reserve_prefill_worker` returns `PrefillError::NotActivated` for both
 `Pending` and `Untargeted`, and every error is an untyped `anyhow::Error`. The
 EPP falls back to aggregated routing on any error, including `Pending`, a
-policy-class queue rejection, and "No workers available". During `Pending` this
-may send aggregated requests to decode-only workers, which is the failure
-ai-dynamo/dynamo#16736 fixed for the frontend. A typed error that separates
-these cases would let the EPP fail closed where the frontend does.
+policy-class queue rejection, and "No workers available".
+
+What happens to that fallback request depends on the state of the frontend's
+own router, which is independent of the EPP's:
+
+- `Active` under a Direct prefill binding: the frontend rejects it at the
+  Direct-mode check with "Prefill worker ID required". This is the usual
+  outcome after a queue rejection or "No workers available".
+- `Pending`: the frontend fails closed with the migratable 503.
+- `Untargeted`: the frontend passes it through to decode. Only this case can
+  reach a decode-only worker, which is the failure ai-dynamo/dynamo#16736
+  fixed for the frontend.
+
+A typed error that separates the EPP's cases would let it fail closed itself
+where the frontend does, instead of sending a request the frontend mostly
+rejects.
 
 ## Cross-Use Invariants
 
