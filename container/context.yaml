@@ -89,8 +89,8 @@ vllm:
     base_image_tag: 26.05-cuda13.2-devel-ubuntu24.04
     runtime_image_tag: v0.35.0
     python_version: "3.14"
-    # vLLM-Omni 0.34.0 caps Requires-Python <3.14; re-pin once a v0.35 / Python 3.14 release is published.
-    vllm_omni_ref: ""
+    # Temporary pin to vLLM-Omni #11936 (includes #11874 vLLM 0.35 rebase + Python 3.14 / dep alignment); replace with v0.35.0 once published.
+    vllm_omni_ref: "1f5a4c31fbbc1b83397f7463212e0a735ddfb968"
     # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
     # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
     # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
