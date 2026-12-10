@@ -3465,6 +3465,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "blake3",
+ "bytes",
  "dashmap",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
@@ -3477,6 +3478,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-state-sync-core",
  "dynamo-tokens",
  "futures",
  "parking_lot",
@@ -3486,6 +3488,20 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tmq",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "dynamo-state-sync-core"
+version = "1.9.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
