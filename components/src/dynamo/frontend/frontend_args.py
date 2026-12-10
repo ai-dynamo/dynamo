@@ -826,11 +826,13 @@ class FrontendArgGroup(ArgGroup):
             flag_name="--direct-backend",
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
-            choices=["sglang", "policy-scheduler"],
             help=(
-                "Engine family behind --engine-url in --direct mode: SGLang's Rust "
-                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output, or policy-scheduler for a gRPC action policy."
+                "Engine type behind --engine-url in --direct mode: one of the engine "
+                "plugins linked into this build, or policy-scheduler for a gRPC action "
+                "policy. Dynamo ships sglang: SGLang's Rust server "
+                "(SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
+                "--incremental-streaming-output. An unknown type fails startup with the "
+                "list of accepted ones."
             ),
             env=self.env,
         )

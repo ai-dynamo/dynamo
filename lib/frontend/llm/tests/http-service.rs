@@ -674,6 +674,72 @@ fn inc_counter(
     expected[index] += 1;
 }
 
+#[tokio::test]
+async fn test_zstd_chat_request_body() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let card = ModelDeploymentCard::with_name_only("foo");
+    service
+        .model_manager()
+        .add_chat_completions_model("foo", card.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let json = br#"{"model":"foo","messages":[{"role":"user","content":"Hello"}],"max_tokens":3}"#;
+    let compressed = zstd::stream::encode_all(json.as_slice(), 0).unwrap();
+    for encoding in ["zstd", "Zstd"] {
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("content-encoding", encoding)
+            .body(compressed.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let response: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(response["model"], "foo");
+    }
+
+    // Valid JSON padded past the decoded limit. Generate the padding as a stream.
+    use std::io::Read as _;
+    let limit = dynamo_http_server::request::get_body_limit();
+    let padded_json = json
+        .as_slice()
+        .chain(std::io::repeat(b' ').take(limit as u64));
+    let oversized = zstd::stream::encode_all(padded_json, 0).unwrap();
+    assert!(oversized.len() < limit);
+    let response = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    token.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[allow(deprecated)]
 #[tokio::test]
 async fn test_http_service() {
