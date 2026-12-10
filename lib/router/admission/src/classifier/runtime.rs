@@ -490,6 +490,13 @@ impl RequestLifecycle {
     /// Register the current attempt's logical prompt before classification. A replay
     /// can include generated tokens that completed a block since the previous attempt.
     pub fn observe_prompt_sequence_hashes(&mut self, hashes: Vec<SequenceHash>) {
+        if self.phase == LifecyclePhase::Terminal
+            || !self
+                .required_request_inputs()
+                .contains(RequestInputs::OUTPUT_HASHES)
+        {
+            return;
+        }
         self.prompt_hash_parent = hashes.last().copied();
         self.progress_updater.observe_prompt_sequence_hashes(hashes);
     }
@@ -1356,8 +1363,11 @@ mod tests {
             lifecycle.observe_output_sequence_hashes([101, 202]);
             lifecycle.prepare_retry();
             lifecycle.observe_prompt_sequence_hashes(vec![42, 101, 202, 303]);
-            assert_eq!(lifecycle.prompt_hash_parent(), Some(303));
+            let parent = inputs.contains(RequestInputs::OUTPUT_HASHES).then_some(303);
+            assert_eq!(lifecycle.prompt_hash_parent(), parent);
             lifecycle.complete();
+            lifecycle.observe_prompt_sequence_hashes(vec![404]);
+            assert_eq!(lifecycle.prompt_hash_parent(), parent);
 
             let captured = progress.lock().clone().unwrap();
             assert_eq!(

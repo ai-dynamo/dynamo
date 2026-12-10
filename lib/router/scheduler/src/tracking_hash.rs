@@ -106,15 +106,22 @@ impl KeyedTrackingHash {
         block_size: u32,
         options: BlockHashOptions<'_>,
         parent: Option<SequenceHash>,
-    ) -> (LocalBlockHash, SequenceHash) {
+    ) -> Option<(LocalBlockHash, SequenceHash)> {
+        if block_size == 0
+            || window.len() != block_size as usize + usize::from(options.is_eagle == Some(true))
+        {
+            return None;
+        }
         let block =
-            compute_block_hash_for_seq_with_seed(window, block_size, options, self.block_seed)[0];
-        (
+            compute_block_hash_for_seq_with_seed(window, block_size, options, self.block_seed)
+                .into_iter()
+                .next()?;
+        Some((
             block,
             parent.map_or(block.0, |p| {
                 compute_next_seq_hash_with_seed(p, block, self.chain_seed)
             }),
-        )
+        ))
     }
 }
 
@@ -337,6 +344,32 @@ mod tests {
                 Some(&public_blocks),
             ),
             compute_seq_hash_for_block(&public_blocks)
+        );
+    }
+
+    #[test]
+    fn incremental_hash_requires_one_complete_window() {
+        let (_, config) = keyed_config("test", &[1; KEY_SIZE]);
+        let context = TrackingHashContext::new(config);
+        let options = BlockHashOptions::default();
+        let keyed = context
+            .keyed_tracking_hash(scope("model", "group"), options)
+            .unwrap();
+        assert!(keyed.extend(&[], 0, options, None).is_none());
+        assert!(keyed.extend(&[1], 2, options, None).is_none());
+        assert!(keyed.extend(&[1, 2], 2, options, None).is_some());
+        assert!(
+            keyed
+                .extend(
+                    &[1, 2],
+                    2,
+                    BlockHashOptions {
+                        is_eagle: Some(true),
+                        ..options
+                    },
+                    None
+                )
+                .is_none()
         );
     }
 

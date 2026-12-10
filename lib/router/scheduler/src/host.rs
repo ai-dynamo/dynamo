@@ -28,7 +28,9 @@ pub use crate::selection::core::{
     SelectionPartition, SelectionRun, SelectionScheduler, SessionBinding,
 };
 pub use crate::selection::ingress::{KvEventIngress, LocalIndexIngress};
-pub use crate::selection::input::{PromptRequest, PromptView};
+pub use crate::selection::input::{
+    NormalizedPrompt, PromptRequest, PromptView, TrackingHashInput, normalize_tokens_for_selection,
+};
 pub use crate::selection::membership::{CatalogReconciler, WorkerCatalogSource};
 pub use crate::selection::pending::SelectionCacheConfig;
 /// The service request and response DTOs a host or the composed router's HTTP server hands in

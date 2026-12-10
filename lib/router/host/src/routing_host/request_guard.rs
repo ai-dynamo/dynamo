@@ -247,7 +247,9 @@ impl CanonicalOutputTracker {
                 is_eagle: Some(self.is_eagle),
             };
             let (local_hash, sequence_hash) = if let Some(keyed) = &self.keyed_hash {
-                keyed.extend(window, self.block_size, options, branch.parent_hash)
+                keyed
+                    .extend(window, self.block_size, options, branch.parent_hash)
+                    .expect("a complete canonical block must produce one hash")
             } else {
                 let local_hash = compute_block_hash_for_seq(window, self.block_size, options)
                     .into_iter()
@@ -667,7 +669,7 @@ pub(super) struct RequestGuard {
     approximate_lru: Option<ApproximateRequestLease>,
     materialize_to_approximate_lru: bool,
     wants_classifier_output_hashes: bool,
-    keyed_classifier_hashes: Option<Box<CanonicalOutputTracker>>,
+    separate_classifier_hashes: Option<Box<CanonicalOutputTracker>>,
     output_hashes: Option<CanonicalOutputTracker>,
     record_itl_at_completion: bool,
     prefill_marked: bool,
@@ -724,19 +726,32 @@ impl RequestGuard {
         let new_tracker =
             || CanonicalOutputTracker::new(request, chooser.block_size(), chooser.is_eagle());
         let prompt_parent = classifier.and_then(|lifecycle| lifecycle.prompt_hash_parent());
-        let keyed_classifier_hashes = classifier.and_then(|_| {
+        let separate_classifier_hashes = classifier.and_then(|_| {
             let keyed = chooser.tracking_hash.keyed_tracking_hash(
                 chooser.tracking_hash_scope(),
                 output_hash_options(request, None, chooser.is_eagle()),
-            )?;
-            let mut tracker = new_tracker();
-            tracker.keyed_hash = Some(keyed);
+            );
+            let (tokens, mm_infos) = request.block_mm_routing_info();
+            let logical_len = request.logical_routing_len();
+            if keyed.is_none() && logical_len == tokens.len() {
+                return None;
+            }
+            let options = output_hash_options(request, mm_infos, chooser.is_eagle());
+            let mut tracker = CanonicalOutputTracker::from_parts(
+                &tokens[..logical_len],
+                mm_infos,
+                chooser.block_size(),
+                chooser.is_eagle(),
+                options.lora_name.map(str::to_owned),
+                options.cache_namespace.map(str::to_owned),
+            );
+            tracker.keyed_hash = keyed;
             tracker.set_prompt_parent(prompt_parent);
             Some(Box::new(tracker))
         });
         let wants_classifier_output_hashes = classifier.is_some();
         let wants_public_classifier_hashes =
-            wants_classifier_output_hashes && keyed_classifier_hashes.is_none();
+            wants_classifier_output_hashes && separate_classifier_hashes.is_none();
         let output_hashes = (materialize_to_approximate_lru || wants_public_classifier_hashes)
             .then(|| {
                 let mut tracker = new_tracker();
@@ -764,7 +779,7 @@ impl RequestGuard {
             approximate_lru,
             materialize_to_approximate_lru,
             wants_classifier_output_hashes,
-            keyed_classifier_hashes,
+            separate_classifier_hashes,
             output_hashes,
             record_itl_at_completion: false,
             prefill_marked: false,
@@ -801,7 +816,7 @@ impl RequestGuard {
             approximate_lru: None,
             materialize_to_approximate_lru: false,
             wants_classifier_output_hashes: false,
-            keyed_classifier_hashes: None,
+            separate_classifier_hashes: None,
             output_hashes: None,
             record_itl_at_completion: true,
             prefill_marked: false,
@@ -880,7 +895,7 @@ impl RequestGuard {
         let mode = lease.acquire(hashes, private_blocks).await?;
         if mode != ApproximateAcquireMode::Lru {
             self.materialize_to_approximate_lru = false;
-            if !self.wants_classifier_output_hashes || self.keyed_classifier_hashes.is_some() {
+            if !self.wants_classifier_output_hashes || self.separate_classifier_hashes.is_some() {
                 self.output_hashes = None;
                 return Ok(());
             }
@@ -977,7 +992,7 @@ impl RequestGuard {
         };
         let branch_index = data.index.unwrap_or(0);
         if branch_index == 0
-            && let Some(tracker) = self.keyed_classifier_hashes.as_mut()
+            && let Some(tracker) = self.separate_classifier_hashes.as_mut()
             && let Some(materialized) = tracker.observe(branch_index, &data.token_ids)
             && let Some(lifecycle) = self.cleanup.request_lifecycle_mut()
         {
@@ -985,7 +1000,8 @@ impl RequestGuard {
                 materialized.blocks.iter().map(|block| block.sequence_hash),
             );
         }
-        if !should_materialize_lru && (self.keyed_classifier_hashes.is_some() || branch_index != 0)
+        if !should_materialize_lru
+            && (self.separate_classifier_hashes.is_some() || branch_index != 0)
         {
             return;
         }
@@ -996,7 +1012,7 @@ impl RequestGuard {
             return;
         };
         if self.wants_classifier_output_hashes
-            && self.keyed_classifier_hashes.is_none()
+            && self.separate_classifier_hashes.is_none()
             && branch_index == 0
             && let Some(lifecycle) = self.cleanup.request_lifecycle_mut()
         {
