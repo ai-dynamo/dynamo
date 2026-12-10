@@ -75,6 +75,20 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Mount path for the model cache PVC (used with --model-cache-pvc).",
     )
     parser.addoption(
+        "--efa-priority-class",
+        type=str,
+        default="",
+        help="PriorityClass set on every pod of the EFA deploy tests. Empty "
+        "(default) leaves it to the cluster.",
+    )
+    parser.addoption(
+        "--efa-nodes",
+        type=str,
+        default="",
+        help="Comma-separated kubernetes.io/hostname values of the nodes the EFA "
+        "deploy tests may schedule on. Empty (default) allows any node.",
+    )
+    parser.addoption(
         "--dgdr-model",
         default="Qwen/Qwen3-0.6B",
         help="Default model for DynamoGraphDeploymentRequest tests.",

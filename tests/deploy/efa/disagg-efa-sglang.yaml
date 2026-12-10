@@ -66,6 +66,7 @@ spec:
           envFrom:
           - secretRef:
               name: hf-token-secret
+              optional: true
           env:
           # Pins NIXL to the LIBFABRIC plugin. Without it SGLang requests UCX.
           - { name: SGLANG_DISAGGREGATION_NIXL_BACKEND, value: LIBFABRIC }
@@ -144,6 +145,7 @@ spec:
           envFrom:
           - secretRef:
               name: hf-token-secret
+              optional: true
           env:
           - { name: SGLANG_DISAGGREGATION_NIXL_BACKEND, value: LIBFABRIC }
           - { name: FI_PROVIDER, value: efa }

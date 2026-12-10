@@ -22,9 +22,11 @@ skips vLLM disagg). Run it explicitly, e.g.:
     pytest tests/deploy/test_deploy_efa.py -m framework_with_efa \
         --image=<efa-vllm-runtime-image> --namespace=<ns> -v -s
 
-The deployment name is fixed, so the namespace must be clear of a previous
-run before starting a new one -- back-to-back manual runs collide with the
-prior teardown. CI is unaffected: every nightly gets a fresh vCluster.
+The deployment name is fixed, so a namespace holds one run at a time: a new
+run deletes a leftover deployment of the same name before it starts. CI runs it
+in the shared dynamo-deploy-test namespace on aws-dev-02 and also passes
+--model-cache-pvc, --efa-priority-class and --efa-nodes (see the EFA jobs in
+.github/workflows/nightly-ci.yml).
 
 Runs nightly, against the nightly -efa image, rather than per-commit: EFA
 changes are sparse and this needs a real EFA cluster, two GPUs and roughly three

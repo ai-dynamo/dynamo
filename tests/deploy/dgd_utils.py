@@ -288,11 +288,17 @@ class ServiceSpec:
             return
         self._spec["envs"] = value
 
+    def pod_spec(self) -> dict:
+        """The service's pod spec, created if missing: ``podTemplate.spec`` in
+        v1beta1, ``extraPodSpec`` in v1alpha1."""
+        if self._schema == SCHEMA_V1BETA1:
+            return self._spec.setdefault("podTemplate", {}).setdefault("spec", {})
+        return self._spec.setdefault("extraPodSpec", {})
+
     def add_pvc_mount(self, pvc_name: str, mount_point: str) -> None:
         """Mount an existing PVC using the service's CRD schema. Idempotent."""
         if self._schema == SCHEMA_V1BETA1:
-            pod = self._spec.setdefault("podTemplate", {}).setdefault("spec", {})
-            volumes = pod.setdefault("volumes", [])
+            volumes = self.pod_spec().setdefault("volumes", [])
             if not any(v.get("name") == pvc_name for v in volumes):
                 volumes.append(
                     {"name": pvc_name, "persistentVolumeClaim": {"claimName": pvc_name}}
@@ -635,6 +641,35 @@ class DeploymentSpec:
             envs.append({"name": "HF_HOME", "value": mount_point})
         for service in self.services:
             service.add_pvc_mount(pvc_name, mount_point)
+
+    def set_priority_class(self, priority_class: str) -> None:
+        """Set ``priorityClassName`` on every service's pods."""
+        for service in self.services:
+            service.pod_spec()["priorityClassName"] = priority_class
+
+    def restrict_to_nodes(self, hostnames: list[str]) -> None:
+        """Schedule every service's pods only on nodes whose
+        ``kubernetes.io/hostname`` is in ``hostnames``, on top of any node
+        affinity the manifest already requires."""
+        for service in self.services:
+            required = (
+                service.pod_spec()
+                .setdefault("affinity", {})
+                .setdefault("nodeAffinity", {})
+                .setdefault("requiredDuringSchedulingIgnoredDuringExecution", {})
+            )
+            terms = required.setdefault("nodeSelectorTerms", [])
+            if not terms:
+                terms.append({})
+            # Node selector terms are ORed, so each one gets the restriction.
+            for term in terms:
+                term.setdefault("matchExpressions", []).append(
+                    {
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": list(hostnames),
+                    }
+                )
 
     def set_frontend_sidecar_image(
         self, image: str, service_name: Optional[str] = None
