@@ -926,11 +926,11 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC and registers under the model name
   it returns from its `Describe` RPC. Replicas that report the same name serve one policy.
   Replicas that report different names are separate policies, and a client must then name one
-  with `?model=<name>`. `--model-name` does not apply to this backend and fails at startup. Keep
-  a stateful episode on one connection. Each connection allows four outstanding scheduler calls
-  and limits incoming WebSocket messages to 16 MiB. This backend supports
-  `--router-mode round-robin` (the default), `random`, or `least-loaded`; any other router mode
-  fails at startup.
+  with `?model=<name>`. `--model-name` (or `DYN_MODEL_NAME`) does not apply to this backend and
+  fails at startup. Keep a stateful episode on one connection. Each connection allows four
+  outstanding scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend
+  supports `--router-mode round-robin` (the default), `random`, or `least-loaded`; any other
+  router mode fails at startup.
 
   ```bash
   python -m dynamo.frontend --direct --direct-backend policy-scheduler \

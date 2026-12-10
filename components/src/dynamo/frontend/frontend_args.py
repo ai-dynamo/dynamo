@@ -369,7 +369,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                     # so the flag would be ignored.
                     raise ValueError(
                         "policy-scheduler serves each replica under the model name its "
-                        "scheduler reports, so it cannot be combined with --model-name"
+                        "scheduler reports, so it cannot be combined with --model-name "
+                        "(or DYN_MODEL_NAME)"
                     )
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"

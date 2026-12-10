@@ -143,24 +143,30 @@ def test_policy_scheduler_rejects_other_router_modes() -> None:
         )
 
 
-def test_policy_scheduler_rejects_a_model_name() -> None:
+def test_policy_scheduler_rejects_a_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Each replica is served under the name its scheduler reports. The flag used to pin
     # that name, so ignoring it would drop the check without a word.
-    with pytest.raises(
-        ValueError,
-        match="policy-scheduler serves each replica under the model name",
-    ):
-        parse_frontend_config(
-            [
-                "--direct",
-                "--direct-backend",
-                "policy-scheduler",
-                "--engine-url",
-                "grpc://a:50051",
-                "--model-name",
-                "robot-policy",
-            ]
-        )
+    policy_scheduler = [
+        "--direct",
+        "--direct-backend",
+        "policy-scheduler",
+        "--engine-url",
+        "grpc://a:50051",
+    ]
+    rejected = (
+        "policy-scheduler serves each replica under the model name its scheduler "
+        r"reports, so it cannot be combined with --model-name \(or DYN_MODEL_NAME\)"
+    )
+    with pytest.raises(ValueError, match=rejected):
+        parse_frontend_config([*policy_scheduler, "--model-name", "robot-policy"])
+    # The variable fills the same setting, so the message names it for an operator who
+    # passed no flag.
+    monkeypatch.setenv("DYN_MODEL_NAME", "robot-policy")
+    with pytest.raises(ValueError, match=rejected):
+        parse_frontend_config(policy_scheduler)
+    monkeypatch.delenv("DYN_MODEL_NAME")
     # Other direct backends keep accepting it.
     parse_frontend_config(
         ["--direct", "--engine-url", "http://a:30001", "--model-name", "qwen"]
