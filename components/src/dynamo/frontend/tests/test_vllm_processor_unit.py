@@ -2892,6 +2892,17 @@ def _make_processor(module, routed_engine):
     return processor
 
 
+def _make_real_output_processor(module, tokenizer, **kwargs):
+    output_processor = module.OutputProcessor
+    # vLLM 0.33 and 0.34 use log_stats. Newer versions use collect_stats.
+    stats_kwarg = (
+        "collect_stats"
+        if "collect_stats" in inspect.signature(output_processor.__init__).parameters
+        else "log_stats"
+    )
+    return output_processor(tokenizer, **{stats_kwarg: False}, **kwargs)
+
+
 def _base_preproc():
     return {
         "model": MODEL,
@@ -3323,16 +3334,7 @@ class TestRoutedEnginePath:
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
-        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
-        stats_kwarg = (
-            "collect_stats"
-            if "collect_stats"
-            in inspect.signature(module.OutputProcessor.__init__).parameters
-            else "log_stats"
-        )
-        processor.output_processor = module.OutputProcessor(
-            tokenizer, **{stats_kwarg: False}
-        )
+        processor.output_processor = _make_real_output_processor(module, tokenizer)
         response_stream = processor._generate_and_stream(
             "external", request, _base_preproc(), vllm_preproc, posts
         )
@@ -3521,8 +3523,8 @@ class TestRoutedEnginePath:
                 }
 
         processor = _make_processor(module, routed_engine)
-        processor.output_processor = module.OutputProcessor(
-            None, log_stats=False, stream_interval=3
+        processor.output_processor = _make_real_output_processor(
+            module, None, stream_interval=3
         )
         vllm_request = module.EngineCoreRequest(
             request_id="engine-stop",
@@ -3619,14 +3621,7 @@ class TestRoutedEnginePath:
             [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
         )
         processor = _make_processor(module, engine)
-        stats_kwarg = (
-            "collect_stats"
-            if "collect_stats" in inspect.signature(module.OutputProcessor).parameters
-            else "log_stats"
-        )
-        processor.output_processor = module.OutputProcessor(
-            tokenizer, **{stats_kwarg: False}
-        )
+        processor.output_processor = _make_real_output_processor(module, tokenizer)
 
         steps = [
             step
@@ -3732,16 +3727,7 @@ class TestRoutedEnginePath:
         items.append({"token_ids": [42], "index": 0})
         routed_engine = _FakeRoutedEngine(items)
         processor = _make_processor(module, routed_engine)
-        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
-        stats_kwarg = (
-            "collect_stats"
-            if "collect_stats"
-            in inspect.signature(module.OutputProcessor.__init__).parameters
-            else "log_stats"
-        )
-        processor.output_processor = module.OutputProcessor(
-            tokenizer, **{stats_kwarg: False}
-        )
+        processor.output_processor = _make_real_output_processor(module, tokenizer)
         if other_request:
             processor.output_processor.add_request(
                 module.msgspec_replace(
