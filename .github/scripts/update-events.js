@@ -1,5 +1,6 @@
 const ical = require('node-ical');
 const fs = require('fs');
+const { expandEvents } = require('./events/expand-events');
 
 const ICS_URL = 'https://calendar.google.com/calendar/ical/c_c2448d2efb09eac2ddee1f34524124135bd3f4554868769059105e18e1b97e8f%40group.calendar.google.com/public/full.ics';
 
@@ -66,8 +67,13 @@ async function main() {
   const events = await ical.async.fromURL(ICS_URL);
   const now = new Date();
 
-  const all = Object.values(events)
-    .filter(e => e.type === 'VEVENT' && e.start && e.summary && String(e.status || '').toUpperCase() !== 'CANCELLED')
+  // Expand recurring series into dated instances (see events/expand-events.js).
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const all = expandEvents(events, {
+    from: new Date(now.getTime() - 180 * DAY_MS),
+    to: new Date(now.getTime() + 365 * DAY_MS),
+  })
+    .filter(e => String(e.status || '').toUpperCase() !== 'CANCELLED')
     .sort((a, b) => a.start - b.start);
 
   const past = all.filter(e => (e.end || e.start) < now).slice(-2);
