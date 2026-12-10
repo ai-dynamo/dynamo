@@ -25,7 +25,7 @@ use crate::worker::FinishReason;
 use crate::worker::llm_backend::PromptLogprobs;
 use crate::worker::metadata_upload::ArtifactMode;
 pub use crate::worker::metadata_upload::MetadataUpload;
-use crate::worker::preprocessor::{AgentContext, RouterParams};
+use crate::worker::preprocessor::{AgentContext, InputTrigger, RouterParams};
 use crate::worker::timing::{TimingInfo, WorkerIdInfo};
 
 /// Request-level taint constraints carried by `nvext.routing_constraints`.
@@ -266,14 +266,17 @@ pub fn has_non_cache_salt_routing_headers(headers: &HeaderMap) -> bool {
     .any(|header| headers.contains_key(*header))
 }
 
-impl From<AgentContextHeaderValues> for AgentContext {
-    fn from(values: AgentContextHeaderValues) -> Self {
+impl AgentContext {
+    pub fn from_header_values(
+        values: AgentContextHeaderValues,
+        input_trigger: InputTrigger,
+    ) -> Self {
         Self {
             session_id: values.session_id,
             parent_session_id: values.parent_session_id,
             session_final: values.session_final,
             agent_headers: values.agent_headers,
-            input_trigger: None,
+            input_trigger: Some(input_trigger),
         }
     }
 }
@@ -298,8 +301,11 @@ impl SessionAffinityId {
     }
 }
 
+/// Build the agent context from session headers, with [`InputTrigger::Other`] as the trigger.
+/// Routes that classify the request body replace the trigger.
 pub fn agent_context_from_headers(headers: &HeaderMap) -> Option<AgentContext> {
-    agent_context_header_values(headers).map(AgentContext::from)
+    agent_context_header_values(headers)
+        .map(|values| AgentContext::from_header_values(values, InputTrigger::Other))
 }
 
 pub fn session_affinity_from_headers(headers: &HeaderMap) -> Option<SessionAffinityId> {

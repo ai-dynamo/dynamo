@@ -1290,7 +1290,7 @@ pub(super) fn context_from_headers<T: Send + Sync + 'static>(
     request_id: String,
     headers: &HeaderMap,
 ) -> Result<Context<T>, ErrorResponse> {
-    context_from_headers_with_input_trigger(request, request_id, headers, |_| None)
+    context_from_headers_with_input_trigger(request, request_id, headers, |_| InputTrigger::Other)
 }
 
 fn context_from_headers_with_input_trigger<T, F>(
@@ -1301,7 +1301,7 @@ fn context_from_headers_with_input_trigger<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let agent_context = agent_context_from_headers(headers);
     context_from_headers_with_agent_context(
@@ -1322,7 +1322,7 @@ fn context_from_headers_with_agent_context<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let metadata = extract_metadata_from_http(headers)
         .map_err(|err| ErrorMessage::request_headers_too_large(&err.to_string()))?;
@@ -1333,7 +1333,7 @@ where
             SESSION_AFFINITY_CONTEXT_KEY,
             SessionAffinityId::new(agent_context.session_id.as_str()),
         );
-        agent_context.input_trigger = classify_input_trigger(request.content());
+        agent_context.input_trigger = Some(classify_input_trigger(request.content()));
         request.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context);
     }
     Ok(request)
@@ -1367,7 +1367,9 @@ pub(super) fn preprocessed_context_from_headers(
 > {
     let agent_context = agent_context_from_headers(headers);
     request.agent_context = agent_context.clone();
-    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| None)
+    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| {
+        InputTrigger::Other
+    })
 }
 
 fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
@@ -1607,7 +1609,7 @@ async fn handler_completions(
     };
     let mut request =
         context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_completion_request(request))
+            classify_completion_request(request)
         })?;
     if let Some(runtime_lora) = runtime_lora {
         request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
@@ -3093,7 +3095,7 @@ async fn handler_chat_completions(
     };
     let mut request =
         match context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_chat_request(request))
+            classify_chat_request(request)
         }) {
             Ok(request) => request,
             Err(error) => {
@@ -5418,10 +5420,13 @@ fn responses_context_from_headers(
         session_affinity_header_value(headers).or(body_affinity)
     };
     let agent = session_id.map(|session_id| {
-        AgentContext::from(agent_context_header_values_for_session(headers, session_id))
+        AgentContext::from_header_values(
+            agent_context_header_values_for_session(headers, session_id),
+            InputTrigger::Other,
+        )
     });
     context_from_headers_with_agent_context(request, request_id, headers, agent, |request| {
-        Some(classify_response_request(request))
+        classify_response_request(request)
     })
 }
 
@@ -8407,6 +8412,8 @@ mod tests {
             .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
             .expect("context agent_context");
         assert_eq!(in_context.session_id, on_request.session_id);
+        assert_eq!(on_request.input_trigger, Some(InputTrigger::Other));
+        assert_eq!(in_context.input_trigger, on_request.input_trigger);
         assert!(
             Arc::ptr_eq(&in_context.agent_headers, &on_request.agent_headers),
             "headers are parsed once and the captured map is shared"
@@ -8430,7 +8437,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let classify = |_: &()| {
             calls.set(calls.get() + 1);
-            Some(InputTrigger::Other)
+            InputTrigger::ToolResult
         };
 
         context_from_headers_with_input_trigger(
@@ -8454,6 +8461,16 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(
             source
+                .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+                .unwrap()
+                .input_trigger,
+            Some(InputTrigger::ToolResult)
+        );
+
+        // Routes without a classifier still send a trigger.
+        let unclassified = context_from_headers((), "request-3".to_string(), &headers).unwrap();
+        assert_eq!(
+            unclassified
                 .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
                 .unwrap()
                 .input_trigger,

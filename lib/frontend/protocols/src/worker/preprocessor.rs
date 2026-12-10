@@ -233,8 +233,8 @@ pub struct AgentContext {
 
     /// Causal trigger that produced the request, derived from inbound request content.
     #[builder(default, setter(strip_option))]
-    // Optional for v1.2/v1.3 payloads during the v1.4/v1.5 N-2 window.
-    // TODO(v1.6): Make required after v1.3 falls outside the N-2 window.
+    // Frontends through v1.8 omit this on routes that do not classify the request body.
+    // TODO(v1.11): Make required after v1.8 falls outside the N-2 window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_trigger: Option<InputTrigger>,
 }
@@ -1519,7 +1519,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_accepts_missing_input_trigger() {
+    fn agent_context_input_trigger_wire_compatibility() {
+        // Frontends through v1.8 send no trigger on native `/generate`.
         let context: AgentContext = serde_json::from_str(r#"{"session_id":"root"}"#).unwrap();
         assert_eq!(context.input_trigger, None);
     }
