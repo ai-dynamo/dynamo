@@ -1872,20 +1872,16 @@ fn native_family_marker(family: &str) -> Option<&'static str> {
 /// Tool-call deltas never merge: two fragments belonging to different `tool_index`es
 /// would fuse into one call, and even two fragments of the SAME call must keep their
 /// `name`-carrying first delta distinct from later argument-only ones.
-fn coalesce(deltas: Vec<UnifiedParserEvent>) -> Vec<UnifiedParserEvent> {
-    let mut out: Vec<UnifiedParserEvent> = Vec::with_capacity(deltas.len());
-    for delta in deltas {
-        match (out.last_mut(), delta) {
-            (Some(UnifiedParserEvent::Text(prev)), UnifiedParserEvent::Text(text)) => {
-                prev.push_str(&text)
-            }
-            (Some(UnifiedParserEvent::Reasoning(prev)), UnifiedParserEvent::Reasoning(text)) => {
-                prev.push_str(&text)
-            }
-            (_, delta) => out.push(delta),
+fn push_coalesced(out: &mut Vec<UnifiedParserEvent>, delta: UnifiedParserEvent) {
+    match (out.last_mut(), delta) {
+        (Some(UnifiedParserEvent::Text(prev)), UnifiedParserEvent::Text(text)) => {
+            prev.push_str(&text)
         }
+        (Some(UnifiedParserEvent::Reasoning(prev)), UnifiedParserEvent::Reasoning(text)) => {
+            prev.push_str(&text)
+        }
+        (_, delta) => out.push(delta),
     }
-    out
 }
 
 /// Pick the one fanout child that keeps the source chunk's token metrics.
@@ -3083,9 +3079,20 @@ impl ChoiceState {
     /// wait for any queued reasoning to go first, then split over the choices by the
     /// tokens each was parsed from when the token texts tile the chunk, or move once
     /// to the last choice: they score generated tokens, not parsed text.
+    #[cfg(test)]
     pub(crate) fn choices_for(
         &mut self,
         original: &ChatChoiceStream,
+        deltas: Vec<UnifiedParserEvent>,
+        emit_tool_calls: bool,
+        finish_reason: Option<FinishReason>,
+    ) -> Vec<ChatChoiceStream> {
+        self.choices_for_owned(original.clone(), deltas, emit_tool_calls, finish_reason)
+    }
+
+    fn choices_for_owned(
+        &mut self,
+        mut original: ChatChoiceStream,
         deltas: Vec<UnifiedParserEvent>,
         emit_tool_calls: bool,
         finish_reason: Option<FinishReason>,
@@ -3102,38 +3109,56 @@ impl ChoiceState {
             }
             _ => HashSet::new(),
         };
-        let mut run = Vec::new();
-        let mut projected = Vec::new();
-        for (position, delta) in deltas.into_iter().enumerate() {
+        let keep_boundaries = self.family == MUSE_SPARK_UNIFIED_FAMILY;
+        let keep_delta = |delta: &UnifiedParserEvent| {
             // Muse Spark boundaries feed the Responses API through the sidecar.
             // Other families must not create empty chunks for optional metadata.
-            if self.family != MUSE_SPARK_UNIFIED_FAMILY
+            if !keep_boundaries
                 && matches!(
                     delta,
                     UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd
                 )
             {
-                continue;
+                return false;
             }
             if !emit_tool_calls && matches!(delta, UnifiedParserEvent::ToolCall(_)) {
-                continue;
+                return false;
             }
-            if source_positions.contains(&position) {
-                projected.extend(coalesce(std::mem::take(&mut run)));
-                if let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state {
-                    qwen.deferred_reasoning_choice_indices
-                        .insert(projected.len());
-                }
-                projected.push(delta);
+            true
+        };
+        let deltas = if source_positions.is_empty() && deltas.len() <= 1 {
+            if deltas.first().is_some_and(keep_delta) {
+                deltas
             } else {
-                run.push(delta);
+                Vec::new()
             }
-        }
-        projected.extend(coalesce(run));
-        let deltas = projected;
+        } else {
+            let mut projected = Vec::with_capacity(deltas.len());
+            let mut can_coalesce = false;
+            for (position, delta) in deltas.into_iter().enumerate() {
+                if !keep_delta(&delta) {
+                    continue;
+                }
+                if source_positions.contains(&position) {
+                    if let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state {
+                        qwen.deferred_reasoning_choice_indices
+                            .insert(projected.len());
+                    }
+                    projected.push(delta);
+                    can_coalesce = false;
+                } else {
+                    if can_coalesce {
+                        push_coalesced(&mut projected, delta);
+                    } else {
+                        projected.push(delta);
+                    }
+                    can_coalesce = true;
+                }
+            }
+            projected
+        };
         let envelope_position = (0..deltas.len())
             .find(|position| !self.is_deferred_qwen_xml_reasoning_choice(*position));
-        let mut original = original.clone();
         if let Some(original_calls) = original.delta.tool_calls.as_mut() {
             for call in original_calls {
                 let tool_index = normalize_passthrough_tool_call(
@@ -3167,16 +3192,15 @@ impl ChoiceState {
             let mut choice = self.delta_to_choice(index, delta);
             if Some(position) == envelope_position {
                 choice.delta.role = original.delta.role;
-                choice.delta.refusal = original.delta.refusal.clone();
-                choice.delta.function_call = original.delta.function_call.clone();
-                if let Some(reasoning) = original.delta.reasoning_content.as_deref() {
-                    choice
-                        .delta
-                        .reasoning_content
-                        .get_or_insert_default()
-                        .insert_str(0, reasoning);
+                choice.delta.refusal = original.delta.refusal.take();
+                choice.delta.function_call = original.delta.function_call.take();
+                if let Some(reasoning) = original.delta.reasoning_content.take() {
+                    match choice.delta.reasoning_content.as_mut() {
+                        Some(existing) => existing.insert_str(0, &reasoning),
+                        None => choice.delta.reasoning_content = Some(reasoning),
+                    }
                 }
-                if let Some(mut original_calls) = original.delta.tool_calls.clone() {
+                if let Some(mut original_calls) = original.delta.tool_calls.take() {
                     if let Some(parsed_calls) = choice.delta.tool_calls.take() {
                         original_calls.extend(parsed_calls);
                     }
@@ -3197,10 +3221,10 @@ impl ChoiceState {
             let mut choice = empty_choice(index);
             if envelope_position.is_none() {
                 choice.delta.role = original.delta.role;
-                choice.delta.refusal = original.delta.refusal.clone();
-                choice.delta.reasoning_content = original.delta.reasoning_content.clone();
-                choice.delta.tool_calls = original.delta.tool_calls.clone();
-                choice.delta.function_call = original.delta.function_call.clone();
+                choice.delta.refusal = original.delta.refusal.take();
+                choice.delta.reasoning_content = original.delta.reasoning_content.take();
+                choice.delta.tool_calls = original.delta.tool_calls.take();
+                choice.delta.function_call = original.delta.function_call.take();
             }
             choice.finish_reason = self.normalize_finish_reason(finish_reason);
             choices.push(choice);
@@ -3219,10 +3243,10 @@ impl ChoiceState {
         {
             let mut choice = empty_choice(index);
             choice.delta.role = original.delta.role;
-            choice.delta.refusal = original.delta.refusal.clone();
-            choice.delta.reasoning_content = original.delta.reasoning_content.clone();
-            choice.delta.tool_calls = original.delta.tool_calls.clone();
-            choice.delta.function_call = original.delta.function_call.clone();
+            choice.delta.refusal = original.delta.refusal.take();
+            choice.delta.reasoning_content = original.delta.reasoning_content.take();
+            choice.delta.tool_calls = original.delta.tool_calls.take();
+            choice.delta.function_call = original.delta.function_call.take();
             if choice
                 .delta
                 .tool_calls
@@ -3937,15 +3961,15 @@ fn take_qwen_reasoning_response(
     response.map_data(|data| Ok(Box::new(data)))
 }
 
-fn stream_chunks_for_choices(
-    state: &ChoiceState,
-    record: &mut ChoiceRecord,
+fn stream_chunks_for_choices<'a>(
+    state: &'a ChoiceState,
+    record: &'a mut ChoiceRecord,
     choices: Vec<ChatChoiceStream>,
-) -> Vec<FinishedStreamChunk> {
+) -> impl Iterator<Item = FinishedStreamChunk> + 'a {
     choices
         .into_iter()
         .enumerate()
-        .map(|(position, choice)| {
+        .map(move |(position, choice)| {
             if state.is_deferred_qwen_xml_reasoning_choice(position) {
                 FinishedStreamChunk::Source(take_qwen_reasoning_response(record))
             } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten()
@@ -3955,7 +3979,34 @@ fn stream_chunks_for_choices(
                 FinishedStreamChunk::Choice(choice)
             }
         })
-        .collect()
+}
+
+fn push_stream_chunks(
+    state: &ChoiceState,
+    record: &mut ChoiceRecord,
+    choices: Vec<ChatChoiceStream>,
+    emitted: &mut Vec<ChatChoiceStream>,
+    phase_boundaries: &mut HashMap<usize, super::MessageBoundary>,
+    deferred_qwen_responses: &mut Vec<(
+        usize,
+        Annotated<Box<NvCreateChatCompletionStreamResponse>>,
+    )>,
+) {
+    for output in stream_chunks_for_choices(state, record, choices) {
+        match output {
+            FinishedStreamChunk::Error(_) => {
+                unreachable!("stream_chunks_for_choices never emits Error")
+            }
+            FinishedStreamChunk::Source(response) => {
+                deferred_qwen_responses.push((emitted.len(), response));
+            }
+            FinishedStreamChunk::Boundary(choice, boundary) => {
+                phase_boundaries.insert(emitted.len(), boundary);
+                emitted.push(choice);
+            }
+            FinishedStreamChunk::Choice(choice) => emitted.push(choice),
+        }
+    }
 }
 
 impl ChoiceRecord {
@@ -4026,7 +4077,6 @@ fn finish_unterminated_choices(
         }
         let record = records.entry(index).or_default();
         record.finished = true;
-        let base = empty_choice(index);
         match states.get_mut(&index) {
             Some(state) => {
                 let deltas = state.finish();
@@ -4036,7 +4086,7 @@ fn finish_unterminated_choices(
                 }
                 // Native completion evidence remains authoritative; backend-only calls
                 // use the family policy so default-on parsers retain their EOF contract.
-                let mut flushed = state.choices_for(&base, deltas, true, None);
+                let mut flushed = state.choices_for_owned(empty_choice(index), deltas, true, None);
                 state.resolve_complete_parsed_tool_calls_at_eof();
                 if let Some(reason) = state.unterminated_finish_reason() {
                     if let Some(last_position) = flushed.len().checked_sub(1) {
@@ -4048,7 +4098,12 @@ fn finish_unterminated_choices(
                             flushed[last_position].finish_reason = Some(reason);
                         }
                     } else {
-                        flushed.extend(state.choices_for(&base, Vec::new(), true, Some(reason)));
+                        flushed.extend(state.choices_for_owned(
+                            empty_choice(index),
+                            Vec::new(),
+                            true,
+                            Some(reason),
+                        ));
                     }
                 }
                 chunks.extend(stream_chunks_for_choices(state, record, flushed));
@@ -4073,7 +4128,7 @@ fn finish_unterminated_choices(
                 if let Some(reason @ (FinishReason::Length | FinishReason::ToolCalls)) =
                     record.normalize_finish_reason(Some(FinishReason::Stop))
                 {
-                    let mut choice = base;
+                    let mut choice = empty_choice(index);
                     choice.finish_reason = Some(reason);
                     chunks.push(FinishedStreamChunk::Choice(choice));
                 }
@@ -4165,6 +4220,9 @@ fn attach_call_completion(
     for evidence in &mut data.tool_call_completion {
         normalize_completion_evidence(evidence, states, records);
     }
+    if choice.delta.tool_calls.is_none() && choice.finish_reason.is_none() {
+        return;
+    }
     let state = states.get(&choice.index);
     let record = records.get(&choice.index);
     let mut indices: HashSet<usize> = choice
@@ -4206,6 +4264,66 @@ fn attach_call_completion(
                 });
             }
         }
+    }
+}
+
+/// Whether `template` carries the same preserved envelope fields as `source`
+/// (everything left intact by `scrub_synthetic_chunk_metadata` with empty `choices`).
+#[allow(deprecated)]
+fn envelope_matches(
+    template: &NvCreateChatCompletionStreamResponse,
+    source: &NvCreateChatCompletionStreamResponse,
+) -> bool {
+    let NvCreateChatCompletionStreamResponse {
+        message_boundary: _,
+        inner:
+            dynamo_protocols::types::CreateChatCompletionStreamResponse {
+                id,
+                object,
+                created,
+                model,
+                system_fingerprint,
+                choices: _,
+                usage: _,
+                service_tier,
+            },
+        nvext: _,
+        prompt_logprobs: _,
+        llm_metrics: _,
+        tool_call_completion: _,
+        model_eos: _,
+    } = template;
+    *id == source.inner.id
+        && *object == source.inner.object
+        && *created == source.inner.created
+        && *model == source.inner.model
+        && *system_fingerprint == source.inner.system_fingerprint
+        && *service_tier == source.inner.service_tier
+}
+
+/// Build an empty-choices scrubbed envelope from `source` without cloning
+/// per-chunk payloads (`choices`, `usage`, `nvext`, `llm_metrics`, etc.).
+#[allow(deprecated)]
+fn empty_envelope_from(
+    source: &NvCreateChatCompletionStreamResponse,
+) -> NvCreateChatCompletionStreamResponse {
+    NvCreateChatCompletionStreamResponse {
+        message_boundary: None,
+        inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
+            id: source.inner.id.clone(),
+            object: source.inner.object.clone(),
+            created: source.inner.created,
+            model: source.inner.model.clone(),
+            system_fingerprint: source.inner.system_fingerprint.clone(),
+            choices: Vec::new(),
+            usage: None,
+            service_tier: source.inner.service_tier.clone(),
+        },
+        nvext: None,
+        prompt_logprobs: None,
+        llm_metrics: None,
+        tool_call_completion: Vec::new(),
+        model_eos: Vec::new(),
     }
 }
 
@@ -4395,27 +4513,35 @@ where
 
         tokio::pin!(stream_in);
 
-        while let Some(mut response) = stream_in.next().await {
+        while let Some(response) = stream_in.next().await {
             if response.is_error() {
                 yield response;
                 return;
             }
-            let response_id = response.id.clone();
-            let response_event = response.event.clone();
-            let response_comment = response.comment.clone();
-            let response_error = response.error.clone();
-            let Some(chat) = response.data.as_mut() else {
+            let Annotated {
+                data,
+                id: mut response_id,
+                event: mut response_event,
+                comment: mut response_comment,
+                error: mut response_error,
+            } = response;
+            let Some(mut chat) = data else {
                 // Non-data annotations (errors, comments) pass through untouched.
-                yield response;
+                yield Annotated {
+                    data: None,
+                    id: response_id,
+                    event: response_event,
+                    comment: response_comment,
+                    error: response_error,
+                };
                 continue;
             };
 
+            if template
+                .as_ref()
+                .is_none_or(|existing| !envelope_matches(existing, &chat))
             {
-                let mut next = Annotated::from_data(chat.clone());
-                super::scrub_synthetic_chunk_metadata(&mut next);
-                let mut next = next.data.expect("template has response data");
-                next.inner.choices.clear();
-                template = Some(next);
+                template = Some(empty_envelope_from(&chat));
             }
 
             for evidence in &chat.tool_call_completion {
@@ -4463,12 +4589,18 @@ where
                 for evidence in &mut chat.tool_call_completion {
                     normalize_completion_evidence(evidence, &states, &records);
                 }
-                yield response;
+                yield Annotated {
+                    data: Some(chat),
+                    id: response_id,
+                    event: response_event,
+                    comment: response_comment,
+                    error: response_error,
+                };
                 continue;
             }
 
             let originals = std::mem::take(&mut chat.inner.choices);
-            let mut emitted: Vec<ChatChoiceStream> = Vec::new();
+            let mut emitted: Vec<ChatChoiceStream> = Vec::with_capacity(originals.len());
             let mut phase_boundaries = HashMap::new();
             let mut deferred_qwen_responses = Vec::new();
             let mut qwen_source_metadata_deferred = false;
@@ -4605,32 +4737,33 @@ where
                             record.deferred_qwen_xml_reasoning_responses.push_back(
                                 DeferredQwenXmlReasoningResponse {
                                     text: reasoning,
-                                    choice: original.clone(),
+                                    choice: original,
                                     response: Annotated {
                                         data: Some(source_data),
                                         id: if keep_source_metadata {
-                                            response_id.clone()
+                                            response_id.take()
                                         } else {
                                             None
                                         },
                                         event: if keep_source_metadata {
-                                            response_event.clone()
+                                            response_event.take()
                                         } else {
                                             None
                                         },
                                         comment: if keep_source_metadata {
-                                            response_comment.clone()
+                                            response_comment.take()
                                         } else {
                                             None
                                         },
                                         error: if keep_source_metadata {
-                                            response_error.clone()
+                                            response_error.take()
                                         } else {
                                             None
                                         },
                                     },
                                 },
                             );
+                            continue;
                         }
                     } else if let Some(mut state) = states.remove(&original.index) {
                         // A prior raw chunk on this choice may have emitted a tool
@@ -4687,34 +4820,27 @@ where
                             yield Annotated::from_error(error.to_string());
                             return;
                         }
-                        let flushed = state.choices_for(
-                            &empty_choice(original.index),
+                        let flushed = state.choices_for_owned(
+                            empty_choice(original.index),
                             deltas,
                             true,
                             None,
                         );
-                        for output in stream_chunks_for_choices(&state, record, flushed) {
-                            match output {
-                            FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
-                                FinishedStreamChunk::Source(response) => {
-                                    deferred_qwen_responses.push((emitted.len(), response));
-                                }
-                                FinishedStreamChunk::Boundary(choice, boundary) => {
-                                    phase_boundaries.insert(emitted.len(), boundary);
-                                    emitted.push(choice);
-                                }
-                                FinishedStreamChunk::Choice(choice) => emitted.push(choice),
-                            }
-                        }
+                        push_stream_chunks(
+                            &state,
+                            record,
+                            flushed,
+                            &mut emitted,
+                            &mut phase_boundaries,
+                            &mut deferred_qwen_responses,
+                        );
                         record.remember_state(&state);
                     }
                     original.finish_reason = record.normalize_finish_reason(original.finish_reason);
                     if original.finish_reason.is_some() {
                         record.finished = true;
                     }
-                    if !queue_qwen_opener_reasoning {
-                        emitted.push(original);
-                    }
+                    emitted.push(original);
                     continue;
                 }
 
@@ -4754,23 +4880,21 @@ where
                             yield Annotated::from_error(error.to_string());
                             return;
                         }
-                        let flushed = state.choices_for(
-                            &empty_choice(original.index), deltas, true, None,
+                        let flushed = state.choices_for_owned(
+                            empty_choice(original.index),
+                            deltas,
+                            true,
+                            None,
                         );
                         let record = records.entry(original.index).or_default();
-                        for output in stream_chunks_for_choices(&state, record, flushed) {
-                            match output {
-                            FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
-                                FinishedStreamChunk::Source(response) => {
-                                    deferred_qwen_responses.push((emitted.len(), response));
-                                }
-                                FinishedStreamChunk::Boundary(choice, boundary) => {
-                                    phase_boundaries.insert(emitted.len(), boundary);
-                                    emitted.push(choice);
-                                }
-                                FinishedStreamChunk::Choice(choice) => emitted.push(choice),
-                            }
-                        }
+                        push_stream_chunks(
+                            &state,
+                            record,
+                            flushed,
+                            &mut emitted,
+                            &mut phase_boundaries,
+                            &mut deferred_qwen_responses,
+                        );
                         record.remember_state(&state);
                 }
 
@@ -4974,66 +5098,62 @@ where
                     }
                 };
 
-                let mut deltas = Vec::new();
-                if let Some(ChatCompletionMessageContent::Text(text)) =
+                let mut deltas = if let Some(ChatCompletionMessageContent::Text(text)) =
                     original.delta.content.as_ref()
                 {
-                    deltas.extend(state.push(text));
-                }
+                    state.push(text)
+                } else {
+                    Vec::new()
+                };
+                let choice_index = original.index;
                 let terminal = original.finish_reason;
                 let already_finished = records
-                    .get(&original.index)
+                    .get(&choice_index)
                     .is_some_and(|record| record.finished);
                 if terminal.is_some() {
                     if !already_finished {
                         let confirmed_eos = family == BEAM_UNIFIED_FAMILY
                             && matches!(guided_tool_constraint, GuidedToolConstraint::BeamTurnGrammar { .. })
                             && terminal == Some(FinishReason::Stop)
-                            && chat.model_eos.contains(&original.index);
+                            && chat.model_eos.contains(&choice_index);
                         let flushed = state.finish_for_terminal(terminal, confirmed_eos);
                         deltas.extend(flushed);
                     }
-                    records.entry(original.index).or_default().finished = true;
+                    records.entry(choice_index).or_default().finished = true;
                 }
 
                 if let Some(error) = state.parse_error.take() {
                     yield Annotated::from_error(error.to_string());
                     return;
                 }
-                let mut choices = state.choices_for(&original, deltas, true, terminal);
+                let mut choices = state.choices_for_owned(original, deltas, true, terminal);
                 merge_passthrough_completion(
                     &mut state.parser_call_completion,
                     &state.passthrough_tool_indices,
                     &chat.tool_call_completion,
-                    original.index,
+                    choice_index,
                 );
                 // Pass-through indices are assigned by choices_for, so completion
                 // evidence must be remapped before accepting its terminal decision.
                 for choice in &mut choices {
                     choice.finish_reason = state.normalize_finish_reason(choice.finish_reason);
                 }
-                let mut parsed = Vec::new();
-                let record = records.entry(original.index).or_default();
-                for output in stream_chunks_for_choices(state, record, choices) {
-                    match output {
-                            FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
-                        FinishedStreamChunk::Source(response) => {
-                            deferred_qwen_responses.push((emitted.len() + parsed.len(), response));
-                        }
-                        FinishedStreamChunk::Boundary(choice, boundary) => {
-                            phase_boundaries.insert(emitted.len() + parsed.len(), boundary);
-                            parsed.push(choice);
-                        }
-                        FinishedStreamChunk::Choice(choice) => parsed.push(choice),
-                    }
-                }
-                if parsed.is_empty() {
+                let emitted_start = emitted.len();
+                let record = records.entry(choice_index).or_default();
+                push_stream_chunks(
+                    state,
+                    record,
+                    choices,
+                    &mut emitted,
+                    &mut phase_boundaries,
+                    &mut deferred_qwen_responses,
+                );
+                if emitted.len() == emitted_start {
                     // A marker-only chunk produced no deltas. Keep it as an empty
                     // choice so the typed llm_metrics and annotation metadata it
                     // carries still reach the client.
-                    parsed.push(empty_choice(original.index));
+                    emitted.push(empty_choice(choice_index));
                 }
-                emitted.extend(parsed);
             }
 
             if qwen_source_metadata_deferred {
@@ -5041,13 +5161,23 @@ where
                 chat.inner.usage = None;
                 chat.nvext = None;
                 chat.llm_metrics = None;
-                response.id = None;
-                response.event = None;
-                response.comment = None;
-                response.error = None;
             }
 
             if emitted.is_empty() && deferred_qwen_responses.is_empty() {
+                continue;
+            }
+
+            if emitted.len() == 1 && deferred_qwen_responses.is_empty() {
+                chat.message_boundary = phase_boundaries.remove(&0);
+                attach_call_completion(&mut chat, &emitted[0], &states, &records);
+                chat.inner.choices = emitted;
+                yield Annotated {
+                    data: Some(chat),
+                    id: response_id,
+                    event: response_event,
+                    comment: response_comment,
+                    error: response_error,
+                };
                 continue;
             }
 
@@ -5055,46 +5185,51 @@ where
             // fields stay on the last child. Token metrics stay on one reasoning child
             // when present so the downstream reasoning-usage estimator preserves the
             // source chunk's classification without counting it twice.
-            let last = emitted.len().checked_sub(1);
             let llm_metrics_position = fanout_llm_metrics_position(&emitted);
+            let last_position = emitted.len().checked_sub(1);
+            let last_choice = emitted.pop();
             let mut deferred_qwen_responses = deferred_qwen_responses.into_iter().peekable();
-            for position in 0..=emitted.len() {
-                while deferred_qwen_responses
-                    .peek()
-                    .is_some_and(|(deferred_position, _)| *deferred_position == position)
+            for (position, choice) in emitted.into_iter().enumerate() {
+                while let Some((_, response)) =
+                    deferred_qwen_responses.next_if(|(p, _)| *p == position)
                 {
-                    let (_, response) = deferred_qwen_responses
-                        .next()
-                        .expect("peeked Qwen response should be present");
                     yield normalized_source_response(response, &states, &records);
                 }
-                let Some(choice) = emitted.get(position).cloned() else {
-                    continue;
-                };
-                let is_last = Some(position) == last;
-                let mut data = chat.clone();
-                data.message_boundary = phase_boundaries.get(&position).cloned();
-                if !is_last {
-                    data.tool_call_completion.clear();
+                let mut data = empty_envelope_from(&chat);
+                data.prompt_logprobs = chat.prompt_logprobs.clone();
+                data.model_eos = chat.model_eos.clone();
+                if Some(position) == llm_metrics_position {
+                    data.llm_metrics = chat.llm_metrics.take();
                 }
+                data.message_boundary = phase_boundaries.remove(&position);
                 // Every child referencing a call can carry its final parser state,
                 // even before its arguments. Completion is not a delivery barrier.
                 attach_call_completion(&mut data, &choice, &states, &records);
                 data.inner.choices = vec![choice];
-                if !is_last {
-                    data.inner.usage = None;
-                    data.nvext = None;
+                yield Annotated::from_data(data);
+            }
+            if let (Some(position), Some(choice)) = (last_position, last_choice) {
+                while let Some((_, response)) =
+                    deferred_qwen_responses.next_if(|(p, _)| *p == position)
+                {
+                    yield normalized_source_response(response, &states, &records);
                 }
                 if Some(position) != llm_metrics_position {
-                    data.llm_metrics = None;
+                    chat.llm_metrics = None;
                 }
+                chat.message_boundary = phase_boundaries.remove(&position);
+                attach_call_completion(&mut chat, &choice, &states, &records);
+                chat.inner.choices = vec![choice];
                 yield Annotated {
-                    data: Some(data),
-                    id: if is_last { response.id.take() } else { None },
-                    event: if is_last { response.event.take() } else { None },
-                    comment: if is_last { response.comment.take() } else { None },
-                    error: if is_last { response.error.take() } else { None },
+                    data: Some(chat),
+                    id: response_id,
+                    event: response_event,
+                    comment: response_comment,
+                    error: response_error,
                 };
+            }
+            for (_, response) in deferred_qwen_responses {
+                yield normalized_source_response(response, &states, &records);
             }
         }
 
@@ -7419,14 +7554,17 @@ pub(crate) mod tests {
 
     #[test]
     fn adjacent_same_kind_deltas_coalesce_but_calls_never_do() {
-        let merged = coalesce(vec![
+        let mut merged = Vec::new();
+        for delta in [
             UnifiedParserEvent::Text("he".into()),
             UnifiedParserEvent::Text("llo".into()),
             call_delta(0, Some("f"), "{"),
             call_delta(0, None, "}"),
             UnifiedParserEvent::Reasoning("a".into()),
             UnifiedParserEvent::Reasoning("b".into()),
-        ]);
+        ] {
+            push_coalesced(&mut merged, delta);
+        }
         assert_eq!(merged.len(), 4);
         assert_eq!(merged[0], UnifiedParserEvent::Text("hello".into()));
         assert_eq!(merged[1], call_delta(0, Some("f"), "{"));
@@ -16729,6 +16867,122 @@ pub(crate) mod tests {
         assert_eq!(
             choices.last().and_then(|c| c.finish_reason),
             Some(FinishReason::Length)
+        );
+    }
+
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn lazy_template_updates_when_envelope_fields_change_mid_stream() {
+        let first = chunk(
+            "<tool_call><function=get_weather><parameter=city>Paris</parameter></function>",
+            false,
+        );
+        let mut second = chunk("</tool_call>", false);
+        let data = second.data.as_mut().unwrap();
+        data.inner.id = "chatcmpl-updated".to_string();
+        data.inner.object = "chat.completion.chunk.v2".to_string();
+        data.inner.created = 42;
+        data.inner.model = "qwen3-updated".to_string();
+        data.inner.system_fingerprint = Some("fp-updated".to_string());
+        data.inner.service_tier = Some(dynamo_protocols::types::ServiceTierResponse::Default);
+        data.nvext = Some(serde_json::json!({"worker_id": 7}));
+        data.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
+            input_tokens: 10,
+            output_tokens: 5,
+            chunk_tokens: 2,
+            ..Default::default()
+        });
+        data.model_eos = vec![0];
+
+        let responses = apply_stream(
+            stream::iter([first, second]),
+            Some(weather_tools()),
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            QWEN3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let terminal = responses.last().and_then(|r| r.data.as_ref()).unwrap();
+        assert_eq!(
+            terminal.inner.choices[0].finish_reason,
+            Some(FinishReason::ToolCalls)
+        );
+        assert_eq!(terminal.inner.id, "chatcmpl-updated");
+        assert_eq!(terminal.inner.object, "chat.completion.chunk.v2");
+        assert_eq!(terminal.inner.created, 42);
+        assert_eq!(terminal.inner.model, "qwen3-updated");
+        assert_eq!(
+            terminal.inner.system_fingerprint.as_deref(),
+            Some("fp-updated")
+        );
+        assert_eq!(
+            terminal.inner.service_tier,
+            Some(dynamo_protocols::types::ServiceTierResponse::Default)
+        );
+        assert!(terminal.inner.usage.is_none() && terminal.nvext.is_none());
+        assert!(terminal.llm_metrics.is_none() && terminal.prompt_logprobs.is_none());
+        assert!(terminal.model_eos.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fanout_preserves_metadata_placement_when_moving_last_child() {
+        let mut fanout = chunk("<think>plan</think>answer", false);
+        fanout.id = Some("ann-1".to_string());
+        fanout.event = Some("meta".to_string());
+        fanout.comment = Some(vec!["c1".to_string()]);
+        let data = fanout.data.as_mut().unwrap();
+        data.inner.usage = Some(dynamo_protocols::types::CompletionUsage {
+            prompt_tokens: 4,
+            completion_tokens: 2,
+            total_tokens: 6,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        });
+        data.nvext = Some(serde_json::json!({"worker_id": 9}));
+        let metrics = crate::annotations::LLMMetricAnnotation {
+            input_tokens: 4,
+            output_tokens: 2,
+            chunk_tokens: 2,
+            ..Default::default()
+        };
+        data.llm_metrics = Some(metrics.clone());
+        data.model_eos = vec![0];
+
+        let responses = apply_stream(
+            stream::iter([fanout]),
+            None,
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            QWEN3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        assert_eq!(responses.len(), 2);
+        let d0 = responses[0].data.as_ref().unwrap();
+        assert_eq!(d0.llm_metrics.as_ref(), Some(&metrics));
+        assert!(d0.inner.usage.is_none() && d0.nvext.is_none());
+        assert_eq!(d0.model_eos, vec![0]);
+        assert!(
+            responses[0].id.is_none()
+                && responses[0].event.is_none()
+                && responses[0].comment.is_none()
+        );
+
+        let d1 = responses[1].data.as_ref().unwrap();
+        assert!(d1.llm_metrics.is_none());
+        assert_eq!(d1.inner.usage.as_ref().map(|u| u.total_tokens), Some(6));
+        assert_eq!(d1.nvext, Some(serde_json::json!({"worker_id": 9})));
+        assert_eq!(d1.model_eos, vec![0]);
+        assert_eq!(responses[1].id.as_deref(), Some("ann-1"));
+        assert_eq!(responses[1].event.as_deref(), Some("meta"));
+        assert_eq!(
+            responses[1].comment.as_deref(),
+            Some(&["c1".to_string()][..])
         );
     }
 }
