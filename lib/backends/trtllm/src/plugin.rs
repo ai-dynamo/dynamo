@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
-use dynamo_backend_common::BackendError;
 use dynamo_backend_common::error::backend_error;
 use dynamo_backend_common::plugins::*;
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
 use dynamo_backend_common::transport::GrpcTransportConfig;
+use dynamo_backend_common::{BackendError, DisaggregationMode};
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -37,6 +37,9 @@ pub struct TrtllmParameters {
     pub structural_tag: Option<StructuralTagFlag>,
     /// Unset keeps the engine's default, which allows them.
     pub allow_remote_media_urls: Option<bool>,
+    /// Marks a decode worker as the D of image E+P+D.
+    #[serde(default)]
+    pub epd_decode: bool,
 }
 
 impl TrtllmParameters {
@@ -52,6 +55,7 @@ impl TrtllmParameters {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            epd_decode,
             worker: _,
         } = options;
         Self {
@@ -61,6 +65,7 @@ impl TrtllmParameters {
             subagent_affinity_auth_key: subagent_affinity_auth_key.clone(),
             structural_tag: structural_tag.clone(),
             allow_remote_media_urls: Some(*allow_remote_media_urls),
+            epd_decode: *epd_decode,
         }
     }
 
@@ -73,6 +78,7 @@ impl TrtllmParameters {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            epd_decode,
         } = self;
         let mut options = TrtllmEngineOptions::new(endpoint, model_path);
         options.transport = transport;
@@ -82,6 +88,7 @@ impl TrtllmParameters {
         if let Some(allow) = allow_remote_media_urls {
             options.allow_remote_media_urls = allow;
         }
+        options.epd_decode = epd_decode;
         options
     }
 
@@ -90,7 +97,12 @@ impl TrtllmParameters {
     /// probe, so only an error from the provider fails startup.
     fn validate(&self) -> Result<(), DynamoError> {
         let endpoint = GrpcEndpoint::parse(UNRESOLVED_ENGINE_URL, "--grpc-endpoint")?;
-        self.clone().into_options(endpoint).validate()
+        let mut options = self.clone().into_options(endpoint);
+        // The target brings the worker role, so `connect` checks `epd_decode` against it.
+        if options.epd_decode {
+            options.worker.disaggregation_mode = DisaggregationMode::Decode;
+        }
+        options.validate()
     }
 }
 
@@ -163,6 +175,7 @@ mod tests {
         expected.subagent_affinity_auth_key = Some("secret".to_string());
         expected.structural_tag = Some(StructuralTagFlag(None));
         expected.allow_remote_media_urls = false;
+        expected.epd_decode = true;
         let rebuilt = TrtllmParameters::from_options(&expected).into_options(endpoint);
         assert_eq!(rebuilt.transport, expected.transport);
         assert_eq!(rebuilt.model_path, "org/model");
@@ -173,6 +186,7 @@ mod tests {
         );
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
         assert!(!rebuilt.allow_remote_media_urls);
+        assert!(rebuilt.epd_decode);
     }
 
     #[test]
@@ -191,6 +205,7 @@ mod tests {
         // The engine allows remote media URLs unless a host turns them off.
         assert!(defaults.allow_remote_media_urls);
         assert!(rebuilt.allow_remote_media_urls);
+        assert!(!rebuilt.epd_decode);
     }
 
     #[test]
@@ -204,6 +219,8 @@ mod tests {
                 .map(|_| ())
         };
         resolve(r#"{"model_path": "org/model"}"#).unwrap();
+        // The worker role arrives with the target, so the registry cannot refuse it yet.
+        resolve(r#"{"model_path": "org/model", "epd_decode": true}"#).unwrap();
         // It passes serde as a string.
         let error = resolve(r#"{"model_path": "org/model", "subagent_affinity_auth_key": ""}"#)
             .unwrap_err();

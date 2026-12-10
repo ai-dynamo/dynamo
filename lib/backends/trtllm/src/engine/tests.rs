@@ -64,6 +64,16 @@ fn engine_options_map_onto_the_worker_registration() {
         configured.worker.route_to_encoder = true;
         assert!(TrtllmEngine::from_options(configured).is_err());
     }
+    let mut epd_decode = options(DisaggregationMode::Decode);
+    epd_decode.epd_decode = true;
+    let (_, config) = TrtllmEngine::from_options(epd_decode).unwrap();
+    // It must not advertise an Encode peer or encoder results.
+    assert!(!config.route_to_encoder);
+    for mode in [AGG, DisaggregationMode::Prefill, DisaggregationMode::Encode] {
+        let mut configured = options(mode);
+        configured.epd_decode = true;
+        assert!(TrtllmEngine::from_options(configured).is_err(), "{mode}");
+    }
     let mut empty_model_path = options(AGG);
     empty_model_path.model_path = "   ".to_string();
     assert!(

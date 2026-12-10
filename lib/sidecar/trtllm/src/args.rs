@@ -50,6 +50,13 @@ pub struct Args {
     /// `max_tokens` are rejected.
     #[arg(long, env = "TRTLLM_CONTEXT_LENGTH", value_parser = clap::value_parser!(u32).range(1..))]
     pub context_length: Option<u32>,
+
+    /// Mark this decode worker as the D of image E+P+D. Startup then refuses
+    /// an engine whose OpenEngine schema release is not one of the tested
+    /// releases. Leave it off for text-only P/D decode. Requires
+    /// `--disaggregation-mode decode`.
+    #[arg(long, default_value_t = false, env = "DYN_TRTLLM_EPD_DECODE")]
+    pub epd_decode: bool,
 }
 
 impl Args {
@@ -83,6 +90,7 @@ impl Args {
             subagent_affinity_auth_key: self.subagent_affinity_auth_key,
             structural_tag: common.dyn_structural_tag.take(),
             allow_remote_media_urls: allow_remote_media_urls(allow_remote_urls)?,
+            epd_decode: self.epd_decode,
             worker: WorkerConfig {
                 default_thinking_mode: self.default_thinking_mode,
                 ..common.worker_config()
@@ -156,6 +164,7 @@ mod tests {
             "decode",
             "--route-to-encoder",
             "--enable-rl",
+            "--epd-decode",
         ])
         .unwrap()
         .engine_options_with(Some("0"))
@@ -178,6 +187,7 @@ mod tests {
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
         assert!(!options.allow_remote_media_urls);
+        assert!(options.epd_decode);
 
         let worker = options.worker;
         assert_eq!(worker.default_thinking_mode.as_deref(), Some("disabled"));
