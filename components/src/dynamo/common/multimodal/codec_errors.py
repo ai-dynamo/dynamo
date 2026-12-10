@@ -187,36 +187,66 @@ def audio_decoder_missing(
 # or not the image ships PyAV.
 INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file."
 
-# ASF Header Object GUID, little-endian (WMA).
+# ASF Header Object GUID, little-endian (WMA, WMV).
 _ASF_HEADER = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
 
+# MPEG-TS packets are 188 bytes; three sync bytes tell a stream from text
+# that starts with "G".
+_MPEG_TS_PACKET = 188
 
-def has_audio_signature(data: bytes) -> bool:
-    """Whether ``data`` starts like an audio container or stream.
+# Leading bytes has_media_signature reads, enough for three MPEG-TS packets.
+MEDIA_SIGNATURE_BYTES = _MPEG_TS_PACKET * 2 + 1
+
+
+def has_media_signature(data: bytes) -> bool:
+    """Whether ``data`` starts like an audio stream or a container that can
+    carry one.
 
     vLLM falls back to PyAV for anything soundfile cannot read, so without
     PyAV both valid audio in another container and bytes that are not audio
     at all end in the same ``ImportError``. Only the leading bytes tell the
-    deployment gap from the bad request.
+    deployment gap from the bad request. Video containers count, because
+    ``use_audio_in_video`` sends a video's bytes through the audio decode.
+    The video set matches ``video_loader._has_video_container``.
     """
-    form_type = data[8:12]
-    if data[:4] in (b"RIFF", b"RF64", b"BW64") and form_type == b"WAVE":
+    riff_type = data[8:12]
+    if data[:4] in (b"RIFF", b"RF64", b"BW64") and riff_type == b"WAVE":
         return True
-    if data[:4] == b"FORM" and form_type in (b"AIFF", b"AIFC"):
+    if data[:4] == b"RIFF" and riff_type == b"AVI ":
         return True
-    if data[4:8] == b"ftyp":  # MP4, M4A
+    if data[:4] == b"FORM" and riff_type in (b"AIFF", b"AIFC"):
+        return True
+    # ISO BMFF (MP4, M4A) starts with ftyp; older QuickTime files may start
+    # with another top-level atom.
+    if data[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"):
         return True
     if len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0:
         return True  # MPEG audio or ADTS frame sync
+    if (
+        len(data) >= MEDIA_SIGNATURE_BYTES
+        and data[0] == 0x47
+        and data[_MPEG_TS_PACKET] == 0x47
+        and data[_MPEG_TS_PACKET * 2] == 0x47
+    ):
+        return True
     return data.startswith(
         (
             b"fLaC",
             b"OggS",
             b"ID3",
-            b"\x1a\x45\xdf\xa3",  # EBML: WebM, Matroska audio
+            b"\x1a\x45\xdf\xa3",  # EBML: WebM, Matroska
             _ASF_HEADER,
             b"caff",
             b".snd",
             b"#!AMR",
+            b"\x00\x00\x01\xba",  # MPEG program stream
+            b"FLV\x01",
         )
     )
+
+
+def raise_if_not_media(exc: ImportError, head: bytes) -> None:
+    """Turn a missing-decoder ``exc`` into a client error when ``head`` is
+    not media; return otherwise, so the caller re-raises ``exc``."""
+    if not has_media_signature(head):
+        raise ValueError(INVALID_AUDIO_MESSAGE) from exc

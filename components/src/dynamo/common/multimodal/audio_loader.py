@@ -23,12 +23,12 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
-    INVALID_AUDIO_MESSAGE,
+    MEDIA_SIGNATURE_BYTES,
     MissingMediaDecoderError,
     audio_decoder_missing,
-    has_audio_signature,
+    raise_if_not_media,
 )
-from dynamo.common.multimodal.media_source import decode_data_uri
+from dynamo.common.multimodal.media_source import decode_data_uri_head
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -153,11 +153,10 @@ class AudioLoader:
             try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
             except ImportError as exc:
-                # No decoder: a client error only if the bytes are not audio.
+                # No decoder: a client error only if the bytes are not media.
                 # load_audio turns any other ImportError into
                 # MissingMediaDecoderError.
-                if not has_audio_signature(content):
-                    raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                raise_if_not_media(exc, content)
                 raise
 
         connector = self._get_vllm_media_connector()
@@ -166,12 +165,11 @@ class AudioLoader:
                 normalized_url, media_io, fetch_timeout=self._http_timeout
             )
         except ImportError as exc:
-            # vLLM decoded the base64 before failing, so it decodes again here.
             # Local files are operator-controlled and keep the server error.
-            if normalized_url[:5].lower() == "data:" and not has_audio_signature(
-                decode_data_uri(normalized_url)
-            ):
-                raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+            if normalized_url[:5].lower() == "data:":
+                raise_if_not_media(
+                    exc, decode_data_uri_head(normalized_url, MEDIA_SIGNATURE_BYTES)
+                )
             raise
 
     @_nvtx.annotate("mm:audio:load_audio", color="cyan")

@@ -220,21 +220,33 @@ async def test_connector_downloads_remote_media_with_dynamo_fetcher(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheme", ["https", "data"])
 @pytest.mark.parametrize(
-    "content, expected",
+    "content, is_audio_io, expected",
     [
         # The ticket's corrupt.wav: not audio, so a client error (400).
         pytest.param(
-            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, ValueError, id="not-audio"
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,
+            True,
+            ValueError,
+            id="not-audio",
         ),
         # Audio this image may lack a decoder for stays a server error.
         pytest.param(
-            b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32, ImportError, id="wav"
+            b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32,
+            True,
+            ImportError,
+            id="wav",
         ),
-        pytest.param(b"\x00\x00\x00\x20ftypM4A " + b"\x00" * 32, ImportError, id="m4a"),
+        # A missing image or video decoder is not an audio question.
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,
+            False,
+            ImportError,
+            id="not-audio-image-io",
+        ),
     ],
 )
 async def test_connector_missing_audio_decoder_splits_on_signature(
-    scheme, content, expected, monkeypatch
+    scheme, content, is_audio_io, expected, monkeypatch
 ):
     """Without PyAV, vLLM raises ImportError for anything soundfile cannot
     read; only bytes that are not audio become a client error."""
@@ -254,7 +266,7 @@ async def test_connector_missing_audio_decoder_splits_on_signature(
     )
     connector = object.__new__(connector_class)
     connector.allowed_media_domains = None
-    media_io = MagicMock(spec=AudioMediaIO)
+    media_io = MagicMock(spec=AudioMediaIO if is_audio_io else ImageMediaIO)
     media_io.get_max_bytes.return_value = None
     media_io.load_bytes.side_effect = missing
     if scheme == "data":

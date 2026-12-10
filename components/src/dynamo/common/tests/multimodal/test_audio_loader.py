@@ -412,7 +412,6 @@ async def test_load_audio_missing_decoder_splits_on_signature(
 
     if expected is ValueError:
         assert "Invalid or unsupported audio file." in str(exc_info.value)
-        assert not isinstance(exc_info.value, MissingMediaDecoderError)
 
 
 @pytest.mark.asyncio

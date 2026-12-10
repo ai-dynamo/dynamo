@@ -9,7 +9,7 @@ from dynamo.common.multimodal import codec_errors
 from dynamo.common.multimodal.codec_errors import (
     MissingMediaDecoderError,
     audio_decoder_missing,
-    has_audio_signature,
+    has_media_signature,
     video_decoder_missing,
 )
 from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
@@ -185,13 +185,20 @@ def test_every_referenced_package_has_a_validated_spec():
         (b"caff\x00\x01", True),
         (b".snd\x00\x00\x00\x18", True),
         (b"#!AMR\n", True),
+        # Video containers can carry the soundtrack of use_audio_in_video.
+        (b"RIFF\x24\x00\x00\x00AVI LIST", True),
+        (b"\x00\x00\x00\x08wide\x00\x00\x00\x00mdat", True),
+        (b"\x00\x00\x01\x00moov", True),
+        ((b"\x47" + b"\x00" * 187) * 3, True),  # MPEG-TS
+        (b"\x00\x00\x01\xba\x44", True),  # MPEG-PS
+        (b"FLV\x01\x05", True),
         # The ticket's corrupt.wav.
         (b"NOT_A_VALID_WAV_HEADER_1234567890" * 16, False),
-        (b"RIFF\x24\x00\x00\x00AVI LIST", False),
+        (b"G" + b"\x00" * 400, False),  # one 0x47 is not MPEG-TS
         (b"\x89PNG\r\n\x1a\n", False),
         (b"\xff\x00", False),
         (b"", False),
     ],
 )
-def test_has_audio_signature(head, is_audio):
-    assert has_audio_signature(head) is is_audio
+def test_has_media_signature(head, is_audio):
+    assert has_media_signature(head) is is_audio

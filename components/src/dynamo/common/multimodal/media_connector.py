@@ -33,15 +33,15 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
-    INVALID_AUDIO_MESSAGE,
-    has_audio_signature,
+    MEDIA_SIGNATURE_BYTES,
+    raise_if_not_media,
 )
 from dynamo.common.multimodal.image_loader import (
     INKLING2_MODEL_TYPES,
     ImageLoader,
     inkling2_rgb,
 )
-from dynamo.common.multimodal.media_source import decode_data_uri
+from dynamo.common.multimodal.media_source import decode_data_uri_head
 
 logger = logging.getLogger(__name__)
 
@@ -206,12 +206,11 @@ try:
                     )
                 except ImportError as exc:
                     # No decoder: a client error only if the bytes are not
-                    # audio. vLLM decoded the base64 before failing, so the
-                    # payload decodes again here.
-                    if isinstance(media_io, AudioMediaIO) and not has_audio_signature(
-                        decode_data_uri(url)
-                    ):
-                        raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                    # media.
+                    if isinstance(media_io, AudioMediaIO):
+                        raise_if_not_media(
+                            exc, decode_data_uri_head(url, MEDIA_SIGNATURE_BYTES)
+                        )
                     raise
             url_spec = parse_url(url)
             if not (url_spec.scheme and url_spec.scheme.lower() in ("http", "https")):
@@ -234,11 +233,9 @@ try:
             try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
             except ImportError as exc:
-                # No decoder: a client error only if the bytes are not audio.
-                if isinstance(media_io, AudioMediaIO) and not has_audio_signature(
-                    content
-                ):
-                    raise ValueError(INVALID_AUDIO_MESSAGE) from exc
+                # No decoder: a client error only if the bytes are not media.
+                if isinstance(media_io, AudioMediaIO):
+                    raise_if_not_media(exc, content)
                 raise
 
     logger.debug("Registered 'dynamo' MediaConnector with vLLM")
