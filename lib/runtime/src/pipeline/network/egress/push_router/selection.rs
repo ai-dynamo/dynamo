@@ -462,6 +462,7 @@ mod tests {
             test_support::{options_test_client, test_selectors},
         };
         let (client, rt) = options_test_client(namespace).await;
+        client.wait_for_routable_instances().await.unwrap();
         let worker = client.instance_ids()[0];
         let router = PushRouter::from_client_with_options(
             client,
