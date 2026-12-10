@@ -305,7 +305,8 @@ impl LocalKvIndexer {
             indexer,
             metrics,
             lower_tier_indexers: Arc::new(Mutex::new(HashMap::new())),
-            group_residency: Arc::new(KvCacheGroupResidency::new()),
+            // Only dumps read a worker's own checkpoints.
+            group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
@@ -315,17 +316,9 @@ impl LocalKvIndexer {
     }
 
     /// See [`KvCacheGroupResidency::declare_layout`].
-    pub fn declare_recurrent_layout(
-        &self,
-        worker: WorkerWithDpRank,
-        recurrent: bool,
-        alignment_blocks: u32,
-    ) {
-        self.group_residency.declare_layout(
-            ResidencyOwner::worker(worker),
-            recurrent,
-            alignment_blocks,
-        );
+    pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
+        self.group_residency
+            .declare_layout(ResidencyOwner::worker(worker));
     }
 
     #[cfg(test)]
@@ -673,10 +666,8 @@ impl LocalKvIndexer {
     }
 
     async fn apply_event_by_tier(&self, event: &RouterEvent) -> Result<(), KvRouterError> {
-        if self.group_residency.apply(event) {
-            return Ok(());
-        }
-        self.group_residency.clear_event(event);
+        // Checked before the checkpoint table takes a tagged event, so that
+        // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -684,6 +675,10 @@ impl LocalKvIndexer {
                 return Ok(());
             }
         };
+        if self.group_residency.apply(event) {
+            return Ok(());
+        }
+        self.group_residency.clear_event(event);
         if matches!(&event.event.data, KvCacheEventData::Cleared) {
             if targets_primary {
                 self.indexer.apply_event_and_wait(event.clone()).await?;
@@ -836,12 +831,11 @@ mod tests {
             16,
         );
         // A declared worker that holds no checkpoint must come back as hybrid.
-        local.declare_recurrent_layout(other, true, 1);
-        local.declare_recurrent_layout(worker, true, 1);
+        local.declare_recurrent_layout(other);
+        local.declare_recurrent_layout(worker);
         let mut event = lower_tier_store_event(7, 0, 1, 0, 0, 333, StorageTier::HostPinned)
             .with_kv_cache_group(KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(1),
             });
         local.apply_event_with_buffer(event.clone()).await.unwrap();
         event.residency_domain =
@@ -857,11 +851,15 @@ mod tests {
         let worker_owner = ResidencyOwner::worker(worker);
         let cache_owner = ResidencyOwner::cache_owner(cache_owner_id());
         let owners = |table: &KvCacheGroupResidency| {
-            let mut view = table.read_view();
-            view.track_owner(worker_owner);
-            view.track_owner(cache_owner);
-            view.owners_at(ExternalSequenceBlockHash(333), StorageTier::HostPinned)
-                .collect::<Vec<_>>()
+            let mut owners = Vec::new();
+            table.read_view().visit_owners(
+                ExternalSequenceBlockHash(333),
+                StorageTier::HostPinned,
+                |current| owners.extend(current.iter().copied()),
+            );
+            // The worker before the cache owner.
+            owners.sort_by_key(|owner| owner.as_worker().is_none());
+            owners
         };
         assert_eq!(owners(&restored), vec![worker_owner, cache_owner]);
         let clear = RouterEvent::with_cache_owner(

@@ -8,7 +8,7 @@ use crate::types::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_slot_tracker::WorkerLoadProjection;
 use dynamo_worker_selection::WorkerInputView;
-use dynamo_worker_selection::host::SelectionConfigHostExt;
+use dynamo_worker_selection::host::CallerHints;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -16,7 +16,6 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::DefaultWorkerSelector;
 use super::test_support::*;
 use super::{CandidatePreparerExt, WorkerSelectionInput, WorkerSelector};
 use crate::protocols::WorkerConfigLike;
@@ -38,51 +37,6 @@ impl WorkerPicker for FirstPicker {
     ) -> Result<usize, WorkerSelectionPolicyError> {
         Ok(0)
     }
-}
-
-#[test]
-fn default_policy_matches_default_selector() {
-    let worker0 = WorkerWithDpRank::from_worker_id(0);
-    let worker1 = WorkerWithDpRank::from_worker_id(1);
-    let workers = HashMap::from([
-        (0, TaintedWorkerConfig::default()),
-        (1, TaintedWorkerConfig::default()),
-    ]);
-    let mut request = base_request(16);
-    request.worker_loads =
-        worker_loads_with_active_decode(FxHashMap::from_iter([(worker0, 8), (worker1, 1)]));
-    let config = SelectionConfig::default().with_router_temperature(0.0);
-
-    let expected = DefaultWorkerSelector::new(Some(config.clone()), "test")
-        .select_worker(WorkerSelectionInput::configured(
-            &workers,
-            &request,
-            request.eligibility(),
-            16,
-        ))
-        .unwrap();
-    let policy = WorkerSelectionPolicy::reference(config, "test");
-    assert!(uses_exclusive_affinity(&policy));
-    let actual = policy
-        .select_worker(WorkerSelectionInput::configured(
-            &workers,
-            &request,
-            request.eligibility(),
-            16,
-        ))
-        .unwrap();
-
-    assert_eq!(actual.worker, expected.worker);
-    assert_eq!(actual.required_blocks, expected.required_blocks);
-    assert_eq!(
-        actual.effective_overlap_blocks,
-        expected.effective_overlap_blocks
-    );
-    assert_eq!(actual.cached_tokens, expected.cached_tokens);
-    assert_eq!(
-        actual.potential_decode_blocks,
-        expected.potential_decode_blocks
-    );
 }
 
 #[test]
@@ -1008,9 +962,9 @@ fn custom_picker_receives_session_metadata() {
                 session.input_trigger(),
                 Some(WorkerSelectionInputTrigger::ToolResult)
             );
-            assert_eq!(request.expected_output_tokens(), Some(128));
-            assert_eq!(request.priority_jump(), 3.0);
-            assert_eq!(request.strict_priority(), 2);
+            assert_eq!(request.info().expected_output_tokens(), Some(128));
+            assert_eq!(request.info().priority_jump(), 3.0);
+            assert_eq!(request.info().strict_priority(), 2);
             Ok(0)
         }
     }
@@ -1047,9 +1001,11 @@ fn custom_picker_receives_session_metadata() {
     ));
     let cloned = request.session_context.clone().unwrap();
     assert!(std::ptr::eq(cloned.agent_headers(), headers.as_ref()));
-    request.expected_output_tokens = Some(128);
-    request.priority_jump = 3.0;
-    request.strict_priority = 2;
+    request.caller_hints = CallerHints {
+        expected_output_tokens: Some(128),
+        priority_jump: 3.0,
+        strict_priority: 2,
+    };
     let policy = WorkerSelectionPolicy::new("test", Vec::new(), Box::new(ContextPicker));
 
     policy

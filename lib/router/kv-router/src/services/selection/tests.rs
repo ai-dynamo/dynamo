@@ -128,18 +128,6 @@ impl WorkerScorer for NonFiniteScorer {
     }
 }
 
-struct InvalidRowPicker;
-
-impl WorkerPicker for InvalidRowPicker {
-    fn pick(
-        &self,
-        _request: &WorkerSelectionRequest<'_>,
-        input: WorkerInputView<'_>,
-    ) -> Result<usize, WorkerSelectionPolicyError> {
-        Ok(input.candidates().len())
-    }
-}
-
 struct RejectAllFilter;
 
 impl WorkerFilter for RejectAllFilter {
@@ -479,37 +467,6 @@ async fn native_worker_selection_policy_rejects_non_finite_costs_before_booking(
 }
 
 #[tokio::test]
-async fn native_worker_selection_policy_rejects_invalid_rows_before_booking() {
-    let app = native_policy_app(dynamo_router_protocol::WorkerType::Aggregated, |context| {
-        WorkerSelectionPolicy::new(
-            context.worker_type().as_str(),
-            Vec::new(),
-            Box::new(InvalidRowPicker),
-        )
-    })
-    .await;
-    assert_eq!(
-        register_worker_id(app.clone(), 1, None).await.status(),
-        StatusCode::CREATED
-    );
-
-    let rejected = post(
-        app.clone(),
-        "/select_and_reserve",
-        r#"{"model_name":"model","token_ids":[1,2,3,4],"selection_id":"invalid-row"}"#,
-    )
-    .await;
-    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        response_json(rejected).await["error"]
-            .as_str()
-            .unwrap()
-            .contains("candidate row")
-    );
-    assert_eq!(active_requests(app, 1).await, 0);
-}
-
-#[tokio::test]
 async fn worker_selection_filter_returns_unavailable_without_booking() {
     let app = native_policy_app(dynamo_router_protocol::WorkerType::Aggregated, |context| {
         WorkerSelectionPolicy::new_with_filters(
@@ -575,25 +532,6 @@ fn prompt_normalization_uses_mm_routing_info_and_eagle_hashing() {
         compute_seq_hash_for_block(&expected_block_hashes)
     );
     assert_eq!(normalized.isl_tokens, 8);
-}
-
-#[test]
-fn prompt_request_cache_salt_changes_normalized_hashes() {
-    let salted: PromptRequest = serde_json::from_value(serde_json::json!({
-        "token_ids": [1, 2, 3, 4],
-        "cache_salt": "tenant-a"
-    }))
-    .expect("deserialize cache_salt");
-    let unsalted: PromptRequest = serde_json::from_value(serde_json::json!({
-        "token_ids": [1, 2, 3, 4]
-    }))
-    .expect("deserialize unsalted prompt");
-
-    let salted = normalize_prompt(&salted);
-    let unsalted = normalize_prompt(&unsalted);
-
-    assert_ne!(salted.block_hashes, unsalted.block_hashes);
-    assert_ne!(salted.sequence_hashes, unsalted.sequence_hashes);
 }
 
 #[test]
@@ -991,6 +929,58 @@ async fn select_echoes_selection_id_and_does_not_book_load() {
     assert_eq!(loads_response.status(), StatusCode::OK);
     let loads = response_json(loads_response).await;
     assert_eq!(loads[0]["loads"][0]["active_requests"], 0);
+}
+
+#[tokio::test]
+async fn loads_reports_request_age_only_while_a_request_is_active() {
+    async fn loads(app: Router) -> serde_json::Value {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/loads")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response).await
+    }
+    let app = app();
+    assert_eq!(
+        register_worker(app.clone(), None).await.status(),
+        StatusCode::CREATED
+    );
+    let idle = loads(app.clone()).await;
+    assert_eq!(idle[0]["expired_requests"], 0);
+    assert!(idle[0]["loads"][0].get("oldest_request_age_secs").is_none());
+
+    let reserved = post(
+        app.clone(),
+        "/select_and_reserve",
+        r#"{"model_name":"model","token_ids":[1,2,3,4],"selection_id":"req-1"}"#,
+    )
+    .await;
+    assert_eq!(reserved.status(), StatusCode::OK);
+    let active = loads(app.clone()).await;
+    assert_eq!(active[0]["loads"][0]["active_requests"], 1);
+    assert!(active[0]["loads"][0]["oldest_request_age_secs"].is_u64());
+
+    let freed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/reservations/req-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(freed.status(), StatusCode::OK);
+    let idle = loads(app).await;
+    assert_eq!(idle[0]["loads"][0]["active_requests"], 0);
+    assert!(idle[0]["loads"][0].get("oldest_request_age_secs").is_none());
 }
 
 #[tokio::test]

@@ -536,7 +536,6 @@ mod tests {
                 data: ActiveSequenceEventData::Free,
                 router_id: 42,
                 origin: Default::default(),
-                lora_name: None,
             },
         }
     }

@@ -10,10 +10,14 @@ use std::time::Instant;
 use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::LocalBlockHash;
+use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
 use dynamo_kv_indexer::host::{
-    KvIndexerInterface, LowerTierIndexers, LowerTierMatchDetails, ObservationError, SyncIndexer,
-    ThreadPoolIndexer, ThreadPoolObservationPlan, query_lower_tiers_with_options,
+    Indexer, KvIndexerInterface, KvRouterError, LowerTierIndexers, LowerTierMatchDetails,
+    LowerTierQueryOptions, ObservationError, SyncIndexer, ThreadPoolIndexer,
+    ThreadPoolObservationPlan, TieredMatchDetails, max_reusable_blocks,
+    query_lower_tiers_with_options,
 };
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use serde::Serialize;
 use tokio::sync::oneshot;
 
@@ -25,6 +29,7 @@ use dynamo_bench::kv_router_common::issuer::{contiguous_worker_issuer, pin_curre
 use super::mooncake_lower_tier::{
     Allocator, Footprint, LowerTierRun, cache_owner, footprint, routing_snapshot,
 };
+use super::mooncake_recurrent::checkpoint_tag;
 use super::mooncake_shared::{
     HostTierTotals, MooncakeTraceTotals, PreparedMooncakeBenchmark, WorkerTraceEntry,
 };
@@ -49,7 +54,8 @@ enum OperationKind {
     #[default]
     Query,
     Event,
-    /// A host-tier event, enqueued as the router enqueues it, with no per-event completion.
+    /// A host-tier event, enqueued as the router enqueues it, or a checkpoint event, applied
+    /// as the router applies it. Neither has a per-event completion.
     LowerTierEvent,
 }
 
@@ -57,6 +63,11 @@ enum OperationKind {
 struct QuerySpec {
     start: u32,
     len: u32,
+    /// The most blocks the engine can reuse for the prompt, as the scheduler derives it from
+    /// the prompt's token count. It caps hybrid workers in the router's lookup.
+    reusable: u32,
+    /// The worker the trace sent the request to.
+    worker: u32,
     valid: bool,
 }
 
@@ -66,9 +77,6 @@ struct QueryCorpus {
     specs: Box<[QuerySpec]>,
 }
 
-// Events dominate the corpus. Boxing them would cost the issuer threads an
-// extra free per issued event, which distorts the replay timing.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum MooncakeOperationPayload {
     Query,
@@ -129,8 +137,6 @@ impl PreparedMooncakeCorpus {
     }
 }
 
-// Unboxed for the same reason as `MooncakeOperationPayload`.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum DispatchPayload {
     Query { lane: usize },
@@ -160,6 +166,31 @@ pub struct PreparedOpenLoopTrial {
 }
 
 impl PreparedOpenLoopTrial {
+    /// Declare the trial's workers as hybrid on `router`, and wait until the router lists
+    /// them. Nothing for a router that is not hybrid.
+    ///
+    /// The first declaration starts the threads of the router's checkpoint lanes, and a thread
+    /// inherits the CPU mask of the thread that starts it. A caller that pins itself to the
+    /// query-issuer CPU for the run calls this first, so the lanes get the backend's CPUs.
+    /// [`run_open_loop`] declares the fleet again, which changes nothing for a listed worker.
+    pub async fn declare_hybrid_fleet(&self, router: &RouterRun) -> anyhow::Result<()> {
+        if !router.hybrid {
+            return Ok(());
+        }
+        // In one call, as the frontend's reconciler declares a fleet.
+        let fleet: Vec<_> = self
+            .expected_events_by_worker
+            .iter()
+            .map(|&(worker, _)| WorkerWithDpRank::new(worker, 0))
+            .collect();
+        router.indexer.declare_recurrent_layouts(&fleet);
+        // Every worker is hybrid before the first lookup.
+        if let Some(table) = router.checkpoint_table() {
+            table.flush_checkpoints().await?;
+        }
+        Ok(())
+    }
+
     fn page_touch_untimed(&self) {
         let mut checksum = self.benchmark_duration_ns;
         checksum ^= u64::from(self.block_size);
@@ -167,8 +198,10 @@ impl PreparedOpenLoopTrial {
             checksum ^= hash.0;
         }
         for spec in &self.query_corpus.specs {
-            checksum ^=
-                u64::from(spec.start) ^ u64::from(spec.len) ^ u64::from(u8::from(spec.valid));
+            checksum ^= u64::from(spec.start)
+                ^ u64::from(spec.len)
+                ^ u64::from(spec.reusable)
+                ^ u64::from(u8::from(spec.valid));
         }
         for entry in &self.dispatch {
             checksum ^= entry.deadline_ns
@@ -250,15 +283,21 @@ pub(crate) fn prepare_mooncake_corpus(
             for (source_ordinal, entry) in trace.iter().enumerate() {
                 let deadline_ns = entry.timestamp_us.saturating_mul(1_000);
                 let (payload, query_spec) = match &entry.entry {
-                    WorkerTraceEntry::Request(hashes) => {
+                    WorkerTraceEntry::Request {
+                        hashes,
+                        input_length,
+                    } => {
                         let start = u32::try_from(hash_slab.len())?;
                         let len = u32::try_from(hashes.len())?;
+                        let reusable = max_reusable_blocks(*input_length, prepared.block_size);
                         hash_slab.extend_from_slice(hashes);
                         (
                             MooncakeOperationPayload::Query,
                             QuerySpec {
                                 start,
                                 len,
+                                reusable: u32::try_from(reusable)?,
+                                worker: u32::try_from(worker_id)?,
                                 valid: true,
                             },
                         )
@@ -284,6 +323,17 @@ pub(crate) fn prepare_mooncake_corpus(
                         };
                         (MooncakeOperationPayload::Event(event), QuerySpec::default())
                     }
+                    // The router applies checkpoint events itself, so they are not observed.
+                    WorkerTraceEntry::Checkpoint {
+                        event,
+                        storage_tier,
+                    } => (
+                        MooncakeOperationPayload::Event(
+                            RouterEvent::with_storage_tier(worker_id, event.clone(), *storage_tier)
+                                .with_kv_cache_group(checkpoint_tag()),
+                        ),
+                        QuerySpec::default(),
+                    ),
                 };
                 operations.push((
                     MooncakeLogicalOperation {
@@ -399,6 +449,65 @@ pub(crate) fn prepare_open_loop_trial(
     })
 }
 
+/// The router's own lookup over the benchmarked CRTC (`--router-lookup`): an
+/// `Indexer::Concurrent`, queried as the scheduler queries it.
+pub struct RouterRun {
+    pub indexer: Indexer,
+    /// Keep the KV transfer chain, as the router does for workers that advertise router hints.
+    pub retain_kv_transfer_chain: bool,
+    /// Every worker is a hybrid worker: it declares its recurrent layout before the run and
+    /// publishes checkpoint events during it (`--recurrent-checkpoints`).
+    pub hybrid: bool,
+    /// The indexer has a predict-on-route side indexer, and every request is recorded on it
+    /// as a routing decision (`--router-predicted-ttl-secs`).
+    pub records_decisions: bool,
+}
+
+impl RouterRun {
+    /// The lower tier of a hybrid run, which holds the router's checkpoint table.
+    fn checkpoint_table(&self) -> Option<&LowerTierIndexers> {
+        match &self.indexer {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. }
+                if self.hybrid =>
+            {
+                Some(lower_tier)
+            }
+            _ => None,
+        }
+    }
+
+    /// One lookup, as the scheduler makes it. `reusable_blocks` is the most blocks the engine
+    /// can reuse for the prompt.
+    async fn lookup(
+        &self,
+        hashes: &[LocalBlockHash],
+        reusable_blocks: u32,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.indexer
+            .find_tiered_matches_ref_with_limit(
+                hashes,
+                LowerTierQueryOptions {
+                    retain_kv_transfer_chain: self.retain_kv_transfer_chain,
+                },
+                Some(reusable_blocks as usize),
+            )
+            .await
+    }
+
+    /// Record the request as a routing decision to the worker the trace sent it to, as the
+    /// router does once it has picked a worker.
+    async fn record_decision(&self, worker: u32, hashes: &[LocalBlockHash]) {
+        self.indexer
+            .record_hashed_routing_decision(
+                WorkerWithDpRank::new(u64::from(worker), 0),
+                hashes.to_vec(),
+                compute_seq_hash_for_block(hashes),
+            )
+            .await
+            .expect("the side indexer accepts routing decisions for the whole run");
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct QueryCompletion {
     id: u32,
@@ -408,6 +517,44 @@ struct QueryCompletion {
     /// The lower-tier part of the lookup, and whether it found blocks past the device prefix.
     lower_tier_ns: u64,
     lower_tier_hit: bool,
+    /// Device blocks the router's lookup credited, summed over workers.
+    device_blocks: u64,
+}
+
+impl QueryCompletion {
+    /// A `--router-lookup` completion, without its finish time. The lookup is one call, so its
+    /// lower-tier part is not timed apart.
+    fn routed(
+        id: u32,
+        started_ns: u64,
+        tiered: &Result<TieredMatchDetails, KvRouterError>,
+    ) -> Self {
+        let Ok(tiered) = tiered else {
+            return Self {
+                id,
+                started_ns,
+                ..Self::default()
+            };
+        };
+        Self {
+            id,
+            started_ns,
+            finished_ns: 0,
+            success: true,
+            lower_tier_ns: 0,
+            lower_tier_hit: tiered
+                .lower_tier
+                .values()
+                .any(|details| details.hits.values().any(|&hits| hits > 0)),
+            device_blocks: tiered
+                .device
+                .overlap_scores
+                .scores
+                .values()
+                .map(|&blocks| u64::from(blocks))
+                .sum(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -424,6 +571,10 @@ struct QueryLaneResult {
     completions: Box<[QueryCompletion]>,
     written: usize,
     failure: QueryLaneFailure,
+    /// When the lane's last routing decision was recorded, if it recorded any. A lookup's
+    /// completion is taken before its decision is recorded, so the run ends here at the
+    /// earliest.
+    last_recorded_ns: Option<u64>,
 }
 
 /// One routing lookup, as the router makes it: CRTC alone, or the device match seeding the
@@ -455,6 +606,7 @@ fn lookup<T: SyncIndexer>(
 async fn query_lane_worker<T: SyncIndexer>(
     indexer: Arc<ThreadPoolIndexer<T>>,
     lower_tier: Option<Arc<LowerTierRun<T>>>,
+    router: Option<Arc<RouterRun>>,
     lane: Arc<FixedLane>,
     corpus: Arc<QueryCorpus>,
     epoch: Instant,
@@ -463,6 +615,7 @@ async fn query_lane_worker<T: SyncIndexer>(
     let mut completions = vec![QueryCompletion::default(); lane.capacity()].into_boxed_slice();
     let mut consumed = 0usize;
     let mut failure = QueryLaneFailure::None;
+    let mut last_recorded_ns = None;
     let _ = ready.send(());
     loop {
         let published = lane.published();
@@ -487,6 +640,25 @@ async fn query_lane_worker<T: SyncIndexer>(
                 break;
             };
             let started_ns = elapsed_ns(epoch);
+            if let Some(router) = &router {
+                let tiered = black_box(router.lookup(hashes, spec.reusable).await);
+                let looked_up_ns = elapsed_ns(epoch);
+                let mut completion = QueryCompletion::routed(id, started_ns, &tiered);
+                // The scheduler drops the result once it has read it, so the lookup's time
+                // includes the drop. Reading it here is the benchmark's own work.
+                let read_ns = elapsed_ns(epoch);
+                drop(tiered);
+                completion.finished_ns =
+                    looked_up_ns.saturating_add(elapsed_ns(epoch).saturating_sub(read_ns));
+                *slot = completion;
+                consumed += 1;
+                // After the lookup's time: the router records a decision once it has one.
+                if router.records_decisions {
+                    router.record_decision(spec.worker, hashes).await;
+                    last_recorded_ns = Some(elapsed_ns(epoch));
+                }
+                continue;
+            }
             let lower = lookup(&indexer, lower_tier.as_deref(), hashes, epoch);
             let finished_ns = elapsed_ns(epoch);
             let (lower_tier_ns, lower_tier_hit) =
@@ -503,6 +675,7 @@ async fn query_lane_worker<T: SyncIndexer>(
                 success: true,
                 lower_tier_ns,
                 lower_tier_hit,
+                device_blocks: 0,
             };
             consumed += 1;
         }
@@ -519,6 +692,7 @@ async fn query_lane_worker<T: SyncIndexer>(
         completions,
         written: consumed,
         failure,
+        last_recorded_ns,
     }
 }
 
@@ -615,6 +789,8 @@ struct QueryIssuerContext<'a> {
 struct EventIssuerContext<'a, T: SyncIndexer> {
     indexer: &'a ThreadPoolIndexer<T>,
     lower_tier: Option<&'a LowerTierIndexers>,
+    /// A hybrid run's router, which takes the run's checkpoint events.
+    router: Option<&'a Indexer>,
     deadline_ready: &'a [AtomicBool],
     peer_failed: &'a AtomicBool,
     clock: &'a BenchmarkClock,
@@ -786,12 +962,18 @@ fn issue_events<T: SyncIndexer>(
 }
 
 /// Device events take the observed path; host events go to the lower tier as the router sends
-/// them (`Indexer::try_apply_event`), which routes a cache owner's events by its digest.
+/// them (`Indexer::try_apply_event`), which routes a cache owner's events by its digest. A
+/// hybrid run's checkpoint event goes through the router's `Indexer::try_apply_event`, the call
+/// its event subscriber makes.
 fn enqueue_event<T: SyncIndexer>(
     context: &EventIssuerContext<'_, T>,
     event: RouterEvent,
     id: u32,
 ) -> Result<(usize, u64, OperationKind), ()> {
+    if event.kv_cache_group.is_some() {
+        admit_checkpoint_event(context.router.ok_or(())?, event)?;
+        return Ok((0, context.clock.now_ns(), OperationKind::LowerTierEvent));
+    }
     if !event.storage_tier.is_gpu() {
         let lower_tier = context.lower_tier.ok_or(())?;
         lower_tier
@@ -811,6 +993,21 @@ fn enqueue_event<T: SyncIndexer>(
             )
         })
         .map_err(|_| ())
+}
+
+/// Send one checkpoint event through the router's ingest call. The call queues a tagged store
+/// or removal for the checkpoint table. It waits for nothing when the table lists the event's
+/// owner, which [`PreparedOpenLoopTrial::declare_hybrid_fleet`] has seen to, so it completes
+/// on its first poll and the issuer thread needs no executor.
+fn admit_checkpoint_event(router: &Indexer, event: RouterEvent) -> Result<(), ()> {
+    let mut admitted = std::pin::pin!(router.try_apply_event(event));
+    let mut polled = std::task::Context::from_waker(std::task::Waker::noop());
+    match admitted.as_mut().poll(&mut polled) {
+        std::task::Poll::Ready(admitted) => admitted.map_err(|_| ()),
+        // A clear waits, and so does the store of an owner the table does not list. The
+        // corpus has no tagged clear, and the fleet is declared before the run.
+        std::task::Poll::Pending => Err(()),
+    }
 }
 
 fn wait_for_deadline_queries(
@@ -896,6 +1093,34 @@ pub struct LowerTierResult {
     pub bytes_per_membership: Option<f64>,
 }
 
+/// What the lookups returned in a `--router-lookup` run. Runs are comparable only if they
+/// credit the same work.
+#[derive(Debug, Serialize)]
+pub struct RouterLookupResult {
+    /// Lookups that credited at least one worker with device blocks.
+    pub device_hit_queries: usize,
+    /// Device blocks credited, summed over workers and lookups.
+    pub device_blocks: u64,
+    /// A hybrid run's checkpoint stream: its events and blocks, one event per checkpoint
+    /// change, and the checkpoints live on device at its end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<HostTierTotals>,
+    /// Every request was recorded as a routing decision on a predict-on-route side indexer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub records_decisions: bool,
+    /// Slots in the checkpoint table's Device filter at the end of a hybrid run. The table
+    /// starts at 262,144 slots and is rebuilt larger as Device checkpoints crowd it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_filter_slots: Option<usize>,
+}
+
+/// What a routed run was, read from its router before the router is dropped.
+struct RoutedRun {
+    hybrid: bool,
+    records_decisions: bool,
+    device_filter_slots: Option<usize>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct OpenLoopResult {
     pub schema_version: u32,
@@ -951,6 +1176,8 @@ pub struct OpenLoopResult {
     pub backend_timing_report: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lower_tier: Option<LowerTierResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_lookup: Option<RouterLookupResult>,
     pub provenance: Option<RunProvenance>,
 }
 
@@ -1032,15 +1259,31 @@ fn deadline_readiness(query_counts: Vec<u32>) -> Box<[AtomicBool]> {
         .into_boxed_slice()
 }
 
+/// Every lookup goes through `router` when there is one. It must wrap `indexer`, and
+/// `lower_tier`'s indexers if the run has a lower tier.
 pub async fn run_open_loop<T: SyncIndexer>(
     backend_name: &str,
     indexer: Arc<ThreadPoolIndexer<T>>,
     lower_tier: Option<LowerTierRun<T>>,
+    router: Option<RouterRun>,
     trial: PreparedOpenLoopTrial,
     config: OpenLoopConfig,
 ) -> anyhow::Result<OpenLoopResult> {
     if trial.totals.host_events() > 0 && lower_tier.is_none() {
         anyhow::bail!("the corpus has host-tier events but the run has no lower tier");
+    }
+    let router = router.map(Arc::new);
+    let hybrid = router.as_deref().filter(|router| router.hybrid);
+    if trial.totals.checkpoints.stored_events > 0 && hybrid.is_none() {
+        anyhow::bail!("the corpus has checkpoint events but the run has no hybrid router");
+    }
+    if let Some(router) = hybrid {
+        // The router waits for a clear's checkpoint part before it clears its attention index.
+        // The attention events here take the observed path, which has no such step.
+        if trial.totals.cleared_events > 0 {
+            anyhow::bail!("a hybrid run does not model a clear, and the corpus has one");
+        }
+        trial.declare_hybrid_fleet(router).await?;
     }
     if let Some(lower) = &lower_tier
         && trial.totals.kvcr.stored_events > 0
@@ -1067,12 +1310,16 @@ pub async fn run_open_loop<T: SyncIndexer>(
     {
         let start = spec.start as usize;
         let end = start + spec.len as usize;
-        black_box(lookup(
-            &indexer,
-            lower_tier.as_deref(),
-            &trial.query_corpus.hashes[start..end],
-            epoch,
-        ));
+        let hashes = &trial.query_corpus.hashes[start..end];
+        match &router {
+            Some(router) => drop(black_box(router.lookup(hashes, spec.reusable).await)),
+            None => drop(black_box(lookup(
+                &indexer,
+                lower_tier.as_deref(),
+                hashes,
+                epoch,
+            ))),
+        }
     }
 
     let lanes = trial
@@ -1088,6 +1335,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
         query_tasks.push(tokio::spawn(query_lane_worker(
             Arc::clone(&indexer),
             lower_tier.clone(),
+            router.clone(),
             Arc::clone(lane),
             Arc::clone(&trial.query_corpus),
             epoch,
@@ -1115,6 +1363,10 @@ pub async fn run_open_loop<T: SyncIndexer>(
         .await?;
     let peer_failed = AtomicBool::new(false);
     let lower_indexers = lower_tier.as_deref().map(|lower| &lower.indexers);
+    let hybrid_router = router
+        .as_deref()
+        .filter(|router| router.hybrid)
+        .map(|router| &router.indexer);
     let start_signal = AtomicU64::new(0);
     let ready_barrier = Barrier::new(issuer_count + 2);
     let start_barrier = Barrier::new(issuer_count + 2);
@@ -1182,6 +1434,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
                     EventIssuerContext {
                         indexer: issuer_indexer,
                         lower_tier: lower_indexers,
+                        router: hybrid_router,
                         deadline_ready: issuer_deadline_ready,
                         peer_failed: issuer_peer_failed,
                         clock: issuer_clock,
@@ -1231,23 +1484,42 @@ pub async fn run_open_loop<T: SyncIndexer>(
         tier.flush_and_wait().await?;
         Ok::<_, anyhow::Error>(Some(clock.now_ns()))
     };
-    let (sealed, query_results, lower_done_ns) =
-        tokio::join!(seal_future, query_future, lower_flush);
+    // Nor have checkpoint events: their lanes have drained once a flush returns.
+    let checkpoint_flush = async {
+        let Some(table) = router.as_deref().and_then(RouterRun::checkpoint_table) else {
+            return Ok(None);
+        };
+        table.flush_checkpoints().await?;
+        Ok::<_, anyhow::Error>(Some(clock.now_ns()))
+    };
+    let (sealed, query_results, lower_done_ns, checkpoints_done_ns) =
+        tokio::join!(seal_future, query_future, lower_flush, checkpoint_flush);
     let sealed = sealed?;
     let query_results = query_results?;
     let lower_done_ns = lower_done_ns?;
+    let checkpoints_done_ns = checkpoints_done_ns?;
     let snapshot = sealed.harvest().await?;
     KvIndexerInterface::flush(indexer.as_ref()).await;
-    // Timing ends at the last completed operation, or when the lower tier drained. Closing
-    // lanes, sealing and harvesting completion buffers, and aggregating issue records are
-    // bookkeeping. A run with no completions (a failed issuer) ends at producer stop.
+    // Timing ends at the last completed operation, or when the lower tier or the checkpoint
+    // lanes drained. Closing lanes, sealing and harvesting completion buffers, and aggregating
+    // issue records are bookkeeping. A run with no completions (a failed issuer) ends at
+    // producer stop.
     let end_ns = last_completion_ns(&query_results, &snapshot)
         .max(lower_done_ns)
+        .max(checkpoints_done_ns)
         .unwrap_or(producer_stop_ns);
     let issuer_analysis =
         aggregate_issuer_outputs(issuer_outputs, operation_count, producer_stop_ns);
     let backend_timing_report = KvIndexerInterface::timing_report(indexer.as_ref());
-    // The lower tier's footprint, measured with CRTC already dropped.
+    // The lower tier's footprint, measured with CRTC already dropped. The router shares both.
+    let routed = router.as_deref().map(|router| RoutedRun {
+        hybrid: router.hybrid,
+        records_decisions: router.records_decisions,
+        device_filter_slots: router
+            .checkpoint_table()
+            .map(|table| table.group_residency().device_filter_slots()),
+    });
+    drop(router);
     drop(indexer);
     let lower_tier = match lower_tier.map(Arc::into_inner) {
         Some(Some(lower)) => {
@@ -1275,6 +1547,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
         snapshot,
         backend_timing_report,
         lower_tier,
+        routed,
     ))
 }
 
@@ -1282,10 +1555,15 @@ fn last_completion_ns(
     query_results: &[QueryLaneResult],
     snapshot: &dynamo_kv_indexer::host::ThreadPoolObservationSnapshot,
 ) -> Option<u64> {
+    // A lane's last decision is recorded after its last lookup completed.
     let last_query = query_results
         .iter()
-        .flat_map(|lane| &lane.completions[..lane.written])
-        .map(|completion| completion.finished_ns)
+        .flat_map(|lane| {
+            let lookups = lane.completions[..lane.written]
+                .iter()
+                .map(|completion| completion.finished_ns);
+            lookups.chain(lane.last_recorded_ns)
+        })
         .max();
     let last_event = snapshot
         .buffers
@@ -1312,6 +1590,7 @@ fn analyze_result(
     snapshot: dynamo_kv_indexer::host::ThreadPoolObservationSnapshot,
     backend_timing_report: String,
     lower_tier: Option<(Footprint, u64)>,
+    routed: Option<RoutedRun>,
 ) -> OpenLoopResult {
     let IssuerAnalysisInput {
         records,
@@ -1511,6 +1790,17 @@ fn analyze_result(
         }
     });
 
+    let router_lookup = routed.map(|run| {
+        let completions = query_completions.iter().flatten();
+        RouterLookupResult {
+            device_hit_queries: completions.clone().filter(|c| c.device_blocks > 0).count(),
+            device_blocks: completions.map(|c| c.device_blocks).sum(),
+            checkpoints: run.hybrid.then_some(totals.checkpoints),
+            records_decisions: run.records_decisions,
+            device_filter_slots: run.device_filter_slots,
+        }
+    });
+
     let maximum_query_queue_depth = maximum_depth(&mut accepted_query_edges);
     let maximum_outstanding = maximum_depth(&mut accepted_update_edges);
     let queued_queries_at_stop = records
@@ -1601,6 +1891,7 @@ fn analyze_result(
         failure_reasons,
         backend_timing_report,
         lower_tier,
+        router_lookup,
         provenance: None,
     }
 }
