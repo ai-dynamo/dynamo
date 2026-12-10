@@ -70,12 +70,17 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 	startGroveWorkerHashSuffixTestController(t, env)
 	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 	key := types.NamespacedName{Name: dgd.Name, Namespace: dgd.Namespace}
-	require.NoError(t, env.Client().Get(ctx, key, current))
-	if current.Annotations == nil {
-		current.Annotations = make(map[string]string)
-	}
-	current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
-	require.NoError(t, env.Client().Update(ctx, current))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current = &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, key, current); err != nil {
+			return err
+		}
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
+		return env.Client().Update(ctx, current)
+	}))
 	waitForGroveWorkerHashSuffixes(t, ctx, env, dgd, "")
 
 	t.Log("Read the baseline DGD and wait for its worker hash commit")

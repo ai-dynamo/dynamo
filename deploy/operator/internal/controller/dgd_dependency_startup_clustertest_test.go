@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,12 +197,13 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			t.Log("Wait for both main containers to run and record their identities and start times")
 			podSelector := client.MatchingLabels{commonconsts.KubeLabelDynamoGraphDeploymentName: dgd.Name}
 			podIDs := make(map[string]types.UID)
-			var earliestStart, laterStart time.Time
+			var earliestStart time.Time
 			var frontendPod string
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				pods := &corev1.PodList{}
 				require.NoError(c, env.Client().List(ctx, pods, client.InNamespace(env.Namespace()), podSelector))
 				require.Len(c, pods.Items, 2)
+				earliestStart = time.Time{}
 				for _, pod := range pods.Items {
 					require.Len(c, pod.Status.ContainerStatuses, 1)
 					status := pod.Status.ContainerStatuses[0]
@@ -212,9 +214,6 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					if earliestStart.IsZero() || status.State.Running.StartedAt.Time.Before(earliestStart) {
 						earliestStart = status.State.Running.StartedAt.Time
 					}
-					if status.State.Running.StartedAt.Time.After(laterStart) {
-						laterStart = status.State.Running.StartedAt.Time
-					}
 					if pod.Labels[commonconsts.KubeLabelDynamoComponentType] == string(nvidiacomv1beta1.ComponentTypeFrontend) {
 						frontendPod = pod.Name
 					}
@@ -222,12 +221,12 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			}, 2*time.Minute, time.Second)
 			require.NotEmpty(t, frontendPod)
 
-			t.Log("Check that container startup skew leaves time for dependency recovery")
-			if skew := laterStart.Sub(earliestStart); skew >= 15*time.Second {
-				t.Fatalf("container start skew %s reaches the 15s test fixture limit", skew)
-			}
-
-			t.Log("Keep the dependency unavailable for 60 seconds while both original pods stay unready without restarting")
+			t.Log("Keep the dependency unavailable for 60 seconds from the first container start and observe a frontend retry")
+			const endpointReadyTimeout = 30 * time.Second
+			// Bound the default runtime connection timeout conservatively from the first container start.
+			startupDeadline := earliestStart.Add(2 * time.Minute)
+			restoreBy := startupDeadline.Add(-endpointReadyTimeout)
+			outageUntil := earliestStart.Add(time.Minute)
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -249,8 +248,14 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 						}
 					}
 				}
-				if time.Since(laterStart) >= 60*time.Second {
-					break
+				require.True(t, time.Now().Before(restoreBy), "no time left to restore %s within the startup budget", dependency.name)
+				if !time.Now().Before(outageUntil) {
+					logs, err := kubeClient.CoreV1().Pods(env.Namespace()).GetLogs(frontendPod, &corev1.PodLogOptions{
+						Container: commonconsts.MainContainerName,
+					}).Timeout(2 * time.Second).DoRaw(ctx)
+					if err == nil && strings.Contains(string(logs), dependency.retryLog) {
+						break
+					}
 				}
 				select {
 				case <-ctx.Done():
@@ -276,7 +281,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					}
 				}
 				return false
-			}, 30*time.Second, time.Second)
+			}, min(endpointReadyTimeout, time.Until(startupDeadline)), time.Second)
 
 			t.Log("Wait for both original pods to become ready with no restarts")
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
