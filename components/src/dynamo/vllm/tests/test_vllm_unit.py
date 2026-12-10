@@ -1247,42 +1247,62 @@ class TestIsRoutable:
 
 
 class TestGetHostIp:
-    @pytest.mark.parametrize(
-        ("hostname_ip", "udp_ipv4", "udp_ipv6", "expected"),
-        [
-            ("10.0.0.5", None, None, "10.0.0.5"),
-            ("127.0.0.1", "10.0.0.5", None, "10.0.0.5"),
-            ("169.254.1.1", "10.0.0.5", None, "10.0.0.5"),
-            (None, None, "fd00::1", "fd00::1"),
-            (None, None, None, None),
-        ],
-        ids=[
-            "hostname_resolution_success",
-            "loopback_falls_through_to_udp",
-            "link_local_falls_through_to_udp",
-            "ipv6_fallback",
-            "all_fail_raises",
-        ],
-    )
-    def test_get_host_ip(self, hostname_ip, udp_ipv4, udp_ipv6, expected):
-        def _udp_side_effect(family, target):
-            if family == socket.AF_INET:
-                return udp_ipv4
-            if family == socket.AF_INET6:
-                return udp_ipv6
-            return None
+    def test_hostname_resolution_success(self):
+        """getaddrinfo returns routable IPv4 → returns it."""
+        with patch(
+            "dynamo.vllm.args._try_hostname_resolution", return_value="10.0.0.5"
+        ):
+            result = get_host_ip()
+        assert result == "10.0.0.5"
 
+    def test_hostname_loopback_falls_through_to_udp(self):
+        """getaddrinfo returns 127.0.0.1, UDP returns 10.0.0.5 → returns 10.0.0.5."""
         with (
             patch(
-                "dynamo.vllm.args._try_hostname_resolution", return_value=hostname_ip
+                "dynamo.vllm.args._try_hostname_resolution", return_value="127.0.0.1"
             ),
-            patch("dynamo.vllm.args._try_udp_connect", side_effect=_udp_side_effect),
+            patch("dynamo.vllm.args._try_udp_connect") as mock_udp,
         ):
-            if expected is None:
-                with pytest.raises(RuntimeError, match="VLLM_NIXL_SIDE_CHANNEL_HOST"):
-                    get_host_ip()
-            else:
-                assert get_host_ip() == expected
+            mock_udp.side_effect = lambda family, target: (
+                "10.0.0.5" if family == socket.AF_INET else None
+            )
+            result = get_host_ip()
+        assert result == "10.0.0.5"
+
+    def test_hostname_link_local_falls_through_to_udp(self):
+        """getaddrinfo returns 169.254.1.1, UDP returns 10.0.0.5 → returns 10.0.0.5."""
+        with (
+            patch(
+                "dynamo.vllm.args._try_hostname_resolution", return_value="169.254.1.1"
+            ),
+            patch("dynamo.vllm.args._try_udp_connect") as mock_udp,
+        ):
+            mock_udp.side_effect = lambda family, target: (
+                "10.0.0.5" if family == socket.AF_INET else None
+            )
+            result = get_host_ip()
+        assert result == "10.0.0.5"
+
+    def test_ipv6_fallback(self):
+        """IPv4 strategies fail, IPv6 UDP returns fd00::1 → returns fd00::1."""
+        with (
+            patch("dynamo.vllm.args._try_hostname_resolution", return_value=None),
+            patch("dynamo.vllm.args._try_udp_connect") as mock_udp,
+        ):
+            mock_udp.side_effect = lambda family, target: (
+                "fd00::1" if family == socket.AF_INET6 else None
+            )
+            result = get_host_ip()
+        assert result == "fd00::1"
+
+    def test_all_fail_raises_runtime_error(self):
+        """All strategies fail → RuntimeError with VLLM_NIXL_SIDE_CHANNEL_HOST in message."""
+        with (
+            patch("dynamo.vllm.args._try_hostname_resolution", return_value=None),
+            patch("dynamo.vllm.args._try_udp_connect", return_value=None),
+        ):
+            with pytest.raises(RuntimeError, match="VLLM_NIXL_SIDE_CHANNEL_HOST"):
+                get_host_ip()
 
 
 # --- ensure_side_channel_host tests ---
@@ -2400,21 +2420,19 @@ def _make_engine_config_with_runner(runner="auto", **overrides):
 
 
 class TestPoolingWorkerPrefixCachingDefault:
-    """Pooling-family and transcription workers must not default prefix caching
-    on: pooling engines never decode, and force-enabling it crashes
-    hybrid-attention models (e.g. ModernBERT: "HybridKVCacheCoordinator
-    requires at least two attention groups") that bare `vllm serve` runs fine.
+    """Pooling-family workers must not default prefix caching on: pooling
+    engines never decode, and force-enabling it crashes hybrid-attention
+    models (e.g. ModernBERT: "HybridKVCacheCoordinator requires at least two
+    attention groups") that bare `vllm serve` runs fine.
     """
 
     @pytest.mark.parametrize(
-        "role",
-        ["embedding_worker", "classify_worker", "transcription_worker"],
+        "role", ["embedding_worker", "classify_worker", "transcription_worker"]
     )
     def test_pooling_family_defaults_to_disabled(self, role):
         dynamo_cfg = _make_dynamo_config(**{role: True})
-        runner = "auto" if role == "transcription_worker" else "pooling"
         engine_cfg = _make_engine_config_with_runner(
-            runner=runner, enable_prefix_caching=None
+            runner="pooling", enable_prefix_caching=None
         )
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
@@ -2422,14 +2440,12 @@ class TestPoolingWorkerPrefixCachingDefault:
         assert engine_cfg.enable_prefix_caching is False
 
     @pytest.mark.parametrize(
-        "role",
-        ["embedding_worker", "classify_worker", "transcription_worker"],
+        "role", ["embedding_worker", "classify_worker", "transcription_worker"]
     )
     def test_explicit_enable_is_preserved(self, role):
         dynamo_cfg = _make_dynamo_config(**{role: True})
-        runner = "auto" if role == "transcription_worker" else "pooling"
         engine_cfg = _make_engine_config_with_runner(
-            runner=runner, enable_prefix_caching=True
+            runner="pooling", enable_prefix_caching=True
         )
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)

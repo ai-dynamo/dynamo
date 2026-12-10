@@ -738,33 +738,13 @@ def test_variance_spans_both_queues():
     assert q.var_prefill_length == pytest.approx(10000.0)
 
 
-@pytest.mark.parametrize(
-    ("pc_kwargs", "expected"),
-    [
-        # External DP + dense model: vLLM resets data_parallel_rank to 0 in every
-        # child but keeps data_parallel_index as the true global rank.
-        ({"data_parallel_index": 1, "data_parallel_rank": 0}, 1),
-        ({"data_parallel_rank": 2}, 2),
-        ({"data_parallel_index": None, "data_parallel_rank": None}, 0),
-        ({}, 0),
-        # Multi-node (--data-parallel-start-rank 8): global index preserved.
-        ({"data_parallel_index": 8, "data_parallel_rank": 0}, 8),
-        ({"data_parallel_index": 9, "data_parallel_rank": 0}, 9),
-        ({"data_parallel_index": 15, "data_parallel_rank": 0}, 15),
-    ],
-    ids=[
-        "prefers_data_parallel_index",
-        "falls_back_to_rank",
-        "handles_none_rank",
-        "default_zero",
-        "multi_node_rank_8",
-        "multi_node_rank_9",
-        "multi_node_rank_15",
-    ],
-)
-def test_resolve_dp_rank(pc_kwargs, expected):
-    pc = SimpleNamespace(**pc_kwargs)
-    assert InstrumentedScheduler._resolve_dp_rank(pc) == expected
+def test_dp_rank_prefers_data_parallel_index():
+    """External DP + dense model: vLLM resets ``data_parallel_rank`` to 0 in
+    every child but keeps ``data_parallel_index`` as the true global rank.
+    The resolver must prefer the index so each DP child gets its own port.
+    """
+    pc = SimpleNamespace(data_parallel_index=1, data_parallel_rank=0)
+    assert InstrumentedScheduler._resolve_dp_rank(pc) == 1
 
 
 def test_external_dp_schedulers_publish_on_distinct_global_rank_ports(monkeypatch):
@@ -2172,6 +2152,35 @@ def test_benchmark_output_summary_must_match_point_before_go():
     assert error is not None, "the admission step must run one token short"
 
 
+def test_dp_rank_falls_back_to_rank_when_index_absent():
+    pc = SimpleNamespace(data_parallel_rank=2)
+    assert InstrumentedScheduler._resolve_dp_rank(pc) == 2
+
+
+def test_dp_rank_handles_none_rank():
+    pc = SimpleNamespace(data_parallel_index=None, data_parallel_rank=None)
+    assert InstrumentedScheduler._resolve_dp_rank(pc) == 0
+
+
+def test_dp_rank_default_zero():
+    pc = SimpleNamespace()
+    assert InstrumentedScheduler._resolve_dp_rank(pc) == 0
+
+
+def test_dp_rank_multi_node_start_offset():
+    """Multi-node: node 2 runs DP ranks 8..15 with ``--data-parallel-start-rank 8``.
+    vLLM spawns each child engine with ``dp_rank = start_rank + local_index``
+    (``vllm/v1/engine/utils.py``: ``global_index = start_index + index``) and
+    sets ``parallel_config.data_parallel_index = dp_rank`` (``vllm/v1/engine/
+    core.py``). The resolver must return the global rank so each child's ZMQ
+    port offset matches the parent-side FPM relay subscription, which iterates
+    the same global range.
+    """
+    for global_rank in (8, 9, 15):
+        pc = SimpleNamespace(data_parallel_index=global_rank, data_parallel_rank=0)
+        assert InstrumentedScheduler._resolve_dp_rank(pc) == global_rank
+
+
 def test_decode_variance_spans_both_queues():
     """Decode variance mixes local-preempted (``self.waiting``) and
     remote-KV-waiting (``self.kv_holding_waiting``) into one accumulator.
@@ -3071,128 +3080,79 @@ def _prefill_grid_stub(
     return stub
 
 
-@pytest.mark.parametrize(
-    (
-        "kind",
-        "capture_sizes",
-        "upper_limit",
-        "expected_points",
-        "max_samples",
-        "expected_limited",
-    ),
-    [
-        (
-            "cudagraph",
-            [1, 2, 4, 8],
-            32,
-            [1, 2, 3, 4, 5, 8, 9, 16, 32],
-            None,
-            None,
-        ),
-        (
-            "uniform",
-            list(range(10)),
-            None,
-            None,
-            4,
-            [0, 3, 6, 9],
-        ),
-        (
-            "uniform",
-            list(range(10)),
-            None,
-            None,
-            10,
-            list(range(10)),
-        ),
-        (
-            "uniform_invalid",
-            list(range(10)),
-            None,
-            None,
-            1,
-            None,
-        ),
-        (
-            "cudagraph",
-            list(range(1, 41)),
-            80,
-            [*range(1, 42), 80],
-            4,
-            [1, 40, 41, 80],
-        ),
-        (
-            "cudagraph",
-            list(range(1, 9)),
-            10,
-            list(range(1, 11)),
-            5,
-            [1, 5, 8, 9, 10],
-        ),
-        (
-            "cudagraph",
-            [8],
-            64,
-            [8, 9, 16, 32, 64],
-            3,
-            [8, 16, 64],
-        ),
-        (
-            "cudagraph",
-            [256],
-            1000,
-            [256, 257, 512, 1000],
-            None,
-            None,
-        ),
-        (
-            "cudagraph",
-            [8, 64],
-            32,
-            [8, 9, 32],
-            None,
-            None,
-        ),
-    ],
-    ids=[
-        "boundaries_and_geometric_tail",
-        "uniform_limit_retains_endpoints",
-        "uniform_limit_noop_at_length",
-        "uniform_limit_rejects_below_two",
-        "eager_tail_below_twenty_percent",
-        "eager_tail_at_twenty_percent",
-        "eager_tail_above_twenty_percent",
-        "non_power_of_two_limit",
-        "no_eager_tail_below_larger_capture",
-    ],
-)
-def test_cudagraph_and_uniform_axis_sampling(
-    kind, capture_sizes, upper_limit, expected_points, max_samples, expected_limited
-):
-    if kind == "uniform":
-        assert (
-            instrumented_scheduler_module._uniformly_limit_axis(
-                capture_sizes, max_samples
-            )
-            == expected_limited
-        )
-    elif kind == "uniform_invalid":
-        with pytest.raises(ValueError, match="at least 2"):
-            instrumented_scheduler_module._uniformly_limit_axis(
-                capture_sizes, max_samples
-            )
-    else:
-        candidates = instrumented_scheduler_module._cudagraph_axis_points(
-            capture_sizes, upper_limit
-        )
-        assert candidates == expected_points
-        if max_samples is not None:
-            assert (
-                instrumented_scheduler_module._limit_cudagraph_axis(
-                    candidates, capture_sizes, max_samples
-                )
-                == expected_limited
-            )
+def test_cudagraph_axis_keeps_all_boundaries_and_geometric_tail():
+    assert instrumented_scheduler_module._cudagraph_axis_points([1, 2, 4, 8], 32) == [
+        1,
+        2,
+        3,
+        4,
+        5,
+        8,
+        9,
+        16,
+        32,
+    ]
+
+
+def test_uniform_axis_limit_retains_endpoints_and_evenly_removes_middle():
+    values = list(range(10))
+
+    assert instrumented_scheduler_module._uniformly_limit_axis(values, 4) == [
+        0,
+        3,
+        6,
+        9,
+    ]
+    assert instrumented_scheduler_module._uniformly_limit_axis(values, 10) == values
+    with pytest.raises(ValueError, match="at least 2"):
+        instrumented_scheduler_module._uniformly_limit_axis(values, 1)
+
+
+def test_cudagraph_axis_limit_preserves_eager_tail_below_twenty_percent():
+    capture_sizes = list(range(1, 41))
+    candidates = instrumented_scheduler_module._cudagraph_axis_points(capture_sizes, 80)
+
+    assert candidates == [*range(1, 42), 80]
+    assert instrumented_scheduler_module._limit_cudagraph_axis(
+        candidates, capture_sizes, 4
+    ) == [1, 40, 41, 80]
+
+
+def test_cudagraph_axis_limit_preserves_eager_tail_at_twenty_percent():
+    capture_sizes = list(range(1, 9))
+    candidates = instrumented_scheduler_module._cudagraph_axis_points(capture_sizes, 10)
+
+    assert candidates == list(range(1, 11))
+    assert instrumented_scheduler_module._limit_cudagraph_axis(
+        candidates, capture_sizes, 5
+    ) == [1, 5, 8, 9, 10]
+
+
+def test_cudagraph_axis_limit_uniformly_samples_tail_above_twenty_percent():
+    capture_sizes = [8]
+    candidates = instrumented_scheduler_module._cudagraph_axis_points(capture_sizes, 64)
+
+    assert candidates == [8, 9, 16, 32, 64]
+    assert instrumented_scheduler_module._limit_cudagraph_axis(
+        candidates, capture_sizes, 3
+    ) == [8, 16, 64]
+
+
+def test_cudagraph_axis_appends_exact_non_power_of_two_limit():
+    assert instrumented_scheduler_module._cudagraph_axis_points([256], 1000) == [
+        256,
+        257,
+        512,
+        1000,
+    ]
+
+
+def test_cudagraph_axis_does_not_add_eager_tail_below_larger_capture():
+    assert instrumented_scheduler_module._cudagraph_axis_points([8, 64], 32) == [
+        8,
+        9,
+        32,
+    ]
 
 
 def test_iteration_totals_are_distributed_evenly_and_exactly():
@@ -9728,63 +9688,107 @@ def _capture_scheduler_warnings(monkeypatch) -> list:
     return warnings
 
 
-@pytest.mark.parametrize(
-    ("file_content", "base_port", "dp_size", "expected_substrings"),
-    [
-        (
-            "32768\t60999\n",
-            32760,
-            16,
-            ("32768", "60999", "DYN_FORWARDPASS_METRIC_PORT"),
-        ),
-        (
-            "32768 60999\n",
-            instrumented_scheduler_module.DEFAULT_FPM_PORT,
-            16,
-            None,
-        ),
-        (None, 40000, 16, None),
-        # Corrupt/unparseable proc content must not raise and must stay silent.
-        ("not-a-port\tnumber\n", 40000, 16, None),
-        # At dp_size <= 1 no _BenchmarkSynchronizer is constructed, so the checked
-        # block is [base_port, base_port] — 32767 stays silent at dp_size=1.
-        ("32768\t60999\n", 32767, 1, None),
-        ("32768\t60999\n", 32767, 16, ("32767-32783",)),
-        # Malformed dp_size must be caught inside block-arithmetic try, not raised.
-        ("32768\t60999\n", 20380, "not-an-int", None),
-    ],
-    ids=[
-        "overlaps_warns_once",
-        "below_range_silent",
-        "absent_proc_file_silent",
-        "garbage_proc_content_silent",
-        "dp_size_1_boundary_silent",
-        "dp_size_16_scales_block_width",
-        "non_int_dp_size_silent",
-    ],
-)
-def test_fpm_port_ephemeral_warning(
-    tmp_path, monkeypatch, file_content, base_port, dp_size, expected_substrings
-):
-    if file_content is None:
-        range_path = tmp_path / "absent"
-    else:
-        range_path = tmp_path / "ip_local_port_range"
-        range_path.write_text(file_content)
+def test_fpm_port_warning_fires_once_when_the_block_overlaps(tmp_path, monkeypatch):
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
     warnings = _capture_scheduler_warnings(monkeypatch)
 
     message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
-        base_port, dp_size, path=str(range_path)
+        32760, 16, path=str(range_file)
     )
 
-    if expected_substrings is None:
-        assert message is None
-        assert warnings == []
-    else:
-        assert message is not None
-        for substr in expected_substrings:
-            assert substr in message
-        assert warnings == [message]
+    assert message is not None
+    assert "32768" in message and "60999" in message
+    assert "DYN_FORWARDPASS_METRIC_PORT" in message
+    assert warnings == [message]
+
+
+def test_fpm_port_warning_silent_below_the_range(tmp_path, monkeypatch):
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768 60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        instrumented_scheduler_module.DEFAULT_FPM_PORT, 16, path=str(range_file)
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_fpm_port_warning_silent_without_the_proc_file(tmp_path, monkeypatch):
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        40000, 16, path=str(tmp_path / "absent")
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_fpm_port_warning_silent_on_garbage_proc_content(tmp_path, monkeypatch):
+    """A readable but unparseable file (corrupt mount, wrong file) must not
+    raise and must not warn -- same "cannot check" treatment as a missing
+    file."""
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("not-a-port\tnumber\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        40000, 16, path=str(range_file)
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_fpm_port_warning_scales_block_width_with_dp_size(tmp_path, monkeypatch):
+    """At dp_size <= 1 no _BenchmarkSynchronizer is ever constructed (see
+    _bench_init's ``if self._bench_dp_size > 1:`` gate), so the checked
+    block at dp_size=1 is just the lone publisher port [base_port,
+    base_port] -- not [base_port, base_port + 1]. A base_port one below the
+    ephemeral range's start must not warn at dp_size=1 (an off-by-one here
+    would warn at exactly this boundary), but the same base_port does warn
+    once dp_size is large enough for the real synchronizer port to reach
+    the range."""
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    silent = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        32767, 1, path=str(range_file)
+    )
+
+    assert silent is None
+    assert warnings == []
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        32767, 16, path=str(range_file)
+    )
+
+    assert message is not None
+    assert "32767-32783" in message
+    assert warnings == [message]
+
+
+def test_fpm_port_warning_survives_a_non_int_dp_size(tmp_path, monkeypatch):
+    """A malformed dp_size must not propagate past this function. Uses a
+    real, parseable range file so the failure is reached inside the
+    dp_size/block-arithmetic try (not short-circuited earlier by
+    _ephemeral_port_range returning None for a missing/garbage file) --
+    caught, debug-logged, and treated as "cannot evaluate": silent, not a
+    raise."""
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        20380, "not-an-int", path=str(range_file)
+    )
+
+    assert message is None
+    assert warnings == []
 
 
 def test_ephemeral_port_range_reads_the_kernel_pair(tmp_path):

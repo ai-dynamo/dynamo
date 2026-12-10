@@ -2508,45 +2508,55 @@ class TestClassifyEmbeddingInput:
     async / vLLM engine needed.
     """
 
-    @pytest.mark.parametrize(
-        ("raw_input", "expected", "error_match"),
-        [
-            ("hello", ["hello"], None),
-            (["a", "b", "c"], ["a", "b", "c"], None),
-            # Previously coerced to ["1", "2", "3"]; must stay one tokenized prompt.
-            ([1, 2, 3], [[1, 2, 3]], None),
-            ([[1, 2], [3, 4, 5]], [[1, 2], [3, 4, 5]], None),
-            (["hello", 42], None, "mixes str and non-str"),
-            ([1, "two"], None, "mixes int and non-int"),
-            ([[1, 2], "three"], None, "must be a list of"),
-            ([[1, 2], [3.5, 4]], None, "must be a list of"),
-            # `bool` is a subclass of `int`; token ids must be real ints.
-            ([True, False], None, None),
-            ([], None, "must be non-empty"),
-            ({"text": "hi"}, None, "Invalid 'input' type"),
-            ([3.14, 2.71], None, "Unsupported 'input' element"),
-        ],
-        ids=[
-            "single_string",
-            "list_of_strings",
-            "list_of_ints",
-            "list_of_list_of_ints",
-            "mixed_str_and_int",
-            "mixed_int_and_str",
-            "mixed_list_of_lists_with_str",
-            "inner_list_with_non_int",
-            "bool_not_int",
-            "empty_list",
-            "unsupported_top_level_type",
-            "unsupported_element_type",
-        ],
-    )
-    def test_classify_embedding_input(self, raw_input, expected, error_match):
-        if expected is not None:
-            assert mod._classify_embedding_input(raw_input) == expected
-        else:
-            with pytest.raises(mod.InvalidArgument, match=error_match):
-                mod._classify_embedding_input(raw_input)
+    def test_single_string(self):
+        assert mod._classify_embedding_input("hello") == ["hello"]
+
+    def test_list_of_strings(self):
+        result = mod._classify_embedding_input(["a", "b", "c"])
+        assert result == ["a", "b", "c"]
+
+    def test_list_of_ints_is_one_tokenized_prompt(self):
+        # The bug: previously this returned ["1", "2", "3"] (three text
+        # prompts). Correct behavior is one tokenized prompt.
+        result = mod._classify_embedding_input([1, 2, 3])
+        assert result == [[1, 2, 3]]
+
+    def test_list_of_list_of_ints_is_batch_of_tokenized_prompts(self):
+        result = mod._classify_embedding_input([[1, 2], [3, 4, 5]])
+        assert result == [[1, 2], [3, 4, 5]]
+
+    def test_mixed_str_and_int_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="mixes str and non-str"):
+            mod._classify_embedding_input(["hello", 42])
+
+    def test_mixed_int_and_str_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="mixes int and non-int"):
+            mod._classify_embedding_input([1, "two"])
+
+    def test_mixed_list_of_lists_with_str_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="must be a list of"):
+            mod._classify_embedding_input([[1, 2], "three"])
+
+    def test_inner_list_with_non_int_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="must be a list of"):
+            mod._classify_embedding_input([[1, 2], [3.5, 4]])
+
+    def test_bool_is_not_treated_as_int(self):
+        # `bool` is a subclass of `int`; token ids must be real ints.
+        with pytest.raises(mod.InvalidArgument):
+            mod._classify_embedding_input([True, False])
+
+    def test_empty_list_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="must be non-empty"):
+            mod._classify_embedding_input([])
+
+    def test_unsupported_top_level_type_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="Invalid 'input' type"):
+            mod._classify_embedding_input({"text": "hi"})
+
+    def test_unsupported_element_type_rejected(self):
+        with pytest.raises(mod.InvalidArgument, match="Unsupported 'input' element"):
+            mod._classify_embedding_input([3.14, 2.71])
 
 
 class TestEmbeddingWorkerHandlerCancellation:

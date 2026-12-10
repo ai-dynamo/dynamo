@@ -685,20 +685,6 @@ class TestMapFinishReason:  # FRONTEND.5 — finish_reason remap (frontend layer
             ("tool_calls", "tool_calls"),
             ({"error": "kv transfer failed"}, None),
         ],
-        ids=[
-            "none_passthrough",
-            "eos_to_stop",
-            "stop_to_stop",
-            "length",
-            "error",
-            "error_prefix",
-            "abort_exact",
-            "abort_prefix",
-            "cancelled",
-            "content_filter",
-            "unknown_passthrough",
-            "structured_error_returns_none",
-        ],
     )
     def test_map_finish_reason(self, reason, expected):
         assert _map_finish_reason(reason) == expected
@@ -3201,77 +3187,77 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
 class TestParseJsonArrayBuffer:  # FRONTEND.6 — incremental JSON-array buffer parsing
     """Test JSON array fallback parser for constrained decoding output."""
 
-    @pytest.mark.parametrize(
-        ("buffer", "expected"),
-        [
-            (
-                json.dumps([{"name": "get_weather", "parameters": {"city": "NYC"}}]),
-                [(0, "get_weather", {"city": "NYC"})],
-            ),
-            (
-                json.dumps(
-                    [
-                        {"name": "get_weather", "parameters": {"city": "NYC"}},
-                        {"name": "search", "parameters": {"q": "hello"}},
-                    ]
-                ),
-                [
-                    (0, "get_weather", {"city": "NYC"}),
-                    (1, "search", {"q": "hello"}),
-                ],
-            ),
-            (
-                json.dumps([{"name": "f", "arguments": {"x": 1}}]),
-                [(0, "f", {"x": 1})],
-            ),
-            (
-                json.dumps([{"name": "f", "parameters": "already_a_string"}]),
-                [(0, "f", "already_a_string")],
-            ),
-            ("not json", []),
-            ('{"name": "f"}', []),
-            ("", []),
-            (
-                json.dumps(["not_a_dict", {"name": "f", "parameters": {}}]),
-                [(1, "f", {})],
-            ),
-            (
-                '[{"name": "f", "parameters": {"x": 1}}]<|endoftext|>',
-                [(0, "f", {"x": 1})],
-            ),
-            (
-                'some preamble [{"name": "f", "parameters": {"x": 1}}]',
-                [(0, "f", {"x": 1})],
-            ),
-            (
-                'text [{"name": "g", "parameters": {"y": 2}}] <|end|>',
-                [(0, "g", {"y": 2})],
-            ),
-        ],
-        ids=[
-            "single_tool_call",
-            "multiple_tool_calls",
-            "arguments_key_accepted",
-            "string_parameters_preserved",
-            "invalid_json",
-            "non_array",
-            "empty_buffer",
-            "non_dict_items_skipped",
-            "trailing_special_token",
-            "leading_text_with_array",
-            "trailing_and_leading_noise",
-        ],
-    )
-    def test_parse_json_array_buffer(self, buffer, expected):
+    def test_single_tool_call(self):
+        buffer = json.dumps([{"name": "get_weather", "parameters": {"city": "NYC"}}])
         calls = _parse_json_array_buffer(buffer)
-        assert len(calls) == len(expected)
-        for call, (tool_index, name, params) in zip(calls, expected, strict=True):
-            assert call.tool_index == tool_index
-            assert call.name == name
-            if isinstance(params, str):
-                assert call.parameters == params
-            else:
-                assert json.loads(call.parameters) == params
+        assert len(calls) == 1
+        assert calls[0].name == "get_weather"
+        assert calls[0].tool_index == 0
+        assert json.loads(calls[0].parameters) == {"city": "NYC"}
+
+    def test_multiple_tool_calls(self):
+        buffer = json.dumps(
+            [
+                {"name": "get_weather", "parameters": {"city": "NYC"}},
+                {"name": "search", "parameters": {"q": "hello"}},
+            ]
+        )
+        calls = _parse_json_array_buffer(buffer)
+        assert len(calls) == 2
+        assert calls[0].name == "get_weather"
+        assert calls[0].tool_index == 0
+        assert calls[1].name == "search"
+        assert calls[1].tool_index == 1
+
+    def test_arguments_key_also_accepted(self):
+        """Some formats use 'arguments' instead of 'parameters'."""
+        buffer = json.dumps([{"name": "f", "arguments": {"x": 1}}])
+        calls = _parse_json_array_buffer(buffer)
+        assert len(calls) == 1
+        assert json.loads(calls[0].parameters) == {"x": 1}
+
+    def test_string_parameters_preserved(self):
+        buffer = json.dumps([{"name": "f", "parameters": "already_a_string"}])
+        calls = _parse_json_array_buffer(buffer)
+        assert calls[0].parameters == "already_a_string"
+
+    def test_invalid_json_returns_empty(self):
+        assert _parse_json_array_buffer("not json") == []
+
+    def test_non_array_returns_empty(self):
+        assert _parse_json_array_buffer('{"name": "f"}') == []
+
+    def test_empty_buffer_returns_empty(self):
+        assert _parse_json_array_buffer("") == []
+
+    def test_non_dict_items_skipped(self):
+        buffer = json.dumps(["not_a_dict", {"name": "f", "parameters": {}}])
+        calls = _parse_json_array_buffer(buffer)
+        assert len(calls) == 1
+        assert calls[0].name == "f"
+        assert calls[0].tool_index == 1
+
+    def test_trailing_special_token(self):
+        """Trailing EOS/special tokens should not break parsing."""
+        buffer = '[{"name": "f", "parameters": {"x": 1}}]<|endoftext|>'
+        calls = _parse_json_array_buffer(buffer)
+        assert len(calls) == 1
+        assert calls[0].name == "f"
+        assert json.loads(calls[0].parameters) == {"x": 1}
+
+    def test_leading_text_with_array(self):
+        """Leading non-JSON text before the array should be tolerated."""
+        buffer = 'some preamble [{"name": "f", "parameters": {"x": 1}}]'
+        calls = _parse_json_array_buffer(buffer)
+        assert len(calls) == 1
+        assert calls[0].name == "f"
+
+    def test_trailing_and_leading_noise(self):
+        """Both leading and trailing noise."""
+        buffer = 'text [{"name": "g", "parameters": {"y": 2}}] <|end|>'
+        calls = _parse_json_array_buffer(buffer)
+        assert len(calls) == 1
+        assert calls[0].name == "g"
 
 
 class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalization
@@ -3294,41 +3280,36 @@ class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalizati
 class TestFlattenMessageContent:  # FRONTEND.1 — DSv4 content-parts array → string
     # Mirrors SGLang's "string" content format (serving_chat._process_messages):
     # text parts joined by a single space, non-text parts dropped.
-    @pytest.mark.parametrize(
-        ("content", "expected"),
-        [
-            ("hello", "hello"),
-            (None, None),
-            ([{"type": "text", "text": "hi"}], "hi"),
-            (
-                [
-                    {"type": "text", "text": "first"},
-                    {"type": "text", "text": "second"},
-                ],
-                "first second",
-            ),
-            (
-                [
-                    {"type": "text", "text": "caption"},
-                    {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
-                ],
-                "caption",
-            ),
-            (["a", "b"], ""),
-            ([], ""),
-        ],
-        ids=[
-            "string_passthrough",
-            "none_passthrough",
-            "single_text_part",
-            "text_parts_space_joined",
-            "non_text_parts_dropped",
-            "bare_string_items_ignored",
-            "empty_array",
-        ],
-    )
-    def test_flatten_message_content(self, content, expected):
-        assert _flatten_message_content(content) == expected
+    def test_string_passes_through(self):
+        assert _flatten_message_content("hello") == "hello"
+
+    def test_none_passes_through(self):
+        assert _flatten_message_content(None) is None
+
+    def test_single_text_part(self):
+        # The common case that crashed the DSv4 encoder.
+        assert _flatten_message_content([{"type": "text", "text": "hi"}]) == "hi"
+
+    def test_text_parts_array_is_space_joined(self):
+        content = [
+            {"type": "text", "text": "first"},
+            {"type": "text", "text": "second"},
+        ]
+        assert _flatten_message_content(content) == "first second"
+
+    def test_non_text_parts_are_dropped(self):
+        content = [
+            {"type": "text", "text": "caption"},
+            {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
+        ]
+        assert _flatten_message_content(content) == "caption"
+
+    def test_bare_string_items_are_ignored(self):
+        # SGLang's string format only flattens {"type": "text"} dict parts.
+        assert _flatten_message_content(["a", "b"]) == ""
+
+    def test_empty_array_becomes_empty_string(self):
+        assert _flatten_message_content([]) == ""
 
 
 class TestRuntimeConfigParserName:  # FRONTEND.2 — parser name resolution from runtime config

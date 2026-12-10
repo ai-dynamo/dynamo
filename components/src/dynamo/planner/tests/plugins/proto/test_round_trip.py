@@ -89,262 +89,188 @@ def _round_trip_wire(pyd_msg: pyd.BaseModel) -> bytes:
     return wire
 
 
-_BATCH_SCHEDULING_SAMPLE = pyd.BatchSchedulingData(
-    job_demands=[
-        pyd.BatchJobDemand(
-            observed_at_s=1_700_000_000.125,
-            pool_id="pool-a",
-            job_id="batch-123",
-            status="in_progress",
-            total_requests=1_000,
-            completed_requests=275,
-            failed_requests=25,
-            deadline_at_s=1_700_003_600.5,
-            work_class="chat-8k",
-            remaining_requests=700,
-        )
-    ],
-    pool_traffic=[
-        pyd.PoolTrafficDemand(
-            observed_at_s=1_700_000_001.25,
-            pool_id="pool-a",
-            online_offered_rps=90.5,
-            frontend_active_requests=3,
-        )
-    ],
-    dispatcher_feedback=[
-        pyd.BatchDispatcherFeedback(
-            observed_at_s=1_700_000_002.5,
-            pool_id="pool-a",
-            observation_window_s=30.0,
-            queued_requests=700,
-            inflight_requests=20,
-            actual_dispatch_rps=9.75,
-            applied_max_admission_rps=10.0,
-        )
-    ],
-)
+# ---- PluginRegistry messages ----
 
 
-@pytest.mark.parametrize(
-    "msg",
-    [
-        pyd.RegisterRequest(
-            plugin_id="test-plugin",
-            plugin_type="propose",
-            priority=10,
-            endpoint="grpc://plugin.example.com:9090",
-            version="1.2.3",
-            execution_interval_seconds=30.0,
-            hold_policy=pyd.HoldPolicy.HOLD_LAST,
-            needs=["observations.traffic", "observations.fpm.prefill"],
-            protocol_version="1.0",
-            auth_token="secret-token-bytes",
-        ),
-        pyd.RegisterRequest(plugin_id="x", plugin_type="predict"),
-        pyd.RegisterResponse(accepted=True, negotiated_protocol_version="1.0"),
-        pyd.RegisterResponse(
-            accepted=False, reject_reason="protocol_version_unsupported"
-        ),
-        pyd.HeartbeatRequest(plugin_id="ext-propose", auth_token="secret-token-bytes"),
-        pyd.UnregisterRequest(
-            plugin_id="ext-propose",
-            reason="graceful_shutdown",
-            auth_token="secret-token-bytes",
-        ),
-        pyd.PluginInfo(
-            plugin_id="builtin-throughput-propose",
-            plugin_type="propose",
-            priority=50,
-            version="1.0",
-            protocol_version="1.0",
-            enabled=True,
-            is_builtin=True,
-            transport="in_process",
-            circuit_state=pyd.CircuitState.CLOSED,
-            evaluations_total=1234,
-            last_call_at_seconds_ago=2.5,
-            cache_age_seconds=0.0,
-        ),
-        pyd.ListPluginsResponse(
-            plugins=[
-                pyd.PluginInfo(plugin_id="a", plugin_type="propose"),
-                pyd.PluginInfo(
-                    plugin_id="b",
-                    plugin_type="constrain",
-                    circuit_state=pyd.CircuitState.OPEN,
-                ),
-            ]
-        ),
-        pyd.PipelineContext(request_id="req-123"),
-        pyd.PipelineContext(
-            request_id="req-456",
-            decision_id="decision-789",
-            observations=pyd.ObservationData(
-                traffic=pyd.TrafficMetrics(
-                    duration_s=60.0, num_req=1500, isl=3000, osl=150
-                ),
-                fpm=pyd.FpmData(
-                    prefill_engines={"engine-0": b"\x01\x02\x03binary-fpm-payload"},
-                    decode_engines={"engine-1": b"\xff\xfe\xfd"},
-                ),
-                workers=pyd.WorkerState(
-                    ready_prefill=4,
-                    ready_decode=8,
-                    expected_prefill=4,
-                    expected_decode=10,
-                ),
-            ),
-            predictions=pyd.PredictionData(
-                predicted_num_req=1800.0,
-                predicted_isl=3000.0,
-                predicted_osl=160.0,
-                source="builtin-load-predictor",
-            ),
-            proposal=pyd.ScalingProposal(
-                targets=[
-                    pyd.ComponentTarget(sub_component_type="prefill", replicas=6),
-                    pyd.ComponentTarget(sub_component_type="decode", replicas=12),
-                ],
-                reason="scaling up due to predicted_num_req increase",
-                source="merged",
-            ),
-            constrained=pyd.ScalingProposal(
-                targets=[
-                    pyd.ComponentTarget(sub_component_type="prefill", replicas=6),
-                    pyd.ComponentTarget(sub_component_type="decode", replicas=10),
-                ],
-            ),
-        ),
-        _BATCH_SCHEDULING_SAMPLE,
-        pyd.ObservationData(batch=_BATCH_SCHEDULING_SAMPLE),
-        pyd.OverrideResult(
-            targets=[
-                pyd.ComponentTarget(
-                    sub_component_type="prefill", replicas=10, type=pyd.OverrideType.SET
-                ),
-                pyd.ComponentTarget(
-                    sub_component_type="decode",
-                    replicas=4,
-                    type=pyd.OverrideType.AT_LEAST,
-                ),
-                pyd.ComponentTarget(
-                    sub_component_type="decode",
-                    replicas=8,
-                    type=pyd.OverrideType.AT_MOST,
-                ),
-            ],
-            reason="blended throughput + load decision",
-        ),
-        pyd.FpmData(
-            prefill_engines={"p0": bytes(range(256)), "p1": b""},
-            decode_engines={"d0": b"\x00\xff\x42"},
-        ),
-        pyd.ProposeStageResponse(accept=pyd.AcceptResult()),
-        pyd.ProposeStageResponse(
-            override=pyd.OverrideResult(
-                targets=[
-                    pyd.ComponentTarget(sub_component_type="prefill", replicas=20)
-                ],
-                reason="emergency override",
-            ),
-            final=True,
-        ),
-        pyd.ProposeStageResponse(reject=pyd.RejectResult(reason="budget exceeded")),
-        pyd.PredictStageResponse(
-            predictions=pyd.PredictionData(
-                predicted_num_req=1500.0, source="user-llm-predictor"
-            ),
-            final=False,
-        ),
-        pyd.ReconcileStageRequest(
-            context=pyd.PipelineContext(request_id="req-x"),
-            proposals=[
-                pyd.ProposeResult(
-                    plugin_id="builtin-throughput-propose",
-                    priority=50,
-                    result_kind="override",
-                    override=pyd.OverrideResult(
-                        targets=[
-                            pyd.ComponentTarget(
-                                sub_component_type="prefill",
-                                replicas=6,
-                                type=pyd.OverrideType.AT_LEAST,
-                            )
-                        ],
-                    ),
-                ),
-                pyd.ProposeResult(
-                    plugin_id="builtin-load-propose",
-                    priority=10,
-                    result_kind="override",
-                    override=pyd.OverrideResult(
-                        targets=[
-                            pyd.ComponentTarget(
-                                sub_component_type="prefill", replicas=8
-                            )
-                        ],
-                    ),
-                ),
-                pyd.ProposeResult(
-                    plugin_id="user-quiet-plugin",
-                    priority=100,
-                    result_kind="accept",
-                    accept=pyd.AcceptResult(),
-                ),
-            ],
-        ),
-        pyd.ConstrainStageResponse(
-            override=pyd.OverrideResult(
-                targets=[
-                    pyd.ComponentTarget(
-                        sub_component_type="prefill",
-                        replicas=2,
-                        type=pyd.OverrideType.AT_LEAST,
-                    ),
-                    pyd.ComponentTarget(
-                        sub_component_type="prefill",
-                        replicas=20,
-                        type=pyd.OverrideType.AT_MOST,
-                    ),
-                ],
-                reason="budget_policy: min_endpoint=2 max_gpu_budget=20",
-            ),
-        ),
-        pyd.BootstrapRequest(
-            bootstrap_data=b"\x00\x01\x02benchmark FPM serialized\xff",
-            hints={"regression_kind": "prefill", "model_size": "70b"},
-        ),
-        pyd.ResetRequest(reason="config_reload"),
-    ],
-    ids=[
-        "register_request_full",
-        "register_request_minimal",
-        "register_response_accepted",
-        "register_response_rejected",
-        "heartbeat_request",
-        "unregister_request",
-        "plugin_info_runtime_state",
-        "list_plugins_response_multi",
-        "pipeline_context_minimal",
-        "pipeline_context_full",
-        "batch_scheduling_data_full",
-        "observation_data_batch",
-        "override_result_mixed_types",
-        "fpm_data_bytes",
-        "propose_stage_response_accept",
-        "propose_stage_response_override_final",
-        "propose_stage_response_reject",
-        "predict_stage_response_partial",
-        "reconcile_stage_request_with_proposals",
-        "constrain_stage_response_at_least_at_most",
-        "bootstrap_request_with_data_and_hints",
-        "reset_request_with_reason",
-    ],
-)
-def test_round_trip_messages(msg):
+def test_register_request_full():
+    """RegisterRequest with all 12 fields populated."""
+    msg = pyd.RegisterRequest(
+        plugin_id="test-plugin",
+        plugin_type="propose",
+        priority=10,
+        endpoint="grpc://plugin.example.com:9090",
+        version="1.2.3",
+        execution_interval_seconds=30.0,
+        hold_policy=pyd.HoldPolicy.HOLD_LAST,
+        needs=["observations.traffic", "observations.fpm.prefill"],
+        protocol_version="1.0",
+        auth_token="secret-token-bytes",
+    )
     _round_trip_pyd(msg)
     _round_trip_wire(msg)
+
+
+def test_register_request_minimal():
+    """RegisterRequest with only required fields (rest defaults)."""
+    msg = pyd.RegisterRequest(plugin_id="x", plugin_type="predict")
+    _round_trip_pyd(msg)
+
+
+def test_register_response_accepted():
+    msg = pyd.RegisterResponse(accepted=True, negotiated_protocol_version="1.0")
+    _round_trip_pyd(msg)
+
+
+def test_register_response_rejected():
+    msg = pyd.RegisterResponse(
+        accepted=False, reject_reason="protocol_version_unsupported"
+    )
+    _round_trip_pyd(msg)
+
+
+def test_heartbeat_request_carries_auth_token():
+    msg = pyd.HeartbeatRequest(plugin_id="ext-propose", auth_token="secret-token-bytes")
+    _round_trip_pyd(msg)
+    _round_trip_wire(msg)
+
+
+def test_unregister_request_carries_auth_token():
+    msg = pyd.UnregisterRequest(
+        plugin_id="ext-propose",
+        reason="graceful_shutdown",
+        auth_token="secret-token-bytes",
+    )
+    _round_trip_pyd(msg)
+    _round_trip_wire(msg)
+
+
+def test_plugin_info_runtime_state():
+    msg = pyd.PluginInfo(
+        plugin_id="builtin-throughput-propose",
+        plugin_type="propose",
+        priority=50,
+        version="1.0",
+        protocol_version="1.0",
+        enabled=True,
+        is_builtin=True,
+        transport="in_process",
+        circuit_state=pyd.CircuitState.CLOSED,
+        evaluations_total=1234,
+        last_call_at_seconds_ago=2.5,
+        cache_age_seconds=0.0,
+    )
+    _round_trip_pyd(msg)
+
+
+def test_list_plugins_response_multi():
+    msg = pyd.ListPluginsResponse(
+        plugins=[
+            pyd.PluginInfo(plugin_id="a", plugin_type="propose"),
+            pyd.PluginInfo(
+                plugin_id="b",
+                plugin_type="constrain",
+                circuit_state=pyd.CircuitState.OPEN,
+            ),
+        ]
+    )
+    _round_trip_pyd(msg)
+
+
+# ---- PipelineContext + observation messages ----
+
+
+def test_pipeline_context_minimal():
+    """request_id only; all other fields None."""
+    msg = pyd.PipelineContext(request_id="req-123")
+    _round_trip_pyd(msg)
+
+
+def test_pipeline_context_full():
+    """All 6 fields populated."""
+    msg = pyd.PipelineContext(
+        request_id="req-456",
+        decision_id="decision-789",
+        observations=pyd.ObservationData(
+            traffic=pyd.TrafficMetrics(
+                duration_s=60.0, num_req=1500, isl=3000, osl=150
+            ),
+            fpm=pyd.FpmData(
+                prefill_engines={"engine-0": b"\x01\x02\x03binary-fpm-payload"},
+                decode_engines={"engine-1": b"\xff\xfe\xfd"},
+            ),
+            workers=pyd.WorkerState(
+                ready_prefill=4, ready_decode=8, expected_prefill=4, expected_decode=10
+            ),
+        ),
+        predictions=pyd.PredictionData(
+            predicted_num_req=1800.0,
+            predicted_isl=3000.0,
+            predicted_osl=160.0,
+            source="builtin-load-predictor",
+        ),
+        proposal=pyd.ScalingProposal(
+            targets=[
+                pyd.ComponentTarget(sub_component_type="prefill", replicas=6),
+                pyd.ComponentTarget(sub_component_type="decode", replicas=12),
+            ],
+            reason="scaling up due to predicted_num_req increase",
+            source="merged",
+        ),
+        constrained=pyd.ScalingProposal(
+            targets=[
+                pyd.ComponentTarget(sub_component_type="prefill", replicas=6),
+                pyd.ComponentTarget(
+                    sub_component_type="decode", replicas=10
+                ),  # capped by AT_MOST
+            ],
+        ),
+    )
+    _round_trip_pyd(msg)
+    _round_trip_wire(msg)
+
+
+def test_batch_scheduling_data_full():
+    msg = pyd.BatchSchedulingData(
+        job_demands=[
+            pyd.BatchJobDemand(
+                observed_at_s=1_700_000_000.125,
+                pool_id="pool-a",
+                job_id="batch-123",
+                status="in_progress",
+                total_requests=1_000,
+                completed_requests=275,
+                failed_requests=25,
+                deadline_at_s=1_700_003_600.5,
+                work_class="chat-8k",
+                remaining_requests=700,
+            )
+        ],
+        pool_traffic=[
+            pyd.PoolTrafficDemand(
+                observed_at_s=1_700_000_001.25,
+                pool_id="pool-a",
+                online_offered_rps=90.5,
+                frontend_active_requests=3,
+            )
+        ],
+        dispatcher_feedback=[
+            pyd.BatchDispatcherFeedback(
+                observed_at_s=1_700_000_002.5,
+                pool_id="pool-a",
+                observation_window_s=30.0,
+                queued_requests=700,
+                inflight_requests=20,
+                actual_dispatch_rps=9.75,
+                applied_max_admission_rps=10.0,
+            )
+        ],
+    )
+
+    _round_trip_pyd(msg)
+    _round_trip_wire(msg)
+    observation = pyd.ObservationData(batch=msg)
+    _round_trip_pyd(observation)
+    _round_trip_wire(observation)
 
 
 def test_pool_traffic_active_requests_preserves_optional_presence():
@@ -601,7 +527,74 @@ def test_component_target_optional_replicas():
     assert ct1_back.replicas is None
 
 
-# ---- Stage request/response oneof invariants ----
+def test_override_result_multi_target_mixed_types():
+    """One OverrideResult can carry SET + AT_LEAST + AT_MOST per component."""
+    msg = pyd.OverrideResult(
+        targets=[
+            pyd.ComponentTarget(
+                sub_component_type="prefill", replicas=10, type=pyd.OverrideType.SET
+            ),
+            pyd.ComponentTarget(
+                sub_component_type="decode", replicas=4, type=pyd.OverrideType.AT_LEAST
+            ),
+            pyd.ComponentTarget(
+                sub_component_type="decode", replicas=8, type=pyd.OverrideType.AT_MOST
+            ),
+        ],
+        reason="blended throughput + load decision",
+    )
+    _round_trip_pyd(msg)
+
+
+def test_fpm_data_bytes_preserved():
+    """map<string, bytes> preserved through proto wire (base64 in JSON intermediate)."""
+    msg = pyd.FpmData(
+        prefill_engines={
+            "p0": bytes(range(256)),  # all byte values
+            "p1": b"",  # empty
+        },
+        decode_engines={"d0": b"\x00\xff\x42"},
+    )
+    msg_back = _round_trip_pyd(msg)
+    assert msg_back.prefill_engines["p0"] == bytes(range(256))
+    assert msg_back.prefill_engines["p1"] == b""
+    assert msg_back.decode_engines["d0"] == b"\x00\xff\x42"
+
+
+# ---- Stage request/response with oneof ----
+
+
+def test_propose_stage_response_accept():
+    msg = pyd.ProposeStageResponse(accept=pyd.AcceptResult())
+    msg_back = _round_trip_pyd(msg)
+    assert msg_back.result_kind == "accept"
+    assert msg_back.accept is not None
+    assert msg_back.override is None
+    assert msg_back.reject is None
+    assert msg_back.final is False
+
+
+def test_propose_stage_response_override_with_final():
+    msg = pyd.ProposeStageResponse(
+        override=pyd.OverrideResult(
+            targets=[pyd.ComponentTarget(sub_component_type="prefill", replicas=20)],
+            reason="emergency override",
+        ),
+        final=True,
+    )
+    msg_back = _round_trip_pyd(msg)
+    assert msg_back.result_kind == "override"
+    assert msg_back.override is not None
+    assert msg_back.override.targets[0].replicas == 20
+    assert msg_back.final is True
+
+
+def test_propose_stage_response_reject():
+    msg = pyd.ProposeStageResponse(reject=pyd.RejectResult(reason="budget exceeded"))
+    msg_back = _round_trip_pyd(msg)
+    assert msg_back.result_kind == "reject"
+    assert msg_back.reject is not None
+    assert msg_back.reject.reason == "budget exceeded"
 
 
 def test_propose_stage_response_oneof_violation():
@@ -611,6 +604,62 @@ def test_propose_stage_response_oneof_violation():
             accept=pyd.AcceptResult(),
             reject=pyd.RejectResult(reason="bad"),
         )
+
+
+def test_predict_stage_response_partial():
+    """PredictionData partial set — only num_req."""
+    msg = pyd.PredictStageResponse(
+        predictions=pyd.PredictionData(
+            predicted_num_req=1500.0, source="user-llm-predictor"
+        ),
+        final=False,
+    )
+    msg_back = _round_trip_pyd(msg)
+    assert msg_back.predictions is not None
+    assert msg_back.predictions.predicted_num_req == 1500.0
+    assert msg_back.predictions.predicted_isl is None
+    assert msg_back.predictions.predicted_osl is None
+
+
+def test_reconcile_stage_request_with_proposals():
+    msg = pyd.ReconcileStageRequest(
+        context=pyd.PipelineContext(request_id="req-x"),
+        proposals=[
+            pyd.ProposeResult(
+                plugin_id="builtin-throughput-propose",
+                priority=50,
+                result_kind="override",
+                override=pyd.OverrideResult(
+                    targets=[
+                        pyd.ComponentTarget(
+                            sub_component_type="prefill",
+                            replicas=6,
+                            type=pyd.OverrideType.AT_LEAST,
+                        )
+                    ],
+                ),
+            ),
+            pyd.ProposeResult(
+                plugin_id="builtin-load-propose",
+                priority=10,
+                result_kind="override",
+                override=pyd.OverrideResult(
+                    targets=[
+                        pyd.ComponentTarget(sub_component_type="prefill", replicas=8)
+                    ],
+                ),
+            ),
+            pyd.ProposeResult(
+                plugin_id="user-quiet-plugin",
+                priority=100,
+                result_kind="accept",
+                accept=pyd.AcceptResult(),
+            ),
+        ],
+    )
+    msg_back = _round_trip_pyd(msg)
+    assert len(msg_back.proposals) == 3
+    assert msg_back.proposals[1].priority == 10
 
 
 def test_propose_result_derives_result_kind_from_payload():
@@ -638,6 +687,46 @@ def test_propose_result_derives_result_kind_from_payload():
             accept=pyd.AcceptResult(),
             reject=pyd.RejectResult(reason="no"),
         )
+
+
+def test_constrain_stage_response_at_least_at_most():
+    """CONSTRAIN typically returns AT_LEAST + AT_MOST (no SET)."""
+    msg = pyd.ConstrainStageResponse(
+        override=pyd.OverrideResult(
+            targets=[
+                pyd.ComponentTarget(
+                    sub_component_type="prefill",
+                    replicas=2,
+                    type=pyd.OverrideType.AT_LEAST,
+                ),
+                pyd.ComponentTarget(
+                    sub_component_type="prefill",
+                    replicas=20,
+                    type=pyd.OverrideType.AT_MOST,
+                ),
+            ],
+            reason="budget_policy: min_endpoint=2 max_gpu_budget=20",
+        ),
+    )
+    _round_trip_pyd(msg)
+
+
+# ---- PluginLifecycle messages ----
+
+
+def test_bootstrap_request_with_data_and_hints():
+    msg = pyd.BootstrapRequest(
+        bootstrap_data=b"\x00\x01\x02benchmark FPM serialized\xff",
+        hints={"regression_kind": "prefill", "model_size": "70b"},
+    )
+    msg_back = _round_trip_pyd(msg)
+    assert msg_back.bootstrap_data == b"\x00\x01\x02benchmark FPM serialized\xff"
+    assert msg_back.hints["regression_kind"] == "prefill"
+
+
+def test_reset_request_with_reason():
+    msg = pyd.ResetRequest(reason="config_reload")
+    _round_trip_pyd(msg)
 
 
 # ---- Wire-bytes deterministic for representative messages ----

@@ -69,6 +69,49 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
         self._diag_engine_rps_prefill = None
 
 
+@pytest.fixture
+def mock_prometheus_result():
+    """Fixture providing mock prometheus result data for testing"""
+    return [
+        {
+            "metric": {
+                "container": "main",
+                "dynamo_namespace": "different_namespace",
+                "model": "different_model",
+                "namespace": "dynamo-system",
+            },
+            "value": [1758857776.071, 10.5],
+        },
+        {
+            "metric": {
+                "container": "main",
+                "dynamo_namespace": "target_namespace",
+                "model": "target_model",
+                "namespace": "dynamo-system",
+            },
+            "value": [1758857776.071, 42.7],
+        },
+        {
+            "metric": {
+                "container": "worker",
+                "dynamo_namespace": "target_namespace",
+                "model": "target_model",
+                "namespace": "dynamo-system",
+            },
+            "value": [1758857776.071, 35.5],
+        },
+        {
+            "metric": {
+                "container": "sidecar",
+                "dynamo_namespace": "target_namespace",
+                "model": "target_model",
+                "namespace": "dynamo-system",
+            },
+            "value": [30.0, 15.5],
+        },
+    ]
+
+
 def test_frontend_metric_container_with_nan_value():
     test_data = {
         "metric": {
@@ -173,95 +216,110 @@ def test_prometheus_client_configures_request_timeout(mock_prometheus_connect):
     )
 
 
-@pytest.mark.parametrize(
-    ("namespace", "model_name", "query_result", "expected"),
-    [
-        ("test_namespace", "test_model", None, 0),
-        ("test_namespace", "test_model", [], 0),
-        (
-            "test_namespace",
-            "target_model",
-            [
-                {
-                    "metric": {
-                        "container": "main",
-                        "dynamo_namespace": "different_namespace",
-                        "model": "different_model",
-                        "namespace": "dynamo-system",
-                    },
-                    "value": [1758857776.071, 10.5],
-                }
-            ],
-            0,
-        ),
-        (
-            "target_namespace",
-            "target_model",
-            [
-                {
-                    "metric": {
-                        "container": "main",
-                        "dynamo_namespace": "different_namespace",
-                        "model": "different_model",
-                        "namespace": "dynamo-system",
-                    },
-                    "value": [1758857776.071, 10.5],
-                },
-                {
-                    "metric": {
-                        "container": "main",
-                        "dynamo_namespace": "target_namespace",
-                        "model": "target_model",
-                        "namespace": "dynamo-system",
-                    },
-                    "value": [1758857776.071, 42.7],
-                },
-            ],
-            42.7,
-        ),
-        (
-            "target_namespace",
-            "target_model",
-            [
-                {
-                    "metric": {
-                        "container": "main",
-                        "dynamo_namespace": "target_namespace",
-                        "model": "target_model",
-                        "namespace": "dynamo-system",
-                    },
-                    "value": [1758857776.071, 25.5],
-                },
-                {
-                    # Invalid structure - missing required fields that will cause validation error
-                    "invalid_structure": "bad_data",
-                    "value": "not_a_tuple",
-                },
-            ],
-            25.5,
-        ),
-    ],
-    ids=[
-        "none_result",
-        "empty_result",
-        "no_matching_containers",
-        "one_matching_container",
-        "validation_error_skipped",
-    ],
-)
-def test_get_average_metric(namespace, model_name, query_result, expected):
-    """Test _get_average_metric across empty, non-matching, matching, and partially invalid results."""
-    client = _mocked_frontend_client(namespace)
-    client.prom.custom_query.return_value = query_result
+def test_get_average_metric_none_result():
+    """Test _get_average_metric when prometheus returns None"""
+    # TODO: Replace hardcoded port with allocate_port() from tests.utils.port_utils
+    #       for xdist-safe parallel execution.
+    client = PrometheusAPIClient("http://localhost:9090", "test_namespace")
 
-    result = client._get_average_metric(
-        full_metric_name="test_metric",
-        interval="60s",
-        operation_name="test operation",
-        model_name=model_name,
-    )
+    with patch.object(client.prom, "custom_query") as mock_query:
+        mock_query.return_value = None
 
-    assert result == expected
+        result = client._get_average_metric(
+            full_metric_name="test_metric",
+            interval="60s",
+            operation_name="test operation",
+            model_name="test_model",
+        )
+
+        assert result == 0
+
+
+def test_get_average_metric_empty_result():
+    """Test _get_average_metric when prometheus returns empty list"""
+    client = PrometheusAPIClient("http://localhost:9090", "test_namespace")
+
+    with patch.object(client.prom, "custom_query") as mock_query:
+        mock_query.return_value = []
+
+        result = client._get_average_metric(
+            full_metric_name="test_metric",
+            interval="60s",
+            operation_name="test operation",
+            model_name="test_model",
+        )
+
+        assert result == 0
+
+
+def test_get_average_metric_no_matching_containers(mock_prometheus_result):
+    """Test _get_average_metric with valid containers but no matches"""
+    client = PrometheusAPIClient("http://localhost:9090", "test_namespace")
+
+    with patch.object(client.prom, "custom_query") as mock_query:
+        # Use only the first container which doesn't match target criteria
+        mock_query.return_value = [mock_prometheus_result[0]]
+
+        result = client._get_average_metric(
+            full_metric_name="test_metric",
+            interval="60s",
+            operation_name="test operation",
+            model_name="target_model",
+        )
+
+        assert result == 0
+
+
+def test_get_average_metric_one_matching_container(mock_prometheus_result):
+    """Test _get_average_metric with one matching container"""
+    client = PrometheusAPIClient("http://localhost:9090", "target_namespace")
+
+    with patch.object(client.prom, "custom_query") as mock_query:
+        # Use first two containers - one doesn't match, one does
+        mock_query.return_value = mock_prometheus_result[:2]
+
+        result = client._get_average_metric(
+            full_metric_name="test_metric",
+            interval="60s",
+            operation_name="test operation",
+            model_name="target_model",
+        )
+
+        assert result == 42.7
+
+
+def test_get_average_metric_with_validation_error():
+    """Test _get_average_metric with one valid container and one that fails validation"""
+    client = PrometheusAPIClient("http://localhost:9090", "target_namespace")
+
+    mock_result = [
+        {
+            "metric": {
+                "container": "main",
+                "dynamo_namespace": "target_namespace",
+                "model": "target_model",
+                "namespace": "dynamo-system",
+            },
+            "value": [1758857776.071, 25.5],
+        },
+        {
+            # Invalid structure - missing required fields that will cause validation error
+            "invalid_structure": "bad_data",
+            "value": "not_a_tuple",
+        },
+    ]
+
+    with patch.object(client.prom, "custom_query") as mock_query:
+        mock_query.return_value = mock_result
+
+        result = client._get_average_metric(
+            full_metric_name="test_metric",
+            interval="60s",
+            operation_name="test operation",
+            model_name="target_model",
+        )
+
+        assert result == 25.5
 
 
 def test_frontend_histogram_query_and_model_namespace_selection():
@@ -433,97 +491,72 @@ def test_get_avg_request_count_returns_none_on_unexpected_errors():
     assert result is None
 
 
-@pytest.mark.parametrize(
-    (
-        "base_namespace",
-        "interval",
-        "backend",
-        "component",
-        "model",
-        "extra_kwargs",
-        "raw_value",
-        "expected",
-        "expected_query_parts",
-    ),
-    [
-        (
-            "test-ns",
-            "60s",
-            "vllm",
-            "backend",
-            "Qwen/Qwen3",
-            {},
-            "2.5",
-            2.5,
-            [
-                "vllm:spec_decode_num_accepted_tokens_total",
-                "vllm:spec_decode_num_drafts_total",
-                'dynamo_namespace="test-ns"',
-                'dynamo_component="backend"',
-                'model="Qwen/Qwen3"',
-            ],
-        ),
-        (
-            "base-ns",
-            "60s",
-            "vllm",
-            "backend",
-            "Qwen/Qwen3",
-            {"namespace": "base-ns-workerhash", "endpoint_name": "serve"},
-            "2.5",
-            2.5,
-            [
-                'dynamo_namespace="base-ns-workerhash"',
-                'dynamo_endpoint="serve"',
-            ],
-        ),
-        (
-            "test-ns",
-            "30s",
-            "sglang",
-            "decode",
-            "model",
-            {},
-            "1.8",
-            1.8,
-            ["sglang:spec_accept_length", "avg_over_time"],
-        ),
-        (
-            "test-ns",
-            "30s",
-            "trtllm",
-            "tensorrt_llm",
-            "model",
-            {},
-            "2.0",
-            2.0,
-            ["trtllm_spec_decode_acceptance_length", "avg_over_time"],
-        ),
-    ],
-    ids=["vllm_counters", "worker_runtime_namespace", "sglang_gauge", "trtllm_gauge"],
-)
-def test_spec_decode_accept_length_query(
-    base_namespace,
-    interval,
-    backend,
-    component,
-    model,
-    extra_kwargs,
-    raw_value,
-    expected,
-    expected_query_parts,
-):
-    client = _mocked_frontend_client(base_namespace)
-    client.prom.custom_query.return_value = [{"value": [0, raw_value]}]
+def test_vllm_spec_decode_accept_length_query_derives_from_counters():
+    client = PrometheusAPIClient("http://localhost:9090", "test-ns")
+    client.prom = MagicMock()
+    client.prom.custom_query.return_value = [{"value": [0, "2.5"]}]
 
     result = client.get_avg_spec_decode_accept_length(
-        interval, backend, component, model, **extra_kwargs
+        "60s", "vllm", "backend", "Qwen/Qwen3"
     )
 
-    assert result == expected
+    assert result == 2.5
     query = client.prom.custom_query.call_args.kwargs["query"]
-    for part in expected_query_parts:
-        assert part in query
+    assert "vllm:spec_decode_num_accepted_tokens_total" in query
+    assert "vllm:spec_decode_num_drafts_total" in query
+    assert 'dynamo_namespace="test-ns"' in query
+    assert 'dynamo_component="backend"' in query
+    assert 'model="Qwen/Qwen3"' in query
+
+
+def test_spec_decode_accept_length_query_can_use_worker_runtime_namespace():
+    client = PrometheusAPIClient("http://localhost:9090", "base-ns")
+    client.prom = MagicMock()
+    client.prom.custom_query.return_value = [{"value": [0, "2.5"]}]
+
+    result = client.get_avg_spec_decode_accept_length(
+        "60s",
+        "vllm",
+        "backend",
+        "Qwen/Qwen3",
+        namespace="base-ns-workerhash",
+        endpoint_name="serve",
+    )
+
+    assert result == 2.5
+    query = client.prom.custom_query.call_args.kwargs["query"]
+    assert 'dynamo_namespace="base-ns-workerhash"' in query
+    assert 'dynamo_endpoint="serve"' in query
+
+
+def test_sglang_spec_decode_accept_length_query_uses_gauge():
+    client = PrometheusAPIClient("http://localhost:9090", "test-ns")
+    client.prom = MagicMock()
+    client.prom.custom_query.return_value = [{"value": [0, "1.8"]}]
+
+    result = client.get_avg_spec_decode_accept_length(
+        "30s", "sglang", "decode", "model"
+    )
+
+    assert result == 1.8
+    query = client.prom.custom_query.call_args.kwargs["query"]
+    assert "sglang:spec_accept_length" in query
+    assert "avg_over_time" in query
+
+
+def test_trtllm_spec_decode_accept_length_query_uses_gauge():
+    client = PrometheusAPIClient("http://localhost:9090", "test-ns")
+    client.prom = MagicMock()
+    client.prom.custom_query.return_value = [{"value": [0, "2.0"]}]
+
+    result = client.get_avg_spec_decode_accept_length(
+        "30s", "trtllm", "tensorrt_llm", "model"
+    )
+
+    assert result == 2.0
+    query = client.prom.custom_query.call_args.kwargs["query"]
+    assert "trtllm_spec_decode_acceptance_length" in query
+    assert "avg_over_time" in query
 
 
 @pytest.mark.parametrize("value", ["NaN", "+Inf", "-Inf"])
@@ -572,64 +605,68 @@ def router_client():
 class TestPrometheusAPIClientRouterSource:
     """Tests for PrometheusAPIClient when metrics_source='router'."""
 
-    @pytest.mark.parametrize(
-        ("method_name", "metric_suffix", "raw_value", "expected"),
-        [
-            (
-                "get_avg_inter_token_latency",
-                prometheus_names.router.INTER_TOKEN_LATENCY_SECONDS,
-                "42.0",
-                42.0,
-            ),
-            (
-                "get_avg_time_to_first_token",
-                prometheus_names.router.TIME_TO_FIRST_TOKEN_SECONDS,
-                "42.0",
-                42.0,
-            ),
-            (
-                "get_avg_input_sequence_tokens",
-                prometheus_names.router.INPUT_SEQUENCE_TOKENS,
-                "42.0",
-                42.0,
-            ),
-            (
-                "get_avg_output_sequence_tokens",
-                prometheus_names.router.OUTPUT_SEQUENCE_TOKENS,
-                "42.0",
-                42.0,
-            ),
-            (
-                "get_avg_kv_hit_rate",
-                prometheus_names.router.KV_HIT_RATE,
-                "0.35",
-                0.35,
-            ),
-        ],
-        ids=[
-            "inter_token_latency",
-            "time_to_first_token",
-            "input_sequence_tokens",
-            "output_sequence_tokens",
-            "kv_hit_rate",
-        ],
-    )
-    def test_router_source_dispatches_to_router_histogram(
-        self, router_client, method_name, metric_suffix, raw_value, expected
+    def test_get_avg_inter_token_latency_dispatches_to_router_histogram(
+        self, router_client
     ):
-        """Router-source histogram getters query dynamo_component_router_* metrics."""
-        router_client.prom.custom_query.return_value = [{"value": [0, raw_value]}]
-        result = getattr(router_client, method_name)("60s", "mymodel")
-        assert result == expected
+        """get_avg_inter_token_latency with router source queries dynamo_component_router_* metric."""
+        result = router_client.get_avg_inter_token_latency("60s", "mymodel")
+        assert result == 42.0
 
         call_args = str(router_client.prom.custom_query.call_args)
-        expected_metric = f"{prometheus_names.name_prefix.COMPONENT}_{metric_suffix}"
+        expected_metric = f"{prometheus_names.name_prefix.COMPONENT}_{prometheus_names.router.INTER_TOKEN_LATENCY_SECONDS}"
+        assert expected_metric in call_args
+
+    def test_get_avg_time_to_first_token_dispatches_to_router_histogram(
+        self, router_client
+    ):
+        """get_avg_time_to_first_token with router source queries dynamo_component_router_* metric."""
+        result = router_client.get_avg_time_to_first_token("60s", "mymodel")
+        assert result == 42.0
+
+        call_args = str(router_client.prom.custom_query.call_args)
+        expected_metric = f"{prometheus_names.name_prefix.COMPONENT}_{prometheus_names.router.TIME_TO_FIRST_TOKEN_SECONDS}"
+        assert expected_metric in call_args
+
+    def test_get_avg_input_sequence_tokens_dispatches_to_router_histogram(
+        self, router_client
+    ):
+        """get_avg_input_sequence_tokens with router source queries dynamo_component_router_* metric."""
+        result = router_client.get_avg_input_sequence_tokens("60s", "mymodel")
+        assert result == 42.0
+
+        call_args = str(router_client.prom.custom_query.call_args)
+        expected_metric = f"{prometheus_names.name_prefix.COMPONENT}_{prometheus_names.router.INPUT_SEQUENCE_TOKENS}"
+        assert expected_metric in call_args
+
+    def test_get_avg_output_sequence_tokens_dispatches_to_router_histogram(
+        self, router_client
+    ):
+        """get_avg_output_sequence_tokens with router source queries dynamo_component_router_* metric."""
+        result = router_client.get_avg_output_sequence_tokens("60s", "mymodel")
+        assert result == 42.0
+
+        call_args = str(router_client.prom.custom_query.call_args)
+        expected_metric = f"{prometheus_names.name_prefix.COMPONENT}_{prometheus_names.router.OUTPUT_SEQUENCE_TOKENS}"
+        assert expected_metric in call_args
+
+    def test_get_avg_kv_hit_rate_dispatches_to_router_histogram(self, router_client):
+        """get_avg_kv_hit_rate with router source queries dynamo_component_router_kv_hit_rate."""
+        # Return a plausible 0.0-1.0 ratio rather than the default 42.0 fixture.
+        router_client.prom.custom_query.return_value = [{"value": [0, "0.35"]}]
+        result = router_client.get_avg_kv_hit_rate("60s", "mymodel")
+        assert result == 0.35
+
+        call_args = str(router_client.prom.custom_query.call_args)
+        expected_metric = f"{prometheus_names.name_prefix.COMPONENT}_{prometheus_names.router.KV_HIT_RATE}"
         assert expected_metric in call_args
 
     def test_get_avg_kv_hit_rate_frontend_source_queries_router_histogram(self):
         """Frontend source can expose router component metrics, so kv_hit_rate
         should still query dynamo_component_router_kv_hit_rate."""
-        client = _mocked_frontend_client("test-fe-namespace")
+        client = PrometheusAPIClient(
+            "http://localhost:9090", "test-fe-namespace", metrics_source="frontend"
+        )
+        client.prom = MagicMock()
         client.prom.custom_query.return_value = [{"value": [0, "0.42"]}]
         result = client.get_avg_kv_hit_rate("60s", "mymodel")
         assert result == 0.42
