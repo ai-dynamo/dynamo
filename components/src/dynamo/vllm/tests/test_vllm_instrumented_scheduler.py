@@ -1066,6 +1066,24 @@ def test_capacity_digest_tracks_admission_cap():
     assert stub._bench_grid_invariants_digest() != initial_digest
 
 
+def test_capacity_digest_tracks_the_mamba_policy_on_newer_vllm():
+    """Newer vLLM keeps the Mamba prefix-caching switch on the manager policy,
+    not in mamba_cache_mode. Ranks that differ in it must not share a digest."""
+    stub = _digest_stub(max_num_running_reqs=128)
+    params = SimpleNamespace(enable_prefix_caching=True)
+    manager = SimpleNamespace(
+        block_size=16, manager_config=SimpleNamespace(params=params)
+    )
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[manager])
+    )
+    align_digest = stub._bench_grid_invariants_digest()
+
+    params.enable_prefix_caching = False
+
+    assert stub._bench_grid_invariants_digest() != align_digest
+
+
 def test_benchmark_synchronizer_rejects_grid_mismatch_before_warmup():
     endpoint = f"inproc://benchmark-sync-{uuid.uuid4().hex}"
     rank0 = instrumented_scheduler_module._BenchmarkSynchronizer(
@@ -6565,6 +6583,45 @@ def test_kvwarm_native_capacity_counts_mamba_state_blocks(modes):
     # prefill ending on a hash boundary inside a Mamba block registers its own
     # partial tail, and the first decode's admission check asks that group for
     # one block more than it allocates; the coordinator sums the asks.
+    state_blocks = 3 * len(modes)
+    expected = (3 + state_blocks) + (1 + state_blocks) + modes.count("align")
+    assert stub._kvwarm_native_required_blocks([31, 12]) == expected
+
+
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "modes",
+    [("none",), ("align",), ("align", "align")],
+    ids=["none", "align", "two_align"],
+)
+def test_kvwarm_native_capacity_reads_the_mamba_policy_on_newer_vllm(modes):
+    """Newer vLLM's MambaManager has no mamba_cache_mode and no kv_cache_spec. Its
+    policy says whether it prefix-caches, which is the older "align" mode, so the
+    counts must match the older-vLLM test above."""
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    full = SimpleNamespace(block_size=16)
+
+    def state(mode):
+        align = mode == "align"
+        params = SimpleNamespace(
+            enable_prefix_caching=align, num_prefill_checkpoint_blocks=int(align)
+        )
+        return SimpleNamespace(
+            block_size=16 if align else 4096,
+            num_speculative_blocks=0 if align else 2,
+            manager_config=SimpleNamespace(params=params),
+        )
+
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers=[full, *(state(mode) for mode in modes)]
+        )
+    )
+    stub.block_size = 16
+    stub.num_lookahead_tokens = 0
+    stub._kvwarm_giant_repeats = lambda: 3
+    stub._bench_capacity_limit = lambda name: 4096
+
     state_blocks = 3 * len(modes)
     expected = (3 + state_blocks) + (1 + state_blocks) + modes.count("align")
     assert stub._kvwarm_native_required_blocks([31, 12]) == expected
