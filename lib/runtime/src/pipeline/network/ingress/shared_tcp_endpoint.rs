@@ -828,6 +828,7 @@ mod tests {
     use crate::tls_utils::test_certs::self_signed_pair;
     use async_trait::async_trait;
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
 
     /// Mock handler that simulates slow request processing for testing
     struct SlowMockHandler {
