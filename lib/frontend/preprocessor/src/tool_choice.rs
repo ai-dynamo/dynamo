@@ -3035,14 +3035,22 @@ mod tests {
         let named = json!({"type": "function", "function": {"name": "set_flag"}});
         assert_eq!(tag(json!([search(true), set_flag(true)]), named), None);
 
-        // A tool that would stay enforced with a regex the grammar backend
-        // cannot compile keeps the no-tag fallback the request had before.
-        let lookahead = tool(
-            "search",
-            true,
-            json!({"value": {"type": "string", "pattern": "^(?=abc)abc$"}}),
-        );
-        assert_eq!(tag(json!([set_flag(true), lookahead]), json!("auto")), None);
+        // A rebuilt tag that would send a regex keeps the no-tag fallback the
+        // request had before; the frontend cannot check that the backend
+        // compiles it.
+        for pattern in ["^(?=abc)abc$", "^[a-\\d]$"] {
+            let patterned = tool(
+                "search",
+                true,
+                json!({"value": {"type": "string", "pattern": pattern}}),
+            );
+            assert_eq!(tag(json!([set_flag(true), patterned]), json!("auto")), None);
+        }
+        // A regex only in a definition the tag never sends does not stop it.
+        let mut with_unused_def = search(true);
+        with_unused_def["function"]["parameters"]["$defs"] =
+            json!({"unused": {"type": "string", "pattern": "^(?=abc)abc$"}});
+        assert!(tag(json!([with_unused_def, set_flag(true)]), json!("auto")).is_some());
     }
 
     #[test]
