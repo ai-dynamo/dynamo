@@ -20,6 +20,7 @@ use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::WorkerLoadProjection;
+use dynamo_worker_selection::host::CallerHints;
 use dynamo_worker_selection::{SelectionTrace, SharedCacheHits};
 
 pub use dynamo_router_protocol::attempt::AttemptId;
@@ -34,7 +35,18 @@ pub type OverloadedWorkerProvider =
 /// set. `None` means no hard-availability source is attached; `Some` is
 /// authoritative, so an empty set rejects every candidate.
 pub type WorkerAvailabilityProvider =
-    Arc<dyn Fn(&SchedulingRequest) -> Option<Arc<HashSet<WorkerId>>> + Send + Sync + 'static>;
+    Arc<dyn Fn() -> Option<Arc<HashSet<WorkerId>>> + Send + Sync + 'static>;
+
+/// Host-owned eligibility refreshed against live worker availability at admission.
+/// Answers are intersected with live availability and the caller's constraints.
+/// `None` adds no restriction; `Some(empty)` rejects every worker. The scheduler
+/// may call this synchronous hook repeatedly, including after a queue refresh.
+pub type RequestEligibilityRefresh = Arc<
+    dyn Fn(Option<Arc<HashSet<WorkerId>>>) -> Option<Arc<HashSet<WorkerId>>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 pub use dynamo_worker_selection::WorkerSelectionPolicyError;
 
@@ -43,8 +55,7 @@ pub use dynamo_worker_selection::WorkerSelectionPolicyError;
 pub type WorkerIdSet = FxHashSet<WorkerId>;
 
 /// A [`WorkerAvailabilityProvider`] whose sets are converted to [`WorkerIdSet`]s once per
-/// set. The frontend's provider returns the same `Arc` until membership changes; a set
-/// built per request (a LoRA filter) is converted per request.
+/// set. Providers retain the same `Arc` until membership changes.
 pub(crate) struct AvailableWorkerIds {
     provider: WorkerAvailabilityProvider,
     /// The last source set and its conversion. Holding the source keeps its address from
@@ -60,8 +71,8 @@ impl AvailableWorkerIds {
         }
     }
 
-    pub(crate) fn get(&self, request: &SchedulingRequest) -> Option<Arc<WorkerIdSet>> {
-        let source = (self.provider)(request)?;
+    pub(crate) fn get(&self) -> Option<Arc<WorkerIdSet>> {
+        let source = (self.provider)()?;
         if let Some(last) = self.last.load().as_deref()
             && Arc::ptr_eq(&last.0, &source)
         {
@@ -72,16 +83,35 @@ impl AvailableWorkerIds {
             .store(Some(Arc::new((source, Arc::clone(&converted)))));
         Some(converted)
     }
+
+    pub(crate) fn refreshed(
+        &self,
+        refresh: &RequestEligibilityRefresh,
+    ) -> Option<Arc<WorkerIdSet>> {
+        narrow_available_workers((self.provider)(), refresh)
+    }
 }
 
-/// Builds a partition's worker-selection policy from the selection slice, the worker type
-/// this router serves, and the partition the policy is for. The composed router's plugin
-/// registry supplies it; the kernel calls it once per partition.
+pub(crate) fn narrow_available_workers(
+    available: Option<Arc<HashSet<WorkerId>>>,
+    refresh: &RequestEligibilityRefresh,
+) -> Option<Arc<WorkerIdSet>> {
+    let narrowed = refresh(available.clone());
+    match (available, narrowed) {
+        (Some(available), Some(narrowed)) => Some(Arc::new(
+            narrowed.intersection(&available).copied().collect(),
+        )),
+        (Some(ids), None) | (None, Some(ids)) => Some(Arc::new(ids.iter().copied().collect())),
+        (None, None) => None,
+    }
+}
+
+/// Builds a partition's worker-selection policy from its context: the selection slice, the
+/// worker type this router serves, and the partition the policy is for. The composed router's
+/// plugin registry supplies it; the kernel calls it once per partition.
 pub type WorkerSelectionPolicyFactory = std::sync::Arc<
     dyn for<'a> Fn(
-            &dynamo_worker_selection::SelectionConfig,
-            dynamo_router_protocol::worker_type::WorkerType,
-            crate::identity::RoutingPartitionRef<'a>,
+            dynamo_worker_selection::WorkerSelectionPolicyContext<'a>,
         ) -> dynamo_worker_selection::WorkerSelectionPolicy
         + Send
         + Sync,
@@ -136,7 +166,7 @@ pub enum KvSchedulerError {
     RequestClassifierPanicked(String),
 
     #[error("request classifier failed: {0}")]
-    RequestClassifierFailed(Arc<dynamo_admission::ClassifierError>),
+    RequestClassifierFailed(Arc<dynamo_admission::RequestClassifierError>),
 
     #[error("request classifier is already tracking request ID {0:?}")]
     DuplicateClassificationRequestId(String),
@@ -316,31 +346,12 @@ impl ScheduleMode {
     }
 }
 
-/// Whether routing identity contributes to per-adapter demand accounting.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AccountingAttribution {
-    #[default]
-    UseRoutingName,
-    Exclude,
-}
-
-impl AccountingAttribution {
-    pub(crate) fn accounting_name(self, routing_name: Option<String>) -> Option<String> {
-        match self {
-            Self::UseRoutingName => routing_name,
-            Self::Exclude => None,
-        }
-    }
-}
-
 /// Validated request accepted by [`LocalScheduler`](super::LocalScheduler).
 pub struct ScheduleRequest {
     pub mode: ScheduleMode,
     pub token_seq: Option<Vec<SequenceHash>>,
     pub block_hashes: Option<Vec<LocalBlockHash>>,
     pub isl_tokens: usize,
-    pub lora_name: Option<String>,
-    pub accounting_attribution: AccountingAttribution,
     pub expected_output_tokens: Option<u32>,
     /// A session-affinity target resolved by the request host.
     ///
@@ -371,9 +382,11 @@ pub struct SchedulingRequest {
     pub mode: ScheduleMode,
     pub token_seq: Option<Vec<SequenceHash>>,
     pub isl_tokens: usize,
-    pub lora_name: Option<String>,
-    pub accounting_attribution: AccountingAttribution,
-    pub expected_output_tokens: Option<u32>,
+    /// What the caller sent with the request: its expected output length and its two
+    /// priorities. One value, so the [`RequestInfo`](dynamo_worker_selection::RequestInfo)
+    /// of the selection request and of a dispatch head borrows it, and building either
+    /// reads none of the three. The classifier's request holds a copy.
+    pub caller_hints: CallerHints,
 
     // Routing constraints and request-level config.
     /// Affinity target with the same default-versus-custom policy semantics as
@@ -384,8 +397,6 @@ pub struct SchedulingRequest {
     pub routing_constraints: RoutingConstraints,
     pub router_config_override: Option<RouterConfigOverride>,
     pub track_prefill_tokens: bool,
-    pub priority_jump: f64,
-    pub strict_priority: u32,
     pub policy_class: Option<String>,
     pub session_context: Option<SessionContext>,
 
@@ -635,22 +646,18 @@ mod tests {
         );
 
         SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq,
             isl_tokens,
-            lora_name: None,
-            expected_output_tokens: None,
+            caller_hints: Default::default(),
             affinity_target: None,
             pinned_worker: None,
             allowed_worker_ids: None,
             routing_constraints: RoutingConstraints::default(),
             router_config_override: None,
             track_prefill_tokens: false,
-            priority_jump: 0.0,
-            strict_priority: 0,
             policy_class: None,
             session_context: None,
             overlap: OverlapSignals {
@@ -710,18 +717,35 @@ mod tests {
         let source = Arc::new(ArcSwapOption::from_pointee(HashSet::from([1, 2])));
         let ids = AvailableWorkerIds::new({
             let source = Arc::clone(&source);
-            Arc::new(move |_: &SchedulingRequest| source.load_full())
+            Arc::new(move || source.load_full())
         });
-        let request = request_with_decode_load(16, None, 0, 0, WorkerWithDpRank::from_worker_id(1));
-
-        let first = ids.get(&request).unwrap();
+        let first = ids.get().unwrap();
         assert_eq!(*first, WorkerIdSet::from_iter([1, 2]));
-        assert!(Arc::ptr_eq(&first, &ids.get(&request).unwrap()));
+        assert!(Arc::ptr_eq(&first, &ids.get().unwrap()));
 
         source.store(Some(Arc::new(HashSet::from([3]))));
-        assert_eq!(*ids.get(&request).unwrap(), WorkerIdSet::from_iter([3]));
+        assert_eq!(*ids.get().unwrap(), WorkerIdSet::from_iter([3]));
 
         source.store(None);
-        assert!(ids.get(&request).is_none());
+        assert!(ids.get().is_none());
+    }
+
+    #[test]
+    fn request_eligibility_cannot_widen_availability_or_open_an_empty_answer() {
+        let refresh: RequestEligibilityRefresh = Arc::new(|available| {
+            assert_eq!(available.as_deref(), Some(&HashSet::from([1, 2])));
+            Some(Arc::new(HashSet::from([2, 3])))
+        });
+        assert_eq!(
+            *narrow_available_workers(Some(Arc::new(HashSet::from([1, 2]))), &refresh).unwrap(),
+            WorkerIdSet::from_iter([2]),
+        );
+        let empty: RequestEligibilityRefresh = Arc::new(|_| Some(Arc::new(HashSet::new())));
+        assert!(narrow_available_workers(None, &empty).unwrap().is_empty());
+        let unchanged: RequestEligibilityRefresh = Arc::new(|_| None);
+        assert_eq!(
+            *narrow_available_workers(Some(Arc::new(HashSet::from([1]))), &unchanged).unwrap(),
+            WorkerIdSet::from_iter([1]),
+        );
     }
 }

@@ -24,6 +24,7 @@ else:
 
 from dynamo._core import Endpoint
 from dynamo.common.configuration.groups.router_args import build_router_config
+from dynamo.common.constants import SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY
 from dynamo.common.native_offloading import NATIVE_OFFLOADING_CAPACITY_RUNTIME_KEY
 from dynamo.common.token_budget import TokenBudget, publish_token_budget
 from dynamo.common.utils.media_decoder import (
@@ -43,8 +44,11 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
+    sglang_mm_routing_mode,
+    sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
+    supports_full_assistant_ebnf,
 )
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import DynamoConfig, use_modelexpress_remote_instance
@@ -85,15 +89,17 @@ def publish_sglang_structural_tag_reasoning_policy(
     engine: Optional[sgl.Engine],
     server_args: ServerArgs,
 ) -> None:
-    """Advertise the native gate that consumes reasoning before guided output."""
+    """Advertise whether a native gate can defer guided output until reasoning ends."""
     # vLLM also publishes grammar timing through runtime metadata.
     # SGLang's exclusion additionally depends on require_reasoning per request.
     parser = getattr(server_args, "reasoning_parser", None)
-    if (
-        engine is None
-        or not parser
-        or getattr(server_args, "skip_tokenizer_init", False)
-    ):
+    if not parser:
+        # Only a known absence proves that the native gate cannot defer JSON.
+        runtime_config.set_engine_specific(
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, json.dumps(False)
+        )
+        return
+    if engine is None or getattr(server_args, "skip_tokenizer_init", False):
         return
     tokenizer = getattr(engine.tokenizer_manager, "tokenizer", None)
     if (
@@ -104,8 +110,8 @@ def publish_sglang_structural_tag_reasoning_policy(
         )
     ):
         return
-    # Match the scheduler's gate initialization, including disabled gates when
-    # the reasoning terminator cannot be encoded by the initialized tokenizer.
+    # SGLang rejects an unencodable reasoning terminator. Failure to verify it
+    # here must not advertise immediate grammar activation.
     reasoner = ReasoningParser(
         model_type=parser, stream_reasoning=False, tokenizer=tokenizer
     )
@@ -135,7 +141,7 @@ def _supports_systemone_serial(
     output_type: ModelType,
     worker_type: WorkerType,
 ) -> bool:
-    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23 execution profile.
+    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23/1.0.0 execution profile.
 
     CUDA is the qualified deployment; device support is not validated here,
     and XPU remains unqualified.
@@ -165,10 +171,13 @@ def _supports_systemone_serial(
     if not eligible:
         return False
     installed = version("sglang")
-    if re.fullmatch(r"0\.5\.(?:19|22|23)(?:\+cu[0-9]+)?", installed) is None:
+    if (
+        re.fullmatch(r"(?:0\.5\.(?:19|22|23)|1\.0\.0)(?:\+cu[0-9]+)?", installed)
+        is None
+    ):
         logging.warning(
             "Decision scoring is disabled: the serial worker uses SGLang %s; "
-            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, or 0.5.23",
+            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, 0.5.23, or 1.0.0",
             installed,
         )
         return False
@@ -263,8 +272,19 @@ async def _register_model_with_runtime_config(
         True if registration succeeded, False otherwise.
     """
     runtime_config = await get_runtime_config(engine, server_args, dynamo_args)
+    canonical_block_ids = (
+        engine is not None
+        and dynamo_args.use_kv_events
+        and sglang_mm_routing_mode(engine, server_args).request_cache_scope
+    )
     if runtime_config is not None and forwards_kv_hints:
-        publish_kvcr_hint_capabilities(runtime_config, engine, server_args, worker_type)
+        publish_kvcr_hint_capabilities(
+            runtime_config,
+            engine,
+            server_args,
+            worker_type,
+            canonical_block_ids=canonical_block_ids,
+        )
         if inventory_sources(engine):
             runtime_config.kv_event_source_mode = "state_agent_v2"
 
@@ -352,12 +372,25 @@ async def _register_model_with_runtime_config(
         getattr(dynamo_args, "router_advertisement", None)
     )
     try:
+        model_path = dynamo_args.model_source_uri or _register_model_source_path(
+            engine, server_args
+        )
+        indexer_identity = None
+        if canonical_block_ids:
+            # Keep the model identity when replacing the default semantics.
+            # Metadata downloads can give identical models different temp paths.
+            indexer_identity = {
+                "semantics": {
+                    "model_source": dynamo_args.model_source_uri
+                    or server_args.model_path,
+                    "kv_event_block_id_scheme": "dynamo-canonical-v1",
+                }
+            }
         await register_model(
             input_type,
             output_type,
             endpoint,
-            dynamo_args.model_source_uri
-            or _register_model_source_path(engine, server_args),
+            model_path,
             server_args.served_model_name,
             kv_cache_block_size=kv_cache_block_size,
             runtime_config=runtime_config,
@@ -374,6 +407,7 @@ async def _register_model_with_runtime_config(
             ignore_weights=use_modelexpress_remote_instance(server_args),
             max_gpu_lora_count=max_gpu_lora_count,
             model_aliases=aliases or None,
+            indexer_identity=indexer_identity,
         )
         logging.info("Successfully registered LLM with runtime config")
         return True
@@ -620,9 +654,11 @@ def _get_token_budget(engine: sgl.Engine, server_args: ServerArgs) -> TokenBudge
     tokenizer_manager = engine.tokenizer_manager
 
     return TokenBudget(
-        # Speculative decoding reserves draft-token space inside context_len.
+        # Speculative decoding reserves draft-token space inside the request limit.
         combined_limit=max(
-            0, tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens
+            0,
+            sglang_request_token_limit(tokenizer_manager)
+            - tokenizer_manager.num_reserved_tokens,
         ),
         reject_prompt_overflow=not server_args.allow_auto_truncate,
         reject_total_overflow=(
@@ -682,6 +718,10 @@ async def get_runtime_config(
     # set reasoning parser and tool call parser
     runtime_config.reasoning_parser = dynamo_args.dyn_reasoning_parser
     runtime_config.tool_call_parser = dynamo_args.dyn_tool_call_parser
+    if llm_handler and supports_full_assistant_ebnf():
+        runtime_config.set_engine_specific(
+            SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY, json.dumps(True)
+        )
     # Frontend-decoded media uses the regular LLM handlers, which forward the
     # reasoning gate. Dedicated multimodal pipelines register through an encoder;
     # diffusion handlers do not forward the gate.
