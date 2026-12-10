@@ -20,10 +20,9 @@ Add these settings to a working deployment, keeping its model, discovery, and KV
 
 ## Check the Tools in Your Image
 
-Check `command -v numactl` in the Linux environment that will run each component. The SGLang
-CUDA runtime and dedicated frontend image definitions covered here lack the executable;
-vLLM and TensorRT-LLM runtime images include it. If it is missing, install the binding and
-diagnostic packages during an Ubuntu image build:
+Check `command -v numactl` in the Linux environment that will run each component. The vLLM,
+SGLang CUDA, and TensorRT-LLM runtime images include it; the dedicated frontend image lacks
+it. If it is missing, install the binding and diagnostic packages during an Ubuntu image build:
 
 ```bash
 apt-get update
@@ -148,28 +147,29 @@ and [binding implementation](https://github.com/vllm-project/vllm/blob/v0.32.0/v
 
 ## Bind SGLang Workers
 
-Dynamo accepts SGLang's native `ServerArgs`. SGLang `0.5.22` enables automatic discovery and V2
-binding by default, but the current CUDA runtime image lacks the required `numactl` binary.
-Check `command -v numactl` and install it in a derived image; otherwise automatic V2 binding
-silently skips with a DEBUG-level message. With the binary installed:
+Dynamo accepts SGLang's native `ServerArgs`. SGLang `1.0.0` enables automatic discovery and V2
+binding by default, and the SGLang CUDA runtime image includes the `numactl` binary that V2
+binding runs. On a host with more than one NUMA node, the default launch binds each worker:
 
 ```bash
-SGLANG_AUTO_NUMA_BIND=1 \
-SGLANG_NUMA_BIND_V2=1 \
-SGLANG_SET_CPU_AFFINITY=0 \
 python3 -m dynamo.sglang \
   --model-path Qwen/Qwen3-8B \
   --tp-size 4
 ```
 
-**CPU:** V2 binds each scheduler before its Python interpreter starts. It uses `--cpunodebind`,
-or `--physcpubind` for the allowed subset of CPUs on that node. For the four-GPU mapping above,
-add `--numa-node 0 0 1 1`, or `numa_node: [0, 0, 1, 1]` in a native config file. The index is the
-scheduler's local GPU ID; account for device visibility and `--base-gpu-id`.
-Leave `SGLANG_SET_CPU_AFFINITY=0`; its separate CPU partitioning can conflict with NUMA binding.
+In a custom image without `numactl`, automatic V2 binding skips with only a DEBUG-level message;
+check `command -v numactl`.
 
-**Memory:** V2 tries strict `--membind`, then `--preferred`, then CPU-only binding. Automatic
-discovery can skip binding when NUMA support or memory-policy permissions are missing.
+**CPU:** V2 binds each scheduler before its Python interpreter starts. It uses `--cpunodebind`,
+or `--physcpubind` for the allowed subset of CPUs on that node. To override discovery for the
+four-GPU mapping above, add `--numa-node 0 0 1 1`, or `numa_node: [0, 0, 1, 1]` in a native config
+file. The index is the scheduler's local GPU ID; account for device visibility and `--base-gpu-id`.
+Leave `SGLANG_SET_CPU_AFFINITY` off, its default; its separate CPU partitioning can conflict with
+NUMA binding.
+
+**Memory:** V2 tries strict `--membind`, then `--preferred`, then CPU-only binding, and logs a
+warning when it falls back. If the container cannot set a memory policy, V2 binds CPUs only and
+logs that `SYS_NICE` would also bind host memory.
 Set `SGLANG_NUMA_BIND_V2=0` for legacy in-process CPU affinity and preferred memory through
 `libnuma`, without the binary. To disable automatic binding, set `SGLANG_AUTO_NUMA_BIND=0` and
 omit the explicit node mapping.
@@ -182,9 +182,9 @@ startup; the flag does not guarantee strict memory placement.
 **NIC:** Follow [Select Local NICs for RDMA KV Transfer](#select-local-nics-for-rdma-kv-transfer)
 for per-GPU Mooncake device mapping or NIXL/UCX selection, according to the transfer backend.
 
-See SGLang's [environment defaults](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/environ.py#L1565),
-[binding implementation](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/utils/numa_utils.py),
-and [legacy scheduler path](https://github.com/sgl-project/sglang/blob/v0.5.21/python/sglang/srt/managers/scheduler.py#L6021).
+See SGLang's [environment defaults](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/environ.py#L2060-L2065),
+[binding implementation](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/utils/numa_utils.py),
+and [legacy scheduler path](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/managers/scheduler.py#L7106-L7112).
 
 ## Bind TensorRT-LLM Workers
 
@@ -340,12 +340,14 @@ leaves its other HCAs eligible. See the
 [vLLM mapping implementation](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/executor/vllm_net_devices.py#L174)
 and [UCX device-list semantics](https://github.com/openucx/ucx/blob/v1.21.0/src/ucp/core/ucp_context.c#L621).
 
-SGLang `0.5.22` defaults to Mooncake. Select its NICs with `--disaggregation-ib-device mlx5_0`,
+SGLang `1.0.0` defaults to Mooncake. Select its NICs with `--disaggregation-ib-device mlx5_0`,
 a shared comma-separated list, or a per-GPU map such as
 `--disaggregation-ib-device '{"0":"mlx5_0","1":"mlx5_6"}'`. Replace the mapping and cover every
-worker GPU; the keys are GPU IDs, not NUMA nodes. UCX settings apply only when
-`--disaggregation-transfer-backend nixl` selects NIXL with UCX. See the
-[SGLang transfer options](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/arg_groups/fields/disagg.py#L65-L84).
+worker GPU; the keys are process-visible GPU IDs (after `CUDA_VISIBLE_DEVICES`), not NUMA nodes.
+The same option works with NIXL over UCX (`--disaggregation-transfer-backend nixl`); use HCA
+names without port suffixes there. UCX settings apply only with NIXL, and a non-empty
+`UCX_NET_DEVICES` takes precedence over the option, including a per-GPU map. See the
+[SGLang transfer options](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/fields/disagg.py#L65-L87).
 
 For NIXL with UCX, a backend `device_list` can override `UCX_NET_DEVICES`; inspect the connector's
 config. `NCCL_IB_HCA` and `NCCL_SOCKET_IFNAME` configure NCCL only. See the
