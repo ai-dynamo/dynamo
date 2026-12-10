@@ -168,31 +168,31 @@ mod tests {
     }
 
     #[test]
-    fn chat_user_message() {
-        let req = chat_request_with_messages(vec![ChatCompletionRequestMessage::User(
-            ChatCompletionRequestUserMessage {
-                content: ChatCompletionRequestUserMessageContent::Text("hello".into()),
-                name: None,
-            },
-        )]);
-        assert_eq!(classify_chat_request(&req), InputTrigger::UserMessage);
-    }
-
-    #[test]
-    fn chat_tool_result() {
-        let req = chat_request_with_messages(vec![ChatCompletionRequestMessage::Tool(
-            ChatCompletionRequestToolMessage {
-                content: ChatCompletionRequestToolMessageContent::Text("42".into()),
-                tool_call_id: "call-1".into(),
-            },
-        )]);
-        assert_eq!(classify_chat_request(&req), InputTrigger::ToolResult);
-    }
-
-    #[test]
-    fn chat_other_empty_messages() {
-        let req = chat_request_with_messages(vec![]);
-        assert_eq!(classify_chat_request(&req), InputTrigger::Other);
+    fn chat_request_classification() {
+        for (messages, expected) in [
+            (
+                vec![ChatCompletionRequestMessage::User(
+                    ChatCompletionRequestUserMessage {
+                        content: ChatCompletionRequestUserMessageContent::Text("hello".into()),
+                        name: None,
+                    },
+                )],
+                InputTrigger::UserMessage,
+            ),
+            (
+                vec![ChatCompletionRequestMessage::Tool(
+                    ChatCompletionRequestToolMessage {
+                        content: ChatCompletionRequestToolMessageContent::Text("42".into()),
+                        tool_call_id: "call-1".into(),
+                    },
+                )],
+                InputTrigger::ToolResult,
+            ),
+            (vec![], InputTrigger::Other),
+        ] {
+            let req = chat_request_with_messages(messages);
+            assert_eq!(classify_chat_request(&req), expected);
+        }
     }
 
     fn response_request_with_easy_messages(role: ResponseRole) -> NvCreateResponse {
@@ -240,92 +240,103 @@ mod tests {
     }
 
     #[test]
-    fn responses_tool_outputs() {
-        for item in [
-            serde_json::json!({
-                "type": "function_call_output",
-                "call_id": "function-1",
-                "output": "ok",
-            }),
-            serde_json::json!({
-                "type": "tool_search_output",
-                "execution": "client",
-                "tools": [],
-            }),
-            serde_json::json!({
-                "type": "computer_call_output",
-                "call_id": "computer-1",
-                "output": {
-                    "type": "computer_screenshot",
-                    "image_url": "https://example.com/screenshot.png",
-                },
-            }),
-            serde_json::json!({
-                "type": "local_shell_call_output",
-                "id": "shell-1",
-                "output": "done",
-            }),
-            serde_json::json!({
-                "type": "shell_call_output",
-                "call_id": "shell-2",
-                "output": [],
-            }),
-            serde_json::json!({
-                "type": "apply_patch_call_output",
-                "call_id": "patch-1",
-                "status": "completed",
-            }),
-            serde_json::json!({
-                "type": "custom_tool_call_output",
-                "call_id": "custom-1",
-                "output": "done",
-            }),
+    fn responses_tool_and_non_tool_items() {
+        for (item, expected) in [
+            (
+                serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": "function-1",
+                    "output": "ok",
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "tool_search_output",
+                    "execution": "client",
+                    "tools": [],
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "computer_call_output",
+                    "call_id": "computer-1",
+                    "output": {
+                        "type": "computer_screenshot",
+                        "image_url": "https://example.com/screenshot.png",
+                    },
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "local_shell_call_output",
+                    "id": "shell-1",
+                    "output": "done",
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "shell_call_output",
+                    "call_id": "shell-2",
+                    "output": [],
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "apply_patch_call_output",
+                    "call_id": "patch-1",
+                    "status": "completed",
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "custom_tool_call_output",
+                    "call_id": "custom-1",
+                    "output": "done",
+                }),
+                InputTrigger::ToolResult,
+            ),
+            (
+                serde_json::json!({
+                    "type": "tool_search_output",
+                    "execution": "server",
+                    "tools": [],
+                }),
+                InputTrigger::Other,
+            ),
+            (
+                serde_json::json!({
+                    "type": "tool_search_output",
+                    "tools": [],
+                }),
+                InputTrigger::Other,
+            ),
+            (
+                serde_json::json!({
+                    "type": "function_call",
+                    "arguments": "{}",
+                    "call_id": "function-1",
+                    "name": "get_weather",
+                }),
+                InputTrigger::Other,
+            ),
+            (
+                serde_json::json!({
+                    "type": "mcp_approval_response",
+                    "approval_request_id": "approval-1",
+                    "approve": true,
+                }),
+                InputTrigger::Other,
+            ),
         ] {
             assert_eq!(
                 classify_response_request(&response_request_with_item(item)),
-                InputTrigger::ToolResult
-            );
-        }
-    }
-
-    #[test]
-    fn responses_hosted_or_unspecified_tool_search_outputs_are_not_tool_results() {
-        for item in [
-            serde_json::json!({
-                "type": "tool_search_output",
-                "execution": "server",
-                "tools": [],
-            }),
-            serde_json::json!({
-                "type": "tool_search_output",
-                "tools": [],
-            }),
-        ] {
-            assert_eq!(
-                classify_response_request(&response_request_with_item(item)),
-                InputTrigger::Other
-            );
-        }
-    }
-
-    #[test]
-    fn responses_tool_calls_and_approval_responses_are_not_tool_outputs() {
-        for item in [
-            serde_json::json!({
-                "type": "function_call",
-                "arguments": "{}",
-                "call_id": "function-1",
-                "name": "get_weather",
-            }),
-            serde_json::json!({
-                "type": "mcp_approval_response",
-                "approval_request_id": "approval-1",
-                "approve": true,
-            }),
-        ] {
-            assert_eq!(
-                classify_response_request(&response_request_with_item(item)),
-                InputTrigger::Other
+                expected
             );
         }
     }

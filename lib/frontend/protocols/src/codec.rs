@@ -305,217 +305,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_message_with_all_fields() {
-        let sample_data = r#"id: 123
-event: test
-data: {"message": "Hello World"}
-: This is a comment
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            assert_eq!(message.id, Some("123".to_string()));
-            assert_eq!(message.event, Some("test".to_string()));
-            assert_eq!(
-                message.comments,
-                Some(vec!["This is a comment".to_string()])
-            );
-            let data: TestData = message.decode_data().unwrap();
-            assert_eq!(data.message, "Hello World".to_string());
-        } else {
-            panic!("Expected a message");
+    async fn test_sse_line_codec_cases() {
+        enum DataExpectation<'a> {
+            Decoded(&'a str),
+            DecodeErr,
+            Absent,
         }
-    }
 
-    #[tokio::test]
-    async fn test_message_with_only_data() {
-        let sample_data = r#"data: {"message": "Just some data"}
+        let cases = [
+            (
+                "id: 123\nevent: test\ndata: {\"message\": \"Hello World\"}\n: This is a comment\n\n",
+                Some((
+                    Some("123"),
+                    Some("test"),
+                    Some(vec!["This is a comment"]),
+                    DataExpectation::Decoded("Hello World"),
+                )),
+            ),
+            (
+                "data: {\"message\": \"Just some data\"}\n\n",
+                Some((None, None, None, DataExpectation::Decoded("Just some data"))),
+            ),
+            (
+                ": This is a comment\n\n",
+                Some((
+                    None,
+                    None,
+                    Some(vec!["This is a comment"]),
+                    DataExpectation::Absent,
+                )),
+            ),
+            (
+                ": First comment\n: Second comment\n\n",
+                Some((
+                    None,
+                    None,
+                    Some(vec!["First comment", "Second comment"]),
+                    DataExpectation::Absent,
+                )),
+            ),
+            (
+                "id: 456\ndata: {\"message\": \"Partial data\"}\n\n",
+                Some((
+                    Some("456"),
+                    None,
+                    None,
+                    DataExpectation::Decoded("Partial data"),
+                )),
+            ),
+            (
+                "data: {\"message\": \"Invalid JSON\n\n",
+                Some((None, None, None, DataExpectation::DecodeErr)),
+            ),
+            (
+                "id: 789\nevent: test_event\n\n",
+                Some((
+                    Some("789"),
+                    Some("test_event"),
+                    None,
+                    DataExpectation::Absent,
+                )),
+            ),
+            ("data:\n\n", None),
+            (
+                "data: {\"message\": \"Line1\"}\ndata: {\"message\": \"Line2\"}\n\n",
+                Some((None, None, None, DataExpectation::DecodeErr)),
+            ),
+            (
+                "unknown: value\ndata: {\"message\": \"Hello\"}\n\n",
+                Some((None, None, None, DataExpectation::Decoded("Hello"))),
+            ),
+        ];
 
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            assert!(message.id.is_none());
-            assert!(message.event.is_none());
-            assert!(message.comments.is_none());
-            let data: TestData = message.decode_data().unwrap();
-            assert_eq!(data.message, "Just some data".to_string());
-        } else {
-            panic!("Expected a message");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_only_comment() {
-        let sample_data = r#": This is a comment
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            assert!(message.id.is_none());
-            assert!(message.event.is_none());
-            assert!(message.data.is_none());
-            assert_eq!(
-                message.comments,
-                Some(vec!["This is a comment".to_string()])
-            );
-        } else {
-            panic!("Expected a message");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_multiple_comments() {
-        let sample_data = r#": First comment
-: Second comment
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            assert!(message.id.is_none());
-            assert!(message.event.is_none());
-            assert!(message.data.is_none());
-            assert_eq!(
-                message.comments,
-                Some(vec![
-                    "First comment".to_string(),
-                    "Second comment".to_string()
-                ])
-            );
-        } else {
-            panic!("Expected a message");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_partial_fields() {
-        let sample_data = r#"id: 456
-data: {"message": "Partial data"}
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            assert_eq!(message.id, Some("456".to_string()));
-            assert!(message.event.is_none());
-            assert!(message.comments.is_none());
-            let data: TestData = message.decode_data().unwrap();
-            assert_eq!(data.message, "Partial data".to_string());
-        } else {
-            panic!("Expected a message");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_invalid_json_data() {
-        let sample_data = r#"data: {"message": "Invalid JSON
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(result) = framed.next().await {
-            match result {
-                Ok(message) => {
-                    // got a message, but it has invalid json
-                    let data = message.decode_data::<TestData>();
-                    assert!(data.is_err(), "Expected an error; got {:?}", data);
+        for (raw, expected) in cases {
+            let mut framed = FramedRead::new(Cursor::new(raw), SseLineCodec::new());
+            match (framed.next().await, expected) {
+                (None, None) => {}
+                (
+                    Some(Ok(message)),
+                    Some((expected_id, expected_event, expected_comments, expected_data)),
+                ) => {
+                    assert_eq!(message.id.as_deref(), expected_id, "for {raw:?}");
+                    assert_eq!(message.event.as_deref(), expected_event, "for {raw:?}");
+                    let expected_comments = expected_comments
+                        .map(|v| v.into_iter().map(str::to_string).collect::<Vec<_>>());
+                    assert_eq!(message.comments, expected_comments, "for {raw:?}");
+                    match expected_data {
+                        DataExpectation::Decoded(text) => {
+                            let data: TestData = message.decode_data().unwrap();
+                            assert_eq!(data.message, text, "for {raw:?}");
+                        }
+                        DataExpectation::DecodeErr => {
+                            assert!(message.decode_data::<TestData>().is_err(), "for {raw:?}");
+                        }
+                        DataExpectation::Absent => {
+                            assert!(message.data.is_none(), "for {raw:?}");
+                        }
+                    }
                 }
-                _ => panic!("Expected a message"),
+                (actual, _) => panic!("unexpected result for {raw:?}: {actual:?}"),
             }
-        } else {
-            panic!("Expected an error");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_missing_data_field() {
-        let sample_data = r#"id: 789
-event: test_event
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            assert_eq!(message.id, Some("789".to_string()));
-            assert_eq!(message.event, Some("test_event".to_string()));
-            assert!(message.data.is_none());
-            assert!(message.comments.is_none());
-        } else {
-            panic!("Expected a message");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_empty_data_field() {
-        let sample_data = r#"data:
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(result) = framed.next().await {
-            match result {
-                Ok(_) => {
-                    panic!("Expected no message");
-                }
-                Err(e) => panic!("Unexpected error: {}", e),
-            }
-        } else {
-            // no message is emitted
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_multiple_data_lines() {
-        let sample_data = r#"data: {"message": "Line1"}
-data: {"message": "Line2"}
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(result) = framed.next().await {
-            match result {
-                Ok(message) => {
-                    // got a message with data, but the data is junk
-                    let data = message.decode_data::<TestData>();
-                    assert!(data.is_err(), "Expected an error; got {:?}", data);
-                }
-                _ => panic!("Expected a message"),
-            }
-        } else {
-            panic!("Expected an error");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_message_with_unrecognized_field() {
-        let sample_data = r#"unknown: value
-data: {"message": "Hello"}
-
-"#;
-        let cursor = Cursor::new(sample_data);
-        let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
-        if let Some(Ok(message)) = framed.next().await {
-            // Unrecognized fields are ignored
-            assert!(message.id.is_none());
-            assert!(message.event.is_none());
-            assert!(message.comments.is_none());
-            let data: TestData = message.decode_data().unwrap();
-            assert_eq!(data.message, "Hello".to_string());
-        } else {
-            panic!("Expected a message");
         }
     }
 
@@ -632,47 +521,31 @@ data: [DONE]
     async fn test_openai_chat_stream() {
         use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 
-        // let cursor = Cursor::new(SAMPLE_CHAT_DATA);
-        // let mut framed = FramedRead::new(cursor, SseLineCodec::new());
-
         let mut stream = create_message_stream(SAMPLE_CHAT_DATA);
-
         let mut counter = 0;
 
-        loop {
-            match stream.next().await {
-                Some(Ok(message)) => {
-                    let delta: NvCreateChatCompletionStreamResponse =
-                        serde_json::from_str(&message.data.unwrap()).unwrap();
-                    counter += 1;
-                    println!("counter: {}", counter);
-                    println!("delta: {:?}", delta);
-                }
-                Some(Err(e)) => {
-                    panic!("Error: {:?}", e);
-                }
-                None => {
-                    break;
-                }
-            }
+        while let Some(item) = stream.next().await {
+            let message = item.expect("SSE message should decode");
+            let delta: NvCreateChatCompletionStreamResponse =
+                serde_json::from_str(&message.data.unwrap()).unwrap();
+            assert_eq!(delta.inner.object, "chat.completion.chunk");
+            counter += 1;
         }
 
         assert_eq!(counter, 47);
     }
 
     #[test]
-    fn test_successful_conversion() {
-        let message = Message {
+    fn test_message_try_into_annotated_cases() {
+        let valid = Message {
             id: Some("123".to_string()),
             event: Some("update".to_string()),
             data: Some(r#"{"message": "Hello World"}"#.to_string()),
             comments: Some(vec!["Some comment".to_string()]),
         };
-
-        let annotated: Annotated<TestData> = message.try_into().unwrap();
-
-        assert_eq!(annotated.id, Some("123".to_string()));
-        assert_eq!(annotated.event, Some("update".to_string()));
+        let annotated: Annotated<TestData> = valid.try_into().unwrap();
+        assert_eq!(annotated.id.as_deref(), Some("123"));
+        assert_eq!(annotated.event.as_deref(), Some("update"));
         assert_eq!(annotated.comment, Some(vec!["Some comment".to_string()]));
         assert_eq!(
             annotated.data,
@@ -680,65 +553,50 @@ data: [DONE]
                 message: "Hello World".to_string()
             })
         );
-    }
 
-    #[test]
-    fn test_error_event_with_comments() {
-        let message = Message {
-            id: Some("456".to_string()),
-            event: Some("error".to_string()),
-            data: Some("Error data".to_string()),
-            comments: Some(vec!["An error occurred".to_string()]),
-        };
-
-        let result: Result<Annotated<TestData>, _> = message.try_into();
-
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "An error occurred".to_string());
-    }
-
-    #[test]
-    fn test_error_event_without_comments() {
-        let message = Message {
-            id: Some("789".to_string()),
-            event: Some("error".to_string()),
-            data: Some("Error data".to_string()),
-            comments: None,
-        };
-
-        let result: Result<Annotated<TestData>, _> = message.try_into();
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_invalid_json_data() {
-        let message = Message {
-            id: None,
-            event: Some("update".to_string()),
-            data: Some("Invalid JSON".to_string()),
-            comments: None,
-        };
-
-        let result: Result<Annotated<TestData>, _> = message.try_into();
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_missing_data_field() {
-        let message = Message {
+        let missing_data = Message {
             id: None,
             event: Some("update".to_string()),
             data: None,
             comments: None,
         };
-
-        let result: Result<Annotated<TestData>, _> = message.try_into();
-
-        assert!(result.is_ok());
-        let annotated = result.unwrap();
+        let annotated: Annotated<TestData> = missing_data.try_into().unwrap();
         assert!(annotated.data.is_none());
-        assert_eq!(annotated.event, Some("update".to_string()));
+        assert_eq!(annotated.event.as_deref(), Some("update"));
+
+        for (message, expected_exact_err) in [
+            (
+                Message {
+                    id: Some("456".to_string()),
+                    event: Some("error".to_string()),
+                    data: Some("Error data".to_string()),
+                    comments: Some(vec!["An error occurred".to_string()]),
+                },
+                Some("An error occurred"),
+            ),
+            (
+                Message {
+                    id: Some("789".to_string()),
+                    event: Some("error".to_string()),
+                    data: Some("Error data".to_string()),
+                    comments: None,
+                },
+                None,
+            ),
+            (
+                Message {
+                    id: None,
+                    event: Some("update".to_string()),
+                    data: Some("Invalid JSON".to_string()),
+                    comments: None,
+                },
+                None,
+            ),
+        ] {
+            let err = TryInto::<Annotated<TestData>>::try_into(message).unwrap_err();
+            if let Some(expected) = expected_exact_err {
+                assert_eq!(err, expected);
+            }
+        }
     }
 }

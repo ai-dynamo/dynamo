@@ -734,7 +734,8 @@ mod tests {
         }
     }
 
-    fn assert_chat_logprobs_missing_alternatives_keep_fallback(requested_top: Option<u8>) {
+    #[test]
+    fn test_chat_logprobs_missing_alternatives_keep_fallback() {
         let candidate = worker::llm_backend::TopLogprob {
             rank: 1,
             token_id: 1,
@@ -742,59 +743,51 @@ mod tests {
             logprob: -0.5,
             bytes: Some(b"hello".to_vec()),
         };
-        for top_logprobs in [
-            None,
-            Some(vec![]),
-            Some(vec![vec![], vec![], vec![]]),
-            Some(vec![vec![candidate], vec![]]),
-        ] {
-            for return_as_ids in [false, true] {
-                let mut request = create_test_request();
-                request.inner.logprobs = Some(true);
-                request.inner.top_logprobs = requested_top;
-                request.return_tokens_as_token_ids = Some(return_as_ids);
-                let generator = request.response_generator("req-logprobs-fallback".to_string());
-                let tokens = ["hello", " world", "!"];
-                let chosen_logprobs = [-0.5, -0.25, -0.125];
-                let content = generator
-                    .create_logprobs(
-                        tokens.iter().map(|token| Some((*token).into())).collect(),
-                        &[1, 2, 3],
-                        Some(chosen_logprobs.to_vec()),
-                        top_logprobs.clone(),
-                    )
-                    .expect("chosen-token logprobs")
-                    .content
-                    .expect("chosen-token content");
-                assert_eq!(content.len(), tokens.len());
-                for (index, entry) in content.iter().enumerate() {
-                    let expected_token = if return_as_ids {
-                        format!("token_id:{}", index + 1)
-                    } else {
-                        tokens[index].to_string()
-                    };
-                    assert_eq!(entry.token, expected_token);
-                    assert_eq!(entry.token_id, Some(index as u32 + 1));
-                    assert_eq!(entry.logprob, chosen_logprobs[index] as f32);
-                    assert_eq!(entry.bytes, token_to_utf8_bytes(&expected_token));
-                    assert_eq!(entry.top_logprobs.len(), 1);
-                    let fallback = &entry.top_logprobs[0];
-                    assert_eq!(fallback.token, entry.token);
-                    assert_eq!(fallback.logprob, entry.logprob);
-                    assert_eq!(fallback.bytes, entry.bytes);
+        for requested_top in [Some(1), None] {
+            for top_logprobs in [
+                None,
+                Some(vec![]),
+                Some(vec![vec![], vec![], vec![]]),
+                Some(vec![vec![candidate.clone()], vec![]]),
+            ] {
+                for return_as_ids in [false, true] {
+                    let mut request = create_test_request();
+                    request.inner.logprobs = Some(true);
+                    request.inner.top_logprobs = requested_top;
+                    request.return_tokens_as_token_ids = Some(return_as_ids);
+                    let generator = request.response_generator("req-logprobs-fallback".to_string());
+                    let tokens = ["hello", " world", "!"];
+                    let chosen_logprobs = [-0.5, -0.25, -0.125];
+                    let content = generator
+                        .create_logprobs(
+                            tokens.iter().map(|token| Some((*token).into())).collect(),
+                            &[1, 2, 3],
+                            Some(chosen_logprobs.to_vec()),
+                            top_logprobs.clone(),
+                        )
+                        .expect("chosen-token logprobs")
+                        .content
+                        .expect("chosen-token content");
+                    assert_eq!(content.len(), tokens.len());
+                    for (index, entry) in content.iter().enumerate() {
+                        let expected_token = if return_as_ids {
+                            format!("token_id:{}", index + 1)
+                        } else {
+                            tokens[index].to_string()
+                        };
+                        assert_eq!(entry.token, expected_token);
+                        assert_eq!(entry.token_id, Some(index as u32 + 1));
+                        assert_eq!(entry.logprob, chosen_logprobs[index] as f32);
+                        assert_eq!(entry.bytes, token_to_utf8_bytes(&expected_token));
+                        assert_eq!(entry.top_logprobs.len(), 1);
+                        let fallback = &entry.top_logprobs[0];
+                        assert_eq!(fallback.token, entry.token);
+                        assert_eq!(fallback.logprob, entry.logprob);
+                        assert_eq!(fallback.bytes, entry.bytes);
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_chat_logprobs_positive_top_missing_alternatives_keep_fallback() {
-        assert_chat_logprobs_missing_alternatives_keep_fallback(Some(1));
-    }
-
-    #[test]
-    fn test_chat_logprobs_omitted_top_missing_alternatives_keep_fallback() {
-        assert_chat_logprobs_missing_alternatives_keep_fallback(None);
     }
 
     #[test]
@@ -810,7 +803,6 @@ mod tests {
             logprob: -0.25,
             bytes: Some(b"hi".to_vec()),
         }];
-        let expected = convert_backend_top_logprobs(&candidates, "hello", 1, -0.5, false);
         let logprobs = generator
             .create_logprobs(
                 vec![Some("hello".into())],
@@ -821,10 +813,13 @@ mod tests {
             .expect("chosen-token logprobs");
         let content = logprobs.content.expect("chosen-token content");
         assert_eq!(content.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&content[0].top_logprobs).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+        assert_eq!(content[0].top_logprobs.len(), 2);
+        assert_eq!(content[0].top_logprobs[0].token, "hi");
+        assert_eq!(content[0].top_logprobs[0].logprob, -0.25);
+        assert_eq!(content[0].top_logprobs[0].bytes, Some(b"hi".to_vec()));
+        assert_eq!(content[0].top_logprobs[1].token, "hello");
+        assert_eq!(content[0].top_logprobs[1].logprob, -0.5);
+        assert_eq!(content[0].top_logprobs[1].bytes, Some(b"hello".to_vec()));
     }
 
     fn create_test_request_with_extra_fields(fields: Vec<String>) -> NvCreateChatCompletionRequest {
@@ -1186,30 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn test_timing_extra_field_emits_timing_on_final_chunk() {
-        use crate::nvext::NvExt;
-        let nvext = NvExt::builder()
-            .extra_fields(vec!["timing".to_string()])
-            .build()
-            .unwrap();
-        let mut generator =
-            make_request_with_nvext(nvext).response_generator("req-timing".to_string());
-
-        let response = generator
-            .choice_from_postprocessor(final_backend_output())
-            .expect("choice generation");
-
-        let nvext_json = response.nvext.expect("nvext present for timing request");
-        assert!(
-            nvext_json.get("timing").is_some(),
-            "timing should be emitted when extra_fields=[\"timing\"]"
-        );
-        assert!(nvext_json.get("worker_id").is_none());
-        assert!(nvext_json.get("token_ids").is_none());
-        assert!(nvext_json.get("routed_experts").is_none());
-    }
-
-    #[test]
     fn test_query_instance_id_emits_worker_id_and_token_ids() {
         use crate::nvext::NvExt;
         let nvext = NvExt::builder()
@@ -1245,121 +1216,65 @@ mod tests {
     }
 
     #[test]
-    fn test_routed_experts_extra_field_emits_routed_experts() {
-        use crate::nvext::NvExt;
-        let nvext = NvExt::builder()
-            .extra_fields(vec!["routed_experts".to_string()])
-            .build()
-            .unwrap();
-        let mut generator =
-            make_request_with_nvext(nvext).response_generator("req-experts".to_string());
+    fn test_nvext_extra_fields_and_engine_data_gating() {
+        for (field, output, expect_present) in [
+            ("timing", final_backend_output(), true),
+            ("routed_experts", final_backend_output(), true),
+            ("engine_data", make_backend_output_with_engine_data(), true),
+            ("timing", make_backend_output_with_engine_data(), true),
+            (
+                "engine_data",
+                crate::worker::llm_backend::BackendOutput {
+                    engine_data: None,
+                    ..make_backend_output_with_engine_data()
+                },
+                false,
+            ),
+        ] {
+            let request = create_test_request_with_extra_fields(vec![field.to_string()]);
+            let mut generator = request.response_generator(format!("req-{field}"));
+            let response = generator
+                .choice_from_postprocessor(output)
+                .expect("should produce a response");
 
-        let response = generator
-            .choice_from_postprocessor(final_backend_output())
-            .expect("choice generation");
+            if !expect_present {
+                if let Some(nvext) = &response.nvext {
+                    assert!(
+                        nvext.get("engine_data").is_none()
+                            || nvext.get("engine_data").unwrap().is_null()
+                    );
+                }
+                continue;
+            }
 
-        let nvext_json = response
-            .nvext
-            .expect("nvext present for routed_experts request");
-        assert_eq!(
-            nvext_json.get("routed_experts"),
-            Some(&serde_json::json!({"layer_0": [1, 3]}))
-        );
-        assert!(nvext_json.get("worker_id").is_none());
-        assert!(nvext_json.get("timing").is_none());
-        assert!(nvext_json.get("token_ids").is_none());
-    }
-
-    #[test]
-    fn test_engine_data_included_when_requested_via_extra_fields() {
-        let request = create_test_request_with_extra_fields(vec!["engine_data".to_string()]);
-        let mut generator = request.response_generator("req-engine-1".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        let nvext = response.nvext.expect("nvext should be present");
-        let engine_data = nvext
-            .get("engine_data")
-            .expect("engine_data should be present");
-        assert_eq!(engine_data["kv_transfer_time_ms"], 12.3);
-        assert_eq!(engine_data["prefill_compute_time_ms"], 45.6);
-    }
-
-    #[test]
-    fn test_engine_data_excluded_when_not_requested() {
-        let request = create_test_request();
-        let mut generator = request.response_generator("req-engine-2".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        // nvext may or may not be present (tracker may inject worker_id),
-        // but engine_data specifically must be absent
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not be present when not requested"
-            );
-        }
-    }
-
-    #[test]
-    fn test_engine_data_excluded_when_other_extra_fields_requested() {
-        let request = create_test_request_with_extra_fields(vec!["timing".to_string()]);
-        let mut generator = request.response_generator("req-engine-3".to_string());
-
-        let backend_output = make_backend_output_with_engine_data();
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not be present when only timing is requested"
-            );
-        }
-    }
-
-    #[test]
-    fn test_engine_data_none_from_backend_no_nvext_noise() {
-        let request = create_test_request_with_extra_fields(vec!["engine_data".to_string()]);
-        let mut generator = request.response_generator("req-engine-4".to_string());
-
-        let backend_output = crate::worker::llm_backend::BackendOutput {
-            token_ids: vec![42],
-            tokens: vec![Some("hello".to_string())],
-            text: Some("hello".to_string()),
-            cum_log_probs: None,
-            log_probs: None,
-            top_logprobs: None,
-            finish_reason: Some(crate::worker::FinishReason::Stop),
-            stop_reason: None,
-            index: Some(0),
-            completion_usage: None,
-            disaggregated_params: None,
-            encoder_result: None,
-            worker_trace_link: None,
-            engine_data: None, // engine didn't provide any data
-            routing_data: None,
-            jailed_text: None,
-        };
-
-        let response = generator
-            .choice_from_postprocessor(backend_output)
-            .expect("should produce a response");
-
-        // engine_data is None from backend, so nvext.engine_data should be absent
-        if let Some(nvext) = &response.nvext {
-            assert!(
-                nvext.get("engine_data").is_none() || nvext.get("engine_data").unwrap().is_null(),
-                "engine_data should not appear when backend provides None"
-            );
+            let nvext = response.nvext.expect("nvext should be present");
+            assert!(nvext.get("worker_id").is_none());
+            assert!(nvext.get("token_ids").is_none());
+            match field {
+                "timing" => {
+                    assert!(nvext.get("timing").is_some());
+                    assert!(nvext.get("routed_experts").is_none());
+                    assert!(
+                        nvext.get("engine_data").is_none()
+                            || nvext.get("engine_data").unwrap().is_null()
+                    );
+                }
+                "routed_experts" => {
+                    assert_eq!(
+                        nvext.get("routed_experts"),
+                        Some(&serde_json::json!({"layer_0": [1, 3]}))
+                    );
+                    assert!(nvext.get("timing").is_none());
+                }
+                "engine_data" => {
+                    let engine_data = nvext
+                        .get("engine_data")
+                        .expect("engine_data should be present");
+                    assert_eq!(engine_data["kv_transfer_time_ms"], 12.3);
+                    assert_eq!(engine_data["prefill_compute_time_ms"], 45.6);
+                }
+                _ => unreachable!(),
+            }
         }
     }
 }

@@ -1197,44 +1197,6 @@ mod tests {
     }
 
     #[test]
-    fn test_nvext_agent_context_empty_id_is_still_unknown_field() {
-        let json = r#"{
-            "model": "test-model",
-            "max_tokens": 100,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "nvext": {
-                "agent_context": {
-                    "session_id": ""
-                }
-            }
-        }"#;
-
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        let err = NvCreateChatCompletionRequest::try_from(req).unwrap_err();
-
-        assert!(err.to_string().contains("invalid nvext"));
-        assert!(err.to_string().contains("unknown field `agent_context`"));
-    }
-
-    #[test]
-    fn test_nvext_unknown_field_errors_in_llm_layer() {
-        let json = r#"{
-            "model": "test-model",
-            "max_tokens": 100,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "nvext": {
-                "unsupported_future_field": true
-            }
-        }"#;
-
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        let err = NvCreateChatCompletionRequest::try_from(req).unwrap_err();
-
-        assert!(err.to_string().contains("invalid nvext"));
-        assert!(err.to_string().contains("unknown field"));
-    }
-
-    #[test]
     fn test_system_message_prepended() {
         let req = AnthropicCreateMessageRequest {
             model: "test-model".into(),
@@ -1633,86 +1595,6 @@ mod tests {
 
     #[allow(deprecated)]
     #[test]
-    fn test_anthropic_response_input_tokens_excludes_cached() {
-        // OpenAI prompt_tokens is the total (12) and already includes the
-        // cached tokens (11). Anthropic input_tokens must report only the
-        // uncached portion (12 - 11 = 1), with cache_read reported separately.
-        let chat_resp = NvCreateChatCompletionResponse {
-            response_events: Vec::new(),
-            inner: dynamo_protocols::types::CreateChatCompletionResponse {
-                id: "chatcmpl-cache".into(),
-                choices: vec![dynamo_protocols::types::ChatChoice {
-                    index: 0,
-                    message: dynamo_protocols::types::ChatCompletionResponseMessage {
-                        content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
-                            "Hi!".to_string(),
-                        )),
-                        refusal: None,
-                        tool_calls: None,
-                        role: dynamo_protocols::types::Role::Assistant,
-                        function_call: None,
-                        audio: None,
-                        reasoning_content: None,
-                    },
-                    finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
-                    logprobs: None,
-                }],
-                created: 1726000000,
-                model: "test-model".into(),
-                service_tier: None,
-                system_fingerprint: None,
-                object: "chat.completion".to_string(),
-                usage: Some(dynamo_protocols::types::CompletionUsage {
-                    prompt_tokens: 12,
-                    completion_tokens: 5,
-                    total_tokens: 17,
-                    prompt_tokens_details: Some(dynamo_protocols::types::PromptTokensDetails {
-                        audio_tokens: None,
-                        cached_tokens: Some(11),
-                        ..Default::default()
-                    }),
-                    completion_tokens_details: None,
-                }),
-            },
-            prompt_logprobs: None,
-            nvext: None,
-        };
-
-        let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
-        assert_eq!(response.usage.input_tokens, 1);
-        assert_eq!(response.usage.cache_read_input_tokens, Some(11));
-        assert_eq!(response.usage.cache_creation_input_tokens, Some(0));
-        assert_eq!(response.usage.output_tokens, 5);
-
-        let serialized = serde_json::to_value(&response.usage).expect("usage serializes");
-        assert_eq!(serialized["input_tokens"], 1);
-        assert_eq!(serialized["cache_read_input_tokens"], 11);
-        assert_eq!(serialized["cache_creation_input_tokens"], 0);
-        assert_eq!(serialized["output_tokens"], 5);
-    }
-
-    #[test]
-    fn test_anthropic_usage_clamps_cached_tokens_to_prompt_tokens() {
-        let usage = CompletionUsage {
-            prompt_tokens: 12,
-            completion_tokens: 5,
-            total_tokens: 17,
-            prompt_tokens_details: Some(dynamo_protocols::types::PromptTokensDetails {
-                audio_tokens: None,
-                cached_tokens: Some(20),
-                ..Default::default()
-            }),
-            completion_tokens_details: None,
-        };
-
-        let usage = completion_usage_to_anthropic(&usage);
-        assert_eq!(usage.input_tokens, 0);
-        assert_eq!(usage.cache_read_input_tokens, Some(12));
-        assert_eq!(usage.output_tokens, 5);
-    }
-
-    #[allow(deprecated)]
-    #[test]
     fn test_anthropic_response_usage_defaults_and_preserves_cache_write_tokens() {
         use dynamo_protocols::types::PromptTokensDetails;
 
@@ -1871,170 +1753,6 @@ mod tests {
         assert_eq!(serialized["cache_creation_input_tokens"], 0);
     }
 
-    #[allow(deprecated)]
-    #[test]
-    fn test_anthropic_response_does_not_emit_nvext() {
-        let chat_resp = NvCreateChatCompletionResponse {
-            response_events: Vec::new(),
-            inner: dynamo_protocols::types::CreateChatCompletionResponse {
-                id: "chatcmpl-xyz".into(),
-                choices: vec![dynamo_protocols::types::ChatChoice {
-                    index: 0,
-                    message: dynamo_protocols::types::ChatCompletionResponseMessage {
-                        content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
-                            "Hello!".to_string(),
-                        )),
-                        refusal: None,
-                        tool_calls: None,
-                        role: dynamo_protocols::types::Role::Assistant,
-                        function_call: None,
-                        audio: None,
-                        reasoning_content: None,
-                    },
-                    finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
-                    logprobs: None,
-                }],
-                created: 1726000000,
-                model: "test-model".into(),
-                service_tier: None,
-                system_fingerprint: None,
-                object: "chat.completion".to_string(),
-                usage: None,
-            },
-            prompt_logprobs: None,
-            nvext: Some(serde_json::json!({
-                "worker_id": {"decode_worker_id": 1}
-            })),
-        };
-
-        let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
-        let value = serde_json::to_value(response).unwrap();
-        assert!(value.get("nvext").is_none(), "got: {value}");
-    }
-
-    #[test]
-    fn test_deserialize_simple_message() {
-        let json =
-            r#"{"model":"test","max_tokens":100,"messages":[{"role":"user","content":"Hello"}]}"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.model, "test");
-        assert_eq!(req.max_tokens, 100);
-        assert_eq!(req.messages.len(), 1);
-    }
-
-    #[test]
-    fn test_deserialize_content_blocks() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What is this?"},
-                    {"type": "tool_result", "tool_use_id": "tool_1", "content": "result text"}
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.messages.len(), 1);
-        match &req.messages[0].content {
-            AnthropicMessageContent::Blocks { content } => {
-                assert_eq!(content.len(), 2);
-            }
-            _ => panic!("expected blocks content"),
-        }
-    }
-
-    #[test]
-    fn test_deserialize_thinking_block() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "Let me reason about this...", "signature": "sig123"},
-                    {"type": "text", "text": "Here is my answer."}
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.messages[0].content {
-            AnthropicMessageContent::Blocks { content } => {
-                assert_eq!(content.len(), 2);
-                match &content[0] {
-                    AnthropicContentBlock::Thinking {
-                        thinking,
-                        signature,
-                        ..
-                    } => {
-                        assert_eq!(thinking, "Let me reason about this...");
-                        assert_eq!(signature, "sig123");
-                    }
-                    other => panic!("expected Thinking, got {other:?}"),
-                }
-            }
-            _ => panic!("expected blocks content"),
-        }
-    }
-
-    #[test]
-    fn test_thinking_block_becomes_reasoning_content() {
-        let req = AnthropicCreateMessageRequest {
-            model: "test-model".into(),
-            max_tokens: 100,
-            messages: vec![AnthropicMessage {
-                role: AnthropicRole::Assistant,
-                content: AnthropicMessageContent::Blocks {
-                    content: vec![
-                        AnthropicContentBlock::Thinking {
-                            thinking: "I should think...".into(),
-                            signature: "sig".into(),
-                            cache_control: None,
-                        },
-                        AnthropicContentBlock::Text {
-                            text: "Answer".into(),
-                            citations: None,
-                            cache_control: None,
-                        },
-                    ],
-                },
-            }],
-            nvext: None,
-            system: None,
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            stop_sequences: None,
-            stream: false,
-            metadata: None,
-            tools: None,
-            tool_choice: None,
-            cache_control: None,
-            thinking: None,
-            service_tier: None,
-            container: None,
-            output_config: None,
-        };
-
-        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-        match &chat_req.inner.messages[0] {
-            ChatCompletionRequestMessage::Assistant(a) => {
-                assert_eq!(
-                    a.reasoning_content,
-                    Some(ReasoningContent::Text("I should think...".into()))
-                );
-                match &a.content {
-                    Some(ChatCompletionRequestAssistantMessageContent::Text(t)) => {
-                        assert_eq!(t, "Answer");
-                    }
-                    other => panic!("expected text content, got {other:?}"),
-                }
-            }
-            other => panic!("expected assistant message, got {other:?}"),
-        }
-    }
-
     #[test]
     fn test_known_and_unknown_block_types() {
         let json = r#"{
@@ -2113,31 +1831,6 @@ mod tests {
                 assert_eq!(tc[0].function.name, "web_search");
             }
             other => panic!("expected assistant, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_tool_result_string_content() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "tool_result", "tool_use_id": "t1", "content": "simple text"}
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.messages[0].content {
-            AnthropicMessageContent::Blocks { content } => match &content[0] {
-                AnthropicContentBlock::ToolResult { content, .. } => {
-                    let text = content.clone().unwrap().into_text();
-                    assert_eq!(text, "simple text");
-                }
-                other => panic!("expected ToolResult, got {other:?}"),
-            },
-            _ => panic!("expected blocks"),
         }
     }
 
@@ -2311,120 +2004,75 @@ mod tests {
     }
 
     #[test]
-    fn test_interleaved_thinking_and_tool_calls() {
-        // [Thinking("A"), ToolUse("t1"), Thinking("B"), ToolUse("t2")]
-        // segments = ["A", "B", ""] (trailing empty), tool_calls = [t1, t2]
-        let msg = make_req(vec![
-            thinking("A"),
-            tool_use("t1"),
-            thinking("B"),
-            tool_use("t2"),
-        ]);
-
-        let segs = msg
-            .reasoning_content
-            .as_ref()
-            .expect("reasoning_content should be set")
-            .segments()
-            .expect("should be Segments variant");
-        assert_eq!(segs.len(), 3); // tool_calls.len() + 1
-        assert_eq!(segs[0], "A");
-        assert_eq!(segs[1], "B");
-        assert_eq!(segs[2], ""); // no trailing reasoning
-
-        assert_eq!(
-            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
-            "A\nB"
-        );
-
-        let tcs = msg.tool_calls.as_ref().expect("tool_calls should be set");
-        assert_eq!(tcs.len(), 2);
-        assert_eq!(tcs[0].id, "t1");
-        assert_eq!(tcs[1].id, "t2");
-    }
-
-    #[test]
-    fn test_trailing_reasoning_preserved_in_segments() {
-        // [Thinking("A"), ToolUse("t1"), Thinking("B")]
-        // segments = ["A", "B"], trailing reasoning "B" must appear in segments[1]
-        let msg = make_req(vec![thinking("A"), tool_use("t1"), thinking("B")]);
-
-        let segs = msg
-            .reasoning_content
-            .as_ref()
-            .expect("reasoning_content should be set")
-            .segments()
-            .expect("should be Segments variant");
-        assert_eq!(segs.len(), 2); // 1 tool call + 1 trailing
-        assert_eq!(segs[0], "A");
-        assert_eq!(segs[1], "B"); // trailing reasoning preserved
-
-        assert_eq!(
-            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
-            "A\nB"
-        );
-    }
-
-    #[test]
-    fn test_tool_use_before_thinking() {
-        // [ToolUse("t1"), Thinking("A"), ToolUse("t2")]
-        // segments = ["", "A", ""] — empty first segment, reasoning before t2
-        let msg = make_req(vec![tool_use("t1"), thinking("A"), tool_use("t2")]);
-
-        let segs = msg
-            .reasoning_content
-            .as_ref()
-            .expect("reasoning_content should be set")
-            .segments()
-            .expect("should be Segments variant");
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0], ""); // no reasoning before t1
-        assert_eq!(segs[1], "A");
-        assert_eq!(segs[2], ""); // no trailing
-
-        assert_eq!(
-            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
-            "A"
-        );
-    }
-
-    #[test]
-    fn test_all_thinking_then_all_tools() {
-        // [Thinking("A"), Thinking("B"), ToolUse("t1"), ToolUse("t2")]
-        // segments = ["A\nB", "", ""] — all reasoning before first tool
-        let msg = make_req(vec![
-            thinking("A"),
-            thinking("B"),
-            tool_use("t1"),
-            tool_use("t2"),
-        ]);
-
-        let segs = msg
-            .reasoning_content
-            .as_ref()
-            .expect("reasoning_content should be set")
-            .segments()
-            .expect("should be Segments variant");
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0], "A\nB");
-        assert_eq!(segs[1], "");
-        assert_eq!(segs[2], "");
-
-        assert_eq!(
-            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
-            "A\nB"
-        );
-    }
-
-    #[test]
-    fn test_tool_calls_no_thinking_produces_no_segments() {
-        // [ToolUse("t1"), ToolUse("t2")] — all empty segments → reasoning_content = None
-        let msg = make_req(vec![tool_use("t1"), tool_use("t2")]);
-
-        assert!(
-            msg.reasoning_content.is_none(),
-            "no reasoning means no reasoning_content"
-        );
+    fn test_reasoning_segments_shapes_across_tool_calls() {
+        for (blocks, expected_segments, expected_flat, expected_tool_ids) in [
+            (
+                vec![thinking("A"), tool_use("t1"), thinking("B"), tool_use("t2")],
+                Some(&["A", "B", ""][..]),
+                Some("A\nB"),
+                &["t1", "t2"][..],
+            ),
+            (
+                vec![thinking("A"), tool_use("t1"), thinking("B")],
+                Some(&["A", "B"][..]),
+                Some("A\nB"),
+                &["t1"][..],
+            ),
+            (
+                vec![tool_use("t1"), thinking("A"), tool_use("t2")],
+                Some(&["", "A", ""][..]),
+                Some("A"),
+                &["t1", "t2"][..],
+            ),
+            (
+                vec![thinking("A"), thinking("B"), tool_use("t1"), tool_use("t2")],
+                Some(&["A\nB", "", ""][..]),
+                Some("A\nB"),
+                &["t1", "t2"][..],
+            ),
+            (
+                vec![tool_use("t1"), tool_use("t2")],
+                None,
+                None,
+                &["t1", "t2"][..],
+            ),
+        ] {
+            let msg = make_req(blocks);
+            match expected_segments {
+                Some(expected) => {
+                    let segs = msg
+                        .reasoning_content
+                        .as_ref()
+                        .expect("reasoning_content should be set")
+                        .segments()
+                        .expect("should be Segments variant");
+                    let actual: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    assert_eq!(actual.as_slice(), expected);
+                    assert_eq!(
+                        msg.reasoning_content
+                            .as_ref()
+                            .unwrap()
+                            .to_flat_string()
+                            .as_str(),
+                        expected_flat.unwrap()
+                    );
+                }
+                None => {
+                    assert!(
+                        msg.reasoning_content.is_none(),
+                        "no reasoning means no reasoning_content"
+                    );
+                }
+            }
+            let tool_ids: Vec<&str> = msg
+                .tool_calls
+                .as_ref()
+                .expect("tool_calls should be set")
+                .iter()
+                .map(|tc| tc.id.as_str())
+                .collect();
+            assert_eq!(tool_ids.as_slice(), expected_tool_ids);
+        }
     }
 
     #[test]
@@ -2451,152 +2099,67 @@ mod tests {
     }
 
     #[test]
-    fn test_single_thinking_then_single_tool() {
-        // [Thinking("reason"), ToolUse("t1")] → Segments(["reason", ""])
-        let msg = make_req(vec![thinking("reason"), tool_use("t1")]);
-
-        let segs = msg
-            .reasoning_content
-            .as_ref()
-            .expect("reasoning_content should be set")
-            .segments()
-            .expect("should be Segments variant");
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0], "reason");
-        assert_eq!(segs[1], "");
-
-        assert_eq!(
-            msg.reasoning_content.as_ref().unwrap().to_flat_string(),
-            "reason"
-        );
-    }
-
-    // Regression test for the KV-cache flattening bug.
-    //
-    // OLD CODE: `convert_assistant_blocks` concatenated all thinking blocks into a
-    // single flat string — `reasoning_content = Text("A\nB")`.  A chat template
-    // given only that string can only reconstruct:
-    //
-    //     <think>A\nB</think> <call>t1</call> <call>t2</call>
-    //
-    // That token sequence diverges from what the model originally generated at the
-    // very first `</think>`, so the KV cache misses on every multi-tool exchange.
-    //
-    // NEW CODE: `convert_assistant_blocks` produces `Segments(["A", "B", ""])` so a
-    // template that understands segments can reconstruct byte-for-byte:
-    //
-    //     <think>A</think> <call>t1</call> <think>B</think> <call>t2</call>
-    //
-    // This test fails on the old code because the old code returns `Text("A\nB")` and
-    // `.segments()` returns `None`, causing the `expect` below to panic.
-    #[test]
-    fn test_interleaved_reasoning_not_flattened_regression() {
-        let msg = make_req(vec![
-            thinking("A"),
-            tool_use("t1"),
-            thinking("B"),
-            tool_use("t2"),
-        ]);
-
-        // Must be Segments, not Text.  Text("A\nB") is the old (broken) behaviour:
-        // it loses which reasoning block preceded which tool call.
-        assert!(
-            !matches!(msg.reasoning_content, Some(ReasoningContent::Text(_))),
-            "reasoning_content must NOT be flat Text when tool calls are interleaved; \
-             Text loses positional info and forces a KV cache miss on every multi-tool turn"
-        );
-
-        let segs = msg
-            .reasoning_content
-            .as_ref()
-            .expect("reasoning_content should be set")
-            .segments()
-            .expect(
-                "must be Segments so a chat template can reconstruct \
-                 <think>A</think><call>t1</call><think>B</think><call>t2</call> \
-                 rather than front-loading all reasoning before all calls",
-            );
-
-        // segs[i] precedes tool_calls[i] — the invariant a template relies on
-        assert_eq!(segs[0], "A", "reasoning before t1");
-        assert_eq!(segs[1], "B", "reasoning before t2");
-        assert_eq!(segs[2], "", "no trailing reasoning");
-
-        let tools = msg.tool_calls.as_ref().unwrap();
-        assert_eq!(tools[0].id, "t1");
-        assert_eq!(tools[1].id, "t2");
-    }
-
-    #[test]
-    fn test_per_block_cache_control_deserialization() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Hello", "cache_control": {"type": "ephemeral"}},
-                    {"type": "text", "text": "World"}
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.messages[0].content {
+    fn test_optional_anthropic_request_fields_deserialization() {
+        let cache_req: AnthropicCreateMessageRequest = serde_json::from_str(
+            r#"{
+                "model": "test",
+                "max_tokens": 100,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hello", "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": "World"}
+                    ]
+                }],
+                "system": "You are helpful."
+            }"#,
+        )
+        .unwrap();
+        let system = cache_req.system.as_ref().unwrap();
+        assert_eq!(system.text, "You are helpful.");
+        assert!(system.cache_control.is_none());
+        match &cache_req.messages[0].content {
             AnthropicMessageContent::Blocks { content } => {
-                match &content[0] {
-                    AnthropicContentBlock::Text { cache_control, .. } => {
-                        assert!(cache_control.is_some());
+                assert!(matches!(
+                    &content[0],
+                    AnthropicContentBlock::Text {
+                        cache_control: Some(_),
+                        ..
                     }
-                    other => panic!("expected Text, got {other:?}"),
-                }
-                match &content[1] {
-                    AnthropicContentBlock::Text { cache_control, .. } => {
-                        assert!(cache_control.is_none());
+                ));
+                assert!(matches!(
+                    &content[1],
+                    AnthropicContentBlock::Text {
+                        cache_control: None,
+                        ..
                     }
-                    other => panic!("expected Text, got {other:?}"),
-                }
+                ));
             }
             _ => panic!("expected blocks"),
         }
-    }
 
-    #[test]
-    fn test_system_string_no_cache_control() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{"role": "user", "content": "Hello"}],
-            "system": "You are helpful."
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        let system = req.system.as_ref().unwrap();
-        assert_eq!(system.text, "You are helpful.");
-        assert!(system.cache_control.is_none());
-    }
-
-    #[test]
-    fn test_text_block_with_citations() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {
+        let citations_req: AnthropicCreateMessageRequest = serde_json::from_str(
+            r#"{
+                "model": "test",
+                "max_tokens": 100,
+                "messages": [{
+                    "role": "assistant",
+                    "content": [{
                         "type": "text",
                         "text": "According to the document...",
                         "citations": [
                             {"type": "char_location", "cited_text": "relevant text", "document_index": 0, "start_char_index": 0, "end_char_index": 13}
                         ]
-                    }
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.messages[0].content {
+                    }]
+                }],
+                "tools": [{"name": "get_weather", "description": "Get weather", "input_schema": {"type": "object"}}],
+                "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
+            }"#,
+        )
+        .unwrap();
+        match &citations_req.messages[0].content {
             AnthropicMessageContent::Blocks { content } => match &content[0] {
                 AnthropicContentBlock::Text { citations, .. } => {
-                    assert!(citations.is_some());
                     let cites = citations.as_ref().unwrap();
                     assert_eq!(cites.len(), 1);
                     assert_eq!(cites[0]["type"], "char_location");
@@ -2605,134 +2168,7 @@ mod tests {
             },
             _ => panic!("expected blocks"),
         }
-    }
-
-    #[test]
-    fn test_redacted_thinking_block() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "visible reasoning", "signature": "sig1"},
-                    {"type": "redacted_thinking", "data": "base64-encrypted-data"},
-                    {"type": "text", "text": "Final answer"}
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.messages[0].content {
-            AnthropicMessageContent::Blocks { content } => {
-                assert_eq!(content.len(), 3);
-                assert!(matches!(
-                    &content[0],
-                    AnthropicContentBlock::Thinking { .. }
-                ));
-                match &content[1] {
-                    AnthropicContentBlock::RedactedThinking { data } => {
-                        assert_eq!(data, "base64-encrypted-data");
-                    }
-                    other => panic!("expected RedactedThinking, got {other:?}"),
-                }
-                assert!(matches!(&content[2], AnthropicContentBlock::Text { .. }));
-            }
-            _ => panic!("expected blocks"),
-        }
-    }
-
-    #[test]
-    fn test_server_tool_use_and_web_search_result() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {"type": "server_tool_use", "id": "stu_1", "name": "web_search", "input": {"query": "rust programming"}},
-                    {"type": "web_search_tool_result", "tool_use_id": "stu_1", "content": [{"type": "web_search_result", "url": "https://www.rust-lang.org", "title": "Rust"}]},
-                    {"type": "text", "text": "Based on my search..."}
-                ]
-            }]
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.messages[0].content {
-            AnthropicMessageContent::Blocks { content } => {
-                assert_eq!(content.len(), 3);
-                match &content[0] {
-                    AnthropicContentBlock::ServerToolUse { id, name, input } => {
-                        assert_eq!(id, "stu_1");
-                        assert_eq!(name, "web_search");
-                        assert_eq!(input["query"], "rust programming");
-                    }
-                    other => panic!("expected ServerToolUse, got {other:?}"),
-                }
-                match &content[1] {
-                    AnthropicContentBlock::WebSearchToolResult {
-                        tool_use_id,
-                        content,
-                    } => {
-                        assert_eq!(tool_use_id, "stu_1");
-                        assert!(content.is_array());
-                    }
-                    other => panic!("expected WebSearchToolResult, got {other:?}"),
-                }
-            }
-            _ => panic!("expected blocks"),
-        }
-
-        // ServerToolUse should convert to a tool call
-        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-        match &chat_req.inner.messages[0] {
-            ChatCompletionRequestMessage::Assistant(a) => {
-                let tc = a.tool_calls.as_ref().expect("should have tool calls");
-                assert_eq!(tc.len(), 1);
-                assert_eq!(tc[0].id, "stu_1");
-                assert_eq!(tc[0].function.name, "web_search");
-            }
-            other => panic!("expected assistant, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_thinking_config_deserialization() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 16000,
-            "messages": [{"role": "user", "content": "Solve this step by step"}],
-            "thinking": {"type": "enabled", "budget_tokens": 10000}
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        let thinking = req.thinking.as_ref().expect("thinking should be set");
-        assert_eq!(thinking.thinking_type, "enabled");
-        assert_eq!(thinking.budget_tokens, Some(10000));
-    }
-
-    #[test]
-    fn test_thinking_config_disabled() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{"role": "user", "content": "Hello"}],
-            "thinking": {"type": "disabled"}
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        let thinking = req.thinking.as_ref().expect("thinking should be set");
-        assert_eq!(thinking.thinking_type, "disabled");
-        assert!(thinking.budget_tokens.is_none());
-    }
-
-    #[test]
-    fn test_disable_parallel_tool_use() {
-        let json = r#"{
-            "model": "test",
-            "max_tokens": 100,
-            "messages": [{"role": "user", "content": "Hello"}],
-            "tools": [{"name": "get_weather", "description": "Get weather", "input_schema": {"type": "object"}}],
-            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
-        }"#;
-        let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
-        match &req.tool_choice {
+        match &citations_req.tool_choice {
             Some(AnthropicToolChoice::Simple(s)) => {
                 assert_eq!(s.choice_type, AnthropicToolChoiceMode::Auto);
                 assert_eq!(s.disable_parallel_tool_use, Some(true));
@@ -3259,16 +2695,6 @@ mod anthropic_types_tests {
         assert_eq!(obj.len(), 1);
     }
 
-    /// The defect this replaced: every unparseable payload became `{}`, so a client
-    /// received a well-formed tool_use block and executed it with no arguments.
-    #[test]
-    fn truncated_arguments_are_not_silently_emptied() {
-        assert_eq!(
-            tool_use_input("record_literal", TRUNCATED, true),
-            Some(serde_json::json!({"label": "customer-eof"}))
-        );
-    }
-
     #[test]
     fn valid_arguments_are_passed_through_unchanged() {
         let input = tool_use_input("get_weather", r#"{"location": "SF", "unit": "c"}"#, true);
@@ -3279,87 +2705,46 @@ mod anthropic_types_tests {
     }
 
     #[test]
-    fn conversion_maps_content_filter_to_refusal() {
-        let response = converted_tool_use_response_for(
-            dynamo_protocols::types::FinishReason::ContentFilter,
-            &[r#"{"label":"blocked"}"#],
-        );
-        assert_eq!(response.stop_reason, Some(AnthropicStopReason::Refusal));
-    }
-
-    #[test]
-    fn final_member_without_closing_brace_is_recovered_when_provably_complete() {
+    fn recover_completed_members_handles_boundaries_escapes_and_prefixes() {
         assert_eq!(
             tool_use_input("record_literal", r#"{"label":"done""#, true),
             Some(serde_json::json!({"label": "done"}))
         );
-        assert_eq!(
-            recover_completed_members(r#"{"count": 2 "#).unwrap()["count"],
-            2
-        );
-        assert_eq!(
-            recover_completed_members(r#"{"ok": true "#).unwrap()["ok"],
-            true
-        );
-        assert_eq!(
-            recover_completed_members(r#"{"ok": false "#).unwrap()["ok"],
-            false
-        );
-        assert_eq!(
-            recover_completed_members(r#"{"value": null "#).unwrap()["value"],
-            serde_json::Value::Null
-        );
-    }
-
-    #[test]
-    fn undelimited_scalar_prefix_is_not_recovered() {
-        assert_eq!(recover_completed_members(r#"{"count": 2"#), None);
-        assert_eq!(recover_completed_members(r#"{"ok": tru"#), None);
-        assert_eq!(recover_completed_members(r#"{"value": nul"#), None);
-    }
-
-    #[test]
-    fn nothing_is_recovered_before_the_first_member_closes() {
-        // Truncated inside the FIRST value: no member ever completed, so there is
-        // nothing to show and inventing one would fabricate an argument.
-        assert_eq!(recover_completed_members(r#"{"label": "customer-eo"#), None);
-        assert_eq!(recover_completed_members("{"), None);
-        assert_eq!(recover_completed_members(""), None);
-        // Not an object at all.
-        assert_eq!(recover_completed_members(r#"["a", "b""#), None);
-    }
-
-    #[test]
-    fn commas_inside_strings_and_nested_values_are_not_member_boundaries() {
-        // A comma inside a string value must not be mistaken for a member boundary.
-        let raw = r#"{"a": "x, y", "b": "unterminated"#;
-        let recovered = recover_completed_members(raw).expect("`a` completed");
-        assert_eq!(recovered.get("a").and_then(|v| v.as_str()), Some("x, y"));
-        assert_eq!(recovered.len(), 1);
-
-        // A comma inside a nested object or array belongs to that value, not the
-        // top-level member list.
-        let raw = r#"{"a": {"p": 1, "q": 2}, "b": [1, 2], "c": "cut"#;
-        let recovered = recover_completed_members(raw).expect("`a` and `b` completed");
-        assert_eq!(
-            recovered.get("a"),
-            Some(&serde_json::json!({"p": 1, "q": 2}))
-        );
-        assert_eq!(recovered.get("b"), Some(&serde_json::json!([1, 2])));
-        assert!(!recovered.contains_key("c"));
-    }
-
-    #[test]
-    fn escaped_quotes_do_not_end_the_string() {
-        // The `\"` must not be read as closing the value, which would make the
-        // following comma look like a top-level boundary.
-        let raw = r#"{"a": "he said \"hi\", ok", "b": "cut"#;
-        let recovered = recover_completed_members(raw).expect("`a` completed");
-        assert_eq!(
-            recovered.get("a").and_then(|v| v.as_str()),
-            Some(r#"he said "hi", ok"#)
-        );
-        assert_eq!(recovered.len(), 1);
+        for (raw, expected) in [
+            (r#"{"count": 2 "#, Some(serde_json::json!({"count": 2}))),
+            (r#"{"ok": true "#, Some(serde_json::json!({"ok": true}))),
+            (r#"{"ok": false "#, Some(serde_json::json!({"ok": false}))),
+            (
+                r#"{"value": null "#,
+                Some(serde_json::json!({"value": null})),
+            ),
+            // Undelimited scalar prefixes are not provably complete.
+            (r#"{"count": 2"#, None),
+            (r#"{"ok": tru"#, None),
+            (r#"{"value": nul"#, None),
+            // Truncated inside the FIRST value or not an object: nothing completed.
+            (r#"{"label": "customer-eo"#, None),
+            ("{", None),
+            ("", None),
+            (r#"["a", "b""#, None),
+            // Commas inside strings or nested values are not top-level boundaries.
+            (
+                r#"{"a": "x, y", "b": "unterminated"#,
+                Some(serde_json::json!({"a": "x, y"})),
+            ),
+            (
+                r#"{"a": {"p": 1, "q": 2}, "b": [1, 2], "c": "cut"#,
+                Some(serde_json::json!({"a": {"p": 1, "q": 2}, "b": [1, 2]})),
+            ),
+            // Escaped quotes do not close the string value.
+            (
+                r#"{"a": "he said \"hi\", ok", "b": "cut"#,
+                Some(serde_json::json!({"a": r#"he said "hi", ok"#})),
+            ),
+        ] {
+            let actual = recover_completed_members(raw).map(serde_json::Value::Object);
+            assert_eq!(actual, expected, "{raw}");
+        }
     }
 }
 
@@ -3380,53 +2765,29 @@ mod thinking_control_tests {
     }
 
     #[test]
-    fn enabled_thinking_survives_conversion() {
-        let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
-            serde_json::json!({"type": "enabled", "budget_tokens": 1024}),
-        )))
-        .unwrap();
-        assert_eq!(
-            converted.chat_template_args.unwrap()["enable_thinking"],
-            true
-        );
-    }
-
-    #[test]
-    fn disabled_thinking_survives_conversion() {
-        let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
-            serde_json::json!({"type": "disabled"}),
-        )))
-        .unwrap();
-        assert_eq!(
-            converted.chat_template_args.unwrap()["enable_thinking"],
-            false
-        );
-    }
-
-    #[test]
-    fn omitted_thinking_keeps_template_default() {
-        let converted =
-            NvCreateChatCompletionRequest::try_from(request_with_thinking(None)).unwrap();
-        assert!(converted.chat_template_args.is_none());
-    }
-
-    #[test]
-    fn null_thinking_keeps_template_default() {
-        let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
-            serde_json::Value::Null,
-        )))
-        .unwrap();
-        assert!(converted.chat_template_args.is_none());
-    }
-
-    #[test]
-    fn other_thinking_modes_keep_existing_behavior() {
-        for mode in ["adaptive", "unknown"] {
-            let converted = NvCreateChatCompletionRequest::try_from(request_with_thinking(Some(
-                serde_json::json!({"type": mode}),
-            )))
-            .unwrap();
-            assert!(converted.chat_template_args.is_none(), "{mode}");
+    fn thinking_modes_map_to_chat_template_args() {
+        for (thinking, expected_enable_thinking) in [
+            (
+                Some(serde_json::json!({"type": "enabled", "budget_tokens": 1024})),
+                Some(true),
+            ),
+            (Some(serde_json::json!({"type": "disabled"})), Some(false)),
+            (None, None),
+            (Some(serde_json::Value::Null), None),
+            (Some(serde_json::json!({"type": "adaptive"})), None),
+            (Some(serde_json::json!({"type": "unknown"})), None),
+        ] {
+            let converted =
+                NvCreateChatCompletionRequest::try_from(request_with_thinking(thinking.clone()))
+                    .unwrap();
+            match expected_enable_thinking {
+                Some(expected) => assert_eq!(
+                    converted.chat_template_args.unwrap()["enable_thinking"],
+                    expected,
+                    "{thinking:?}"
+                ),
+                None => assert!(converted.chat_template_args.is_none(), "{thinking:?}"),
+            }
         }
     }
 

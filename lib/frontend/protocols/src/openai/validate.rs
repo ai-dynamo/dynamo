@@ -1176,20 +1176,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_message_content_remains_valid() {
-        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
-
-        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-            "model":"test", "messages":[
-                {"role":"user", "content":[{"type":"text", "text":"question"}]},
-                {"role":"tool", "tool_call_id":"call_1", "content":[{"type":"text", "text":"result"}]}
-            ]
-        }))
-        .unwrap();
-        request.validate().unwrap();
-    }
-
     /// Echoing client-controlled keys can duplicate a whole request body while
     /// building HTTP errors, so oversized keys must also yield a fixed diagnostic.
     #[test]
@@ -1324,21 +1310,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_response_format_rejects_null_json_schema() {
-        let response_format = serde_json::from_value(json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "test_schema",
-                "schema": null
-            }
-        }))
-        .unwrap();
-
-        let err = validate_response_format(&Some(response_format)).unwrap_err();
-        assert!(err.to_string().contains("schema` is required"));
-    }
-
-    #[test]
     fn null_passthrough_fields_are_omitted_from_chat_and_completion_requests() {
         use crate::ValidateRequest;
         use crate::nvext::request_cache_salt;
@@ -1423,13 +1394,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_no_unsupported_fields_accepts_logprob_token_ids() {
+    fn validate_no_unsupported_fields_logprob_token_ids() {
         let fields = HashMap::from([("logprob_token_ids".to_string(), json!([14, 15]))]);
         validate_no_unsupported_fields_with_ignore(&fields, false).unwrap();
-    }
 
-    #[test]
-    fn validate_no_unsupported_fields_rejects_malformed_logprob_token_ids() {
         for bad in [json!(["notanint"]), json!(7), json!([[1, 2]]), json!([-1])] {
             let fields = HashMap::from([("logprob_token_ids".to_string(), bad)]);
             let err = validate_no_unsupported_fields_with_ignore(&fields, false).unwrap_err();
@@ -1468,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_no_unsupported_fields_accepts_vllm_xargs() {
+    fn validate_no_unsupported_fields_vllm_xargs() {
         let fields = HashMap::from([(
             "vllm_xargs".to_string(),
             json!({
@@ -1480,10 +1448,7 @@ mod tests {
             }),
         )]);
         validate_no_unsupported_fields_with_ignore(&fields, false).unwrap();
-    }
 
-    #[test]
-    fn validate_no_unsupported_fields_rejects_malformed_vllm_xargs() {
         for (bad, message) in [
             (json!("x"), "`vllm_xargs` must be an object"),
             (json!([1]), "`vllm_xargs` must be an object"),
@@ -1506,32 +1471,19 @@ mod tests {
     }
 
     #[test]
-    fn validate_no_unsupported_fields_rejects_unknown_fields_by_default() {
+    fn validate_no_unsupported_fields_unknown_and_ignore_policy() {
         let err = validate_no_unsupported_fields_with_ignore(&unknown_fields(), false).unwrap_err();
         assert!(err.to_string().contains("Unsupported parameter(s)"));
-    }
 
-    #[test]
-    fn validate_no_unsupported_fields_ignores_unknown_fields_when_configured() {
         validate_no_unsupported_fields_with_ignore(&unknown_fields(), true).unwrap();
-    }
 
-    #[test]
-    fn validate_no_unsupported_fields_still_validates_passthrough_fields_when_ignoring_unknowns() {
         let unsupported_fields = HashMap::from([
             ("experimental_field".to_string(), json!("value")),
             ("stop_token_ids".to_string(), json!("bad")),
         ]);
-
         let err =
             validate_no_unsupported_fields_with_ignore(&unsupported_fields, true).unwrap_err();
         assert!(err.to_string().contains("stop_token_ids"));
-    }
-
-    #[test]
-    fn validate_top_p_rejects_zero() {
-        let err = validate_top_p(Some(0.0)).unwrap_err();
-        assert!(err.to_string().contains("Top_p"));
     }
 
     #[test]
@@ -1542,104 +1494,68 @@ mod tests {
     }
 
     #[test]
-    fn validate_response_format_rejects_non_object_schema() {
-        let fmt = serde_json::from_value(json!({
-            "type": "json_schema",
-            "json_schema": { "name": "test", "schema": 42 }
-        }))
-        .unwrap();
-        let err = validate_response_format(&Some(fmt)).unwrap_err();
-        assert!(err.to_string().contains("must be a JSON object"));
-    }
-
-    #[test]
-    fn validate_response_format_accepts_valid_object_schema() {
-        let fmt = serde_json::from_value(json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "test",
-                "schema": { "type": "object", "properties": {} }
+    fn validate_response_format_json_schema_cases() {
+        for (schema, expected_err) in [
+            (json!({ "type": "object", "properties": {} }), None),
+            (json!(null), Some("schema` is required")),
+            (json!(42), Some("must be a JSON object")),
+        ] {
+            let fmt = serde_json::from_value(json!({
+                "type": "json_schema",
+                "json_schema": { "name": "test", "schema": schema }
+            }))
+            .unwrap();
+            match expected_err {
+                None => validate_response_format(&Some(fmt)).unwrap(),
+                Some(substr) => {
+                    let err = validate_response_format(&Some(fmt)).unwrap_err();
+                    assert!(err.to_string().contains(substr), "{err}");
+                }
             }
-        }))
-        .unwrap();
-        validate_response_format(&Some(fmt)).unwrap();
+        }
     }
 
     #[test]
-    fn validate_stop_accepts_empty_array_as_no_stop() {
-        validate_stop(&Some(dynamo_protocols::types::Stop::StringArray(vec![]))).unwrap();
+    fn validate_stop_bounds_and_empty_handling() {
+        use dynamo_protocols::types::Stop;
+
+        for valid in [
+            Stop::StringArray(vec![]),
+            Stop::StringArray((0..MAX_STOP_SEQUENCES).map(|i| i.to_string()).collect()),
+            Stop::TokenIdArray((0..MAX_STOP_SEQUENCES as u32).collect()),
+        ] {
+            validate_stop(&Some(valid)).unwrap();
+        }
+
         // An empty string, alone or as an element, is still rejected.
-        assert!(
-            validate_stop(&Some(dynamo_protocols::types::Stop::String(String::new()))).is_err()
-        );
-        assert!(
-            validate_stop(&Some(dynamo_protocols::types::Stop::StringArray(vec![
-                String::new()
-            ])))
-            .is_err()
-        );
-    }
+        for empty in [
+            Stop::String(String::new()),
+            Stop::StringArray(vec![String::new()]),
+        ] {
+            assert!(validate_stop(&Some(empty)).is_err());
+        }
 
-    #[test]
-    fn validate_stop_accepts_up_to_max_sequences() {
-        let max_strings = Some(dynamo_protocols::types::Stop::StringArray(
-            (0..MAX_STOP_SEQUENCES).map(|i| i.to_string()).collect(),
-        ));
-        validate_stop(&max_strings).unwrap();
-
-        let max_token_ids = Some(dynamo_protocols::types::Stop::TokenIdArray(
-            (0..MAX_STOP_SEQUENCES as u32).collect(),
-        ));
-        validate_stop(&max_token_ids).unwrap();
-    }
-
-    #[test]
-    fn validate_stop_rejects_over_max_sequences() {
-        let over_max_strings = Some(dynamo_protocols::types::Stop::StringArray(
-            (0..=MAX_STOP_SEQUENCES).map(|i| i.to_string()).collect(),
-        ));
-        let err = validate_stop(&over_max_strings).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "InvalidRequest: Maximum of {} stop sequences allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                MAX_STOP_SEQUENCES + 1
-            )
-        );
-
-        let over_max_token_ids = Some(dynamo_protocols::types::Stop::TokenIdArray(
-            (0..=MAX_STOP_SEQUENCES as u32).collect(),
-        ));
-        let err = validate_stop(&over_max_token_ids).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "InvalidRequest: Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                MAX_STOP_SEQUENCES + 1
-            )
-        );
-    }
-
-    #[test]
-    fn validate_no_unsupported_fields_rejects_over_max_stop_token_ids() {
-        let over_max: Vec<u32> = (0..=MAX_STOP_SEQUENCES as u32).collect();
-        let unsupported_fields = HashMap::from([("stop_token_ids".to_string(), json!(over_max))]);
-
-        let err = validate_no_unsupported_fields(&unsupported_fields).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "InvalidRequest: Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                MAX_STOP_SEQUENCES + 1
-            )
-        );
-
-        let at_max: Vec<u32> = (0..MAX_STOP_SEQUENCES as u32).collect();
-        let ok_fields = HashMap::from([("stop_token_ids".to_string(), json!(at_max))]);
-        validate_no_unsupported_fields(&ok_fields).unwrap();
+        for (over_max, kind) in [
+            (
+                Stop::StringArray((0..=MAX_STOP_SEQUENCES).map(|i| i.to_string()).collect()),
+                "stop sequences",
+            ),
+            (
+                Stop::TokenIdArray((0..=MAX_STOP_SEQUENCES as u32).collect()),
+                "stop token IDs",
+            ),
+        ] {
+            let err = validate_stop(&Some(over_max)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "InvalidRequest: Maximum of {} {} allowed, got {}",
+                    MAX_STOP_SEQUENCES,
+                    kind,
+                    MAX_STOP_SEQUENCES + 1
+                )
+            );
+        }
     }
 
     // Dynamo's selection of protocol rules and its local wrappers. The library

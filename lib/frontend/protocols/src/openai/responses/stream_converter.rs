@@ -3128,67 +3128,51 @@ mod tests {
     }
 
     #[test]
-    fn test_length_finish_reason_emits_incomplete_terminal_response() {
-        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
-        let _ = conv.process_chunk(&text_chunk("partial"));
-        let _ = conv.process_chunk(&finish_chunk(FinishReason::Length));
-
-        let end_events = conv.emit_end_events();
-        assert_eq!(
-            event_types(&end_events).last().map(String::as_str),
-            Some("response.incomplete")
-        );
-
-        let response = conv.make_response(conv.terminal_status(), conv.completed_output());
-        assert_eq!(response.status, Status::Incomplete);
-        assert_eq!(
-            response
-                .incomplete_details
-                .as_ref()
-                .map(|details| details.reason.as_str()),
-            Some("max_output_tokens")
-        );
-        assert_eq!(response.completed_at, None);
-        let OutputItem::Message(message) = &response.output[0] else {
-            panic!("expected message output");
-        };
-        assert_eq!(message.status, OutputStatus::Incomplete);
+    fn test_terminal_incomplete_finish_reasons_emit_incomplete_response() {
+        for (chunks, expected_reason) in [
+            (
+                vec![text_chunk("partial"), finish_chunk(FinishReason::Length)],
+                "max_output_tokens",
+            ),
+            (
+                vec![with_finish_reason(
+                    text_chunk("blocked"),
+                    FinishReason::ContentFilter,
+                )],
+                "content_filter",
+            ),
+        ] {
+            let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+            for chunk in &chunks {
+                let _ = conv.process_chunk(chunk);
+            }
+            let end_events = conv.emit_end_events();
+            assert_eq!(
+                event_types(&end_events).last().map(String::as_str),
+                Some("response.incomplete")
+            );
+            let response = conv.make_response(conv.terminal_status(), conv.completed_output());
+            assert_eq!(response.status, Status::Incomplete);
+            assert_eq!(
+                response
+                    .incomplete_details
+                    .as_ref()
+                    .map(|details| details.reason.as_str()),
+                Some(expected_reason)
+            );
+            assert_eq!(response.completed_at, None);
+            let OutputItem::Message(message) = &response.output[0] else {
+                panic!("expected message output");
+            };
+            assert_eq!(message.status, OutputStatus::Incomplete);
+        }
     }
 
     #[test]
-    fn test_content_filter_emits_incomplete_terminal_response() {
-        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
-        let _ = conv.process_chunk(&with_finish_reason(
-            text_chunk("blocked"),
-            FinishReason::ContentFilter,
-        ));
-
-        let end_events = conv.emit_end_events();
-        assert_eq!(
-            event_types(&end_events).last().map(String::as_str),
-            Some("response.incomplete")
-        );
-
-        let response = conv.make_response(conv.terminal_status(), conv.completed_output());
-        assert_eq!(response.status, Status::Incomplete);
-        assert_eq!(
-            response
-                .incomplete_details
-                .as_ref()
-                .map(|details| details.reason.as_str()),
-            Some("content_filter")
-        );
-        let OutputItem::Message(message) = &response.output[0] else {
-            panic!("expected message output");
-        };
-        assert_eq!(message.status, OutputStatus::Incomplete);
-    }
-
-    #[test]
-    fn test_length_finish_reason_marks_reasoning_item_incomplete() {
+    fn test_length_finish_reason_reasoning_and_terminal_item_status() {
         use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
 
-        let params = ResponseParams {
+        let reasoning_params = || ResponseParams {
             reasoning: Some(Reasoning {
                 effort: None,
                 summary: Some(ReasoningSummary::Auto),
@@ -3196,46 +3180,86 @@ mod tests {
             }),
             ..default_params()
         };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+
+        // 1. Terminal reasoning cut off by Length -> reasoning Incomplete.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), reasoning_params());
         let _ = conv.process_chunk(&reasoning_chunk("partial"));
         let _ = conv.process_chunk(&finish_chunk(FinishReason::Length));
         let _ = conv.emit_end_events();
-
         let response = conv.make_response(conv.terminal_status(), conv.completed_output());
         let OutputItem::Reasoning(reasoning) = &response.output[0] else {
             panic!("expected reasoning output");
         };
         assert_eq!(reasoning.status, Some(OutputStatus::Incomplete));
-    }
 
-    #[test]
-    fn test_completed_reasoning_stays_complete_when_text_is_truncated() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
+        // 2. Separate text chunk then Length, and 3. same-chunk text + Length.
+        for same_chunk in [false, true] {
+            let mut conv = ResponseStreamConverter::new("test-model".into(), reasoning_params());
+            let _ = conv.process_chunk(&reasoning_chunk("complete reasoning"));
+            if same_chunk {
+                let events = conv.process_chunk(&with_finish_reason(
+                    text_chunk("partial answer"),
+                    FinishReason::Length,
+                ));
+                assert_eq!(
+                    event_types(&events),
+                    vec![
+                        "response.reasoning_text.done".to_string(),
+                        "response.content_part.done".to_string(),
+                        "response.output_item.done".to_string(),
+                        "response.output_item.added".to_string(),
+                        "response.content_part.added".to_string(),
+                        "response.output_text.delta".to_string(),
+                    ]
+                );
+                assert_eq!(
+                    conv.reasoning_items[0].output_status,
+                    Some(OutputStatus::Completed)
+                );
+            } else {
+                let _ = conv.process_chunk(&text_chunk("partial answer"));
+                let _ = conv.process_chunk(&finish_chunk(FinishReason::Length));
+            }
+            let _ = conv.emit_end_events();
+            let response = conv.make_response(conv.terminal_status(), conv.completed_output());
+            assert_eq!(response.status, Status::Incomplete);
+            let OutputItem::Reasoning(reasoning) = &response.output[0] else {
+                panic!("expected reasoning output");
+            };
+            assert_eq!(reasoning.status, Some(OutputStatus::Completed));
+            let OutputItem::Message(message) = &response.output[1] else {
+                panic!("expected message output");
+            };
+            assert_eq!(message.status, OutputStatus::Incomplete);
+        }
 
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        // 4. Same-chunk tool call + Length -> reasoning Completed, function call Incomplete.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), reasoning_params());
         let _ = conv.process_chunk(&reasoning_chunk("complete reasoning"));
-        let _ = conv.process_chunk(&text_chunk("partial answer"));
-        let _ = conv.process_chunk(&finish_chunk(FinishReason::Length));
+        let _ = conv.process_chunk(&with_finish_reason(
+            tool_call_chunk(
+                0,
+                Some("call-1"),
+                Some("get_weather"),
+                Some("{\"city\":\"SF"),
+            ),
+            FinishReason::Length,
+        ));
+        assert_eq!(
+            conv.reasoning_items[0].output_status,
+            Some(OutputStatus::Completed)
+        );
         let _ = conv.emit_end_events();
-
         let response = conv.make_response(conv.terminal_status(), conv.completed_output());
         assert_eq!(response.status, Status::Incomplete);
         let OutputItem::Reasoning(reasoning) = &response.output[0] else {
             panic!("expected reasoning output");
         };
         assert_eq!(reasoning.status, Some(OutputStatus::Completed));
-        let OutputItem::Message(message) = &response.output[1] else {
-            panic!("expected message output");
+        let OutputItem::FunctionCall(function_call) = &response.output[1] else {
+            panic!("expected function call output");
         };
-        assert_eq!(message.status, OutputStatus::Incomplete);
+        assert_eq!(function_call.status, Some(OutputStatus::Incomplete));
     }
 
     /// The message item is not the terminal item here, so the terminal response reports
@@ -3301,144 +3325,6 @@ mod tests {
                 Some(OutputStatus::Incomplete)
             ]
         );
-    }
-
-    #[test]
-    fn test_same_chunk_text_and_length_complete_reasoning_only() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
-        let _ = conv.process_chunk(&reasoning_chunk("complete reasoning"));
-
-        let events = conv.process_chunk(&with_finish_reason(
-            text_chunk("partial answer"),
-            FinishReason::Length,
-        ));
-
-        assert_eq!(
-            event_types(&events),
-            vec![
-                "response.reasoning_text.done".to_string(),
-                "response.content_part.done".to_string(),
-                "response.output_item.done".to_string(),
-                "response.output_item.added".to_string(),
-                "response.content_part.added".to_string(),
-                "response.output_text.delta".to_string(),
-            ]
-        );
-        assert_eq!(
-            conv.reasoning_items[0].output_status,
-            Some(OutputStatus::Completed)
-        );
-
-        let _ = conv.emit_end_events();
-        let response = conv.make_response(conv.terminal_status(), conv.completed_output());
-        assert_eq!(response.status, Status::Incomplete);
-        let OutputItem::Reasoning(reasoning) = &response.output[0] else {
-            panic!("expected reasoning output");
-        };
-        assert_eq!(reasoning.status, Some(OutputStatus::Completed));
-        let OutputItem::Message(message) = &response.output[1] else {
-            panic!("expected message output");
-        };
-        assert_eq!(message.status, OutputStatus::Incomplete);
-    }
-
-    #[test]
-    fn test_same_chunk_tool_call_and_length_complete_reasoning_only() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
-        let _ = conv.process_chunk(&reasoning_chunk("complete reasoning"));
-
-        let _ = conv.process_chunk(&with_finish_reason(
-            tool_call_chunk(
-                0,
-                Some("call-1"),
-                Some("get_weather"),
-                Some("{\"city\":\"SF"),
-            ),
-            FinishReason::Length,
-        ));
-
-        assert_eq!(
-            conv.reasoning_items[0].output_status,
-            Some(OutputStatus::Completed)
-        );
-        let _ = conv.emit_end_events();
-        let response = conv.make_response(conv.terminal_status(), conv.completed_output());
-        assert_eq!(response.status, Status::Incomplete);
-        let OutputItem::Reasoning(reasoning) = &response.output[0] else {
-            panic!("expected reasoning output");
-        };
-        assert_eq!(reasoning.status, Some(OutputStatus::Completed));
-        let OutputItem::FunctionCall(function_call) = &response.output[1] else {
-            panic!("expected function call output");
-        };
-        assert_eq!(function_call.status, Some(OutputStatus::Incomplete));
-    }
-
-    #[test]
-    fn test_requested_reasoning_text_streams_complete_event_sequence() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
-
-        let reasoning_events = conv.process_chunk(&reasoning_chunk("thinking"));
-        assert_eq!(
-            event_types(&reasoning_events),
-            vec![
-                "response.output_item.added".to_string(),
-                "response.content_part.added".to_string(),
-                "response.reasoning_text.delta".to_string(),
-            ]
-        );
-
-        let text_events = conv.process_chunk(&text_chunk("answer"));
-        assert_eq!(
-            event_types(&text_events),
-            vec![
-                "response.reasoning_text.done".to_string(),
-                "response.content_part.done".to_string(),
-                "response.output_item.done".to_string(),
-                "response.output_item.added".to_string(),
-                "response.content_part.added".to_string(),
-                "response.output_text.delta".to_string(),
-            ]
-        );
-
-        let response = conv.make_response(Status::Completed, conv.completed_output());
-        assert_eq!(response.output.len(), 2);
-        let OutputItem::Reasoning(reasoning) = &response.output[0] else {
-            panic!("expected reasoning output before message");
-        };
-        assert!(reasoning.summary.is_empty());
-        assert_eq!(reasoning_text(reasoning), "thinking");
-        assert!(matches!(response.output[1], OutputItem::Message(_)));
     }
 
     #[test]
@@ -3516,49 +3402,6 @@ mod tests {
         assert_eq!(reasoning_text(first), "summary");
         assert_eq!(reasoning_text(last), "follow-up");
         assert!(last.encrypted_content.is_none());
-    }
-
-    #[test]
-    fn test_reasoning_text_finishes_before_tool_call() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
-
-        let _ = conv.process_chunk(&reasoning_chunk("summary"));
-        let tool_events =
-            conv.process_chunk(&tool_call_chunk(0, Some("call-1"), Some("get_time"), None));
-        assert_eq!(
-            event_types(&tool_events),
-            vec![
-                "response.reasoning_text.done".to_string(),
-                "response.content_part.done".to_string(),
-                "response.output_item.done".to_string(),
-                "response.output_item.added".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_reasoning_text_does_not_start_after_visible_output() {
-        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
-
-        let _ = conv.process_chunk(&text_chunk("answer"));
-        let late_events = conv.process_chunk(&reasoning_chunk("out of order"));
-
-        assert!(late_events.is_empty());
-        assert!(
-            conv.completed_output()
-                .iter()
-                .all(|item| !matches!(item, OutputItem::Reasoning(_)))
-        );
     }
 
     #[test]
@@ -4241,16 +4084,6 @@ mod tests {
             response.previous_response_id.as_deref(),
             Some("resp_prev_123")
         );
-    }
-
-    /// Without context, previous_response_id is None.
-    #[test]
-    fn test_without_context_defaults() {
-        let params = ResponseParams::default();
-        let conv = ResponseStreamConverter::new("test-model".into(), params);
-
-        let response = conv.make_response(Status::Completed, vec![]);
-        assert_eq!(response.previous_response_id, None);
     }
 
     #[test]

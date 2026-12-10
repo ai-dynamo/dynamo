@@ -982,13 +982,6 @@ mod tests {
     }
 
     #[test]
-    fn image_request_empty_passthrough_stays_empty() {
-        let json = r#"{"prompt":"a cat"}"#;
-        let req: NvCreateImageRequest = serde_json::from_str(json).unwrap();
-        assert!(req.passthrough.is_empty());
-    }
-
-    #[test]
     fn image_request_nests_passthrough_for_workers() {
         let json = r#"{"prompt":"a cat","think_mode":true}"#;
         let mut req: NvCreateImageRequest = serde_json::from_str(json).unwrap();

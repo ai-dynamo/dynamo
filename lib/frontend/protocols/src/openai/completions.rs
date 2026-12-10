@@ -770,22 +770,23 @@ mod tests {
     }
 
     #[test]
-    fn test_skip_special_tokens_none() {
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "Hello, world!"
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        assert_eq!(request.common.skip_special_tokens, None);
-
-        let output_options = request
-            .extract_output_options()
-            .expect("Failed to extract output options");
-
-        assert_eq!(output_options.skip_special_tokens, None);
+    fn test_skip_special_tokens_options() {
+        for expected in [None, Some(true), Some(false)] {
+            let mut body = json!({
+                "model": "test-model",
+                "prompt": "Hello, world!"
+            });
+            if let Some(skip_value) = expected {
+                body["skip_special_tokens"] = json!(skip_value);
+            }
+            let request: NvCreateCompletionRequest =
+                serde_json::from_value(body).expect("Failed to deserialize request");
+            assert_eq!(request.common.skip_special_tokens, expected);
+            let output_options = request
+                .extract_output_options()
+                .expect("Failed to extract output options");
+            assert_eq!(output_options.skip_special_tokens, expected);
+        }
     }
 
     #[test]
@@ -811,26 +812,6 @@ mod tests {
             "an empty logit_bias map must extract as None, got {:?}",
             sampling_options.logit_bias
         );
-    }
-
-    #[test]
-    fn test_skip_special_tokens_propagates() {
-        for skip_value in [true, false] {
-            let json_str = json!({
-                "model": "test-model",
-                "prompt": "Hello, world!",
-                "skip_special_tokens": skip_value
-            });
-
-            let request: NvCreateCompletionRequest =
-                serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-            let output_options = request
-                .extract_output_options()
-                .expect("Failed to extract output options");
-
-            assert_eq!(output_options.skip_special_tokens, Some(skip_value));
-        }
     }
 
     #[test]
@@ -874,143 +855,50 @@ mod tests {
     }
 
     #[test]
-    fn test_prompt_embeds_only() {
-        // Create valid embeddings: > 100 bytes (PyTorch format)
-        let valid_data = vec![0u8; 256];
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid_data);
+    fn test_prompt_and_prompt_embeds_validation() {
+        let valid_embeds = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 256]);
+        let invalid_base64 = "not-valid-base64!!!".repeat(10);
+        let large_embeds =
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; 11 * 1024 * 1024]);
+        let small_embeds = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 20]);
 
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "test",
-            "prompt_embeds": encoded
-        });
+        for (prompt, embeds, expected_err) in [
+            ("test", Some(valid_embeds.as_str()), None),
+            // Empty prompt is allowed when valid embeddings are provided.
+            ("", Some(valid_embeds.as_str()), None),
+            ("test", Some(invalid_base64.as_str()), Some("base64")),
+            ("test", Some(large_embeds.as_str()), Some("10MB")),
+            ("test", Some(small_embeds.as_str()), Some("100 bytes")),
+            ("", None, Some("cannot be empty")),
+        ] {
+            let mut body = json!({
+                "model": "test-model",
+                "prompt": prompt,
+            });
+            if let Some(embeds) = embeds {
+                body["prompt_embeds"] = json!(embeds);
+            }
+            let request: NvCreateCompletionRequest =
+                serde_json::from_value(body).expect("Failed to deserialize request");
+            assert_eq!(request.inner.prompt_embeds.is_some(), embeds.is_some());
 
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        assert!(ValidateRequest::validate(&request).is_ok());
-        assert!(request.inner.prompt_embeds.is_some());
-    }
-
-    #[test]
-    fn test_both_prompt_and_embeds() {
-        // Both fields are allowed, prompt_embeds takes precedence at worker level
-        // Create valid embeddings: > 100 bytes (PyTorch format)
-        let valid_data = vec![0u8; 256];
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "Hello",
-            "prompt_embeds": encoded
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        assert!(ValidateRequest::validate(&request).is_ok());
-    }
-
-    #[test]
-    fn test_invalid_base64() {
-        // Create invalid base64 that's long enough (>100 bytes) to pass size check
-        // Use characters that look like base64 but aren't valid
-        let invalid_base64 = "not-valid-base64!!!".repeat(10); // 190 bytes, looks like base64 but invalid
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "test",
-            "prompt_embeds": invalid_base64
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        let result = ValidateRequest::validate(&request);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("base64"));
-    }
-
-    #[test]
-    fn test_embeds_too_large() {
-        // Create embeddings with DECODED size larger than 10MB
-        // Base64 encoding adds ~33% overhead, so we need 11MB decoded = ~14.7MB encoded
-        let large_data = vec![0u8; 11 * 1024 * 1024]; // 11MB decoded
-        let large_embeds = base64::engine::general_purpose::STANDARD.encode(&large_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "test",
-            "prompt_embeds": large_embeds
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        let result = ValidateRequest::validate(&request);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("10MB"));
-    }
-
-    #[test]
-    fn test_embeds_too_small() {
-        // Create embeddings with DECODED size smaller than 100 bytes
-        let small_data = vec![0u8; 20]; // Only 20 bytes when decoded
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&small_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "test",
-            "prompt_embeds": encoded
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        let result = ValidateRequest::validate(&request);
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("100 bytes")
-                || err_msg.contains("at least")
-                || err_msg.contains("decoded")
-        );
-    }
-
-    #[test]
-    fn test_embeddings_with_empty_prompt() {
-        // Test that empty prompt is ALLOWED when embeddings provided
-        let valid_data = vec![0u8; 256]; // Valid size and aligned
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "", // Empty prompt is OK with embeddings
-            "prompt_embeds": encoded
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        // Should succeed - embeddings take precedence, prompt can be empty
-        assert!(ValidateRequest::validate(&request).is_ok());
-    }
-
-    #[test]
-    fn test_empty_prompt_without_embeddings_fails() {
-        // Empty prompt WITHOUT embeddings should fail
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "",  // Empty prompt
-            // No prompt_embeds
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        let result = ValidateRequest::validate(&request);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("cannot be empty"));
+            match expected_err {
+                None => ValidateRequest::validate(&request).expect("expected valid request"),
+                Some("100 bytes") => {
+                    let err_msg = ValidateRequest::validate(&request).unwrap_err().to_string();
+                    assert!(
+                        err_msg.contains("100 bytes")
+                            || err_msg.contains("at least")
+                            || err_msg.contains("decoded"),
+                        "unexpected error: {err_msg}"
+                    );
+                }
+                Some(substr) => {
+                    let err_msg = ValidateRequest::validate(&request).unwrap_err().to_string();
+                    assert!(err_msg.contains(substr), "unexpected error: {err_msg}");
+                }
+            }
+        }
     }
 
     #[test]

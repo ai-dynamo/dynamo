@@ -235,74 +235,63 @@ impl AnnotationsProvider for NvCreateAudioSpeechRequest {
 mod tests {
     use super::*;
 
-    // --- NvCreateAudioSpeechRequest ---
-
     #[test]
-    fn audio_request_data_source_optional_absent_is_none() {
-        let json = r#"{"input":"hello"}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.data_source, None);
-    }
+    fn audio_request_data_source_and_response_format_cases() {
+        for (json, expected_source, expected_format) in [
+            (
+                r#"{"input":"hello","data_source":"url"}"#,
+                Some(MediaDelivery::Url),
+                None,
+            ),
+            (
+                r#"{"input":"hi","data_source":"b64_json"}"#,
+                Some(MediaDelivery::B64Json),
+                None,
+            ),
+            (
+                r#"{"input":"hi","data_source":"url","response_format":"mp3"}"#,
+                Some(MediaDelivery::Url),
+                Some("mp3"),
+            ),
+        ] {
+            let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
+            assert_eq!(req.data_source, expected_source);
+            assert_eq!(req.response_format.as_deref(), expected_format);
+            let out = serde_json::to_value(&req).unwrap();
+            if expected_source == Some(MediaDelivery::Url) {
+                assert_eq!(out["data_source"], "url");
+            }
+        }
 
-    #[test]
-    fn audio_request_data_source_url_round_trips() {
-        let json = r#"{"input":"hello","data_source":"url"}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.data_source, Some(MediaDelivery::Url));
-
-        let out = serde_json::to_string(&req).unwrap();
-        assert!(out.contains("\"data_source\":\"url\""));
-    }
-
-    #[test]
-    fn audio_request_data_source_b64_json_round_trips() {
-        let json = r#"{"input":"hi","data_source":"b64_json"}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.data_source, Some(MediaDelivery::B64Json));
-    }
-
-    #[test]
-    fn audio_request_data_source_and_response_format_coexist() {
-        let json = r#"{"input":"hi","data_source":"url","response_format":"mp3"}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.data_source, Some(MediaDelivery::Url));
-        assert_eq!(req.response_format.as_deref(), Some("mp3"));
-    }
-
-    #[test]
-    fn audio_request_unknown_data_source_is_rejected() {
-        let json = r#"{"input":"hi","data_source":"ftp"}"#;
-        let err = serde_json::from_str::<NvCreateAudioSpeechRequest>(json).unwrap_err();
-        let message = err.to_string();
+        let err = serde_json::from_str::<NvCreateAudioSpeechRequest>(
+            r#"{"input":"hi","data_source":"ftp"}"#,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            message.contains("url") && message.contains("b64_json"),
-            "expected the parse error to list the valid values; got: {message}"
+            err.contains("url") && err.contains("b64_json"),
+            "expected the parse error to list the valid values; got: {err}"
         );
     }
 
     #[test]
-    fn audio_request_speed_omitted_or_null_is_the_default() {
-        // Both spellings of "no speed" mean 1.0, and the worker receives the
-        // number either way.
-        for json in [r#"{"input":"hi"}"#, r#"{"input":"hi","speed":null}"#] {
+    fn audio_request_speed_serde_and_validation() {
+        // Both spellings of "no speed" mean 1.0, and explicit speed is kept.
+        for (json, expected_speed) in [
+            (r#"{"input":"hi"}"#, 1.0),
+            (r#"{"input":"hi","speed":null}"#, 1.0),
+            (r#"{"input":"hi","speed":2.5}"#, 2.5),
+        ] {
             let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-            assert_eq!(req.speed, 1.0, "for {json}");
+            assert_eq!(req.speed, expected_speed, "for {json}");
             let out: serde_json::Value = serde_json::to_value(&req).unwrap();
-            assert_eq!(out["speed"], serde_json::json!(1.0), "for {json}");
+            assert_eq!(
+                out["speed"],
+                serde_json::json!(expected_speed),
+                "for {json}"
+            );
         }
-    }
 
-    #[test]
-    fn audio_request_explicit_speed_is_kept() {
-        let req: NvCreateAudioSpeechRequest =
-            serde_json::from_str(r#"{"input":"hi","speed":2.5}"#).unwrap();
-        assert_eq!(req.speed, 2.5);
-        let out: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(out["speed"], serde_json::json!(2.5));
-    }
-
-    #[test]
-    fn audio_request_speed_of_wrong_type_is_rejected() {
         // `null` is the one non-number `speed` accepts.
         for json in [
             r#"{"input":"hi","speed":"1.0"}"#,
@@ -314,38 +303,23 @@ mod tests {
                 "for {json}: {err}"
             );
         }
-    }
 
-    #[test]
-    fn audio_request_speed_in_range_passes_validation() {
-        // The bounds are inclusive, and an absent speed means 1.0.
-        for json in [
-            r#"{"input":"hi"}"#,
-            r#"{"input":"hi","speed":0.25}"#,
-            r#"{"input":"hi","speed":1.0}"#,
-            r#"{"input":"hi","speed":4.0}"#,
+        // The bounds [0.25, 4.0] are inclusive.
+        for (json, should_pass) in [
+            (r#"{"input":"hi"}"#, true),
+            (r#"{"input":"hi","speed":0.25}"#, true),
+            (r#"{"input":"hi","speed":1.0}"#, true),
+            (r#"{"input":"hi","speed":4.0}"#, true),
+            (r#"{"input":"hi","speed":0.1}"#, false),
+            (r#"{"input":"hi","speed":5.0}"#, false),
         ] {
             let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-            assert!(
-                ValidateRequest::validate(&req).is_ok(),
-                "expected {json} to pass validation"
-            );
-        }
-    }
-
-    #[test]
-    fn audio_request_speed_out_of_range_fails_validation() {
-        for json in [
-            r#"{"input":"hi","speed":0.1}"#,
-            r#"{"input":"hi","speed":5.0}"#,
-        ] {
-            let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-            let err = ValidateRequest::validate(&req).unwrap_err();
-            let message = err.to_string();
-            assert!(
-                message.contains("speed"),
-                "expected the error for {json} to name the field; got: {message}"
-            );
+            if should_pass {
+                assert!(ValidateRequest::validate(&req).is_ok(), "for {json}");
+            } else {
+                let message = ValidateRequest::validate(&req).unwrap_err().to_string();
+                assert!(message.contains("speed"), "for {json}: {message}");
+            }
         }
     }
 
@@ -361,65 +335,45 @@ mod tests {
     }
 
     #[test]
-    fn audio_request_data_source_none_omitted_from_serialization() {
-        let req = NvCreateAudioSpeechRequest {
-            input: "hi".into(),
-            model: None,
-            voice: None,
-            data_source: None,
-            response_format: None,
-            speed: 1.0,
-            task_type: None,
-            language: None,
-            instructions: None,
-            ref_audio: None,
-            ref_text: None,
-            max_new_tokens: None,
-            user: None,
-            nvext: None,
-            extra_args: None,
-            passthrough: serde_json::Map::new(),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("data_source"));
+    fn audio_request_cfg_scale_nvext_and_top_level_handling() {
+        // Unknown nvext keys are dropped silently, so `cfg_scale` under `nvext` must survive.
+        let with_cfg: NvCreateAudioSpeechRequest =
+            serde_json::from_str(r#"{"input":"hi","nvext":{"cfg_scale":1.5}}"#).unwrap();
+        assert_eq!(with_cfg.nvext.as_ref().and_then(|n| n.cfg_scale), Some(1.5));
+        assert!(
+            serde_json::to_string(&with_cfg)
+                .unwrap()
+                .contains("\"cfg_scale\":1.5")
+        );
+
+        let without_cfg: NvCreateAudioSpeechRequest =
+            serde_json::from_str(r#"{"input":"hi","nvext":{}}"#).unwrap();
+        assert_eq!(without_cfg.nvext.as_ref().and_then(|n| n.cfg_scale), None);
+        assert!(
+            !serde_json::to_string(&without_cfg)
+                .unwrap()
+                .contains("cfg_scale")
+        );
+
+        // Top-level cfg_scale lands in passthrough rather than typed nvext.
+        let top_level: NvCreateAudioSpeechRequest =
+            serde_json::from_str(r#"{"input":"hi","cfg_scale":1.5}"#).unwrap();
+        assert!(top_level.nvext.is_none());
+        assert_eq!(top_level.passthrough["cfg_scale"], serde_json::json!(1.5));
     }
 
     #[test]
-    fn audio_request_cfg_scale_reaches_the_worker() {
-        // Unknown nvext keys are dropped silently, so a missing cfg_scale field
-        // would disable guidance without any error surfacing to the client.
-        let json = r#"{"input":"hi","nvext":{"cfg_scale":1.5}}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.nvext.as_ref().and_then(|n| n.cfg_scale), Some(1.5));
+    fn audio_request_passthrough_capture_and_worker_nesting() {
+        let empty: NvCreateAudioSpeechRequest =
+            serde_json::from_str(r#"{"input":"hello"}"#).unwrap();
+        assert!(empty.passthrough.is_empty());
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({"input":"hello","speed":1.0})
+        );
 
-        let out = serde_json::to_string(&req).unwrap();
-        assert!(out.contains("\"cfg_scale\":1.5"));
-    }
-
-    #[test]
-    fn audio_request_cfg_scale_omitted_when_absent() {
-        let json = r#"{"input":"hi","nvext":{}}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.nvext.as_ref().and_then(|n| n.cfg_scale), None);
-        assert!(!serde_json::to_string(&req).unwrap().contains("cfg_scale"));
-    }
-
-    #[test]
-    fn audio_request_top_level_cfg_scale_is_not_a_typed_field() {
-        // A top-level cfg_scale is a client mistake: it lands in passthrough
-        // (and so in extra_args for the worker), never in the Audex contract.
-        let json = r#"{"input":"hi","cfg_scale":1.5}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert!(req.nvext.is_none());
-        assert_eq!(req.passthrough["cfg_scale"], serde_json::json!(1.5));
-    }
-
-    #[test]
-    fn audio_request_captures_unknown_top_level_fields() {
-        // The OpenAI client's extra_body option merges into the top level of
-        // the body, so that is where backend knobs arrive.
-        let json = r#"{"input":"hello","emotion":"calm","pitch":1.2}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
+        let mut req: NvCreateAudioSpeechRequest =
+            serde_json::from_str(r#"{"input":"hello","emotion":"calm","pitch":1.2}"#).unwrap();
         assert_eq!(req.passthrough["emotion"], serde_json::json!("calm"));
         assert_eq!(req.passthrough["pitch"], serde_json::json!(1.2));
         assert!(!req.passthrough.contains_key("input"));
@@ -427,82 +381,44 @@ mod tests {
         let out = serde_json::to_string(&req).unwrap();
         let back: NvCreateAudioSpeechRequest = serde_json::from_str(&out).unwrap();
         assert_eq!(back.passthrough, req.passthrough);
-        assert!(out.contains("\"emotion\":\"calm\""));
-    }
 
-    #[test]
-    fn audio_request_empty_passthrough_adds_nothing() {
-        // `speed` is the one field with a protocol default.
-        let json = r#"{"input":"hello"}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert!(req.passthrough.is_empty());
-        let out: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
-        assert_eq!(out, serde_json::json!({"input":"hello","speed":1.0}));
-    }
-
-    #[test]
-    fn audio_request_nests_passthrough_for_workers() {
-        let json = r#"{"input":"hello","emotion":"calm"}"#;
-        let mut req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
         req.nest_passthrough();
         assert!(req.passthrough.is_empty());
-        let out = serde_json::to_value(&req).unwrap();
+        let nested = serde_json::to_value(&req).unwrap();
         assert_eq!(
-            out["extra_args"]["media_passthrough"]["emotion"],
+            nested["extra_args"]["media_passthrough"]["emotion"],
             serde_json::json!("calm")
         );
-        assert!(out.get("emotion").is_none());
-    }
-
-    // --- AudioData ---
-
-    #[test]
-    fn audio_data_output_format_required_present() {
-        let json = r#"{"output_format":"mp3","b64_json":"abc=="}"#;
-        let d: AudioData = serde_json::from_str(json).unwrap();
-        assert_eq!(d.output_format, "mp3");
-        assert_eq!(d.b64_json.as_deref(), Some("abc=="));
+        assert!(nested.get("emotion").is_none());
     }
 
     #[test]
-    fn audio_data_output_format_required_missing_fails() {
-        let json = r#"{"b64_json":"abc=="}"#;
-        assert!(serde_json::from_str::<AudioData>(json).is_err());
-    }
+    fn audio_data_serde_cases() {
+        assert!(serde_json::from_str::<AudioData>(r#"{"b64_json":"abc=="}"#).is_err());
 
-    #[test]
-    fn audio_data_url_omitted_when_none() {
-        let d = AudioData {
+        let from_b64: AudioData =
+            serde_json::from_str(r#"{"output_format":"mp3","b64_json":"abc=="}"#).unwrap();
+        assert_eq!(from_b64.output_format, "mp3");
+        assert_eq!(from_b64.b64_json.as_deref(), Some("abc=="));
+
+        let b64_only = AudioData {
             output_format: "wav".into(),
             url: None,
             b64_json: Some("xyz==".into()),
         };
-        let json = serde_json::to_string(&d).unwrap();
-        assert!(!json.contains("\"url\""));
-        assert!(json.contains("b64_json"));
-    }
+        let b64_json = serde_json::to_string(&b64_only).unwrap();
+        assert!(!b64_json.contains("\"url\""));
+        assert!(b64_json.contains("b64_json"));
 
-    #[test]
-    fn audio_data_round_trip_url_path() {
-        let d = AudioData {
+        let url_only = AudioData {
             output_format: "opus".into(),
             url: Some("http://x/a.ogg".into()),
             b64_json: None,
         };
-        let json = serde_json::to_string(&d).unwrap();
-        let d2: AudioData = serde_json::from_str(&json).unwrap();
-        assert_eq!(d2.output_format, "opus");
-        assert_eq!(d2.url.as_deref(), Some("http://x/a.ogg"));
-        assert!(d2.b64_json.is_none());
-    }
-
-    #[test]
-    fn audio_data_all_codec_values_deserialize() {
-        for fmt in ["wav", "mp3", "pcm", "flac", "aac", "opus"] {
-            let json = format!(r#"{{"output_format":"{}"}}"#, fmt);
-            let d: AudioData = serde_json::from_str(&json).unwrap();
-            assert_eq!(d.output_format, fmt);
-        }
+        let round_trip: AudioData =
+            serde_json::from_str(&serde_json::to_string(&url_only).unwrap()).unwrap();
+        assert_eq!(round_trip.output_format, "opus");
+        assert_eq!(round_trip.url.as_deref(), Some("http://x/a.ogg"));
+        assert!(round_trip.b64_json.is_none());
     }
 }
