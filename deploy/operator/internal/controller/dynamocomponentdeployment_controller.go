@@ -628,7 +628,6 @@ type workloadRenderError struct{ error }
 
 func (e workloadRenderError) Unwrap() error { return e.error }
 
-// markRenderErrors wraps a workload generator so its errors are workloadRenderErrors.
 func markRenderErrors[T client.Object](generate commonController.ResourceGenerator[T]) commonController.ResourceGenerator[T] {
 	return func(ctx context.Context) (T, bool, error) {
 		resource, toDelete, err := generate(ctx)
@@ -662,24 +661,11 @@ func (r *DynamoComponentDeploymentReconciler) scaleDownWithoutRender(ctx context
 
 // scaleDownUnselectedLeaderWorkerSetWithoutRender scales the DCD's other LWS name to zero,
 // because an unready legacy LWS can still run Pods. It skips a missing LWS or one the DCD
-// does not control, as deleteUnselectedLeaderWorkerSet does.
+// does not control.
 func (r *DynamoComponentDeploymentReconciler) scaleDownUnselectedLeaderWorkerSetWithoutRender(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) (bool, error) {
-	legacyName := legacyLeaderWorkerSetName(dcd.Name)
-	boundedName := leaderworkerset.Name(dcd.Name)
-	if legacyName == boundedName {
-		return false, nil
-	}
-
-	unusedName := legacyName
-	if selectedName == legacyName {
-		unusedName = boundedName
-	}
-	unused := &leaderworkersetv1.LeaderWorkerSet{}
-	if err := r.Get(ctx, types.NamespacedName{Name: unusedName, Namespace: dcd.Namespace}, unused); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if !metav1.IsControlledBy(unused, dcd) {
-		return false, nil
+	unused, found, err := r.getUnselectedLeaderWorkerSet(ctx, dcd, selectedName)
+	if err != nil || !found {
+		return false, err
 	}
 	return r.lowerWorkloadReplicas(ctx, unused, 0)
 }
@@ -817,28 +803,41 @@ func preserveLegacyLeaderWorkerSet(legacy *leaderworkersetv1.LeaderWorkerSet) bo
 	return len(legacy.Name) <= maxLegacyLeaderWorkerSetNameLength || legacy.Status.ReadyReplicas > 0
 }
 
-// deleteUnselectedLeaderWorkerSet removes the unused controlled LWS after the selected
-// resource syncs. It preserves serving legacy groups; dcd must be non-nil.
-func (r *DynamoComponentDeploymentReconciler) deleteUnselectedLeaderWorkerSet(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) error {
+// getUnselectedLeaderWorkerSet reads the DCD's LWS under the name that was not selected.
+// found is false when both names are the same, the LWS is missing, or the DCD does not control it.
+func (r *DynamoComponentDeploymentReconciler) getUnselectedLeaderWorkerSet(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) (unused *leaderworkersetv1.LeaderWorkerSet, found bool, err error) {
 	legacyName := legacyLeaderWorkerSetName(dcd.Name)
 	boundedName := leaderworkerset.Name(dcd.Name)
 	if legacyName == boundedName {
-		return nil
+		return nil, false, nil
 	}
 
-	// If serving legacy groups won selection, remove the abandoned bounded replacement.
+	// If serving legacy groups won selection, the bounded replacement is the unused name.
 	unusedName := legacyName
 	if selectedName == legacyName {
 		unusedName = boundedName
 	}
-	unused := &leaderworkersetv1.LeaderWorkerSet{}
+	unused = &leaderworkersetv1.LeaderWorkerSet{}
 	if err := r.Get(ctx, types.NamespacedName{Name: unusedName, Namespace: dcd.Namespace}, unused); err != nil {
-		return client.IgnoreNotFound(err)
+		return nil, false, client.IgnoreNotFound(err)
 	}
-	if !metav1.IsControlledBy(unused, dcd) || (unusedName == legacyName && preserveLegacyLeaderWorkerSet(unused)) {
+	if !metav1.IsControlledBy(unused, dcd) {
+		return nil, false, nil
+	}
+	return unused, true, nil
+}
+
+// deleteUnselectedLeaderWorkerSet removes the unused controlled LWS after the selected
+// resource syncs. It preserves serving legacy groups; dcd must be non-nil.
+func (r *DynamoComponentDeploymentReconciler) deleteUnselectedLeaderWorkerSet(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) error {
+	unused, found, err := r.getUnselectedLeaderWorkerSet(ctx, dcd, selectedName)
+	if err != nil || !found {
+		return err
+	}
+	if unused.Name == legacyLeaderWorkerSetName(dcd.Name) && preserveLegacyLeaderWorkerSet(unused) {
 		return nil
 	}
-	log.FromContext(ctx).Info("Deleting unused LeaderWorkerSet after workload selection", "name", unusedName)
+	log.FromContext(ctx).Info("Deleting unused LeaderWorkerSet after workload selection", "name", unused.Name)
 
 	// Reject deletion if the checked resource's ownership or readiness has changed.
 	return client.IgnoreNotFound(r.Delete(ctx, unused, client.Preconditions{
