@@ -1352,6 +1352,35 @@ def test_a_change_taken_early_resets_the_level():
     assert forecaster.level == pytest.approx(2.0)
 
 
+def test_a_saturated_worker_waits_for_one_prefill_pass_a_step():
+    """A 32,768-token prompt is prefilled 2,048 tokens a pass, not at once."""
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS, max_batched_tokens=2048)
+    c = model.saturated_concurrency(32768, 40)
+    assert model.itl_ms(1.0, 32768, 40, saturated=True) == pytest.approx(
+        model.prefill_ms(2048) + model.decode_step_ms(c, 32768, 40)
+    )
+
+
+def test_a_prompt_beyond_the_budget_is_prefilled_in_all_its_passes():
+    model = _LinearCapacityModel(max_batched_tokens=8192)
+    full = model.prefill_ms(8192)
+    # One pass up to the budget, then full passes and the rest.
+    assert model.prefill_pass(0.0, 8192)[2] == pytest.approx(full)
+    assert model.prefill_pass(0.0, 32768)[2] == pytest.approx(4 * full)
+    assert model.prefill_pass(0.0, 20000)[2] == pytest.approx(
+        2 * full + model.prefill_ms(20000 - 2 * 8192)
+    )
+    # A pass is no longer than the budget allows, whatever the prompt.
+    assert model.prefill_pass(0.0, 32768)[0] == pytest.approx(full)
+    mpc = _disagg_at((1, 1))
+    mpc._capacity = model
+    mpc._osl_ema = 8.0
+    mpc._isl_now = 8192.0
+    short = mpc._disagg_first_token_ms(0.0, 1, 1)
+    mpc._isl_now = 32768.0
+    assert mpc._disagg_first_token_ms(0.0, 1, 1) - short >= 3 * full
+
+
 def test_prefill_pass_uses_the_prefill_pools_token_budget():
     """A 4,096-token prompt fits one pass of a prefill engine that takes 8,192."""
     shared = _LinearCapacityModel(max_batched_tokens=2048)
@@ -1526,17 +1555,22 @@ def _disagg_at(pair, **kwargs):
 def test_requests_waiting_for_a_pass_are_not_a_backlog():
     mpc = _disagg_at((1, 1))
     mpc._isl_now, mpc._osl_ema = 8000.0, 8.0
-    length, wait = mpc._capacity.prefill_pass(2.0, 8000.0, 0.0)
+    length, wait, _ = mpc._capacity.prefill_pass(2.0, 8000.0, 0.0)
     waiting = 2.0 * min(wait, length) / 1000.0
     assert waiting > 0
     # The arrivals of the pass in flight wait for the next one,
     assert mpc._prefill_backlog(waiting, 2.0) == 0
     # and what a pass leaves behind is a backlog.
     assert mpc._prefill_backlog(30, 2.0) == pytest.approx(30 - waiting)
-    # An overloaded pool keeps its queue but the arrivals of one pass.
-    length, _ = mpc._capacity.prefill_pass(70.0, 8000.0, 0.0)
-    assert mpc._prefill_backlog(1000, 70.0) == pytest.approx(1000 - 70 * length / 1000)
-    assert mpc._prefill_backlog(1000, 70.0) > 800
+    # An overloaded pool keeps its queue but what its next pass takes: far
+    # fewer than arrive during that pass.
+    length, _, _ = mpc._capacity.prefill_pass(70.0, 8000.0, 0.0)
+    takes = mpc._capacity.prefill_pass_takes(8000.0)
+    assert takes == pytest.approx(8.0) and 70 * length / 1000 > 10 * takes
+    assert mpc._prefill_backlog(1000, 70.0) == pytest.approx(1000 - takes)
+    two = _disagg_at((2, 1))
+    two._isl_now, two._osl_ema = 8000.0, 8.0
+    assert two._prefill_backlog(1000, 140.0) == pytest.approx(1000 - 2 * takes)
 
 
 def test_every_pair_plans_from_the_same_backlog():

@@ -50,7 +50,8 @@ next one, side by side on their ranks, in chunks of the engine's token budget
 for a pass. The model keeps two kinds of pass, decode-only and with prefill,
 and the share of each: ITL is the mean pass time, and TTFT is the rest of the
 pass in flight plus the request's own prefill passes. A saturated worker
-prefills in every pass, so its ITL is a prefill plus a decode step at `c_sat`.
+prefills in every pass, so its ITL is a prefill pass, of at most the token
+budget, plus a decode step at `c_sat`.
 
 The decode step time depends on the requests a rank decodes together. In
 steady state that is Little's law at the offered load. The controller also
@@ -185,11 +186,14 @@ decode_rate`) drains what prefill hands over and the work already waiting at
 decode. Work waiting at decode does not pass through prefill again, and
 sustained throughput is `min(prefill_count * prefill_rate,
 decode_count * decode_rate)`. The first token of a request that meets no
-backlog takes its wait for the prefill pass in flight, its own pass, the KV
-transfer and the decode worker's step that produces the token. Requests that
+backlog takes its wait for the prefill pass in flight, its own passes, the KV
+transfer and the decode worker's step that produces the token. A prompt
+beyond the prefill engine's token budget takes full passes and then its last
+one. Requests that
 wait for the pass in flight are therefore not a backlog: the prefill backlog
-is the measured queue without them, counted for the fleet in service and at
-most the arrivals of one pass, and every pair plans from it. The model
+is the measured queue without them, counted for the fleet in service, at
+most the arrivals of one pass and at most what its next pass takes, and
+every pair plans from it. The model
 includes per-pool pending replicas and the GPU cost of each pool.
 Attention-DP throughput and load use each engine's configured parallelism.
 Shared transfer bandwidth is not multiplied by the rank count.

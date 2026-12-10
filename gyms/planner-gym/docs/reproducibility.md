@@ -125,7 +125,8 @@ on, so Dynamo-MPC's ranks are in-sample.
 The native replay library of these runs was built from commit
 [`c422030c66`](https://github.com/yimingzhang2026/dynamo/commit/c422030c6613aeb3f1bd6e27b096843149522af1),
 before this tree merged Dynamo `main` on 2026-12-04. It carries the
-simulator release of all 360 saved results.
+simulator release of all 360 saved results. The trees of both commits pin
+that release, so a setup from them replays on it.
 
 Of these 60 runs, 56 repeated the run that their settings were selected by,
 with exactly its goodput per GPU. The other four (A-HT-S04, D-HT-L01, D-HT-L02

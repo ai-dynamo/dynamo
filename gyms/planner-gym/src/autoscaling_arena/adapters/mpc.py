@@ -327,14 +327,16 @@ class CapacityModel(abc.ABC):
         """Mean decode step time (ms).
 
         Saturated worker (backlog present): every decode step waits behind a
-        prefill, so ``ITL = T_p + T_d(c_sat)``. Otherwise the processor-sharing
-        form ``T_d(c) / (1 - lambda * T_p)`` at the Little's-law concurrency.
+        prefill pass, which takes at most the token budget, so
+        ``ITL = T_p + T_d(c_sat)``. Otherwise the processor-sharing form
+        ``T_d(c) / (1 - lambda * T_p)`` at the Little's-law concurrency.
         """
         isl = max(1.0, isl)
         osl = max(1.0, osl)
         kv_hit = min(max(kv_hit or 0.0, 0.0), 0.99)
         if saturated:
-            t_p = self.prefill_ms(isl * (1.0 - kv_hit))
+            uncached = isl * (1.0 - kv_hit)
+            t_p = self.prefill_ms(min(uncached, self._max_batched_tokens or uncached))
             return t_p + self.decode_step_ms(
                 self.saturated_concurrency(isl, osl), isl, osl
             )
@@ -377,16 +379,26 @@ class CapacityModel(abc.ABC):
         share = (1.0 + self.rank_skew * (ranks - 1)) / ranks
         return 1.0 + share * max(0.0, arrivals - 1.0)
 
+    def prefill_pass_takes(self, isl: float, kv_hit: float = 0.0) -> float:
+        """Requests one pass of a prefill worker takes: each rank up to the token budget."""
+        isl = max(1.0, isl)
+        kv_hit = min(max(kv_hit or 0.0, 0.0), 0.99)
+        uncached = max(1.0, isl * (1.0 - kv_hit))
+        budget = float(self._prefill_max_batched_tokens or 8.0 * uncached)
+        return self.prefill_parallelism * budget / uncached
+
     def prefill_pass(
         self, load_per_worker: float, isl: float, kv_hit: float = 0.0
-    ) -> tuple[float, float]:
-        """Pass time and waiting time (ms) of a prefill worker below saturation.
+    ) -> tuple[float, float, float]:
+        """Pass time, waiting time and a request's own prefill time (ms).
 
-        The ranks of a prefill worker step together as well. Requests that
-        arrive during a pass wait for its end and are prefilled in the next
-        one, whose length is that of its fullest rank. A rank takes at most
-        the token budget of a pass; beyond that every rank is full, a pass
-        has its longest duration and requests wait whole passes.
+        Of a prefill worker below saturation. Its ranks step together as
+        well. Requests that arrive during a pass wait for its end and are
+        prefilled in the next one, whose length is that of its fullest rank.
+        A rank takes at most the token budget of a pass; beyond that every
+        rank is full, a pass has its longest duration and requests wait whole
+        passes. A prompt beyond the budget takes full passes and then its
+        last one, so its own time is that of all its passes.
         """
         isl = max(1.0, isl)
         kv_hit = min(max(kv_hit or 0.0, 0.0), 0.99)
@@ -394,6 +406,7 @@ class CapacityModel(abc.ABC):
         uncached = max(1.0, isl * (1.0 - kv_hit))
         budget = float(self._prefill_max_batched_tokens or 8.0 * uncached)
         longest = self.prefill_ms(budget)
+        chunks = max(1, math.ceil(uncached / budget))
         rate = max(0.0, load_per_worker)
         length = self.prefill_ms(min(budget, uncached))
         for _ in range(60):
@@ -403,13 +416,21 @@ class CapacityModel(abc.ABC):
                 length = new
                 break
             length = 0.5 * (length + new)
-        busy = 1.0 - math.exp(-rate * length / 1000.0)
+        busy = 1.0 - math.exp(-rate * chunks * length / 1000.0)
         wait = busy * length / 2.0
         if length >= longest - 0.1:
             # Requests offered per pass over those it can take.
-            use = rate * longest / 1000.0 / max(1e-6, ranks * budget / uncached)
+            takes = self.prefill_pass_takes(isl, kv_hit)
+            use = rate * longest / 1000.0 / max(1e-6, takes)
             wait += longest * min(use, 0.98) / (2.0 * (1.0 - min(use, 0.98)))
-        return length, wait
+        own = length
+        if chunks > 1:
+            last = uncached - (chunks - 1) * budget
+            others = self.fullest_rank(rate * length / 1000.0, ranks) - 1.0
+            own = (chunks - 1) * longest + self.prefill_ms(
+                min(budget, last + others * uncached)
+            )
+        return length, wait, own
 
     def group_pass(
         self,
@@ -1694,16 +1715,16 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     ) -> float:
         """Time to the first token of a request that meets no backlog.
 
-        Its wait for the prefill pass in flight, its own pass, the KV transfer
-        and the decode worker's step that produces the token.
+        Its wait for the prefill pass in flight, its own passes, the KV
+        transfer and the decode worker's step that produces the token.
         """
         if n_p < 1:
             return self._prefill_ms() + self._kv_transfer_ms()
-        length, wait = self._capacity.prefill_pass(
+        _, wait, own = self._capacity.prefill_pass(
             rps / n_p, self._isl_now, self._kv_hit_ema
         )
         step = self._decode_itl_ms(rps / max(1, n_d), n_d, k)
-        return wait + length + self._kv_transfer_ms() + 1.5 * step
+        return wait + own + self._kv_transfer_ms() + 1.5 * step
 
     def _stage_step(
         self,
@@ -1743,16 +1764,21 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         Requests that arrive during a pass are prefilled in the next one. They
         wait without being a backlog, and the first-token time of every fleet
         holds that wait. Their number is that of the fleet in service, at most
-        the arrivals of one pass, so every pair plans from the same backlog
-        and an overloaded pool keeps all of its queue.
+        the arrivals of one pass and at most what its next pass takes, so
+        every pair plans from the same backlog and an overloaded pool keeps
+        its queue.
         """
         ready = self._book_p.ready
         if ready < 1:
             return float(queue)
-        length, wait = self._capacity.prefill_pass(
+        length, wait, _ = self._capacity.prefill_pass(
             rps / ready, self._isl_now, self._kv_hit_ema
         )
-        return max(0.0, float(queue) - rps * min(wait, length) / 1000.0)
+        waiting = min(
+            rps * min(wait, length) / 1000.0,
+            ready * self._capacity.prefill_pass_takes(self._isl_now, self._kv_hit_ema),
+        )
+        return max(0.0, float(queue) - waiting)
 
     def _plan_disagg(
         self,
