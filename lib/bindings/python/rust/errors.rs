@@ -105,7 +105,13 @@ pub fn routed_error_to_pyerr(err: anyhow::Error) -> PyErr {
     if let Some(message) = public_invalid_argument_message(err.as_ref()) {
         return InvalidArgument::new_err(message);
     }
-    if let Some(error) = find_dynamo_error(err.as_ref()) {
+    if let Some(mut error) = find_dynamo_error(err.as_ref()) {
+        // A worker's refusal before its stream (an overload, say) arrives
+        // behind the transport error `pre_stream_failure_error` adds. Keep the
+        // worker's class, as the HTTP frontend does for the same chain.
+        if error.reason().as_str() == "transport.cannot_connect" {
+            error = dynamo_error::http::find_canonical_error_in_chain(error).unwrap_or(error);
+        }
         return routed_engine_error(error, err.to_string());
     }
     crate::to_pyerr(err)

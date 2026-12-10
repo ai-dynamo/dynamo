@@ -24,6 +24,9 @@ TEST_MODEL = QWEN
 CAPTURE_PATH_ENV = "DYN_VLLM_PREPOST_CAPTURE_PATH"
 # The stub worker's published token budget; ordinary test prompts are far below it.
 TOKEN_BUDGET_LIMIT = 2048
+# A prompt holding one of these makes the stub worker raise when its handler is called.
+ENTRY_INVALID_MARKER = "raise-invalid-at-entry"
+ENTRY_OVERLOAD_MARKER = "raise-overload-at-entry"
 
 SEARCH_TOOL = {
     "type": "function",
@@ -481,6 +484,32 @@ def test_vllm_chat_processor_rejects_prompt_over_token_budget(
 
     assert response.status_code == 400
     assert f"maximum context length is {TOKEN_BUDGET_LIMIT} tokens" in response.text
+
+
+@pytest.mark.timeout(180)
+def test_vllm_chat_processor_keeps_worker_error_raised_at_handler_entry(
+    start_services: tuple[int, Path],
+) -> None:
+    """A worker handler that raises before returning its generator gets the
+    status of its error class, not 503: 400 for invalid input, then the
+    overload status (529 by default). Invalid input goes first because an
+    overload stops routing to the only worker for a second."""
+    frontend_port, _ = start_services
+
+    for marker, expected_status in [
+        (ENTRY_INVALID_MARKER, 400),
+        (ENTRY_OVERLOAD_MARKER, 529),
+    ]:
+        response = requests.post(
+            f"http://localhost:{frontend_port}/v1/chat/completions",
+            json={
+                "model": TEST_MODEL,
+                "messages": [{"role": "user", "content": marker}],
+                "max_tokens": 8,
+            },
+            timeout=60,
+        )
+        assert response.status_code == expected_status, (marker, response.text)
 
 
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
