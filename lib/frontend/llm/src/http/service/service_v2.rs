@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::http::{Version, header};
+use axum::body::Body;
+use axum::http::{StatusCode, Version, header};
 use axum::response::IntoResponse;
 
 use super::RouteDoc;
@@ -41,12 +42,13 @@ use dynamo_runtime::config::environment_names::llm as env_llm;
 use dynamo_runtime::discovery::Discovery;
 use dynamo_runtime::logging::make_inference_request_span;
 use dynamo_runtime::metrics::tokio_perf::tokio_metrics_and_canary_loop;
+use http_body_util::BodyExt;
 use std::net::SocketAddr;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tower_http::trace::TraceLayer;
+use tower_http::{decompression::RequestDecompressionLayer, trace::TraceLayer};
 
 use dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 use dynamo_model_card::frontend_config::{
@@ -108,49 +110,76 @@ fn close_draining_connection(
     response
 }
 
-/// Error protocol of a mounted inference route, used when the readiness gate
-/// rejects a request before the route's own error handling runs.
+/// Error protocol of a mounted inference route, used when a request is rejected
+/// before the route's own error handling runs.
 #[derive(Clone, Copy)]
 enum MountedProtocol {
     Decision(dynamo_decisions::Dialect),
     Anthropic,
 }
 
+/// Non-OpenAI inference routes by matched path.
+#[derive(Default)]
+struct MountedProtocols(HashMap<String, MountedProtocol>);
+
+impl MountedProtocols {
+    fn get(
+        &self,
+        method: &axum::http::Method,
+        extensions: &axum::http::Extensions,
+    ) -> Option<MountedProtocol> {
+        extensions
+            .get::<axum::extract::MatchedPath>()
+            .filter(|_| method == axum::http::Method::POST)
+            .and_then(|path| self.0.get(path.as_str()))
+            .copied()
+    }
+}
+
+/// Renders a rejection in a non-OpenAI mounted protocol. The caller records the failure.
+fn mounted_protocol_rejection(
+    protocol: MountedProtocol,
+    headers: &axum::http::HeaderMap,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+) -> axum::response::Response {
+    let dialect = match protocol {
+        MountedProtocol::Decision(dialect) => dialect,
+        MountedProtocol::Anthropic => {
+            return super::anthropic::pre_route_rejection_response(headers, status, message);
+        }
+    };
+    let decision_error =
+        dynamo_decisions::DecisionError::new(dialect, status.as_u16(), code, message);
+    let mut response = (status, axum::Json(decision_error.response_body())).into_response();
+    let request_id = super::openai::get_or_create_request_id(headers);
+    super::systemone::attach_request_ids(&mut response, &request_id);
+    response
+}
+
 struct InferenceReadinessState {
     state: Arc<State>,
-    mounted_protocols: HashMap<String, MountedProtocol>,
+    mounted_protocols: Arc<MountedProtocols>,
 }
 
 impl InferenceReadinessState {
     fn rejection(&self, request: &axum::extract::Request) -> axum::response::Response {
         // Records the unavailable failure once; the protocol bodies below must not record again.
         let (status, axum::Json(error)) = super::openai::ErrorMessage::_service_unavailable();
-        let protocol = request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .filter(|_| request.method() == axum::http::Method::POST)
-            .and_then(|path| self.mounted_protocols.get(path.as_str()));
-        let dialect = match protocol {
-            Some(&MountedProtocol::Decision(dialect)) => dialect,
-            Some(MountedProtocol::Anthropic) => {
-                let response = super::anthropic::readiness_rejection_response(
-                    request.headers(),
-                    status,
-                    error.message(),
-                );
-                return close_draining_connection(response, request.version());
-            }
-            None => return draining_inference_response(request.version()),
+        let Some(protocol) = self
+            .mounted_protocols
+            .get(request.method(), request.extensions())
+        else {
+            return draining_inference_response(request.version());
         };
-        let decision_error = dynamo_decisions::DecisionError::new(
-            dialect,
-            status.as_u16(),
+        let response = mounted_protocol_rejection(
+            protocol,
+            request.headers(),
+            status,
             "server_error",
             error.message(),
         );
-        let mut response = (status, axum::Json(decision_error.response_body())).into_response();
-        let request_id = super::openai::get_or_create_request_id(request.headers());
-        super::systemone::attach_request_ids(&mut response, &request_id);
         close_draining_connection(response, request.version())
     }
 }
@@ -177,6 +206,88 @@ async fn track_inflight_inference(
 
     let response = next.run(request).await;
     track_inflight_response(response, permit)
+}
+
+struct ZstdLimitState {
+    limit: usize,
+    mounted_protocols: Arc<MountedProtocols>,
+}
+
+impl ZstdLimitState {
+    /// Records the failure once and renders it in the mounted route's protocol.
+    fn payload_too_large(&self, parts: &axum::http::request::Parts) -> axum::response::Response {
+        let (status, axum::Json(error)) = super::openai::payload_too_large_error();
+        match self.mounted_protocols.get(&parts.method, &parts.extensions) {
+            Some(protocol) => mounted_protocol_rejection(
+                protocol,
+                &parts.headers,
+                status,
+                "invalid_request_error",
+                error.message(),
+            ),
+            None => (status, axum::Json(error)).into_response(),
+        }
+    }
+}
+
+/// Reads the encoded body before the route runs, so a wire-limit overrun is
+/// rejected once, in the route's protocol, before any route error handling.
+async fn limit_zstd_request_body(
+    axum::extract::State(zstd): axum::extract::State<Arc<ZstdLimitState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(encoding) = request.headers().get(header::CONTENT_ENCODING) else {
+        return next.run(request).await;
+    };
+    if !encoding.as_bytes().eq_ignore_ascii_case(b"zstd") {
+        return next.run(request).await;
+    }
+
+    let (mut parts, mut body) = request.into_parts();
+    if parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > zstd.limit as u64)
+    {
+        return zstd.payload_too_large(&parts);
+    }
+
+    // Coalesce frames so many small chunks do not each keep their own buffer.
+    let mut encoded = bytes::BytesMut::new();
+    let mut read_error = None;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                if encoded.len() + data.len() > zstd.limit {
+                    return zstd.payload_too_large(&parts);
+                }
+                encoded.extend_from_slice(&data);
+            }
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
+    }
+    // Replay the prefix and then the read error, so the route handles it as before.
+    let encoded = encoded.freeze();
+    let body = match read_error {
+        None => Body::from(encoded),
+        Some(error) => Body::from_stream(futures::stream::iter([Ok(encoded), Err(error)])),
+    };
+
+    // tower-http expects a lowercase token.
+    parts.headers.insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("zstd"),
+    );
+    next.run(axum::extract::Request::from_parts(parts, body))
+        .await
 }
 
 /// HTTP service shared state
@@ -402,6 +513,7 @@ struct StateFlags {
     audios_endpoints_enabled: AtomicBool,
     transcriptions_endpoints_enabled: AtomicBool,
     realtime_endpoints_enabled: AtomicBool,
+    actions_endpoints_enabled: AtomicBool,
     responses_endpoints_enabled: AtomicBool,
     anthropic_endpoints_enabled: AtomicBool,
     generate_endpoints_enabled: AtomicBool,
@@ -425,6 +537,7 @@ impl StateFlags {
                 .transcriptions_endpoints_enabled
                 .load(Ordering::Relaxed),
             EndpointType::Realtime => self.realtime_endpoints_enabled.load(Ordering::Relaxed),
+            EndpointType::Actions => self.actions_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::Responses => self.responses_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::AnthropicMessages => {
                 self.anthropic_endpoints_enabled.load(Ordering::Relaxed)
@@ -470,6 +583,9 @@ impl StateFlags {
             EndpointType::Realtime => self
                 .realtime_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
+            EndpointType::Actions => self
+                .actions_endpoints_enabled
+                .store(enabled, Ordering::Relaxed),
             EndpointType::Responses => self
                 .responses_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
@@ -514,6 +630,7 @@ impl State {
                 audios_endpoints_enabled: AtomicBool::new(false),
                 transcriptions_endpoints_enabled: AtomicBool::new(false),
                 realtime_endpoints_enabled: AtomicBool::new(false),
+                actions_endpoints_enabled: AtomicBool::new(false),
                 responses_endpoints_enabled: AtomicBool::new(false),
                 anthropic_endpoints_enabled: AtomicBool::new(false),
                 generate_endpoints_enabled: AtomicBool::new(false),
@@ -605,8 +722,7 @@ impl State {
     }
 
     /// Check the model's local HTTP routes independently of process readiness.
-    /// Tensor-only models have no HTTP inference route. Every HTTP engine
-    /// registered for this model must have its corresponding route enabled.
+    /// Every registered HTTP engine must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         let routes = [
             (model.has_chat_engine(), EndpointType::Chat),
@@ -631,6 +747,7 @@ impl State {
                 EndpointType::Transcriptions,
             ),
             (model.has_realtime_engine(), EndpointType::Realtime),
+            (model.has_action_engine(), EndpointType::Actions),
             (
                 model.has_generate_engine()
                     && (self.generate_api_enabled || !self.systemone_enabled()),
@@ -1540,11 +1657,21 @@ impl HttpServiceConfigBuilder {
                 Some((doc.path().to_owned(), protocol))
             })
             .collect();
+        let mounted_protocols = Arc::new(MountedProtocols(mounted_protocols));
         let mut inference_router = axum::Router::new();
         for (_, route_docs, route) in endpoint_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
         }
+        inference_router = inference_router
+            .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(ZstdLimitState {
+                    limit: dynamo_http_server::request::get_body_limit(),
+                    mounted_protocols: mounted_protocols.clone(),
+                }),
+                limit_zstd_request_body,
+            ));
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
@@ -1684,6 +1811,7 @@ impl HttpServiceConfigBuilder {
         let (transcriptions_docs, transcriptions_route) =
             super::transcriptions::transcriptions_router(state.clone(), None);
         let (realtime_docs, realtime_route) = super::realtime::realtime_router(state.clone(), None);
+        let (actions_docs, actions_route) = super::openpi::robot_openpi_router(state.clone());
         let (responses_docs, responses_route) = super::openai::responses_router(
             state.clone(),
             request_template.clone(),
@@ -1703,6 +1831,7 @@ impl HttpServiceConfigBuilder {
             EndpointType::Transcriptions,
             (transcriptions_docs, transcriptions_route),
         );
+        endpoint_routes.insert(EndpointType::Actions, (actions_docs, actions_route));
         endpoint_routes.insert(EndpointType::Realtime, (realtime_docs, realtime_route));
         endpoint_routes.insert(EndpointType::Responses, (responses_docs, responses_route));
 
@@ -1939,6 +2068,94 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn zstd_wire_limit_checks_declared_and_streamed_bytes() {
+        use tower::ServiceExt;
+
+        let json = b"{}";
+        let encoded = bytes::Bytes::from(zstd::stream::encode_all(json.as_slice(), 0).unwrap());
+        let limit = encoded.len() - 1;
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(|headers: axum::http::HeaderMap, body: Body| async move {
+                    super::super::openai::read_json_request_body(&headers, body).await
+                }),
+            )
+            .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(ZstdLimitState {
+                    limit,
+                    mounted_protocols: Default::default(),
+                }),
+                limit_zstd_request_body,
+            ));
+
+        for known_length in [true, false] {
+            let request = axum::extract::Request::post("/")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "Zstd");
+            let request = if known_length {
+                request.header(header::CONTENT_LENGTH, encoded.len())
+            } else {
+                request
+            };
+            let chunks = futures::stream::iter([
+                Ok::<_, std::convert::Infallible>(encoded.slice(..limit)),
+                Ok(encoded.slice(limit..)),
+            ]);
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from_stream(chunks)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "known length: {known_length}"
+            );
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], 413);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(env_llm::DYN_HTTP_BODY_LIMIT_MB),
+                "{error}"
+            );
+        }
+
+        // A read error under the limit reaches the route after the received prefix.
+        let chunks = futures::stream::iter([
+            Ok(encoded.slice(..1)),
+            Err(std::io::Error::other("client disconnected")),
+        ]);
+        let request = axum::extract::Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_ENCODING, "zstd")
+            .body(Body::from_stream(chunks))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let plain = vec![b' '; encoded.len()];
+        let request = axum::extract::Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, plain.len())
+            .body(Body::from(plain))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 
     #[rstest::rstest]
@@ -3088,7 +3305,7 @@ mod tests {
             .layer(axum::middleware::from_fn_with_state(
                 Arc::new(InferenceReadinessState {
                     state: service.state_clone(),
-                    mounted_protocols: HashMap::new(),
+                    mounted_protocols: Default::default(),
                 }),
                 track_inflight_inference,
             ));
@@ -3449,7 +3666,7 @@ mod tests {
                         })).layer(axum::middleware::from_fn_with_state(
                             Arc::new(InferenceReadinessState {
                                 state: state.clone(),
-                                mounted_protocols: HashMap::new(),
+                                mounted_protocols: Default::default(),
                             }),
                             track_inflight_inference,
                         ));
@@ -4404,6 +4621,27 @@ mod tests {
             )
             .await;
         }
+    }
+
+    #[test]
+    fn action_policy_with_enabled_route_is_http_ready() {
+        let service = HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("policy");
+        card.model_type = dynamo_model_card::model_type::ModelType::Actions;
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut workers =
+            dynamo_discovery::WorkerSet::new("test-ns".to_string(), "worker".to_string(), card);
+        workers.set_action_engine(Arc::new(ReadinessOnlyEngine));
+        state.manager().add_worker_set("policy", "test-ns", workers);
+        // As the watcher does when the policy's card is added.
+        service
+            .enable_model_endpoint(EndpointType::Actions, true)
+            .unwrap();
+
+        let model = state.manager().get_model("policy").unwrap();
+        assert!(model.has_action_engine());
+        assert!(state.model_http_routes_ready(&model));
     }
 
     #[test]

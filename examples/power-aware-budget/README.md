@@ -47,6 +47,10 @@ and `multinode.nodeCount` (default `1`). DGD admission rejects updates to that
 tuple for an annotated component. Delete and recreate the DGD to change it.
 Changing `total_gpu_power_limit` also requires restarting the Planner process.
 
+This example uses static pod-template caps because Planner reads them at
+startup. DGDs without Planner can use the
+[runtime GPU power field](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/reference/kubernetes-api/dynamo-graph-deployment.mdx#runtime-gpu-power-limits).
+
 ## Author the caps
 
 1. Put the per-GPU cap on each worker component's `podTemplate.metadata.annotations`

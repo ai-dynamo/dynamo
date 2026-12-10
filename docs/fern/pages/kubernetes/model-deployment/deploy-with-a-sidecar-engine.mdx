@@ -9,7 +9,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 <DeploymentPathSwitch />
 
-**Experimental.** This guide deploys a DynamoGraphDeployment (DGD) whose workers run the engine's own server image, with a CPU-only Dynamo sidecar in the same pod. The frontend, routing, and disaggregated serving work as with an in-process worker. For how sidecars work and what they support, see [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx). To run the same topologies on one machine, see [Deploy with a Sidecar Engine locally](../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx).
+This guide deploys a DynamoGraphDeployment (DGD) whose workers run the engine's own server image, with a CPU-only Dynamo sidecar in the same pod. The frontend, routing, and disaggregated serving work as with an in-process worker. For how sidecars work and what they support, see [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx). To run the same topologies on one machine, see [Deploy with a Sidecar Engine locally](../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx).
 
 The manifests are in the repository under `lib/sidecar/<engine>/deploy/`. Each worker pod has two containers: the engine as `main`, and the sidecar as an init container named `runtime` with `restartPolicy: Always`.
 
@@ -26,28 +26,22 @@ The manifests are in the repository under `lib/sidecar/<engine>/deploy/`. Each w
 <Steps toc={true}>
 <Step title="Choose the images">
 
-Each manifest names three images: the Dynamo frontend, the Dynamo sidecar, and the engine. Use the frontend and sidecar from the same Dynamo release as your checkout, and an engine build whose gRPC server matches the sidecar ([Engine Requirements](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#engine-requirements)).
+Each manifest names its images with a `<tag>` placeholder. Set the Dynamo images (`nvcr.io/nvidia/ai-dynamo/dynamo-frontend` and `dynamo-sidecar`) to the Dynamo release that matches your checkout, and the engine image to a release that meets the [protocol version requirements](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 <Tabs>
 <Tab title="vLLM">
 
-Replace `<your-registry>/dynamo-frontend` and `<your-registry>/dynamo-sidecar` with `nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<version>` and `nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>`. The engine is `vllm/vllm-openai:v0.28.0`.
+The engine image is `vllm/vllm-openai`. The manifests start the engine with `vllm serve`, which runs the `vllm-rs` gRPC server from vLLM v0.32.0; on an older release, use `vllm-rs serve` with the same arguments.
 
 </Tab>
 <Tab title="SGLang">
 
-Replace `<your-registry>/dynamo-frontend` and `<your-registry>/dynamo-sidecar:<your-version>` with `nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<version>` and `nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>`, and `lmsysorg/sglang:<tag>` with an SGLang image that has the Rust gRPC server, v0.5.23 or later.
+The engine image is `lmsysorg/sglang`, v0.5.23 or later, which has the Rust gRPC server.
 
 </Tab>
 <Tab title="TensorRT-LLM">
 
-The TensorRT-LLM manifests pin nightly images. Replace them with the release images for your Dynamo version:
-
-- Frontend: `nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<version>`.
-- Sidecar in `agg.yaml` and `disagg.yaml`: these run the sidecar as `python3 -m dynamo.trtllm.sidecar`, so the `runtime` container needs an image with the Dynamo Python package, `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<version>`.
-- Sidecar in `agg_kv_router.yaml`, `disagg_kv_router.yaml` and the multinode manifests: these run the `dynamo-trtllm-sidecar` binary, so use `nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>`.
-
-The engine is `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`.
+The engine image is `nvcr.io/nvidia/tensorrt-llm/release`; the manifests are validated with `1.4.0rc6.dev202612040007`. `agg.yaml` and `disagg.yaml` run the sidecar as `python3 -m dynamo.trtllm.sidecar`, so their `runtime` container uses `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>`. The KV router and multinode manifests use `dynamo-sidecar`.
 
 </Tab>
 </Tabs>
@@ -115,10 +109,13 @@ The vLLM directory has no KV routing manifest; make three changes to `agg.yaml`:
 
 1. On the frontend's `main` container, add the environment variable `DYN_ROUTER_MODE=kv`.
 2. Set the worker's `replicas` to `2`.
-3. Turn on KV events in the engine. At the end of the worker's `vllm-rs serve` command, after `--reasoning-parser none`, add these arguments. Everything after `--` goes to the vLLM engine:
+3. Turn on KV events in the engine. Append these entries to the worker `main` container's `args`, after `--reasoning-parser none`:
 
-```text
--- --block-size 64 --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","replay_endpoint":"tcp://*:20180","enable_kv_cache_events":true}'
+```yaml
+          - --block-size
+          - '64'
+          - --kv-events-config
+          - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","replay_endpoint":"tcp://*:20180","enable_kv_cache_events":true}'
 ```
 
 </Tab>
@@ -241,5 +238,6 @@ If a worker pod stays at `1/2` or its `runtime` container restarts, read `kubect
 ## Related
 
 - [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx): support matrix, architecture, and topologies.
-- [Move an Engine to a Sidecar](../../developer-guide/knowledge-base/modular-components/backends/move-to-a-sidecar.mdx): convert an in-process DGD.
+- [Migrate to Sidecar Backends](migrate-to-sidecar-backends.md): convert an in-process DGD, and where each flag goes.
+- [Move an Engine to a Sidecar](../../developer-guide/knowledge-base/modular-components/backends/move-to-a-sidecar.mdx): the same change, step by step.
 - [Deploy with a DynamoGraphDeployment](deploy-with-dgd.md): the DGD structure.

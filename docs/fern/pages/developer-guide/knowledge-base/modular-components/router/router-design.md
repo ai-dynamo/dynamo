@@ -88,6 +88,8 @@ Events are fire-and-forget on the event plane, ZMQ by default or NATS Core. Each
 
 `--router-predicted-ttl-secs` adds a short-lived index of the router's own decisions next to the event-driven one, so a burst of requests sharing a new prefix follows the first. The main index is not touched, because engines hash blocks with salts and digests the router cannot reproduce; router-computed hashes would key one block twice. Side entries expire once events catch up. The side index always uses TTL retention and stays local: it is never served to, or read from, another router.
 
+For a hybrid model (attention plus recurrent state), the router credits a worker only up to a recurrent-state checkpoint the worker holds. With the side index on, a routing decision also predicts a checkpoint at the last full block of the routed prompt, for the same TTL, so a continuation or repeat of that prompt is credited before the worker's checkpoint event arrives. A repeat that ends exactly on a block boundary, or a sibling that shares only a shorter prefix, gets no predicted credit.
+
 ## Active Load Across Router Replicas
 
 Each router tracks the requests it routed. It records a request when it routes it, when its first token arrives, and when it ends. With `--router-replica-sync`, replicas also exchange these lifecycle events through the event plane:

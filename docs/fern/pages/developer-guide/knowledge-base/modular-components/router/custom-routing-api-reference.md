@@ -192,6 +192,7 @@ It covers single-choice aggregated requests with a positive effective output lim
 | `sequence_hashes()` | Read-only snapshot of the active-tracking sequence hashes before admission. |
 | `progress().context_tokens()` | Live high-water mark of input plus generated tokens; logical context, not KV occupancy. |
 | `progress().reply_tool_call()` | Whether the reply ended in a tool call (`finish_reason: tool_calls` on any choice). |
+| `progress().reply_single_choice_stop()` | Whether the native chat frontend saw a single-choice `stop` after tool parsing; another finish reason or a later stream error can disqualify it. `None` until a choice finishes. |
 
 | Setter | Effect |
 |---|---|

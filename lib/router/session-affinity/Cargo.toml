@@ -20,6 +20,7 @@ testing = []
 
 [dependencies]
 dynamo-router-protocol = { workspace = true }
+dynamo-state-sync-core = { workspace = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
 serde = { workspace = true }
@@ -27,6 +28,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+dynamo-state-sync-core = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }

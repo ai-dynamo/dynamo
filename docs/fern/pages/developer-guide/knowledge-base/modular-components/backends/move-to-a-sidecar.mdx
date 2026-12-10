@@ -5,7 +5,7 @@ title: Move an Engine to a Sidecar
 subtitle: Replace an in-process worker with the engine's own server and a Dynamo sidecar, keeping the frontend and routing
 ---
 
-**Experimental.** A [sidecar engine](../../concepts/system-architecture/sidecar-backends.mdx) runs the stock vLLM, SGLang, or TensorRT-LLM server in its own container, with a CPU-only Dynamo sidecar beside it. Moving to one changes only the worker: the frontend, the router, and the API that clients call stay the same. This page maps an in-process worker onto a sidecar worker and moves a Kubernetes deployment over.
+A [sidecar engine](../../concepts/system-architecture/sidecar-backends.mdx) runs the stock vLLM, SGLang, or TensorRT-LLM server in its own container, with a CPU-only Dynamo sidecar beside it. Moving to one changes only the worker: the frontend, the router, and the API that clients call stay the same. This page maps an in-process worker onto a sidecar worker and moves a Kubernetes deployment over.
 
 ## Check What You Keep
 
@@ -31,11 +31,11 @@ The engine and the sidecar meet on the engine's gRPC port, `30001` in every exam
 python3 -m dynamo.vllm --model Qwen/Qwen3-0.6B
 
 # Sidecar: vLLM's native gRPC server, and the sidecar
-vllm-rs serve Qwen/Qwen3-0.6B --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none
+VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none
 python3 -m dynamo.vllm.sidecar --grpc-endpoint 127.0.0.1:30001
 ```
 
-In the `vllm/vllm-openai` image, `vllm-rs` sits in the vLLM package directory; the example manifests locate it with `python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))'`. Arguments after `--` go to the vLLM engine, for example `-- --block-size 64 --kv-events-config '<json>'` for KV routing.
+`vllm serve` starts the `vllm-rs` gRPC server from vLLM v0.32.0; on an older release, run `vllm-rs serve` with the same arguments. Engine arguments such as `--block-size` and `--kv-events-config` go on the same command.
 
 </Tab>
 <Tab title="SGLang">
@@ -93,24 +93,23 @@ spec:
       spec:
         initContainers:
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command: [dynamo-vllm-sidecar]
           args: [--grpc-endpoint, 127.0.0.1:30001]
           restartPolicy: Always
         containers:
         - name: main
-          image: vllm/vllm-openai:v0.28.0
+          image: vllm/vllm-openai:<tag>
           # startupProbe, readinessProbe, and livenessProbe: grpc on port 30001,
           # copied from lib/sidecar/vllm/deploy/agg.yaml
+          env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
           resources:
             limits:
               nvidia.com/gpu: '1'
-          command:
-          - /bin/sh
-          - -c
-          - exec "$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            serve Qwen/Qwen3-0.6B --host 0.0.0.0 --grpc-port 30001
-            --reasoning-parser none
+          command: [vllm, serve, Qwen/Qwen3-0.6B]
+          args: [--host, 0.0.0.0, --grpc-port, '30001', --reasoning-parser, none]
 ```
 
 </Step>

@@ -20,7 +20,7 @@ An engine worker is an inference engine wrapped so the rest of Dynamo can use it
 
 Work through the section in this order:
 
-1. **Run an engine.** Each engine runs in-process inside the Dynamo worker (the default, with every Dynamo feature) or as a stock server beside a CPU-only Dynamo sidecar (**Experimental.**). See [In-Process and Sidecar Engines](../../concepts/system-architecture/sidecar-backends.mdx).
+1. **Run an engine.** Each engine runs in-process inside the Dynamo worker (the default, with every Dynamo feature) or as a stock server beside a CPU-only Dynamo sidecar. See [In-Process and Sidecar Engines](../../concepts/system-architecture/sidecar-backends.mdx).
 2. **Choose an engine, or let a DGDR choose it.** See [Choose an Engine](choose-an-engine.mdx).
 3. **Open your engine's page** for installation, a quick start, and its feature support: [vLLM](vllm/overview.md), [SGLang](sglang/overview.md), or [TensorRT-LLM](tensorrt-llm/overview.md).
 4. **Add the features you need.** Each feature has one page with a tab per engine (below).
@@ -36,7 +36,7 @@ To run a sidecar, see [Deploy with a Sidecar Engine](../../../../kubernetes/mode
 
 ## Sidecar Engines
 
-A sidecar engine is a stock vLLM, SGLang, or TensorRT-LLM server running beside a CPU-only Dynamo sidecar (**Experimental.**).
+A sidecar engine is a stock vLLM, SGLang, or TensorRT-LLM server running beside a CPU-only Dynamo sidecar.
 
 | Task | Page |
 | --- | --- |

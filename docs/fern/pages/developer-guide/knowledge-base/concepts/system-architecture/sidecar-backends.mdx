@@ -15,7 +15,7 @@ An engine connects to Dynamo in one of two ways: in-process, where the Dynamo wo
 
 ### Sidecar
 
-**Experimental.** A stock engine server runs beside a CPU-only Dynamo sidecar, and the request plane calls the engine's native gRPC API. It keeps the engine's own serve interface but does not yet cover every Dynamo feature. Sidecars ship for vLLM, SGLang, and TensorRT-LLM.
+A stock engine server runs beside a CPU-only Dynamo sidecar, and the request plane calls the engine's native gRPC API. It keeps the engine's own serve interface but does not yet cover every Dynamo feature. Sidecars ship for vLLM, SGLang, and TensorRT-LLM.
 
 ### Which to Choose
 
@@ -28,15 +28,11 @@ An engine connects to Dynamo in one of two ways: in-process, where the Dynamo wo
 | SLA-based planner and autoscaling | Supported | Not yet |
 | GPU Memory Service, checkpoint and restore | Supported where the engine supports them | Require separate integration |
 | Observability: metrics, logs, and tracing | Supported | Limited |
-| Status | Default | **Experimental.** See the [support matrix](#engine-support-matrix) for each engine |
+| Feature coverage | Every Dynamo feature | See the [support matrix](#engine-support-matrix) for each engine |
 
 Choose an in-process engine when you need the planner, fast startup with GPU Memory Service or Snapshot, or the widest feature set. Choose a sidecar when you want to run the engine exactly as it ships, with its own serve command, and keep its dependencies out of Dynamo's.
 
 ## Sidecar Engines
-
-<Warning>
-**Experimental.** Sidecar integration is under active development, so this page and the linked support notes may become stale. The sidecar path does not yet match every feature of in-process engines. Manifests, flags, and behavior may change without notice.
-</Warning>
 
 A sidecar lets you run vLLM, SGLang, or TensorRT-LLM exactly as the engine ships, with its own serve command and image, and still get Dynamo's frontend, routing, and disaggregated serving. A Dynamo sidecar runs beside the inference engine process. It registers the
 engine with Dynamo discovery, forwards engine events into the Dynamo event
@@ -112,24 +108,23 @@ gRPC server.
 
 Nightly builds are the `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-The standalone sidecar examples use
-`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007` for the native engine.
+The standalone sidecar examples and the deployment manifests are validated with
+`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`. Use it as the
+TensorRT-LLM `<tag>` in the manifests.
 For image encoder disaggregation (E+PD and E+P+D), see the
 [EPD launch guide](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/trtllm/launch/epd.md).
 
 </Tab>
 </Tabs>
 
-## Design Goals
+## Protocol Versions
 
-- Keep the upstream engine's native serve path and argument surface.
-- Move toward public, versioned gRPC contracts with explicit backward
-  compatibility instead of importing private engine APIs.
-- Isolate Dynamo and engine dependencies in separate processes.
-- Attribute failures through engine-specific and Dynamo-specific logs and health
-  checks.
-- Reuse Dynamo's frontend, routing, and disaggregated-serving orchestration,
-  and in time the Planner, which sidecars do not support yet.
+Each sidecar talks to its engine through a public, versioned gRPC contract:
+[`vllm-proto`](https://crates.io/crates/vllm-proto) for vLLM,
+[`sglang-api-types`](https://crates.io/crates/sglang-api-types) for SGLang, and
+[`openengine`](https://crates.io/crates/openengine) for TensorRT-LLM. For the
+version each Dynamo and engine release speaks, see
+[Sidecar Protocol Versions](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ## Architecture
 
@@ -173,7 +168,7 @@ enforce `runAsNonRoot`.
 The sidecar image is published to NGC for each release, starting with 1.6.0:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>  # 1.6.0 or later
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>  # 1.6.0 or later
 ```
 
 To build it from source instead, run from the repository root with the
@@ -198,13 +193,13 @@ podTemplate:
   spec:
     initContainers:
     - name: runtime
-      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
+      image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
       command: [dynamo-vllm-sidecar]
       args: [--grpc-endpoint, 127.0.0.1:30001]
       restartPolicy: Always
     containers:
     - name: main
-      image: vllm/vllm-openai:<version>
+      image: vllm/vllm-openai:<tag>
 ```
 
 The operator's rules for this layout are in [Dynamo Sidecar Mode](../../../../reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode).
@@ -271,8 +266,7 @@ Each engine has manifests for aggregated, disaggregated, and multinode serving; 
 See [`lib/sidecar/vllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy)
 for all manifests.
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](#container-packaging).
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](#container-packaging)) with a Dynamo release, and on the vLLM image with a release that meets the [protocol version requirements](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ```bash
 kubectl apply -f lib/sidecar/vllm/deploy/agg.yaml -n <namespace>
@@ -287,9 +281,7 @@ For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/mai
 See [`lib/sidecar/sglang/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/sglang/deploy)
 for all manifests.
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](#container-packaging) and create the `hf-token-secret`
-Secret that the manifest reads.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](#container-packaging)) with a Dynamo release, and on the SGLang image with a release that meets the [protocol version requirements](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifest reads.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \
@@ -306,13 +298,7 @@ For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/mai
 See [`lib/sidecar/trtllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy)
 for all manifests.
 
-The TensorRT-LLM manifests pin nightly images; replace them with the release
-images for your Dynamo version. `agg.yaml` and `disagg.yaml` run the sidecar as
-`python3 -m dynamo.trtllm.sidecar`, so their `runtime` container needs
-`nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<version>`. The KV router and
-multinode manifests run the `dynamo-trtllm-sidecar` binary from the
-[sidecar image](#container-packaging). Create the `hf-token-secret` Secret that
-the manifests read.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](#container-packaging), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). `agg.yaml` and `disagg.yaml` run the sidecar as `python3 -m dynamo.trtllm.sidecar` from `tensorrtllm-runtime`; the KV router and multinode manifests run the `dynamo-trtllm-sidecar` binary. Create the `hf-token-secret` Secret that the manifests read.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \
@@ -327,6 +313,10 @@ For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/mai
 </Tabs>
 
 The full procedure, with KV routing and disaggregated serving, is in [Deploy with a Sidecar Engine on Kubernetes](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx).
+
+## Migrate from an In-Process Engine
+
+To move an existing DynamoGraphDeployment from in-process workers to sidecars, see [Migrate to Sidecar Backends](../../../../kubernetes/model-deployment/migrate-to-sidecar-backends.md).
 
 ## Topologies
 

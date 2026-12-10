@@ -22,7 +22,7 @@ The same setting is `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`, from `1` through `31
 - **Bind.** The first successfully dispatched request of a session binds it to the worker it went to and, when known, its data-parallel rank.
 - **Keep.** Active requests keep the binding alive. When the last one ends, the idle timer starts; after the TTL with no requests, the binding expires.
 - **Invalidate.** If the bound worker disappears, or a hard-mode dispatch to it fails, the binding is dropped and the next request selects a worker normally.
-- **Limit.** Each frontend keeps one affinity table per worker set, including the prefill set in disaggregated serving, with at most 65536 sessions by default (`--router-session-affinity-max-entries`). A request that would start a new session past the limit is rejected as resource exhausted, HTTP 529 by default.
+- **Limit.** Each frontend keeps one affinity table per worker set, including the prefill set in disaggregated serving, with at most 131,072 sessions by default (`--router-session-affinity-max-entries`). A request that would start a new session past the limit is rejected as resource exhausted, HTTP 529 by default.
 
 In disaggregated serving, prefill and decode keep separate bindings.
 

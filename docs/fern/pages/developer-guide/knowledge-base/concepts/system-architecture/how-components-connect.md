@@ -29,7 +29,7 @@ Each row is a component on the [overview diagram](../../overview.md). If you rep
 
 | Component | Use without the rest of Dynamo? | Minimum you need | Start here |
 | --- | --- | --- | --- |
-| **Frontend** | With non-Dynamo engines, through a sidecar (**Experimental.**) | Frontend, a stock vLLM, SGLang, or TensorRT-LLM server, and a Dynamo sidecar beside it | [In-Process and Sidecar Engines](sidecar-backends.mdx) |
+| **Frontend** | With non-Dynamo engines, through a sidecar | Frontend, a stock vLLM, SGLang, or TensorRT-LLM server, and a Dynamo sidecar beside it | [In-Process and Sidecar Engines](sidecar-backends.mdx) |
 | **Router** | Partly. The KV indexer and worker selection run as separate HTTP services that external runtimes, such as Ray, can call | `python -m dynamo.indexer` (subscribes to workers' ZMQ KV events) or `python -m dynamo.select_service` | [Standalone KV Indexer](../../modular-components/router/standalone-indexer.md), [Standalone Selection Service](../../modular-components/router/standalone-selection.md) |
 | **Router** in Gateway API | Yes, with stock vLLM workers and no Dynamo Operator (**Experimental.**, not in a published release yet) | A Gateway API Inference Extension (GAIE) gateway and the Dynamo Endpoint Picker Plugin | [Using GAIE with vanilla vLLM](../../../../kubernetes/kv-aware-routing/vanilla-vllm-onramp.mdx) |
 | **Router** as a Dynamo service | No; it routes to Dynamo workers without the HTTP frontend | Dynamo runtime and workers | [Standalone Router](../../../../cli/kv-aware-routing/standalone-router.md) |

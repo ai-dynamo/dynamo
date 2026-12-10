@@ -627,6 +627,121 @@ def test_build_dgd_config_shapes_multinode_worker_resources() -> None:
     assert decode_component.get("multinode") is None
 
 
+def test_build_dgd_config_vllm_dep_keeps_multinode_worker_resources() -> None:
+    """vLLM engine-managed DP ranks remain one multinode worker."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.1.1",
+        prefill_cli_args=[
+            "--tensor-parallel-size",
+            "1",
+            "--pipeline-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "16",
+            "--enable-expert-parallel",
+        ],
+        prefill_replicas=1,
+        prefill_gpus=16,
+        decode_cli_args=["--tensor-parallel-size", "8"],
+        decode_replicas=1,
+        decode_gpus=8,
+        num_gpus_per_node=8,
+    )
+
+    prefill_component = _component_by_type(dgd_config, "prefill")
+    prefill_container = _main_container(prefill_component)
+    prefill_args = prefill_container["args"]
+
+    assert prefill_args[prefill_args.index("--tensor-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--pipeline-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--data-parallel-size") + 1] == "16"
+    assert prefill_container["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert prefill_component["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """vLLM setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_preserve_pipeline_parallel_placement(
+    setter_name: str,
+) -> None:
+    """DP=1 must not hide pipeline-parallel ranks from placement sizing."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "8",
+        "--pipeline-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        8,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "8"
+    assert args[args.index("--pipeline-parallel-size") + 1] == "2"
+    assert args[args.index("--data-parallel-size") + 1] == "1"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize(
+    "setter_name",
+    ["set_config_tp_size", "set_config_tep_size", "set_config_dep_size"],
+)
+def test_sglang_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """SGLang setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = ["--tp", "1"]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tp") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
 def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() -> None:
     """SGLang prefill capture bs must remain valid with DP attention."""
     modifier = CONFIG_MODIFIERS["sglang"]

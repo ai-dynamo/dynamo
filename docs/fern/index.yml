@@ -178,6 +178,9 @@ navigation:
               - page: Deploy with a Sidecar Engine
                 path: pages/kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx
                 slug: deploy-with-a-sidecar-engine
+              - page: Migrate to Sidecar Backends
+                path: pages/kubernetes/model-deployment/migrate-to-sidecar-backends.md
+                slug: migrate-to-sidecar-backends
               - page: Expose the Frontend
                 path: pages/kubernetes/model-deployment/expose-the-frontend.md
                 slug: expose-the-frontend
@@ -810,7 +813,23 @@ navigation:
         icon: layer-group
         slug: gpu-sharing
         path: pages/use-cases/gpu-sharing/overview.mdx
-        contents: []
+        contents:
+          - page: When to Share a GPU
+            path: pages/use-cases/gpu-sharing/when-to-share-a-gpu.mdx
+          - section: Enable and Benchmark GPU Fractions
+            collapsed: open-by-default
+            skip-slug: true
+            contents:
+              - page: Size Model's Share of a GPU
+                slug: size-model-share
+                path: pages/use-cases/gpu-sharing/size-model-share.mdx
+              - page: Set Up GPU Sharing on Kubernetes
+                slug: set-up-gpu-sharing
+                path: pages/use-cases/gpu-sharing/set-up-gpu-sharing.mdx
+              - page: Benchmark GPU Fractions
+                path: pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx
+              - page: Fault Isolation
+                path: pages/use-cases/gpu-sharing/fault-isolation.mdx
 
       # ==================== Decision Model ====================
       - section: Decision Model

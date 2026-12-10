@@ -141,7 +141,7 @@ With SGLang 0.5.15 or later and `--enable-session-radix-cache` on the worker, SG
 
 ### Launch Script
 
-The `agg_agent.sh` script launches a `--router-mode kv` frontend and a single aggregated worker with priority-based radix eviction, KV events, and the GLM reasoning and tool-call parsers:
+The `agg_agent.sh` script launches a Dynamo frontend with KV-aware routing and a single aggregated SGLang worker with priority-based radix eviction and KV events:
 
 ```bash
 # Default model (GLM-4.7-Flash, 2 GPUs)
@@ -151,11 +151,13 @@ bash examples/backends/sglang/launch/agg_agent.sh
 The frontend listens on port 8000 (override with `DYN_HTTP_PORT`). Worker metrics are on port 8081.
 
 > [!NOTE]
-> This script is a local convenience for development. On Kubernetes, assemble the same setup in a DGD: a `--router-mode kv` Frontend plus an SGLang worker carrying the priority and eviction flags from the sections above, then `kubectl port-forward` the Frontend Service.
+> To use the same setup on Kubernetes, configure a DGD with `--router-mode kv` on the frontend and `--radix-eviction-policy priority` and `--kv-events-config` on the SGLang worker. Then use `kubectl port-forward` to access the frontend Service.
 
 ### Testing with a Coding Agent
 
-Point any OpenAI-compatible coding agent at `http://localhost:8000/v1`. See [Connect an Agent Harness](../../../../../use-cases/agents/agent-harnesses.mdx) to check that your agent sends session IDs.
+After launching Dynamo, follow the OpenCode tab in [Connect an Agent Harness](../../../../../use-cases/agents/agent-harnesses.mdx#configure-your-harness) to configure the provider and connect to your frontend.
+
+Dynamo reads OpenCode's `x-session-id` and `x-parent-session-id` headers to identify the current agent session and its parent. See [Identify agent sessions](../../../../../use-cases/agents/session-ids.mdx#native-agent-headers) for how Dynamo uses these IDs.
 
 ## See Also
 

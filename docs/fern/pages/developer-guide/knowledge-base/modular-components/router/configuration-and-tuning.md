@@ -186,7 +186,7 @@ python -m dynamo.frontend \
 |---|---|---|
 | `--router-session-affinity-ttl-secs` | off | Turns affinity on with this idle TTL. |
 | `--router-session-affinity-mode` | `hard` | `hard` pins the session; `soft` passes the binding to the policy as a preference. |
-| `--router-session-affinity-max-entries` | `65536` | Sessions per worker set per frontend. |
+| `--router-session-affinity-max-entries` | `131072` | Sessions per worker set per frontend. |
 
 Requests name the session with `X-Dynamo-Session-ID` or an agent-native header (see [Session IDs](../../../../use-cases/agents/session-ids.mdx)). Subagents with a parent session ID (`X-Dynamo-Parent-Session-ID`, `x-claude-code-parent-agent-id`, `x-codex-parent-thread-id` or `x-parent-session-id`) share their parent's binding (**Experimental**); with TensorRT-LLM's `attention_dp_config.kv_cache_routing_conversation_affinity`, set `--conversation-affinity-dp-rank-source dynamo` on the worker. How bindings work is in [Session Affinity](session-affinity.mdx), and replica sync is in [Session Affinity Synchronization](router-design.md#session-affinity-synchronization).
 
