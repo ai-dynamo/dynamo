@@ -509,6 +509,10 @@ where
 /// worker. KV and Direct modes inherit the same `bail!` invariants as the
 /// unary impl.
 ///
+/// Every session type goes through this impl, realtime and action-policy sessions alike.
+/// Under `LeastLoaded` a session counts as one in-flight request on its worker from the pick
+/// until its response stream ends, yields an error, or is dropped.
+///
 /// **Reserve-before-observe rationale.** The router-mode strategies
 /// ([`RouterMode::supports_bidirectional`]) don't depend on frame contents, so selection
 /// runs immediately and connection setup proceeds in parallel with the
