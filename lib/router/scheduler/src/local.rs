@@ -510,15 +510,23 @@ where
         classifier: Box<dyn RequestClassifier>,
         shutdown: CancellationToken,
     ) -> bool {
-        let gate = classifier.dispatch_gate();
-        let installed = self
-            .request_classifier
-            .set(RequestClassifierRuntime::new(classifier, shutdown))
-            .is_ok();
+        self.install_request_classifier_runtime(RequestClassifierRuntime::new(classifier, shutdown))
+    }
+
+    pub fn install_request_classifier_runtime(
+        &self,
+        runtime: Arc<RequestClassifierRuntime>,
+    ) -> bool {
+        let gate = runtime.dispatch_gate();
+        let installed = self.request_classifier.set(runtime).is_ok();
         if installed && let Some(gate) = gate {
             self.queue.install_dispatch_gate(gate);
         }
         installed
+    }
+
+    pub fn request_classifier_runtime(&self) -> Option<Arc<RequestClassifierRuntime>> {
+        self.request_classifier.get().cloned()
     }
 
     pub fn has_request_classifier(&self) -> bool {

@@ -196,7 +196,6 @@ async fn builtin_host_constructs_only_declared_capabilities() {
         Some(selection.reservation),
         None,
         &request(),
-        None,
     );
     assert_eq!(guard.retarget_worker(1), Some(1));
     guard.abort(None).await;
@@ -4152,7 +4151,7 @@ async fn router_request_counters_follow_admission_and_completion_lifecycle() {
     assert_eq!(metrics.requests_total.get(), 1);
 
     let mut builtin_guard =
-        RequestGuard::new_builtin(Arc::clone(&metrics), 7, None, None, &request(), None);
+        RequestGuard::new_builtin(Arc::clone(&metrics), 7, None, None, &request());
     assert_eq!(metrics.requests_started_total.get(), 4);
     builtin_guard.abort(None).await;
     drop(builtin_guard);

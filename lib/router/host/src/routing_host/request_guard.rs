@@ -428,6 +428,9 @@ pub(super) struct KvRequestCleanup {
     worker: WorkerWithDpRank,
     approximate_lru: Option<ApproximateRequestLease>,
     lifecycle: Option<RequestAttemptLease>,
+    /// Classifier lifecycle for this attempt. Living here keeps it structurally
+    /// tied to KV routing: builtin and occupancy cleanups cannot hold one.
+    request_lifecycle: Option<Box<RequestLifecycle>>,
 }
 
 impl KvRequestCleanup {
@@ -459,6 +462,7 @@ impl KvRequestCleanup {
             worker,
             approximate_lru,
             lifecycle,
+            request_lifecycle: None,
         }
     }
 
@@ -533,6 +537,20 @@ impl RequestCleanup {
     fn lifecycle(&self) -> Option<&RequestAttemptLease> {
         match self {
             Self::Kv(cleanup) => cleanup.lifecycle(),
+            Self::Stateless { .. } | Self::Occupancy { .. } => None,
+        }
+    }
+
+    fn request_lifecycle_mut(&mut self) -> Option<&mut RequestLifecycle> {
+        match self {
+            Self::Kv(cleanup) => cleanup.request_lifecycle.as_deref_mut(),
+            Self::Stateless { .. } | Self::Occupancy { .. } => None,
+        }
+    }
+
+    fn take_request_lifecycle(&mut self) -> Option<Box<RequestLifecycle>> {
+        match self {
+            Self::Kv(cleanup) => cleanup.request_lifecycle.take(),
             Self::Stateless { .. } | Self::Occupancy { .. } => None,
         }
     }
@@ -625,7 +643,6 @@ impl OutputBlockTracker {
 /// tracking, and, once the worker accepted the send, the session-affinity lease.
 pub(super) struct RequestGuard {
     cleanup: RequestCleanup,
-    request_lifecycle: Option<Box<RequestLifecycle>>,
     observability: RequestObservability,
     output_blocks: OutputBlockTracker,
     approximate_lru: Option<ApproximateRequestLease>,
@@ -641,7 +658,7 @@ pub(super) struct RequestGuard {
 impl RequestGuard {
     pub(super) fn new_kv_with_cleanup(
         request_metrics: Arc<RouterRequestMetrics>,
-        cleanup: KvRequestCleanup,
+        mut cleanup: KvRequestCleanup,
         request: &PreprocessedRequest,
         phase: RequestPhase,
         kv_route: Option<RouteObservation>,
@@ -650,6 +667,7 @@ impl RequestGuard {
         if let Some(lifecycle) = request_lifecycle.as_mut() {
             lifecycle.observe_context_tokens(request.expanded_prompt_token_count());
         }
+        cleanup.request_lifecycle = request_lifecycle;
         let chooser = &cleanup.chooser;
         let block_size = chooser.block_size() as usize;
         let isl_tokens = request.token_ids.len();
@@ -692,7 +710,6 @@ impl RequestGuard {
         }
         Self {
             cleanup: RequestCleanup::Kv(cleanup),
-            request_lifecycle,
             observability: RequestObservability::new(request.tracker.clone(), request_metrics),
             output_blocks,
             approximate_lru,
@@ -715,11 +732,7 @@ impl RequestGuard {
         occupancy_reservation: Option<OccupancyReservation>,
         attempt_lease: Option<LoraDemandLease>,
         request: &PreprocessedRequest,
-        mut request_lifecycle: Option<Box<RequestLifecycle>>,
     ) -> Self {
-        if let Some(lifecycle) = request_lifecycle.as_mut() {
-            lifecycle.observe_context_tokens(request.expanded_prompt_token_count());
-        }
         request_metrics.requests_started_total.inc();
         Self {
             cleanup: match occupancy_reservation {
@@ -729,7 +742,6 @@ impl RequestGuard {
                 },
                 None => RequestCleanup::Stateless { worker_id },
             },
-            request_lifecycle,
             observability: RequestObservability::new(request.tracker.clone(), request_metrics),
             // Builtin policies do not track scheduler blocks. Emit one final ITL sample
             // when the request completes rather than observing every streamed token.
@@ -773,13 +785,14 @@ impl RequestGuard {
     /// classifier the request was sent.
     pub(super) fn on_dispatched(&mut self) {
         self.observability.mark_dispatched();
-        if let Some(lifecycle) = self.request_lifecycle.as_mut() {
-            if let RequestCleanup::Kv(cleanup) = &self.cleanup {
-                lifecycle.sent(cleanup.worker);
-            }
-            // The frontend records how the reply ended through the tracker.
-            if let Some(tracker) = self.observability.tracker.as_deref() {
-                tracker.set_classifier_progress(lifecycle.progress_updater());
+        if let RequestCleanup::Kv(cleanup) = &mut self.cleanup {
+            let worker = cleanup.worker;
+            if let Some(lifecycle) = cleanup.request_lifecycle.as_mut() {
+                lifecycle.sent(worker);
+                // The frontend records how the reply ended through the tracker.
+                if let Some(tracker) = self.observability.tracker.as_deref() {
+                    tracker.set_classifier_progress(lifecycle.progress_updater());
+                }
             }
         }
     }
@@ -847,7 +860,7 @@ impl RequestGuard {
     }
 
     fn observe_classifier(&mut self, item: &Annotated<LLMEngineOutput>, new_tokens: usize) {
-        let Some(lifecycle) = self.request_lifecycle.as_deref_mut() else {
+        let Some(lifecycle) = self.cleanup.request_lifecycle_mut() else {
             return;
         };
         lifecycle.responding();
@@ -952,7 +965,7 @@ impl RequestGuard {
     /// The worker finished the response: complete the classifier lifecycle,
     /// record the request's metrics, and release the booking.
     pub(super) async fn complete(&mut self) {
-        if let Some(lifecycle) = self.request_lifecycle.as_deref_mut() {
+        if let Some(lifecycle) = self.cleanup.request_lifecycle_mut() {
             lifecycle.complete();
         }
         // Metrics must observe the completed request before cleanup releases its state.
@@ -965,7 +978,7 @@ impl RequestGuard {
     /// host gave up. Abort the classifier lifecycle with `cause`, if any, and
     /// release the booking.
     pub(super) async fn abort(&mut self, cause: Option<&AbortCause>) {
-        if let Some(lifecycle) = self.request_lifecycle.as_deref_mut() {
+        if let Some(lifecycle) = self.cleanup.request_lifecycle_mut() {
             lifecycle.abort(
                 cause.map(dynamo_frontend_protocols::request_state::migration::owned_abort_error),
             );
@@ -977,7 +990,7 @@ impl RequestGuard {
         let Some(migration_state) = self.migration_state.as_ref() else {
             return false;
         };
-        let Some(mut lifecycle) = self.request_lifecycle.take() else {
+        let Some(mut lifecycle) = self.cleanup.take_request_lifecycle() else {
             return false;
         };
         lifecycle.prepare_retry();

@@ -1219,6 +1219,28 @@ impl KvRouter {
         })
     }
 
+    /// Attach a shared request classifier runtime before placing this router into service.
+    pub fn install_request_classifier_runtime(
+        &self,
+        runtime: Arc<dynamo_admission::RequestClassifierRuntime>,
+    ) -> Result<()> {
+        if !self
+            .selection
+            .scheduler()
+            .install_request_classifier_runtime(runtime)
+        {
+            anyhow::bail!("request classifier is already configured");
+        }
+        tracing::info!(model = %self.tracking_model_name, "installed shared request classifier runtime");
+        Ok(())
+    }
+
+    pub(crate) fn request_classifier_runtime(
+        &self,
+    ) -> Option<Arc<dynamo_admission::RequestClassifierRuntime>> {
+        self.selection.scheduler().request_classifier_runtime()
+    }
+
     pub(crate) fn has_request_classifier(&self) -> bool {
         self.selection.scheduler().has_request_classifier()
     }

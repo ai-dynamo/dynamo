@@ -129,118 +129,76 @@ impl RoutingHost {
     {
         let phase_label = phase.to_string();
         let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
-        let mut request_lifecycle = take_handoff_request_lifecycle(&request);
-        let selection_result: Result<_, Error> = async {
-            let explicit = explicit_target(request.content(), phase)?;
-            let has_affinity_session = self.affinity.is_some() && affinity_id(&request)?.is_some();
-            let is_direct = matches!(&self.policy, RoutingPolicy::Direct);
-            if is_direct && explicit.is_none() && !has_affinity_session {
-                return Err(invalid_argument(format!(
-                    "worker ID required for {phase} request in Direct routing mode"
-                )));
-            }
-            let is_query_only = request.get_annotation_value("query_instance_id").is_some();
-            // Declared before worker selection because the session-affinity wait is
-            // the first stage that can spend it.
-            let budget = CleanupBudget::default();
-            let staged_kv = StagedKv::for_request(request.content());
-            check_candidate_policy(request.content(), self.lora.is_some())?;
-            let candidate = self
-                .lora
-                .as_ref()
-                .map(|policy| {
-                    policy.select(
-                        request.content(),
-                        explicit.map(|pin| pin.worker_id),
-                        &|| self.inner.client.instance_ids_avail(),
-                        &|| self.inner.client.instance_ids_free(),
-                    )
-                })
-                .transpose()?
-                .flatten();
-            let (candidate_target, candidate_fallback, attempt_lease) = match candidate {
-                Some(selection) => (
-                    Some(selection.worker),
-                    Some(selection.fallback),
-                    selection.lease,
-                ),
-                None => (None, None, None),
-            };
-            if let (Some(target), Some(policy)) = (candidate_target, self.lora.as_ref()) {
-                policy.check_selected(
+        let explicit = explicit_target(request.content(), phase)?;
+        let has_affinity_session = self.affinity.is_some() && affinity_id(&request)?.is_some();
+        let is_direct = matches!(&self.policy, RoutingPolicy::Direct);
+        if is_direct && explicit.is_none() && !has_affinity_session {
+            return Err(invalid_argument(format!(
+                "worker ID required for {phase} request in Direct routing mode"
+            )));
+        }
+        let is_query_only = request.get_annotation_value("query_instance_id").is_some();
+        // Declared before worker selection because the session-affinity wait is
+        // the first stage that can spend it.
+        let budget = CleanupBudget::default();
+        let staged_kv = StagedKv::for_request(request.content());
+        check_candidate_policy(request.content(), self.lora.is_some())?;
+        let candidate = self
+            .lora
+            .as_ref()
+            .map(|policy| {
+                policy.select(
                     request.content(),
-                    target,
                     explicit.map(|pin| pin.worker_id),
                     &|| self.inner.client.instance_ids_avail(),
-                )?;
-            }
-            let (selection, operation) = if let Some(target) = candidate_target {
-                (
-                    HostedSelection {
-                        initial_worker: target,
-                        target_constraint: explicit.filter(|pin| pin.worker_id == target),
-                        occupancy_reservation: None,
-                        candidate_count: 0,
-                        selected_occupancy: None,
-                        device_aware_telemetry: None,
-                    },
-                    None,
+                    &|| self.inner.client.instance_ids_free(),
                 )
-            } else {
-                self.validate_explicit_worker(request.content(), phase)?;
-                self.select_with_session_affinity(
-                    &request,
-                    phase,
-                    is_query_only,
-                    &budget,
-                    |target| {
-                        let pinned_target = explicit.or(match self.session_affinity_mode {
-                            SessionAffinityMode::Hard => target,
-                            SessionAffinityMode::Soft if is_direct => target,
-                            SessionAffinityMode::Soft => None,
-                        });
-                        let affinity_target = match (explicit, self.session_affinity_mode) {
-                            (None, SessionAffinityMode::Soft) => target,
-                            _ => None,
-                        };
-                        ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
-                    },
-                )
-                .await?
-            };
-            Ok((
-                selection,
-                operation,
-                explicit,
-                candidate_fallback,
-                attempt_lease,
-                is_direct,
-                has_affinity_session,
-                budget,
-                staged_kv,
-            ))
+            })
+            .transpose()?
+            .flatten();
+        let (candidate_target, candidate_fallback, attempt_lease) = match candidate {
+            Some(selection) => (
+                Some(selection.worker),
+                Some(selection.fallback),
+                selection.lease,
+            ),
+            None => (None, None, None),
+        };
+        if let (Some(target), Some(policy)) = (candidate_target, self.lora.as_ref()) {
+            policy.check_selected(
+                request.content(),
+                target,
+                explicit.map(|pin| pin.worker_id),
+                &|| self.inner.client.instance_ids_avail(),
+            )?;
         }
-        .await;
-        let (
-            selection,
-            mut operation,
-            explicit,
-            candidate_fallback,
-            attempt_lease,
-            is_direct,
-            has_affinity_session,
-            budget,
-            staged_kv,
-        ) = match selection_result {
-            Ok(selected) => selected,
-            Err(error) => {
-                park_or_abort_request_lifecycle(
-                    request_lifecycle.take(),
-                    request.content(),
-                    error.as_ref(),
-                );
-                return Err(error);
-            }
+        let (selection, mut operation) = if let Some(target) = candidate_target {
+            (
+                HostedSelection {
+                    initial_worker: target,
+                    target_constraint: explicit.filter(|pin| pin.worker_id == target),
+                    occupancy_reservation: None,
+                    candidate_count: 0,
+                    selected_occupancy: None,
+                    device_aware_telemetry: None,
+                },
+                None,
+            )
+        } else {
+            self.validate_explicit_worker(request.content(), phase)?;
+            self.select_with_session_affinity(&request, phase, is_query_only, &budget, |target| {
+                let pinned_target = explicit.or(match self.session_affinity_mode {
+                    SessionAffinityMode::Hard => target,
+                    SessionAffinityMode::Soft if is_direct => target,
+                    SessionAffinityMode::Soft => None,
+                });
+                let affinity_target = match (explicit, self.session_affinity_mode) {
+                    (None, SessionAffinityMode::Soft) => target,
+                    _ => None,
+                };
+                ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
+            })
+            .await?
         };
         let HostedSelection {
             initial_worker,
@@ -272,7 +230,6 @@ impl RoutingHost {
             occupancy_reservation,
             attempt_lease,
             &request,
-            request_lifecycle.take(),
         );
         let tracker = request.tracker.clone();
         let request_context = request.context().clone();
@@ -399,11 +356,7 @@ impl RoutingHost {
                     .chain()
                     .find_map(|cause| cause.downcast_ref::<DynamoError>().cloned());
                 guard.record_migration_failure(typed_error);
-                if !crate::migration::is_migratable(error.as_ref())
-                    || !guard.release_for_retry().await
-                {
-                    guard.abort(Some(error.as_ref())).await;
-                }
+                guard.abort(Some(error.as_ref())).await;
                 return Err(error);
             }
         };

@@ -75,61 +75,13 @@ const OUTPUT_REPLAY_CONSUMER_RUNTIME_KEY: &str = "output_replay_consumer";
 /// Bounds the wait for a worker's trailing typed error after a terminal frame.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const PREFILL_REQUEST_LIFECYCLE_CONTEXT_KEY: &str = "prefill_request_lifecycle_handoff";
-
-#[derive(Debug, Clone)]
-pub(crate) struct RequestLifecycleHandoff {
-    inner: Arc<parking_lot::Mutex<Option<Box<dynamo_scheduler::host::RequestLifecycle>>>>,
-}
-
-impl RequestLifecycleHandoff {
-    pub(crate) fn new(lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>) -> Self {
-        Self {
-            inner: Arc::new(parking_lot::Mutex::new(Some(lifecycle))),
-        }
-    }
-
-    pub(crate) fn take(&self) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
-        self.inner.lock().take()
-    }
-}
-
-pub(crate) fn take_handoff_request_lifecycle(
-    request: &SingleIn<PreprocessedRequest>,
-) -> Option<Box<dynamo_scheduler::host::RequestLifecycle>> {
-    request
-        .get_optional::<RequestLifecycleHandoff>(PREFILL_REQUEST_LIFECYCLE_CONTEXT_KEY)
-        .ok()
-        .flatten()
-        .and_then(|handoff| handoff.take())
-}
-
-pub(crate) fn park_or_abort_request_lifecycle(
-    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
-    request: &PreprocessedRequest,
-    error: &AbortCause,
-) {
-    let Some(mut lifecycle) = lifecycle else {
-        return;
-    };
-    if crate::migration::is_migratable(error)
-        && crate::lora_routing::allows_replay(request)
-        && let Some(state) = request.migration_state.as_ref()
-    {
-        lifecycle.prepare_retry();
-        state.store_request_lifecycle(lifecycle);
-    } else {
-        lifecycle.abort(Some(owned_abort_error(error)));
-    }
-}
-
 pub(crate) struct PrefillDispatch<M> {
     pub(crate) metadata: M,
     pub(crate) stream: ManyOut<Annotated<LLMEngineOutput>>,
     /// Early release for the prefill's scheduler booking, held by `stream`
     /// until prefill finishes. `None` when the routing policy books nothing.
     pub(crate) booking: Option<RequestAttemptRelease>,
-    pub(crate) request_lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    pub(crate) prefill_worker: Option<WorkerWithDpRank>,
     pub(crate) backend_priority: Option<i32>,
 }
 
@@ -137,7 +89,7 @@ pub(crate) fn is_cancelled(error: &Error) -> bool {
     match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[])
 }
 
-fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
+pub(crate) fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     error.chain().find_map(|cause| {
         let error = cause.downcast_ref::<KvSchedulerError>()?;
         matches!(
@@ -150,7 +102,7 @@ fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     })
 }
 
-fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
+pub(crate) fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
     match error {
         KvSchedulerError::RequestClassifierFailed(source) => Arc::clone(source),
         _ => owned_abort_error(error),
@@ -161,7 +113,7 @@ fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
 /// returned by the plugin is an intentional, client-visible decision (flow
 /// control) and passes through with its status; everything else is sanitized
 /// to hide classifier internals from the client and logged for the operator.
-fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
+pub(crate) fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
     if let KvSchedulerError::RequestClassifierFailed(source) = error {
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
         while let Some(current) = cause {
@@ -756,7 +708,7 @@ impl RoutingHost {
                     metadata,
                     stream,
                     booking: None,
-                    request_lifecycle: None,
+                    prefill_worker: None,
                     backend_priority: None,
                 })
             }

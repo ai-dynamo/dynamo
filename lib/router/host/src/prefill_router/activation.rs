@@ -177,6 +177,8 @@ impl PrefillRouter {
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: None,
             plugins: None,
+            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
+            classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
@@ -316,6 +318,8 @@ impl PrefillRouter {
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: Some(selection_policy),
             plugins,
+            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
+            classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
@@ -476,8 +480,51 @@ impl PrefillRouter {
                     cancellation_token: load_context.cancellation_token(),
                 })
                 .await?;
-            if let Some(plugins) = &context.plugins {
-                plugins.install(&kv_chooser)?;
+            if let Some(plugins) = &context.plugins
+                && plugins.has_request_classifier()
+            {
+                *context.classifier_workers.write() = Some(kv_chooser.workers_with_configs.clone());
+                let runtime = if let Some(existing) = context.classifier_runtime.get() {
+                    Arc::clone(existing)
+                } else {
+                    let workers_slot = Arc::clone(&context.classifier_workers);
+                    let block_size = kv_chooser.block_size();
+                    let classifier_ctx =
+                        dynamo_kv_router::plugins::request_classifier::RequestClassifierContext::new(
+                            block_size,
+                            move || {
+                                use dynamo_scheduler::host::{WorkerConfigLike, WorkerInfoExt};
+                                let Some(watch) = workers_slot.read().clone() else {
+                                    return Vec::new();
+                                };
+                                watch
+                                    .borrow()
+                                    .iter()
+                                    .flat_map(|(&worker_id, config)| {
+                                        let start = config.data_parallel_start_rank();
+                                        let end = start.saturating_add(config.data_parallel_size());
+                                        (start..end).map(move |rank| {
+                                            dynamo_kv_router::plugins::WorkerInfo::of(
+                                                dynamo_router_protocol::worker::WorkerWithDpRank::new(
+                                                    worker_id, rank,
+                                                ),
+                                                config,
+                                            )
+                                        })
+                                    })
+                                    .collect()
+                            },
+                        );
+                    let built = plugins
+                        .build_request_classifier_runtime(
+                            classifier_ctx,
+                            context.parent_token.child_token(),
+                        )
+                        .expect("has_request_classifier guarantees factory");
+                    let _ = context.classifier_runtime.set(Arc::clone(&built));
+                    Arc::clone(context.classifier_runtime.get().unwrap_or(&built))
+                };
+                kv_chooser.install_request_classifier_runtime(runtime)?;
             }
 
             let affinity = create_affinity_coordinator(
@@ -624,6 +671,8 @@ impl PrefillRouter {
                     .clone()
                     .expect("enabled prefill router has a selection policy"),
                 plugins: router_ref.plugins.clone(),
+                classifier_runtime: router_ref.classifier_runtime.clone(),
+                classifier_workers: router_ref.classifier_workers.clone(),
                 prefill_load_estimator: router_ref.prefill_load_estimator.clone(),
                 session_affinity_ttl: router_ref.session_affinity_ttl,
                 session_affinity_mode: router_ref.session_affinity_mode,

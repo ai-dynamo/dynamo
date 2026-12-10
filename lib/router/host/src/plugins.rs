@@ -146,6 +146,19 @@ impl RouterPluginBuilder {
         )
     }
 
+    pub fn build_request_classifier_runtime(
+        &self,
+        context: dynamo_kv_router::plugins::request_classifier::RequestClassifierContext,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Option<Arc<dynamo_admission::RequestClassifierRuntime>> {
+        self.install_request_classifier
+            .then(|| self.plugins.request_classifier())
+            .flatten()
+            .map(|factory| {
+                dynamo_admission::RequestClassifierRuntime::new(factory(context), shutdown)
+            })
+    }
+
     pub fn install(&self, router: &KvRouter) -> anyhow::Result<()> {
         if self.install_request_classifier
             && let Some(factory) = self.plugins.request_classifier()

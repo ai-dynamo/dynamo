@@ -28,8 +28,8 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{
-        PREFILL_REQUEST_LIFECYCLE_CONTEXT_KEY, PrefillDispatch, RequestLifecycleHandoff,
-        cancelled_error, park_or_abort_request_lifecycle,
+        PrefillDispatch, cancelled_error, classification_failure, classifier_abort_error,
+        classifier_failure_response,
     },
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
@@ -39,7 +39,10 @@ use dynamo_frontend_protocols::response_merge::{
 };
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    request_state::tracker::RequestPhase,
+    request_state::{
+        migration::{MigrationState, owned_abort_error},
+        tracker::RequestPhase,
+    },
     worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
         preprocessor::{BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, TraceLink},
@@ -282,6 +285,9 @@ pub struct PrefillRouter {
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
+    classifier_runtime: Arc<OnceLock<Arc<dynamo_admission::RequestClassifierRuntime>>>,
+    classifier_workers:
+        Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
     cancel_token: CancellationToken,
@@ -327,6 +333,9 @@ struct PrefillBuildContext {
     decode_router_mode: RouterMode,
     selection_policy: SelectionPolicySource,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
+    classifier_runtime: Arc<OnceLock<Arc<dynamo_admission::RequestClassifierRuntime>>>,
+    classifier_workers:
+        Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     session_affinity_ttl: Option<std::time::Duration>,
     session_affinity_mode: SessionAffinityMode,
@@ -762,8 +771,84 @@ struct RemotePrefill {
     outcome: PrefillOutcome,
     topology_constraints: Option<RoutingConstraints>,
     completion: Option<PrefillTask>,
-    request_lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
     backend_priority: Option<i32>,
+}
+
+fn park_or_abort_lifecycle(
+    lifecycle: Option<Box<dynamo_scheduler::host::RequestLifecycle>>,
+    migration_state: Option<&MigrationState>,
+    allows_replay: bool,
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) {
+    let Some(mut lifecycle) = lifecycle else {
+        return;
+    };
+    if crate::migration::is_migratable(error)
+        && allows_replay
+        && let Some(state) = migration_state
+    {
+        lifecycle.prepare_retry();
+        state.store_request_lifecycle(lifecycle);
+    } else {
+        lifecycle.abort(Some(owned_abort_error(error)));
+    }
+}
+
+fn observe_classifier_lifecycle(
+    mut response_stream: ManyOut<Annotated<LLMEngineOutput>>,
+    context: Arc<dyn AsyncEngineContext>,
+    mut lifecycle: Box<dynamo_scheduler::host::RequestLifecycle>,
+    migration_state: Option<MigrationState>,
+) -> ManyOut<Annotated<LLMEngineOutput>> {
+    let stream_ctx = context.clone();
+    let wrapped = async_stream::stream! {
+        let stopped = stream_ctx.stopped();
+        tokio::pin!(stopped);
+        let mut completed = true;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => {
+                    completed = false;
+                    lifecycle.abort(None);
+                    break;
+                }
+                item = response_stream.next() => {
+                    let Some(item) = item else {
+                        break;
+                    };
+                    if let Some(error) = item.error.as_ref() {
+                        if crate::migration::is_migratable(error)
+                            && let Some(state) = migration_state.as_ref()
+                        {
+                            lifecycle.prepare_retry();
+                            state.store_request_lifecycle(lifecycle);
+                        } else {
+                            lifecycle.abort(Some(owned_abort_error(error)));
+                        }
+                        yield item;
+                        return;
+                    }
+                    lifecycle.responding();
+                    if let Some(data) = item.data.as_ref() {
+                        lifecycle.observe_output_tokens(data.token_ids.len());
+                        if let Some(total_tokens) = data
+                            .completion_usage
+                            .as_ref()
+                            .map(|usage| usage.total_tokens as usize)
+                        {
+                            lifecycle.observe_context_tokens(total_tokens);
+                        }
+                    }
+                    yield item;
+                }
+            }
+        }
+        if completed {
+            lifecycle.complete();
+        }
+    };
+    ResponseStream::new(Box::pin(wrapped), context)
 }
 
 impl PrefillRouter {
@@ -776,7 +861,7 @@ impl PrefillRouter {
         passthrough_phase: RequestPhase,
         requires_prefill: bool,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-        let (mut req, mut context) = request.into_parts();
+        let (mut req, context) = request.into_parts();
         let engine_ctx = context.context();
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
@@ -815,26 +900,87 @@ impl PrefillRouter {
                  Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
             );
         }
+
+        let allows_replay = crate::lora_routing::allows_replay(&req);
+        let migration_state = req.migration_state.clone();
+        let classifier_runtime = self.classifier_runtime.get().cloned().or_else(|| {
+            binding
+                .router
+                .kv_router_if_enabled()
+                .and_then(|kv| kv.request_classifier_runtime())
+        });
+        let mut request_lifecycle = if let Some(runtime) = classifier_runtime {
+            let mut lifecycle = migration_state
+                .as_ref()
+                .and_then(MigrationState::take_request_lifecycle);
+            if lifecycle.is_none() {
+                lifecycle = Some(Box::new(runtime.begin_request(engine_ctx.id()).map_err(
+                    |error| classifier_failure_response(engine_ctx.id(), &error.into()),
+                )?));
+            }
+            if let Some(lc) = lifecycle.as_mut() {
+                lc.observe_context_tokens(req.expanded_prompt_token_count());
+                tracker.set_classifier_progress(lc.progress_updater());
+            }
+            lifecycle
+        } else {
+            None
+        };
+
+        let mut selected_prefill_worker = None;
+        let prefill_result = async {
+            let dispatched = self
+                .dispatch_prefill(
+                    prefill_context,
+                    &binding,
+                    handoff,
+                    engine_ctx.clone(),
+                    &mut selected_prefill_worker,
+                )
+                .await?;
+            if let (Some(lc), Some(worker)) =
+                (request_lifecycle.as_mut(), dispatched.prefill_worker)
+            {
+                lc.sent(worker);
+            }
+            self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
+                .await
+        }
+        .await;
         let RemotePrefill {
             outcome,
             topology_constraints,
             completion,
-            request_lifecycle,
             backend_priority,
-        } = async {
-            let dispatched = self
-                .dispatch_prefill(prefill_context, &binding, handoff, engine_ctx.clone())
-                .await?;
-            self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
-                .await
-        }
-        .await
-        .inspect_err(log_prefill_failure)?;
+        } = match prefill_result {
+            Ok(remote) => remote,
+            Err(error) => {
+                if let Some(mut lc) = request_lifecycle.take() {
+                    if let Some(worker) = selected_prefill_worker {
+                        lc.selected(worker);
+                    }
+                    if let Some(classifier_error) = classification_failure(&error) {
+                        lc.abort(Some(classifier_abort_error(classifier_error)));
+                        return Err(classifier_failure_response(
+                            engine_ctx.id(),
+                            classifier_error,
+                        ));
+                    }
+                    park_or_abort_lifecycle(
+                        Some(lc),
+                        migration_state.as_ref(),
+                        allows_replay,
+                        error.as_ref(),
+                    );
+                }
+                log_prefill_failure(&error);
+                return Err(error);
+            }
+        };
 
         let outcome = match outcome {
             PrefillOutcome::Terminal { output } => {
                 if let Some(mut lifecycle) = request_lifecycle {
-                    lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
                     lifecycle.responding();
                     if let Some(data) = output.data.as_ref() {
                         lifecycle.observe_output_tokens(data.token_ids.len());
@@ -871,12 +1017,6 @@ impl PrefillRouter {
             let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
         let mut decode_req = into_decode_request(req, outcome);
-        if let Some(lifecycle) = request_lifecycle {
-            context.insert(
-                PREFILL_REQUEST_LIFECYCLE_CONTEXT_KEY,
-                RequestLifecycleHandoff::new(lifecycle),
-            );
-        }
         if let Some(priority) = backend_priority {
             decode_req.routing_mut().priority = Some(priority);
         }
@@ -899,18 +1039,38 @@ impl PrefillRouter {
             (true, true) => PrefillNeed::BeforeFirst,
         };
         let decode = next.generate(context.map(|_| decode_req));
-        match completion {
+        let decode_result = match completion {
             Some(completion) => {
                 completion
                     .forward_decode(
                         decode,
-                        engine_ctx,
+                        engine_ctx.clone(),
                         output,
                         (handoff != EncoderHandoff::MustConsume).then_some(prefill_engine_ctx),
                     )
                     .await
             }
             None => decode.await,
+        };
+        match decode_result {
+            Ok(response_stream) => Ok(match request_lifecycle {
+                Some(lifecycle) => observe_classifier_lifecycle(
+                    response_stream,
+                    engine_ctx,
+                    lifecycle,
+                    migration_state.filter(|_| allows_replay),
+                ),
+                None => response_stream,
+            }),
+            Err(error) => {
+                park_or_abort_lifecycle(
+                    request_lifecycle,
+                    migration_state.as_ref(),
+                    allows_replay,
+                    error.as_ref(),
+                );
+                Err(error)
+            }
         }
     }
 
@@ -920,11 +1080,16 @@ impl PrefillRouter {
         binding: &Arc<PrefillBinding>,
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
+        selected_worker: &mut Option<dynamo_router_protocol::worker::WorkerWithDpRank>,
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
         let prefill_ctx = prefill_context.context();
         binding
             .router
             .select_and_dispatch_prefill(prefill_context, |request, target| {
+                *selected_worker = Some(dynamo_router_protocol::worker::WorkerWithDpRank::new(
+                    target.worker_id,
+                    target.dp_rank.unwrap_or(0),
+                ));
                 if handoff != EncoderHandoff::None {
                     handoff.check_cancellation(client.as_ref())?;
                     if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)
@@ -963,7 +1128,7 @@ impl PrefillRouter {
             metadata: prepared,
             stream,
             booking,
-            mut request_lifecycle,
+            prefill_worker: _,
             backend_priority,
         } = dispatch;
         if let (Some(state), Some(booking)) = (request.migration_state.as_ref(), booking) {
@@ -982,20 +1147,7 @@ impl PrefillRouter {
             )
         } else {
             drop(prefill_phase_barrier);
-            let consumed = match Self::consume_prefill_stream(
-                stream,
-                tracker,
-                self.task_guard.clone(),
-            )
-            .await
-            {
-                Ok(consumed) => consumed,
-                Err(error) => {
-                    park_or_abort_request_lifecycle(request_lifecycle.take(), request, &error);
-                    return Err(error.into());
-                }
-            };
-            match consumed {
+            match Self::consume_prefill_stream(stream, tracker, self.task_guard.clone()).await? {
                 PrefillCompletion::Handoff {
                     result,
                     worker_link,
@@ -1024,7 +1176,6 @@ impl PrefillRouter {
             outcome,
             topology_constraints: prepared.topology_constraints,
             completion,
-            request_lifecycle,
             backend_priority,
         })
     }

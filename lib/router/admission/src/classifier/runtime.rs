@@ -101,6 +101,7 @@ pub struct RequestClassifierRuntime {
     classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
     // Read once at install so classification never takes the classifier lock to ask.
     worker_inputs: WorkerInputs,
+    dispatch_gate: Option<Arc<dyn crate::DispatchGate>>,
     live_requests: Mutex<HashMap<String, LiveRequest>>,
     // Shared with the delivery task, which releases each terminal event once
     // `on_event` has returned for it.
@@ -123,6 +124,7 @@ impl RequestClassifierRuntime {
     pub fn new(classifier: Box<dyn RequestClassifier>, shutdown: CancellationToken) -> Arc<Self> {
         let (events, mut receiver) = mpsc::unbounded_channel();
         let worker_inputs = classifier.required_worker_inputs();
+        let dispatch_gate = classifier.dispatch_gate();
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
@@ -170,6 +172,7 @@ impl RequestClassifierRuntime {
         Arc::new(Self {
             classifier,
             worker_inputs,
+            dispatch_gate,
             live_requests: Mutex::new(HashMap::new()),
             pending_terminals,
             events,
@@ -180,6 +183,10 @@ impl RequestClassifierRuntime {
 
     pub fn worker_inputs(&self) -> WorkerInputs {
         self.worker_inputs
+    }
+
+    pub fn dispatch_gate(&self) -> Option<Arc<dyn crate::DispatchGate>> {
+        self.dispatch_gate.clone()
     }
 
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to

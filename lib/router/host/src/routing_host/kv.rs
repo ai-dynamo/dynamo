@@ -126,28 +126,17 @@ impl RoutingHost {
     where
         Fut: Future<Output = Result<(WorkerSelection, Option<Hold>), Error>>,
     {
-        // Prefill owns the classifier lifecycle when a classifier is installed
-        // on the prefill router; otherwise it leaves any parked decode lifecycle
-        // untouched for the decode host to resume.
-        let mut lifecycle = match phase {
-            RequestPhase::Prefill => {
-                if !self.kv_router().has_request_classifier() {
-                    return select().await;
-                }
-                request
-                    .migration_state
-                    .as_ref()
-                    .and_then(|state| state.take_request_lifecycle())
-            }
-            RequestPhase::Decode | RequestPhase::Aggregated => {
-                take_handoff_request_lifecycle(request).or_else(|| {
-                    request
-                        .migration_state
-                        .as_ref()
-                        .and_then(|state| state.take_request_lifecycle())
-                })
-            }
-        };
+        // Decode/aggregated routing owns its classifier lifecycle here.
+        // In disagg, PrefillRouter owns the lifecycle above Prefill/Decode,
+        // so RequestPhase::Prefill leaves migration_state untouched.
+        match phase {
+            RequestPhase::Prefill => return select().await,
+            RequestPhase::Decode | RequestPhase::Aggregated => {}
+        }
+        let mut lifecycle = request
+            .migration_state
+            .as_ref()
+            .and_then(|state| state.take_request_lifecycle());
         if lifecycle.is_none() {
             lifecycle = self
                 .kv_router()
@@ -167,7 +156,15 @@ impl RoutingHost {
                             classifier_error,
                         ));
                     }
-                    park_or_abort_request_lifecycle(Some(lifecycle), request, error.as_ref());
+                    if crate::migration::is_migratable(error.as_ref())
+                        && crate::lora_routing::allows_replay(request)
+                        && let Some(state) = request.migration_state.as_ref()
+                    {
+                        lifecycle.prepare_retry();
+                        state.store_request_lifecycle(lifecycle);
+                    } else {
+                        lifecycle.abort(Some(owned_abort_error(error.as_ref())));
+                    }
                 }
                 return Err(error);
             }
@@ -681,7 +678,7 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
-        let mut plan = self
+        let plan = self
             .plan_kv_route(
                 &request,
                 RequestPhase::Prefill,
@@ -690,48 +687,21 @@ impl RoutingHost {
             )
             .await?;
         let prefill_worker = plan.worker();
-        let mut request_lifecycle = plan.selection.request_lifecycle.take();
         let backend_priority = plan.selection.backend_priority;
         let metadata = match prepare(&mut request, route_target(prefill_worker)) {
             Ok(metadata) => metadata,
             Err(error) => {
-                park_or_abort_request_lifecycle(
-                    request_lifecycle.take(),
-                    request.content(),
-                    error.as_ref(),
-                );
                 plan.abort(Some(&error)).await;
                 return Err(error);
             }
         };
         let booking = plan.attempt_release();
-        let migration_state = request.migration_state.clone();
-        let allows_replay = crate::lora_routing::allows_replay(&request);
-        let stream = match self.dispatch_kv_plan(request, plan).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                if let Some(mut lifecycle) = request_lifecycle.take() {
-                    if crate::migration::is_migratable(error.as_ref())
-                        && allows_replay
-                        && let Some(state) = migration_state.as_ref()
-                    {
-                        lifecycle.prepare_retry();
-                        state.store_request_lifecycle(lifecycle);
-                    } else {
-                        lifecycle.abort(Some(owned_abort_error(error.as_ref())));
-                    }
-                }
-                return Err(error);
-            }
-        };
-        if let Some(lifecycle) = request_lifecycle.as_mut() {
-            lifecycle.sent(prefill_worker);
-        }
+        let stream = self.dispatch_kv_plan(request, plan).await?;
         Ok(PrefillDispatch {
             metadata,
             stream,
             booking,
-            request_lifecycle,
+            prefill_worker: Some(prefill_worker),
             backend_priority,
         })
     }
