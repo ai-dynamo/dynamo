@@ -3362,10 +3362,10 @@ def test_vllm_entrypoints_default_use_hub_kernels_off(
     import runpy
 
     entrypoint = Path(__file__).resolve().parents[1] / rel_path
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    monkeypatch.setenv("USE_HUB_KERNELS", initial or "")
     if initial is None:
-        monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
-    else:
-        monkeypatch.setenv("USE_HUB_KERNELS", initial)
+        monkeypatch.delenv("USE_HUB_KERNELS")
     if stub_module is not None:
         monkeypatch.setitem(sys.modules, stub_module, SimpleNamespace(main=Mock()))
 
