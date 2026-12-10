@@ -12,6 +12,8 @@
 //! - Tokenizer configuration (TokenizerKind)
 //! - Prompt formatter settings (PromptFormatterArtifact)
 
+pub mod decision;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -49,13 +51,15 @@ fn append_runtime_contract_checksum(
     let Some(value) = runtime_config.runtime_data.get(key) else {
         return;
     };
+    append_contract_checksum(bytes, key, value);
+}
+
+fn append_contract_checksum(bytes: &mut Vec<u8>, key: &str, value: &serde_json::Value) {
     let mut value = value.clone();
     canonicalize_json_object_keys(&mut value);
     let value = serde_json::to_vec(&value).expect("serializing serde_json::Value cannot fail");
 
-    // This contract controls model-visible media prompt expansion. Workers
-    // with different contracts must not share a cohort whose preprocessor is
-    // built from one representative card.
+    // Execution and preprocessing contracts are bound to one representative card.
     bytes.extend_from_slice(b"\0dynamo/model-card/runtime-contract/v1\0");
     bytes.extend_from_slice(&(key.len() as u64).to_be_bytes());
     bytes.extend_from_slice(key.as_bytes());
@@ -1128,6 +1132,45 @@ pub struct ModelDeploymentCard {
 
 pub use crate::lora::LoraInfo;
 
+/// The engine whose native scoring profile serves SystemOne decisions for a model, derived
+/// from the capabilities its workers advertise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoringBackend {
+    Sglang,
+}
+
+impl ScoringBackend {
+    pub fn decision_capabilities(self) -> dynamo_decisions::Capabilities {
+        dynamo_decisions::Capabilities {
+            max_questions: dynamo_decisions::ParseOptions::default().max_questions,
+            max_candidates: self.max_candidates(),
+            supports_predicate: true,
+            supports_choice: true,
+            supports_score: true,
+            measured_cache_reads: true,
+            prompt_format_version: 1,
+        }
+    }
+
+    pub fn format(self) -> &'static str {
+        match self {
+            Self::Sglang => "sglang",
+        }
+    }
+
+    pub fn output_tokens(self) -> usize {
+        match self {
+            Self::Sglang => 0,
+        }
+    }
+
+    pub fn max_candidates(self) -> usize {
+        match self {
+            Self::Sglang => 255,
+        }
+    }
+}
+
 impl ModelDeploymentCard {
     /// Number of typed metadata slots (`model_info`, `tokenizer`,
     /// `prompt_formatter`, `chat_template_file`, `gen_config`). Used as
@@ -1236,7 +1279,56 @@ impl ModelDeploymentCard {
         mdc_local_path(&self.slug, self.mdcsum())
     }
 
-    pub(crate) fn is_systemone_serial_eligible(&self) -> bool {
+    pub fn supports_decisions(&self) -> bool {
+        self.decision_profile().is_some()
+    }
+
+    pub fn decision_profile(
+        &self,
+    ) -> Option<(
+        crate::model_card::decision::DecisionExecution,
+        dynamo_decisions::Capabilities,
+    )> {
+        use crate::model_card::decision::{
+            DECISION_WORKER_V1, DecisionExecution, WorkerDecisionCapabilities,
+        };
+        if let Some(value) = self.runtime_config.runtime_data.get(DECISION_WORKER_V1) {
+            // Presence is authoritative: malformed or ambiguous metadata cannot fall back to causal scoring.
+            if self
+                .runtime_config
+                .supports_runtime_capability(SGLANG_SYSTEMONE_SERIAL_V1)
+                || self
+                    .runtime_config
+                    .supports_runtime_capability("vllm_causal_decision_v1")
+                || self.worker_type != Some(crate::worker_type::WorkerType::Aggregated)
+                || !self.needs.is_empty()
+            {
+                return None;
+            }
+            let capabilities = WorkerDecisionCapabilities::parse(value).ok()?;
+            return Some((
+                DecisionExecution::WorkerCanonicalV1,
+                capabilities.decision_capabilities(),
+            ));
+        }
+        self.systemone_backend().map(|backend| {
+            (
+                DecisionExecution::DynamoFrontend(backend),
+                backend.decision_capabilities(),
+            )
+        })
+    }
+
+    pub fn is_systemone_serial_eligible(&self) -> bool {
+        self.systemone_backend().is_some()
+    }
+
+    pub fn systemone_backend(&self) -> Option<ScoringBackend> {
+        self.sglang_systemone_eligible()
+            .then_some(ScoringBackend::Sglang)
+    }
+
+    fn sglang_systemone_eligible(&self) -> bool {
         self.runtime_config
             .supports_runtime_capability(SGLANG_GENERATE_CAPABILITY)
             && self
@@ -1387,8 +1479,17 @@ impl ModelDeploymentCard {
                 }
 
                 // Preserve legacy checksums when serial scoring is unavailable.
-                if self.is_systemone_serial_eligible() {
-                    bytes_to_hash.extend_from_slice(b"\0sglang_systemone_serial_v1\0true");
+                if let Some(backend) = self.systemone_backend() {
+                    match backend {
+                        ScoringBackend::Sglang => bytes_to_hash.extend_from_slice(b"\0sglang_systemone_serial_v1\0true"),
+                    }
+                }
+
+                if let Some(value) = self.runtime_config.runtime_data.get(crate::model_card::decision::DECISION_WORKER_V1) {
+                    let normalized = crate::model_card::decision::WorkerDecisionCapabilities::parse(value)
+                        .ok().and_then(|caps| serde_json::to_value(caps).ok())
+                        .unwrap_or_else(|| value.clone());
+                    append_contract_checksum(&mut bytes_to_hash, crate::model_card::decision::DECISION_WORKER_V1, &normalized);
                 }
 
                 // The Qwen video contract is resolved per cohort, not per card.
@@ -3698,8 +3799,8 @@ mod ownership_tests {
         }
 
         let enabled = card(|_| {});
-        assert!(enabled.is_systemone_serial_eligible());
-        assert!(card(|card| card.migration_limit = 1).is_systemone_serial_eligible());
+        assert!(enabled.supports_decisions());
+        assert!(card(|card| card.migration_limit = 1).supports_decisions());
         let unsupported: [fn(&mut ModelDeploymentCard); 10] = [
             |card| {
                 card.runtime_config
@@ -3731,7 +3832,7 @@ mod ownership_tests {
         ];
         for configure in unsupported {
             let unsupported = card(configure);
-            assert!(!unsupported.is_systemone_serial_eligible());
+            assert!(!unsupported.supports_decisions());
             assert_ne!(enabled.mdcsum(), unsupported.mdcsum());
             let feature_off = card(|card| {
                 configure(card);
@@ -4095,5 +4196,69 @@ mod worker_type_tests {
         );
         let restored: ModelDeploymentCard = serde_json::from_value(serialized).unwrap();
         assert!(restored.indexer_identity.is_none());
+    }
+    #[test]
+    fn canonical_worker_profiles_normalize_descriptors_and_isolate_capabilities() {
+        use crate::model_card::decision::{DECISION_WORKER_V1, DecisionExecution};
+        fn card(value: serde_json::Value) -> ModelDeploymentCard {
+            let mut card = ModelDeploymentCard::with_name_only("generic-model");
+            card.model_input = ModelInput::Tokens;
+            card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+            card.runtime_config.max_num_seqs = Some(16);
+            card.runtime_config.data_parallel_size = 4;
+            card.runtime_config
+                .runtime_data
+                .insert(DECISION_WORKER_V1.into(), value);
+            card
+        }
+        let descriptor = serde_json::json!({"max_questions":8,"max_candidates":64,
+            "question_types":["Predicate","Choice"],"measured_cache_reads":false,
+            "prompt_format_version":1});
+        for input in [ModelInput::Tokens, ModelInput::Text, ModelInput::Tensor] {
+            let mut independent = card(descriptor.clone());
+            independent.model_input = input;
+            assert!(matches!(
+                independent.decision_profile(),
+                Some((DecisionExecution::WorkerCanonicalV1, _))
+            ));
+        }
+        let object = card(descriptor.clone());
+        let string = card(serde_json::json!(
+            serde_json::to_string(&descriptor).unwrap()
+        ));
+        let (execution, caps) = object.decision_profile().unwrap();
+        assert_eq!(execution, DecisionExecution::WorkerCanonicalV1);
+        assert_eq!(caps.max_candidates, 64);
+        assert!(caps.supports_choice && caps.supports_predicate && !caps.supports_score);
+        assert!(!caps.measured_cache_reads);
+        assert_eq!(object.mdcsum(), string.mdcsum());
+        let mut reordered = descriptor.clone();
+        reordered["question_types"] = serde_json::json!(["Choice", "Predicate"]);
+        assert_eq!(object.mdcsum(), card(reordered).mdcsum());
+        let mut smaller = descriptor.clone();
+        smaller["max_candidates"] = serde_json::json!(2);
+        assert_ne!(object.mdcsum(), card(smaller).mdcsum());
+        for invalid in [
+            serde_json::Value::Bool(true),
+            serde_json::json!({}),
+            {
+                let mut value = descriptor.clone();
+                value["max_questions"] = serde_json::json!(0);
+                value
+            },
+            {
+                let mut value = descriptor.clone();
+                value["unknown_field"] = serde_json::json!(true);
+                value
+            },
+        ] {
+            assert!(card(invalid).decision_profile().is_none());
+        }
+        let mut ambiguous = card(descriptor);
+        ambiguous
+            .runtime_config
+            .runtime_data
+            .insert("sglang_systemone_serial_v1".into(), true.into());
+        assert!(ambiguous.decision_profile().is_none());
     }
 }
