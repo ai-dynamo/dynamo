@@ -30,10 +30,10 @@ Each command below runs in the foreground; use a separate terminal for each. A w
 
 ## Start the Frontend
 
-KVCR fetches are planned by the KV router, so the frontend must run with `--router-mode kv`:
+KVCR fetches are planned by the KV router, so the frontend runs with `--router-mode kv` and the `kvcr` worker-selection policy, which turns on the KV fetch hints that tell a worker which peer holds a prefix. The default policy sends none:
 
 ```bash
-python3 -m dynamo.frontend --router-mode kv --http-port 8000
+DYN_ROUTER_WORKER_SELECTION_POLICY=kvcr python3 -m dynamo.frontend --router-mode kv --http-port 8000
 ```
 
 ## Start a Worker
@@ -92,6 +92,8 @@ Keep the vLLM CPU cache small and give the rest of the budget to KVCR. vLLM's ca
 The Guard service (`kvcr.service.server`) owns the pool. After a worker crash, the restarted worker reattaches to its blocks, and other workers can fetch them in the meantime. The [KV state agent](kvcr.md#the-kv-state-agent) (`dynamo.kv_state_agent`) keeps the router pointing at a crashed worker's blocks.
 
 Run one Guard service per worker process: several worker processes cannot share one Guard service yet. Each data-parallel rank uses the Guard with its rank's index, so `--guard-count` must be at least the worker's data-parallel size.
+
+Stop the worker from [Start a Worker](#start-a-worker) first: the Guard worker below uses the same GPU and ports.
 
 1. Start the Guard service:
 

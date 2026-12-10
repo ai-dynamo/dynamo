@@ -19,7 +19,7 @@ This example uses etcd discovery.
 - The Dynamo operator with the Grove workload provider, and `kubectl` set to the target cluster context.
 - etcd. If the operator has no etcd configured, run one in the namespace and set `ETCD_ENDPOINTS` (for example `http://etcd:2379`) in the `env` of every container in the manifest; otherwise pods log `etcd not reachable`.
 - An `hf-token-secret` in the target namespace.
-- A runtime image with matching Dynamo, vLLM, KVCR v0.2.0, and NIXL builds (see [Configure KVCR for vLLM](configure-kvcr-vllm.md#before-you-begin)). If its tag is not a Dynamo release version, set `runtimeVersionOverride` on every component.
+- A runtime image with matching Dynamo, vLLM, KVCR v0.2.0, and NIXL builds (see [Configure KVCR for vLLM](configure-kvcr-vllm.md#before-you-begin)). Its tag must contain a Dynamo release version, pinned by digest, for example `vllm-runtime:1.7.1@sha256:<digest>`; the manifest does not set `runtimeVersionOverride`.
 
 ## Deploy
 
@@ -27,7 +27,7 @@ This example uses etcd discovery.
 
    ```bash
    export NAMESPACE=<namespace>
-   export DYNAMO_VLLM_IMAGE=<image>@sha256:<digest>
+   export DYNAMO_VLLM_IMAGE=<image>:<dynamo-version>@sha256:<digest>
    export DYNAMO_UCX_NET_DEVICES=<hca>:1
    export DYNAMO_RDMA_RESOURCE=rdma/shared_ib
 

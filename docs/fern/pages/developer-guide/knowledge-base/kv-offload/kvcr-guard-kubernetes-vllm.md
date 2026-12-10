@@ -23,7 +23,7 @@ This example uses Kubernetes discovery; it does not need etcd.
 - Two GPU nodes, each with one free GPU and two shares of an RDMA resource (`rdma/shared_ib` by default; one for each container).
 - The Dynamo operator with the Grove workload provider, and `kubectl` set to the target cluster context.
 - An `hf-token-secret` in the target namespace.
-- A runtime image with matching Dynamo, vLLM, KVCR v0.2.0, and NIXL builds (see [Configure KVCR for vLLM](configure-kvcr-vllm.md#before-you-begin)). If its tag is not a Dynamo release version, set `runtimeVersionOverride` on every component.
+- A runtime image with matching Dynamo, vLLM, KVCR v0.2.0, and NIXL builds (see [Configure KVCR for vLLM](configure-kvcr-vllm.md#before-you-begin)). Its tag must contain a Dynamo release version, pinned by digest, for example `vllm-runtime:1.7.1@sha256:<digest>`; `deploy.sh` does not set `runtimeVersionOverride`.
 
 ## Deploy
 
@@ -31,7 +31,7 @@ This example uses Kubernetes discovery; it does not need etcd.
 
    ```bash
    export NAMESPACE=<namespace>
-   export DYNAMO_VLLM_IMAGE=<image>@sha256:<digest>
+   export DYNAMO_VLLM_IMAGE=<image>:<dynamo-version>@sha256:<digest>
    export DYNAMO_KVCR_COMPATIBILITY_DIGEST=qwen3-0.6b-v1
    export DYNAMO_UCX_NET_DEVICES=<hca>:1
    export DYNAMO_RDMA_RESOURCE=rdma/shared_ib
@@ -81,7 +81,7 @@ Pin each request to a worker as in [Verify a Transfer](kvcr-testing-monitoring-v
 ## Limits
 
 - Each worker Pod has its own Guard service; several workers cannot share one Guard service yet.
-- If `kvcr-services` restarts, recovery no longer works for that Pod. Replace the whole Pod.
+- If `kvcr-services` restarts, recovery no longer works for that Pod. Replace the whole Pod. On worker 0, the sidecar also runs the KV state agent, so after its sidecar restarts, recreate the worker group or the DGD to restore routing to recovered blocks.
 - Each crash leaves the dead engine's CPU-offload file (`cpu_bytes_to_use`, 2 GiB in the example) in `main`'s `/dev/shm` until vLLM [#53073](https://github.com/vllm-project/vllm/pull/53073) is in your vLLM build. Size `/dev/shm` for it, or remove `/dev/shm/vllm_offload_*` before starting vLLM.
 
 ## Related Topics

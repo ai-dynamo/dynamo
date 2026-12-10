@@ -21,8 +21,10 @@ Run each command in its own terminal.
 ## Start the Frontend
 
 ```bash
-python3 -m dynamo.frontend --router-mode kv --http-port 8000
+DYN_ROUTER_WORKER_SELECTION_POLICY=kvcr python3 -m dynamo.frontend --router-mode kv --http-port 8000
 ```
+
+The `kvcr` worker-selection policy turns on the KV fetch hints that tell a worker which peer holds a prefix; the default policy sends none.
 
 ## Start Two Workers
 
@@ -83,6 +85,8 @@ The first request after a fresh start can take a minute while SGLang builds a ke
 
 With Guard, a KVCR service process (`kvcr.service.server`) owns the KVCR pools. If a worker's engine crashes, the restarted worker reattaches to its pool, and the KV state agent keeps the router sending the other worker to that pool while the crashed worker is down. See [The KV State Agent](kvcr.md#the-kv-state-agent).
 
+Stop both workers from [Start Two Workers](#start-two-workers) first: the Guard workers below use the same GPUs and ports.
+
 1. Start one Guard service with one Guard per rank (here, one per worker):
 
    ```bash
@@ -111,7 +115,7 @@ With Guard, a KVCR service process (`kvcr.service.server`) owns the KVCR pools. 
 
    For worker 1, use `CUDA_VISIBLE_DEVICES=1`, `DYN_SYSTEM_PORT=9201`, events port `23001`, `"control_port": 26801`, `"nixl_port": 20501`, and `"guard_index": 1`.
 
-4. To check recovery, send `request.json` to worker 0, wait 15 seconds, and stop worker 0's engine (`nvidia-smi` shows its PID; `kill -9 <pid>`). The Guard service logs `guard_promoted ... recovered_blocks=<n>`. Send `request.json` to worker 1: `cached_tokens` is positive, even after the router has removed worker 0. Restart worker 0 with the same command; it reattaches and serves the prompt from its pool.
+4. To check recovery, create `guard.json` with a new prompt that neither worker has seen, send it to worker 0, wait 15 seconds, and stop worker 0's engine (`nvidia-smi` shows its PID; `kill -9 <pid>`). The Guard service logs `guard_promoted ... recovered_blocks=<n>`. Send `guard.json` to worker 1: `cached_tokens` is positive, even after the router has removed worker 0, so worker 1 loaded the prefix from worker 0's Guard pool. Restart worker 0 with the same command; it reattaches and serves the prompt from its pool.
 
 ## Settings
 

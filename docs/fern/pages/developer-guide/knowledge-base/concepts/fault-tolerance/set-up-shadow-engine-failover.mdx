@@ -17,7 +17,7 @@ Failover does not keep in-flight requests or the KV cache. Requests that were ru
   kubectl get deviceclasses
   ```
 
-- The Dynamo platform installed. See [Install Dynamo](../../../../kubernetes/installation/install-dynamo.md).
+- The Dynamo platform installed. See [Install Dynamo](../../../../kubernetes/installation/install-dynamo.md). The `InterPod` layout used below also needs Grove: install the platform with `global.grove.install=true`, or with `global.grove.enabled=true` if Grove is already installed. Without it, the operator rejects the DGD.
 - An in-process vLLM worker. A component in [sidecar](../system-architecture/sidecar-backends.mdx) mode cannot enable GMS or failover.
 
 ## Choose a Layout
@@ -118,6 +118,8 @@ Send a few streaming requests, then delete the active engine's pod without a gra
 ```bash
 kubectl delete pod -n ${NAMESPACE} <active-engine-pod> --grace-period=0 --force
 ```
+
+This applies to the `InterPod` layout deployed above. With `IntraPod`, both engines and the GMS server share one pod, so deleting it removes the standby too; stop only the active engine container's process instead.
 
 </Step>
 <Step title="Watch the standby take over">

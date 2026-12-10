@@ -28,10 +28,10 @@ Each routing decision uses both, then updates the load count. The loop closes wh
 
 ## Planning Loop
 
-The Planner decides how many workers each pool needs, on an interval of seconds to minutes. It has two modes, which you can run separately or together:
+The Planner decides how many workers each pool needs, on an interval of seconds to minutes. It has two loops, which you can run separately or together:
 
-- **Throughput-based scaling** (on by default, every 180 seconds). The Planner predicts the coming request rate and sequence lengths from the frontend's Prometheus metrics, and uses a performance model of the engine to compute how many prefill and decode workers meet your TTFT and ITL targets. The performance model can come from profiling, AISim (formerly AIConfigurator) estimates, or live measurements.
-- **Load-based scaling** (off by default, every 5 seconds when enabled). The Planner reads forward pass metrics that workers publish on the event plane and scales on queue depth and KV cache use, or on TTFT and ITL with online regression.
+- **Load-based scaling** (every 5 seconds). The Planner reads forward pass metrics that workers publish on the event plane and scales on queue depth and KV cache use, or on TTFT and ITL with online regression. This is the only loop with the default `optimization_target: throughput`, and with `latency` and `load`.
+- **Throughput-based scaling** (every 180 seconds, with `optimization_target: sla` only). The Planner predicts the coming request rate and sequence lengths from the frontend's Prometheus metrics, and uses a performance model of the engine to compute how many prefill and decode workers meet your TTFT and ITL targets. The performance model can come from profiling, AISim (formerly AIConfigurator) estimates, or live measurements. With `sla`, it is on by default and load-based scaling is off unless you enable it.
 
 With both enabled, throughput-based scaling sets the minimum number of workers and load-based scaling adjusts above it. See [Planner Design](../../modular-components/planner/planner-design.md).
 

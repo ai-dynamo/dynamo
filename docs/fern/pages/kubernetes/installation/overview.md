@@ -9,12 +9,12 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 <DeploymentPathSwitch />
 
-This section installs the Dynamo Platform on a Kubernetes cluster that already has GPU nodes, plus the optional add-ons some features need. Start with Install Dynamo; add the others when a feature you deploy calls for them.
+This section installs the Dynamo Platform on a Kubernetes cluster that already has GPU nodes, plus the optional add-ons some features need. Choose one install path before you start: Install Dynamo, or Install with AICR on a cluster that does not yet have the components its bundle manages. Add the other pages when a feature you deploy calls for them.
 
 | Page | Use it to |
 | --- | --- |
 | [Install Dynamo](install-dynamo.md) | Install accelerator support and the Dynamo Platform with Helm. Start here. |
-| [Install with AICR](install-with-aicr.md) | Install the Dynamo Platform with NVIDIA AI Cluster Runtime instead of Helm. |
+| [Install with AICR](install-with-aicr.md) | Install the Dynamo Platform and its dependencies as one NVIDIA AI Cluster Runtime bundle, instead of Install Dynamo. |
 | [Multinode Orchestration](multinode-orchestration.md) | Install Grove or LeaderWorkerSet so one worker can span several nodes. |
 | [Gateway API Inference Extension](gateway-api-routing.mdx) | Install Gateway API and the Inference Extension to route through Dynamo's endpoint picker. |
 | [Operator TLS](tls.md) | Configure TLS once at the platform level and inject it into every deployment. |

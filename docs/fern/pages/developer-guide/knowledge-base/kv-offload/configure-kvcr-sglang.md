@@ -18,8 +18,10 @@ KVCR runs inside SGLang as a HiCache storage backend. SGLang stages KV in HiCach
 ## Start the Frontend
 
 ```bash
-python3 -m dynamo.frontend --http-port 8000 --namespace kvcr --router-mode kv
+DYN_ROUTER_WORKER_SELECTION_POLICY=kvcr python3 -m dynamo.frontend --http-port 8000 --namespace kvcr --router-mode kv
 ```
+
+The `kvcr` worker-selection policy turns on the KV fetch hints that tell a worker which peer holds a prefix; the default policy sends none.
 
 ## Start Two Workers
 

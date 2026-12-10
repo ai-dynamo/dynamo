@@ -65,7 +65,7 @@ This example uses Kubernetes discovery; it does not need etcd.
 
 Pin each request to a worker as in [Check It Works](kvcr-kubernetes-sglang.md#check-it-works).
 
-1. Send `request.json` to worker A and wait 15 seconds.
+1. Create `guard.json` with a new prompt that neither worker has seen (`request.json` is already cached on worker B), send it to worker A, and wait 15 seconds.
 
 2. Find worker A's engine process and stop it:
 
@@ -76,9 +76,9 @@ Pin each request to a worker as in [Check It Works](kvcr-kubernetes-sglang.md#ch
 
    `kvcr-services` logs `guard_promoted ... recovered_blocks=<n>`.
 
-3. Wait 75 seconds, so that the router has removed worker A, then send `request.json` to worker B. `cached_tokens` is positive: B fetched the blocks from worker A's Guard.
+3. Wait 75 seconds, so that the router has removed worker A, then send `guard.json` to worker B. `cached_tokens` is positive: B fetched the blocks from worker A's Guard.
 
-4. After worker A is Ready again, send `request.json` to it. `cached_tokens` is positive, served from its own pool.
+4. After worker A is Ready again, send `guard.json` to it. `cached_tokens` is positive, served from its own pool.
 
 ## Limits
 

@@ -1644,6 +1644,12 @@ navigation:
 
   - tab: reference
     layout:
+      # Compatibility lives in Getting Started on both deployment paths. This
+      # hidden entry keeps it in the shared Reference nav that the publish
+      # workflow copies into released versions, so their sidebars keep it.
+      - page: Compatibility
+        path: pages/reference/general/compatibility.mdx
+        hidden: true
       - section: Releases
         icon: tag
         skip-slug: true
