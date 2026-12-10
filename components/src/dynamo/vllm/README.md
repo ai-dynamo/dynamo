@@ -62,3 +62,19 @@ their state there.
 Only published checkpoint events create presence: reaching an attention boundary
 does not imply an SSM checkpoint was retained, including during decode under
 sparse checkpoint-retention policies.
+
+Predict-on-route is the one place where the router assumes a checkpoint before
+its event arrives. With `--router-predicted-ttl-secs` set, a routing decision
+predicts that the chosen hybrid worker will keep a checkpoint at the last full
+block of the prompt it was routed, for that TTL. A continuation of that prompt
+is then credited up to that block. So is a repeat of it, unless the prompt ends
+exactly at a block boundary: vLLM's prefix lookup leaves out the final prompt
+token, so that repeat can reuse one block less, and it gets no predicted
+credit. A request that shares only a shorter prefix gets none either, and
+neither does a query answered by a remote indexer.
+
+The router cuts a hybrid worker's attention match at its deepest checkpoint on
+the matched path, in the tier that restores it. Transfer hints also require a
+checkpoint belonging to their exact source and restoring tier. The lookup is
+described in the indexer's
+[README](../../../../lib/router/kv-indexer/src/README.md#hybrid-workers-recurrent-checkpoints).

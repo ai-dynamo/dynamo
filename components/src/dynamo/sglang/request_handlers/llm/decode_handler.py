@@ -45,6 +45,10 @@ from dynamo.sglang.engine_generate import (
 )
 from dynamo.sglang.kv_hints import kv_hint_kwargs
 from dynamo.sglang.publisher import DynamoSglangPublisher
+from dynamo.sglang.request_handlers.completion_usage import (
+    TerminalReasoningUsage,
+    sglang_completion_usage,
+)
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     AUDIO_URL_KEY,
@@ -226,23 +230,6 @@ def _kv_cache_hit_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _sglang_completion_usage(meta_info: Mapping[str, Any]) -> Dict[str, Any] | None:
-    """Build Dynamo's completion_usage from SGLang metadata."""
-    prompt_tokens = meta_info.get("prompt_tokens")
-    completion_tokens = meta_info.get("completion_tokens")
-    if prompt_tokens is None or completion_tokens is None:
-        return None
-    usage: Dict[str, Any] = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-    }
-    cached_tokens = meta_info.get("cached_tokens")
-    if cached_tokens is not None:
-        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
-    return usage
-
-
 def _native_terminal_fields(
     finish_reason: Mapping[str, Any],
     meta_info: Mapping[str, Any],
@@ -262,7 +249,7 @@ def _native_terminal_fields(
         }
     else:
         fields = {"finish_reason": "stop"}
-    completion_usage = _sglang_completion_usage(meta_info)
+    completion_usage = sglang_completion_usage(meta_info)
     if completion_usage is not None:
         fields["completion_usage"] = completion_usage
     return fields
@@ -948,7 +935,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                 # Decode re-extracts the media so its token layout matches prefill's
                 # and the transferred KV lines up.
-                decode_mm_kwargs = build_disagg_mm_kwargs(request)
+                decode_mm_kwargs = build_disagg_mm_kwargs(
+                    request, routing_labels=self._mm_routing_labels_supported
+                )
 
                 nvtx_stages.engine_start(sglang_request_id)
                 decode = await self.engine.async_generate(
@@ -994,6 +983,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             sampling_params
                         ),
                         nvtx_stages=nvtx_stages,
+                        num_choices=sampling_params.get("n") or 1,
                     ):
                         yield out
                 else:
@@ -1055,11 +1045,17 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 routing = request.get("routing") or {}
                 dp_rank = routing.get("dp_rank")
 
+                # Use request labels when supported. Older processors can use caller hashes.
                 mm_hashes_kwargs: Dict[str, Any] = {}
-                if self._mm_hashes_supported:
+                if self._mm_routing_labels_supported or self._mm_hashes_supported:
                     forwarded = extract_mm_hashes(request)
                     if forwarded is not None:
-                        mm_hashes_kwargs["mm_hashes"] = forwarded
+                        key = (
+                            "mm_routing_labels"
+                            if self._mm_routing_labels_supported
+                            else "mm_hashes"
+                        )
+                        mm_hashes_kwargs[key] = forwarded
 
                 nvtx_stages.engine_start(sglang_request_id)
                 agg = await self.engine.async_generate(
@@ -1100,6 +1096,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             sampling_params
                         ),
                         nvtx_stages=nvtx_stages,
+                        num_choices=sampling_params.get("n") or 1,
                     ):
                         yield out
                 else:
@@ -1217,6 +1214,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         prompt_logprobs_count: int | None = None,
         completion_logprobs_count: int | None = None,
         nvtx_stages: Any = _nvtx.NO_STAGES,
+        num_choices: int = 1,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process token-based stream output.
 
@@ -1235,6 +1233,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         request_ids: set[str] = set()
         first_output_seen = False
         usage_metadata_by_index: dict[int, tuple[int, int | None]] = {}
+        reasoning_usage = TerminalReasoningUsage(num_choices)
         async with self._cancellation_monitor(
             request_id_future,
             context,
@@ -1327,9 +1326,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     finish_reason
                     or usage_metadata_by_index.get(output_idx) != usage_metadata
                 )
-                if changed and (usage := _sglang_completion_usage(meta_info)):
-                    out["completion_usage"] = usage
-                    usage_metadata_by_index[output_idx] = usage_metadata
+                if changed:
+                    totals = (
+                        reasoning_usage.record(output_idx, meta_info)
+                        if out.get("finish_reason") in ("stop", "length")
+                        else None
+                    )
+                    if usage := sglang_completion_usage(meta_info, totals):
+                        out["completion_usage"] = usage
+                        usage_metadata_by_index[output_idx] = usage_metadata
 
                 if finish_reason:
                     prompt_payload = (

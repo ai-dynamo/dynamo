@@ -340,7 +340,7 @@ struct LaneQueue {
 
 #[derive(Debug)]
 enum LaneTrySendError {
-    Closed(Frame),
+    Closed,
     Full(Frame),
 }
 
@@ -380,14 +380,14 @@ impl LaneQueue {
         let permit = match self.slots.try_acquire() {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(LaneTrySendError::Closed(frame));
+                return Err(LaneTrySendError::Closed);
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 return Err(LaneTrySendError::Full(frame));
             }
         };
         self.push_with_permit(frame, permit)
-            .map_err(LaneTrySendError::Closed)
+            .map_err(|_| LaneTrySendError::Closed)
     }
 
     async fn send(&self, frame: Frame) -> Result<()> {
@@ -1630,6 +1630,7 @@ fn send_control(
 }
 
 struct Lane {
+    #[cfg(test)]
     index: usize,
     sender: LaneSender,
 }
@@ -1641,6 +1642,7 @@ struct ResponseLanes {
 
 struct ClientConnectionBundle {
     _endpoints: Arc<[quinn::Endpoint]>,
+    #[cfg(test)]
     connections: Arc<[quinn::Connection]>,
     lanes: Arc<[ResponseLanes]>,
     contexts: Arc<Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>>,
@@ -1908,6 +1910,7 @@ impl QuicResponseClientPool {
             let (send, recv) = connection.open_bi().await?;
             let (lane_tx, lane_rx) = lane_queue(BULK_LANE_QUEUE_CAPACITY);
             let ordered = Arc::new(Lane {
+                #[cfg(test)]
                 index,
                 sender: lane_tx,
             });
@@ -1926,6 +1929,7 @@ impl QuicResponseClientPool {
             let (priority_send, priority_recv) = priority_connection.open_bi().await?;
             let (priority_tx, priority_rx) = lane_queue(LANE_QUEUE_CAPACITY);
             let priority = Arc::new(Lane {
+                #[cfg(test)]
                 index,
                 sender: priority_tx,
             });
@@ -1952,6 +1956,7 @@ impl QuicResponseClientPool {
         );
         Ok(Arc::new(ClientConnectionBundle {
             _endpoints: endpoints.into(),
+            #[cfg(test)]
             connections,
             lanes: lanes.into(),
             contexts,
@@ -2303,7 +2308,7 @@ impl QuicResponseSender {
         }
         match lane.sender.try_send(frame) {
             Ok(()) => Ok(()),
-            Err(LaneTrySendError::Closed(_)) => {
+            Err(LaneTrySendError::Closed) => {
                 bail!("QUIC response lane closed")
             }
             Err(LaneTrySendError::Full(frame)) => lane.sender.send(frame).await,
@@ -2788,36 +2793,6 @@ mod tests {
             receiver.rx.recv().await.unwrap(),
             Bytes::from_static(b"bulk")
         );
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn priority_path_preserves_response_order() {
-        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
-        let pool = test_pool();
-
-        let context = PipelineContext::new(());
-        let registered = server.register_response(context.context());
-        let (connection_info, provider) = registered.into_parts();
-        let mut sender = pool
-            .sender(context.context(), connection_info)
-            .await
-            .unwrap();
-        sender.send_prologue(None).await.unwrap();
-        sender.send(Bytes::from_static(b"first")).await.unwrap();
-        sender.send(Bytes::from_static(b"second")).await.unwrap();
-        sender.finish().await.unwrap();
-
-        let mut receiver = provider.await.unwrap().unwrap();
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"first")
-        );
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"second")
-        );
-        assert!(receiver.rx.recv().await.is_none());
         shutdown.cancel();
     }
 

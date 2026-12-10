@@ -233,7 +233,6 @@ impl PolicyInputs {
                 }
                 let policy = match mode {
                     RouterMode::Direct => RoutingPolicy::Direct,
-                    RouterMode::DeviceAwareWeighted => RoutingPolicy::DeviceAwareWeighted,
                     mode => RoutingPolicy::Hosted(hosted_picker(mode)?),
                 };
                 Ok(Self::Builtin {
@@ -252,6 +251,7 @@ fn routing_mode_policy_type(mode: RouterMode) -> Option<&'static str> {
         RouterMode::RoundRobin => Some(router_modes::ROUND_ROBIN),
         RouterMode::Random => Some(router_modes::RANDOM),
         RouterMode::LeastLoaded => Some(router_modes::LEAST_LOADED),
+        RouterMode::DeviceAwareWeighted => Some(router_modes::DEVICE_AWARE_WEIGHTED),
         _ => None,
     }
 }
@@ -309,11 +309,15 @@ pub fn check_hint_policies_route_on_kv_path(
         return Ok(());
     };
     let role = role.as_str();
-    let fix = match routing_mode_policy_type(router_mode) {
-        Some(policy_type) => format!(
+    let fix = match (router_mode, routing_mode_policy_type(router_mode)) {
+        // Its policy reads worker devices, which the KV path does not supply.
+        (RouterMode::DeviceAwareWeighted, _) => format!(
+            "device-aware-weighted cannot run on the KV path, which supplies no worker devices, so remove worker_selection.{role}.hints"
+        ),
+        (_, Some(policy_type)) => format!(
             "run --router-mode kv and name {policy_type:?} under worker_selection.{role} in the router policy file, or remove worker_selection.{role}.hints"
         ),
-        None => format!("run --router-mode kv, or remove worker_selection.{role}.hints"),
+        (_, None) => format!("run --router-mode kv, or remove worker_selection.{role}.hints"),
     };
     anyhow::bail!(
         "the hints in worker_selection.{role} run only on the KV path, but --router-mode {mode} routes {role} workers without it; {fix}",

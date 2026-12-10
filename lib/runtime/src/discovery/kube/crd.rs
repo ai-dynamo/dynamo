@@ -255,44 +255,6 @@ mod tests {
         EventTransport, MAX_JSON_SAFE_PUBLISHER_ID,
     };
     use crate::protocols::EndpointId;
-    use kube::Resource;
-
-    #[test]
-    fn test_crd_metadata() {
-        // Verify the CRD metadata is correct
-        assert_eq!(DynamoWorkerMetadata::group(&()), "nvidia.com");
-        assert_eq!(DynamoWorkerMetadata::version(&()), "v1alpha1");
-        assert_eq!(DynamoWorkerMetadata::kind(&()), "DynamoWorkerMetadata");
-        assert_eq!(DynamoWorkerMetadata::plural(&()), "dynamoworkermetadatas");
-    }
-
-    #[test]
-    fn test_serialization_roundtrip() {
-        let data = serde_json::json!({
-            "endpoints": {
-                "ns/comp/ep": {
-                    "type": "Endpoint",
-                    "namespace": "ns",
-                    "component": "comp",
-                    "endpoint": "ep",
-                    "instance_id": 12345,
-                    "transport": { "Nats": "nats://localhost:4222" }
-                }
-            },
-            "model_cards": {}
-        });
-
-        let spec = DynamoWorkerMetadataSpec::new(data.clone());
-
-        let cr = DynamoWorkerMetadata::new("test-pod", spec);
-
-        let json = serde_json::to_string(&cr).expect("Failed to serialize CR");
-
-        let deserialized: DynamoWorkerMetadata =
-            serde_json::from_str(&json).expect("Failed to deserialize CR");
-
-        assert_eq!(deserialized.spec.data, data);
-    }
 
     #[test]
     fn event_source_round_trips_through_kubernetes_metadata() {

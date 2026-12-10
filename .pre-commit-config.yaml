@@ -300,7 +300,7 @@ repos:
       additional_dependencies:
         - datamodel-code-generator==0.83.0
     - id: distroless-base-tags
-      name: Check the planner and operator distroless bases meet their floor
+      name: Check planner, operator, and global-discovery-mcs distroless floors
       entry: python3 tests/dependencies/test_distroless_base_tags.py
       language: python
       additional_dependencies: [pytest, pyyaml]
