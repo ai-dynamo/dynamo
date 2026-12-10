@@ -50,88 +50,70 @@ runs:
         WATCHDOG_PID_FILE="${{ github.workspace }}/.vcluster-port-forward-watchdog.pid"
         KUBECONFIG_PATH="${{ github.workspace }}/.kubeconfig-vcluster"
         KUBECONFIG_TMP="${KUBECONFIG_PATH}.tmp"
-        PF_PID=""
 
-        cleanup_port_forward() {
-          if [ "$?" -ne 0 ] && [ -n "${PF_PID}" ]; then
-            kill "${PF_PID}" 2>/dev/null || true
-            wait "${PF_PID}" 2>/dev/null || true
-            rm -f "${PF_PID_FILE}"
-          fi
-        }
-        trap cleanup_port_forward EXIT
-
-        start_port_forward() {
-          printf '\n[%s] Starting vCluster API port-forward\n' "$(date -u +%FT%TZ)" >> "${PF_LOG}"
-          kubectl port-forward -n "${NAMESPACE}" "svc/${VCLUSTER_NAME}" 8443:443 >> "${PF_LOG}" 2>&1 &
-          PF_PID=$!
-          echo "${PF_PID}" > "${PF_PID_FILE}"
-          echo "Started vCluster API port-forward pid ${PF_PID}; log: ${PF_LOG}"
+        api_reachable() {
+          curl -fsk --connect-timeout 1 --max-time 2 https://127.0.0.1:8443/healthz >/dev/null
         }
 
-        wait_for_port_forward() {
-          local deadline=$((SECONDS + 60))
-          local remaining
-          while [ "${SECONDS}" -lt "${deadline}" ]; do
-            if ! kill -0 "${PF_PID}" 2>/dev/null; then
-              echo "::warning::Initial vCluster port-forward exited; restarting within the readiness deadline"
-              wait "${PF_PID}" 2>/dev/null || true
-              start_port_forward
-            fi
-            remaining=$((deadline - SECONDS))
-            if [ "${remaining}" -le 0 ]; then
-              break
-            fi
-            if curl -fsk --connect-timeout 1 --max-time "$((remaining < 2 ? remaining : 2))" \
-              https://127.0.0.1:8443/healthz >/dev/null; then
-              echo "vCluster API reachable"
-              return 0
-            fi
-            remaining=$((deadline - SECONDS))
-            if [ "${remaining}" -gt 0 ]; then
-              sleep "$((remaining < 2 ? remaining : 2))"
-            fi
-          done
-          echo "::error::vCluster API did not become reachable within 60s"
-          tail -n 100 "${PF_LOG}" || true
-          exit 1
+        watchdog_running() {
+          local pid
+          pid="$(head -c 32 "${WATCHDOG_PID_FILE}" 2>/dev/null)" || return 1
+          [[ "${pid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${pid}" 2>/dev/null
         }
 
-        # In the Self-bootstrap rerun path, setup-dynamo-operator already started a
-        # backgrounded `kubectl port-forward` to 127.0.0.1:8443 that survives across
-        # steps. Reuse it instead of racing for the same local port (which would
-        # fail with "address already in use" and break this step).
-        if curl -fsk --connect-timeout 1 --max-time 2 https://127.0.0.1:8443/healthz >/dev/null; then
-          echo "Existing port-forward on 127.0.0.1:8443 detected; reusing"
+        # The watchdog starts the port-forward and replaces it when it exits or
+        # hangs. A later call in the same job, such as the Self-bootstrap rerun
+        # path, uses the running watchdog instead of racing it for the port.
+        if watchdog_running; then
+          echo "Port-forward watchdog pid $(cat "${WATCHDOG_PID_FILE}") is running; using its port-forward"
         else
-          # kubectl wait exits immediately when the StatefulSet is between pods, so
-          # wait for a matching pod to exist before waiting for it to become Ready.
-          POD_SELECTOR="app=vcluster,release=${VCLUSTER_NAME}"
-          echo "Waiting for vCluster pod (${POD_SELECTOR}) to appear (timeout 300s)..."
-          VCLUSTER_PODS=""
-          for attempt in $(seq 1 60); do
-            VCLUSTER_PODS="$(kubectl get pod -l "${POD_SELECTOR}" -n "${NAMESPACE}" -o name 2>/dev/null || true)"
-            if [ -n "${VCLUSTER_PODS}" ]; then
-              break
+          if ! api_reachable; then
+            # kubectl wait exits immediately when the StatefulSet is between pods, so
+            # wait for a matching pod to exist before waiting for it to become Ready.
+            POD_SELECTOR="app=vcluster,release=${VCLUSTER_NAME}"
+            echo "Waiting for vCluster pod (${POD_SELECTOR}) to appear (timeout 300s)..."
+            VCLUSTER_PODS=""
+            for attempt in $(seq 1 60); do
+              VCLUSTER_PODS="$(kubectl get pod -l "${POD_SELECTOR}" -n "${NAMESPACE}" -o name 2>/dev/null || true)"
+              if [ -n "${VCLUSTER_PODS}" ]; then
+                break
+              fi
+              sleep 5
+            done
+            if [ -z "${VCLUSTER_PODS}" ]; then
+              echo "::error::No vCluster pod (${POD_SELECTOR}) appeared within 300s"
+              kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" -o wide || true
+              kubectl get pods -n "${NAMESPACE}" -o wide || true
+              exit 1
             fi
-            sleep 5
-          done
-          if [ -z "${VCLUSTER_PODS}" ]; then
-            echo "::error::No vCluster pod (${POD_SELECTOR}) appeared within 300s"
-            kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" -o wide || true
-            kubectl get pods -n "${NAMESPACE}" -o wide || true
+
+            echo "Waiting for vCluster pod (app=vcluster,release=${VCLUSTER_NAME}) to be Ready (timeout 300s)..."
+            kubectl wait --for=condition=ready pod \
+              -l "${POD_SELECTOR}" \
+              -n "${NAMESPACE}" \
+              --timeout=300s
+          fi
+
+          nohup bash "${ACTION_PATH}/../../scripts/vcluster_port_forward_watchdog.sh" \
+            "${PF_PID_FILE}" "${PF_LOG}" "${NAMESPACE}" "${VCLUSTER_NAME}" >> "${WATCHDOG_LOG}" 2>&1 &
+          echo "$!" > "${WATCHDOG_PID_FILE}"
+          echo "Started vCluster API port-forward watchdog pid $!; logs: ${WATCHDOG_LOG} and ${PF_LOG}"
+        fi
+
+        # 60 checks 2 s apart, at least 120 s: the watchdog gives a new
+        # port-forward 30 s to start, so this allows for a replaced first one.
+        POLL_STARTED=${SECONDS}
+        for (( poll = 1; ; poll++ )); do
+          if api_reachable; then
+            echo "vCluster API reachable"
+            break
+          fi
+          if (( poll >= 60 )); then
+            echo "::error::vCluster API did not answer ${poll} checks in $(( SECONDS - POLL_STARTED ))s"
             exit 1
           fi
-
-          echo "Waiting for vCluster pod (app=vcluster,release=${VCLUSTER_NAME}) to be Ready (timeout 300s)..."
-          kubectl wait --for=condition=ready pod \
-            -l "${POD_SELECTOR}" \
-            -n "${NAMESPACE}" \
-            --timeout=300s
-
-          start_port_forward
-          wait_for_port_forward
-        fi
+          sleep 2
+        done
 
         for attempt in $(seq 1 5); do
           if vcluster connect "${VCLUSTER_NAME}" \
@@ -139,8 +121,6 @@ runs:
             --server=https://127.0.0.1:8443 \
             --print > "${KUBECONFIG_TMP}"; then
             mv "${KUBECONFIG_TMP}" "${KUBECONFIG_PATH}"
-            # Keep the tunnel available for failure diagnostics.
-            trap - EXIT
             break
           fi
 
@@ -153,41 +133,7 @@ runs:
           sleep $((attempt * 2))
         done
 
-        if [ ! -f "${WATCHDOG_PID_FILE}" ] || ! kill -0 "$(cat "${WATCHDOG_PID_FILE}")" 2>/dev/null; then
-          nohup bash -c '
-            set +e
-            pf_pid_file="$1"
-            pf_log="$2"
-            namespace="$3"
-            vcluster_name="$4"
-
-            start_pf() {
-              printf "\n[%s] Watchdog restarting vCluster API port-forward\n" "$(date -u +%FT%TZ)" >> "${pf_log}"
-              kubectl port-forward -n "${namespace}" "svc/${vcluster_name}" 8443:443 >> "${pf_log}" 2>&1 &
-              echo "$!" > "${pf_pid_file}"
-            }
-
-            while true; do
-              if ! curl -sk --connect-timeout 1 --max-time 2 https://127.0.0.1:8443/healthz >/dev/null; then
-                if [ -f "${pf_pid_file}" ]; then
-                  pf_pid="$(cat "${pf_pid_file}")"
-                  if [ -n "${pf_pid}" ]; then
-                    kill "${pf_pid}" 2>/dev/null || true
-                  fi
-                fi
-                start_pf
-              fi
-              sleep 5
-            done
-          ' _ "${PF_PID_FILE}" "${WATCHDOG_LOG}" "${NAMESPACE}" "${VCLUSTER_NAME}" > "${WATCHDOG_LOG}" 2>&1 &
-          echo "$!" > "${WATCHDOG_PID_FILE}"
-          echo "Started vCluster API port-forward watchdog; log: ${WATCHDOG_LOG}"
-        fi
-
-        # The watchdog above restores the port-forward while this check runs.
-        bash "${ACTION_PATH}/../../scripts/wait_for_stable_vcluster_api.sh" "${KUBECONFIG_PATH}"
-
-        # /readyz can answer without credentials; listing namespaces cannot.
+        # /healthz can answer without credentials; listing namespaces cannot.
         echo "Verifying vCluster access with the new kubeconfig..."
         source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         retry_kubectl --kubeconfig="${KUBECONFIG_PATH}" get ns
@@ -199,12 +145,9 @@ runs:
         echo "kubeconfig_base64=${KUBECONFIG_B64}" >> $GITHUB_OUTPUT
         echo "::endgroup::"
 
-    - name: Show port-forward logs on failure
-      if: failure()
+    - name: Show port-forward state on failure or cancel
+      if: failure() || cancelled()
       shell: bash
-      run: |
-        for log_name in .vcluster-port-forward.log .vcluster-port-forward-watchdog.log; do
-          echo "::group::Last 100 lines of ${log_name}"
-          tail -n 100 "${GITHUB_WORKSPACE}/${log_name}" 2>&1 || true
-          echo "::endgroup::"
-        done
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "${ACTION_PATH}/../../scripts/show_vcluster_port_forward_state.sh" "${GITHUB_WORKSPACE}" || true

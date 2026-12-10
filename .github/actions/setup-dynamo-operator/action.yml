@@ -150,10 +150,12 @@ runs:
         # Client-side apply is a GET followed by a POST, so concurrent callers
         # both create and the loser fails. Server-side apply is one atomic
         # create-or-update request.
+        # This step writes the manifest, so skip the client-side schema check
+        # and its OpenAPI download; the API server still validates the object.
         NAMESPACE_MANIFEST="$(mktemp)"
         kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml > "${NAMESPACE_MANIFEST}"
         retry_kubectl apply --server-side --force-conflicts --field-manager=ci-setup \
-          -f "${NAMESPACE_MANIFEST}"
+          --validate=false -f "${NAMESPACE_MANIFEST}"
         LABELS=(
           ngc-api=enabled
           nvcr-imagepull=enabled
@@ -359,8 +361,13 @@ runs:
         RESET_EXISTING: ${{ inputs.reset_existing }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
+        # retry_helm ends within 925 s (helm's 10m plus 325 s) and the rollout
+        # wait within 600 s, so 27 minutes bound the step.
+        timeout --verbose --kill-after=10s 27m bash -euo pipefail /dev/fd/3 3<<'HPM_INSTALL'
+        # Defer shell termination while a foreground command handles TERM, so
+        # timeout can still kill the process group if that command does not exit.
+        trap 'exit 124' TERM
         echo "::group::Install vCluster HostPath Mapper"
-        set -euo pipefail
         source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
 
         HPM_VALUES="$(mktemp)"
@@ -373,7 +380,9 @@ runs:
 
         # helm reads release history before writing it, so concurrent callers
         # both choose install and the loser collides. The rollout wait below
-        # synchronizes on whichever caller won.
+        # synchronizes on whichever caller won. It reads the DaemonSet, not the
+        # release, so it also ends when this job's own failed attempt left the
+        # release pending (CI_HELM_OWN_PENDING_MESSAGE).
         # There is one vcluster-hpm release per host namespace, and the shared
         # dynamo-deploy-test namespace has other writers even for a
         # reset_existing caller.
@@ -403,6 +412,7 @@ runs:
           -n "${NAMESPACE}" \
           --timeout=600s
         echo "::endgroup::"
+        HPM_INSTALL
 
     - name: Connect to vCluster
       id: connect-vcluster
@@ -429,8 +439,10 @@ runs:
           create secret generic hf-token-secret \
           --from-literal=HF_TOKEN="${HF_TOKEN}" \
           -n default --dry-run=client -o yaml > "${SECRET_MANIFEST}"
+        # kubectl wrote the manifest; the API server still validates it.
         retry_kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
-          apply --server-side --force-conflicts --field-manager=ci-setup -f "${SECRET_MANIFEST}"
+          apply --server-side --force-conflicts --field-manager=ci-setup \
+          --validate=false -f "${SECRET_MANIFEST}"
         echo "::endgroup::"
 
     - name: Create shared model cache PV/PVC
@@ -477,8 +489,10 @@ runs:
             requests:
               storage: 1024Gi
         EOF
+        # This step wrote the manifest; the API server still validates it.
         retry_kubectl --kubeconfig=${{ github.workspace }}/.kubeconfig-vcluster \
-          apply --server-side --force-conflicts --field-manager=ci-setup -f "${CACHE_MANIFEST}"
+          apply --server-side --force-conflicts --field-manager=ci-setup \
+          --validate=false -f "${CACHE_MANIFEST}"
         echo "::endgroup::"
 
     - name: Login to Docker Hub for Helm
@@ -509,8 +523,10 @@ runs:
         CRD_MANIFEST="$(mktemp)"
         helm show crds oci://ghcr.io/ai-dynamo/snapshot/snapshot \
           --version "${SNAPSHOT_CHART_VERSION}" > "${CRD_MANIFEST}"
+        # The chart's own CRDs; the API server still validates them.
         retry_kubectl --kubeconfig="${VKUBECONFIG}" \
-          apply --server-side --force-conflicts --field-manager=ci-setup -f "${CRD_MANIFEST}"
+          apply --server-side --force-conflicts --field-manager=ci-setup \
+          --validate=false -f "${CRD_MANIFEST}"
         kubectl --kubeconfig="${VKUBECONFIG}" wait --for=condition=established \
           crd/podsnapshots.nvidia.com \
           crd/podsnapshotcontents.nvidia.com \
@@ -529,8 +545,13 @@ runs:
         RESET_EXISTING: ${{ inputs.reset_existing }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
+        # retry_helm ends within 625 s (helm's default 5m plus 325 s) and the
+        # wait for status=deployed within 600 s, so 25 minutes bound the step.
+        timeout --verbose --kill-after=10s 25m bash -euo pipefail /dev/fd/3 3<<'PLATFORM_INSTALL'
+        # Defer shell termination while a foreground command handles TERM, so
+        # timeout can still kill the process group if that command does not exit.
+        trap 'exit 124' TERM
         echo "::group::Install Dynamo platform via Helm (inside vCluster)"
-        set -euo pipefail
         source "${ACTION_PATH}/../../scripts/retry_kubectl.sh"
         set -x
         helm repo add bitnami https://charts.bitnami.com/bitnami
@@ -569,10 +590,13 @@ runs:
         # callers both choose install and the loser collides on the same release.
         # Only a reset_existing caller owns the release, so only it may clean a
         # pending revision.
+        # Skip helm's client-side schema check and its OpenAPI download through
+        # the tunnel; the API server still validates every object.
         HELM_LOG="$(mktemp)"
         if ! KUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster \
              retry_helm --reset-pending="${RESET_EXISTING}" dynamo-platform default -- \
              upgrade --install dynamo-platform . --namespace default \
+               --disable-openapi-validation \
                "${IMAGE_ARGS[@]}" \
                --set dynamo-operator.gpuDiscovery.enabled=false \
                "${CHECKPOINT_HELM_ARGS[@]}" \
@@ -587,7 +611,12 @@ runs:
                --set 'nats.reloader.merge.resources.limits.cpu=100m' \
                --set 'nats.reloader.merge.resources.limits.memory=64Mi' \
                --debug 2>&1 | tee "${HELM_LOG}"; then
-          if grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
+          # A pending revision that a failed attempt of this job may have left
+          # never finishes, so waiting for it below would only use up 600 s.
+          if grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HELM_LOG}"; then
+            echo "::error::dynamo-platform is pending after a failed attempt of this job; not waiting for it"
+            exit 1
+          elif grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
                "${HELM_LOG}"; then
             echo "dynamo-platform was installed concurrently; adopting it"
           else
@@ -608,6 +637,7 @@ runs:
           sleep 5
         done
         echo "::endgroup::"
+        PLATFORM_INSTALL
 
     - name: Wait for operator CRDs to be established
       shell: bash
@@ -862,6 +892,13 @@ runs:
         echo "Grove PodCliqueSet defaulting and validation webhooks are installed and healthy"
         echo "::endgroup::"
 
+    - name: Show vCluster port-forward state on failure or cancel
+      if: failure() || cancelled()
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "${ACTION_PATH}/../../scripts/show_vcluster_port_forward_state.sh" "${{ github.workspace }}" || true
+
     - name: Debug deployment failure
       if: failure()
       shell: bash
@@ -873,12 +910,6 @@ runs:
         VKUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster
 
         echo "### VCLUSTER OPERATOR DEPLOYMENT FAILED" | tee -a $GITHUB_STEP_SUMMARY
-
-        for log_name in .vcluster-port-forward.log .vcluster-port-forward-watchdog.log; do
-          echo "::group::Last 100 lines of ${log_name}"
-          tail -n 100 "${{ github.workspace }}/${log_name}" 2>&1 || true
-          echo "::endgroup::"
-        done
 
         echo "::group::Pod status (host namespace)"
         kubectl get pods -n ${NAMESPACE} -o wide 2>&1 || true

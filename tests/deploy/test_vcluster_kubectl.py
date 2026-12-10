@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise shell retries without a Kubernetes cluster or real retry delays."""
+"""Exercise the vCluster setup retries and the port-forward watchdog with fake
+kubectl, helm, curl, timeout, sleep and date: no cluster and no real waits."""
 
+import base64
+import fnmatch
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -22,11 +27,14 @@ pytestmark = [
 
 REPO = Path(__file__).resolve().parents[2]
 ACTIONS = REPO / ".github/actions"
-RETRY_SCRIPT = REPO / ".github/scripts/retry_kubectl.sh"
-GATE_SCRIPT = REPO / ".github/scripts/wait_for_stable_vcluster_api.sh"
+SCRIPTS = REPO / ".github/scripts"
+RETRY_SCRIPT = SCRIPTS / "retry_kubectl.sh"
+WATCHDOG_SCRIPT = SCRIPTS / "vcluster_port_forward_watchdog.sh"
+STATE_SCRIPT = SCRIPTS / "show_vcluster_port_forward_state.sh"
 MARKER = "::warning title=ci-retry::"
+OWN_PENDING = "retry_helm: the pending revision may come from this call"
 
-# stderr of the four setup failures seen in CI, as kubectl and helm printed it.
+# stderr of setup failures seen in CI, as kubectl and helm printed it.
 EOF_ON_APPLY = "Unable to connect to the server: unexpected EOF"
 HELM_EOF_THEN_REFUSED = (
     'Error: could not get server version from Kubernetes: Get "https://127.0.0.1:8443/version?timeout=32s": '
@@ -63,9 +71,35 @@ TRANSIENT_ERRORS = {
     "url-eof": 'error: unable to recognize "/tmp/manifest": Get "https://127.0.0.1:8443/api?timeout=32s": EOF',
     "url-deadline": 'Error: Kubernetes cluster unreachable: Get "https://127.0.0.1:8443/version": '
     "context deadline exceeded",
+    "url-tls-timeout": 'Error: Kubernetes cluster unreachable: Get "https://127.0.0.1:8443/version": '
+    "net/http: TLS handshake timeout",
     "unavailable": "Error from server (ServiceUnavailable): the server is currently unable to handle the request",
     "etcd-timeout": "Error from server: etcdserver: request timed out",
+    # From CI logs; the round-1 pattern did not retry these.
+    "previous-attempt-eof": 'error: Get "https://127.0.0.1:8443/apis/storage.k8s.io/v1/storageclasses/azurefile-csi": '
+    "dial tcp 127.0.0.1:8443: connect: connection refused - error from a previous attempt: EOF",
+    "teleport-timeout": 'Error from server (Timeout): Teleport proxy failed to connect to "kube" agent '
+    '"remote.kube.proxy.teleport.cluster.local" over direct dial:',
+    "record-release-eof": "failed to record the release: update: failed to update: unexpected error when "
+    "reading response body. Please retry. Original error: unexpected EOF",
+    "reading-body-eof": "error: unexpected error when reading response body. Please retry. "
+    "Original error: unexpected EOF",
+    "create-reading-body-eof": "Error: create: failed to create: unexpected error when reading response body. "
+    "Please retry. Original error: unexpected EOF",
+    "openapi-server-timeout": 'error: error validating "STDIN": error validating data: failed to download '
+    "openapi: the server was unable to return a response in the time allotted, but may still be "
+    "processing the request",
+    "helm-hook-refused": "Error: failed pre-install: warning: Hook pre-install "
+    "dynamo-platform/templates/upgrade-preflight/upgrade-path.yaml failed: 1 error occurred:\n"
+    '\t* Post "https://127.0.0.1:8443/api/v1/namespaces/default/serviceaccounts?fieldManager=helm": '
+    "dial tcp 127.0.0.1:8443: connect: connection refused",
 }
+
+WEBHOOK_BUSY = (
+    'Internal error occurred: failed calling webhook "validate.nvidia.com": failed to call webhook: Post '
+    '"https://dynamo-webhook.default.svc:443/validate?timeout=10s": the server is currently unable to '
+    "handle the request"
+)
 
 PERMANENT_ERRORS = {
     "forbidden": "Error from server (Forbidden): namespaces is forbidden",
@@ -87,6 +121,28 @@ PERMANENT_ERRORS = {
     "wait-timeout-after-klog-refused": "W1209 20:11:09.328148     251 reflector.go:561] failed to list: Get "
     '"https://127.0.0.1:8443/apis": dial tcp 127.0.0.1:8443: connect: connection refused\n'
     "error: timed out waiting for the condition on customresourcedefinitions/dgdr.nvidia.com",
+    # The same klog line in color is still a log line.
+    "wait-timeout-after-colored-klog-refused": "\x1b[33mW1209 20:11:09.328148     251 reflector.go:561] "
+    'failed to list: Get "https://127.0.0.1:8443/apis": dial tcp 127.0.0.1:8443: connect: connection '
+    "refused\x1b[0m\nerror: timed out waiting for the condition",
+    # A webhook error that quotes the busy answer is still a webhook error.
+    "webhook-quotes-busy": 'Error from server (InternalError): error when creating "cache.yaml": '
+    + WEBHOOK_BUSY,
+    # helm prints server answers without kubectl's "Error from server".
+    "helm-webhook-quotes-busy": "Error: INSTALLATION FAILED: " + WEBHOOK_BUSY,
+    "helm-webhook-denied-reset": 'Error: INSTALLATION FAILED: admission webhook "validate.nvidia.com" denied '
+    'the request: Get "https://10.0.12.7:443/check": read: connection reset by peer',
+    # A busy answer on one line does not excuse a webhook answer on another.
+    "busy-and-webhook": "Error from server (ServiceUnavailable): the server is currently unable to handle the "
+    "request\nError from server (InternalError): " + WEBHOOK_BUSY,
+    # From CI logs: configuration and permission errors.
+    "x509": "Unable to connect to the server: x509: certificate signed by unknown authority",
+    "dns": "Unable to connect to the server: dial tcp: lookup api.example.invalid on 10.0.0.10:53: no such host",
+    "unauthorized": "error: You must be logged in to the server (Unauthorized)",
+    "storageclass-not-found": 'Error from server (NotFound): storageclasses.storage.k8s.io "azurefile-csi" '
+    "not found",
+    "chart-not-found": 'Error: INSTALLATION FAILED: chart "snapshot" matching 9.9.9 not found',
+    "pending-operation": "Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress",
 }
 
 
@@ -115,17 +171,28 @@ def write_executable(path, text):
 
 # Records every call. Calls whose arguments contain FAIL_MATCH fail with ERROR
 # FAILURES times; RESPONSES maps an argument substring to the stdout of a call.
+# ADVANCE moves the fake clock by that many seconds in each of the first
+# ADVANCE_CALLS calls, as a slow call would.
 KUBECTL_STUB = """
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ['CALLS'])
 calls = json.loads(state.read_text()) if state.exists() else []
 args = sys.argv[1:]
-manifest = args[args.index('-f') + 1] if '-f' in args else None
+manifest = None
+for index, arg in enumerate(args):
+    if arg in ('-f', '--filename') and index + 1 < len(args):
+        manifest = args[index + 1]
+    elif arg.startswith(('-f=', '--filename=')):
+        manifest = arg.split('=', 1)[1]
 payload = None
 if manifest is not None:
     payload = sys.stdin.read() if manifest == '-' else pathlib.Path(manifest).read_text()
 calls.append({'args': args, 'payload': payload, 'manifest': manifest})
 state.write_text(json.dumps(calls))
+if len(calls) <= int(os.environ.get('ADVANCE_CALLS', '1000')):
+    clock = pathlib.Path(os.environ['CLOCK'])
+    now = int(clock.read_text()) if clock.exists() else 0
+    clock.write_text(str(now + int(os.environ.get('ADVANCE', '0'))))
 match = os.environ.get('FAIL_MATCH', '')
 joined = ' '.join(args)
 matching = [c for c in calls if match in ' '.join(c['args'])]
@@ -141,9 +208,13 @@ else:
     print('ok')
 """
 
-# A release history kept in HELM_STATE. upgrade/install fails FAILURES times
-# with ERROR and can leave a LEAVE_PENDING revision behind, and it refuses a
-# release with a pending revision the way helm does.
+# A release history kept in HELM_STATE, starting from REVISIONS.
+# upgrade/install fails FAILURES times with ERROR. A failed attempt can mark
+# the deployed revision superseded (SUPERSEDE_ON_FAIL) and leave a
+# LEAVE_PENDING revision behind. Like helm, it refuses a release with a
+# pending revision, and one that is uninstalling. uninstall fails
+# UNINSTALL_FAILURES times and leaves the release uninstalling. After
+# STATUS_DEPLOYED_AFTER status calls, the newest revision is deployed.
 HELM_STUB = """
 import json, os, pathlib, sys
 path = pathlib.Path(os.environ['HELM_STATE'])
@@ -155,73 +226,123 @@ args = sys.argv[1:]
 state['calls'].append({'args': args, 'kubeconfig': os.environ.get('KUBECONFIG')})
 revisions = state['revisions']
 code = 0
-if args[0] == 'history':
+
+def fail(message):
+    global code
+    print(message, file=sys.stderr)
+    code = 1
+
+def count(*commands):
+    return len([c for c in state['calls'] if c['args'][0] in commands])
+
+def add(status):
+    revisions.append({'revision': revisions[-1]['revision'] + 1 if revisions else 1, 'status': status})
+
+def supersede():
+    for revision in revisions:
+        if revision['status'] == 'deployed':
+            revision['status'] = 'superseded'
+
+latest = revisions[-1]['status'] if revisions else None
+command = args[0]
+if command == 'history':
     if os.environ.get('HISTORY_ERROR'):
-        print(os.environ['HISTORY_ERROR'], file=sys.stderr)
-        code = 1
+        fail(os.environ['HISTORY_ERROR'])
     elif not revisions:
-        print('Error: release: not found', file=sys.stderr)
-        code = 1
+        fail('Error: release: not found')
     else:
         print(json.dumps(revisions[-1:] if '--max' in args else revisions))
-elif args[0] == 'rollback':
+elif command == 'rollback':
     if os.environ.get('ROLLBACK_ERROR'):
-        print(os.environ['ROLLBACK_ERROR'], file=sys.stderr)
-        code = 1
+        fail(os.environ['ROLLBACK_ERROR'])
     else:
-        for revision in revisions:
-            revision['status'] = 'superseded'
-        revisions.append({'revision': revisions[-1]['revision'] + 1, 'status': 'deployed'})
+        supersede()
+        add('deployed')
         print('Rollback was a success! Happy Helming!')
-elif args[0] == 'uninstall':
-    revisions.clear()
-    print('release uninstalled')
-else:
-    attempts = [c for c in state['calls'] if c['args'][0] in ('upgrade', 'install')]
-    if len(attempts) <= int(os.environ.get('FAILURES', '0')):
+elif command == 'uninstall':
+    if count('uninstall') <= int(os.environ.get('UNINSTALL_FAILURES', '0')):
+        if revisions:
+            revisions[-1]['status'] = 'uninstalling'
+        fail('Error: uninstall: unexpected error when reading response body. Please retry. '
+             'Original error: unexpected EOF')
+    elif not revisions:
+        fail('Error: uninstall: Release not loaded: release: not found')
+    else:
+        revisions.clear()
+        print('release uninstalled')
+elif command == 'status':
+    if revisions and count('status') > int(os.environ.get('STATUS_DEPLOYED_AFTER', '1000000')):
+        revisions[-1]['status'] = 'deployed'
+    if revisions:
+        print(json.dumps({'info': {'status': revisions[-1]['status']}}))
+    else:
+        fail('Error: release: not found')
+elif command in ('upgrade', 'install'):
+    name = next(arg for arg in args[1:] if not arg.startswith('-'))
+    if count('upgrade', 'install') <= int(os.environ.get('FAILURES', '0')):
         for line in os.environ.get('DEBUG_LINES', '').splitlines():
             print(line, file=sys.stderr)
-        print(os.environ['ERROR'], file=sys.stderr)
+        if os.environ.get('SUPERSEDE_ON_FAIL'):
+            supersede()
         if os.environ.get('LEAVE_PENDING'):
-            number = revisions[-1]['revision'] + 1 if revisions else 1
-            revisions.append({'revision': number, 'status': os.environ['LEAVE_PENDING']})
-        code = 1
-    elif any(r['status'].startswith('pending') for r in revisions):
-        print('Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress',
-              file=sys.stderr)
-        code = 1
+            add(os.environ['LEAVE_PENDING'])
+        fail(os.environ['ERROR'])
+    elif latest and latest.startswith('pending'):
+        fail('Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress')
+    elif latest == 'uninstalling':
+        fail(f'Error: UPGRADE FAILED: "{name}" has no deployed releases')
     else:
-        number = revisions[-1]['revision'] + 1 if revisions else 1
-        revisions.append({'revision': number, 'status': 'deployed'})
+        supersede()
+        add('deployed')
         print('Release has been upgraded. Happy Helming!')
+else:
+    print('ok')
 path.write_text(json.dumps(state))
 sys.exit(code)
 """
 
-# Answers /readyz with the outcomes in READYZ, one per call; the last repeats.
-READYZ_STUB = """
-import json, os, pathlib, sys
-state = pathlib.Path(os.environ['CALLS'])
-calls = json.loads(state.read_text()) if state.exists() else []
-calls.append(sys.argv[1:])
-state.write_text(json.dumps(calls))
-outcomes = os.environ['READYZ'].split()
-if outcomes[min(len(calls), len(outcomes)) - 1] == 'ok':
-    print('ok')
-else:
-    print('Unable to connect to the server: unexpected EOF', file=sys.stderr)
-    sys.exit(1)
-"""
-
-# Drops the options and the duration of `timeout`, then runs the command.
+# Records its arguments and runs the command. When the command moved the fake
+# clock past the limit, it sets the clock to the limit and exits with 124.
 TIMEOUT_STUB = """#!/bin/sh
+printf '%s\\n' "$*" >> "$TIMEOUTS"
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -k|-s) shift 2 ;;
         -*) shift ;;
-        *) shift; break ;;
+        *) break ;;
     esac
 done
-exec "$@"
+limit=$1
+shift
+case "$limit" in
+    *m) limit=$(( ${limit%m} * 60 )) ;;
+    *s) limit=${limit%s} ;;
+esac
+before=$(cat "$CLOCK" 2>/dev/null || echo 0)
+"$@"
+status=$?
+after=$(cat "$CLOCK" 2>/dev/null || echo 0)
+if [ $(( after - before )) -gt "$limit" ]; then
+    echo $(( before + limit )) > "$CLOCK"
+    exit 124
+fi
+exit "$status"
+"""
+
+# Records the wait and moves the fake clock instead of waiting.
+SLEEP_STUB = """#!/bin/sh
+printf '%s\\n' "$1" >> "$DELAYS"
+now=$(cat "$CLOCK" 2>/dev/null || echo 0)
+echo $(( now + ${1%.*} )) > "$CLOCK"
+"""
+
+# Reads the fake clock for "date +%s".
+DATE_STUB = """#!/bin/sh
+if [ "$*" = "+%s" ]; then
+    cat "$CLOCK" 2>/dev/null || echo 0
+else
+    exec /bin/date "$@"
+fi
 """
 
 
@@ -232,11 +353,17 @@ def stubs(tmp_path, monkeypatch):
     write_executable(bin_dir / "kubectl", f"#!{sys.executable}\n{KUBECTL_STUB}")
     write_executable(bin_dir / "helm", f"#!{sys.executable}\n{HELM_STUB}")
     write_executable(bin_dir / "timeout", TIMEOUT_STUB)
-    write_executable(bin_dir / "sleep", '#!/bin/sh\nprintf "%s\\n" "$1" >> "$DELAYS"\n')
+    write_executable(bin_dir / "sleep", SLEEP_STUB)
+    write_executable(bin_dir / "date", DATE_STUB)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("CALLS", str(tmp_path / "calls.json"))
-    monkeypatch.setenv("HELM_STATE", str(tmp_path / "helm.json"))
-    monkeypatch.setenv("DELAYS", str(tmp_path / "delays"))
+    for variable, name in {
+        "CALLS": "calls.json",
+        "HELM_STATE": "helm.json",
+        "DELAYS": "delays",
+        "CLOCK": "clock",
+        "TIMEOUTS": "timeouts",
+    }.items():
+        monkeypatch.setenv(variable, str(tmp_path / name))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     return tmp_path
 
@@ -245,31 +372,52 @@ def kubectl_calls(tmp_path):
     return json.loads((tmp_path / "calls.json").read_text())
 
 
+def helm_state(tmp_path):
+    return json.loads((tmp_path / "helm.json").read_text())
+
+
 def helm_calls(tmp_path):
-    return json.loads((tmp_path / "helm.json").read_text())["calls"]
+    return helm_state(tmp_path)["calls"]
+
+
+def helm_commands(tmp_path):
+    return [call["args"][0] for call in helm_calls(tmp_path)]
+
+
+def lines(path):
+    return path.read_text().splitlines() if path.exists() else []
 
 
 def delays(tmp_path):
-    path = tmp_path / "delays"
-    return path.read_text().split() if path.exists() else []
+    return lines(tmp_path / "delays")
+
+
+def timeouts(tmp_path):
+    return lines(tmp_path / "timeouts")
+
+
+def clock(tmp_path):
+    path = tmp_path / "clock"
+    return int(path.read_text()) if path.exists() else 0
 
 
 def marker_lines(output):
     return [line for line in output.splitlines() if line.startswith(MARKER)]
 
 
-def run_bash(script, *args, env=None):
+def run_bash(script, *args, env=None, stdin=None):
     return subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script, "test", str(RETRY_SCRIPT), *args],
         capture_output=True,
         text=True,
         timeout=8,
         env=env or shell_environment(),
+        input=stdin,
     )
 
 
-def run_retry(*args):
-    return run_bash('source "$1"; shift; retry_kubectl "$@"', *args)
+def run_retry(*args, stdin=None):
+    return run_bash('source "$1"; shift; retry_kubectl "$@"', *args, stdin=stdin)
 
 
 # "bare" keeps errexit active inside the function; "or-exit" suspends it.
@@ -314,8 +462,19 @@ def test_recovers_connection_failure(stubs, monkeypatch, error):
     assert all("--request-timeout=30s" in call["args"] for call in calls)
     assert delays(stubs) == ["5"]
     assert marker_lines(result.stderr) == [
-        f"{MARKER}kubectl attempt 1/6 failed with a transport error; retrying in 5s"
+        f"{MARKER}kubectl attempt 2/6 starts after a transport error"
     ]
+    assert (
+        "kubectl attempt 1/6 failed with a transport error; waiting 5s" in result.stderr
+    )
+    # Each attempt runs under timeout, in the step's process group.
+    assert (
+        timeouts(stubs)
+        == [
+            f"--foreground --kill-after=5s 90s kubectl --request-timeout=30s apply -f {manifest}"
+        ]
+        * 2
+    )
 
 
 def test_stops_after_six_attempts(stubs, monkeypatch):
@@ -332,6 +491,10 @@ def test_stops_after_six_attempts(stubs, monkeypatch):
     assert all(call["payload"] == "kind: PersistentVolume\n" for call in calls)
     assert delays(stubs) == ["5", "10", "15", "20", "30"]
     assert len(marker_lines(result.stderr)) == 5
+    assert (
+        "kubectl attempt 6/6 failed with a transport error; no attempts are left"
+        in result.stderr
+    )
 
 
 @pytest.mark.parametrize(
@@ -363,6 +526,133 @@ def test_retried_output_stays_out_of_stdout(stubs, monkeypatch):
     assert "persistentvolume/model-cache serverside-applied" in result.stderr
 
 
+def test_retries_an_attempt_stopped_at_its_limit(stubs, monkeypatch):
+    # The first call hangs for 100 s; timeout stops it at 90 s.
+    monkeypatch.setenv("ADVANCE", "100")
+    monkeypatch.setenv("ADVANCE_CALLS", "1")
+
+    result = run_retry("get", "ns")
+
+    assert result.returncode == 0, result.stderr
+    assert len(kubectl_calls(stubs)) == 2
+    assert marker_lines(result.stderr) == [
+        f"{MARKER}kubectl attempt 2/6 starts after an attempt stopped at its 90s limit"
+    ]
+    assert (
+        "kubectl attempt 1/6 was stopped at its 90s limit; waiting 5s" in result.stderr
+    )
+
+
+def test_hanging_attempts_end_within_the_retry_window(stubs, monkeypatch):
+    # Every call runs 150 s and then fails with Client.Timeout, as kubectl did
+    # when it retried its own discovery. Without a limit, six attempts took 981 s.
+    monkeypatch.setenv("ADVANCE", "150")
+    monkeypatch.setenv("FAILURES", "10")
+    monkeypatch.setenv("ERROR", OPENAPI_CLIENT_TIMEOUT)
+
+    result = run_retry("get", "ns")
+
+    assert result.returncode == 124
+    # 90 s, wait 5, 90 s, wait 10, 90 s: a fourth attempt would start at 300 s.
+    assert len(kubectl_calls(stubs)) == 3
+    assert delays(stubs) == ["5", "10"]
+    assert clock(stubs) == 285
+    assert (
+        "kubectl attempt 3/6 was stopped at its 90s limit; not retrying: attempt 4 "
+        "would start after the 200s retry window" in result.stderr
+    )
+
+
+def test_slow_transport_failures_end_within_the_retry_window(stubs, monkeypatch):
+    monkeypatch.setenv("ERROR", EOF_ON_APPLY)
+    monkeypatch.setenv("FAILURES", "10")
+    monkeypatch.setenv("ADVANCE", "60")
+
+    result = run_retry("get", "ns")
+
+    assert result.returncode == 7
+    # Attempts end at 60, 125 and 195 s; the next wait would end at 210 s.
+    assert len(kubectl_calls(stubs)) == 3
+    assert delays(stubs) == ["5", "10"]
+    assert clock(stubs) == 195
+
+
+@pytest.mark.parametrize(
+    "args,limit",
+    [
+        (("get", "ns"), "90s"),
+        # The calls in shared-dgdr-deploy-test.yml.
+        (("wait", "--for=condition=established", "crd/x", "--timeout=120s"), "210s"),
+        (
+            (
+                "delete",
+                "namespace",
+                "dgdr",
+                "--ignore-not-found",
+                "--wait=true",
+                "--timeout=5m",
+            ),
+            "390s",
+        ),
+        (("delete", "namespace", "dgdr", "--timeout", "0"), "90s"),
+    ],
+    ids=["no-timeout", "wait", "delete-namespace", "zero"],
+)
+def test_kubectl_attempt_limit_follows_kubectl_timeout(stubs, args, limit):
+    result = run_retry(*args)
+
+    assert result.returncode == 0, result.stderr
+    assert timeouts(stubs) == [
+        f"--foreground --kill-after=5s {limit} kubectl --request-timeout=30s {' '.join(args)}"
+    ]
+
+
+def test_kubectl_waits_out_its_own_timeout(stubs, monkeypatch):
+    # A namespace deletion that takes 200 s of its 5m: one attempt, not stopped.
+    monkeypatch.setenv("ADVANCE", "200")
+
+    result = run_retry(
+        "delete",
+        "namespace",
+        "dgdr",
+        "--ignore-not-found",
+        "--wait=true",
+        "--timeout=5m",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert len(kubectl_calls(stubs)) == 1
+    assert marker_lines(result.stderr) == []
+
+
+def test_kubectl_rejects_a_timeout_it_cannot_read(stubs):
+    result = run_retry("wait", "--for=delete", "pod/x", "--timeout", "1.5m")
+
+    assert result.returncode == 2
+    assert not (stubs / "calls.json").exists()
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [("-f", "-"), ("--filename", "-"), ("-f=-",), ("--filename=-",)],
+    ids=["short", "long", "short-equals", "long-equals"],
+)
+def test_stdin_manifest_is_sent_on_every_attempt(stubs, monkeypatch, flag):
+    monkeypatch.setenv("FAIL_MATCH", "apply")
+    monkeypatch.setenv("FAILURES", "1")
+    monkeypatch.setenv("ERROR", EOF_ON_APPLY)
+    manifest = "kind: Secret\ndata: {HF_TOKEN: c2VjcmV0}\n"
+
+    result = run_retry("apply", *flag, stdin=manifest)
+
+    assert result.returncode == 0, result.stderr
+    calls = kubectl_calls(stubs)
+    assert [call["payload"] for call in calls] == [manifest, manifest]
+    # The copy can hold a secret; the call removes it.
+    assert calls[0]["manifest"] != "-"
+    assert not Path(calls[0]["manifest"]).exists()
+
+
 @pytest.mark.parametrize(
     "error",
     [HELM_EOF_THEN_REFUSED, HELM_OPENAPI_REFUSED],
@@ -380,10 +670,10 @@ def test_helm_retries_transport_error(stubs, monkeypatch, error):
     result = run_helm_retry(stubs, *HELM_ARGS)
 
     assert result.returncode == 0, result.stderr
-    assert [call["args"][0] for call in helm_calls(stubs)] == ["upgrade", "upgrade"]
+    assert helm_commands(stubs) == ["upgrade", "upgrade"]
     assert delays(stubs) == ["5"]
     assert marker_lines(result.stderr) == [
-        f"{MARKER}helm attempt 1/6 failed with a transport error; retrying in 5s"
+        f"{MARKER}helm attempt 2/6 starts after a transport error"
     ]
     assert result.stdout == "Release has been upgraded. Happy Helming!\n"
 
@@ -413,8 +703,17 @@ def test_helm_retries_transport_error(stubs, monkeypatch, error):
             'failed to call webhook: Post "https://dynamo-webhook.default.svc:443/validate?timeout=10s": dial '
             "tcp 10.0.12.7:443: connect: connection refused",
         ),
+        ("", PERMANENT_ERRORS["helm-webhook-quotes-busy"]),
+        ("", PERMANENT_ERRORS["helm-webhook-denied-reset"]),
     ],
-    ids=["wait-timeout", "pending-operation", "forbidden", "webhook-refused"],
+    ids=[
+        "wait-timeout",
+        "pending-operation",
+        "forbidden",
+        "webhook-refused",
+        "webhook-quotes-busy",
+        "webhook-denied-reset",
+    ],
 )
 def test_helm_does_not_retry_non_transport_errors(
     stubs, monkeypatch, debug_lines, error
@@ -426,7 +725,7 @@ def test_helm_does_not_retry_non_transport_errors(
     result = run_helm_retry(stubs, *HELM_ARGS)
 
     assert result.returncode == 1
-    assert [call["args"][0] for call in helm_calls(stubs)] == ["upgrade"]
+    assert helm_commands(stubs) == ["upgrade"]
     assert delays(stubs) == []
     assert marker_lines(result.stderr) == []
 
@@ -439,9 +738,35 @@ def test_helm_stops_after_six_attempts(stubs, monkeypatch, form):
     result = run_helm_retry(stubs, *HELM_ARGS, form=form)
 
     assert result.returncode == 1
-    assert [call["args"][0] for call in helm_calls(stubs)] == ["upgrade"] * 6
+    assert helm_commands(stubs) == ["upgrade"] * 6
     assert delays(stubs) == ["5", "10", "15", "20", "30"]
     assert len(marker_lines(result.stderr)) == 5
+
+
+@pytest.mark.parametrize(
+    "extra,limit",
+    [
+        ((), "420s"),
+        (("--wait", "--timeout", "10m"), "720s"),
+        (("--timeout=15m",), "1020s"),
+        (("--timeout", "1m30s"), "210s"),
+    ],
+    ids=["helm-default", "ten-minutes", "equals-form", "minutes-and-seconds"],
+)
+def test_helm_attempt_limit_follows_helm_timeout(stubs, extra, limit):
+    result = run_helm_retry(stubs, *HELM_ARGS, *extra)
+
+    assert result.returncode == 0, result.stderr
+    assert timeouts(stubs) == [
+        f"--foreground --kill-after=5s {limit} helm upgrade --install dynamo-platform . {' '.join(extra)}".rstrip()
+    ]
+
+
+def test_helm_rejects_a_timeout_it_cannot_read(stubs):
+    result = run_helm_retry(stubs, *HELM_ARGS, "--timeout", "1.5m")
+
+    assert result.returncode == 2
+    assert not (stubs / "helm.json").exists()
 
 
 @pytest.mark.parametrize("form", CALL_FORMS)
@@ -485,16 +810,19 @@ def test_helm_cleans_own_pending_revision_before_retry(
         "history",
         "upgrade",
         "history",
-        "history",
         cleanup[0],
         "upgrade",
     ]
-    assert calls[4]["args"] == cleanup
+    assert calls[3]["args"] == cleanup
     # The cleanup reaches the same cluster as the command.
     assert {call["kubeconfig"] for call in calls} == {
         str(stubs / "kubeconfig-vcluster")
     }
     assert len(marker_lines(result.stderr)) == 1
+    # Each release read and cleanup has its own limit.
+    assert [line for line in timeouts(stubs) if "upgrade" not in line] == [
+        "--foreground --kill-after=5s 60s helm history dynamo-platform --namespace default --output json"
+    ] * 2 + [f"--foreground --kill-after=5s 60s helm {' '.join(cleanup)}"]
 
 
 def test_helm_leaves_pending_revision_it_did_not_create(stubs, monkeypatch):
@@ -508,15 +836,12 @@ def test_helm_leaves_pending_revision_it_did_not_create(stubs, monkeypatch):
     result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
 
     assert result.returncode == 1
-    assert [call["args"][0] for call in helm_calls(stubs)] == [
-        "history",
-        "upgrade",
-        "upgrade",
-    ]
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
     assert "already pending-install" in result.stderr
     assert (
         "another operation (install/upgrade/rollback) is in progress" in result.stderr
     )
+    assert OWN_PENDING not in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -524,7 +849,7 @@ def test_helm_leaves_pending_revision_it_did_not_create(stubs, monkeypatch):
     [None, "--reset-pending=false", "--reset-pending="],
     ids=["absent", "false", "empty"],
 )
-def test_helm_keeps_pending_revision_without_ownership(stubs, monkeypatch, flag):
+def test_helm_reports_pending_revision_it_may_have_left(stubs, monkeypatch, flag):
     monkeypatch.setenv("LEAVE_PENDING", "pending-install")
     monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
     monkeypatch.setenv("FAILURES", "1")
@@ -533,7 +858,12 @@ def test_helm_keeps_pending_revision_without_ownership(stubs, monkeypatch, flag)
     result = run_helm_retry(stubs, *args)
 
     assert result.returncode == 1
-    assert [call["args"][0] for call in helm_calls(stubs)] == ["upgrade", "upgrade"]
+    # A non-owner leaves the revision alone and says it may be its own.
+    assert helm_commands(stubs) == ["upgrade", "upgrade"]
+    assert (
+        f"{OWN_PENDING}: a retry met it after a transport error"
+        in result.stderr.splitlines()
+    )
 
 
 def test_helm_unreadable_history_disables_cleanup(stubs, monkeypatch):
@@ -548,14 +878,10 @@ def test_helm_unreadable_history_disables_cleanup(stubs, monkeypatch):
     result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
 
     assert result.returncode == 0, result.stderr
-    assert [call["args"][0] for call in helm_calls(stubs)] == [
-        "history",
-        "upgrade",
-        "upgrade",
-    ]
+    assert helm_commands(stubs) == ["history", "upgrade", "upgrade"]
 
 
-def test_helm_failing_cleanup_still_ends_after_six_attempts(stubs, monkeypatch):
+def test_helm_failing_cleanup_reports_attempts_that_did_not_run(stubs, monkeypatch):
     monkeypatch.setenv("REVISIONS", json.dumps([{"revision": 1, "status": "deployed"}]))
     monkeypatch.setenv("LEAVE_PENDING", "pending-upgrade")
     monkeypatch.setenv("ROLLBACK_ERROR", "Error: rollback refused")
@@ -565,10 +891,102 @@ def test_helm_failing_cleanup_still_ends_after_six_attempts(stubs, monkeypatch):
     result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
 
     assert result.returncode == 1
-    commands = [call["args"][0] for call in helm_calls(stubs)]
     # The pending revision is never cleaned, so no second upgrade runs.
-    assert commands == ["history", "upgrade"] + ["history", "history", "rollback"] * 5
+    assert helm_commands(stubs) == ["history", "upgrade"] + ["history", "rollback"] * 5
     assert delays(stubs) == ["5", "10", "15", "20", "30"]
+    # No retry ran, so no line counts one.
+    assert marker_lines(result.stderr) == []
+    for attempt, delay in [(2, 10), (3, 15), (4, 20), (5, 30)]:
+        assert (
+            f"helm attempt {attempt}/6 did not run: reading or cleaning the release before it "
+            f"failed; waiting {delay}s" in result.stderr
+        )
+    assert "helm attempt 6/6 did not run" in result.stderr
+
+
+def test_helm_owner_finishes_an_uninstall_from_before_the_call(stubs, monkeypatch):
+    # An earlier job's uninstall lost the tunnel: helm refuses to upgrade it.
+    monkeypatch.setenv(
+        "REVISIONS", json.dumps([{"revision": 1, "status": "uninstalling"}])
+    )
+
+    result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
+
+    assert result.returncode == 0, result.stderr
+    assert helm_commands(stubs) == ["history", "history", "uninstall", "upgrade"]
+    assert helm_state(stubs)["revisions"] == [{"revision": 1, "status": "deployed"}]
+
+
+def test_helm_owner_repeats_its_own_interrupted_uninstall(stubs, monkeypatch):
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
+    monkeypatch.setenv("FAILURES", "1")
+    # The cleanup's own uninstall loses the tunnel too.
+    monkeypatch.setenv("UNINSTALL_FAILURES", "1")
+
+    result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
+
+    assert result.returncode == 0, result.stderr
+    assert helm_commands(stubs) == [
+        "history",
+        "upgrade",
+        "history",
+        "uninstall",
+        "history",
+        "uninstall",
+        "upgrade",
+    ]
+    assert "helm attempt 2/6 did not run" in result.stderr
+    assert marker_lines(result.stderr) == [
+        f"{MARKER}helm attempt 3/6 starts after a transport error"
+    ]
+    assert helm_state(stubs)["revisions"] == [{"revision": 1, "status": "deployed"}]
+
+
+@pytest.mark.parametrize(
+    "revisions,target",
+    [
+        # The upgrade marked revision 1 superseded, then lost the tunnel
+        # before it recorded revision 2.
+        ([{"revision": 1, "status": "deployed"}], "1"),
+        # No revision was ever deployed, but the release existed.
+        (
+            [
+                {"revision": 1, "status": "superseded"},
+                {"revision": 2, "status": "failed"},
+            ],
+            "2",
+        ),
+    ],
+    ids=["deployed-then-superseded", "never-deployed"],
+)
+def test_helm_owner_rolls_back_a_release_that_existed(
+    stubs, monkeypatch, revisions, target
+):
+    monkeypatch.setenv("REVISIONS", json.dumps(revisions))
+    monkeypatch.setenv("SUPERSEDE_ON_FAIL", "1")
+    monkeypatch.setenv("LEAVE_PENDING", "pending-upgrade")
+    monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
+    monkeypatch.setenv("FAILURES", "1")
+
+    result = run_helm_retry(stubs, "--reset-pending=true", *HELM_ARGS)
+
+    assert result.returncode == 0, result.stderr
+    calls = helm_calls(stubs)
+    assert [call["args"][0] for call in calls] == [
+        "history",
+        "upgrade",
+        "history",
+        "rollback",
+        "upgrade",
+    ]
+    assert calls[3]["args"] == [
+        "rollback",
+        "dynamo-platform",
+        target,
+        "--namespace",
+        "default",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -587,70 +1005,6 @@ def test_helm_rejects_bad_usage(stubs, args):
     assert not (stubs / "helm.json").exists()
 
 
-def run_gate(tmp_path, monkeypatch, outcomes, *settings):
-    write_executable(tmp_path / "bin" / "kubectl", f"#!{sys.executable}\n{READYZ_STUB}")
-    monkeypatch.setenv("READYZ", outcomes)
-    kubeconfig = tmp_path / "kubeconfig-vcluster"
-    return subprocess.run(
-        ["bash", str(GATE_SCRIPT), str(kubeconfig), *settings],
-        capture_output=True,
-        text=True,
-        timeout=8,
-        env=shell_environment(),
-    )
-
-
-def test_gate_passes_after_consecutive_reads(stubs, monkeypatch):
-    result = run_gate(stubs, monkeypatch, "ok", "3", "5", "60")
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    calls = kubectl_calls(stubs)
-    assert (
-        calls
-        == [
-            [
-                f"--kubeconfig={stubs / 'kubeconfig-vcluster'}",
-                "--request-timeout=10s",
-                "get",
-                "--raw",
-                "/readyz",
-            ]
-        ]
-        * 3
-    )
-    assert delays(stubs) == ["5", "5"]
-    assert re.search(
-        r"vCluster API stable after \d+s: 3 reads, 0 failed", result.stdout
-    )
-    assert marker_lines(result.stdout) == []
-
-
-def test_gate_failure_restarts_the_count(stubs, monkeypatch):
-    result = run_gate(stubs, monkeypatch, "ok ok fail ok ok ok", "3", "5", "60")
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert len(kubectl_calls(stubs)) == 6
-    assert "/readyz read 3 failed after 2 in a row:" in result.stdout
-    assert "/readyz read 6 succeeded (3/3 in a row)" in result.stdout
-    assert re.search(
-        r"vCluster API stable after \d+s: 6 reads, 1 failed", result.stdout
-    )
-    assert len(marker_lines(result.stdout)) == 1
-
-
-def test_gate_gives_up_after_bounded_reads(stubs, monkeypatch):
-    result = run_gate(stubs, monkeypatch, "fail", "3", "5", "20")
-
-    assert result.returncode == 1
-    # 20 s / 5 s plus the 3 reads needed; the fake sleep never advances time.
-    assert len(kubectl_calls(stubs)) == 7
-    assert (
-        "::error::vCluster API was not stable within 20s: 7 reads, 7 failed"
-        in result.stdout
-    )
-    assert len(marker_lines(result.stdout)) == 6
-
-
 def load_step(action, name):
     data = yaml.safe_load((ACTIONS / action / "action.yml").read_text())
     return next(step for step in data["runs"]["steps"] if step.get("name") == name)
@@ -661,7 +1015,7 @@ def render(text, context):
     return re.sub(r"\$\{\{\s*(.+?)\s*\}\}", lambda m: context[m.group(1)], text)
 
 
-def run_action_step(tmp_path, action, name, context):
+def prepare_action_step(tmp_path, action, name, context):
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     context = {
@@ -681,14 +1035,22 @@ def run_action_step(tmp_path, action, name, context):
     script = tmp_path / "step.sh"
     script.write_text(render(step["run"], context))
     # The command line GitHub uses for `shell: bash`.
-    return subprocess.run(
+    return (
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
-        capture_output=True,
-        text=True,
-        timeout=8,
-        cwd=workspace,
-        env=env,
+        workspace,
+        env,
     )
+
+
+def run_action_step(tmp_path, action, name, context):
+    command, workspace, env = prepare_action_step(tmp_path, action, name, context)
+    return subprocess.run(
+        command, capture_output=True, text=True, timeout=8, cwd=workspace, env=env
+    )
+
+
+def apply_args(tmp_path):
+    return [call["args"] for call in kubectl_calls(tmp_path) if "apply" in call["args"]]
 
 
 def test_model_cache_step_survives_tunnel_drop(stubs, monkeypatch):
@@ -719,6 +1081,8 @@ def test_model_cache_step_survives_tunnel_drop(stubs, monkeypatch):
     assert "kind: PersistentVolumeClaim\n" in calls[0]["payload"]
     assert "server: cache.example\n" in calls[0]["payload"]
     assert len(marker_lines(result.stderr)) == 1
+    # The step wrote the manifest, so kubectl skips its OpenAPI download.
+    assert all("--validate=false" in args for args in apply_args(stubs))
 
 
 def test_hf_secret_step_survives_tunnel_drop_and_removes_manifest(stubs, monkeypatch):
@@ -747,6 +1111,7 @@ def test_hf_secret_step_survives_tunnel_drop_and_removes_manifest(stubs, monkeyp
     )
     # The file held the token; the step removes it on exit.
     assert not Path(applies[0]["manifest"]).exists()
+    assert all("--validate=false" in call["args"] for call in applies)
 
 
 def test_host_namespace_step_survives_api_timeout(stubs, monkeypatch):
@@ -781,6 +1146,18 @@ def test_host_namespace_step_survives_api_timeout(stubs, monkeypatch):
         == "kind: Namespace\nmetadata: {name: gh-id-1}\n"
     )
     assert any("label" in args for args in commands)
+    assert all("--validate=false" in call["args"] for call in applies)
+
+
+def test_snapshot_crd_step_skips_the_openapi_download(stubs):
+    result = run_action_step(
+        stubs, "setup-dynamo-operator", "Install snapshot CRDs for checkpoint", {}
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert helm_calls(stubs)[0]["args"][:2] == ["show", "crds"]
+    (applied,) = apply_args(stubs)
+    assert "--validate=false" in applied
 
 
 def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
@@ -823,6 +1200,7 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
     ]
     assert len(upgrades) == 2
     assert upgrades[0] == upgrades[1]
+    assert "--disable-openapi-validation" in upgrades[0]
     assert len(marker_lines(result.stderr)) == 1
 
 
@@ -832,7 +1210,7 @@ def test_snapshot_agent_step_survives_tunnel_drop(stubs, monkeypatch):
         (
             "gh-id-1-checkpoint-vllm-dt",
             "true",
-            ["history", "upgrade", "history", "history", "uninstall", "upgrade"],
+            ["history", "upgrade", "history", "uninstall", "upgrade"],
         ),
         # Another run may own the pending revision in the shared namespace.
         ("dynamo-deploy-test", "true", ["upgrade", "upgrade"]),
@@ -860,10 +1238,87 @@ def test_hostpath_mapper_cleans_pending_release_only_as_owner(
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert [call["args"][0] for call in helm_calls(stubs)] == expected
-    # Without cleanup the retry meets the pending revision and the step adopts it.
+    assert helm_commands(stubs) == expected
+    # Without cleanup the retry meets the pending revision and the step adopts
+    # it: the rollout wait reads the DaemonSet, not the release.
     adopted = "vcluster-hpm was installed concurrently; adopting it" in result.stdout
     assert adopted == ("uninstall" not in expected)
+    # The chart goes to the host cluster, so helm keeps its schema check there.
+    assert "--disable-openapi-validation" not in helm_calls(stubs)[-1]["args"]
+    # The step has a hard limit, and the helm attempt its own.
+    assert (
+        timeouts(stubs)[0]
+        == "--verbose --kill-after=10s 27m bash -euo pipefail /dev/fd/3"
+    )
+    assert any(
+        line.startswith("--foreground --kill-after=5s 720s helm upgrade")
+        for line in timeouts(stubs)
+    )
+
+
+PLATFORM_CONTEXT = {
+    "inputs.registry": "",
+    "inputs.repository": "",
+    "inputs.operator_tag": "",
+    "inputs.checkpoint_enabled": "false",
+    "inputs.planner_image": "",
+}
+
+
+def run_platform_step(tmp_path, reset_existing):
+    (tmp_path / "workspace/deploy/helm/charts/platform").mkdir(parents=True)
+    return run_action_step(
+        tmp_path,
+        "setup-dynamo-operator",
+        "Install Dynamo platform via Helm",
+        {**PLATFORM_CONTEXT, "inputs.reset_existing": reset_existing},
+    )
+
+
+def test_platform_step_installs_with_bounds_and_without_client_openapi(stubs):
+    result = run_platform_step(stubs, "true")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    (upgrade,) = [
+        call["args"] for call in helm_calls(stubs) if call["args"][0] == "upgrade"
+    ]
+    assert "--disable-openapi-validation" in upgrade
+    assert (
+        timeouts(stubs)[0]
+        == "--verbose --kill-after=10s 25m bash -euo pipefail /dev/fd/3"
+    )
+    assert any(
+        line.startswith("--foreground --kill-after=5s 420s helm upgrade")
+        for line in timeouts(stubs)
+    )
+
+
+def test_platform_step_does_not_wait_for_its_own_pending_revision(stubs, monkeypatch):
+    # A non-owner's first attempt lost the tunnel after it created revision 1.
+    monkeypatch.setenv("LEAVE_PENDING", "pending-install")
+    monkeypatch.setenv("ERROR", HELM_EOF_THEN_REFUSED)
+    monkeypatch.setenv("FAILURES", "1")
+
+    result = run_platform_step(stubs, "false")
+
+    assert result.returncode == 1
+    assert "not waiting for it" in result.stdout
+    assert "adopting it" not in result.stdout
+    assert "status" not in helm_commands(stubs)
+
+
+def test_platform_step_adopts_a_concurrent_install(stubs, monkeypatch):
+    # Another job's install was in flight before this step started.
+    monkeypatch.setenv(
+        "REVISIONS", json.dumps([{"revision": 1, "status": "pending-install"}])
+    )
+    monkeypatch.setenv("STATUS_DEPLOYED_AFTER", "2")
+
+    result = run_platform_step(stubs, "false")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dynamo-platform was installed concurrently; adopting it" in result.stdout
+    assert helm_commands(stubs).count("status") == 3
 
 
 @pytest.mark.parametrize(
@@ -884,6 +1339,105 @@ def test_actions_load_scripts_from_their_own_checkout(action):
         assert "github.workspace }}/.github/scripts" not in step["run"]
 
 
+@pytest.mark.parametrize(
+    "action", ["connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"]
+)
+def test_tunnel_state_prints_on_failure_or_cancel(action):
+    steps = yaml.safe_load((ACTIONS / action / "action.yml").read_text())["runs"][
+        "steps"
+    ]
+    printers = [
+        step
+        for step in steps
+        if "show_vcluster_port_forward_state.sh" in step.get("run", "")
+    ]
+    assert len(printers) == 1
+    assert printers[0]["if"] == "failure() || cancelled()"
+    # No step prints the tunnel logs on failure() alone.
+    assert not any(
+        ".vcluster-port-forward" in step.get("run", "")
+        and step is not printers[0]
+        and step.get("if") == "failure()"
+        for step in steps
+    )
+
+
+def test_tunnel_state_shows_pid_state_and_log_tails(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".vcluster-port-forward.pid").write_text("4242\n")
+    (workspace / ".vcluster-port-forward-watchdog.pid").write_text("not-a-pid\n")
+    (workspace / ".vcluster-port-forward.log").write_text(
+        "Forwarding from 127.0.0.1:8443 -> 443\n"
+        + "Handling connection for 8443\n" * 500
+        + "error: lost connection to pod\n"
+    )
+    (workspace / ".vcluster-port-forward-watchdog.log").write_text(
+        "[t] started port-forward pid 4242\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    write_executable(
+        bin_dir / "ps", '#!/bin/sh\necho "4242 1 S 00:42 kubectl port-forward"\n'
+    )
+    env = shell_environment()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+
+    result = subprocess.run(
+        ["bash", str(STATE_SCRIPT), str(workspace)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
+    assert "4242 1 S 00:42 kubectl port-forward" in out
+    assert "No pid in " in out
+    assert "error: lost connection to pod" in out
+    assert "Forwarding from 127.0.0.1:8443 -> 443" in out
+    assert "Handling connection for 8443" not in out
+    assert "[t] started port-forward pid 4242" in out
+    assert out.count("::group::") == out.count("::endgroup::") == 2
+
+
+def flat_patterns(patterns):
+    for pattern in patterns:
+        if isinstance(pattern, list):
+            yield from flat_patterns(pattern)
+        else:
+            yield pattern
+
+
+def filter_matches(path, patterns):
+    patterns = list(flat_patterns(patterns))
+    positive = [p for p in patterns if not p.startswith("!")]
+    negative = [p[1:] for p in patterns if p.startswith("!")]
+    return any(fnmatch.fnmatchcase(path, p) for p in positive) and not any(
+        fnmatch.fnmatchcase(path, p) for p in negative
+    )
+
+
+def test_vcluster_scripts_run_the_vcluster_lanes():
+    filters = yaml.safe_load((REPO / ".github/filters.yaml").read_text())
+    scripts = set()
+    for action in ("connect-vcluster", "setup-dynamo-operator", "setup-snapshot-agent"):
+        text = (ACTIONS / action / "action.yml").read_text()
+        scripts.update(
+            re.findall(r"\$\{ACTION_PATH\}/\.\./\.\./scripts/([\w.-]+)", text)
+        )
+    assert {"retry_kubectl.sh", "vcluster_port_forward_watchdog.sh"} <= scripts
+    # operator and deploy gate the deploy and DGDR lanes; snapshot gates the
+    # checkpoint lanes.
+    for script in sorted(scripts):
+        for name in ("operator", "deploy", "snapshot"):
+            assert filter_matches(f".github/scripts/{script}", filters[name]), (
+                script,
+                name,
+            )
+
+
 def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -896,10 +1450,7 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_WORKSPACE", str(workspace))
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     output = tmp_path / "diagnostics"
-    script = (
-        Path(__file__).resolve().parents[2]
-        / ".github/scripts/collect_vcluster_diagnostics.sh"
-    )
+    script = SCRIPTS / "collect_vcluster_diagnostics.sh"
 
     result = subprocess.run(
         ["bash", str(script), str(output)],
@@ -920,3 +1471,416 @@ def test_collects_logs_without_live_tunnel(tmp_path, monkeypatch):
         "healthz_unreachable=true"
         in (output / "vcluster-port-forward-status.log").read_text()
     )
+
+
+# The watchdog tests run the real script against fakes on a simulated clock in
+# $SIM/clock. Forward n behaves as PF_n (else PF_DEFAULT) says, in seconds
+# after its start: ready=S prints "Forwarding from" (never: not at all),
+# answer=S answers probes, hang=A-B lets probes time out, exit=S exits, and
+# ignore_term ignores SIGTERM. Events go to $SIM/events as "t=<clock> ...".
+
+SIM_KUBECTL = """#!/bin/sh
+[ "$1" = port-forward ] || exit 1
+touch "$SIM/starts"
+n=$(( $(wc -l < "$SIM/starts") + 1 ))
+now=$(cat "$SIM/clock")
+eval "spec=\\${PF_$n:-\\$PF_DEFAULT}"
+echo "t=$now start $n pid=$$" >> "$SIM/events"
+while read -r _ other _; do
+    if [ -e "$SIM/printed_$other" ] && kill -0 "$other" 2>/dev/null; then
+        echo "$n $$ $now" >> "$SIM/starts"
+        echo "$n $now" > "$SIM/pf_$$"
+        echo "Unable to listen on port 8443: address already in use"
+        exit 1
+    fi
+done < "$SIM/starts"
+echo "$n $$ $now" >> "$SIM/starts"
+case " $spec " in *" ignore_term "*) trap '' TERM ;; esac
+ready=0
+for kv in $spec; do
+    case "$kv" in ready=*) ready=${kv#ready=} ;; esac
+done
+if [ "$ready" = 0 ]; then
+    echo "Forwarding from 127.0.0.1:8443 -> 443"
+    : > "$SIM/printed_$$"
+fi
+echo "$n $now" > "$SIM/pf_$$"
+exec /bin/sleep 600
+"""
+
+SIM_CURL = """#!/bin/sh
+url="" max_time=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --max-time) max_time=$2; shift 2 ;;
+        --connect-timeout|-o) shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+    esac
+done
+now=$(cat "$SIM/clock")
+listener=""
+if [ -e "$SIM/starts" ]; then
+    while read -r n pid start; do
+        if [ -e "$SIM/printed_$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            listener="$n $start"
+        fi
+    done < "$SIM/starts"
+fi
+case "$url" in
+    */healthz)
+        rc=7
+        if [ -n "$listener" ]; then
+            set -- $listener
+            eval "spec=\\${PF_$1:-\\$PF_DEFAULT}"
+            rel=$(( now - $2 ))
+            answer=0 hang_from=-1 hang_to=-1
+            for kv in $spec; do
+                case "$kv" in
+                    answer=*) answer=${kv#answer=} ;;
+                    hang=*) range=${kv#hang=}; hang_from=${range%-*}; hang_to=${range#*-} ;;
+                esac
+            done
+            if [ "$rel" -lt "$answer" ] || { [ "$rel" -ge "$hang_from" ] && [ "$rel" -lt "$hang_to" ]; }; then
+                echo $(( now + max_time )) > "$SIM/clock"
+                rc=28
+            else
+                rc=0
+            fi
+        fi
+        echo "t=$now probe max_time=$max_time rc=$rc" >> "$SIM/events"
+        ;;
+    *)
+        if [ -n "$listener" ]; then rc=0; else rc=7; fi
+        echo "t=$now portcheck rc=$rc" >> "$SIM/events"
+        ;;
+esac
+exit "$rc"
+"""
+
+SIM_SLEEP = """#!/bin/sh
+# Let the newest port-forward write its start record first.
+pid=$(cat "$PID_FILE" 2>/dev/null)
+i=0
+while [ -n "$pid" ] && [ ! -e "$SIM/pf_$pid" ] && [ "$i" -lt 300 ]; do
+    /bin/sleep 0.01
+    i=$((i + 1))
+done
+/bin/sleep 0.01
+now=$(( $(cat "$SIM/clock") + ${1%.*} ))
+echo "$now" > "$SIM/clock"
+echo "t=$now sleep $1" >> "$SIM/events"
+if [ -e "$SIM/starts" ]; then
+    while read -r n fpid start; do
+        kill -0 "$fpid" 2>/dev/null || continue
+        eval "spec=\\${PF_$n:-\\$PF_DEFAULT}"
+        ready=0 exit_at=never
+        for kv in $spec; do
+            case "$kv" in
+                ready=*) ready=${kv#ready=} ;;
+                exit=*) exit_at=${kv#exit=} ;;
+            esac
+        done
+        if [ "$ready" != never ] && [ ! -e "$SIM/printed_$fpid" ] && [ "$now" -ge $(( start + ready )) ]; then
+            echo "Forwarding from 127.0.0.1:8443 -> 443" >> "$PF_LOG"
+            : > "$SIM/printed_$fpid"
+        fi
+        if [ "$exit_at" != never ] && [ "$now" -ge $(( start + exit_at )) ]; then
+            echo "t=$now exit $n" >> "$SIM/events"
+            kill -KILL "$fpid" 2>/dev/null
+            j=0
+            while kill -0 "$fpid" 2>/dev/null && [ "$j" -lt 300 ]; do
+                /bin/sleep 0.01
+                j=$((j + 1))
+            done
+        fi
+    done < "$SIM/starts"
+fi
+if [ "$now" -ge "$SIM_END" ]; then
+    echo "t=$now end" >> "$SIM/events"
+    kill -KILL 0
+fi
+"""
+
+
+def run_watchdog(
+    tmp_path, end, default="", adopted_pid=None, script=WATCHDOG_SCRIPT, **forwards
+):
+    sim = tmp_path / "sim"
+    sim.mkdir()
+    (sim / "clock").write_text("0")
+    if adopted_pid is not None:
+        # The fake sleep waits for this record of each port-forward in the pid file.
+        (sim / f"pf_{adopted_pid}").write_text("0 0\n")
+    bin_dir = tmp_path / "simbin"
+    bin_dir.mkdir()
+    write_executable(bin_dir / "kubectl", SIM_KUBECTL)
+    write_executable(bin_dir / "curl", SIM_CURL)
+    write_executable(bin_dir / "sleep", SIM_SLEEP)
+    pid_file = tmp_path / "pf.pid"
+    pf_log = tmp_path / "pf.log"
+    env = shell_environment()
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        SIM=str(sim),
+        PID_FILE=str(pid_file),
+        PF_LOG=str(pf_log),
+        SIM_END=str(end),
+        PF_DEFAULT=default,
+        **forwards,
+    )
+    process = subprocess.Popen(
+        ["bash", str(script), str(pid_file), str(pf_log), "ns", "vc"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        output, _ = process.communicate(timeout=25)
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return output, lines(sim / "events"), pf_log.read_text() if pf_log.exists() else ""
+
+
+def event_times(events, kind):
+    return [int(event.split()[0][2:]) for event in events if event.split()[1] == kind]
+
+
+def probe_results(events):
+    return [event.rsplit("rc=", 1)[1] for event in events if " probe " in event]
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_replaces_an_exited_port_forward_within_a_second(tmp_path):
+    output, events, _ = run_watchdog(tmp_path, end=30, PF_1="exit=17")
+
+    assert event_times(events, "exit") == [17]
+    assert event_times(events, "start") == [0, 17], output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_backs_off_after_quick_exits(tmp_path):
+    output, events, _ = run_watchdog(tmp_path, end=25, PF_1="exit=2", PF_2="exit=2")
+
+    # A port-forward that exits within 10 s of its start is replaced after 5 s.
+    assert event_times(events, "start") == [0, 7, 14], output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_waits_for_a_slow_port_forward(tmp_path):
+    # In CI, new port-forwards took up to 8.8 s to answer.
+    output, events, _ = run_watchdog(tmp_path, end=30, PF_1="ready=8 answer=9")
+
+    assert event_times(events, "start") == [0], output
+    # No probe runs before the port-forward prints "Forwarding from".
+    assert min(event_times(events, "probe")) == 8
+    assert "replacing" not in output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_replaces_a_port_forward_that_never_starts(tmp_path):
+    output, events, _ = run_watchdog(tmp_path, end=45, PF_1="ready=never")
+
+    starts = event_times(events, "start")
+    assert len(starts) == 2, output
+    assert 30 <= starts[1] <= 32
+    assert not [t for t in event_times(events, "probe") if t < 30]
+    assert "did not print 'Forwarding from' within 30s" in output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_keeps_a_port_forward_through_one_failed_probe(tmp_path):
+    output, events, _ = run_watchdog(tmp_path, end=30, PF_1="hang=10-14")
+
+    assert "28" in probe_results(events)
+    assert event_times(events, "start") == [0], output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_replaces_a_hung_port_forward_after_three_failed_probes(tmp_path):
+    output, events, _ = run_watchdog(tmp_path, end=40, PF_1="hang=10-1000")
+
+    starts = event_times(events, "start")
+    assert len(starts) == 2, output
+    before_restart = [
+        event.rsplit("rc=", 1)[1]
+        for event in events
+        if " probe " in event and int(event.split()[0][2:]) < starts[1]
+    ]
+    assert before_restart[-4:] == ["0", "28", "28", "28"]
+    # Every probe waits up to 5 s for an answer.
+    assert {event.split()[2] for event in events if " probe " in event} == {
+        "max_time=5"
+    }
+    assert "3 probes in a row failed; replacing port-forward pid" in output
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_kills_a_port_forward_that_ignores_sigterm(tmp_path):
+    output, events, pf_log = run_watchdog(
+        tmp_path, end=45, PF_1="hang=10-1000 ignore_term"
+    )
+
+    assert "still runs 5s after SIGTERM; sending SIGKILL" in output
+    starts = event_times(events, "start")
+    assert len(starts) == 2, output
+    # The next port-forward starts only once the old one left the port.
+    assert "address already in use" not in pf_log
+    port_checks = [event for event in events if " portcheck " in event]
+    assert port_checks[-1].endswith("rc=7")
+
+
+@pytest.mark.timeout(30)
+def test_watchdog_watches_a_running_port_forward(tmp_path):
+    # A port-forward started before the watchdog, which does not answer. Its
+    # parent reaps it, as the runner does for a port-forward of an earlier step.
+    existing = subprocess.Popen(["sleep", "600"])
+    reaper = threading.Thread(target=existing.wait, daemon=True)
+    reaper.start()
+    try:
+        (tmp_path / "pf.pid").write_text(f"{existing.pid}\n")
+        output, events, _ = run_watchdog(tmp_path, end=20, adopted_pid=existing.pid)
+
+        assert f"watching running port-forward pid {existing.pid}" in output
+        # It failed probes at 1, 2 and 3 s; the watchdog stopped it at 4 s
+        # and started its own.
+        reaper.join(timeout=5)
+        assert existing.returncode == -signal.SIGTERM
+        assert event_times(events, "start") == [4], output
+    finally:
+        existing.kill()
+
+
+# Fakes for the connect step: the port-forward answers once it runs, and
+# vcluster prints a kubeconfig.
+CONNECT_KUBECTL = """#!/bin/sh
+echo "$*" >> "$WORK/kubectl-calls"
+case "$*" in
+    port-forward*)
+        echo "Forwarding from 127.0.0.1:8443 -> 443"
+        : > "$WORK/listening"
+        exec /bin/sleep 600 ;;
+    *"get pod"*) echo "pod/vc-0" ;;
+    *) echo ok ;;
+esac
+"""
+
+CONNECT_CURL = """#!/bin/sh
+for arg in "$@"; do url=$arg; done
+case "$url" in
+    */healthz) [ -e "$WORK/listening" ] ;;
+    *) exit 7 ;;
+esac
+"""
+
+CONNECT_VCLUSTER = """#!/bin/sh
+echo "vcluster $*" >> "$WORK/kubectl-calls"
+printf 'apiVersion: v1\\nkind: Config\\n'
+"""
+
+
+def run_connect_step(tmp_path, listening=False):
+    work = tmp_path / "work"
+    work.mkdir()
+    if listening:
+        (work / "listening").touch()
+    bin_dir = tmp_path / "connectbin"
+    bin_dir.mkdir()
+    write_executable(bin_dir / "kubectl", CONNECT_KUBECTL)
+    write_executable(bin_dir / "curl", CONNECT_CURL)
+    write_executable(bin_dir / "vcluster", CONNECT_VCLUSTER)
+    write_executable(bin_dir / "timeout", TIMEOUT_STUB)
+    write_executable(bin_dir / "sleep", "#!/bin/sh\nexec /bin/sleep 0.05\n")
+    command, workspace, env = prepare_action_step(
+        tmp_path,
+        "connect-vcluster",
+        "Connect to vCluster",
+        {"inputs.vcluster_name": "vc", "inputs.vcluster_namespace": "ns"},
+    )
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        WORK=str(work),
+        TIMEOUTS=str(work / "timeouts"),
+        CLOCK=str(work / "clock"),
+        TMPDIR=str(tmp_path),
+    )
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=workspace,
+        env=env,
+        start_new_session=True,
+    )
+    return process, workspace, work
+
+
+def stop_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+@pytest.mark.timeout(30)
+def test_connect_step_lets_the_watchdog_own_the_port_forward(tmp_path):
+    process, workspace, work = run_connect_step(tmp_path)
+    try:
+        out, err = process.communicate(timeout=20)
+        assert process.returncode == 0, out + err
+        calls = lines(work / "kubectl-calls")
+        # The watchdog, from the action's own checkout, started the only port-forward.
+        assert [call for call in calls if call.startswith("port-forward")] == [
+            "port-forward -n ns svc/vc 8443:443"
+        ]
+        watchdog_log = (workspace / ".vcluster-port-forward-watchdog.log").read_text()
+        assert "started port-forward pid " in watchdog_log
+        watchdog_pid = int(
+            (workspace / ".vcluster-port-forward-watchdog.pid").read_text()
+        )
+        os.kill(watchdog_pid, 0)
+        # No /readyz stability gate; the authenticated check runs with limits.
+        assert not [call for call in calls if "/readyz" in call]
+        assert (
+            f"--foreground --kill-after=5s 90s kubectl --request-timeout=30s "
+            f"--kubeconfig={workspace}/.kubeconfig-vcluster get ns"
+        ) in lines(work / "timeouts")
+        output = (tmp_path / "github_output").read_text()
+        kubeconfig = base64.b64encode(b"apiVersion: v1\nkind: Config\n").decode()
+        assert f"kubeconfig_base64={kubeconfig}\n" in output
+    finally:
+        stop_group(process)
+
+
+@pytest.mark.timeout(30)
+def test_connect_step_uses_a_running_watchdog(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    running = subprocess.Popen(["sleep", "600"])
+    try:
+        (workspace / ".vcluster-port-forward-watchdog.pid").write_text(
+            f"{running.pid}\n"
+        )
+        process, workspace, work = run_connect_step(tmp_path, listening=True)
+        try:
+            out, err = process.communicate(timeout=20)
+            assert process.returncode == 0, out + err
+            assert f"Port-forward watchdog pid {running.pid} is running" in out
+            assert not [
+                call
+                for call in lines(work / "kubectl-calls")
+                if call.startswith("port-forward")
+            ]
+            assert (
+                workspace / ".vcluster-port-forward-watchdog.pid"
+            ).read_text() == f"{running.pid}\n"
+        finally:
+            stop_group(process)
+    finally:
+        running.kill()
