@@ -165,9 +165,17 @@ fn monitor_response_stream(
                 biased;
 
                 _ = &mut stopped => {
-                    tracing::debug!(request_id = context.id(), "Request cancelled, ending stream");
-                    // The client is gone, so the withheld frame has nowhere to go.
+                    // The client is gone, or the prefill hop stopped decode for a
+                    // retry; either way the withheld frame has nowhere to go.
                     drop(pending_terminal.take());
+                    if guard.release_for_retry_after_stop().await {
+                        tracing::debug!(
+                            request_id = context.id(),
+                            "Request stopped for a migration retry, ending stream"
+                        );
+                    } else {
+                        tracing::debug!(request_id = context.id(), "Request cancelled, ending stream");
+                    }
                     break false;
                 }
 

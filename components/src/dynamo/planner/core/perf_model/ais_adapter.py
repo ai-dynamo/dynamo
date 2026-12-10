@@ -694,6 +694,42 @@ class PlannerEnginePerfModel:
             return None
         return result
 
+    def estimate_idle_prefill_time(
+        self, isl: float, *, kv_hit_rate: Optional[float] = None
+    ) -> Optional[float]:
+        """Seconds to prefill one request of ``isl`` input tokens on an
+        otherwise idle engine (nothing queued ahead, no decode load): the
+        lowest TTFT any fleet size can give that request, before network
+        and router overheads. Unlike ``estimate_queued_prefill_time`` it
+        does not depend on the FPM-derived ``avg_isl``. None when the
+        engine model is unavailable or the query fails."""
+        if self._engine_model is None or self._worker_type == "decode":
+            return None
+        if not math.isfinite(isl) or isl <= 0:
+            return None
+        tokens = self._ceil_nonnegative(isl * (1.0 - _clamp_kv_hit_rate(kv_hit_rate)))
+        ranks = self._attention_dp_size() or 1
+        # The request lands on one attention-DP rank; the others are idle.
+        fpms = [
+            ForwardPassMetrics(
+                version=FPM_VERSION,
+                worker_id="",
+                dp_rank=rank,
+                wall_time=0.0,
+                scheduled_requests=ScheduledRequestMetrics(),
+                queued_requests=QueuedRequestMetrics(
+                    num_prefill_requests=1 if rank == 0 else 0,
+                    sum_prefill_tokens=tokens if rank == 0 else 0,
+                ),
+            )
+            for rank in range(ranks)
+        ]
+        try:
+            return self._engine_model.get_queued_prefill_time(fpms)
+        except _ENGINE_MODEL_EXCEPTIONS as e:
+            logger.warning("AIS idle prefill estimate failed: %s", e)
+            return None
+
     def estimate_scheduled_decode_itl(
         self,
         metrics_by_rank: list[ForwardPassMetrics],

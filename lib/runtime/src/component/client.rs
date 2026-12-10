@@ -16,7 +16,6 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::component::{Endpoint, Instance};
 use crate::config::environment_names::runtime as env_runtime;
 use crate::discovery::{Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId};
-use crate::routing_policy::{RoutingOccupancyState, get_or_create_routing_occupancy_state};
 use crate::traits::DistributedRuntimeProvider;
 
 /// Default interval for periodic reconciliation of instance_avail with instance_source
@@ -63,27 +62,7 @@ fn inhibited_duration_from_env(mut lookup: impl FnMut(&str) -> Option<String>) -
 #[derive(Debug)]
 pub(crate) struct EndpointDiscoverySource {
     instance_source: tokio::sync::watch::Receiver<Vec<Instance>>,
-    event_subscribers: StdMutex<Vec<tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>>>,
     _watch_guard: DropGuard,
-}
-
-pub(crate) struct DiscoveryEventReceiver {
-    receiver: tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>,
-    _source: Arc<EndpointDiscoverySource>,
-}
-
-impl std::ops::Deref for DiscoveryEventReceiver {
-    type Target = tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.receiver
-    }
-}
-
-impl std::ops::DerefMut for DiscoveryEventReceiver {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.receiver
-    }
 }
 
 impl EndpointDiscoverySource {
@@ -93,24 +72,12 @@ impl EndpointDiscoverySource {
     ) -> Self {
         Self {
             instance_source,
-            event_subscribers: StdMutex::new(Vec::new()),
             _watch_guard: watch_guard,
         }
     }
 
     fn instance_receiver(&self) -> tokio::sync::watch::Receiver<Vec<Instance>> {
         self.instance_source.clone()
-    }
-
-    fn subscribe_events(&self) -> tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.event_subscribers.lock().unwrap().push(tx);
-        rx
-    }
-
-    fn broadcast_event(&self, event: &DiscoveryEvent) {
-        let subscribers = &mut *self.event_subscribers.lock().unwrap();
-        subscribers.retain(|tx| tx.send(event.clone()).is_ok());
     }
 }
 
@@ -761,17 +728,6 @@ impl Client {
             .collect()
     }
 
-    /// Subscribe to raw discovery events for this endpoint.
-    ///
-    /// Unlike `instance_source`, this feed does not coalesce remove→add pairs,
-    /// so consumers can react to every removal event exactly once.
-    pub(crate) fn subscribe_discovery_events(&self) -> DiscoveryEventReceiver {
-        DiscoveryEventReceiver {
-            receiver: self.endpoint_discovery_source.subscribe_events(),
-            _source: self.endpoint_discovery_source.clone(),
-        }
-    }
-
     /// Wait for at least one Instance to be available for this Endpoint
     pub async fn wait_for_instances(&self) -> Result<Vec<Instance>> {
         tracing::trace!(
@@ -974,6 +930,7 @@ impl Client {
         self.routing_instances.override_routable_ids(ids);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     fn reconcile_discovered_instances(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
         self.routing_instances.reconcile_discovered(discovered_ids)
     }
@@ -1033,7 +990,6 @@ impl Client {
         ));
 
         let secondary = endpoint.component.drt.runtime().secondary().clone();
-        let discovery_source_task = Arc::downgrade(&discovery_source);
 
         secondary.spawn(async move {
             tracing::trace!("endpoint_watcher: Starting for discovery query: {:?}", discovery_query);
@@ -1059,10 +1015,6 @@ impl Client {
                         }
                     }
                 };
-
-                if let Some(discovery_source) = discovery_source_task.upgrade() {
-                    discovery_source.broadcast_event(&discovery_event);
-                }
 
                 match discovery_event {
                     DiscoveryEvent::Added(DiscoveryInstance::Endpoint(instance)) => {
@@ -1107,6 +1059,7 @@ mod tests {
     use crate::discovery::{
         DiscoveryQuery, DiscoverySpec, DiscoveryStream, MockDiscovery, SharedMockRegistry,
     };
+    use crate::routing_policy::{RoutingOccupancyState, get_or_create_routing_occupancy_state};
     use crate::{DistributedRuntime, Runtime, distributed::DistributedConfig};
     use futures::future::try_join_all;
 
@@ -1206,22 +1159,6 @@ mod tests {
         assert_eq!(client.instance_by_id(1), Some(instances[0].clone()));
 
         rt.shutdown();
-    }
-
-    async fn wait_for_discovery_event(
-        receiver: &mut DiscoveryEventReceiver,
-        predicate: impl Fn(&DiscoveryEvent) -> bool,
-    ) {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let event = receiver.recv().await.expect("discovery event feed closed");
-                if predicate(&event) {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("expected discovery event was not received");
     }
 
     async fn wait_for_watch_state<T>(
@@ -1471,7 +1408,6 @@ mod tests {
         let discovery_source = Arc::downgrade(&client.endpoint_discovery_source);
         let mut raw_watcher = client.instance_source.as_ref().clone();
         let mut watcher = client.instance_avail_watcher();
-        let mut event_watcher = client.subscribe_discovery_events();
         raw_watcher.borrow_and_update();
         watcher.borrow_and_update();
 
@@ -1481,18 +1417,10 @@ mod tests {
 
         endpoint.register_endpoint_instance().await.unwrap();
         wait_for_watch_state(&mut watcher, |instances| instances.len() == 1).await;
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Added(DiscoveryInstance::Endpoint(_)))
-        })
-        .await;
 
         endpoint.unregister_endpoint_instance().await.unwrap();
         wait_for_watch_state(&mut watcher, |instances| instances.is_empty()).await;
         assert!(raw_watcher.borrow_and_update().is_empty());
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Removed(_))
-        })
-        .await;
 
         drop(watcher);
 
@@ -1503,22 +1431,7 @@ mod tests {
         })
         .await
         .expect("client monitor retained state after its last observer was dropped");
-        assert!(discovery_source.upgrade().is_some());
 
-        endpoint.register_endpoint_instance().await.unwrap();
-        wait_for_watch_state(&mut raw_watcher, |instances| instances.len() == 1).await;
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Added(DiscoveryInstance::Endpoint(_)))
-        })
-        .await;
-        endpoint.unregister_endpoint_instance().await.unwrap();
-        wait_for_watch_state(&mut raw_watcher, |instances| instances.is_empty()).await;
-        wait_for_discovery_event(&mut event_watcher, |event| {
-            matches!(event, DiscoveryEvent::Removed(_))
-        })
-        .await;
-
-        drop(event_watcher);
         tokio::time::timeout(Duration::from_secs(1), async {
             while discovery_source.strong_count() != 0 {
                 tokio::task::yield_now().await;

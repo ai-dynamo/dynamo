@@ -498,6 +498,67 @@ def test_ais_none_result_remains_unavailable(fake_engine_factory):
     assert result is None
 
 
+class _RecordingEngineModel(_FakeEngineModel):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.prefill_queries = []
+
+    def get_queued_prefill_time(self, metrics_by_rank):
+        self.prefill_queries.append(metrics_by_rank)
+        return self._queued_prefill_time
+
+
+@pytest.mark.parametrize("worker_type", ["prefill", "aggregated"])
+def test_idle_prefill_time_asks_for_one_request_on_an_idle_engine(
+    fake_engine_factory, worker_type
+):
+    fake = _RecordingEngineModel(
+        diagnostics={"source": "aic", "readiness": "ready"},
+        queued_prefill_time=0.25,
+    )
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type=worker_type, config=_config(dp=2), capabilities=_caps()
+    )
+
+    # No observation is needed: the query does not use the FPM-derived ISL.
+    assert model.estimate_idle_prefill_time(40000.0) == pytest.approx(0.25)
+    assert model.estimate_idle_prefill_time(40000.0, kv_hit_rate=0.75) == pytest.approx(
+        0.25
+    )
+
+    full, cached = fake.prefill_queries
+    # One request on one attention-DP rank, nothing scheduled anywhere.
+    assert [fpm.dp_rank for fpm in full] == [0, 1]
+    assert [fpm.queued_requests.num_prefill_requests for fpm in full] == [1, 0]
+    assert [fpm.queued_requests.sum_prefill_tokens for fpm in full] == [40000, 0]
+    assert all(fpm.scheduled_requests.num_decode_requests == 0 for fpm in full)
+    assert all(fpm.scheduled_requests.sum_prefill_tokens == 0 for fpm in full)
+    assert cached[0].queued_requests.sum_prefill_tokens == 10000
+
+
+def test_idle_prefill_time_is_unknown_without_a_prefill_answer(fake_engine_factory):
+    fake = _RecordingEngineModel(
+        diagnostics={"source": "aic", "readiness": "ready"},
+        queued_prefill_time=None,
+    )
+    _install_fake_engine(fake_engine_factory, fake)
+    prefill = PlannerEnginePerfModel(
+        worker_type="prefill", config=_config(), capabilities=_caps()
+    )
+    assert prefill.estimate_idle_prefill_time(3000.0) is None
+    assert prefill.estimate_idle_prefill_time(0.0) is None
+    assert prefill.estimate_idle_prefill_time(float("nan")) is None
+    assert len(fake.prefill_queries) == 1
+
+    _install_fake_engine(fake_engine_factory, fake)
+    decode = PlannerEnginePerfModel(
+        worker_type="decode", config=_config(), capabilities=_caps()
+    )
+    assert decode.estimate_idle_prefill_time(3000.0) is None
+    assert len(fake.prefill_queries) == 1
+
+
 def test_flat_bootstrap_fpms_skip_aic_tuning_for_attention_dp(fake_engine_factory):
     fake = _FakeEngineModel(
         diagnostics={
