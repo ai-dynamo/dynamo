@@ -72,10 +72,6 @@ from dynamo.sglang.gateway import (
     gateway_engine_id,
 )
 from dynamo.sglang.kv_hints import publish_kvcr_hint_capabilities
-from dynamo.sglang.recurrent_kv import (
-    recurrent_kv_events_enabled,
-    sglang_recurrent_kv_layout,
-)
 from dynamo.sglang.state_agent import inventory_sources
 from dynamo.sglang.video_routing import publish_sglang_qwen_video_processor_contract
 
@@ -711,14 +707,11 @@ async def get_runtime_config(
         dynamo_args.enable_local_indexer and not is_decode_worker
     )
     runtime_config.kv_event_publishing_enabled = dynamo_args.use_kv_events
-    recurrent_layout = sglang_recurrent_kv_layout(
-        server_args,
-        enabled=recurrent_kv_events_enabled() and dynamo_args.use_kv_events,
-    )
-    if recurrent_layout is not None:
+    # Recorded by the KV event publisher when it was set up; see recurrent_kv.
+    recurrent_layout = getattr(dynamo_args, "recurrent_kv_layout", None)
+    if isinstance(recurrent_layout, dict):
         runtime_config.set_engine_specific(
-            "kv_cache_group_layout_v1",
-            json.dumps(recurrent_layout.runtime_metadata()),
+            "kv_cache_group_layout_v1", json.dumps(recurrent_layout)
         )
 
     start_dp_rank, end_dp_rank = model_card_dp_rank_bounds(server_args)

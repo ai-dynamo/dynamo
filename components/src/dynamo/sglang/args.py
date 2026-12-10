@@ -84,6 +84,11 @@ class DynamoConfig(DynamoRuntimeConfig, DynamoSGLangConfig):
     # `use_kv_events` on `router_advertisement`, which means the router
     # subscribes to them -- the reason the two live on separate objects.
     use_kv_events: bool = False
+    # The recurrent layout of this worker's KV event publisher, recorded by the
+    # publisher once it is set up (see ``recurrent_kv``). Registration
+    # advertises it, so only a worker whose publisher exists is advertised as
+    # hybrid. None for dense workers and for the option off.
+    recurrent_kv_layout: Optional[dict[str, Any]] = None
     # Routing this worker set advertises in its model card; None inherits the
     # frontend's configuration.
     router_advertisement: Optional[WorkerRouterConfig] = None

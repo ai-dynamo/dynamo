@@ -403,8 +403,7 @@ class DynamoSglangPublisher:
             empty list otherwise.
         """
         recurrent_layout = sglang_recurrent_kv_layout(
-            self.server_args,
-            enabled=recurrent_kv_events_enabled() and self.dynamo_args.use_kv_events,
+            self.server_args, enabled=recurrent_kv_events_enabled()
         )
         if inventory_sources(self.engine):
             # The versioned state agent consumes the mixed framework/KVCR
@@ -481,13 +480,16 @@ class DynamoSglangPublisher:
                         if recurrent_layout is not None
                         else None
                     ),
-                    recurrent_alignment_blocks=(
-                        recurrent_layout.alignment_blocks
-                        if recurrent_layout is not None
-                        else 1
-                    ),
                 )
                 self.kv_publishers.append(publisher)
+
+            if recurrent_layout is not None and self.kv_publishers:
+                # Registration advertises the layout from here, so only a
+                # worker whose KV event publishers were all constructed is
+                # advertised as hybrid.
+                self.dynamo_args.recurrent_kv_layout = (
+                    recurrent_layout.runtime_metadata()
+                )
 
         # Maintain backward compatibility: set kv_publisher to first publisher if any
         self.kv_publisher = self.kv_publishers[0] if self.kv_publishers else None

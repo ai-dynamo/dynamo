@@ -626,10 +626,26 @@ def kv_events_config_with_dynamo_format(kv_events_config: str | None) -> str | N
 
 
 @lru_cache(maxsize=1)
-def _kv_events_config_has_recurrent_checkpoints() -> bool:
-    from sglang.srt.disaggregation.kv_events import KVEventsConfig
+def sglang_supports_recurrent_checkpoint_events() -> bool:
+    """Whether the installed SGLang knows ``publish_recurrent_checkpoints``.
 
+    sgl-project/sglang#51647 adds the field. Remove the probe when the minimum
+    supported SGLang carries it.
+    """
+    try:
+        from sglang.srt.disaggregation.kv_events import KVEventsConfig
+    except ImportError:
+        return False
     return "publish_recurrent_checkpoints" in KVEventsConfig.model_fields
+
+
+def sglang_mamba_radix_cache_archs() -> frozenset[str]:
+    """SGLang's own list of architectures served with the MAMBA radix cache."""
+    try:
+        from sglang.srt.arg_groups.overrides import _MAMBA_RADIX_CACHE_ARCHS
+    except ImportError:
+        return frozenset()
+    return frozenset(_MAMBA_RADIX_CACHE_ARCHS)
 
 
 def kv_events_config_with_recurrent_checkpoints(
@@ -637,10 +653,10 @@ def kv_events_config_with_recurrent_checkpoints(
 ) -> str | None:
     """Ask SGLang to publish recurrent-state checkpoint events when opted in.
 
-    sgl-project/sglang#51647 adds ``KVEventsConfig.publish_recurrent_checkpoints``.
-    SGLang 0.5.23 and older reject the unknown field, so the opt-in fails with
-    a clear message there instead of at engine start. Remove the probe when
-    the minimum supported SGLang carries the field.
+    An SGLang without ``KVEventsConfig.publish_recurrent_checkpoints`` rejects
+    the unknown field, so the config is left as it is there. The publisher
+    fails for a hybrid model with a message that names the missing support; a
+    model without recurrent layers ignores the option, as on vLLM.
     """
     if not enabled or not kv_events_config:
         return kv_events_config
@@ -648,14 +664,12 @@ def kv_events_config_with_recurrent_checkpoints(
         config = json.loads(kv_events_config)
     except json.JSONDecodeError:
         return kv_events_config
-    if not isinstance(config, dict) or config.get("publisher", "null") == "null":
+    if (
+        not isinstance(config, dict)
+        or config.get("publisher", "null") == "null"
+        or not sglang_supports_recurrent_checkpoint_events()
+    ):
         return kv_events_config
-    if not _kv_events_config_has_recurrent_checkpoints():
-        raise InvalidArgument(
-            "DYN_SGLANG_RECURRENT_KV_EVENTS is set but the installed SGLang "
-            "cannot publish recurrent checkpoints (KVEventsConfig has no "
-            "publish_recurrent_checkpoints; needs sgl-project/sglang#51647)"
-        )
     config["publish_recurrent_checkpoints"] = True
     return json.dumps(config)
 
