@@ -189,15 +189,19 @@ bundles.
 Use this tree with Dynamo's replay runtime, installed by
 `scripts/setup_simulation_env.sh`: Dynamo's checked-in Cargo locks and
 `rust-toolchain.toml` pin the native dependency graph, the simulator release
-and the toolchain. The cases pin vLLM `0.24.0`. That release still ships the
-performance data of this version but answers for it only on request, so the
+and the toolchain. The saved results were run on release
+`0.15.0-dev.202611230000000114`, and Dynamo has since moved its pin to a later
+one. To replay on the recorded release, set up from a commit that pins it:
+the one named in [Dynamo-MPC's row](#dynamo-mpcs-row) carries this benchmark
+code with that pin. The cases pin vLLM `0.24.0`. The simulator still ships
+the performance data of this version but answers for it only on request, so the
 campaign scripts set `AIC_ALLOW_UNLISTED_VERSIONS=1` for their replays; set it
 yourself to run a case's config by hand. The model, controller parameters,
 seeds, observation/decision intervals, SLOs and resource policy are defined in
 the current configs and controller code. For Dynamo-planner, KEDA, Reactive,
-Dynamo-MPC and Static such a run is expected to repeat the saved goodput per
-GPU. For Dynamo-Agent it is a new measurement, as the last paragraphs of this
-page explain.
+Dynamo-MPC and Static such a run on the recorded release is expected to
+repeat the saved goodput per GPU. For Dynamo-Agent it is a new measurement,
+as the last paragraphs of this page explain.
 
 Follow [input preparation](../data/README.md) to reconstruct the 60 traces.
 The content-addressed converters/scalers and `reproduction/cases.json` specify
