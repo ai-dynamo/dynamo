@@ -154,6 +154,14 @@ fn codec_extends_native_field_rules_and_joins_structured_sequences() {
 }
 
 fn bind_native(body: &Value, requires_encoder_result: bool) -> Result<Bound, ClientError> {
+    let worker = Worker {
+        requires_encoder_result,
+        ..crate::generate_format::testkit::worker()
+    };
+    bind_native_to(body, &worker)
+}
+
+fn bind_native_to(body: &Value, worker: &Worker<'_>) -> Result<Bound, ClientError> {
     let opened = SglangFormat::native().open(ClientRequest {
         body: &serde_json::to_vec(body).unwrap(),
         headers: &HeaderMap::from_iter([(
@@ -163,10 +171,7 @@ fn bind_native(body: &Value, requires_encoder_result: bool) -> Result<Bound, Cli
         default_request_id: "public",
     })?;
     opened.validation?;
-    (opened.bind)(&Worker {
-        requires_encoder_result,
-        ..crate::generate_format::testkit::worker()
-    })
+    (opened.bind)(worker)
 }
 
 #[test]
@@ -384,4 +389,41 @@ fn migration_refreshes_prefill_annotations() {
         assert_eq!(prefill(&bound.request), expected, "experts: {experts}");
         assert!(bound.request.annotations.iter().any(|a| a == "unrelated"));
     }
+}
+
+/// A request whose media goes to an encoder still migrates: the retry keeps
+/// the media on the request, for the encode hop, and off SGLang's body.
+#[test]
+fn migration_keeps_encoder_media_on_the_request() {
+    let image = "data:image/png;base64,AQ==";
+    let info = crate::generate_format::testkit::engine_info();
+    let worker = Worker {
+        requires_encoder_result: true,
+        ..crate::generate_format::testkit::worker_with(&info)
+    };
+    let body = json!({
+        "input_ids": [11, 151655, 12], "image_data": [image],
+        "sampling_params": {"max_new_tokens": 4},
+    });
+    let mut bound = bind_native_to(&body, &worker).unwrap();
+    bound.exchange.migration().unwrap();
+    let media = |bound: &Bound| {
+        serde_json::to_value(bound.request.multi_modal_data.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(media(&bound), json!({"image_url": [{"Url": image}]}));
+    let output = crate::generate_format::inspect(
+        json!({"output_ids": [5], "meta_info": {"finish_reason": null}}),
+        false,
+    )
+    .unwrap()
+    .output;
+    bound.exchange.chunk(output, false, &mut |_| {}).unwrap();
+    // The canonical replay rebases the budget before the format's retry.
+    bound.request.stop_conditions.max_tokens = Some(3);
+    bound.exchange.migrate(1, &mut bound.request).unwrap();
+    assert_eq!(media(&bound), json!({"image_url": [{"Url": image}]}));
+    let args = bound.request.extra_args.as_ref().unwrap();
+    let payload = &args[crate::generate_format::PAYLOAD_KEY];
+    assert!(payload.get("image_data").is_none());
+    assert_eq!(payload["sampling_params"]["max_new_tokens"], 3);
 }
