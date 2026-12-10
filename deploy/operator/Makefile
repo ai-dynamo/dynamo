@@ -97,9 +97,9 @@ REGISTRY ?=
 TAG ?= latest
 
 # CUDA versions used by render.py. Override for non-default builds.
-# Valid values are constrained by container/render.py (currently 13.0 / 13.1).
+# Valid values are constrained by container/render.py (currently 13.0 / 13.4).
 CUDA_VERSION ?= 13.0
-CUDA_VERSION_TRTLLM ?= 13.1
+CUDA_VERSION_TRTLLM ?= 13.4
 # CUDA version for the dynamo-framework images (planner, frontend).
 CUDA_VERSION_DYNAMO ?= 13.0
 
@@ -587,7 +587,7 @@ export PATH := $(LOCALBIN):$(PATH)
 ## Tool Versions
 KUBECTL_VERSION ?= v1.36.1
 KIND_VERSION ?= v0.32.0
-HELM_VERSION ?= v3.17.3
+HELM_VERSION ?= v3.22.2
 YQ_VERSION ?= v4.45.4
 CONTROLLER_TOOLS_VERSION ?= v0.17.3
 ENVTEST_VERSION ?= release-0.19

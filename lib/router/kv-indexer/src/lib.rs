@@ -5,8 +5,8 @@
 //!
 //! The crate holds the radix trees (`radix_tree`, `positional`, the concurrent compressed
 //! tree), the thread-pool and branch-sharded wrappers, `KvIndexer` and `LocalKvIndexer`,
-//! approximate LRU retention and pruning, the cuckoo-filter pool index (`cuckoo`), the hash
-//! lifecycle delegate (`delegate`), the indexer counters (`metrics`), the residency
+//! approximate LRU retention and pruning, the cuckoo-filter pool index (`cuckoo`), the
+//! indexer counters (`metrics`), the residency
 //! projection (`residency`), overlap scores (`overlap`), KV transfer candidates (`kv_hints`),
 //! the lower-tier continuation index with its per-tier registry, the ingest backend
 //! (`backend`, `lookup`, `recording`, `session_updates`), the session prefix index, the
@@ -57,19 +57,24 @@ mod api;
 mod approximate_lru;
 mod backend;
 mod branch_sharded;
+mod checkpoint_lanes;
 mod compressed_radix;
 mod concurrent_radix_tree_compressed;
 mod config;
 pub mod cuckoo;
-mod delegate;
+mod edge_index;
+pub(crate) mod forward_prefix;
 pub mod host;
+pub(crate) mod hybrid_prefix;
 mod identity;
+mod kv_cache_groups;
 mod kv_hints;
 mod kv_indexer;
 mod local;
 mod lookup;
 mod lower_tier;
 mod lower_tier_indexers;
+mod match_observer;
 mod metrics;
 #[cfg(test)]
 mod mm_exclusion_tests;
@@ -93,8 +98,6 @@ mod thread_pool;
 mod traits;
 mod types;
 
-#[cfg(test)]
-mod delegate_tests;
 #[cfg(test)]
 mod local_tests;
 #[cfg(test)]
@@ -146,28 +149,30 @@ pub use branch_sharded::AnchorAwareBranchShardedIndexer;
 pub use branch_sharded::BranchShardedIndexer;
 pub use concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
 pub use config::{ApproximateCachePolicyKind, IndexerConfig};
-pub use delegate::{HashLifecycle, KvIndexerDelegate};
 pub use identity::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, IdentitySpecError, IndexerIdentitySpec,
     MAX_EXPLICIT_IDENTITY_ENTRIES, MAX_EXPLICIT_IDENTITY_KEY_BYTES,
     MAX_EXPLICIT_IDENTITY_VALUE_BYTES,
 };
+pub use kv_cache_groups::KvCacheGroupResidency;
 pub use kv_hints::{
     CacheOwnerKvTransferKeys, KvTransferCandidateSource, KvTransferCandidates,
     KvTransferSourceInterval, label_key, topology_keys,
 };
-pub use kv_indexer::{KvEventSender, KvIndexer, KvIndexerBuilder};
+pub use kv_indexer::{KvEventSender, KvIndexer};
 pub use local::LocalKvIndexer;
 pub use lookup::HashInput;
 pub use lower_tier::{
     CacheOwnerBlockCounts, KvTransferExtensions, LowerTierContinuation, LowerTierIndexer,
     LowerTierMatchDetails,
 };
+pub(crate) use lower_tier_indexers::query_lower_tiers_with_hybrid;
 pub use lower_tier_indexers::{
     LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, TieredMatchProvider,
-    lower_tier_query_order, query_lower_tiers_with_options,
+    lower_tier_query_order, max_reusable_blocks, query_lower_tiers_with_options,
     query_lower_tiers_with_options_and_snapshot,
 };
+pub(crate) use match_observer::{MatchEdge, MatchObserver};
 pub use metrics::{
     EventKind, EventWarningKind, KvIndexerMetrics, METRIC_EVENT_CLEARED, METRIC_EVENT_REMOVED,
     METRIC_EVENT_STORED, METRIC_STATUS_ALLOCATION_FAILED, METRIC_STATUS_BLOCK_NOT_FOUND,

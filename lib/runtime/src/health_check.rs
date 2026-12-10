@@ -3,7 +3,6 @@
 
 use crate::DistributedRuntime;
 use crate::config::HealthStatus;
-use crate::engine::AsyncEngine;
 use crate::pipeline::SingleIn;
 use crate::protocols::maybe_error::MaybeError;
 use futures::StreamExt;
@@ -142,8 +141,8 @@ impl HealthCheckManager {
                     _ = notifier.notified() => {
                         // Activity detected - reset timer for this endpoint only.
                         // A notification marks a non-error response chunk or clean
-                        // stream completion, even for an empty stream. Neither path
-                        // requires a successful publish.
+                        // stream completion of a live request, even for an empty
+                        // stream. Neither path requires a successful publish.
                         debug!("Activity detected for {}, resetting health check timer", endpoint_subject);
                         manager.drt.system_health().lock().set_endpoint_health_status(
                             &endpoint_subject,
