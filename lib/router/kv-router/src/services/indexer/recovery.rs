@@ -85,7 +85,7 @@ pub(super) async fn try_recover_from_peer(
 }
 
 /// Applies a `/dump` body to `listeners` without the HTTP round-trip.
-#[cfg(test)]
+#[cfg(all(test, feature = "http"))]
 pub(super) async fn apply_dump_json(
     dump: serde_json::Value,
     listeners: &WorkerRegistry,
