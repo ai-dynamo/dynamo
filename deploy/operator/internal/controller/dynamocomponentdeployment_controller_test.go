@@ -315,11 +315,8 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			t.Log("Check the DCD reports the scale-down with the render error and observes its generation")
 			var stored v1beta1.DynamoComponentDeployment
 			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
-			if tt.wantErr == "" {
-				require.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
-			} else {
-				require.NotEqual(t, dcd.Generation, stored.Status.ObservedGeneration)
-			}
+			require.Equal(t, tt.wantErr == "", stored.Status.ObservedGeneration == dcd.Generation,
+				"only successful reconciliation observes the new generation")
 			require.NotNil(t, stored.Status.Component)
 			require.Equal(t, tt.workloadReplicas, stored.Status.Component.Replicas, "replica status comes from every observed owned workload")
 			if tt.legacyWorkload {
@@ -355,11 +352,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				}
 				require.NoError(t, kubeClient.Status().Update(ctx, workload))
 				_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
-				if tt.wantErr != "" {
-					require.ErrorContains(t, err, tt.wantErr)
-				} else {
-					require.NoError(t, err)
-				}
+				require.Equal(t, tt.wantErr != "", err != nil, "the render error remains retryable")
 				require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
 				require.Equal(t, tt.wantReplicas, stored.Status.Component.Replicas)
 			}

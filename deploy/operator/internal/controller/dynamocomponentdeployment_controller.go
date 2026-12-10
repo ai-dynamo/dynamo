@@ -663,8 +663,7 @@ func markRenderErrors[T client.Object](generate commonController.ResourceGenerat
 	return func(ctx context.Context) (T, bool, error) {
 		resource, toDelete, err := generate(ctx)
 		if err != nil {
-			var readErr workloadDependencyReadError
-			if stderrors.As(err, &readErr) {
+			if _, failedRead := stderrors.AsType[workloadDependencyReadError](err); failedRead {
 				return resource, toDelete, err
 			}
 			return resource, toDelete, workloadRenderError{err}
