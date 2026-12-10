@@ -1438,6 +1438,12 @@ class HandlerBase(BaseGenerativeHandler):
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
             except (ValueError, TypeError, NotImplementedError) as e:
+                if (
+                    self._engine_death_shutdown is not None
+                    or reports_engine_death(e)
+                    or self.engine.get_health_check_fatal_error() is not None
+                ):
+                    raise self._end_request_on_engine_death(context.id(), e) from e
                 # TRT-LLM performs request validation and preprocessing synchronously in
                 # `generate_async()`, before executor submission. A TypeError can also mean
                 # Dynamo called an incompatible TRT-LLM API, so only treat it as request-local

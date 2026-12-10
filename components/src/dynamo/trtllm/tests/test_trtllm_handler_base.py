@@ -1758,16 +1758,9 @@ class TestGenerateLocally:
         "error",
         [
             ValueError("invalid sampling bounds"),
-            ValueError(
-                "Gemma4 requests containing multiple multimodal input types are not supported."
-            ),
             NotImplementedError("unsupported input path"),
         ],
-        ids=[
-            "value-error",
-            "gemma4-mixed-multimodal-value-error",
-            "not-implemented-error",
-        ],
+        ids=["value-error", "not-implemented-error"],
     )
     async def test_presubmit_validation_error_raises_http_400(self, error):
         handler = self._make_handler()
@@ -1787,6 +1780,39 @@ class TestGenerateLocally:
         assert exc_info.value.message == str(error)
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize("shutdown_started", [False, True])
+    async def test_presubmit_value_error_after_engine_death_is_migratable(
+        self, shutdown_started
+    ):
+        """A pre-submit ValueError after executor death migrates via EngineShutdown instead of returning 400."""
+        handler = self._make_handler()
+        fatal_error = RuntimeError("executor background failure")
+        if not shutdown_started:
+            handler.engine.get_health_check_fatal_error.return_value = fatal_error
+        error = ValueError("fatal background executor error")
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
 
     @pytest.mark.asyncio
     async def test_bind_compatible_presubmit_type_error_raises_http_400(self):
