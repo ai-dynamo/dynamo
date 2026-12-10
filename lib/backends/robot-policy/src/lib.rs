@@ -248,16 +248,16 @@ impl ActionEngine for PolicyReplica {
         if self.state.load(Ordering::Relaxed) == NOT_SERVING {
             return Err(cannot_connect(format!("{}: not serving", self.url)));
         }
-        let client = self.client.clone();
-        let metadata = self.metadata.read().clone();
-        let closed = self.closed.clone();
         let context = frames.context();
-        let stop = context.clone();
         let input = frames
             .into_parts()
             .0
             .take()
             .ok_or_else(|| invalid_argument("session has no input"))?;
+        let client = self.client.clone();
+        let metadata = self.metadata.read().clone();
+        let closed = self.closed.clone();
+        let stop = context.clone();
         let session = Uuid::new_v4().to_string();
         let stream = async_stream::stream! {
             yield ActionResponse::from_data(ActionFrame::binary(metadata));
