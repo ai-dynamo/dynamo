@@ -790,8 +790,9 @@ fn park_or_abort_lifecycle(
     let Some(mut lifecycle) = lifecycle else {
         return;
     };
-    if crate::migration::is_migratable(error)
-        && let Some(state) = migration_state
+    // Most requests carry no migration state: ask for it before walking the error chain.
+    if let Some(state) = migration_state
+        && crate::migration::is_migratable(error)
     {
         lifecycle.prepare_retry();
         state.store_request_lifecycle(lifecycle);
@@ -837,11 +838,12 @@ fn observe_classifier_lifecycle(
                     }
                     match classify_response_item(&item) {
                         ResponseItemOutcome::Failed => {
-                            let migratable = item
-                                .error
-                                .as_ref()
-                                .is_some_and(|error| crate::migration::is_migratable(error));
-                            if migratable && let Some(state) = migration_state.as_ref() {
+                            if let Some(state) = migration_state.as_ref()
+                                && item
+                                    .error
+                                    .as_ref()
+                                    .is_some_and(|error| crate::migration::is_migratable(error))
+                            {
                                 lifecycle.prepare_retry();
                                 state.store_request_lifecycle(lifecycle);
                             } else {
