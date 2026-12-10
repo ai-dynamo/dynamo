@@ -3248,7 +3248,11 @@ request_classifier:
             RouterPluginBuilder::new(plugins),
         );
 
-        for instance in 0..2 {
+        for (instance, worker_type) in [
+            (0, WorkerType::Aggregated),
+            (1, WorkerType::Aggregated),
+            (2, WorkerType::Decode),
+        ] {
             let namespace = format!("classifier-test-{instance}");
             let endpoint = watcher
                 .drt
@@ -3265,7 +3269,7 @@ request_classifier:
             card.model_type = ModelType::Chat;
             card.model_input = ModelInput::Tokens;
             card.kv_cache_block_size = 16;
-            card.worker_type = Some(WorkerType::Aggregated);
+            card.worker_type = Some(worker_type);
             dynamo_model_card::local_model::register_model_card(&endpoint, &card)
                 .await
                 .unwrap();
@@ -3314,6 +3318,13 @@ request_classifier:
                 .chat_engine
                 .as_ref()
                 .unwrap();
+            if worker_type == WorkerType::Decode {
+                // A decode set leaves the classifier to its prefill hop: its own KV router is
+                // built without one, and with no prefill target nothing else builds one.
+                assert_eq!(instances.load(Ordering::Relaxed), 2);
+                cancellation.cancel();
+                continue;
+            }
             let request =
                 serde_json::from_value::<NvCreateChatCompletionRequest>(serde_json::json!({
                     "model": card.display_name,
