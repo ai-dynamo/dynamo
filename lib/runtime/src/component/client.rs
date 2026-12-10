@@ -3,7 +3,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::{BuildHasherDefault, Hasher},
     sync::{Arc, LazyLock, Mutex as StdMutex, Weak},
     time::Duration,
 };
@@ -11,6 +10,7 @@ use std::{
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use futures::StreamExt;
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -322,9 +322,11 @@ impl RoutingInstances {
 }
 
 /// Each discovered instance's registered device, keyed by instance id. An instance that
-/// reports no device is left out.
+/// reports no device is left out. A routing decision reads it once per worker under the
+/// admission lock, so it hashes with Fx instead of SipHash. Instance ids come from discovery,
+/// not from requests, so the map needs no collision resistance.
 #[derive(Debug, Default)]
-pub struct DeviceTypes(HashMap<u64, DeviceType, BuildHasherDefault<InstanceIdHasher>>);
+pub struct DeviceTypes(FxHashMap<u64, DeviceType>);
 
 impl DeviceTypes {
     fn new(instances: &[Instance]) -> Self {
@@ -340,30 +342,6 @@ impl DeviceTypes {
     /// discovered.
     pub fn get(&self, instance_id: u64) -> Option<&DeviceType> {
         self.0.get(&instance_id)
-    }
-}
-
-/// Mixes a `u64` instance id with one multiply and a rotate. A routing decision reads
-/// [`DeviceTypes`] once per worker under the admission lock, where the default SipHash cost
-/// about 8 ns a read. Instance ids come from discovery, not from requests, so the map needs no
-/// collision resistance. The map picks buckets from the low bits, and a product's low bits
-/// depend only on the id's low bits, so `finish` rotates the well-mixed high bits down.
-#[derive(Default)]
-struct InstanceIdHasher(u64);
-
-impl Hasher for InstanceIdHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(self.0 ^ u64::from(byte));
-        }
-    }
-
-    fn write_u64(&mut self, id: u64) {
-        self.0 = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
     }
 }
 
@@ -1311,23 +1289,6 @@ mod tests {
         drop(source_tx);
         assert!(client.wait_for_routable_instances().await.is_err());
         rt.shutdown();
-    }
-
-    /// Ids that share their low 20 bits still spread across the map's buckets.
-    #[test]
-    fn instance_id_hasher_spreads_high_bit_ids() {
-        let buckets: HashSet<u64> = (0..64u64)
-            .map(|high| {
-                let mut hasher = InstanceIdHasher::default();
-                hasher.write_u64((high << 20) | 1);
-                hasher.finish() & 63
-            })
-            .collect();
-        assert!(
-            buckets.len() > 32,
-            "only {} of 64 buckets used",
-            buckets.len()
-        );
     }
 
     /// The instance monitor rebuilds the device map when discovery changes, so a routing
