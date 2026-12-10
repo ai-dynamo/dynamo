@@ -178,44 +178,29 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
 	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
 	tests := []struct {
-		name          string
-		multinode     bool
-		replicas      int32
-		workloadOwner string // "dcd", "other", or "" for no existing workload
-		wantErr       string
-		wantReplicas  int32
+		name             string
+		multinode        bool
+		replicas         int32
+		workloadOwner    string // "dcd", "other", or "" for no existing workload
+		workloadReplicas int32
+		wantErr          string
+		wantReplicas     int32
 	}{
-		{name: "Deployment of a DCD scaled to zero is scaled down", replicas: 0, workloadOwner: "dcd", wantReplicas: 0},
-		{name: "LeaderWorkerSet of a DCD scaled to zero is scaled down", multinode: true, replicas: 0, workloadOwner: "dcd", wantReplicas: 0},
+		{name: "Deployment of a DCD scaled to zero is scaled down", replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
+		{name: "LeaderWorkerSet of a DCD scaled to zero is scaled down", multinode: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
 		{name: "missing Deployment of a DCD scaled to zero needs no scale-down", replicas: 0},
-		{name: "Deployment of a DCD that wants replicas keeps failing", replicas: 1, workloadOwner: "dcd", wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
-		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
-		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
+		{name: "Deployment above a DCD that still wants replicas is scaled down and keeps failing", replicas: 1, workloadOwner: "dcd", workloadReplicas: 2, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "Deployment of a DCD that wants replicas keeps failing", replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
+		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Create a DCD whose checkpointRef names a PodSnapshot that no longer exists")
 			ctx := context.Background()
-			var dcd *v1beta1.DynamoComponentDeployment
-			if tt.multinode {
-				dcd = multinodeLWSTestDCD(t, "worker")
-			} else {
-				dcd = betaDCD(t, &v1alpha1.DynamoComponentDeployment{
-					Name:      "worker",
-					Namespace: "default",
-					Spec: v1alpha1.DynamoComponentDeploymentSpec{
-						BackendFramework: string(dynamo.BackendFrameworkVLLM),
-						DynamoComponentDeploymentSharedSpec: v1alpha1.DynamoComponentDeploymentSharedSpec{
-							ServiceName:     "worker",
-							DynamoNamespace: new("default"),
-							ComponentType:   commonconsts.ComponentTypeWorker,
-							ExtraPodSpec: &v1alpha1.ExtraPodSpec{
-								MainContainer: &corev1.Container{Image: "test-image:latest"},
-							},
-						},
-					},
-				})
-				dcd.UID = "worker-uid"
+			dcd := multinodeLWSTestDCD(t, "worker")
+			if !tt.multinode {
+				dcd.Spec.Multinode = nil
 			}
 			dcd.Generation = 2
 			dcd.Spec.Replicas = new(tt.replicas)
@@ -227,18 +212,19 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			}
 			dcd.Spec.PodTemplate.Annotations[commonconsts.SnapshotCandidateCompatibilityHashAnnotation] = "compatibility-v1"
 
-			t.Log("Create the workload still running one replica of the old spec")
+			t.Log("Create the workload still running the old spec")
 			var workload client.Object
 			if tt.multinode {
 				workload = &leaderworkersetv1.LeaderWorkerSet{
 					Name: leaderworkerset.Name(dcd.Name), Namespace: "default",
-					Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+					Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(tt.workloadReplicas)},
+					Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: tt.workloadReplicas},
 				}
 			} else {
 				workload = &appsv1.Deployment{
 					Name: dcd.Name, Namespace: "default",
-					Spec:   appsv1.DeploymentSpec{Replicas: new(int32(1))},
-					Status: appsv1.DeploymentStatus{Replicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+					Spec:   appsv1.DeploymentSpec{Replicas: new(tt.workloadReplicas)},
+					Status: appsv1.DeploymentStatus{Replicas: tt.workloadReplicas},
 				}
 			}
 			owner := dcd
@@ -295,6 +281,7 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dcd), &stored))
 			require.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
 			require.NotNil(t, stored.Status.Component)
+			require.Equal(t, tt.workloadReplicas, stored.Status.Component.Replicas, "replica status comes from the live workload")
 			available := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
 			require.NotNil(t, available)
 			require.Equal(t, metav1.ConditionFalse, available.Status)

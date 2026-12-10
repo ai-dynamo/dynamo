@@ -445,7 +445,7 @@ The operator maintains observed state under `status`.
 
   For a Deployment-backed component, `Available` is `False` with reason `ContainerCrashLooping` while a not-Ready Pod that the Deployment selects, other than one being deleted, has a container that restarted at least twice and is down after a non-zero exit. During a rollout this includes Pods of the previous template. LeaderWorkerSet-backed components do not report it.
 
-  When `replicas` is `0` and the component's workload can no longer be rendered, for example because its `checkpointRef` PodSnapshot was deleted, the operator still scales the existing Deployment or LeaderWorkerSet to 0 replicas. `Available` is then `False` with reason `ScaledDownWithoutRender`, and its message includes the render error. With `replicas` above `0`, the same render error fails reconciliation and leaves the workload unchanged.
+  When the component's workload can no longer be rendered, for example because its `checkpointRef` PodSnapshot was deleted, the operator still lowers the existing Deployment or LeaderWorkerSet to `replicas` if it runs more. It never scales the workload up without a render. With `replicas` at `0`, `Available` is then `False` with reason `ScaledDownWithoutRender`, and its message includes the render error. With `replicas` above `0`, the render error still fails reconciliation.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
