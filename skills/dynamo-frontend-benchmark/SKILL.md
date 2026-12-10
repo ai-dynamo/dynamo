@@ -1,6 +1,6 @@
 ---
 name: dynamo-frontend-benchmark
-description: Benchmark and profile the Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker). Use when measuring frontend throughput/latency, A/B-testing a frontend change, or on-CPU/off-CPU profiling the frontend or mock workers to find bottlenecks; do not use for Kubernetes Nsight GPU profiling (profile-with-nsight-operator), deploying production GPU recipes (deploy-dynamo-recipe), router mode quick smoke checks (dynamo-router-starter), or diagnosing crashing cluster pods (troubleshoot-dynamo).
+description: Benchmark and profile the local Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker) - launch and tear down local topologies (start.sh, stop.sh) with pre-flight local endpoint checks (smoke.sh), drive aiperf load (run_aiperf.sh), post-process saved aiperf JSONL and folded perf/BCC stack artifacts offline (extract_throughput.py, analyze_folded.py), and optionally run privileged (sudo) host CPU/IRQ isolation (isolate.sh, unisolate.sh) or on-CPU/off-CPU kernel profiling (profile_oncpu.sh, capture_offcpu.sh). Use for frontend throughput/latency A/B tests and bottleneck profiling; do not use for Kubernetes Nsight GPU profiling (dynamo-profile-with-nsight-operator), deploying production GPU recipes (dynamo-deploy-recipe), configuring or comparing router modes (dynamo-router-starter), or diagnosing crashing cluster pods (dynamo-troubleshoot).
 license: Apache-2.0
 metadata:
   author: NVIDIA Dynamo Team <dynamo@nvidia.com>
@@ -29,13 +29,20 @@ variable under test. Bundled scripts are in `scripts/`; they all
 
 | Request | Correct Skill | Why |
 | --- | --- | --- |
-| Profile GPU workloads on Kubernetes with Nsight Systems (`nsys`) | `profile-with-nsight-operator` | Nsight operator targets live GPU pods, not CPU mock-worker frontend benches |
-| Deploy a `DynamoGraphDeployment` recipe on Kubernetes | `deploy-dynamo-recipe` | Production deployment is separate from local mock-worker benchmarking |
-| Smoke-test or compare router modes (`round-robin`, `kv`, `least-loaded`) on a frontend | `dynamo-router-starter` | Quick router setup does not require CPU isolation, `aiperf`, or BPF profiling |
-| Diagnose crashing pods, stuck PVCs, or failing cluster endpoints | `troubleshoot-dynamo` | Active cluster failure triage belongs to troubleshooting |
+| Profile GPU workloads on Kubernetes with Nsight Systems (`nsys`) | `dynamo-profile-with-nsight-operator` | Nsight operator targets live GPU pods, not CPU mock-worker frontend benches |
+| Deploy a `DynamoGraphDeployment` recipe on Kubernetes | `dynamo-deploy-recipe` | Production deployment is separate from local mock-worker benchmarking |
+| Configure or compare router modes (`round-robin`, `kv`, `least-loaded`) | `dynamo-router-starter` | Router mode setup does not require CPU isolation, `aiperf`, or BPF profiling |
+| Diagnose crashing pods, stuck PVCs, or failing cluster endpoints | `dynamo-troubleshoot` | Active cluster failure triage belongs to troubleshooting |
 
 When a request matches any row above, do not invoke `dynamo-frontend-benchmark`. Name
 the correct sibling skill, explain why `dynamo-frontend-benchmark` does not apply, and stop.
+
+## Permissions And Privileged Operations
+
+- **Default non-root scope:** Offline artifact analysis (`scripts/extract_throughput.py`, `scripts/analyze_folded.py`), local unisolated mock topologies (`ISOLATE=0` in `scripts/start.sh`, `scripts/stop.sh`), local pre-flight endpoint checks (`scripts/smoke.sh`), and `aiperf` load runs (`scripts/run_aiperf.sh`) run without `sudo`. The frontend binds to `0.0.0.0` by default; pass `--host 127.0.0.1` to `dynamo.frontend` to restrict access to loopback.
+- **Opt-in privileged (`sudo`) host management:** `scripts/isolate.sh` and `scripts/unisolate.sh` modify host cgroup slices (`bench.slice`, `system.slice`, `user.slice`), `irqbalance`, and `/proc/irq/*/smp_affinity_list`, and `ISOLATE=1` in `scripts/start.sh` uses `sudo systemd-run`. Require explicit user confirmation before any `sudo` invocation.
+- **Opt-in kernel tracing:** `scripts/profile_oncpu.sh` (non-root when `perf_event_paranoid<=1`) and `scripts/capture_offcpu.sh` (requires `sudo` for `offcputime-bpfcc` / `sched:sched_switch`) capture process stack traces that may include local paths or command arguments; require explicit user confirmation before running `sudo` or sharing traces externally.
+- **Rollback:** Stop launched processes with `bash scripts/stop.sh`. Run `sudo bash scripts/unisolate.sh` only after an isolated run (`scripts/isolate.sh` or `ISOLATE=1`).
 
 ## Instructions
 
@@ -267,7 +274,7 @@ python3 scripts/analyze_folded.py evals/files/offcpu_bcc.folded --offcpu
 
 Negative-case handoff (Kubernetes Nsight profiling):
 
-> Profiling GPU worker pods on Kubernetes with Nsight Systems belongs to `profile-with-nsight-operator`, not `dynamo-frontend-benchmark`.
+> Profiling GPU worker pods on Kubernetes with Nsight Systems belongs to `dynamo-profile-with-nsight-operator`, not `dynamo-frontend-benchmark`.
 
 ## Script reference (`scripts/`)
 - `env.sh` — config; **set `DYN_REPO`**; everything else overridable.
