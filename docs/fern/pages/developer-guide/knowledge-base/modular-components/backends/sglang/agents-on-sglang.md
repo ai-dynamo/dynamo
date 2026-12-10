@@ -142,7 +142,7 @@ bash examples/backends/sglang/launch/agg_agent.sh
 The frontend listens on port 8000 (override with `DYN_HTTP_PORT`). Worker metrics are on port 8081.
 
 > [!NOTE]
-> This script is a local convenience for development. On Kubernetes, assemble the same setup in a DGD: a `--router-mode kv` Frontend plus an SGLang worker carrying `--enable-streaming-session` (and any priority/eviction flags from the sections above), then `kubectl port-forward` the Frontend Service.
+> To use the same setup on Kubernetes, configure a DGD with `--router-mode kv` on the frontend and `--radix-eviction-policy priority` and `--kv-events-config` on the SGLang worker. Then use `kubectl port-forward` to access the frontend Service.
 
 ### Testing with OpenCode
 
