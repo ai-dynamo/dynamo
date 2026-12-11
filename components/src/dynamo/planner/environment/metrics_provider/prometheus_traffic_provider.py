@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.live_signals import LiveSignals
+from dynamo.planner.core.outcome_feedback import MAX_FEEDBACK_AGE_S
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.planner.environment.interface import (
     DeploymentStateSource,
@@ -118,8 +119,9 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             started = self._started_in_policy_interval(policy)
             if started is None:
                 logger.info(
-                    "No scrape of the frontend series is readable; %s has no "
-                    "request count for this tick",
+                    "The frontend series hold no scrape of the last %g s; %s "
+                    "has no request count for this tick",
+                    MAX_FEEDBACK_AGE_S,
                     policy,
                 )
                 return None
@@ -150,13 +152,21 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         a burst spread over that window, where replay hands it the requests
         of its own interval. A PromQL range of that interval holds too few
         samples to evaluate. The frontend series count the started requests
-        scrape by scrape; they were read at the start of this tick. None
-        while no scrape of them is readable."""
+        scrape by scrape; they were read at the start of this tick.
+
+        None while no scrape is readable, and while the newest one is older
+        than the feedback a policy accepts: series that stopped being fed
+        still hold their last scrapes, which are not this interval's."""
         feeder = self._signal_feeder
         if feeder is None:
             return None
+        signals = feeder.signals
+        newest_scrape_s = signals.read_at_s - signals.readable_lag_s
+        age_s = signals.time_of_read(time.time()) - newest_scrape_s
+        if age_s > MAX_FEEDBACK_AGE_S + 1e-6:
+            return None
         interval_s = getattr(self.config, policy).adjustment_interval_seconds
-        return feeder.signals.started_over(interval_s)
+        return signals.started_over(interval_s)
 
     async def _collect_metrics(
         self, interval_str: str, *, scope: Literal["traffic", "kv", "accept_length"]

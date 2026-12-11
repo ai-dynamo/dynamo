@@ -85,6 +85,16 @@ def test_started_requests_are_unknown_before_a_scrape_is_readable():
     assert signals.started_over(5.0) is None
 
 
+def test_the_series_are_as_old_as_when_they_were_read_for_one_scrape_interval():
+    signals = _signals()
+    signals.origin_s = 1000.0
+    signals.advance(34.5)
+    # A tick uses what it read a moment ago at the time it read it.
+    assert signals.time_of_read(1035.5) == 1034.5
+    # Series that were not read again are judged by the clock.
+    assert signals.time_of_read(1050.5) == 1050.5
+
+
 def test_window_must_be_fully_readable():
     signals = _signals()
     _feed_counts(signals, [10, 20])

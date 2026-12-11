@@ -243,23 +243,10 @@ class _PolicyEnginePropose:
         self._series = series
 
     def _series_time(self, now_s: float) -> float:
-        """The time this tick's frontend series were read at.
-
-        A live tick reads Prometheus first and decides once the other
-        observations are collected. A scrape is up to 10 s old when it is
-        read, which is as old as the policies accept: judged at the time of
-        the decision, it would be refused in every tick of a planner whose
-        ticks fall late in a scrape interval. The time of the read stands
-        for the tick while it is less than one scrape interval ago. Series
-        that were not refreshed leave the planner's clock in force, and turn
-        stale."""
+        """The time this tick's frontend series were read at: the feedback
+        is as old as it was then (``LiveSignals.time_of_read``)."""
         series = self._series
-        if series is None:
-            return now_s
-        waited = now_s - series.read_at_s
-        if 0.0 <= waited < series.scrape_interval_s:
-            return series.read_at_s
-        return now_s
+        return now_s if series is None else series.time_of_read(now_s)
 
     def _read_frontend_series(self, tick_input: TickInput) -> None:
         """Hand the policy the scrapes that became readable since the last tick."""

@@ -20,6 +20,8 @@ from typing import Any
 
 # The sampling interval the consumers of this feedback were derived at.
 COMPLETION_FEEDBACK_INTERVAL_S = 5.0
+# The oldest sample a decision may read.
+MAX_FEEDBACK_AGE_S = 10.0
 
 
 def resident_workers(snapshot, pool):
@@ -198,7 +200,7 @@ class OutcomeFeedback:
         at = self.latest["sampled_at_ms"] / 1000
         if at > now_s + 1e-6:
             raise ValueError("future telemetry must not enter a decision")
-        if now_s - at > 10 + 1e-6:
+        if now_s - at > MAX_FEEDBACK_AGE_S + 1e-6:
             raise ValueError("completion feedback is stale")
         if not self._windows:
             return None

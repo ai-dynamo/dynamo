@@ -304,9 +304,9 @@ Requirements and limits:
   (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
   read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
   change that limit.
-- A live Planner takes the request rate from the same series: the requests the frontend
-  started over the policy's `adjustment_interval_seconds`, up to the newest readable scrape.
-  The request lengths and the KV hit rate are averages over
+- A live Planner takes the request rate from the same series, under the same 10-second
+  limit: the requests the frontend started over the policy's `adjustment_interval_seconds`,
+  up to the newest readable scrape. The request lengths and the KV hit rate are averages over
   `throughput_adjustment_interval_seconds`. Replay hands a policy the requests of its interval
   as the simulator counts them, without the scrape lag.
 - `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay

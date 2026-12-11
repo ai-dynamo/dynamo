@@ -403,6 +403,22 @@ class LiveSignals:
         date (the clock of the last ``advance``)."""
         return self.origin_s + self._now_s
 
+    def time_of_read(self, now_s: float) -> float:
+        """The time this tick's series were read at, on the planner's clock.
+
+        A live tick reads Prometheus first and uses the series once its
+        other observations are collected. A scrape is up to 10 s old when it
+        is read, which is as old as the whole-fleet policies accept: judged
+        at the time of use, it would be refused in every tick of a planner
+        whose ticks fall late in a scrape interval. The time of the read
+        stands for the tick while it is less than one scrape interval before
+        ``now_s``. Series that were not refreshed leave ``now_s`` in force,
+        and turn stale."""
+        waited = now_s - self.read_at_s
+        if 0.0 <= waited < self.scrape_interval_s:
+            return self.read_at_s
+        return now_s
+
     @property
     def readable_lag_s(self) -> float:
         """How far the newest readable scrape is behind the clock: the lag

@@ -3,6 +3,7 @@
 
 import asyncio
 import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -408,8 +409,10 @@ async def test_direct_accept_length_is_responsive_and_cancellation_safe(
     assert provider.metrics_state == Metrics()
 
 
-def _policy_provider(interval_s: int, series: LiveSignals):
-    """A provider under ``agent_scaling`` whose frontend series are ``series``."""
+def _policy_provider(interval_s: int, series: LiveSignals, read_ago_s: float = 0.0):
+    """A provider under ``agent_scaling`` whose frontend series are
+    ``series``, read ``read_ago_s`` before now."""
+    series.origin_s = time.time() - read_ago_s - (series.read_at_s - series.origin_s)
     config = PlannerConfig.model_validate(
         {
             "namespace": "base-ns",
@@ -478,6 +481,34 @@ async def test_a_fleet_policy_reads_the_requests_started_in_its_own_interval(
     assert observation.kv_hit_rate == 0.5
     assert provider.metrics_state.num_req == 150.0
     assert provider.metrics_state.traffic_window_s == 180
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fed_until_s,read_ago_s",
+    [
+        # The feeder is two scrapes behind: the newest scrape is 15 s old.
+        (15.0, 0.0),
+        # The series were last read 20 s ago, with a scrape of 5 s then.
+        (None, 20.0),
+    ],
+)
+async def test_a_fleet_policy_reads_no_traffic_from_series_that_stopped(
+    fed_until_s, read_ago_s
+):
+    series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
+    for end_s in (5, 10, 15, 20, 25):
+        series.add_started(end_s, 30.0)
+    series.advance(30.0, fed_until_s=fed_until_s)
+    provider, patches = _policy_provider(5, series, read_ago_s)
+    try:
+        await provider.refresh_live_signals()
+        observation = await provider.collect_traffic()
+    finally:
+        for started_patch in patches:
+            started_patch.stop()
+
+    assert observation is None
 
 
 @pytest.mark.asyncio
