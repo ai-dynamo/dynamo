@@ -164,8 +164,7 @@ fn apply_deprecated_overlap_score_weight_override_option(
 pub enum RouterPrefillLoadModel {
     #[default]
     None,
-    // v1.9 is the first release whose worker cards write "ais"; v1.8.0 and
-    // earlier write "aic", so readers keep the "aic" alias.
+    // Readers keep the "aic" alias: v1.8.0 and earlier worker cards write "aic".
     // TODO(v1.11): remove the wire "aic" alias when v1.8 writers leave N-2.
     #[serde(rename = "ais", alias = "aic")]
     Ais,
