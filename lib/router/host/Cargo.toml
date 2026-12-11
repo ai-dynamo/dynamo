@@ -69,7 +69,6 @@ dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }
 dynamo-tokenizers = { workspace = true }
 bytes = { workspace = true }
-ndarray = "0.16"
 rstest = "0.18.2"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
