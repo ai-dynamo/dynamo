@@ -173,7 +173,7 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.lora.is_some())?;
-        let excluded_for_lora = if explicit.is_none() {
+        let excluded_for_phase = if explicit.is_none() {
             request
                 .content()
                 .migration_state
@@ -184,8 +184,8 @@ impl RoutingHost {
             Vec::new()
         };
         let filter_excluded = |mut ids: Vec<u64>| {
-            if !excluded_for_lora.is_empty() {
-                ids.retain(|id| !excluded_for_lora.contains(id));
+            if !excluded_for_phase.is_empty() {
+                ids.retain(|id| !excluded_for_phase.contains(id));
             }
             ids
         };
@@ -290,8 +290,24 @@ impl RoutingHost {
 
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
-        self.prepare_handoff_context(&request, &mut guard);
+        self.prepare_handoff_context(&request, phase, &mut guard);
         guard.begin_dispatch(&phase_label, request.content());
+        let migration_fallback = if target_constraint.is_none()
+            && candidate_fallback.is_none()
+            && !excluded_for_phase.is_empty()
+        {
+            self.inner
+                .with_selectable_worker_ids(|ids| {
+                    ids.iter()
+                        .copied()
+                        .filter(|id| !excluded_for_phase.contains(id))
+                        .collect::<HashSet<u64>>()
+                })
+                .ok()
+        } else {
+            None
+        };
+        let fallback_workers = candidate_fallback.or(migration_fallback);
         let dispatch_result = if is_direct && !has_affinity_session {
             let target = target_constraint.expect("Direct routing requires an explicit target");
             await_with_cleanup_policy(
@@ -348,6 +364,7 @@ impl RoutingHost {
                 self.inner.dispatch_preselected_prepared(
                     request,
                     initial_worker,
+                    fallback_workers.as_ref(),
                     |request, worker_id| {
                         let occupancy = guard.retarget_worker(worker_id);
                         let target = target_for_worker(worker_id);
@@ -369,7 +386,7 @@ impl RoutingHost {
                 self.inner.direct_within_prepared(
                     request,
                     initial_worker,
-                    candidate_fallback.as_ref(),
+                    fallback_workers.as_ref(),
                     |request, worker_id| {
                         if let Some(policy) = self.lora.as_ref() {
                             policy.check_selected(

@@ -178,6 +178,7 @@ where
         &self,
         request: SingleIn<T>,
         instance_id: u64,
+        allowed_fallback: Option<&HashSet<u64>>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -191,7 +192,7 @@ where
         self.dispatch_with_fault_detection(
             instance_id,
             request,
-            TransportFallback::Allow,
+            allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within),
             OverloadCheck::Required,
             |request, instance| prepare(request, instance.id()),
         )

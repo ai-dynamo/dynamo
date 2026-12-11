@@ -1251,7 +1251,7 @@ where
 /// Impls MUST surface faults as top-level [`crate::error::ErrorType`] variants
 /// (`CannotConnect` / `Disconnected` / `ConnectionTimeout` / `ResponseTimeout` /
 /// `WorkerOverloaded` / `ResourceExhausted` / `Cancelled`), or
-/// `wrap_with_fault_detection`'s
+/// `wrap_with_fault_detection_with_policy`'s
 /// report-down / overload / migration won't fire.
 ///
 /// The removal watcher behind `on_instance_removed` / `on_instance_added` is

@@ -220,16 +220,6 @@ where
     /// `is_inhibited` errors trigger `report_instance_down`; the timeout
     /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
     /// `ResponseTimeout` and quarantines the worker.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(super) fn wrap_with_fault_detection(
-        &self,
-        stream: anyhow::Result<ManyOut<U>>,
-        instance_id: u64,
-        route_span: tracing::Span,
-    ) -> anyhow::Result<ManyOut<U>> {
-        self.wrap_with_fault_detection_with_policy(stream, instance_id, route_span, false)
-    }
-
     pub(super) fn wrap_with_fault_detection_with_policy(
         &self,
         stream: anyhow::Result<ManyOut<U>>,
@@ -514,10 +504,11 @@ mod tests {
 
         let refuse = |router: &PushRouter<u64, TestResponse>, dp_rank: Option<u32>| {
             let error = router
-                .wrap_with_fault_detection(
+                .wrap_with_fault_detection_with_policy(
                     Err(admission_refusal(dp_rank).into()),
                     instance_id,
                     tracing::Span::none(),
+                    false,
                 )
                 .expect_err("the refusal propagates");
             assert!(
@@ -558,10 +549,11 @@ mod tests {
             .error_type(ErrorType::CannotConnect)
             .message("connection refused")
             .build();
-        let _ = router.wrap_with_fault_detection(
+        let _ = router.wrap_with_fault_detection_with_policy(
             Err(connection_failure.into()),
             instance_id,
             tracing::Span::none(),
+            false,
         );
         assert!(
             !client.instance_ids_avail().contains(&instance_id),
@@ -611,10 +603,11 @@ mod tests {
                     )
                     .build();
                 let returned = router
-                    .wrap_with_fault_detection(
+                    .wrap_with_fault_detection_with_policy(
                         Err(error.into()),
                         instance_id,
                         tracing::Span::none(),
+                        false,
                     )
                     .unwrap_err();
                 assert!(returned.to_string().contains(SECRET));
@@ -625,10 +618,11 @@ mod tests {
                 .message(SECRET)
                 .build();
             let returned = router
-                .wrap_with_fault_detection(
+                .wrap_with_fault_detection_with_policy(
                     Err(fault.clone().into()),
                     instance_id,
                     tracing::Span::none(),
+                    false,
                 )
                 .unwrap_err();
             assert!(returned.to_string().contains(SECRET));
@@ -638,7 +632,12 @@ mod tests {
                 Context::new(()).context(),
             );
             let mut stream = router
-                .wrap_with_fault_detection(Ok(input), instance_id, tracing::Span::none())
+                .wrap_with_fault_detection_with_policy(
+                    Ok(input),
+                    instance_id,
+                    tracing::Span::none(),
+                    false,
+                )
                 .unwrap();
             let returned = stream.next().await.unwrap().err().unwrap();
             assert_eq!(returned.message(), SECRET);

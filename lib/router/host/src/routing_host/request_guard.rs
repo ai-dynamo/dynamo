@@ -827,6 +827,25 @@ impl RequestGuard {
             &handoff_state.decode_client,
         );
         if let Some(state) = self.migration_state.as_ref() {
+            let excluded_prefill = state.excluded_worker_ids_for_phase(
+                dynamo_frontend_protocols::request_state::tracker::RequestPhase::Prefill,
+            );
+            let has_alternate_prefill = match handoff.prefill_client.as_ref() {
+                Some(client) => client
+                    .instance_ids_avail()
+                    .into_iter()
+                    .any(|id| id != prefill_worker_id && !excluded_prefill.contains(&id)),
+                None => {
+                    let excluded_other = excluded_prefill
+                        .iter()
+                        .filter(|&&id| id != prefill_worker_id)
+                        .count();
+                    handoff
+                        .available_prefill_workers
+                        .saturating_sub(excluded_other)
+                        > 1
+                }
+            };
             match outcome {
                 HandoffBlameOutcome::QuarantinedDecode => {
                     state.record_failure(decode_worker_id, error);
@@ -834,7 +853,7 @@ impl RequestGuard {
                 HandoffBlameOutcome::SuspectPrefill {
                     prefill_quarantined,
                 } => {
-                    if handoff.available_prefill_workers > 1 || prefill_quarantined {
+                    if has_alternate_prefill || prefill_quarantined {
                         state.record_prefill_failure(prefill_worker_id, error);
                     } else {
                         state.record_failure(decode_worker_id, error);

@@ -442,8 +442,12 @@ impl RoutingHost {
     fn prepare_handoff_context(
         &self,
         request: &SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
         guard: &mut RequestGuard,
     ) {
+        if phase != RequestPhase::Decode {
+            return;
+        }
         let Some(prefill_worker_id) = request
             .content()
             .routing
@@ -452,15 +456,18 @@ impl RoutingHost {
         else {
             return;
         };
-        request
-            .context()
-            .set_defer_pre_first_output_quarantine(true);
-        let handoff = request
+        let Some(handoff) = request
             .get_optional::<PrefillHandoffContext>(PREFILL_HANDOFF_CONTEXT_KEY)
             .ok()
             .flatten()
-            .map(|arc| (*arc).clone());
-        guard.set_prefill_handoff(prefill_worker_id, handoff, self.inner.client.clone());
+            .map(|arc| (*arc).clone())
+        else {
+            return;
+        };
+        request
+            .context()
+            .set_defer_pre_first_output_quarantine(true);
+        guard.set_prefill_handoff(prefill_worker_id, Some(handoff), self.inner.client.clone());
     }
 
     pub(crate) fn kv_router_if_enabled(&self) -> Option<&Arc<KvRouter>> {
