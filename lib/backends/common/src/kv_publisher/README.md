@@ -42,6 +42,9 @@ The cap is checked after each complete source event, so it bounds coalescing
 without splitting an individual source event. Recurrent checkpoint mutations
 wait in a lane of their own: they do not split an attention run, and checkpoint
 stores merge up to the cap because they have no parent chain.
+A source that enables `recurrent_groups` must leave `mm_request_cache_scope`
+disabled. A checkpoint carries the engine's positional block ID, while span
+translation replaces attention block IDs with Dynamo routing IDs.
 
 With `batching_timeout_ms` set to `None` or `0`, the processor flushes the
 compatible tail at each native-list boundary. Compatible events inside that
