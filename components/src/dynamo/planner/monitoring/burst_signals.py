@@ -5,8 +5,9 @@
 ``burst_scaling`` options use from Prometheus.
 
 One range query per refresh returns the raw cumulative series (the counter of
-started requests; TTFT and input-length histograms; ``_sum`` / ``_count`` of
-the ITL and output-length histograms) at the scrape grid. The increments
+started requests and, by status, of ended ones; TTFT and input-length
+histograms; ``_sum`` / ``_count`` of the ITL and output-length histograms) at
+the scrape grid. The increments
 between two grid points are computed here, per series and aware of counter
 resets, then summed over the frontend pods. That is what ``increase()`` would
 return for a window of whole scrapes, without its extrapolation and without
@@ -48,12 +49,14 @@ logger = logging.getLogger(__name__)
 _FRONTEND = prometheus_names.name_prefix.FRONTEND
 _NAMES = prometheus_names.frontend_service
 STARTED = f"{_FRONTEND}_{_NAMES.REQUESTS_STARTED_TOTAL}"
+ENDED = f"{_FRONTEND}_{_NAMES.REQUESTS_TOTAL}"
 TTFT = f"{_FRONTEND}_{_NAMES.TIME_TO_FIRST_TOKEN_SECONDS}"
 ITL = f"{_FRONTEND}_{_NAMES.INTER_TOKEN_LATENCY_SECONDS}"
 ISL = f"{_FRONTEND}_{_NAMES.INPUT_SEQUENCE_TOKENS}"
 OSL = f"{_FRONTEND}_{_NAMES.OUTPUT_SEQUENCE_TOKENS}"
 SERIES = (
     STARTED,
+    ENDED,
     f"{TTFT}_bucket",
     f"{TTFT}_sum",
     f"{TTFT}_count",
@@ -182,6 +185,9 @@ class PrometheusSignalFeeder:
             ):
                 continue
             le = labels.pop("le", "")
+            if name == ENDED:
+                # Summed per status, as a histogram is per bucket.
+                le = labels.get("status", "")
             key: _SeriesKey = (name, tuple(sorted(labels.items())) + (("le", le),))
             points: dict[int, float] = {}
             for timestamp, raw in series.get("values") or []:
@@ -272,6 +278,12 @@ class PrometheusSignalFeeder:
         for j in range(first + 1, last + 1):
             end_s = j * step  # closes bin j - 1
             signals.add_started(end_s, plain(STARTED, j))
+            by_status = increments.get(ENDED, {})
+            signals.add_ended(
+                end_s,
+                sum(points.get(j, 0.0) for points in by_status.values()),
+                by_status.get(_NAMES.status.SUCCESS, {}).get(j, 0.0),
+            )
             signals.add_mean(
                 "itl", end_s, plain(f"{ITL}_count", j), plain(f"{ITL}_sum", j)
             )

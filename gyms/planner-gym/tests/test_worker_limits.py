@@ -52,6 +52,21 @@ def test_the_fleet_search_is_bounded_by_the_gpu_budget():
     assert targets == ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (3, 1))
 
 
+def test_the_fleet_search_skips_pairs_that_high_minimums_rule_out():
+    # One fleet among 50,001 x 50,001 pairs of replica bounds.
+    targets = WorkerLimits(1, 200_000).targets(
+        topology="disagg",
+        gpu_budget=100_000,
+        prefill_gpus=1,
+        decode_gpus=1,
+        min_prefill=50_000,
+        max_prefill=100_000,
+        min_decode=50_000,
+        max_decode=100_000,
+    )
+    assert targets == ((50_000, 50_000),)
+
+
 @pytest.mark.parametrize("topology", ["agg", "disagg"])
 def test_bounding_the_search_keeps_every_feasible_fleet(topology):
     limits = WorkerLimits(2, 9)

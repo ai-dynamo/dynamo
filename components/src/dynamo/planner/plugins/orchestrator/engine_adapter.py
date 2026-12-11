@@ -147,7 +147,6 @@ from dynamo.planner.reconfiguration import (
 
 log = logging.getLogger(__name__)
 
-# Builtin name of each whole-fleet policy of the config.
 _POLICY_BUILTINS = {"mpc_scaling": "mpc_propose", "agent_scaling": "agent_propose"}
 
 

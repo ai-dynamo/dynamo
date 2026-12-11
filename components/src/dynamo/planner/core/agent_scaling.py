@@ -485,6 +485,24 @@ class AgentAutoscaler:
             with self._log_path.open("a", encoding="utf-8") as log:
                 log.write(json.dumps(record, allow_nan=False) + "\n")
 
+    def _within_limits(self, fleet: dict[Role, int]) -> dict[Role, int]:
+        """``fleet``, or the feasible fleet below it when the GPU budget or
+        the worker limits do not allow it: the one that keeps the most GPUs,
+        then the most workers, without adding a worker to a pool."""
+        pair = (fleet.get("prefill", 0), fleet["decode"])
+        targets = self._policy.targets
+        if pair in targets:
+            return fleet
+        costs = self._policy.costs
+        below = [t for t in targets if t[0] <= pair[0] and t[1] <= pair[1]]
+        if not below:
+            return fleet
+        prefill, decode = max(
+            below,
+            key=lambda t: (t[0] * costs[0] + t[1] * costs[1], t[0] + t[1], t[1]),
+        )
+        return {role: prefill if role == "prefill" else decode for role in self._roles}
+
     def _observed_fleet(self, tick_input: TickInput) -> dict[str, int | None]:
         """Workers of each pool as observed: expected, else ready."""
         wc = tick_input.worker_counts
@@ -509,17 +527,18 @@ class AgentAutoscaler:
             )
             for role in self._roles
         }
-        bounded = {
-            role: min(current[role], self._bounds[role][1]) for role in self._roles
-        }
+        bounded = self._within_limits(
+            {role: min(current[role], self._bounds[role][1]) for role in self._roles}
+        )
         observed = self._observed_fleet(tick_input)
         if any(
             observed[role] is not None and observed[role] != bounded[role]
             for role in self._roles
         ):
-            # A fleet outside the replica bounds is brought back inside them:
+            # A fleet outside the replica bounds or above the GPU budget, as
+            # after a runtime change of either, is brought back inside them:
             # there is no decision to make, and its telemetry would not match
-            # a fleet within the bounds.
+            # a feasible fleet.
             self._record(
                 {
                     "schema_version": 1,

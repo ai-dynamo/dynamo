@@ -11,8 +11,9 @@ the frontend's series instead (``live_signals.py``), one scrape at a time.
 ``FrontendFeedback`` turns every readable scrape into a sample of the same
 form, so a policy reads both sources the same way.
 
-What a scrape gives exactly: the requests that completed, the mean TTFT and
-the mean ITL. What it gives approximately:
+What a scrape gives exactly: the requests that ended and those of them that
+succeeded (the frontend's request counter by status), the mean TTFT and the
+mean ITL. What it gives approximately:
 
 * the share of requests within the TTFT objective is read from the TTFT
   histogram. The observations of the bucket that holds the objective are
@@ -27,9 +28,10 @@ the mean ITL. What it gives approximately:
   and the share above, so the pairs hold what the scrape knows and no more;
 * GPU-seconds are integrated from the worker counts the planner observes. A
   worker that is draining is not seen and not counted;
-* a request of one output token cannot be told apart from the others, and a
-  request that failed is not counted: the frontend's failure counter does not
-  name the model.
+* a request of one output token cannot be told apart from the others;
+* a stream that fails or is cancelled after its first tokens is ended and
+  not completed, but its TTFT and token gaps are in the histograms the
+  shares are read from.
 
 Samples carry the time of the scrape they describe, which is one scrape lag
 older than the planner's clock. The series keep their own clock; its fixed
@@ -148,7 +150,7 @@ class FrontendFeedback:
         self._baseline_sent = False
         # Cumulative counters of the samples, and what a whole count leaves over.
         self._terminal = self._completed = self._good = 0
-        self._carry = {"completed": 0.0, "good": 0.0}
+        self._carry = {"completed": 0.0, "failed": 0.0, "good": 0.0}
         # The latest shares and means, kept for a scrape that observed none.
         self._ttft_share = self._itl_share = 1.0
         self._typical_ttft_ms: Optional[float] = None
@@ -303,11 +305,12 @@ class FrontendFeedback:
         if scrape.itl_count > 0:
             self._mean_itl_ms = scrape.itl_sum_s / scrape.itl_count * 1000.0
         completed = self._whole("completed", scrape.completed)
+        failed = self._whole("failed", max(0.0, scrape.ended - scrape.completed))
         good = self._whole(
             "good", completed * self._ttft_share * self._itl_share, limit=completed
         )
         self._completed += completed
-        self._terminal += completed
+        self._terminal += completed + failed
         self._good += good
         sample = self._sample("periodic", start_s, end_s)
         pairs = self._latency_pairs(scrape, completed)

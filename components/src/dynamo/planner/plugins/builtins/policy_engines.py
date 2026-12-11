@@ -157,7 +157,6 @@ class _PolicyEnginePropose:
         # make up one interval; and the last sample handed to the policy.
         self._partial: list[Mapping[str, Any]] = []
         self._last_sample: Optional[Mapping[str, Any]] = None
-        # The frontend's series and what turns them into feedback samples.
         self._series: Optional[LiveSignals] = None
         self._frontend_feedback: Optional[FrontendFeedback] = None
         # The frame last decoded for each rank, with its payload: a rank that

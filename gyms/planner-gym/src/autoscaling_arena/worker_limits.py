@@ -36,26 +36,33 @@ class WorkerLimits:
             raise ValueError("worker limits require agg or disagg topology")
         if decode_gpus < 1 or (topology == "disagg" and prefill_gpus < 1):
             raise ValueError("active pools must have positive GPU costs")
-        # A pool larger than the budget affords fails the GPU check below, so
-        # the search stops there instead of walking up to max_total.
+        # Only the pairs within the limits are visited: the prefill counts
+        # that leave room for min_decode workers and, for each, the decode
+        # counts that make a fleet with it. Wide replica bounds under a small
+        # GPU budget then cost nothing.
         d_max = min(
             self.max_total, max_decode or self.max_total, gpu_budget // decode_gpus
         )
+        prefills = range(1)
         if topology == "disagg":
             p_max = min(
-                self.max_total,
+                self.max_total - min_decode,
                 max_prefill or self.max_total,
-                gpu_budget // prefill_gpus,
+                (gpu_budget - min_decode * decode_gpus) // prefill_gpus,
             )
-            prefills = range(min_prefill, p_max + 1)
-        else:
-            prefills = (0,)
+            prefills = range(max(min_prefill, self.min_total - d_max), p_max + 1)
         return tuple(
             (p, d)
             for p in prefills
-            for d in range(min_decode, d_max + 1)
-            if self.min_total <= p + d <= self.max_total
-            and p * prefill_gpus + d * decode_gpus <= gpu_budget
+            for d in range(
+                max(min_decode, self.min_total - p),
+                min(
+                    d_max,
+                    self.max_total - p,
+                    (gpu_budget - p * prefill_gpus) // decode_gpus,
+                )
+                + 1,
+            )
         )
 
 

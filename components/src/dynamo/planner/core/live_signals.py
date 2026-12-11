@@ -146,15 +146,17 @@ class HistWindow:
 class ScrapeBin:
     """What one scrape interval ``(start_s, end_s]`` added to the series.
 
+    ``ended`` requests ended in the interval, and ``completed`` of them
+    succeeded: the frontend's request counter by status. A stream that failed
+    or was cancelled after its first tokens is ended, not completed.
     ``ttft_buckets`` holds the count of every finite bucket of the TTFT
-    histogram (``ttft_edges_s``), then of +Inf. ``completed`` is the count of
-    the output-length histogram: the frontend observes it once per completed
-    request. ``itl_buckets`` holds the token gaps the same way: the frontend
-    observes the ITL once per token."""
+    histogram (``ttft_edges_s``), then of +Inf. ``itl_buckets`` holds the
+    token gaps the same way: the frontend observes the ITL once per token."""
 
     start_s: float
     end_s: float
     started: float
+    ended: float
     completed: float
     ttft_edges_s: tuple[float, ...]
     ttft_buckets: tuple[float, ...]
@@ -233,6 +235,8 @@ class LiveSignals:
         self._retain_bins = math.ceil(retention_s / self.scrape_interval_s)
         self._first_bin = 0
         self._started = _Bins(1)
+        # Per bin: the requests that ended, and those of them that succeeded.
+        self._ended = _Bins(2)
         self._edges: dict[str, tuple[float, ...]] = {
             "ttft": tuple(ttft_edges_s),
             "isl": tuple(isl_edges),
@@ -282,7 +286,12 @@ class LiveSignals:
         oldest = self._visible_bins() - self._retain_bins
         if oldest - self._first_bin >= _DROP_CHUNK:
             self._first_bin = oldest
-            for bins in (self._started, *self._hists.values(), *self._means.values()):
+            for bins in (
+                self._started,
+                self._ended,
+                *self._hists.values(),
+                *self._means.values(),
+            ):
                 bins.drop_before(oldest)
 
     def set_edges(self, metric: HistogramName, edges: Sequence[float]) -> None:
@@ -299,6 +308,14 @@ class LiveSignals:
         row = self._started.row(self.bin_of(end_s))
         if row is not None:
             row[0] += started
+
+    def add_ended(self, end_s: float, ended: float, succeeded: float) -> None:
+        """Requests that ended, and those of them that succeeded, in an
+        interval ending at ``end_s`` that does not span a scrape."""
+        row = self._ended.row(self.bin_of(end_s))
+        if row is not None:
+            row[0] += ended
+            row[1] += succeeded
 
     def add_mean(
         self,
@@ -412,11 +429,12 @@ class LiveSignals:
         itl = self._hists["itl"].total(index, index + 1)
         _, ttft_sum = self._means["ttft"].total(index, index + 1)
         itl_count, itl_sum = self._means["itl"].total(index, index + 1)
-        completed, _ = self._means["osl"].total(index, index + 1)
+        ended, completed = self._ended.total(index, index + 1)
         return ScrapeBin(
             start_s=index * self.scrape_interval_s,
             end_s=(index + 1) * self.scrape_interval_s,
             started=self._started.value(index),
+            ended=ended,
             completed=completed,
             ttft_edges_s=self._edges["ttft"],
             ttft_buckets=tuple(ttft),

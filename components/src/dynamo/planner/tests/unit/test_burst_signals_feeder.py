@@ -173,6 +173,29 @@ def test_histograms_use_the_le_labels():
     assert hist.share_above(1.0) == pytest.approx(0.1)
 
 
+def test_ended_requests_are_counted_by_status():
+    prom = FakePrometheus()
+    # Per second: eight requests succeed, one fails and one is cancelled.
+    for per_second, status, error_type in (
+        (8.0, "success", "none"),
+        (1.0, "error", "internal"),
+        (1.0, "error", "cancelled"),
+    ):
+        prom.add(
+            burst_signals.ENDED,
+            _rate(per_second),
+            endpoint="chat_completions",
+            request_type="stream",
+            status=status,
+            error_type=error_type,
+        )
+    signals = _feeder(prom).refresh(T0, MODEL)
+
+    newest = signals.scrape_bin(signals.readable_bins() - 1)
+    assert newest.ended == pytest.approx(50.0)
+    assert newest.completed == pytest.approx(40.0)
+
+
 def test_means_and_input_length_histogram():
     prom = FakePrometheus()
     prom.add(f"{burst_signals.ITL}_count", _rate(1000.0))

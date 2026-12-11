@@ -73,8 +73,11 @@ class ReplaySignalFeeder:
         # together, at the end of the telemetry interval it completed in.
         self._at_completion = planner_config.fleet_policy() is not None
         # (interval_start_s, sampled_at_s, [(ttft_ms, itl_ms | None)],
-        #  completions, mean osl, mean isl) since the last scaling tick.
-        self._inbox: list[tuple[float, float, list, int, float, float]] = []
+        #  completions, mean osl, mean isl, ended requests) since the last
+        #  scaling tick.
+        self._inbox: list[tuple[float, float, list, int, float, float, int]] = []
+        # The ended requests the telemetry counted up to its last sample.
+        self._ended_before = 0
         self.telemetry_samples = 0
 
     @property
@@ -86,7 +89,15 @@ class ReplaySignalFeeder:
         next scaling tick (telemetry fires before scaling at one time)."""
         feedback = sample.get("completion_feedback") or {}
         pairs = feedback.get("latency_samples") or []
-        if not pairs:
+        population = int(feedback.get("latency_population") or len(pairs))
+        # The frontend counts every request that ends, by status: the ones
+        # that did not complete have no latencies here.
+        ended = population
+        counted = feedback.get("terminal_requests")
+        if counted is not None:
+            ended = max(population, int(counted) - self._ended_before)
+            self._ended_before = int(counted)
+        if not pairs and ended <= 0:
             return
         traffic = sample.get("traffic") or {}
         self._inbox.append(
@@ -94,9 +105,10 @@ class ReplaySignalFeeder:
                 sample["interval_start_ms"] / 1000.0,
                 sample["sampled_at_ms"] / 1000.0,
                 pairs,
-                int(feedback.get("latency_population") or len(pairs)),
+                population,
                 float(traffic.get("avg_osl") or 0.0),
                 float(traffic.get("avg_isl") or 0.0),
+                ended,
             )
         )
 
@@ -120,8 +132,11 @@ class ReplaySignalFeeder:
                 else:
                     signals.add_started(end_s, started * share)
                     signals.add_mean("osl", end_s, done * share, osl_sum * share)
-        for start_s, end_s, pairs, population, avg_osl, avg_isl in self._inbox:
+        for start_s, end_s, pairs, population, avg_osl, avg_isl, ended in self._inbox:
             completed_s = end_s if self._at_completion else (start_s + end_s) / 2.0
+            signals.add_ended(completed_s, ended, population)
+            if not pairs:
+                continue
             # The feedback keeps at most 64 pairs per interval (a uniform
             # sample): weight them up to the number of completions.
             weight = population / len(pairs)

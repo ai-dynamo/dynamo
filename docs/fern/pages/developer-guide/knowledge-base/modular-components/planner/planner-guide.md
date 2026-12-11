@@ -294,8 +294,9 @@ Requirements and limits:
   missing measurement: without feedback a policy holds the fleet, and the tick records a
   rejected proposal (`mpc_scale_no_feedback` or `agent_scale_no_feedback`).
 - `feedback: frontend`, the default, reads the outcomes from the frontend's Prometheus series,
-  one 5-second scrape at a time: the completed requests and the TTFT and ITL histograms. A live
-  Planner reads them from Prometheus, and replay emulates them. The share of requests within an
+  one 5-second scrape at a time: the requests that ended and those of them that succeeded
+  (`requests_total` by status), and the TTFT and ITL histograms. A live Planner reads them from
+  Prometheus, and replay emulates them. The share of requests within an
   objective is read from the histogram bucket that holds it, so its resolution is the bucket
   width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
   gaps, not requests. Prometheus must scrape the frontend every 5 seconds
@@ -307,8 +308,8 @@ Requirements and limits:
   only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
   that to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or
   `evaluation.sla`).
-- A fleet outside the minimum endpoints or `max_replicas` is first brought back inside them.
-  `agent_scaling` does that without asking the model.
+- A fleet outside the minimum endpoints, `max_replicas`, or the GPU budget is first brought back
+  inside them. `agent_scaling` does that without asking the model.
 - On 24 short traces of the Autoscaling Gym, `mpc_scaling` on the emulated frontend series
   reached 97% of the goodput per GPU it reaches on telemetry feedback (77% on the worst trace).
 - The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,

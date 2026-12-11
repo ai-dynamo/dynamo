@@ -31,13 +31,14 @@ def feedback(**settings):
     return FrontendFeedback(**SLO, prefill_gpus=0, decode_gpus=8, **settings)
 
 
-def scrape(series, end_s, *, ttfts_s=(), itl_s=0.02, completed=None):
-    """Enter what the frontend observed in the scrape interval ending at ``end_s``."""
+def scrape(series, end_s, *, ttfts_s=(), itl_s=0.02, completed=None, failed=0):
+    """Enter what the frontend observed in the scrape interval ending at
+    ``end_s``; ``failed`` of the streams with a TTFT did not succeed."""
     for ttft in ttfts_s:
         series.observe("ttft", end_s, ttft)
         series.add_mean("ttft", end_s, 1, ttft)
-    done = len(ttfts_s) if completed is None else completed
-    series.add_mean("osl", end_s, done, done * 100)
+    done = (len(ttfts_s) if completed is None else completed) - failed
+    series.add_ended(end_s, done + failed, done)
     if done:
         series.observe("itl", end_s, itl_s, done * 99)
         series.add_mean("itl", end_s, done * 99, itl_s * done * 99)
@@ -72,6 +73,18 @@ def test_a_scrape_becomes_a_sample_one_scrape_later():
     assert counters["gpu_seconds"] == pytest.approx(80.0)
     assert sample["traffic"]["avg_ttft_ms"] == pytest.approx(340.0)
     assert sample["traffic"]["avg_itl_ms"] == pytest.approx(20.0)
+
+
+def test_a_stream_that_failed_is_ended_and_not_completed():
+    series, translator = signals(), feedback()
+    # Ten streams got their first token in time; two of them then failed.
+    scrape(series, 5, ttfts_s=[0.2] * 10, failed=2)
+
+    (_, sample) = run(series, translator, 10)[10]
+
+    counters = sample["completion_feedback"]
+    assert counters["terminal_requests"] == 10
+    assert counters["completed_requests"] == counters["good_requests"] == 8
 
 
 def test_the_policies_reader_takes_the_samples():
@@ -198,6 +211,6 @@ def test_a_scrape_interval_is_read_once_it_is_one_scrape_old():
 
     first = series.scrape_bin(0)
     assert (first.start_s, first.end_s) == (0.0, 5.0)
-    assert first.completed == 2
+    assert (first.ended, first.completed) == (2, 2)
     assert sum(first.ttft_buckets) == 2 and first.ttft_sum_s == pytest.approx(1.1)
     assert series.scrape_bin(1) is None

@@ -416,7 +416,6 @@ async def test_a_policy_without_completion_feedback_proposes_no_fleet(agent_clie
     decisions, diagnostics = await run_ticks(engine, 3, feedback=False)
 
     assert decisions == {} and agent_client == []
-    # The tick records why the fleet was held.
     assert all(
         "agent_scale_no_feedback" in tick.short_circuit_reason for tick in diagnostics
     )
@@ -831,6 +830,48 @@ async def test_a_fleet_below_its_minimum_is_brought_up_to_it_without_a_decision(
     assert json.loads(log.read_text())["response_source"] == "bounds_repair"
 
 
+async def test_a_fleet_above_the_gpu_budget_is_brought_under_it_without_a_decision(
+    tmp_path,
+):
+    def unreachable(request):
+        raise AssertionError("no decision to make")
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(unreachable), base_url=ENDPOINT
+    )
+    log = tmp_path / "decisions.jsonl"
+    # 32 GPUs hold four 8-GPU workers, and five are running.
+    policy = agent(client, decision_log=log)
+    policy.on_telemetry(sample(5, d=5))
+
+    effects = await policy.tick(ScheduledTick(at_s=5.0), tick_input(5.0, workers=5))
+    await policy.shutdown()
+
+    assert effects.scale_to.num_decode == 4
+    assert json.loads(log.read_text())["response_source"] == "bounds_repair"
+
+
+async def test_a_budget_lowered_at_runtime_shrinks_the_fleet(agent_client):
+    planner = config(agent_scaling=AGENT, max_gpu_budget=32)
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+    callback, _ = engine.completion_feedback_request()
+    tick = engine.initial_tick(0.0)
+    for at in (0, 5, 10, 15):
+        callback(sample(at, d=4))
+    effects = await engine.tick(tick, tick_input(15.0, workers=4))
+    asked = len(agent_client)
+
+    planner.max_gpu_budget = 16
+    for at in (20, 25, 30):
+        callback(sample(at, d=4))
+    effects = await engine.tick(effects.next_tick, tick_input(30.0, workers=4))
+    await engine.shutdown()
+
+    # Four 8-GPU workers are above 16 GPUs: two stay, and the model is not asked.
+    assert effects.scale_to.num_decode == 2
+    assert len(agent_client) == asked
+
+
 def test_fleets_are_not_enumerated_beyond_the_limit():
     with pytest.raises(ValueError, match=f"more than {MAX_POLICY_FLEETS} fleets"):
         feasible_fleets(
@@ -966,7 +1007,7 @@ def frontend_series(until_s, *, ttft_s=0.05, itl_s=0.01):
     for end_s in range(5, until_s + 1, 5):
         series.observe("ttft", end_s, ttft_s, 10)
         series.add_mean("ttft", end_s, 10, 10 * ttft_s)
-        series.add_mean("osl", end_s, 10, 10 * 100)
+        series.add_ended(end_s, 10, 10)
         series.add_itl(end_s, end_s, itl_s, 10 * 99)
     return series
 
@@ -1116,7 +1157,30 @@ def test_replay_enters_a_requests_latencies_when_it_completes_for_a_policy():
     assert sum(completion.itl_buckets) == pytest.approx(999)
     # The completion is counted in the scrape that holds its latencies, not
     # spread over the ticks.
-    assert completion.completed == 1
+    assert (completion.ended, completion.completed) == (1, 1)
+
+
+def test_replay_counts_the_requests_that_ended_without_completing():
+    feeder = ReplaySignalFeeder.create(config(agent_scaling=FRONTEND_AGENT))
+    for at_ms, ended, pairs in ((100, 1, [[200.0, 10.0]]), (200, 4, [])):
+        feeder.telemetry_callback(
+            {
+                "interval_start_ms": at_ms - 100,
+                "sampled_at_ms": at_ms,
+                "traffic": {"avg_osl": 100.0, "avg_isl": 100.0},
+                "completion_feedback": {
+                    "terminal_requests": ended,
+                    "latency_samples": pairs,
+                    "latency_population": len(pairs),
+                },
+            }
+        )
+    feeder.observe_tick({"now_ms": 5_000})
+    feeder.observe_tick({"now_ms": 10_000})
+
+    # One request completed; three more ended without a latency.
+    first = feeder.signals.scrape_bin(0)
+    assert (first.ended, first.completed) == (4, 1)
 
 
 # ---- the live host --------------------------------------------------------- #
