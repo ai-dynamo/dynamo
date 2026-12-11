@@ -567,7 +567,11 @@ struct DirectEngines {
 #[derive(Clone)]
 enum DirectBackend {
     /// One engine per URL, built by the factory of an engine type from the linked plugins.
-    Plugin(plugins::EngineFactory),
+    /// The engine type parses its own addresses.
+    Plugin {
+        engine: plugins::EngineFactory,
+        address: plugins::EngineAddressParser,
+    },
     /// One Actions policy over every URL (`dynamo_robot_policy::direct_pool`). It pools its
     /// replicas, which a plugin's factory, called once per URL, cannot, so it is not an
     /// engine plugin.
@@ -943,14 +947,15 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let specs = direct_engine_specs(&direct.urls)?;
     let (specs, factory) = match direct.backend {
         DirectBackend::PolicyScheduler => {
+            let specs = direct_engine_specs(&direct.urls, &plugins::grpc_engine_address())?;
             dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
         }
-        DirectBackend::Plugin(engine) => {
-            (specs, plugins::host::direct_engine_factory(engine, options))
-        }
+        DirectBackend::Plugin { engine, address } => (
+            direct_engine_specs(&direct.urls, &address)?,
+            plugins::host::direct_engine_factory(engine, options),
+        ),
     };
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
@@ -986,13 +991,19 @@ fn resolve_direct_backend(backend: &str) -> Result<DirectBackend, String> {
     if backend == POLICY_SCHEDULER {
         return Ok(DirectBackend::PolicyScheduler);
     }
-    dynamo_engine_plugins::engine_plugin_registry()
+    let registry = dynamo_engine_plugins::engine_plugin_registry();
+    registry
         .resolve(
             plugins::EngineHost::Direct,
             backend,
             &EngineParameters::empty(),
         )
-        .map(DirectBackend::Plugin)
+        .map(|engine| DirectBackend::Plugin {
+            engine,
+            address: registry
+                .address_parser(backend)
+                .expect("a resolved engine type is registered"),
+        })
         .map_err(|error| match error {
             plugins::EnginePluginRegistryError::UnknownType { name, available } => format!(
                 "--direct-backend: unknown engine type {name:?}; available: {available}, {POLICY_SCHEDULER}"
@@ -1011,30 +1022,15 @@ fn direct_namespace(namespace: Option<&str>, namespace_prefix: Option<&str>) -> 
     }
 }
 
-/// One engine per `--engine-url`, named by its endpoint's normal form, so
-/// every spelling of an address is the same engine. A malformed address fails
+/// One engine per `--engine-url`, named by the normal form its engine type's address parser
+/// gives it, so every spelling of an address is the same engine. A malformed address fails
 /// startup.
-///
-/// A `tcp://` address is not a gRPC endpoint: it is one this frontend binds and the engine
-/// dials (TokenSpeed's ZMQ wire). It is passed to the engine's plugin as written, and the
-/// plugin's factory parses it.
 fn direct_engine_specs(
     urls: &[String],
+    address: &plugins::EngineAddressParser,
 ) -> Result<Vec<DirectEngineSpec>, dynamo_runtime::error::DynamoError> {
     urls.iter()
-        .map(|url| {
-            let trimmed = url.trim();
-            if trimmed.starts_with("tcp://") {
-                return Ok(DirectEngineSpec {
-                    url: trimmed.to_string(),
-                });
-            }
-            let endpoint =
-                dynamo_backend_common::transport::GrpcEndpoint::parse(url, "--engine-url")?;
-            Ok(DirectEngineSpec {
-                url: endpoint.as_str().to_string(),
-            })
-        })
+        .map(|url| Ok(DirectEngineSpec { url: address(url)? }))
         .collect()
 }
 
@@ -1210,24 +1206,35 @@ mod direct_engine_tests {
     #[test]
     fn spellings_of_one_address_are_one_engine_and_a_malformed_one_fails() {
         let urls = ["10.0.0.7:30001", "grpc://10.0.0.7:30001/"].map(String::from);
-        let specs = direct_engine_specs(&urls).unwrap();
+        let grpc = plugins::grpc_engine_address();
+        let specs = direct_engine_specs(&urls, &grpc).unwrap();
         assert_eq!(specs[0], specs[1]);
 
-        let rejected = direct_engine_specs(&["https://engine:30001".to_string()]).unwrap_err();
+        let rejected =
+            direct_engine_specs(&["https://engine:30001".to_string()], &grpc).unwrap_err();
         assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
 
-        // An address the engine dials is passed to its plugin as written.
-        let dialed =
-            direct_engine_specs(&[" tcp://10.0.0.7:30500?data-parallel-size=4 ".to_string()])
-                .unwrap();
+        // An engine type that parses its own address refuses a malformed one at startup too.
+        let Ok(DirectBackend::Plugin { address, .. }) = resolve_direct_backend("tokenspeed") else {
+            panic!("tokenspeed is a shipped engine type");
+        };
+        let dialed = direct_engine_specs(
+            &[" tcp://10.0.0.7:30500?data-parallel-size=4 ".to_string()],
+            &address,
+        )
+        .unwrap();
         assert_eq!(dialed[0].url, "tcp://10.0.0.7:30500?data-parallel-size=4");
+        let rejected =
+            direct_engine_specs(&["tcp://0.0.0.0:30500".to_string()], &address).unwrap_err();
+        assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
+        assert!(direct_engine_specs(&["tcp://10.0.0.7:30500".to_string()], &grpc).is_err());
     }
 
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
         assert!(matches!(
             resolve_direct_backend("sglang"),
-            Ok(DirectBackend::Plugin(_))
+            Ok(DirectBackend::Plugin { .. })
         ));
         assert!(matches!(
             resolve_direct_backend("policy-scheduler"),

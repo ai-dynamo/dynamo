@@ -153,6 +153,23 @@ pub type EngineFactory =
 pub type EngineProvider =
     Arc<dyn Fn(&EngineParameters) -> Result<EngineFactory, EngineProviderError> + Send + Sync>;
 
+/// Parses one address a host was given for an engine type, such as a frontend's `--engine-url`,
+/// and returns its normal form: every spelling of one address has the same normal form, which
+/// names the engine and is the [`EngineTarget::url`] its factory receives. Called at startup,
+/// before any engine is dialed, so an address it refuses fails startup.
+pub type EngineAddressParser = Arc<dyn Fn(&str) -> Result<String, DynamoError> + Send + Sync>;
+
+/// The address parser of an engine dialed at a plaintext gRPC endpoint (`HOST:PORT`,
+/// `http://HOST:PORT`, `grpc://HOST:PORT` or `unix:///PATH`): what [`EnginePluginRegistry::register`]
+/// gives an engine type that does not name its own.
+pub fn grpc_engine_address() -> EngineAddressParser {
+    Arc::new(|url: &str| {
+        Ok(crate::transport::GrpcEndpoint::parse(url, "--engine-url")?
+            .as_str()
+            .to_string())
+    })
+}
+
 /// The operator's settings for one engine type, passed to its provider.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineParameters(serde_json::Value);
@@ -254,6 +271,7 @@ pub struct EnginePluginRegistry {
 #[derive(Clone)]
 struct Registered {
     hosts: Vec<EngineHost>,
+    address: EngineAddressParser,
     provider: EngineProvider,
 }
 
@@ -261,10 +279,25 @@ impl EnginePluginRegistry {
     /// Register an engine type and the hosts it supports. List [`EngineHost::Direct`] only once
     /// the engine's direct mode is built and tested. A host listed twice counts once. A name
     /// that is already registered fails rather than replacing it.
+    ///
+    /// The engine is addressed at a plaintext gRPC endpoint ([`grpc_engine_address`]); an engine
+    /// with any other address registers with [`Self::register_with_address`].
     pub fn register(
         &mut self,
         name: impl Into<String>,
         hosts: &[EngineHost],
+        provider: EngineProvider,
+    ) -> Result<(), EnginePluginRegistryError> {
+        self.register_with_address(name, hosts, grpc_engine_address(), provider)
+    }
+
+    /// [`Self::register`], for an engine type that parses its own address: one that is not a
+    /// plaintext gRPC endpoint, such as an address the host binds and the engine dials.
+    pub fn register_with_address(
+        &mut self,
+        name: impl Into<String>,
+        hosts: &[EngineHost],
+        address: EngineAddressParser,
         provider: EngineProvider,
     ) -> Result<(), EnginePluginRegistryError> {
         let name = name.into();
@@ -287,6 +320,7 @@ impl EnginePluginRegistry {
             name,
             Registered {
                 hosts: supported,
+                address,
                 provider,
             },
         );
@@ -321,6 +355,34 @@ mod tests {
             });
             Ok(factory)
         })
+    }
+
+    #[test]
+    fn an_engine_type_parses_its_own_address_and_defaults_to_a_grpc_endpoint() {
+        let mut registry = EnginePluginRegistry::default();
+        registry.register("dialed", BOTH, provider()).unwrap();
+        registry
+            .register_with_address(
+                "bound",
+                BOTH,
+                Arc::new(|url: &str| Ok(url.trim().to_string())),
+                provider(),
+            )
+            .unwrap();
+
+        let dialed = registry.address_parser("dialed").unwrap();
+        assert_eq!(
+            dialed("grpc://10.0.0.7:30001/").unwrap(),
+            dialed("10.0.0.7:30001").unwrap()
+        );
+        assert!(dialed("tcp://10.0.0.7:30500").is_err());
+
+        let bound = registry.address_parser("bound").unwrap();
+        assert_eq!(
+            bound(" tcp://10.0.0.7:30500 ").unwrap(),
+            "tcp://10.0.0.7:30500"
+        );
+        assert!(registry.address_parser("unknown").is_none());
     }
 
     #[test]

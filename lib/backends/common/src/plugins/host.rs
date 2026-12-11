@@ -9,8 +9,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 
 use super::{
-    EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry,
-    EnginePluginRegistryError, EngineTarget, Registered,
+    EngineAddressParser, EngineBuild, EngineFactory, EngineHost, EngineParameters,
+    EnginePluginRegistry, EnginePluginRegistryError, EngineTarget, Registered,
 };
 use crate::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
 use crate::worker::WorkerConfig;
@@ -33,6 +33,10 @@ pub trait EnginePluginRegistryHostExt: sealed::Sealed {
         name: &str,
         parameters: &EngineParameters,
     ) -> Result<EngineFactory, EnginePluginRegistryError>;
+
+    /// The address parser the engine type `name` registered, if it is registered. A host
+    /// passes every address it was given through it before it builds a target.
+    fn address_parser(&self, name: &str) -> Option<EngineAddressParser>;
 }
 
 impl EnginePluginRegistryHostExt for EnginePluginRegistry {
@@ -42,7 +46,10 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
         name: &str,
         parameters: &EngineParameters,
     ) -> Result<EngineFactory, EnginePluginRegistryError> {
-        let Some(Registered { hosts, provider }) = self.engines.get(name) else {
+        let Some(Registered {
+            hosts, provider, ..
+        }) = self.engines.get(name)
+        else {
             return Err(EnginePluginRegistryError::UnknownType {
                 name: name.to_string(),
                 available: if self.engines.is_empty() {
@@ -67,6 +74,10 @@ impl EnginePluginRegistryHostExt for EnginePluginRegistry {
             engine_type: name.to_string(),
             source,
         })
+    }
+
+    fn address_parser(&self, name: &str) -> Option<EngineAddressParser> {
+        self.engines.get(name).map(|engine| engine.address.clone())
     }
 }
 

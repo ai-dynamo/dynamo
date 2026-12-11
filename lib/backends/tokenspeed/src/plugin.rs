@@ -99,12 +99,14 @@ impl EngineUrl {
     }
 }
 
-/// Register the `tokenspeed` engine type for the direct host. It takes no parameters: the
-/// engine's address carries its rank count.
+/// Register the `tokenspeed` engine type for the direct host, with its own address parser
+/// ([`EngineUrl`]): the address is one the host binds, not a gRPC endpoint it dials. It takes no
+/// parameters: the address carries the engine's rank count.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
-    registry.register(
+    registry.register_with_address(
         ENGINE_TYPE,
         &[EngineHost::Direct],
+        Arc::new(|url: &str| Ok(EngineUrl::parse(url)?.normalized())),
         Arc::new(|parameters: &EngineParameters| {
             parameters.expect_none()?;
             Ok(engine_factory())
