@@ -381,6 +381,12 @@ class LiveSignals:
         return self._now_s - newest_s > self.max_staleness_s + EPS
 
     @property
+    def read_at_s(self) -> float:
+        """The planner's time at which the series were last brought up to
+        date (the clock of the last ``advance``)."""
+        return self.origin_s + self._now_s
+
+    @property
     def readable_lag_s(self) -> float:
         """How far the newest readable scrape is behind the clock: the lag
         of ``lag_scrapes``, more while the feeder is behind."""

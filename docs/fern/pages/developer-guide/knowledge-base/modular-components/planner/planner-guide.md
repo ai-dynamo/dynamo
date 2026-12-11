@@ -300,8 +300,9 @@ Requirements and limits:
   width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
   gaps, not requests. Prometheus must scrape the frontend every 5 seconds
   (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
-  (`lag_scrapes: 1`). While the newest sample is older than 10 seconds, the policy holds the
-  fleet; `burst_scaling.signals.max_staleness_seconds` does not change that limit.
+  (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
+  read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
+  change that limit.
 - `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
   only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
   that to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or

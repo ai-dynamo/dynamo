@@ -938,6 +938,37 @@ async def test_a_policy_holds_the_fleet_while_the_series_are_stale(agent_client)
     assert len(agent_client) == 1
 
 
+async def test_feedback_is_as_old_as_it_was_when_the_series_were_read(agent_client):
+    # A live tick reads Prometheus first and decides once the other
+    # observations are collected, here one second later. Read 4.5 s into a
+    # scrape interval, the newest scrape is 9.5 s old: at the decision it
+    # would be past the 10 s the policies accept, in every tick.
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=FRONTEND_AGENT), capabilities(), clock=VirtualClock()
+    )
+    series = frontend_series(60)
+    engine.attach_live_signals(series)
+    wall = SimpleNamespace(s=0.0)
+    engine._builtins["agent_propose"]._clock = SimpleNamespace(now=lambda: wall.s)
+
+    async def tick_at(tick, *, read_s, decide_s):
+        if read_s is not None:
+            series.advance(read_s)
+        wall.s = decide_s
+        return await engine.tick(tick, tick_input(decide_s))
+
+    first = await tick_at(engine.initial_tick(0.0), read_s=19.5, decide_s=20.5)
+    second = await tick_at(first.next_tick, read_s=34.5, decide_s=35.5)
+    # The next refresh fails: the series stay as they were read at 34.5 s.
+    third = await tick_at(second.next_tick, read_s=None, decide_s=50.5)
+    await engine.shutdown()
+
+    assert second.scale_to.num_decode == 2
+    assert third.scale_to is None
+    assert "stale" in third.diagnostics.short_circuit_reason
+    assert len(agent_client) == 1
+
+
 def test_replay_enters_a_requests_latencies_when_it_completes_for_a_policy():
     planner = config(agent_scaling=FRONTEND_AGENT)
     feeder = ReplaySignalFeeder.create(planner)
