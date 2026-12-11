@@ -3,1677 +3,117 @@
   "bomFormat": "CycloneDX",
   "components": [
     {
-      "bom-ref": "886310adb77b5ec2",
+      "bom-ref": "8ed3dc53ff140efa",
       "name": "/usr/bin/getconf",
       "type": "file"
     },
     {
-      "bom-ref": "a7849357ee1eb531",
+      "bom-ref": "9630404f61b52b91",
       "name": "/usr/bin/getent",
       "type": "file"
     },
     {
-      "bom-ref": "b7bf67ed0c2abe06",
+      "bom-ref": "0246edd13ac39096",
       "name": "/usr/bin/iconv",
       "type": "file"
     },
     {
-      "bom-ref": "1371a4ae3e2fce16",
+      "bom-ref": "f0f823d4c1c642ce",
       "name": "/usr/bin/ldd",
       "type": "file"
     },
     {
-      "bom-ref": "dfafab4c83ffaaff",
+      "bom-ref": "3c5b8134a8122d47",
       "name": "/usr/bin/locale",
       "type": "file"
     },
     {
-      "bom-ref": "d38a61b4892f2611",
+      "bom-ref": "d36ecf2b21edb47d",
       "name": "/usr/bin/localedef",
       "type": "file"
     },
     {
-      "bom-ref": "7993e5ca740e8610",
+      "bom-ref": "8d32347c4a9b3f54",
       "name": "/usr/bin/pldd",
       "type": "file"
     },
     {
-      "bom-ref": "a57a2dd3c1e1fc83",
+      "bom-ref": "73a947a5c22df17a",
       "name": "/usr/bin/shelless_ulimit",
       "type": "file"
     },
     {
-      "bom-ref": "d22dc09acaff2275",
+      "bom-ref": "4e7a8867486192a0",
       "name": "/usr/bin/sleep",
       "type": "file"
     },
     {
-      "bom-ref": "07ce196a4f6ec1fb",
+      "bom-ref": "540ad571d2b5ffbb",
       "name": "/usr/bin/tzselect",
       "type": "file"
     },
     {
-      "bom-ref": "0913e6e0a7ce4121",
+      "bom-ref": "52a677cc74253ee1",
       "name": "/usr/bin/zdump",
       "type": "file"
     },
     {
-      "bom-ref": "91670c0a1b83d110",
-      "name": "/usr/lib/aarch64-linux-gnu/engines-3/afalg.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "850bb262333e9207",
-      "name": "/usr/lib/aarch64-linux-gnu/engines-3/loader_attic.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b532d05c5162123b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ANSI_X3.110.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "883a07f1fdf708d0",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ARMSCII-8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1314ce20cb2d6bf3",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ASMO_449.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "72c08ee7df686efb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/BIG5.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8642afb0c73e698b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/BIG5HKSCS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "25b6cd71922b0193",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/BRF.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "71b407d4ce62bd96",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP10007.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "3554fb75f5ef704d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1125.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8d29d74fc6de1b0f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1250.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f4d4f97240d96081",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1251.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9e9d031f93dde7a7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1252.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "587d980f9228f0ca",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1253.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "896ed50011d8a8c9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1254.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "3c21dba6bdfad3c9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1255.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7d63c76e499b4798",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1256.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7626ad74a4363aca",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1257.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bf2a600df3b71964",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP1258.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7ef6dbf77d6280e3",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP737.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "17d772b15dc6d4d8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP770.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e50a6e990aa5bb75",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP771.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9a7c1e095c1838b9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP772.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "51e26a4e1ea15120",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP773.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b63108ce519d6321",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP774.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "c9368b02d479cd83",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP775.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ba99bc225ec92f61",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CP932.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "47fc9baa1de6e660",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CSN_369103.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4ce71bf3f4efefb5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/CWI.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "257e055dfb4ac641",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/DEC-MCS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "917ddf415c8ea7c5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-AT-DE-A.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1682c78c6fad9787",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-AT-DE.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "032dcab54c90da46",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-CA-FR.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d94687c85f6dc38b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-DK-NO-A.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "abc288e96c8c0cfb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-DK-NO.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8d25e7f764ff2589",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-ES-A.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7104f04204596f3c",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-ES-S.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "813740e894784f44",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-ES.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bdd238bbf9f80628",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-FI-SE-A.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "c49677fa5f78377e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-FI-SE.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1500a0feff6cba05",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-FR.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "85b668afba0b019d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-IS-FRISS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2675190ad02d2b4a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-IT.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e4c6ee508869f961",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-PT.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b0d985594c2340e5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-UK.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "368ea5dd0f917b3a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EBCDIC-US.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e4663a85041c73ac",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ECMA-CYRILLIC.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "82755acb0d761556",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EUC-CN.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8f05ffd87fb02c4b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EUC-JISX0213.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "6220ebef92d1082b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EUC-JP-MS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "72786bf8829a561d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EUC-JP.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "04b2443689d16bfd",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EUC-KR.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "27b3f36ea47b9370",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/EUC-TW.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "208aba1a2bf07cfd",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GB18030.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "376eb624cc9d133b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GBBIG5.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "274471e11f4bf080",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GBGBK.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "342b7fbcaa633559",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GBK.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "de21a9fec8a300aa",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GEORGIAN-ACADEMY.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2239b4206247aa9f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GEORGIAN-PS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "06a96c5a893cd10e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GOST_19768-74.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "c9557f2af7471337",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GREEK-CCITT.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a257cfb30f5c508b",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GREEK7-OLD.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "6558ea08bf5818fb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/GREEK7.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "27b4e7f09a349f18",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/HP-GREEK8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "66e8ea203a33e485",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/HP-ROMAN8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "991df85e1e841f3d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/HP-ROMAN9.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "08210a19ae608edc",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/HP-THAI8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fbfe357f1977dedc",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/HP-TURKISH8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a31d445d6b0a7045",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM037.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5c2b98470b75a9ac",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM038.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7c09818e905e3281",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1004.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "cf4ff54863bb38f8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1008.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "029aec571aaa8046",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1008_420.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "46e06a8a5c1d647c",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1025.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "eb046fb27bb5a52e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1026.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a2896b6a817c49d9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1046.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "70ac071c8f237034",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1047.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "688a801086ab24a7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1097.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "27d097165ddd505e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1112.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d5a0cf5a5f8cd1fb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1122.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1e03cbbdf9b1f83f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1123.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5c7e0d0aebee6dc8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1124.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "59c3515a94fde07f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1129.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "98f6f32b7dd63c49",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1130.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "33b56101c7814581",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1132.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ec6589ca2758a30e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1133.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8d76bd5b64b40c16",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1137.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "16698943e721a851",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1140.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e4119d67c4a8f7fd",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1141.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b63296139aaf965d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1142.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "216a6db78f6542fa",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1143.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8dd57ffa2b58f51a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1144.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a6368c381055e625",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1145.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f9e288d6d07c3273",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1146.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fb944e1959e5983c",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1147.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5e8f2d65d9421515",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1148.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e0996e3230db8157",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1149.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "48993fd9e112b140",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1153.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a5a81cf9de5093d8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1154.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4ba007e1a738db1f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1155.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "59cac2ce58b6f2f2",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1156.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "de826baadd325ce1",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1157.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "40e37d12984657bc",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1158.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "202bb8c935fc16f9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1160.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2f414e31f582b0bd",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1161.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b90592ddd34c0219",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1162.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fb65189863e23d93",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1163.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bb7bc30c52b85f89",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1164.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "429e5351367fabd2",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1166.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a25f1e4201fc5444",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1167.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "68f507542502a6fd",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM12712.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "39d8f79af5cdf3b3",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1364.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fb551202235f3912",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1371.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "aa9307a6f6f94a4e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1388.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2db818615bb08ada",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1390.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "665960772180a485",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM1399.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "409d5defba28ae2d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM16804.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "c033bbd286783c9a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM256.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "331bc0fc1863c77a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM273.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "01b7305dcf958b2c",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM274.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0910022e854ed7d8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM275.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "576ab87135b00013",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM277.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "957d4e40504d4396",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM278.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b630cdb6394b6727",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM280.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4d520f46cd5fc69f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM281.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b598ed84ebac922e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM284.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a4bd5dabaa7f1d21",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM285.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ce6c95b0a7d27b58",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM290.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5b73a2ca3035dd7d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM297.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "98ab05c896c3f165",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM420.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9b10d10e691e831f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM423.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "444fa11ab7e0e777",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM424.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "efa73fb39171fc82",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM437.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bdfa4c379dcef98d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM4517.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "3e40798d3ccd4b29",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM4899.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f9f00ea1d6f1dc6c",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM4909.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4b2a10e6c170589f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM4971.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a66eab4c72058c9e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM500.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a9de3e77d8e954ae",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM5347.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "68c895102e4549c8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM803.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "c69b57c3c2ca99ec",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM850.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a019bef57668311d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM851.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5f1477d3a642610f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM852.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "100a29e7299a018e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM855.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1c864d082a5635ff",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM856.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "35c5cfd2588ffa2e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM857.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "56a1d2cf4a61c047",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM858.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "188e5068c167bf88",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM860.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "266e19cd5b771dda",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM861.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "67965a5977c53ecf",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM862.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7b00c1340111d26e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM863.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b2d60f0b47d473c8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM864.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "802e1f92203b6a1a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM865.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "21222a4caba1f94f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM866.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d1d54c05632c05be",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM866NAV.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "673d91e32bf03e49",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM868.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e31224b139c56acc",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM869.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "6eea44077b3be96a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM870.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "909fbbc7f0fc40b8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM871.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "29e493db80f3a5e1",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM874.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1aa186ea28130ec9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM875.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bb79ba84ad4c96a9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM880.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "04a42d501ed9a310",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM891.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fa1ee858def719e9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM901.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "68290be3dfc08d68",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM902.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "712c84df37b0d648",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM903.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0d690a134ae42aae",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM9030.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "19645520679b22d7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM904.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "6283a329f9a360ff",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM905.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "946aedf92cdf9f2e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM9066.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a41faeabe392fd89",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM918.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5dc1a194f773ba93",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM921.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "055133420dbb46f4",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM922.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "515f6a5ed66f3431",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM930.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "87b3297877a6d24a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM932.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "120414580de0e4dc",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM933.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "345fb70aaeef727d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM935.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f6572967a5d48ea5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM937.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4a97b7aca19fa4d8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM939.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4044437f8d7a22a7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM943.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1bec79974d43feb6",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IBM9448.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "502d5c9ba18e938a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/IEC_P27-1.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5fe3899b0a0b9f6e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/INIS-8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0389fd65b716f2f6",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/INIS-CYRILLIC.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "96823e5e3fc0a15a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/INIS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d99d085ddf28fe0a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISIRI-3342.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a84e440d8b8c3a59",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-2022-CN-EXT.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f94bee64cabc8504",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-2022-CN.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "778360c98dc38f74",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-2022-JP-3.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2829fede43f27bd5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-2022-JP.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7696940cb4e8d1c6",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-2022-KR.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e5dc896fbb8c1879",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-IR-197.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2274c4dd01b0a41f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO-IR-209.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7ba200c4554e2502",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO646.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "64c9503abaaef46e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-1.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "acb3fcd1f7a45607",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-10.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "02d98e3338f9e619",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-11.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "505c34460ae2a6c8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-13.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4feff5d20b9e4d2f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-14.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "c2a9769026bd117e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-15.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "90a22a3c9e969f8e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-16.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "53c6246cfba9737a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-2.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "78cdfbd6e272341e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-3.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a6486f2b7d2e39be",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-4.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "3d66f9dac31b503e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-5.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "50347f9f37937dd7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-6.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2b9cd8921105d3f6",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-7.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7e8b7d22f48a4b38",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1a9633912223550d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-9.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b9bb26079942c616",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO8859-9E.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "cccdf9330e60a12a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_10367-BOX.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0882c9ddbfd94eeb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_11548-1.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ad1a48c205685dc0",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_2033.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f6cddd246b76a46f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_5427-EXT.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e60cadea4a44c5b2",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_5427.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "79482663de694475",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_5428.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0c5db51c25a17626",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_6937-2.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0e2542c95b82ac06",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/ISO_6937.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ea428b933361ef92",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/JOHAB.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5205a2ac47d53dcb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/KOI-8.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "1abcf84f703ede21",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/KOI8-R.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bf62210f67eb1611",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/KOI8-RU.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "106b320cabb6c425",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/KOI8-T.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "cce786d789c78514",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/KOI8-U.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d0cd631e6552e31a",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/LATIN-GREEK-1.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e46b37da8caa6694",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/LATIN-GREEK.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "df8830a141277be3",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/MAC-CENTRALEUROPE.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4fee9dad36837b4e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/MAC-IS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "3f3605df9ebe0859",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/MAC-SAMI.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d4d71cdafb496026",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/MAC-UK.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2d6756f4ea8e93e7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/MACINTOSH.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "28362667dc708f61",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/MIK.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9cd53f664c829bd7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/NATS-DANO.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "30086dc25f1c6b26",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/NATS-SEFI.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "61c909c0adaf22d2",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/PT154.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5db5388c280e0ded",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/RK1048.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "299b88acff81a193",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/SAMI-WS2.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "129085449db93adc",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/SHIFT_JISX0213.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4e7916daa71849ba",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/SJIS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "cf6a729b911628b3",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/T.61.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "63beadd654dfc914",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/TCVN5712-1.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2cb41bb691348b30",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/TIS-620.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f18443e85cfa789d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/TSCII.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d229e1a360b909b5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/UHC.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "62126fb5f9db8f0f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/UNICODE.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e3567a7246c644bb",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/UTF-16.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "821e26a358333fb5",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/UTF-32.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b0f0c41cf4377b13",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/UTF-7.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d8f4f479910c5e46",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/VISCII.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0e59db4d848078c9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/gconv-modules",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7fb7b475a6ce66d8",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/gconv-modules.cache",
-      "type": "file"
-    },
-    {
-      "bom-ref": "eee4269466974b5d",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/gconv-modules.d/gconv-modules-extra.conf",
-      "type": "file"
-    },
-    {
-      "bom-ref": "98e1534af6da661f",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/libCNS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5f130055b285bfb9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/libGB.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9e13506da52a98d7",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/libISOIR165.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5880a0cc3024dd3e",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/libJIS.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4259769c975915c9",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/libJISX0213.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "da1b8e8895947121",
-      "name": "/usr/lib/aarch64-linux-gnu/gconv/libKSC.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d7acdab47d6335f0",
-      "name": "/usr/lib/aarch64-linux-gnu/krb5/plugins/preauth/spake.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "977a42301143b0d9",
-      "name": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "93649dfdd1a4b495",
-      "name": "/usr/lib/aarch64-linux-gnu/libBrokenLocale.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "27d8cf702c506a07",
-      "name": "/usr/lib/aarch64-linux-gnu/libanl.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "763ce4a06cfdf941",
-      "name": "/usr/lib/aarch64-linux-gnu/libbz2.so.1.0.4",
-      "type": "file"
-    },
-    {
-      "bom-ref": "13a7522714e683db",
-      "name": "/usr/lib/aarch64-linux-gnu/libc.so.6",
-      "type": "file"
-    },
-    {
-      "bom-ref": "464eb6a02d3ef132",
-      "name": "/usr/lib/aarch64-linux-gnu/libc_malloc_debug.so.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e9c28a912e7a9d88",
-      "name": "/usr/lib/aarch64-linux-gnu/libcom_err.so.2.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ce125aa3b15a5df4",
-      "name": "/usr/lib/aarch64-linux-gnu/libcrypt.so.1.1.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a0e4f7ddb745bebe",
-      "name": "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
-      "type": "file"
-    },
-    {
-      "bom-ref": "aa7b5b665263b9db",
-      "name": "/usr/lib/aarch64-linux-gnu/libdb-5.3.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "ba58f22f64464681",
-      "name": "/usr/lib/aarch64-linux-gnu/libdl.so.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "88d568f5b45adc32",
-      "name": "/usr/lib/aarch64-linux-gnu/libexpat.so.1.13.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "4df422413db786d1",
-      "name": "/usr/lib/aarch64-linux-gnu/libexpatw.so.1.13.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8e1959ffe4aa169d",
-      "name": "/usr/lib/aarch64-linux-gnu/libffi.so.8.1.4",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a33eea1173d99742",
-      "name": "/usr/lib/aarch64-linux-gnu/libformw.so.6.5",
-      "type": "file"
-    },
-    {
-      "bom-ref": "3cc39bd1e5ee0258",
-      "name": "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "bedc2454f8343082",
-      "name": "/usr/lib/aarch64-linux-gnu/libgomp.so.1.0.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fdc627c651966527",
-      "name": "/usr/lib/aarch64-linux-gnu/libgssapi_krb5.so.2.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "6754ee21ef4a9513",
-      "name": "/usr/lib/aarch64-linux-gnu/libhistory.so.8.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5789afe0bd138ef4",
-      "name": "/usr/lib/aarch64-linux-gnu/libk5crypto.so.3.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b6daf5a97324be7c",
-      "name": "/usr/lib/aarch64-linux-gnu/libkeyutils.so.1.10",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f3ccefe083c1d974",
-      "name": "/usr/lib/aarch64-linux-gnu/libkrb5.so.3.3",
-      "type": "file"
-    },
-    {
-      "bom-ref": "41f921e4a0231df4",
-      "name": "/usr/lib/aarch64-linux-gnu/libkrb5support.so.0.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "8ddd75ecd73f8ae5",
-      "name": "/usr/lib/aarch64-linux-gnu/liblzma.so.5.8.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "0473b4513df242ca",
-      "name": "/usr/lib/aarch64-linux-gnu/libm.so.6",
-      "type": "file"
-    },
-    {
-      "bom-ref": "251756452cfd6915",
-      "name": "/usr/lib/aarch64-linux-gnu/libmemusage.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2ce6ad0b864f9ee2",
-      "name": "/usr/lib/aarch64-linux-gnu/libmenuw.so.6.5",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2e7ba1a02a89ce3d",
-      "name": "/usr/lib/aarch64-linux-gnu/libmvec.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d729fd605d2691af",
-      "name": "/usr/lib/aarch64-linux-gnu/libncursesw.so.6.5",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9ae8ea3cecd72e06",
-      "name": "/usr/lib/aarch64-linux-gnu/libnsl.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f27381f655ffb7bf",
-      "name": "/usr/lib/aarch64-linux-gnu/libnsl.so.2.0.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2460a8809dd790ef",
-      "name": "/usr/lib/aarch64-linux-gnu/libnss_compat.so.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "5eb8353d142b7490",
-      "name": "/usr/lib/aarch64-linux-gnu/libnss_dns.so.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b108d211fd36be1e",
-      "name": "/usr/lib/aarch64-linux-gnu/libnss_files.so.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "fe4393828575f179",
-      "name": "/usr/lib/aarch64-linux-gnu/libnss_hesiod.so.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "b02ac3b443f0dd98",
-      "name": "/usr/lib/aarch64-linux-gnu/libpanelw.so.6.5",
-      "type": "file"
-    },
-    {
-      "bom-ref": "42ef32cb11364204",
-      "name": "/usr/lib/aarch64-linux-gnu/libpcprofile.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "a8bec6207e13e142",
-      "name": "/usr/lib/aarch64-linux-gnu/libpthread.so.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "457d593004a8482d",
-      "name": "/usr/lib/aarch64-linux-gnu/libreadline.so.8.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "acfe1c40cfa84424",
-      "name": "/usr/lib/aarch64-linux-gnu/libresolv.so.2",
-      "type": "file"
-    },
-    {
-      "bom-ref": "cc617f70d33520fb",
-      "name": "/usr/lib/aarch64-linux-gnu/librt.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "414ce61067305bb6",
-      "name": "/usr/lib/aarch64-linux-gnu/libsqlite3.so.0.8.6",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7960ba3b8e9fdd0d",
-      "name": "/usr/lib/aarch64-linux-gnu/libssl.so.3",
-      "type": "file"
-    },
-    {
-      "bom-ref": "9866e937b1fba9f2",
-      "name": "/usr/lib/aarch64-linux-gnu/libstdc++.so.6.0.33",
-      "type": "file"
-    },
-    {
-      "bom-ref": "18e883d9b39be2e3",
-      "name": "/usr/lib/aarch64-linux-gnu/libthread_db.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2851be033ba740b7",
-      "name": "/usr/lib/aarch64-linux-gnu/libtic.so.6.5",
-      "type": "file"
-    },
-    {
-      "bom-ref": "7d721b44166a7b24",
-      "name": "/usr/lib/aarch64-linux-gnu/libtinfo.so.6.5",
-      "type": "file"
-    },
-    {
-      "bom-ref": "e992c8e480965172",
-      "name": "/usr/lib/aarch64-linux-gnu/libtirpc.so.3.0.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "67a774c9d77c3a8d",
-      "name": "/usr/lib/aarch64-linux-gnu/libutil.so.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "047665471536dfea",
-      "name": "/usr/lib/aarch64-linux-gnu/libuuid.so.1.3.0",
-      "type": "file"
-    },
-    {
-      "bom-ref": "83b53f61c5d25deb",
-      "name": "/usr/lib/aarch64-linux-gnu/libz.so.1.3.1",
-      "type": "file"
-    },
-    {
-      "bom-ref": "d55b09b4f8ae7b6e",
-      "name": "/usr/lib/aarch64-linux-gnu/libzstd.so.1.5.7",
-      "type": "file"
-    },
-    {
-      "bom-ref": "2db7fa0679512db9",
-      "name": "/usr/lib/aarch64-linux-gnu/ossl-modules/fips.so",
-      "type": "file"
-    },
-    {
-      "bom-ref": "f665b51bee1f4e82",
+      "bom-ref": "3014186b1077179e",
       "name": "/usr/lib/locale/C.utf8/LC_ADDRESS",
       "type": "file"
     },
     {
-      "bom-ref": "ebbd27d82e6d2473",
+      "bom-ref": "bf25f4e53b7a9c03",
       "name": "/usr/lib/locale/C.utf8/LC_COLLATE",
       "type": "file"
     },
     {
-      "bom-ref": "90986301593fd931",
+      "bom-ref": "819fab6b4851affd",
       "name": "/usr/lib/locale/C.utf8/LC_CTYPE",
       "type": "file"
     },
     {
-      "bom-ref": "1323d6e821724226",
+      "bom-ref": "7851d99010af020e",
       "name": "/usr/lib/locale/C.utf8/LC_IDENTIFICATION",
       "type": "file"
     },
     {
-      "bom-ref": "2285d1fecf25675c",
+      "bom-ref": "94d6672556800e2c",
       "name": "/usr/lib/locale/C.utf8/LC_MEASUREMENT",
       "type": "file"
     },
     {
-      "bom-ref": "6b060bbc2a7bc407",
+      "bom-ref": "b0bbcbd8f7a738cf",
       "name": "/usr/lib/locale/C.utf8/LC_MESSAGES/SYS_LC_MESSAGES",
       "type": "file"
     },
     {
-      "bom-ref": "da1ed5b188284afd",
+      "bom-ref": "99c5cd16db49dcf5",
       "name": "/usr/lib/locale/C.utf8/LC_MONETARY",
       "type": "file"
     },
     {
-      "bom-ref": "6616990e7df1f58a",
+      "bom-ref": "ff46cf5ee53fb38a",
       "name": "/usr/lib/locale/C.utf8/LC_NAME",
       "type": "file"
     },
     {
-      "bom-ref": "e007a61c365c0d11",
+      "bom-ref": "a02db4e78c83a6ad",
       "name": "/usr/lib/locale/C.utf8/LC_NUMERIC",
       "type": "file"
     },
     {
-      "bom-ref": "0c83abe41548d579",
+      "bom-ref": "805d2c2a491a8939",
       "name": "/usr/lib/locale/C.utf8/LC_PAPER",
       "type": "file"
     },
     {
-      "bom-ref": "63b314626db9199c",
+      "bom-ref": "0de35612e09d4a98",
       "name": "/usr/lib/locale/C.utf8/LC_TELEPHONE",
       "type": "file"
     },
     {
-      "bom-ref": "86fef81ba4e18152",
+      "bom-ref": "974c742e4fe57b6e",
       "name": "/usr/lib/locale/C.utf8/LC_TIME",
       "type": "file"
     },
@@ -1683,82 +123,1647 @@
       "type": "file"
     },
     {
-      "bom-ref": "3455f10c9a648dee",
+      "bom-ref": "2aefedcd4ae7e73e",
+      "name": "/usr/lib/x86_64-linux-gnu/engines-3/afalg.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f7529414ba7a185d",
+      "name": "/usr/lib/x86_64-linux-gnu/engines-3/loader_attic.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "df069d0f73464d2c",
+      "name": "/usr/lib/x86_64-linux-gnu/engines-3/padlock.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f21684320a35a9a0",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ANSI_X3.110.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2ea051e0f8b70031",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ARMSCII-8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fdad7605f892e251",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ASMO_449.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b884837aa9e362ad",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/BIG5.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7341c989eabc3415",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/BIG5HKSCS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9159562b61a9b5c8",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/BRF.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "75a306f6b9768ca0",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP10007.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "19ba51ea544714d4",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1125.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ae9b6afdc2e98064",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1250.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "08f2570d6fc4ee1e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1251.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "658bf74b453a82cf",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1252.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "0acca567a2fa3629",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1253.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d6736c3a35dd5f2c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1254.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6623c46a210d46ba",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1255.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "29e58ce908f8fede",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1256.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "acb1d4684241276d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1257.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "79b8066456607684",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP1258.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1417276a6f5dc5e5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP737.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1aef69548afba2a5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP770.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4806d8b7f91df7cb",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP771.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f808b230311b4a9f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP772.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ea054357cc4e66fa",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP773.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "309420bce5314a38",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP774.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "3d28e3bd98b667dd",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP775.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "34342912bfb43221",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CP932.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b13a76a4b27da1ad",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CSN_369103.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "13cd11996644b8fc",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/CWI.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c474b52fe4395240",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/DEC-MCS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4b8d7fa96ddf8a16",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-AT-DE-A.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "44824b9e030caa48",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-AT-DE.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fe8e5ee50a06117f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-CA-FR.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e63fbff4232e359d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-DK-NO-A.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "898471d37819496e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-DK-NO.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "809d7c77cea038e8",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-ES-A.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bd74995843fc320a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-ES-S.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "33bd9a6a2b6eec58",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-ES.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "735b384085734542",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-FI-SE-A.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4714f743c1760b9e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-FI-SE.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "3800f48c14e97c46",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-FR.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "92c0071edbf4f24f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-IS-FRISS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1f305f7a09d16c94",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-IT.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7d2246b769582324",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-PT.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "91197e9d350f4c37",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-UK.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9b1d89f47b7746fc",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EBCDIC-US.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bccb758113daf158",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ECMA-CYRILLIC.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c1e0d258e123cfeb",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EUC-CN.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6f8ec25ff0b2b9bb",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EUC-JISX0213.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fdce0ddc737a358c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EUC-JP-MS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "53df8763620f4d59",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EUC-JP.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a67f8cfef0c1d43a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EUC-KR.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4090e20ab9716c0a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/EUC-TW.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7be994409670b59e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GB18030.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c4032aa2be709006",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GBBIG5.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7185f9b00cde8edc",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GBGBK.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "66f7d1ec92a8cd42",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GBK.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "834a8e1e6b8ef289",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GEORGIAN-ACADEMY.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "811a12a5f02cbff3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GEORGIAN-PS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "309956f41bd1d3eb",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GOST_19768-74.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "be845fb392554020",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GREEK-CCITT.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "96fed46cb22339f7",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GREEK7-OLD.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2284204bbe01ffa4",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/GREEK7.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "457c4edbdf265fb5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/HP-GREEK8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1519db3e205b4daf",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/HP-ROMAN8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c7d324283a8fe830",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/HP-ROMAN9.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f32dd55794d36b00",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/HP-THAI8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6ba73b833e6d8c2e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/HP-TURKISH8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e2be367ecd743959",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM037.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "374d0f487d163a2a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM038.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a3731e329bad4659",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1004.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f6b5d13f0b9ca611",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1008.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "cbcca70b8a5eb7e0",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1008_420.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8e5109f82b0bccc2",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1025.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e57ac5ff95d2412d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1026.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "50605e27817d1239",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1046.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d0372887df1cb078",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1047.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b5308340c16776ea",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1097.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "50a98605a0774646",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1112.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a98185520fecd455",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1122.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1362d61309403a44",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1123.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f0baf54dc581cae7",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1124.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "97c7da23bafd28ab",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1129.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d16e8f52f71e1bd3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1130.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f6174f5cb2c1a0d7",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1132.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a8ba92a38817d213",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1133.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d54df3baedf6096c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1137.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f25773498f9bddbf",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1140.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "12474cb70fe20774",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1141.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d5d31c785d078767",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1142.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1e5eaf82fdd8f058",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1143.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "83330beb07bcb6d3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1144.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "21a42e90e1ae0b79",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1145.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "68f446b1ada1ac12",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1146.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "79f465967526b410",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1147.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6681f274460e6621",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1148.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c968e6f5ac099661",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1149.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c62c93a9ac35ad83",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1153.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "de00814c292546d1",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1154.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6338abaae83daca2",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1155.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7a87468479d73940",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1156.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e426fb525dc44e5c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1157.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "97bbdb3440ae7427",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1158.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "cf4d7a5f82cd4647",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1160.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5bd80d65ee31f13d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1161.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "987f3019a1a72c68",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1162.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "92804600bd1edcbe",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1163.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d2d2177b55fc456c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1164.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "667878ee357f8269",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1166.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "92f1ff8c4220cf0c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1167.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6282297016533339",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM12712.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9e5316d1fa755b6f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1364.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "3e4d76c84e8f23f9",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1371.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4cfe49d2600d8931",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1388.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "710c7350091d2c08",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1390.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e9c2a363dbbb0f28",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM1399.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "61fae8a4deb8410e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM16804.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "32423dbb7275501d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM256.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2104659c6721cd4e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM273.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "34249c5f97095b1a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM274.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "28d3b169df9dd2ef",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM275.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b414806df6407172",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM277.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "093c7d051ace2481",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM278.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "83ecbb26df9f64a9",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM280.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "565fd6ca32eee62d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM281.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5118c53e67915e14",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM284.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "121fef7ed4d5f8ea",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM285.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e0aefcf4b71c40a3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM290.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "531bbd8115f409ac",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM297.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e52fdf25a17edaa8",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM420.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b8d3d9f875a8067b",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM423.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2022f9a913b311ed",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM424.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bb8cab96ae476465",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM437.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7d2dd17f4eac82e7",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM4517.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2e364ccbfb3e5bb7",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM4899.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e17d6a176138352a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM4909.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5752c2bccdb38bed",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM4971.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "3ef97bea4a2ad438",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM500.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "63e3265382141450",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM5347.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bb3d966b5cc0d7fb",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM803.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "cb064cb477bc4a3d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM850.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ca84351496a4e49a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM851.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ac3cd568798a705d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM852.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "476984521c6d5f02",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM855.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5ae8f4b742f37f26",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM856.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "948c278368eec184",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM857.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b2c28e88f06c1f5b",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM858.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f5a843c7e607f08f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM860.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "13f99de0b1eb8144",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM861.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2b8ff8e8c7f01d91",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM862.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fd9f2bd7d2fef4f8",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM863.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "47988ed48e6166aa",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM864.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "24cb345b1804f8f9",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM865.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c797a4949d37ab7f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM866.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "cb4c9dd7aa03e776",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM866NAV.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "eaad9cf97e9168e2",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM868.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8ad2f9070f5e09fc",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM869.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4c6c1af88dcf5a4d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM870.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "41325be5f9cc3dfa",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM871.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2d4cde4498fc5e61",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM874.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6f0bd24562053d0a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM875.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "02cb0749f7153337",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM880.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d6c167f84e2798d0",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM891.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c9bd89c24deb85b2",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM901.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9d76b3ed70be9567",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM902.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "098e3582dae4bc2c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM903.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e2ad71b273a6e399",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM9030.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7d9242e9eb0b4aa4",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM904.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2f717cb55da36b41",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM905.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "82b91abf737941c5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM9066.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "657f41719a6d9af1",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM918.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fa767b245b10fcd4",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM921.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "78d4910898c5481e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM922.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "30c6ddd8528dd369",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM930.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5eb48a371f31e762",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM932.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5a24d1bc09f29d63",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM933.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d9569a5106a82c69",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM935.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "11907441b8a30840",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM937.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4392576448e02c67",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM939.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "889cecba6a7b5ecd",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM943.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a2b0c9a61515776b",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IBM9448.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2bad5f6aa5648484",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/IEC_P27-1.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5eaedd6a809ddaa8",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/INIS-8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "264793e766163d8c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/INIS-CYRILLIC.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "93cf3dbf40f51e50",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/INIS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a5c527d7d9763ffc",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISIRI-3342.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6e4b1b071bca56bf",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7ea19b04b96d0147",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f5b2d6d47fa5fb63",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-JP-3.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7c2975a75853480f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-JP.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5879264ca47fbc5e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-KR.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "0f96a29f93b20104",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-IR-197.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4b0fbbefabf55726",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO-IR-209.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "0c0b1fb342a1c0c6",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO646.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "87430a732685d417",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-1.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "41059c5744dca98b",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-10.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "419197b60933171f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-11.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b36319e61737b554",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-13.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "31707b6993cb053b",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-14.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7e2a60ccec232a1f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-15.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c11bf5d0a768ff88",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-16.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5fc1046c972ce7b3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-2.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9b72f598131867e1",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-3.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "381fbf36b2c8f99a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-4.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "a3d6d0f583a22a8f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-5.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "689be8ea559d9755",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-6.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e1246a60ccf6b4c5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-7.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "04eb2cdf66b6e59b",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5e2000efabf2e414",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-9.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ce896b84806e4159",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO8859-9E.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "acfd863f0e99fa19",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_10367-BOX.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2b1d681f9e14257d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_11548-1.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9266eb4bdb132352",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_2033.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4456e3754803c6b9",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_5427-EXT.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "45a8b50c8a36c0c4",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_5427.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ca431c71a10ec1f3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_5428.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fc4d729cc53200ea",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_6937-2.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bf3f115e2270a694",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/ISO_6937.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8370a4e84998183e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/JOHAB.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ea94ddfe777c3e08",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/KOI-8.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e0a246f2e9f95ef5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/KOI8-R.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ba331c016e099e95",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/KOI8-RU.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9f96320489c56ed1",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/KOI8-T.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1ee92383749fca87",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/KOI8-U.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f991c5d32f1748fa",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/LATIN-GREEK-1.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "302321a9bf65462d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/LATIN-GREEK.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1ea6606bc5eedf0f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/MAC-CENTRALEUROPE.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9eea1b07fd81adc2",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/MAC-IS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "859696f7f1e3ce21",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/MAC-SAMI.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "77e99e39220c5ba6",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/MAC-UK.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "49a269e279f57583",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/MACINTOSH.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "70d115e59650ab9e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/MIK.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "035e4ecf939b6634",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/NATS-DANO.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6c006052283f194c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/NATS-SEFI.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ecedf07453a33042",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/PT154.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "03e34a5f11a85cf9",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/RK1048.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "377f1b7beb15049e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/SAMI-WS2.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9caa67da54aeefc9",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/SHIFT_JISX0213.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bde0cc85dd53a573",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/SJIS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "61af65d73bc2bb19",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/T.61.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8e86cd43ec6bf486",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/TCVN5712-1.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fd5eb0fe5b5927e5",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/TIS-620.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2935fd7f3ded5bb3",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/TSCII.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ab45c7e0469961c8",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/UHC.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c20999b78f46bab4",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/UNICODE.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2a745425c83ba129",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/UTF-16.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "38f07848eb79effa",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/UTF-32.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "658a7548129cd4d1",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/UTF-7.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "bfe076639f12a50e",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/VISCII.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2aed4e3d02124c0a",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/gconv-modules",
+      "type": "file"
+    },
+    {
+      "bom-ref": "6b2aaf2defca7369",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache",
+      "type": "file"
+    },
+    {
+      "bom-ref": "06eea67309f2729c",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/gconv-modules.d/gconv-modules-extra.conf",
+      "type": "file"
+    },
+    {
+      "bom-ref": "27d4ecf79f651a24",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/libCNS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4a5063d7961e55ce",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/libGB.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "0d7cca6d4dc74f75",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/libISOIR165.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "0ee1ea0e095edebc",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/libJIS.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d95de544b452e91f",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/libJISX0213.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c0fed19efe1d2f1d",
+      "name": "/usr/lib/x86_64-linux-gnu/gconv/libKSC.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ef072ecccee89368",
+      "name": "/usr/lib/x86_64-linux-gnu/krb5/plugins/preauth/spake.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "3e36f660ddc68523",
+      "name": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8f81487988354007",
+      "name": "/usr/lib/x86_64-linux-gnu/libBrokenLocale.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "0b21886af035aa9b",
+      "name": "/usr/lib/x86_64-linux-gnu/libanl.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "30afd6ff4c23e5d7",
+      "name": "/usr/lib/x86_64-linux-gnu/libbz2.so.1.0.4",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b5f2f209ec3c8c52",
+      "name": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fde5b06b16055a55",
+      "name": "/usr/lib/x86_64-linux-gnu/libc_malloc_debug.so.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2216144718ee2b7a",
+      "name": "/usr/lib/x86_64-linux-gnu/libcom_err.so.2.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "273e0445443e3468",
+      "name": "/usr/lib/x86_64-linux-gnu/libcrypt.so.1.1.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "fdaf9ce7e1540aa7",
+      "name": "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+      "type": "file"
+    },
+    {
+      "bom-ref": "77b7303412c6c468",
+      "name": "/usr/lib/x86_64-linux-gnu/libdb-5.3.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "71236d3d6cddcb82",
+      "name": "/usr/lib/x86_64-linux-gnu/libdl.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "47b2af09c0445289",
+      "name": "/usr/lib/x86_64-linux-gnu/libexpat.so.1.13.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "af449084a14b6834",
+      "name": "/usr/lib/x86_64-linux-gnu/libexpatw.so.1.13.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ad881cba4d73501e",
+      "name": "/usr/lib/x86_64-linux-gnu/libffi.so.8.1.4",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5ae17a911e7811f6",
+      "name": "/usr/lib/x86_64-linux-gnu/libformw.so.6.5",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b51bdb4b2bc8d0d9",
+      "name": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "d01e94193726fb35",
+      "name": "/usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "15aaee847da7252b",
+      "name": "/usr/lib/x86_64-linux-gnu/libgssapi_krb5.so.2.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2c1690618a29a6c3",
+      "name": "/usr/lib/x86_64-linux-gnu/libhistory.so.8.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1f917a5399ab9fca",
+      "name": "/usr/lib/x86_64-linux-gnu/libk5crypto.so.3.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e0793034813caaa9",
+      "name": "/usr/lib/x86_64-linux-gnu/libkeyutils.so.1.10",
+      "type": "file"
+    },
+    {
+      "bom-ref": "43bab1de374e11a6",
+      "name": "/usr/lib/x86_64-linux-gnu/libkrb5.so.3.3",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7722eafe3cabab3c",
+      "name": "/usr/lib/x86_64-linux-gnu/libkrb5support.so.0.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "067a01c48afd2ebf",
+      "name": "/usr/lib/x86_64-linux-gnu/liblzma.so.5.8.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "2aa9e0d9b24a3d95",
+      "name": "/usr/lib/x86_64-linux-gnu/libm.so.6",
+      "type": "file"
+    },
+    {
+      "bom-ref": "22d28b66415e7fa7",
+      "name": "/usr/lib/x86_64-linux-gnu/libmemusage.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "256464628b77f7b7",
+      "name": "/usr/lib/x86_64-linux-gnu/libmenuw.so.6.5",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9b79107cfdb40898",
+      "name": "/usr/lib/x86_64-linux-gnu/libmvec.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c38e75d210e6b8d9",
+      "name": "/usr/lib/x86_64-linux-gnu/libncursesw.so.6.5",
+      "type": "file"
+    },
+    {
+      "bom-ref": "3d916ba88e8fd656",
+      "name": "/usr/lib/x86_64-linux-gnu/libnsl.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c300a3f32946753f",
+      "name": "/usr/lib/x86_64-linux-gnu/libnsl.so.2.0.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "88e20cd8647df943",
+      "name": "/usr/lib/x86_64-linux-gnu/libnss_compat.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8d456fb151eb6102",
+      "name": "/usr/lib/x86_64-linux-gnu/libnss_dns.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f8f1103d0dfdbe1c",
+      "name": "/usr/lib/x86_64-linux-gnu/libnss_files.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "959122699d68649a",
+      "name": "/usr/lib/x86_64-linux-gnu/libnss_hesiod.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "222157e697be8f16",
+      "name": "/usr/lib/x86_64-linux-gnu/libpanelw.so.6.5",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ee689a9848af3298",
+      "name": "/usr/lib/x86_64-linux-gnu/libpcprofile.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "9b17a58e7fafd541",
+      "name": "/usr/lib/x86_64-linux-gnu/libpthread.so.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "5621161839744e10",
+      "name": "/usr/lib/x86_64-linux-gnu/libreadline.so.8.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "1af61c6974ca6a93",
+      "name": "/usr/lib/x86_64-linux-gnu/libresolv.so.2",
+      "type": "file"
+    },
+    {
+      "bom-ref": "e8026cd763ef9bfa",
+      "name": "/usr/lib/x86_64-linux-gnu/librt.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "660d9d87d23df1d6",
+      "name": "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.8.6",
+      "type": "file"
+    },
+    {
+      "bom-ref": "76dc06add93ae2f8",
+      "name": "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+      "type": "file"
+    },
+    {
+      "bom-ref": "7053847ecd312129",
+      "name": "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33",
+      "type": "file"
+    },
+    {
+      "bom-ref": "f58b8a146dcb53d6",
+      "name": "/usr/lib/x86_64-linux-gnu/libthread_db.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "59d74e6eb48f576b",
+      "name": "/usr/lib/x86_64-linux-gnu/libtic.so.6.5",
+      "type": "file"
+    },
+    {
+      "bom-ref": "97353c51da571e11",
+      "name": "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.5",
+      "type": "file"
+    },
+    {
+      "bom-ref": "527dbc26b477c5ad",
+      "name": "/usr/lib/x86_64-linux-gnu/libtirpc.so.3.0.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "4a8eaf7bda309364",
+      "name": "/usr/lib/x86_64-linux-gnu/libutil.so.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "8e1f6ad26a55626e",
+      "name": "/usr/lib/x86_64-linux-gnu/libuuid.so.1.3.0",
+      "type": "file"
+    },
+    {
+      "bom-ref": "c9db972709530b85",
+      "name": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "type": "file"
+    },
+    {
+      "bom-ref": "ec7a0cfd65f5e311",
+      "name": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7",
+      "type": "file"
+    },
+    {
+      "bom-ref": "b08d79ea367d9c06",
+      "name": "/usr/lib/x86_64-linux-gnu/ossl-modules/fips.so",
+      "type": "file"
+    },
+    {
+      "bom-ref": "314bc38abe33e4ac",
       "name": "/usr/local/bin/python",
       "type": "file"
     },
     {
-      "bom-ref": "939324137c5537e0",
+      "bom-ref": "18dd1e48e4295e72",
       "name": "/usr/local/bin/python3",
       "type": "file"
     },
     {
-      "bom-ref": "d0a7f429fbe3663e",
+      "bom-ref": "bd6ee8e00e2289b0",
       "name": "/usr/local/bin/python3.13",
       "type": "file"
     },
     {
-      "bom-ref": "d602d7e5dffc7e5c",
+      "bom-ref": "d731249cdbe3aab6",
       "name": "/usr/local/lib/libpython3.13.so",
       "type": "file"
     },
     {
-      "bom-ref": "994d3f091d7f568c",
+      "bom-ref": "c1cfb0d330aeeef6",
       "name": "/usr/local/lib/libpython3.13.so.1.0",
       "type": "file"
     },
     {
-      "bom-ref": "b5e4feafe57571e8",
+      "bom-ref": "8c2683fb1e5643b4",
       "name": "/usr/sbin/iconvconfig",
       "type": "file"
     },
     {
-      "bom-ref": "e24f612418b775f6",
+      "bom-ref": "d4d235c15525c6c2",
       "name": "/usr/sbin/ldconfig",
       "type": "file"
     },
     {
-      "bom-ref": "90e87c724a77b868",
+      "bom-ref": "397bad4c4abd8ca8",
       "name": "/usr/sbin/zic",
       "type": "file"
     },
     {
-      "bom-ref": "0e2821226745058a",
+      "bom-ref": "ecadcebbae9da7e6",
       "name": "/usr/share/base-files/dot.bashrc",
       "type": "file"
     },
     {
-      "bom-ref": "05f6adc80a43e56c",
+      "bom-ref": "db729b30ca651b84",
       "name": "/usr/share/base-files/dot.profile",
       "type": "file"
     },
     {
-      "bom-ref": "33e05cd37d9ad555",
+      "bom-ref": "8ed80cf32eae6761",
       "name": "/usr/share/base-files/dot.profile.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "901141bf3f32edc4",
+      "bom-ref": "e0bde370dcdb7084",
       "name": "/usr/share/base-files/info.dir",
       "type": "file"
     },
     {
-      "bom-ref": "1fe178b948a72d44",
+      "bom-ref": "b428f9d2f8e65ab4",
       "name": "/usr/share/base-files/motd",
       "type": "file"
     },
     {
-      "bom-ref": "ece79065d8d6116f",
+      "bom-ref": "233ea7aabe003703",
       "name": "/usr/share/base-files/profile",
       "type": "file"
     },
     {
-      "bom-ref": "df8cd5b51edad793",
+      "bom-ref": "2c1f3cee1c07c5fb",
       "name": "/usr/share/base-files/profile.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "a3ae95f682b62674",
+      "bom-ref": "97819c07ba685fd4",
       "name": "/usr/share/base-files/staff-group-for-usr-local",
       "type": "file"
     },
@@ -1768,142 +1773,142 @@
       "type": "file"
     },
     {
-      "bom-ref": "989834c4a750f8f8",
+      "bom-ref": "e0c9792a03098584",
       "name": "/usr/share/common-licenses/AGPL-3.0",
       "type": "file"
     },
     {
-      "bom-ref": "7511e6cc39e7b03b",
+      "bom-ref": "81ed76ad298ee193",
       "name": "/usr/share/common-licenses/Apache-2.0",
       "type": "file"
     },
     {
-      "bom-ref": "e4fba5aef711a197",
+      "bom-ref": "1757c65cec1cb77f",
       "name": "/usr/share/common-licenses/Artistic",
       "type": "file"
     },
     {
-      "bom-ref": "991fde06ac80e1f8",
+      "bom-ref": "00b29929226c87a8",
       "name": "/usr/share/common-licenses/Artistic-2.0",
       "type": "file"
     },
     {
-      "bom-ref": "211c874c59bf5fa2",
+      "bom-ref": "4e7fbf7348f3b6fe",
       "name": "/usr/share/common-licenses/BSD",
       "type": "file"
     },
     {
-      "bom-ref": "007a65b6f701490b",
+      "bom-ref": "8c2210192c7b6667",
       "name": "/usr/share/common-licenses/BSL-1.0",
       "type": "file"
     },
     {
-      "bom-ref": "ba67746b736f36ca",
+      "bom-ref": "01527f9b90c58186",
       "name": "/usr/share/common-licenses/CC-BY-3.0",
       "type": "file"
     },
     {
-      "bom-ref": "10f5da479a5efe46",
+      "bom-ref": "19033961cebae1ee",
       "name": "/usr/share/common-licenses/CC-BY-4.0",
       "type": "file"
     },
     {
-      "bom-ref": "fa83ebddc2cb0c12",
+      "bom-ref": "441bb4159ff65482",
       "name": "/usr/share/common-licenses/CC-BY-SA-3.0",
       "type": "file"
     },
     {
-      "bom-ref": "a7471f9716b5841c",
+      "bom-ref": "038e834255ddc97c",
       "name": "/usr/share/common-licenses/CC-BY-SA-4.0",
       "type": "file"
     },
     {
-      "bom-ref": "541368889ee0c876",
+      "bom-ref": "2fcebd10ab053eba",
       "name": "/usr/share/common-licenses/CC0-1.0",
       "type": "file"
     },
     {
-      "bom-ref": "8dfa23115f3e6e86",
+      "bom-ref": "f7f03a59cb702b96",
       "name": "/usr/share/common-licenses/GFDL-1.1",
       "type": "file"
     },
     {
-      "bom-ref": "461c0cc74d71ed05",
+      "bom-ref": "573e6cc5710f574d",
       "name": "/usr/share/common-licenses/GFDL-1.2",
       "type": "file"
     },
     {
-      "bom-ref": "70cf863016a18cf7",
+      "bom-ref": "48cb0f05c083498b",
       "name": "/usr/share/common-licenses/GFDL-1.3",
       "type": "file"
     },
     {
-      "bom-ref": "34bafd14789f0733",
+      "bom-ref": "624034401a822e9b",
       "name": "/usr/share/common-licenses/GPL-1",
       "type": "file"
     },
     {
-      "bom-ref": "8da0c973bbac7bc3",
+      "bom-ref": "c4a3e9de841caef7",
       "name": "/usr/share/common-licenses/GPL-2",
       "type": "file"
     },
     {
-      "bom-ref": "f6e2022b19b633bf",
+      "bom-ref": "a7584afbd9329207",
       "name": "/usr/share/common-licenses/GPL-3",
       "type": "file"
     },
     {
-      "bom-ref": "07e4ba6d8cb58359",
+      "bom-ref": "cef1bc1672a44991",
       "name": "/usr/share/common-licenses/LGPL-2",
       "type": "file"
     },
     {
-      "bom-ref": "e9c43e6bb945f892",
+      "bom-ref": "5be9fbbadc5d077e",
       "name": "/usr/share/common-licenses/LGPL-2.1",
       "type": "file"
     },
     {
-      "bom-ref": "473706d439d3f874",
+      "bom-ref": "3c3ee267f2dc3ee0",
       "name": "/usr/share/common-licenses/LGPL-3",
       "type": "file"
     },
     {
-      "bom-ref": "d11d94c5943b0e4b",
+      "bom-ref": "00289d945336541f",
       "name": "/usr/share/common-licenses/MPL-1.1",
       "type": "file"
     },
     {
-      "bom-ref": "2289e75a0e51c448",
+      "bom-ref": "378a29e3147bd148",
       "name": "/usr/share/common-licenses/MPL-2.0",
       "type": "file"
     },
     {
-      "bom-ref": "6fed037c0c1b4c61",
+      "bom-ref": "ba85ca5db52f77fd",
       "name": "/usr/share/common-licenses/OFL-1.1",
       "type": "file"
     },
     {
-      "bom-ref": "d8ebed396d5d6317",
+      "bom-ref": "fbc52f6f4c84fd4f",
       "name": "/usr/share/doc/base-files/NEWS.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "4e24ae60805e107d",
+      "bom-ref": "f928fcfe1fdab4ed",
       "name": "/usr/share/doc/base-files/README",
       "type": "file"
     },
     {
-      "bom-ref": "ed0797d72f3a74b2",
+      "bom-ref": "67582ec5da6e3982",
       "name": "/usr/share/doc/base-files/README.FHS",
       "type": "file"
     },
     {
-      "bom-ref": "2bc838b43776f6de",
+      "bom-ref": "afac786492478b1a",
       "name": "/usr/share/doc/base-files/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "58ef1fe5af50fc48",
+      "bom-ref": "88a198200dd6b19c",
       "name": "/usr/share/doc/base-files/copyright",
       "type": "file"
     },
@@ -1913,422 +1918,422 @@
       "type": "file"
     },
     {
-      "bom-ref": "17d27299c79cbf94",
-      "name": "/usr/share/doc/gcc-14-base/README.Debian.arm64.gz",
+      "bom-ref": "156ea223470c903f",
+      "name": "/usr/share/doc/gcc-14-base/README.Debian.amd64.gz",
       "type": "file"
     },
     {
-      "bom-ref": "08ec27df460862db",
+      "bom-ref": "f0227dbb7bc5c283",
       "name": "/usr/share/doc/gcc-14-base/TODO.Debian",
       "type": "file"
     },
     {
-      "bom-ref": "799de7ec0f9ec4be",
+      "bom-ref": "82b297c6d61087fe",
       "name": "/usr/share/doc/gcc-14-base/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "51635ffd453907dc",
+      "bom-ref": "5eae69a10bd92b68",
       "name": "/usr/share/doc/gcc-14-base/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "87da2d766e7b1f6f",
+      "bom-ref": "2debca2db33984fc",
       "name": "/usr/share/doc/libbz2-1.0/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "e19651f101198c39",
+      "bom-ref": "1f4b83d8c9e14dbe",
       "name": "/usr/share/doc/libbz2-1.0/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "2f76f9875f7bb629",
+      "bom-ref": "b01c108b61a3a50a",
       "name": "/usr/share/doc/libbz2-1.0/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "5c58a56fe72ee762",
+      "bom-ref": "ece8e726edea1ec6",
       "name": "/usr/share/doc/libc-bin/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "e6ded42b6ed1a194",
+      "bom-ref": "fd4a3e2eec9f02a0",
       "name": "/usr/share/doc/libc-bin/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "0001a0230fe3316a",
+      "bom-ref": "a377aac8720e8d66",
       "name": "/usr/share/doc/libc-bin/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "6e3c3ddeca80cdb2",
+      "bom-ref": "c760e88164b04c36",
       "name": "/usr/share/doc/libc6/NEWS.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "22bd993ecef961d8",
+      "bom-ref": "22cacd44d887a3d8",
       "name": "/usr/share/doc/libc6/NEWS.gz",
       "type": "file"
     },
     {
-      "bom-ref": "551139b721a18ebb",
+      "bom-ref": "6dde26f101bb7eff",
       "name": "/usr/share/doc/libc6/README.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "488d54efd63244fd",
+      "bom-ref": "4aa75dad5e7bee21",
       "name": "/usr/share/doc/libc6/README.hesiod.gz",
       "type": "file"
     },
     {
-      "bom-ref": "7171cf4f68919f03",
+      "bom-ref": "d0c24bf6c5295b17",
       "name": "/usr/share/doc/libc6/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "99343cc8a4def1af",
+      "bom-ref": "fd03da0749cb1203",
       "name": "/usr/share/doc/libc6/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "e759eea4879ae398",
+      "bom-ref": "a5a569181ce0e43c",
       "name": "/usr/share/doc/libc6/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "d500707af422c276",
-      "name": "/usr/share/doc/libcom-err2/changelog.Debian.arm64.gz",
+      "bom-ref": "9ea0a11f23d5a782",
+      "name": "/usr/share/doc/libcom-err2/changelog.Debian.amd64.gz",
       "type": "file"
     },
     {
-      "bom-ref": "a401a525f6f9418d",
+      "bom-ref": "8dd983baf8282afd",
       "name": "/usr/share/doc/libcom-err2/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "30dbb7203c72f9c4",
+      "bom-ref": "9b86546cb35c4578",
       "name": "/usr/share/doc/libcom-err2/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "4bf9e6486672acbb",
+      "bom-ref": "9febc52e6f209e2a",
       "name": "/usr/share/doc/libcrypt1/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "b3b2ce90c842fe71",
+      "bom-ref": "19da3516ad1585ac",
       "name": "/usr/share/doc/libcrypt1/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "f968e63977af696f",
+      "bom-ref": "dc44257ed379229a",
       "name": "/usr/share/doc/libcrypt1/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "12c6ee224c57a364",
-      "name": "/usr/share/doc/libdb5.3t64/build_signature_arm64.txt",
+      "bom-ref": "218a621dfc334f66",
+      "name": "/usr/share/doc/libdb5.3t64/build_signature_amd64.txt",
       "type": "file"
     },
     {
-      "bom-ref": "544a3bb57fe1bf6a",
+      "bom-ref": "37fc3e7c443b6d7e",
       "name": "/usr/share/doc/libdb5.3t64/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "befc296ad985e1ed",
+      "bom-ref": "fdcbb9ad003f1b75",
       "name": "/usr/share/doc/libdb5.3t64/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "f6e7a793f8017073",
+      "bom-ref": "d6a933457087aac0",
       "name": "/usr/share/doc/libexpat1/AUTHORS",
       "type": "file"
     },
     {
-      "bom-ref": "7b43814b2b773fd3",
+      "bom-ref": "24b724008dba0ce8",
       "name": "/usr/share/doc/libexpat1/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "2b3d87c7f8be8325",
+      "bom-ref": "cfcd228258097a82",
       "name": "/usr/share/doc/libexpat1/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "51acd8f37d0a304e",
+      "bom-ref": "ff0046dccc44b88d",
       "name": "/usr/share/doc/libexpat1/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "eef4434c3eba7a8c",
+      "bom-ref": "e485e97d05d46c0e",
       "name": "/usr/share/doc/libffi8/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "1d7b14914415399b",
+      "bom-ref": "56a8e3b09da744b9",
       "name": "/usr/share/doc/libffi8/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "a15ca045c5321823",
+      "bom-ref": "960b16e24db4f6e9",
       "name": "/usr/share/doc/libgssapi-krb5-2/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "3ab707789de5fd33",
+      "bom-ref": "d9f638edd5ff7841",
       "name": "/usr/share/doc/libgssapi-krb5-2/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "7bf05a9e216d1809",
+      "bom-ref": "caf18e11cb75db97",
       "name": "/usr/share/doc/libk5crypto3/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "8ee6f80e7b2d11a0",
+      "bom-ref": "c65411b639b6633a",
       "name": "/usr/share/doc/libk5crypto3/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "bb5601ad509c0d45",
+      "bom-ref": "1ff817aa9473bcb4",
       "name": "/usr/share/doc/libkeyutils1/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "7acc45cc6817b53e",
+      "bom-ref": "de314d4317319a9f",
       "name": "/usr/share/doc/libkeyutils1/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "cd7b84bf5c3c49e3",
+      "bom-ref": "f34f1bf884f4704a",
       "name": "/usr/share/doc/libkrb5-3/README.Debian",
       "type": "file"
     },
     {
-      "bom-ref": "4ca3f3c91f16ebd3",
+      "bom-ref": "36073451cbfe6c5a",
       "name": "/usr/share/doc/libkrb5-3/README.gz",
       "type": "file"
     },
     {
-      "bom-ref": "563b5dcf2e62e0db",
+      "bom-ref": "96a3af4806a7eca6",
       "name": "/usr/share/doc/libkrb5-3/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "b06fd52de45c953d",
+      "bom-ref": "de1e0a7690e16c34",
       "name": "/usr/share/doc/libkrb5-3/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "3cd6713665c413fd",
+      "bom-ref": "7b04d4003aa43a9c",
       "name": "/usr/share/doc/libkrb5support0/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "aafcb526c70144f9",
+      "bom-ref": "3314841b37836924",
       "name": "/usr/share/doc/libkrb5support0/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "86438eb7a0003e20",
+      "bom-ref": "34fb55f7f5b74a67",
       "name": "/usr/share/doc/liblzma5/AUTHORS",
       "type": "file"
     },
     {
-      "bom-ref": "e13ea01e7118c1eb",
+      "bom-ref": "124cf6dfaf2fa974",
       "name": "/usr/share/doc/liblzma5/NEWS.gz",
       "type": "file"
     },
     {
-      "bom-ref": "b5749332b390e3bc",
+      "bom-ref": "3f1a328c99ec2aaf",
       "name": "/usr/share/doc/liblzma5/THANKS.gz",
       "type": "file"
     },
     {
-      "bom-ref": "d4a048859ba9688a",
+      "bom-ref": "8e27c64e4d2ce649",
       "name": "/usr/share/doc/liblzma5/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "9d49ba498dcde75a",
+      "bom-ref": "d008f6535b7a488d",
       "name": "/usr/share/doc/liblzma5/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "57d22dc3930d1017",
+      "bom-ref": "00478cc0c5e88cfc",
       "name": "/usr/share/doc/liblzma5/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "56e3fecc685b28fe",
-      "name": "/usr/share/doc/libnsl2/changelog.Debian.arm64.gz",
+      "bom-ref": "4f931d28dd95fba1",
+      "name": "/usr/share/doc/libnsl2/changelog.Debian.amd64.gz",
       "type": "file"
     },
     {
-      "bom-ref": "d95443dc0b85a5ae",
+      "bom-ref": "8a5f1a5f3aaed65f",
       "name": "/usr/share/doc/libnsl2/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "e4c05cbd616e18b5",
+      "bom-ref": "00f2ef56356ad50c",
       "name": "/usr/share/doc/libnsl2/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "2a38ef8c46fbf5f1",
+      "bom-ref": "44734434d33e843c",
       "name": "/usr/share/doc/libnsl2/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "f03a49de665635cc",
+      "bom-ref": "d887725a29c38177",
       "name": "/usr/share/doc/libreadline8t64/README.Debian",
       "type": "file"
     },
     {
-      "bom-ref": "9abcbf7c2f765b54",
+      "bom-ref": "edcd257cade7c2db",
       "name": "/usr/share/doc/libreadline8t64/USAGE",
       "type": "file"
     },
     {
-      "bom-ref": "f8b8b454c7691b95",
+      "bom-ref": "c401acab889d671e",
       "name": "/usr/share/doc/libreadline8t64/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "225240d44cfff7d9",
+      "bom-ref": "4018b13b71cbc7ea",
       "name": "/usr/share/doc/libreadline8t64/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "4b24ea3759fd66d6",
+      "bom-ref": "eb232e511f645f21",
       "name": "/usr/share/doc/libreadline8t64/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "bee7d46862c79649",
+      "bom-ref": "3a708ce1e89f2146",
       "name": "/usr/share/doc/libreadline8t64/examples/Inputrc",
       "type": "file"
     },
     {
-      "bom-ref": "76df5528a25e5d6e",
+      "bom-ref": "70e773e5bc18288d",
       "name": "/usr/share/doc/libreadline8t64/inputrc.arrows",
       "type": "file"
     },
     {
-      "bom-ref": "b337e5193db99ab0",
+      "bom-ref": "be0300536064d5c5",
       "name": "/usr/share/doc/libsqlite3-0/README.Debian",
       "type": "file"
     },
     {
-      "bom-ref": "fe678503690de4a2",
+      "bom-ref": "179c89c5d05c792f",
       "name": "/usr/share/doc/libsqlite3-0/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "955530fa1e774847",
+      "bom-ref": "22113a7622e3e356",
       "name": "/usr/share/doc/libsqlite3-0/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "a280a433e822651b",
+      "bom-ref": "020fee90b29c4382",
       "name": "/usr/share/doc/libsqlite3-0/changelog.html.gz",
       "type": "file"
     },
     {
-      "bom-ref": "958ee8cb1ce46687",
+      "bom-ref": "ade13c1d98431072",
       "name": "/usr/share/doc/libsqlite3-0/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "38ab5811ded69a30",
+      "bom-ref": "18765f40acbc0e34",
       "name": "/usr/share/doc/libssl3t64/NEWS.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "071271a9e841e768",
+      "bom-ref": "acb1f0d70cc1fdc0",
       "name": "/usr/share/doc/libssl3t64/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "51a28e086993cc2d",
+      "bom-ref": "b38ccd87f069b069",
       "name": "/usr/share/doc/libssl3t64/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "f15a586fdb8d2b6e",
+      "bom-ref": "994b0e784bae9472",
       "name": "/usr/share/doc/libssl3t64/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "62ca57413dd68888",
+      "bom-ref": "8a86921b6aab4986",
       "name": "/usr/share/doc/libtinfo6/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "96972ea33f8cec05",
+      "bom-ref": "6ac248518008f2ef",
       "name": "/usr/share/doc/libtinfo6/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "dd9e05bf76637bda",
+      "bom-ref": "addf7428e2451550",
       "name": "/usr/share/doc/libtinfo6/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "7ec1469bc6fce003",
+      "bom-ref": "5400c10bc1e9d162",
       "name": "/usr/share/doc/libtirpc3t64/NEWS.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "be52989bb70c6fc4",
+      "bom-ref": "b3e0066d2bb25bbd",
       "name": "/usr/share/doc/libtirpc3t64/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "a1633f2798ff0009",
+      "bom-ref": "050294587a66b818",
       "name": "/usr/share/doc/libtirpc3t64/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "910b7b121791eb45",
+      "bom-ref": "2819c4068803fe1c",
       "name": "/usr/share/doc/libtirpc3t64/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "746793e774f09e7f",
+      "bom-ref": "a022b37435ee6072",
       "name": "/usr/share/doc/libuuid1/NEWS.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "809503d7b7f1939d",
+      "bom-ref": "7488262e9b552290",
       "name": "/usr/share/doc/libuuid1/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "60815e0291dd5fb7",
+      "bom-ref": "9b6b26aeddabe8ca",
       "name": "/usr/share/doc/libuuid1/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "829e505ffd327e4d",
+      "bom-ref": "7e628768a9b4ed08",
       "name": "/usr/share/doc/libuuid1/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "23deff93857b881d",
+      "bom-ref": "5910526a40bade79",
       "name": "/usr/share/doc/libzstd1/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "cad86be1fdef81bd",
+      "bom-ref": "6d09854e3a02a995",
       "name": "/usr/share/doc/libzstd1/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "dc7da9fc27a7eaa1",
+      "bom-ref": "cdef34adeca85509",
       "name": "/usr/share/doc/libzstd1/copyright",
       "type": "file"
     },
@@ -2353,32 +2358,32 @@
       "type": "file"
     },
     {
-      "bom-ref": "7d983731bc014355",
+      "bom-ref": "95a061f2def9bd64",
       "name": "/usr/share/doc/nvidia-shell-utils/README.gz",
       "type": "file"
     },
     {
-      "bom-ref": "3f51079d597cf65e",
+      "bom-ref": "f1c872dbce25f637",
       "name": "/usr/share/doc/nvidia-shell-utils/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "939931dc1d377719",
+      "bom-ref": "fd42bfb68e15d890",
       "name": "/usr/share/doc/nvidia-shell-utils/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "021707ad20a27736",
+      "bom-ref": "a9d1e130fe483d7a",
       "name": "/usr/share/doc/openssl-provider-fips/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "afdd68e693c4b6ea",
+      "bom-ref": "b16c0b3dfc7dc3fe",
       "name": "/usr/share/doc/openssl-provider-fips/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "0a545e6c8ab3c5ea",
+      "bom-ref": "940a617eac965a8e",
       "name": "/usr/share/doc/openssl-provider-fips/copyright",
       "type": "file"
     },
@@ -2428,97 +2433,97 @@
       "type": "file"
     },
     {
-      "bom-ref": "ee7e909a63116c50",
+      "bom-ref": "1da43fc307e8cb7b",
       "name": "/usr/share/doc/zlib1g/changelog.Debian.gz",
       "type": "file"
     },
     {
-      "bom-ref": "427b9b2e267fbc97",
+      "bom-ref": "cb47dcb3d836bddc",
       "name": "/usr/share/doc/zlib1g/changelog.gz",
       "type": "file"
     },
     {
-      "bom-ref": "70fed388a5f35fa1",
+      "bom-ref": "00073d1b02dcddca",
       "name": "/usr/share/doc/zlib1g/copyright",
       "type": "file"
     },
     {
-      "bom-ref": "f9bb8e895255e611",
+      "bom-ref": "8c474afbbb6a23ab",
       "name": "/usr/share/gcc/python/libstdcxx/__init__.py",
       "type": "file"
     },
     {
-      "bom-ref": "919a1bdd6661b7d2",
+      "bom-ref": "619bc6ead4968e98",
       "name": "/usr/share/gcc/python/libstdcxx/v6/__init__.py",
       "type": "file"
     },
     {
-      "bom-ref": "c2ca252db3e88c62",
+      "bom-ref": "4e888efd5bb8d240",
       "name": "/usr/share/gcc/python/libstdcxx/v6/printers.py",
       "type": "file"
     },
     {
-      "bom-ref": "ddb2356f920f1e49",
+      "bom-ref": "cdde13afc9e577ef",
       "name": "/usr/share/gcc/python/libstdcxx/v6/xmethods.py",
       "type": "file"
     },
     {
-      "bom-ref": "4fd6b83f9e6443d5",
-      "name": "/usr/share/gdb/auto-load/usr/lib/aarch64-linux-gnu/libstdc++.so.6.0.33-gdb.py",
+      "bom-ref": "f331631455475c84",
+      "name": "/usr/share/gdb/auto-load/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33-gdb.py",
       "type": "file"
     },
     {
-      "bom-ref": "080dc48d241911c3",
+      "bom-ref": "35170f7252760ecb",
       "name": "/usr/share/libc-bin/nsswitch.conf",
       "type": "file"
     },
     {
-      "bom-ref": "5a3df574b3a524e7",
+      "bom-ref": "f5aa3a4867b480ff",
       "name": "/usr/share/lintian/overrides/base-files",
       "type": "file"
     },
     {
-      "bom-ref": "7436572687e0d7fa",
+      "bom-ref": "f88157b0af8c8236",
       "name": "/usr/share/lintian/overrides/libc-bin",
       "type": "file"
     },
     {
-      "bom-ref": "4a247aece52b448f",
+      "bom-ref": "53f9225e4989a313",
       "name": "/usr/share/lintian/overrides/libc6",
       "type": "file"
     },
     {
-      "bom-ref": "216d1d6324a1ac54",
+      "bom-ref": "4f1d56bc44e2dddc",
       "name": "/usr/share/lintian/overrides/libdb5.3t64",
       "type": "file"
     },
     {
-      "bom-ref": "344badc429bb7895",
+      "bom-ref": "77182b2bbeab5dda",
       "name": "/usr/share/lintian/overrides/libgcc-s1",
       "type": "file"
     },
     {
-      "bom-ref": "164160da060ec9c3",
+      "bom-ref": "e67297e08ea30e65",
       "name": "/usr/share/lintian/overrides/libgssapi-krb5-2",
       "type": "file"
     },
     {
-      "bom-ref": "25ccf6557596d74f",
+      "bom-ref": "d2e2ef7635f59ca6",
       "name": "/usr/share/lintian/overrides/libkrb5-3",
       "type": "file"
     },
     {
-      "bom-ref": "16b5339c4248fe6d",
+      "bom-ref": "cc8164e52542459c",
       "name": "/usr/share/lintian/overrides/libkrb5support0",
       "type": "file"
     },
     {
-      "bom-ref": "f590d6a8e4ad12c2",
+      "bom-ref": "5f58aeec671b2a52",
       "name": "/usr/share/lintian/overrides/libssl3t64",
       "type": "file"
     },
     {
-      "bom-ref": "b2f992a036b748c9",
+      "bom-ref": "60ee1ab313f36118",
       "name": "/usr/share/lintian/overrides/libtirpc3t64",
       "type": "file"
     },
@@ -2528,12 +2533,12 @@
       "type": "file"
     },
     {
-      "bom-ref": "40456a7c097d5867",
+      "bom-ref": "0f52c796b2084f97",
       "name": "/usr/share/man/man1/getconf.1.gz",
       "type": "file"
     },
     {
-      "bom-ref": "ddff47bf1e69df32",
+      "bom-ref": "6df83cad8acb8cc6",
       "name": "/usr/share/man/man1/tzselect.1.gz",
       "type": "file"
     },
@@ -6933,12 +6938,12 @@
       "type": "file"
     },
     {
-      "bom-ref": "c7f7e52b59d7ddf7",
+      "bom-ref": "7c09d755b4e08edf",
       "name": "/var/lib/dpkg/status.d/base-files",
       "type": "file"
     },
     {
-      "bom-ref": "9448a819db9fe621",
+      "bom-ref": "c4387b7a7fec71d1",
       "name": "/var/lib/dpkg/status.d/base-files.md5sums",
       "type": "file"
     },
@@ -6953,272 +6958,272 @@
       "type": "file"
     },
     {
-      "bom-ref": "e2b0f68ce753b089",
+      "bom-ref": "8743c8be682d83bd",
       "name": "/var/lib/dpkg/status.d/gcc-14-base",
       "type": "file"
     },
     {
-      "bom-ref": "37d59165441372d5",
+      "bom-ref": "246400381c825fcd",
       "name": "/var/lib/dpkg/status.d/gcc-14-base.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "cd156049a0afe9c7",
+      "bom-ref": "8cf381eccf28a12c",
       "name": "/var/lib/dpkg/status.d/libbz2-1.0",
       "type": "file"
     },
     {
-      "bom-ref": "5b6fadc8f5d0fa3e",
+      "bom-ref": "e2d6503ccdc08c3d",
       "name": "/var/lib/dpkg/status.d/libbz2-1.0.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "0dfd70a3b6ac893e",
+      "bom-ref": "1d343f35364500d2",
       "name": "/var/lib/dpkg/status.d/libc-bin",
       "type": "file"
     },
     {
-      "bom-ref": "bf67ba28618b2b01",
+      "bom-ref": "a851b83a666f41b9",
       "name": "/var/lib/dpkg/status.d/libc-bin.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "feb7fd68cf43c104",
+      "bom-ref": "04617bf67d959e30",
       "name": "/var/lib/dpkg/status.d/libc6",
       "type": "file"
     },
     {
-      "bom-ref": "5ee08e4ff88414a0",
+      "bom-ref": "c6422122975becc0",
       "name": "/var/lib/dpkg/status.d/libc6.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "847613558aa0e7fb",
+      "bom-ref": "1134b3d4d7ac861b",
       "name": "/var/lib/dpkg/status.d/libcom-err2",
       "type": "file"
     },
     {
-      "bom-ref": "fcf48bfb348e01be",
+      "bom-ref": "d25e04a77cab12c2",
       "name": "/var/lib/dpkg/status.d/libcom-err2.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "42a722cb455ef71d",
+      "bom-ref": "a9bcfdc5838e8a64",
       "name": "/var/lib/dpkg/status.d/libcrypt1",
       "type": "file"
     },
     {
-      "bom-ref": "c59af422efc151a3",
+      "bom-ref": "af1ae445ec909026",
       "name": "/var/lib/dpkg/status.d/libcrypt1.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "18e71509ca911390",
+      "bom-ref": "e4bb8f3e3d5d0f44",
       "name": "/var/lib/dpkg/status.d/libdb5.3t64",
       "type": "file"
     },
     {
-      "bom-ref": "6d56642fb932879a",
+      "bom-ref": "4e229dbe721e7696",
       "name": "/var/lib/dpkg/status.d/libdb5.3t64.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "ad286d9316976384",
+      "bom-ref": "6226d175ab982a07",
       "name": "/var/lib/dpkg/status.d/libexpat1",
       "type": "file"
     },
     {
-      "bom-ref": "6538ec601056c56d",
+      "bom-ref": "3353fed52aab0142",
       "name": "/var/lib/dpkg/status.d/libexpat1.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "ad7a39798ac0d803",
+      "bom-ref": "dc6f8ca63478c5c5",
       "name": "/var/lib/dpkg/status.d/libffi8",
       "type": "file"
     },
     {
-      "bom-ref": "a3d21d2aa4ef0b8b",
+      "bom-ref": "4c5417f4da5fd371",
       "name": "/var/lib/dpkg/status.d/libffi8.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "7994cb3f4d47e6fb",
+      "bom-ref": "7fa74609fb7d8a7c",
       "name": "/var/lib/dpkg/status.d/libgcc-s1",
       "type": "file"
     },
     {
-      "bom-ref": "b3b9154501c96f88",
+      "bom-ref": "da9946901a80793f",
       "name": "/var/lib/dpkg/status.d/libgcc-s1.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "ed3d6ad3e22afc26",
+      "bom-ref": "4f14662d148b0c6b",
       "name": "/var/lib/dpkg/status.d/libgomp1",
       "type": "file"
     },
     {
-      "bom-ref": "1c2118839e0404af",
+      "bom-ref": "bf9a08c972628e1a",
       "name": "/var/lib/dpkg/status.d/libgomp1.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "27894b147a96206d",
+      "bom-ref": "c5cfba34ce39fceb",
       "name": "/var/lib/dpkg/status.d/libgssapi-krb5-2",
       "type": "file"
     },
     {
-      "bom-ref": "4a7789b1dfeef31d",
+      "bom-ref": "9dd2f54e6f67b267",
       "name": "/var/lib/dpkg/status.d/libgssapi-krb5-2.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "4e6771d430c49277",
+      "bom-ref": "618224ba6f05e6e1",
       "name": "/var/lib/dpkg/status.d/libk5crypto3",
       "type": "file"
     },
     {
-      "bom-ref": "6fcdac1bf9b6b852",
+      "bom-ref": "c54762cfef4af69c",
       "name": "/var/lib/dpkg/status.d/libk5crypto3.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "afd88e40de691aba",
+      "bom-ref": "6692408813ecdbc3",
       "name": "/var/lib/dpkg/status.d/libkeyutils1",
       "type": "file"
     },
     {
-      "bom-ref": "298739788e193290",
+      "bom-ref": "080fc2ad81450d75",
       "name": "/var/lib/dpkg/status.d/libkeyutils1.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "86e9801cd7c242af",
+      "bom-ref": "5025388f19dbf01e",
       "name": "/var/lib/dpkg/status.d/libkrb5-3",
       "type": "file"
     },
     {
-      "bom-ref": "1ed225dec4a39a58",
+      "bom-ref": "bc4a5006cd276851",
       "name": "/var/lib/dpkg/status.d/libkrb5-3.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "bd855f30ed5798b0",
+      "bom-ref": "7fa386691a460cd1",
       "name": "/var/lib/dpkg/status.d/libkrb5support0",
       "type": "file"
     },
     {
-      "bom-ref": "6931e37e2df1c11f",
+      "bom-ref": "88f012883ee1b2da",
       "name": "/var/lib/dpkg/status.d/libkrb5support0.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "75137287874861d7",
+      "bom-ref": "249be2760a68b110",
       "name": "/var/lib/dpkg/status.d/liblzma5",
       "type": "file"
     },
     {
-      "bom-ref": "3e9844aa0ecfed30",
+      "bom-ref": "f2a76cb8af344937",
       "name": "/var/lib/dpkg/status.d/liblzma5.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "38feb5566360da36",
+      "bom-ref": "63d4c57010c92827",
       "name": "/var/lib/dpkg/status.d/libncursesw6",
       "type": "file"
     },
     {
-      "bom-ref": "3cd66e45cf43dedc",
+      "bom-ref": "066dc3fa48242f75",
       "name": "/var/lib/dpkg/status.d/libncursesw6.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "963f5d71dc524b8c",
+      "bom-ref": "2c6a633fa6de5af5",
       "name": "/var/lib/dpkg/status.d/libnsl2",
       "type": "file"
     },
     {
-      "bom-ref": "130696090840c09d",
+      "bom-ref": "e2bad214c62ca9ec",
       "name": "/var/lib/dpkg/status.d/libnsl2.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "37773fb150b776e8",
+      "bom-ref": "807a3fd0b7d3a99b",
       "name": "/var/lib/dpkg/status.d/libreadline8t64",
       "type": "file"
     },
     {
-      "bom-ref": "d457937d999fdc69",
+      "bom-ref": "f0e1fa83f81f941e",
       "name": "/var/lib/dpkg/status.d/libreadline8t64.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "ce2c28d1559e5476",
+      "bom-ref": "7894487996cb54b7",
       "name": "/var/lib/dpkg/status.d/libsqlite3-0",
       "type": "file"
     },
     {
-      "bom-ref": "5403a2c487d0b9ae",
+      "bom-ref": "74dad98183a8f1ef",
       "name": "/var/lib/dpkg/status.d/libsqlite3-0.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "170ca3f58f885aee",
+      "bom-ref": "26b57d6e8248e1c6",
       "name": "/var/lib/dpkg/status.d/libssl3t64",
       "type": "file"
     },
     {
-      "bom-ref": "d26d921bdbb24fd1",
+      "bom-ref": "c1829d2b6f6fd181",
       "name": "/var/lib/dpkg/status.d/libssl3t64.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "a3bc4ee825abd176",
+      "bom-ref": "7304cb9a8d4ac304",
       "name": "/var/lib/dpkg/status.d/libstdc++6",
       "type": "file"
     },
     {
-      "bom-ref": "7da8cda7d719817f",
+      "bom-ref": "e40051bc4e7f31c5",
       "name": "/var/lib/dpkg/status.d/libstdc++6.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "a92deb0b851bde93",
+      "bom-ref": "9ae5eff794500b0d",
       "name": "/var/lib/dpkg/status.d/libtinfo6",
       "type": "file"
     },
     {
-      "bom-ref": "c3654ed5640540c4",
+      "bom-ref": "563664cfa8ed338e",
       "name": "/var/lib/dpkg/status.d/libtinfo6.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "efc4ff7187c65aa2",
+      "bom-ref": "e8edfe29bba83087",
       "name": "/var/lib/dpkg/status.d/libtirpc3t64",
       "type": "file"
     },
     {
-      "bom-ref": "8a03adbc86e206d3",
+      "bom-ref": "8264e2d776bbe32e",
       "name": "/var/lib/dpkg/status.d/libtirpc3t64.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "80330c8a34ac72ec",
+      "bom-ref": "272eac79644e6419",
       "name": "/var/lib/dpkg/status.d/libuuid1",
       "type": "file"
     },
     {
-      "bom-ref": "2cdad9f968203521",
+      "bom-ref": "a30307f14e5dc82c",
       "name": "/var/lib/dpkg/status.d/libuuid1.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "be4571281e2ecb58",
+      "bom-ref": "e49f9086f2645910",
       "name": "/var/lib/dpkg/status.d/libzstd1",
       "type": "file"
     },
     {
-      "bom-ref": "477ad74172f5aaf6",
+      "bom-ref": "5d7691d44d46b31e",
       "name": "/var/lib/dpkg/status.d/libzstd1.md5sums",
       "type": "file"
     },
@@ -7243,22 +7248,22 @@
       "type": "file"
     },
     {
-      "bom-ref": "28cddc04aa9cc5c0",
+      "bom-ref": "58295ccfeaaf74cd",
       "name": "/var/lib/dpkg/status.d/nvidia-shell-utils",
       "type": "file"
     },
     {
-      "bom-ref": "63bea5f16d003ae8",
+      "bom-ref": "4baa78a26c881f21",
       "name": "/var/lib/dpkg/status.d/nvidia-shell-utils.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "743b7825b6ff4eb8",
+      "bom-ref": "18313f471b146330",
       "name": "/var/lib/dpkg/status.d/openssl-provider-fips",
       "type": "file"
     },
     {
-      "bom-ref": "da05e31b631b381c",
+      "bom-ref": "2d83b7cd9c177fa0",
       "name": "/var/lib/dpkg/status.d/openssl-provider-fips.md5sums",
       "type": "file"
     },
@@ -7283,17 +7288,17 @@
       "type": "file"
     },
     {
-      "bom-ref": "b4289976b8e20455",
+      "bom-ref": "b5489fa6cfdebba2",
       "name": "/var/lib/dpkg/status.d/zlib1g",
       "type": "file"
     },
     {
-      "bom-ref": "fc8e881fd8f3e51f",
+      "bom-ref": "3bf527d15e65552c",
       "name": "/var/lib/dpkg/status.d/zlib1g.md5sums",
       "type": "file"
     },
     {
-      "bom-ref": "pkg:deb/debian/base-files@13.8%2Bdeb13u8?arch=arm64&distro=debian-13.8&package-id=c41c257217945509",
+      "bom-ref": "pkg:deb/debian/base-files@13.8%2Bdeb13u8?arch=amd64&distro=debian-13.8&package-id=dc242a8ab65d1762",
       "cpe": "cpe:2.3:a:base-files:base-files:13.8\\+deb13u8:*:*:*:*:*:*:*",
       "licenses": [
         {
@@ -7314,7 +7319,7 @@
       ],
       "name": "base-files",
       "publisher": "Santiago Vila <sanvila@debian.org>",
-      "purl": "pkg:deb/debian/base-files@13.8%2Bdeb13u8?arch=arm64&distro=debian-13.8",
+      "purl": "pkg:deb/debian/base-files@13.8%2Bdeb13u8?arch=amd64&distro=debian-13.8",
       "type": "library",
       "version": "13.8+deb13u8"
     },
@@ -7372,7 +7377,7 @@
       "version": "13.8"
     },
     {
-      "bom-ref": "pkg:deb/debian/gcc-14-base@14.2.0-19?arch=arm64&distro=debian-13.8&package-id=78580bef4c21d3d4&upstream=gcc-14",
+      "bom-ref": "pkg:deb/debian/gcc-14-base@14.2.0-19?arch=amd64&distro=debian-13.8&package-id=7e17eca42542b0ea&upstream=gcc-14",
       "cpe": "cpe:2.3:a:gcc-14-base:gcc-14-base:14.2.0-19:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -7389,12 +7394,12 @@
       ],
       "name": "gcc-14-base",
       "publisher": "Debian GCC Maintainers <debian-gcc@lists.debian.org>",
-      "purl": "pkg:deb/debian/gcc-14-base@14.2.0-19?arch=arm64&distro=debian-13.8&upstream=gcc-14",
+      "purl": "pkg:deb/debian/gcc-14-base@14.2.0-19?arch=amd64&distro=debian-13.8&upstream=gcc-14",
       "type": "library",
       "version": "14.2.0-19"
     },
     {
-      "bom-ref": "pkg:deb/debian/libbz2-1.0@1.0.8-6?arch=arm64&distro=debian-13.8&package-id=4194e49c36fcd20d&upstream=bzip2",
+      "bom-ref": "pkg:deb/debian/libbz2-1.0@1.0.8-6?arch=amd64&distro=debian-13.8&package-id=ed2ee9c4af382a99&upstream=bzip2",
       "cpe": "cpe:2.3:a:libbz2-1.0:libbz2-1.0:1.0.8-6:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -7416,17 +7421,17 @@
       ],
       "name": "libbz2-1.0",
       "publisher": "Anibal Monsalve Salazar <anibal@debian.org>",
-      "purl": "pkg:deb/debian/libbz2-1.0@1.0.8-6?arch=arm64&distro=debian-13.8&upstream=bzip2",
+      "purl": "pkg:deb/debian/libbz2-1.0@1.0.8-6?arch=amd64&distro=debian-13.8&upstream=bzip2",
       "type": "library",
       "version": "1.0.8-6"
     },
     {
-      "bom-ref": "pkg:deb/debian/libc-bin@2.41-12%2Bdeb13u5?arch=arm64&distro=debian-13.8&package-id=9df1eaf6dfc73430&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc-bin:libc-bin:2.41-12\\+deb13u5:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/debian/libc-bin@2.41-12%2Bdeb13u6?arch=amd64&distro=debian-13.8&package-id=6cad4d3deb893175&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc-bin:libc-bin:2.41-12\\+deb13u6:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/debian/glibc@2.41-12%2Bdeb13u5?arch=source&distro=debian-13.8"
+          "url": "pkg:deb/debian/glibc@2.41-12%2Bdeb13u6?arch=source&distro=debian-13.8"
         }
       ],
       "licenses": [
@@ -7593,17 +7598,17 @@
       ],
       "name": "libc-bin",
       "publisher": "GNU Libc Maintainers <debian-glibc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libc-bin@2.41-12%2Bdeb13u5?arch=arm64&distro=debian-13.8&upstream=glibc",
+      "purl": "pkg:deb/debian/libc-bin@2.41-12%2Bdeb13u6?arch=amd64&distro=debian-13.8&upstream=glibc",
       "type": "library",
-      "version": "2.41-12+deb13u5"
+      "version": "2.41-12+deb13u6"
     },
     {
-      "bom-ref": "pkg:deb/debian/libc6@2.41-12%2Bdeb13u5?arch=arm64&distro=debian-13.8&package-id=f4fab75562809615&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc6:libc6:2.41-12\\+deb13u5:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/debian/libc6@2.41-12%2Bdeb13u6?arch=amd64&distro=debian-13.8&package-id=9cac4afc08af0545&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc6:libc6:2.41-12\\+deb13u6:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/debian/glibc@2.41-12%2Bdeb13u5?arch=source&distro=debian-13.8"
+          "url": "pkg:deb/debian/glibc@2.41-12%2Bdeb13u6?arch=source&distro=debian-13.8"
         }
       ],
       "licenses": [
@@ -7770,12 +7775,12 @@
       ],
       "name": "libc6",
       "publisher": "GNU Libc Maintainers <debian-glibc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libc6@2.41-12%2Bdeb13u5?arch=arm64&distro=debian-13.8&upstream=glibc",
+      "purl": "pkg:deb/debian/libc6@2.41-12%2Bdeb13u6?arch=amd64&distro=debian-13.8&upstream=glibc",
       "type": "library",
-      "version": "2.41-12+deb13u5"
+      "version": "2.41-12+deb13u6"
     },
     {
-      "bom-ref": "pkg:deb/debian/libcom-err2@1.47.2-3%2Bb12?arch=arm64&distro=debian-13.8&package-id=a277d696df614116&upstream=e2fsprogs%401.47.2-3",
+      "bom-ref": "pkg:deb/debian/libcom-err2@1.47.2-3%2Bb12?arch=amd64&distro=debian-13.8&package-id=1ed86423cac06926&upstream=e2fsprogs%401.47.2-3",
       "cpe": "cpe:2.3:a:libcom-err2:libcom-err2:1.47.2-3\\+b12:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -7852,12 +7857,12 @@
       ],
       "name": "libcom-err2",
       "publisher": "Theodore Y. Ts'o <tytso@mit.edu>",
-      "purl": "pkg:deb/debian/libcom-err2@1.47.2-3%2Bb12?arch=arm64&distro=debian-13.8&upstream=e2fsprogs%401.47.2-3",
+      "purl": "pkg:deb/debian/libcom-err2@1.47.2-3%2Bb12?arch=amd64&distro=debian-13.8&upstream=e2fsprogs%401.47.2-3",
       "type": "library",
       "version": "1.47.2-3+b12"
     },
     {
-      "bom-ref": "pkg:deb/debian/libcrypt1@1%3A4.4.38-1?arch=arm64&distro=debian-13.8&package-id=28d40e5d20f8dcc3&upstream=libxcrypt",
+      "bom-ref": "pkg:deb/debian/libcrypt1@1%3A4.4.38-1?arch=amd64&distro=debian-13.8&package-id=d52d4a379e38f1fe&upstream=libxcrypt",
       "cpe": "cpe:2.3:a:libcrypt1:libcrypt1:1\\:4.4.38-1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -7874,12 +7879,12 @@
       ],
       "name": "libcrypt1",
       "publisher": "Marco d'Itri <md@linux.it>",
-      "purl": "pkg:deb/debian/libcrypt1@1%3A4.4.38-1?arch=arm64&distro=debian-13.8&upstream=libxcrypt",
+      "purl": "pkg:deb/debian/libcrypt1@1%3A4.4.38-1?arch=amd64&distro=debian-13.8&upstream=libxcrypt",
       "type": "library",
       "version": "1:4.4.38-1"
     },
     {
-      "bom-ref": "pkg:deb/debian/libdb5.3t64@5.3.28%2Bdfsg2-9?arch=arm64&distro=debian-13.8&package-id=1812d120ef181a7b&upstream=db5.3",
+      "bom-ref": "pkg:deb/debian/libdb5.3t64@5.3.28%2Bdfsg2-9?arch=amd64&distro=debian-13.8&package-id=b7c62dc74d5542dc&upstream=db5.3",
       "cpe": "cpe:2.3:a:libdb5.3t64:libdb5.3t64:5.3.28\\+dfsg2-9:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -7946,12 +7951,12 @@
       ],
       "name": "libdb5.3t64",
       "publisher": "Debian QA Group <packages@qa.debian.org>",
-      "purl": "pkg:deb/debian/libdb5.3t64@5.3.28%2Bdfsg2-9?arch=arm64&distro=debian-13.8&upstream=db5.3",
+      "purl": "pkg:deb/debian/libdb5.3t64@5.3.28%2Bdfsg2-9?arch=amd64&distro=debian-13.8&upstream=db5.3",
       "type": "library",
       "version": "5.3.28+dfsg2-9"
     },
     {
-      "bom-ref": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1?arch=arm64&distro=debian-13.8&package-id=f6bfd6222c4ce6c0&upstream=expat",
+      "bom-ref": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1?arch=amd64&distro=debian-13.8&package-id=6b5f431f450771ca&upstream=expat",
       "cpe": "cpe:2.3:a:libexpat1:libexpat1:2.9.0-1\\~deb13u1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -7968,12 +7973,12 @@
       ],
       "name": "libexpat1",
       "publisher": "Laszlo Boszormenyi (GCS) <gcs@debian.org>",
-      "purl": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1?arch=arm64&distro=debian-13.8&upstream=expat",
+      "purl": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=expat",
       "type": "library",
       "version": "2.9.0-1~deb13u1"
     },
     {
-      "bom-ref": "pkg:deb/debian/libffi8@3.4.8-2?arch=arm64&distro=debian-13.8&package-id=1af099503fa5fd03&upstream=libffi",
+      "bom-ref": "pkg:deb/debian/libffi8@3.4.8-2?arch=amd64&distro=debian-13.8&package-id=67bc00e8efae1f4d&upstream=libffi",
       "cpe": "cpe:2.3:a:libffi8:libffi8:3.4.8-2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8020,12 +8025,12 @@
       ],
       "name": "libffi8",
       "publisher": "Debian GCC Maintainers <debian-gcc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libffi8@3.4.8-2?arch=arm64&distro=debian-13.8&upstream=libffi",
+      "purl": "pkg:deb/debian/libffi8@3.4.8-2?arch=amd64&distro=debian-13.8&upstream=libffi",
       "type": "library",
       "version": "3.4.8-2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libgcc-s1@14.2.0-19?arch=arm64&distro=debian-13.8&package-id=0e5ca87fa1ab7b35&upstream=gcc-14",
+      "bom-ref": "pkg:deb/debian/libgcc-s1@14.2.0-19?arch=amd64&distro=debian-13.8&package-id=aa49ac20455c7644&upstream=gcc-14",
       "cpe": "cpe:2.3:a:libgcc-s1:libgcc-s1:14.2.0-19:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8042,12 +8047,12 @@
       ],
       "name": "libgcc-s1",
       "publisher": "Debian GCC Maintainers <debian-gcc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libgcc-s1@14.2.0-19?arch=arm64&distro=debian-13.8&upstream=gcc-14",
+      "purl": "pkg:deb/debian/libgcc-s1@14.2.0-19?arch=amd64&distro=debian-13.8&upstream=gcc-14",
       "type": "library",
       "version": "14.2.0-19"
     },
     {
-      "bom-ref": "pkg:deb/debian/libgomp1@14.2.0-19?arch=arm64&distro=debian-13.8&package-id=8d4d6890752630d0&upstream=gcc-14",
+      "bom-ref": "pkg:deb/debian/libgomp1@14.2.0-19?arch=amd64&distro=debian-13.8&package-id=fa06adc0996a76e7&upstream=gcc-14",
       "cpe": "cpe:2.3:a:libgomp1:libgomp1:14.2.0-19:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8064,12 +8069,12 @@
       ],
       "name": "libgomp1",
       "publisher": "Debian GCC Maintainers <debian-gcc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libgomp1@14.2.0-19?arch=arm64&distro=debian-13.8&upstream=gcc-14",
+      "purl": "pkg:deb/debian/libgomp1@14.2.0-19?arch=amd64&distro=debian-13.8&upstream=gcc-14",
       "type": "library",
       "version": "14.2.0-19"
     },
     {
-      "bom-ref": "pkg:deb/debian/libgssapi-krb5-2@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&package-id=2150f2239abb3ea6&upstream=krb5",
+      "bom-ref": "pkg:deb/debian/libgssapi-krb5-2@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&package-id=aa20163f9d5dca9f&upstream=krb5",
       "cpe": "cpe:2.3:a:libgssapi-krb5-2:libgssapi-krb5-2:1.21.3-5\\+deb13u2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8086,12 +8091,12 @@
       ],
       "name": "libgssapi-krb5-2",
       "publisher": "Sam Hartman <hartmans@debian.org>",
-      "purl": "pkg:deb/debian/libgssapi-krb5-2@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&upstream=krb5",
+      "purl": "pkg:deb/debian/libgssapi-krb5-2@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&upstream=krb5",
       "type": "library",
       "version": "1.21.3-5+deb13u2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libk5crypto3@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&package-id=1ef8173cb8f4ac11&upstream=krb5",
+      "bom-ref": "pkg:deb/debian/libk5crypto3@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&package-id=19ee9eb9bab46375&upstream=krb5",
       "cpe": "cpe:2.3:a:libk5crypto3:libk5crypto3:1.21.3-5\\+deb13u2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8108,12 +8113,12 @@
       ],
       "name": "libk5crypto3",
       "publisher": "Sam Hartman <hartmans@debian.org>",
-      "purl": "pkg:deb/debian/libk5crypto3@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&upstream=krb5",
+      "purl": "pkg:deb/debian/libk5crypto3@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&upstream=krb5",
       "type": "library",
       "version": "1.21.3-5+deb13u2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libkeyutils1@1.6.3-6?arch=arm64&distro=debian-13.8&package-id=41d500e3e8394f96&upstream=keyutils",
+      "bom-ref": "pkg:deb/debian/libkeyutils1@1.6.3-6?arch=amd64&distro=debian-13.8&package-id=1087556cc266430b&upstream=keyutils",
       "cpe": "cpe:2.3:a:libkeyutils1:libkeyutils1:1.6.3-6:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8145,12 +8150,12 @@
       ],
       "name": "libkeyutils1",
       "publisher": "Christian Kastner <ckk@debian.org>",
-      "purl": "pkg:deb/debian/libkeyutils1@1.6.3-6?arch=arm64&distro=debian-13.8&upstream=keyutils",
+      "purl": "pkg:deb/debian/libkeyutils1@1.6.3-6?arch=amd64&distro=debian-13.8&upstream=keyutils",
       "type": "library",
       "version": "1.6.3-6"
     },
     {
-      "bom-ref": "pkg:deb/debian/libkrb5-3@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&package-id=13d34a052ac8566f&upstream=krb5",
+      "bom-ref": "pkg:deb/debian/libkrb5-3@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&package-id=dea0df6e2f2ef0fb&upstream=krb5",
       "cpe": "cpe:2.3:a:libkrb5-3:libkrb5-3:1.21.3-5\\+deb13u2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8167,12 +8172,12 @@
       ],
       "name": "libkrb5-3",
       "publisher": "Sam Hartman <hartmans@debian.org>",
-      "purl": "pkg:deb/debian/libkrb5-3@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&upstream=krb5",
+      "purl": "pkg:deb/debian/libkrb5-3@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&upstream=krb5",
       "type": "library",
       "version": "1.21.3-5+deb13u2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libkrb5support0@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&package-id=67d5f64e58e24544&upstream=krb5",
+      "bom-ref": "pkg:deb/debian/libkrb5support0@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&package-id=7be729710ff7be62&upstream=krb5",
       "cpe": "cpe:2.3:a:libkrb5support0:libkrb5support0:1.21.3-5\\+deb13u2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8189,12 +8194,12 @@
       ],
       "name": "libkrb5support0",
       "publisher": "Sam Hartman <hartmans@debian.org>",
-      "purl": "pkg:deb/debian/libkrb5support0@1.21.3-5%2Bdeb13u2?arch=arm64&distro=debian-13.8&upstream=krb5",
+      "purl": "pkg:deb/debian/libkrb5support0@1.21.3-5%2Bdeb13u2?arch=amd64&distro=debian-13.8&upstream=krb5",
       "type": "library",
       "version": "1.21.3-5+deb13u2"
     },
     {
-      "bom-ref": "pkg:deb/debian/liblzma5@5.8.1-1%2Bdeb13u2?arch=arm64&distro=debian-13.8&package-id=dc901eb4a3e78506&upstream=xz-utils",
+      "bom-ref": "pkg:deb/debian/liblzma5@5.8.1-1%2Bdeb13u2?arch=amd64&distro=debian-13.8&package-id=614615a927aea6da&upstream=xz-utils",
       "cpe": "cpe:2.3:a:liblzma5:liblzma5:5.8.1-1\\+deb13u2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8271,12 +8276,12 @@
       ],
       "name": "liblzma5",
       "publisher": "Sebastian Andrzej Siewior <sebastian@breakpoint.cc>",
-      "purl": "pkg:deb/debian/liblzma5@5.8.1-1%2Bdeb13u2?arch=arm64&distro=debian-13.8&upstream=xz-utils",
+      "purl": "pkg:deb/debian/liblzma5@5.8.1-1%2Bdeb13u2?arch=amd64&distro=debian-13.8&upstream=xz-utils",
       "type": "library",
       "version": "5.8.1-1+deb13u2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2?arch=arm64&distro=debian-13.8&package-id=940430c899f17ed4&upstream=ncurses",
+      "bom-ref": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2?arch=amd64&distro=debian-13.8&package-id=b10ad0335ad13aec&upstream=ncurses",
       "cpe": "cpe:2.3:a:libncursesw6:libncursesw6:6.5\\+20250216-2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8303,12 +8308,12 @@
       ],
       "name": "libncursesw6",
       "publisher": "Ncurses Maintainers <ncurses@packages.debian.org>",
-      "purl": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2?arch=arm64&distro=debian-13.8&upstream=ncurses",
+      "purl": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2?arch=amd64&distro=debian-13.8&upstream=ncurses",
       "type": "library",
       "version": "6.5+20250216-2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libnsl2@1.3.0-3%2Bb3?arch=arm64&distro=debian-13.8&package-id=af8c9e7323d453e0&upstream=libnsl%401.3.0-3",
+      "bom-ref": "pkg:deb/debian/libnsl2@1.3.0-3%2Bb3?arch=amd64&distro=debian-13.8&package-id=45bd52f52d5fc66a&upstream=libnsl%401.3.0-3",
       "cpe": "cpe:2.3:a:libnsl2:libnsl2:1.3.0-3\\+b3:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8390,12 +8395,12 @@
       ],
       "name": "libnsl2",
       "publisher": "GNU Libc Maintainers <debian-glibc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libnsl2@1.3.0-3%2Bb3?arch=arm64&distro=debian-13.8&upstream=libnsl%401.3.0-3",
+      "purl": "pkg:deb/debian/libnsl2@1.3.0-3%2Bb3?arch=amd64&distro=debian-13.8&upstream=libnsl%401.3.0-3",
       "type": "library",
       "version": "1.3.0-3+b3"
     },
     {
-      "bom-ref": "pkg:deb/debian/libreadline8t64@8.2-6?arch=arm64&distro=debian-13.8&package-id=e03071545f9c4af8&upstream=readline",
+      "bom-ref": "pkg:deb/debian/libreadline8t64@8.2-6?arch=amd64&distro=debian-13.8&package-id=d37f9d5a479cce9b&upstream=readline",
       "cpe": "cpe:2.3:a:libreadline8t64:libreadline8t64:8.2-6:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8442,12 +8447,12 @@
       ],
       "name": "libreadline8t64",
       "publisher": "Matthias Klose <doko@debian.org>",
-      "purl": "pkg:deb/debian/libreadline8t64@8.2-6?arch=arm64&distro=debian-13.8&upstream=readline",
+      "purl": "pkg:deb/debian/libreadline8t64@8.2-6?arch=amd64&distro=debian-13.8&upstream=readline",
       "type": "library",
       "version": "8.2-6"
     },
     {
-      "bom-ref": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2?arch=arm64&distro=debian-13.8&package-id=1c41542b190584df&upstream=sqlite3",
+      "bom-ref": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2?arch=amd64&distro=debian-13.8&package-id=07aeb7ddf1f40112&upstream=sqlite3",
       "cpe": "cpe:2.3:a:libsqlite3-0:libsqlite3-0:3.46.1-7\\+deb13u2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8474,12 +8479,12 @@
       ],
       "name": "libsqlite3-0",
       "publisher": "Laszlo Boszormenyi (GCS) <gcs@debian.org>",
-      "purl": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2?arch=arm64&distro=debian-13.8&upstream=sqlite3",
+      "purl": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2?arch=amd64&distro=debian-13.8&upstream=sqlite3",
       "type": "library",
       "version": "3.46.1-7+deb13u2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libssl3t64@3.5.10-1~deb13u1?arch=arm64&distro=debian-13.8&package-id=4a6569e106ccfeab&upstream=openssl",
+      "bom-ref": "pkg:deb/debian/libssl3t64@3.5.10-1~deb13u1?arch=amd64&distro=debian-13.8&package-id=236510c33b04934f&upstream=openssl",
       "cpe": "cpe:2.3:a:libssl3t64:libssl3t64:3.5.10-1\\~deb13u1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8511,12 +8516,12 @@
       ],
       "name": "libssl3t64",
       "publisher": "Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>",
-      "purl": "pkg:deb/debian/libssl3t64@3.5.10-1~deb13u1?arch=arm64&distro=debian-13.8&upstream=openssl",
+      "purl": "pkg:deb/debian/libssl3t64@3.5.10-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl",
       "type": "library",
       "version": "3.5.10-1~deb13u1"
     },
     {
-      "bom-ref": "pkg:deb/debian/libstdc%2B%2B6@14.2.0-19?arch=arm64&distro=debian-13.8&package-id=9cc8acacefdee288&upstream=gcc-14",
+      "bom-ref": "pkg:deb/debian/libstdc%2B%2B6@14.2.0-19?arch=amd64&distro=debian-13.8&package-id=82b808487e206a4b&upstream=gcc-14",
       "cpe": "cpe:2.3:a:libstdc\\+\\+6:libstdc\\+\\+6:14.2.0-19:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8533,12 +8538,12 @@
       ],
       "name": "libstdc++6",
       "publisher": "Debian GCC Maintainers <debian-gcc@lists.debian.org>",
-      "purl": "pkg:deb/debian/libstdc%2B%2B6@14.2.0-19?arch=arm64&distro=debian-13.8&upstream=gcc-14",
+      "purl": "pkg:deb/debian/libstdc%2B%2B6@14.2.0-19?arch=amd64&distro=debian-13.8&upstream=gcc-14",
       "type": "library",
       "version": "14.2.0-19"
     },
     {
-      "bom-ref": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2?arch=arm64&distro=debian-13.8&package-id=40b68c5de6b1f2f2&upstream=ncurses",
+      "bom-ref": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2?arch=amd64&distro=debian-13.8&package-id=ace5468b0f8f32a9&upstream=ncurses",
       "cpe": "cpe:2.3:a:libtinfo6:libtinfo6:6.5\\+20250216-2:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8565,12 +8570,12 @@
       ],
       "name": "libtinfo6",
       "publisher": "Ncurses Maintainers <ncurses@packages.debian.org>",
-      "purl": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2?arch=arm64&distro=debian-13.8&upstream=ncurses",
+      "purl": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2?arch=amd64&distro=debian-13.8&upstream=ncurses",
       "type": "library",
       "version": "6.5+20250216-2"
     },
     {
-      "bom-ref": "pkg:deb/debian/libtirpc3t64@1.3.6%2Bds-1?arch=arm64&distro=debian-13.8&package-id=789de3b44b5e439c&upstream=libtirpc",
+      "bom-ref": "pkg:deb/debian/libtirpc3t64@1.3.6%2Bds-1?arch=amd64&distro=debian-13.8&package-id=8be6ea5517af1182&upstream=libtirpc",
       "cpe": "cpe:2.3:a:libtirpc3t64:libtirpc3t64:1.3.6\\+ds-1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8597,12 +8602,12 @@
       ],
       "name": "libtirpc3t64",
       "publisher": "Josue Ortega <josue@debian.org>",
-      "purl": "pkg:deb/debian/libtirpc3t64@1.3.6%2Bds-1?arch=arm64&distro=debian-13.8&upstream=libtirpc",
+      "purl": "pkg:deb/debian/libtirpc3t64@1.3.6%2Bds-1?arch=amd64&distro=debian-13.8&upstream=libtirpc",
       "type": "library",
       "version": "1.3.6+ds-1"
     },
     {
-      "bom-ref": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1?arch=arm64&distro=debian-13.8&package-id=f168064c4d5ee4cc&upstream=util-linux",
+      "bom-ref": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&package-id=48eced0d504c8aaf&upstream=util-linux",
       "cpe": "cpe:2.3:a:libuuid1:libuuid1:2.41.5-0\\+deb13u1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8704,12 +8709,12 @@
       ],
       "name": "libuuid1",
       "publisher": "Chris Hofstaedtler <zeha@debian.org>",
-      "purl": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1?arch=arm64&distro=debian-13.8&upstream=util-linux",
+      "purl": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&upstream=util-linux",
       "type": "library",
       "version": "2.41.5-0+deb13u1"
     },
     {
-      "bom-ref": "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1%2Bdeb13u1?arch=arm64&distro=debian-13.8&package-id=afc91808ba82a5ac&upstream=libzstd",
+      "bom-ref": "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1%2Bdeb13u1?arch=amd64&distro=debian-13.8&package-id=21b4a84c26c8a9e3&upstream=libzstd",
       "cpe": "cpe:2.3:a:libzstd1:libzstd1:1.5.7\\+dfsg-1\\+deb13u1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8741,7 +8746,7 @@
       ],
       "name": "libzstd1",
       "publisher": "RPM packaging team <team+pkg-rpm@tracker.debian.org>",
-      "purl": "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1%2Bdeb13u1?arch=arm64&distro=debian-13.8&upstream=libzstd",
+      "purl": "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1%2Bdeb13u1?arch=amd64&distro=debian-13.8&upstream=libzstd",
       "type": "library",
       "version": "1.5.7+dfsg-1+deb13u1"
     },
@@ -8778,8 +8783,8 @@
       "version": "6.5"
     },
     {
-      "bom-ref": "pkg:deb/debian/nvidia-shell-utils@1.0.8?arch=arm64&distro=debian-13.8&package-id=1e099ea98e7448c2",
-      "cpe": "cpe:2.3:a:nvidia-shell-utils:nvidia-shell-utils:1.0.8:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/debian/nvidia-shell-utils@1.0.9?arch=amd64&distro=debian-13.8&package-id=344b4adf01a0a7e5",
+      "cpe": "cpe:2.3:a:nvidia-shell-utils:nvidia-shell-utils:1.0.9:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -8794,12 +8799,12 @@
       ],
       "name": "nvidia-shell-utils",
       "publisher": "NVIDIA GFN Security <nv-shell-utils-release-bot@nvidia.com>",
-      "purl": "pkg:deb/debian/nvidia-shell-utils@1.0.8?arch=arm64&distro=debian-13.8",
+      "purl": "pkg:deb/debian/nvidia-shell-utils@1.0.9?arch=amd64&distro=debian-13.8",
       "type": "library",
-      "version": "1.0.8"
+      "version": "1.0.9"
     },
     {
-      "bom-ref": "pkg:deb/debian/openssl-provider-fips@3.5.10-1~deb13u1?arch=arm64&distro=debian-13.8&package-id=c6c57efe035d6b59&upstream=openssl",
+      "bom-ref": "pkg:deb/debian/openssl-provider-fips@3.5.10-1~deb13u1?arch=amd64&distro=debian-13.8&package-id=05aa505643ebfe81&upstream=openssl",
       "cpe": "cpe:2.3:a:openssl-provider-fips:openssl-provider-fips:3.5.10-1\\~deb13u1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8831,12 +8836,12 @@
       ],
       "name": "openssl-provider-fips",
       "publisher": "Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>",
-      "purl": "pkg:deb/debian/openssl-provider-fips@3.5.10-1~deb13u1?arch=arm64&distro=debian-13.8&upstream=openssl",
+      "purl": "pkg:deb/debian/openssl-provider-fips@3.5.10-1~deb13u1?arch=amd64&distro=debian-13.8&upstream=openssl",
       "type": "library",
       "version": "3.5.10-1~deb13u1"
     },
     {
-      "bom-ref": "pkg:generic/python@3.13.18?package-id=87c35c76bf679ca3",
+      "bom-ref": "pkg:generic/python@3.13.18?package-id=b95c3044d9e6f788",
       "cpe": "cpe:2.3:a:python_software_foundation:python:3.13.18:*:*:*:*:*:*:*",
       "name": "python",
       "purl": "pkg:generic/python@3.13.18",
@@ -8844,22 +8849,22 @@
       "version": "3.13.18"
     },
     {
-      "bom-ref": "pkg:golang/shelless_ulimit@v0.0.0-20260806200008-600d56a7c50b?package-id=6a37ca9ec41a388a",
+      "bom-ref": "pkg:golang/shelless_ulimit@v0.0.0-20260806200008-600d56a7c50b?package-id=0a4199ecad06caeb",
       "name": "shelless_ulimit",
       "purl": "pkg:golang/shelless_ulimit@v0.0.0-20260806200008-600d56a7c50b",
       "type": "library",
       "version": "v0.0.0-20260806200008-600d56a7c50b"
     },
     {
-      "bom-ref": "pkg:golang/sleep@v0.0.0-20260806200008-600d56a7c50b?package-id=7d0ccb9eff1f3a07",
+      "bom-ref": "pkg:golang/sleep@v0.0.0-20260806200008-600d56a7c50b?package-id=02c16fdab0ab892a",
       "name": "sleep",
       "purl": "pkg:golang/sleep@v0.0.0-20260806200008-600d56a7c50b",
       "type": "library",
       "version": "v0.0.0-20260806200008-600d56a7c50b"
     },
     {
-      "bom-ref": "pkg:golang/stdlib@1.27.4?package-id=88342750f1389e7f",
-      "cpe": "cpe:2.3:a:golang:go:1.27.4:-:*:*:*:*:*:*",
+      "bom-ref": "pkg:golang/stdlib@1.27.5?package-id=055fc65efdc5bd57",
+      "cpe": "cpe:2.3:a:golang:go:1.27.5:-:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -8868,13 +8873,13 @@
         }
       ],
       "name": "stdlib",
-      "purl": "pkg:golang/stdlib@1.27.4",
+      "purl": "pkg:golang/stdlib@1.27.5",
       "type": "library",
-      "version": "go1.27.4"
+      "version": "go1.27.5"
     },
     {
-      "bom-ref": "pkg:golang/stdlib@1.27.4?package-id=a7014811db0451df",
-      "cpe": "cpe:2.3:a:golang:go:1.27.4:-:*:*:*:*:*:*",
+      "bom-ref": "pkg:golang/stdlib@1.27.5?package-id=99be8bd8d1d75b2d",
+      "cpe": "cpe:2.3:a:golang:go:1.27.5:-:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -8883,9 +8888,9 @@
         }
       ],
       "name": "stdlib",
-      "purl": "pkg:golang/stdlib@1.27.4",
+      "purl": "pkg:golang/stdlib@1.27.5",
       "type": "library",
-      "version": "go1.27.4"
+      "version": "go1.27.5"
     },
     {
       "bom-ref": "pkg:deb/debian/tzdata@2026f-0%2Bdeb13u1?arch=all&distro=debian-13.8&package-id=8d1348b35814706c",
@@ -8926,7 +8931,7 @@
       "version": "2026f-0+deb13u1"
     },
     {
-      "bom-ref": "pkg:deb/debian/zlib1g@1%3A1.3.dfsg%2Breally1.3.1-1%2Bdeb13u1?arch=arm64&distro=debian-13.8&package-id=337cdbd4948a3341&upstream=zlib",
+      "bom-ref": "pkg:deb/debian/zlib1g@1%3A1.3.dfsg%2Breally1.3.1-1%2Bdeb13u1?arch=amd64&distro=debian-13.8&package-id=fa7431db162e612c&upstream=zlib",
       "cpe": "cpe:2.3:a:zlib1g:zlib1g:1\\:1.3.dfsg\\+really1.3.1-1\\+deb13u1:*:*:*:*:*:*:*",
       "externalReferences": [
         {
@@ -8943,22 +8948,22 @@
       ],
       "name": "zlib1g",
       "publisher": "Mark Brown <broonie@debian.org>",
-      "purl": "pkg:deb/debian/zlib1g@1%3A1.3.dfsg%2Breally1.3.1-1%2Bdeb13u1?arch=arm64&distro=debian-13.8&upstream=zlib",
+      "purl": "pkg:deb/debian/zlib1g@1%3A1.3.dfsg%2Breally1.3.1-1%2Bdeb13u1?arch=amd64&distro=debian-13.8&upstream=zlib",
       "type": "library",
       "version": "1:1.3.dfsg+really1.3.1-1+deb13u1"
     }
   ],
   "metadata": {
     "component": {
-      "bom-ref": "725c9cf0ce5db365",
+      "bom-ref": "1dc23236b0918c5e",
       "name": "nvcr.io/nvidia/distroless/python",
       "type": "container",
-      "version": "3.13-v4.2.5"
+      "version": "3.13-v4.2.6"
     },
     "properties": [
       {
         "name": "syft:image:labels:org.opencontainers.image.created",
-        "value": "2026-12-04T18:10:25Z"
+        "value": "2026-12-09T17:39:24Z"
       },
       {
         "name": "syft:image:labels:org.opencontainers.image.documentation",
@@ -8966,7 +8971,7 @@
       },
       {
         "name": "syft:image:labels:org.opencontainers.image.revision",
-        "value": "62ddf6778a2a74d0ac35dd4506944c554c67e9ef"
+        "value": "ff77172ff502ef5e072ca8ab52af044082e5e381"
       },
       {
         "name": "syft:image:labels:org.opencontainers.image.title",
@@ -8978,7 +8983,7 @@
       },
       {
         "name": "syft:image:labels:org.opencontainers.image.version",
-        "value": "v4.2.5"
+        "value": "v4.2.6"
       }
     ],
     "tools": {
@@ -8992,7 +8997,7 @@
       ]
     }
   },
-  "serialNumber": "urn:uuid:df000a00-f859-5896-a824-2ce2d75847c5",
+  "serialNumber": "urn:uuid:b3896a89-623c-5d28-8ecf-bfde7739b511",
   "specVersion": "1.7",
   "version": 1
 }

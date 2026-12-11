@@ -2,18 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Keep planner, operator, and global-discovery-mcs distroless bases at
-v4.2.5 or newer.
+v4.2.6 or newer.
 
 The planner runtime stage starts from nvcr.io/nvidia/distroless/python at
 `planner_runtime_image_tag` in `container/context.yaml`. The operator image
 starts from nvcr.io/nvidia/distroless/go in `deploy/operator/Dockerfile`; the
 global-discovery-mcs image uses the same base in
 `deploy/global-discovery-mcs/Dockerfile`.
-v4.2.5 is the first release of both bases with libc6 2.41-12+deb13u5,
-libssl3t64 and openssl-provider-fips 3.5.10-1~deb13u1, and
-`/usr/bin/shelless_ulimit` and `/usr/bin/sleep` built with Go 1.27.4. The
-Python base also ships libkrb5-3 1.21.3-5+deb13u2, so none of these tags may
-go below this release.
+v4.2.6 ships libc6 2.41-12+deb13u6 on amd64 and arm64, so none of these tags
+may go below this release.
 
 `container/context.yaml` is excluded by `.dockerignore`, so the cases skip in
 the images that run this suite. The `distroless-base-tags` pre-commit hook runs
@@ -42,11 +39,10 @@ CONTEXT = "container/context.yaml"
 OPERATOR_DOCKERFILE = "deploy/operator/Dockerfile"
 MCS_DOCKERFILE = "deploy/global-discovery-mcs/Dockerfile"
 
-# First release of both bases with the libc6 and OpenSSL packages and Go helper
-# builds above; the Python base also includes the krb5 package.
-FLOOR = (4, 2, 5)
+# First release of both bases with libc6 2.41-12+deb13u6.
+FLOOR = (4, 2, 6)
 
-# The release part of a distroless tag: "3.13-v4.2.5" and "v4.2.5" both end in it.
+# The release part of a distroless tag: "3.13-v4.2.6" and "v4.2.6" both end in it.
 _RELEASE = re.compile(r"(?:^|-)v(\d+)\.(\d+)\.(\d+)$")
 _GO_BASE = re.compile(r"^FROM\s+nvcr\.io/nvidia/distroless/go:(\S+)\s*$", re.MULTILINE)
 
@@ -108,7 +104,7 @@ def test_distroless_bases_meet_the_floor() -> None:
 
 
 def test_release_parsing() -> None:
-    assert _release("3.13-v4.2.5") == (4, 2, 5)
+    assert _release("3.13-v4.2.6") == (4, 2, 6)
     assert _release("v4.10.0") == (4, 10, 0)
     assert _release("v4.10.0") > FLOOR
     assert _release("3.13-v4.1.10") < FLOOR
