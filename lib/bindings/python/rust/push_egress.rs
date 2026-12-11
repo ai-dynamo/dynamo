@@ -772,6 +772,7 @@ impl PythonPushEngine {
         // pass through here.
         tokio::spawn(async move {
             let mut driver = driver;
+            let mut rejected = None;
 
             // Advanced exactly once: a push-mode handler yields nothing, so
             // that single `__anext__` runs the whole request and then ends the
@@ -782,7 +783,8 @@ impl PythonPushEngine {
                 // Forwarding a yielded frame instead would silently reintroduce
                 // the per-response GIL acquisition this module exists to
                 // remove, so fail the request loudly.
-                Some(Ok(_)) => {
+                Some(Ok(item)) => {
+                    rejected = Some(item);
                     tracing::error!(
                         request_id,
                         "push egress: handler yielded a response instead of pushing it"
@@ -811,6 +813,9 @@ impl PythonPushEngine {
                     }
                 }
             }
+            tokio::task::spawn_blocking(move || {
+                Python::attach(|_| drop((driver, rejected)));
+            });
         });
 
         Ok(ResponseStream::new(Box::pin(stream), context.context()))

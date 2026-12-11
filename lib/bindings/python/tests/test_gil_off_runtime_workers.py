@@ -425,6 +425,7 @@ async def test_failing_streams_do_not_stall_runtime_workers(
     monkeypatch.setenv("DYN_RUNTIME_NUM_WORKER_THREADS", str(WORKER_THREADS))
     # The client must not bind this process's system port.
     client_env = dict(os.environ)
+    client_env.pop("DYN_SYSTEM_PORT", None)
     loop = asyncio.get_running_loop()
     engine = FailingEngine()
     runtime = server = client = None
@@ -530,13 +531,19 @@ DROPPING_CLIENT_SCRIPT = textwrap.dedent(
     from dynamo.runtime import DistributedRuntime
 
     endpoint, streams, read = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    adapter = sys.argv[4]
 
     async def stream(client):
         n = 0
-        async for _ in await client.generate({"token_ids": [1, 2, 3]}):
-            n += 1
-            if n == read:
-                break
+        try:
+            async for _ in await client.generate({"token_ids": [1, 2, 3]}):
+                n += 1
+                if n == read:
+                    break
+        except ValueError as error:
+            if adapter == "push":
+                return str(error)
+            raise
         return n
 
     async def main():
@@ -574,6 +581,12 @@ class EndlessEngine(LLMEngine):
         finally:
             self.finalized += 1
 
+    async def push(self, request, context, response_sender):
+        try:
+            yield {"token_ids": [1]}
+        finally:
+            self.finalized += 1
+
     async def cleanup(self) -> None:
         pass
 
@@ -581,11 +594,11 @@ class EndlessEngine(LLMEngine):
 @pytest.mark.asyncio
 @pytest.mark.forked
 @pytest.mark.timeout(90)
-@pytest.mark.parametrize("adapter", ["worker", "endpoint"])
+@pytest.mark.parametrize("adapter", ["worker", "endpoint", "push"])
 async def test_dropped_worker_streams_close_their_generators(
     adapter, tmp_path, monkeypatch
 ):
-    """A dropped Worker or endpoint stream closes its generator while the worker is idle.
+    """A dropped stream or rejected push yield closes its generator on an idle worker.
 
     The generator must be released under the GIL; released without it, pyo3 defers the release
     to the next time Rust takes the GIL, and the handler's `finally` waits for the next request.
@@ -596,10 +609,12 @@ async def test_dropped_worker_streams_close_their_generators(
     engine = EndlessEngine()
     runtime = server = client = None
     try:
-        if adapter == "endpoint":
+        if adapter in ("endpoint", "push"):
             runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
             server = asyncio.ensure_future(
-                runtime.endpoint(DROPPED_ENDPOINT).serve_endpoint(engine.generate)
+                runtime.endpoint(DROPPED_ENDPOINT).serve_endpoint(
+                    engine.push if adapter == "push" else engine.generate
+                )
             )
         else:
             namespace, component, endpoint = DROPPED_ENDPOINT.split(".")
@@ -620,12 +635,19 @@ async def test_dropped_worker_streams_close_their_generators(
             DROPPED_ENDPOINT,
             str(DROPPED_STREAMS),
             str(TOKENS_READ),
+            adapter,
             stdout=subprocess.PIPE,
         )
         assert client.stdout is not None
         line = await asyncio.wait_for(client.stdout.readline(), timeout=80)
         assert line, f"the client exited without a report: {await client.wait()}"
-        assert json.loads(line) == [TOKENS_READ] * DROPPED_STREAMS
+        expected = (
+            "critical error: push-mode handler yielded a response instead of "
+            "pushing it to its response_sender"
+            if adapter == "push"
+            else TOKENS_READ
+        )
+        assert json.loads(line) == [expected] * DROPPED_STREAMS
 
         # Nothing else runs on the worker while the generators close.
         deadline = time.monotonic() + FINALIZE_TIMEOUT_S
