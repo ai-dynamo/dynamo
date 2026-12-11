@@ -493,9 +493,6 @@ class DynamoSglangPublisher:
             )
             return []
 
-        # FPM uses per-scheduler IPC endpoints suffixed by dp_rank.
-        # Unlike KV events (per-request, routed), every scheduler emits FPM
-        # independently — subscribe to all local DP ranks.
         relays = []
         for ranks in local_fpm_rank_groups(self.server_args):
             sockets = [f"{ipc_name}.{rank}" for rank in ranks]

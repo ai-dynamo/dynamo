@@ -310,21 +310,22 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
 <ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="on_change">
   Workers with Forward Pass Metrics (FPM) enabled use `on_change` by default. Significant load
-  changes are eligible immediately (0 ms minimum), and the next eligible sample refreshes stable
-  load after 100 ms. Set `full` to publish every frame to the event plane. Local trace capture
+  changes can publish once 10 ms have elapsed per rank, and the next eligible sample refreshes
+  stable load after 500 ms. Set `full` to publish every frame to the event plane. Local trace capture
   and health checks observe the full input stream in either mode.
   Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
   An unrecognized value logs a warning and selects `full`.
 
-  When an engine supplies a shared `iteration_id`, a worker-local publisher collects one frame
-  from each member of its synchronized DP group for that ID. A change on any member selects
-  the whole iteration once every member is eligible. The publisher retains up to 16 incomplete
-  iterations for skewed arrivals and skips gaps. Each selected rank keeps its original event
-  and counters. Separate worker processes make their own sampling decisions.
+  When an engine supplies a shared `iteration_id`, a worker-local publisher prefers the newest
+  unsent iteration held by every rank. A change on any member selects the group once all members
+  meet the minimum interval. The publisher retains up to 16 unsent frames per rank to match
+  skewed arrivals. If a rank reaches its maximum interval without an eligible common iteration,
+  it publishes its own newest unsent frame. Each event keeps its original rank, counters and
+  iteration ID. Multi-node workers sample separately on each node, so their IDs can differ.
 
   Independent ranks and frames without an iteration ID, including heartbeats and queue snapshots,
-  use per-rank sampling. With the default minimum of zero, every heartbeat and the next pass
-  are eligible. A single-rank relay also retains numbered iterations 0, 1, 16, 17, and so on.
+  use per-rank sampling. Heartbeats and the next pass are eligible once the minimum interval
+  has elapsed. A single-rank publisher also considers numbered iterations 0, 1, 16, 17, and so on.
   Opaque legacy frames pass through. Use `full` for per-pass capture or transport-loss diagnostics.
 
   A load change qualifies when the scheduled or queued prefill or decode request count crosses
@@ -333,19 +334,21 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   last successful publication.
 </ParamField>
 
-<ParamField path="DYN_FPM_MIN_PUBLISH_INTERVAL_MS" type="integer" default="0">
+<ParamField path="DYN_FPM_MIN_PUBLISH_INTERVAL_MS" type="integer" default="10">
   In `on_change` mode, sets the minimum time in milliseconds between successful publications for
   each data-parallel rank. A synchronized group measures this interval from its most recent
   member publication. For example, `50` caps each rank at 20 frames per second, including during
-  load changes. The first complete group or first independent frame is eligible immediately.
+  load changes. A first complete group is eligible immediately if no member has published yet.
+  A preceding heartbeat or queue snapshot starts that rank's minimum interval.
 </ParamField>
 
-<ParamField path="DYN_FPM_MAX_PUBLISH_INTERVAL_MS" type="integer" default="100">
-  In `on_change` mode, publishes the next incoming frame once this many milliseconds have elapsed
-  since the rank's last successful publication, even under stable load. A synchronized group
-  refreshes on the next complete iteration after all members reach this interval. A quiet
-  publisher waits for input. Both values must be nonnegative integers with the minimum at most the maximum.
-  Invalid intervals cause publisher initialization to fail in `on_change` mode.
+<ParamField path="DYN_FPM_MAX_PUBLISH_INTERVAL_MS" type="integer" default="500">
+  In `on_change` mode, each rank measures its refresh interval from its last successful publication,
+  or from its first buffered input while waiting for its first complete group. An incoming
+  frame from any rank triggers the check. Only ranks with unsent data need a refresh; a quiet
+  publisher waits for input. A later common iteration resumes aligned publication.
+  Both intervals accept nonnegative integer milliseconds. Empty values use the corresponding
+  default. Invalid values or a minimum above the maximum log a warning and use both defaults.
 </ParamField>
 
 ## Forward Pass Metrics tracing

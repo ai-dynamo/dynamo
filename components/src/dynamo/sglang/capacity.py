@@ -93,7 +93,7 @@ def local_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
 
 
 def local_fpm_rank_groups(server_args: Any) -> Iterator[range]:
-    """Group local FPM sockets emitted on the last pipeline stage at attention TP rank zero."""
+    """Yield independent DP ranks separately and group local attention-DP emitters."""
     dp_size, attention_dp = sglang_dp_layout(server_args)
     if not attention_dp or getattr(server_args, "ep_join_mode", None) == "scale":
         for rank in range(*local_dp_rank_bounds(server_args)):
@@ -104,7 +104,9 @@ def local_fpm_rank_groups(server_args: Any) -> Iterator[range]:
     node = getattr(server_args, "node_rank", 0) or 0
     pp_size = _positive_int(getattr(server_args, "pp_size", 1))
     nodes_per_stage = max(1, nodes // pp_size)
-    if node // nodes_per_stage != (pp_size - 1) // max(1, pp_size // nodes):
+    stages_per_node = max(1, pp_size // nodes)
+    first_stage = (node // nodes_per_stage) * stages_per_node
+    if pp_size - 1 not in range(first_stage, first_stage + stages_per_node):
         return
 
     # Match SGLang's scheduler placement. A DP rank can span several nodes,

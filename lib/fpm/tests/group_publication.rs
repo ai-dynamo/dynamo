@@ -60,21 +60,26 @@ impl Producer {
 
 async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) -> Result<()> {
     let mut subscriber = EventSubscriber::for_endpoint(endpoint, "forward-pass-metrics").await?;
-    // Establish the subscription before asserting on every numbered frame.
-    loop {
-        producer.send(0, None).await?;
+    let mut connected = [false; 2];
+    while !connected.iter().all(|seen| *seen) {
+        for (rank, seen) in connected.iter().enumerate() {
+            if !seen {
+                producer.send(rank, None).await?;
+            }
+        }
         if let Ok(Some(event)) =
             tokio::time::timeout(Duration::from_millis(55), subscriber.next()).await
         {
-            event?;
-            break;
+            let frame: Value = rmp_serde::from_slice(&event?.payload)?;
+            connected[frame["dp_rank"].as_u64().unwrap() as usize - first_rank] = true;
         }
     }
-    let mut received = [Vec::new(), Vec::new()];
+    let mut latest = [None; 2];
+    let mut matched = 0;
     let mut id = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(4));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    while received.iter().any(|ids| ids.len() < 3) {
+    while matched < 3 {
         tokio::select! {
             _ = tick.tick() => {
                 id += 1;
@@ -84,19 +89,59 @@ async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) 
                     producer.send(1, Some(id - 1)).await?;
                 }
             }
-            event = subscriber.next() => {
-                let event = event.context("FPM stream closed")??;
-                let frame: Value = rmp_serde::from_slice(&event.payload)?;
-                if let Some(id) = frame["iteration_id"].as_u64() {
-                    let rank = frame["dp_rank"].as_u64().unwrap() as usize - first_rank;
-                    received[rank].push(id);
+            sample = next_numbered(&mut subscriber, first_rank) => {
+                let (rank, iteration) = sample?;
+                assert!(latest[rank].is_none_or(|previous| previous < iteration));
+                latest[rank] = Some(iteration);
+                if latest[1 - rank] == Some(iteration) {
+                    assert_eq!(iteration % 2, 1);
+                    matched += 1;
                 }
             }
         }
     }
-    assert_eq!(received[0], received[1], "endpoint {}", endpoint.name());
-    assert!(received[0].iter().all(|id| id % 2 == 1));
+
+    // Rank 1 stops after two unmatched passes. Rank 0 keeps reporting new
+    // even IDs, so it can trigger refreshes but can never complete a group.
+    let start = (id + 2).next_multiple_of(2);
+    producer.send(1, Some(start + 1)).await?;
+    producer.send(1, Some(start + 3)).await?;
+    let mut fast_id = start;
+    let mut refreshed = [false; 2];
+    while !refreshed.iter().all(|seen| *seen) {
+        tokio::select! {
+            _ = tick.tick() => {
+                producer.send(0, Some(fast_id)).await?;
+                fast_id += 2;
+            }
+            sample = next_numbered(&mut subscriber, first_rank) => {
+                let (rank, iteration) = sample?;
+                if iteration >= start {
+                    if rank == 0 {
+                        assert_eq!(iteration % 2, 0);
+                        refreshed[0] = true;
+                    } else {
+                        assert!(iteration == start + 1 || iteration == start + 3);
+                        refreshed[1] = iteration == start + 3;
+                    }
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+async fn next_numbered(
+    subscriber: &mut EventSubscriber,
+    first_rank: usize,
+) -> Result<(usize, u64)> {
+    loop {
+        let event = subscriber.next().await.context("FPM stream closed")??;
+        let frame: Value = rmp_serde::from_slice(&event.payload)?;
+        if let Some(id) = frame["iteration_id"].as_u64() {
+            return Ok((frame["dp_rank"].as_u64().unwrap() as usize - first_rank, id));
+        }
+    }
 }
 
 async fn check_publishers(ipc_dir: &Path) -> Result<()> {
@@ -140,14 +185,14 @@ async fn check_publishers(ipc_dir: &Path) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_publishers_emit_matching_iterations_with_skewed_ranks() -> Result<()> {
-    for minimum in [None, Some("50")] {
+async fn both_publishers_prefer_common_iterations_and_refresh_unmatched_ranks() -> Result<()> {
+    for (minimum, maximum) in [(None, None), (Some("50"), Some("100"))] {
         let dir = tempfile::tempdir()?;
         temp_env::async_with_vars(
             [
                 (llm::DYN_FPM_PUBLISH_MODE, None),
                 (llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS, minimum),
-                (llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS, None),
+                (llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS, maximum),
                 (llm::fpm_trace::DYN_FPM_TRACE, None),
                 (event_plane::DYN_EVENT_PLANE_HOST, Some("127.0.0.1")),
                 (zmq_broker::DYN_ZMQ_BROKER_ENABLED, None),
@@ -156,7 +201,7 @@ async fn both_publishers_emit_matching_iterations_with_skewed_ranks() -> Result<
             tokio::time::timeout(Duration::from_secs(10), check_publishers(dir.path())),
         )
         .await
-        .context("timed out waiting for aligned FPM frames")??;
+        .context("timed out waiting for aligned or latest FPM frames")??;
     }
     Ok(())
 }

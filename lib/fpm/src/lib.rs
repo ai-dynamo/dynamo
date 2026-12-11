@@ -29,9 +29,10 @@ use dynamo_runtime::SystemHealth;
 use dynamo_runtime::component::{Component, Endpoint};
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::EventPublisher;
+use dynamo_runtime::utils::retry::Backoff;
 
 use dynamo_runtime::transports::zmq::sockets::{
-    connect_sub_socket, connect_zmq_socket, multipart_message,
+    SubSocket, connect_sub_socket, connect_zmq_socket, multipart_message,
 };
 
 const FPM_TOPIC: &str = "forward-pass-metrics";
@@ -101,7 +102,7 @@ fn tap_relay_fpm(payload: &bytes::Bytes, trace: Option<&dynamo_telemetry::fpm_tr
     }
 }
 
-/// A relay that bridges ForwardPassMetrics from a local raw ZMQ PUB socket
+/// A relay that bridges ForwardPassMetrics from local raw ZMQ PUB endpoints
 /// to the Dynamo event plane.
 pub struct FpmEventRelay {
     cancel: CancellationToken,
@@ -117,7 +118,8 @@ impl FpmEventRelay {
         Self::for_ranks(endpoint, 0, vec![zmq_endpoint])
     }
 
-    /// Subscribe to the IPC sockets for one worker's contiguous rank range.
+    /// Subscribe to the ZMQ PUB endpoints of one worker-local group. The frames' DP
+    /// ranks span `first_rank..first_rank + zmq_endpoints.len()` in any endpoint order.
     pub fn for_ranks(
         endpoint: Endpoint,
         first_rank: u32,
@@ -127,7 +129,7 @@ impl FpmEventRelay {
             !zmq_endpoints.is_empty(),
             "expected at least one FPM IPC endpoint"
         );
-        let policy = PublishPolicy::from_env()?;
+        let policy = PublishPolicy::from_env();
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let relay = Self {
@@ -163,29 +165,18 @@ impl FpmEventRelay {
     }
 
     async fn relay_loop(
-        zmq_endpoints: Vec<String>,
+        mut zmq_endpoints: Vec<String>,
         publisher: EventPublisher,
         cancel: CancellationToken,
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
         mut sampler: Sampler<bytes::Bytes>,
     ) {
-        let mut socket = None;
-        for endpoint in zmq_endpoints {
-            if let Some(socket) = &socket {
-                if let Err(error) = connect_zmq_socket(socket, &endpoint) {
-                    tracing::error!(%endpoint, %error, "FPM relay: failed to connect");
-                }
-            } else {
-                match connect_sub_socket(&endpoint, None).await {
-                    Ok(connected) => socket = Some(connected),
-                    Err(error) => {
-                        tracing::error!(%endpoint, %error, "FPM relay: failed to connect")
-                    }
-                }
-            }
-        }
-        let Some(mut socket) = socket else { return };
+        let mut socket: Option<SubSocket> = None;
+        let mut backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
+        let mut first_attempt = true;
+        let retry = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(retry);
         let mut ready = Vec::new();
 
         loop {
@@ -195,7 +186,14 @@ impl FpmEventRelay {
                     tracing::info!("FPM relay: shutting down");
                     break;
                 }
-                result = socket.next() => {
+                _ = &mut retry, if !zmq_endpoints.is_empty() => {
+                    connect_pending(&mut socket, &mut zmq_endpoints, first_attempt).await;
+                    first_attempt = false;
+                    if !zmq_endpoints.is_empty() {
+                        retry.as_mut().reset(tokio::time::Instant::now() + backoff.next_delay());
+                    }
+                }
+                result = async { socket.as_mut()?.next().await }, if socket.is_some() => {
                     match result {
                         Some(Ok(frames)) => {
                             let mut frames = multipart_message(frames);
@@ -240,6 +238,41 @@ impl FpmEventRelay {
 impl Drop for FpmEventRelay {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// ZMQ handles reconnection once it accepts an address. Retry only explicit connect errors.
+async fn connect_pending(
+    socket: &mut Option<SubSocket>,
+    endpoints: &mut Vec<String>,
+    first_attempt: bool,
+) {
+    let mut connected = Vec::new();
+    let mut index = 0;
+    while index < endpoints.len() {
+        let endpoint = &endpoints[index];
+        let result = match socket {
+            Some(sub) => connect_zmq_socket(sub, endpoint),
+            None => connect_sub_socket(endpoint, None)
+                .await
+                .map(|sub| *socket = Some(sub)),
+        };
+        match result {
+            Ok(()) => {
+                connected.push(endpoints.swap_remove(index));
+            }
+            Err(error) => {
+                if first_attempt {
+                    tracing::warn!(%endpoint, %error, "FPM relay subscription failed, retrying");
+                } else {
+                    tracing::debug!(%endpoint, %error, "FPM relay subscription retry failed");
+                }
+                index += 1;
+            }
+        }
+    }
+    if !connected.is_empty() {
+        tracing::info!(endpoints = ?connected, "FPM relay subscribed to ZMQ endpoints");
     }
 }
 
@@ -424,6 +457,7 @@ fn serialize_fpm(
 /// numbers its iterations.
 type RankFrame = (ForwardPassSnapshot, Option<u64>);
 
+#[derive(Clone)]
 struct PendingFpm {
     snapshot: ForwardPassSnapshot,
     iteration_id: Option<u64>,
@@ -444,6 +478,7 @@ impl PendingFpm {
     }
 }
 
+#[derive(Clone)]
 enum DirectPayload {
     Traced(bytes::Bytes),
     Snapshot(PendingFpm),
@@ -496,7 +531,7 @@ impl FpmDirectPublisher {
         worker_id: String,
         dp_size: u32,
     ) -> Result<(Self, Vec<FpmPublisher>)> {
-        let mut sampler = Sampler::new(PublishPolicy::from_env()?, 0, dp_size as usize);
+        let mut sampler = Sampler::new(PublishPolicy::from_env(), 0, dp_size as usize);
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let cancel = CancellationToken::new();
@@ -672,6 +707,56 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn connect_pending_keeps_failed_addresses_and_reuses_a_healthy_socket() {
+        let mut socket = None;
+        let invalid = "invalid-transport://rank0";
+        let mut pending = vec![invalid.to_owned()];
+        connect_pending(&mut socket, &mut pending, true).await;
+        assert!(socket.is_none());
+        assert_eq!(pending, [invalid]);
+
+        let ipc = tempfile::tempdir().unwrap();
+        pending.push(format!("ipc://{}/rank1", ipc.path().display()));
+        connect_pending(&mut socket, &mut pending, false).await;
+        assert!(socket.is_some());
+        assert_eq!(pending, [invalid]);
+        pending[0] = format!("ipc://{}/rank0", ipc.path().display());
+        connect_pending(&mut socket, &mut pending, false).await;
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_relay_waits_for_retry_and_can_be_cancelled() -> Result<()> {
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+
+        let drt =
+            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+                .await?;
+        let endpoint = drt
+            .namespace("test")?
+            .component("worker")?
+            .endpoint("relay");
+        let cancel = CancellationToken::new();
+        let relay = FpmEventRelay::relay_loop(
+            vec!["invalid-transport://rank0".into()],
+            EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?,
+            cancel.clone(),
+            None,
+            EngineProgress::new(&endpoint),
+            Sampler::new(PublishPolicy::Full, 0, 1),
+        );
+        tokio::pin!(relay);
+        assert!(futures::poll!(&mut relay).is_pending());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(&mut relay).is_pending());
+        cancel.cancel();
+        assert!(futures::poll!(&mut relay).is_ready());
+        drt.shutdown();
+        Ok(())
+    }
 
     #[test]
     fn left_out_needs_a_peer_that_reported_later_and_recently() {

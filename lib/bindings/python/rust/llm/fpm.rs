@@ -336,7 +336,8 @@ impl FpmEventRelay {
         Ok(Self { inner })
     }
 
-    /// Relay the IPC sockets of one worker-local group, ordered by global DP rank.
+    /// Subscribe to the ZMQ PUB endpoints of one worker-local group. Frames carry
+    /// DP ranks in `first_rank..first_rank + len(zmq_endpoints)`. Endpoint order is arbitrary.
     #[staticmethod]
     fn for_ranks(
         py: Python<'_>,

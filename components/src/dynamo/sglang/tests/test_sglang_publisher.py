@@ -898,6 +898,26 @@ def test_init_kv_event_publish_subscribes_to_every_pure_dp_replica(monkeypatch):
             },
             [],
         ),
+        (
+            {
+                "attn_dp_size": 2,
+                "tp_size": 4,
+                "pp_size": 4,
+                "nnodes": 2,
+                "node_rank": 1,
+            },
+            [[0, 1]],
+        ),
+        (
+            {
+                "attn_dp_size": 4,
+                "tp_size": 4,
+                "pp_size": 2,
+                "nnodes": 4,
+                "node_rank": 3,
+            },
+            [[2, 3]],
+        ),
         # A scale joiner's one-rank group must still relay its own rank.
         ({"ep_join_mode": "scale", "nnodes": 2, "node_rank": 1}, [[0]]),
     ],
@@ -908,12 +928,12 @@ def test_init_kv_event_publish_subscribes_to_every_pure_dp_replica(monkeypatch):
         "tp-follower",
         "cp-leader",
         "early-pp-stage",
+        "last-of-two-stages-on-node",
+        "last-stage-spans-two-nodes",
         "elastic-ep-scale-joiner",
     ],
 )
-def test_init_fpm_relay_follows_local_dp_rank_bounds(
-    monkeypatch, layout, expected_groups
-):
+def test_init_fpm_relay_groups_local_emitters(monkeypatch, layout, expected_groups):
     relayed = []
 
     class FakeFpmEventRelay:

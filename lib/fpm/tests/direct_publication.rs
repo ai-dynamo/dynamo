@@ -68,7 +68,7 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
             let (publisher, ranks) = temp_env::async_with_vars(
                 [
                     (llm::DYN_FPM_PUBLISH_MODE, Some("on_change")),
-                    (llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS, None),
+                    (llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS, Some("0")),
                     // Longer than the test timeout, so steady passes cannot trigger a refresh.
                     (llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS, Some("60000")),
                 ],

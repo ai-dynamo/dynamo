@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
-#[cfg(test)]
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -100,70 +98,169 @@ impl Frame {
 /// across its synchronized ranks. Keep a bounded window for skewed or missing frames.
 const PENDING_ITERATIONS: usize = 16;
 
+struct RankSamples<T> {
+    generation: u64,
+    last_id: Option<u64>,
+    first_input: Option<Instant>,
+    retry_at: Option<Instant>,
+    unsent: VecDeque<(Frame, T)>,
+}
+
+impl<T> RankSamples<T> {
+    fn sample(&self, id: u64) -> Option<&(Frame, T)> {
+        self.unsent
+            .iter()
+            .rev()
+            .find(|(frame, _)| frame.iteration_id == Some(id))
+    }
+}
+
 struct IterationGroups<T> {
     first_rank: u32,
     generation: u64,
-    // Rank-local cursors prevent delayed frames from joining a restarted peer's iteration.
-    latest: Vec<Option<(u64, u64)>>,
-    pending: BTreeMap<u64, Vec<(Frame, T)>>,
-    spare: Vec<(Frame, T)>,
+    ranks: Vec<RankSamples<T>>,
+    // Count only unsent samples from the current run. Each rank contributes once per ID.
+    members: BTreeMap<u64, usize>,
+    common: Option<(u64, Instant)>,
+    next_refresh: Option<Instant>,
+    warned_out_of_range: bool,
 }
 
-impl<T> IterationGroups<T> {
-    fn push(&mut self, id: u64, frame: Frame, payload: T) -> Option<Vec<(Frame, T)>> {
-        let rank = frame.dp_rank.checked_sub(self.first_rank)? as usize;
-        let cursor = self.latest.get_mut(rank)?;
-        if let Some((generation, last)) = *cursor {
-            if id > last && generation < self.generation {
-                // The rank is still advancing in the old generation.
-                *cursor = Some((generation, id));
-                return None;
-            }
-            if id == last && generation == self.generation {
-                return None;
-            }
-            if id < last && generation == self.generation {
-                self.generation += 1;
-                self.pending.clear();
-            }
-        }
-        *cursor = Some((self.generation, id));
-        if self.pending.len() == PENDING_ITERATIONS && !self.pending.contains_key(&id) {
-            if self
-                .pending
-                .first_key_value()
-                .is_some_and(|(&oldest, _)| id < oldest)
-            {
-                return None;
-            }
-            if let Some((_, mut evicted)) = self.pending.pop_first() {
-                evicted.clear();
-                self.spare = evicted;
-            }
-        }
-        let batch = self
-            .pending
-            .entry(id)
-            .or_insert_with(|| std::mem::take(&mut self.spare));
-        batch.push((frame, payload));
-        if batch.len() != self.latest.len() {
-            return None;
-        }
-        // Every rank has advanced to at least this ID; older gaps cannot complete.
-        while self
-            .pending
-            .first_key_value()
-            .is_some_and(|(&oldest, _)| oldest < id)
-        {
-            self.pending.pop_first();
-        }
-        self.pending.remove(&id)
+impl<T: Clone> IterationGroups<T> {
+    fn rank_index(&self, rank: u32) -> Option<usize> {
+        let index = rank.checked_sub(self.first_rank)? as usize;
+        (index < self.ranks.len()).then_some(index)
     }
 
-    fn discard_before_unnumbered(&mut self, rank: u32) {
-        // A newer heartbeat must not be followed by an older buffered pass for this rank.
-        self.pending
-            .retain(|_, batch| !batch.iter().any(|(frame, _)| frame.dp_rank == rank));
+    fn discard(&mut self, index: usize, count: usize) {
+        let rank = &mut self.ranks[index];
+        for (frame, _) in rank.unsent.drain(..count) {
+            if rank.generation == self.generation
+                && let Some(id) = frame.iteration_id
+                && let Some(n) = self.members.get_mut(&id)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    self.members.remove(&id);
+                }
+                if self.common.is_some_and(|(common, _)| common == id) {
+                    self.common = None;
+                }
+            }
+        }
+    }
+
+    fn push(
+        &mut self,
+        index: usize,
+        frame: Frame,
+        payload: T,
+        now: Instant,
+        policy: &PublishPolicy,
+    ) {
+        if let Some(id) = frame.iteration_id {
+            let last = self.ranks[index].last_id;
+            if self.ranks[index].generation == self.generation {
+                if last == Some(id) {
+                    return;
+                }
+                if last.is_some_and(|last| id < last) {
+                    self.generation += 1;
+                    self.members.clear();
+                    self.common = None;
+                    for rank in &mut self.ranks {
+                        rank.unsent.clear();
+                    }
+                    self.ranks[index].generation = self.generation;
+                }
+            } else if last.is_none_or(|last| id <= last) {
+                self.ranks[index].unsent.clear();
+                self.ranks[index].generation = self.generation;
+            }
+            self.ranks[index].last_id = Some(id);
+        }
+        if self.ranks[index].unsent.len() == PENDING_ITERATIONS {
+            self.discard(index, 1);
+        }
+        let rank_count = self.ranks.len();
+        let rank = &mut self.ranks[index];
+        if rank.retry_at.take().is_some() || rank.unsent.is_empty() {
+            let first = *rank.first_input.get_or_insert(now);
+            if let Some(due) = policy.refresh_at(frame.dp_rank, first) {
+                self.next_refresh = Some(self.next_refresh.map_or(due, |old| old.min(due)));
+            }
+        }
+        rank.unsent.push_back((frame, payload));
+        if rank.generation == self.generation
+            && let Some(id) = frame.iteration_id
+        {
+            let n = self.members.entry(id).or_default();
+            *n += 1;
+            if *n == rank_count {
+                let frames = self
+                    .ranks
+                    .iter()
+                    .map(|rank| &rank.sample(id).expect("complete iteration").0);
+                self.common = policy.group_ready_at(frames, now).map(|at| (id, at));
+            }
+        }
+    }
+
+    fn select(
+        &mut self,
+        now: Instant,
+        policy: &PublishPolicy,
+        skip_rank: Option<u32>,
+        ready: &mut Vec<(Option<Frame>, T)>,
+    ) {
+        if skip_rank.is_none()
+            && let Some((id, at)) = self.common
+            && now >= at
+        {
+            ready.extend(self.ranks.iter().map(|rank| {
+                let (frame, payload) = rank.sample(id).expect("retained common iteration");
+                (Some(*frame), payload.clone())
+            }));
+            return;
+        }
+        if self.next_refresh.is_none_or(|due| now < due) {
+            return;
+        }
+        self.next_refresh = None;
+        for rank in &self.ranks {
+            if let Some((frame, payload)) = rank.unsent.back()
+                && let Some(due) = policy.refresh_at(
+                    frame.dp_rank,
+                    rank.first_input.expect("queued sample has an arrival time"),
+                )
+            {
+                let due = rank.retry_at.map_or(due, |retry| retry.max(due));
+                if now >= due && skip_rank != Some(frame.dp_rank) {
+                    ready.push((Some(*frame), payload.clone()));
+                }
+                self.next_refresh = Some(self.next_refresh.map_or(due, |old| old.min(due)));
+            }
+        }
+    }
+
+    fn sent(&mut self, frame: Frame) {
+        let Some(index) = self.rank_index(frame.dp_rank) else {
+            return;
+        };
+        let rank = &self.ranks[index];
+        let count = match frame.iteration_id {
+            Some(id) => rank
+                .unsent
+                .iter()
+                .rposition(|(f, _)| f.iteration_id == Some(id))
+                .map_or(0, |pos| pos + 1),
+            None => rank.unsent.len(),
+        };
+        self.discard(index, count);
+        self.ranks[index].retry_at = None;
+        // A peer that missed the counter rollback can rejoin after its latest
+        // frame has been delivered independently at the refresh boundary.
+        self.ranks[index].generation = self.generation;
     }
 }
 
@@ -172,14 +269,24 @@ pub(super) struct Sampler<T> {
     groups: Option<IterationGroups<T>>,
 }
 
-impl<T> Sampler<T> {
+impl<T: Clone> Sampler<T> {
     pub(super) fn new(policy: PublishPolicy, first_rank: u32, rank_count: usize) -> Self {
         let groups = (rank_count > 1 && policy.is_on_change()).then(|| IterationGroups {
             first_rank,
             generation: 0,
-            latest: vec![None; rank_count],
-            pending: BTreeMap::new(),
-            spare: Vec::new(),
+            ranks: (0..rank_count)
+                .map(|_| RankSamples {
+                    generation: 0,
+                    last_id: None,
+                    first_input: None,
+                    retry_at: None,
+                    unsent: VecDeque::new(),
+                })
+                .collect(),
+            members: BTreeMap::new(),
+            common: None,
+            next_refresh: None,
+            warned_out_of_range: false,
         });
         Self { policy, groups }
     }
@@ -190,36 +297,72 @@ impl<T> Sampler<T> {
         payload: T,
         ready: &mut Vec<(Option<Frame>, T)>,
     ) -> Option<(Option<Frame>, T)> {
-        if let (Some(groups), Some(frame)) = (&mut self.groups, frame)
-            && let Some(id) = frame.iteration_id
-        {
-            if let Some(mut batch) = groups.push(id, frame, payload) {
-                if self.policy.should_publish_group(&batch) {
-                    ready.extend(
-                        batch
-                            .drain(..)
-                            .map(|(member, payload)| (Some(member), payload)),
-                    );
-                }
-                batch.clear();
-                groups.spare = batch;
+        let Some(groups) = &mut self.groups else {
+            return self
+                .policy
+                .should_publish(frame.as_ref())
+                .then_some((frame, payload));
+        };
+        let now = Instant::now();
+        let mut exclude = None;
+        let mut single = None;
+        if let Some(frame) = frame {
+            let index = groups.rank_index(frame.dp_rank);
+            if index.is_none() && !groups.warned_out_of_range {
+                tracing::warn!(
+                    dp_rank = frame.dp_rank,
+                    first_rank = groups.first_rank,
+                    rank_count = groups.ranks.len(),
+                    "FPM rank outside the sampling group uses per-rank publication"
+                );
+                groups.warned_out_of_range = true;
             }
-            return None;
+            if let Some(index) = index
+                && frame.iteration_id.is_some()
+            {
+                groups.push(index, frame, payload, now, &self.policy);
+            } else if self.policy.should_publish(Some(&frame)) {
+                if let Some(index) = index
+                    && groups.ranks[index].last_id.is_some()
+                {
+                    groups.push(index, frame, payload.clone(), now, &self.policy);
+                }
+                exclude = index.map(|_| frame.dp_rank);
+                single = Some((Some(frame), payload));
+            } else if let Some(index) = index
+                && groups.ranks[index].last_id.is_some()
+            {
+                groups.push(index, frame, payload, now, &self.policy);
+            }
+        } else {
+            single = Some((None, payload));
         }
-        self.policy
-            .should_publish(frame.as_ref())
-            .then_some((frame, payload))
+        groups.select(now, &self.policy, exclude, ready);
+        single
     }
 
     pub(super) fn record_send(&mut self, frame: Option<Frame>, result: Result<()>) {
         if let Err(error) = result {
             tracing::warn!(%error, "FPM event plane publication failed");
+            if let (Some(groups), Some(frame), PublishPolicy::OnChange { max_interval, .. }) =
+                (&mut self.groups, frame, &self.policy)
+                && let Some(index) = groups.rank_index(frame.dp_rank)
+                && !groups.ranks[index].unsent.is_empty()
+                && let Some(retry) = Instant::now().checked_add(*max_interval)
+            {
+                // A peer's traffic should not retry an entire failed group on every pass.
+                // A fresh sample can supersede the failed one before the next refresh.
+                groups.ranks[index].retry_at = Some(retry);
+                if let Some((id, at)) = &mut groups.common
+                    && Some(*id) == frame.iteration_id
+                {
+                    *at = (*at).max(retry);
+                }
+            }
             return;
         }
-        if let (Some(groups), Some(frame)) = (&mut self.groups, frame)
-            && frame.iteration_id.is_none()
-        {
-            groups.discard_before_unnumbered(frame.dp_rank);
+        if let (Some(groups), Some(frame)) = (&mut self.groups, frame) {
+            groups.sent(frame);
         }
         self.policy.sent(frame);
     }
@@ -243,29 +386,41 @@ pub(super) enum PublishPolicy {
     },
 }
 
-fn interval_from_env(name: &'static str, default_ms: u64) -> Result<Duration> {
-    let ms = match std::env::var(name) {
+const DEFAULT_INTERVALS: (Duration, Duration) =
+    (Duration::from_millis(10), Duration::from_millis(500));
+
+fn interval_from_env(name: &'static str, default: Duration) -> Result<Duration> {
+    match std::env::var(name) {
+        Ok(value) if value.trim().is_empty() => Ok(default),
         Ok(value) => value
             .trim()
             .parse()
-            .with_context(|| format!("{name} must be an unsigned integer in milliseconds"))?,
-        Err(std::env::VarError::NotPresent) => default_ms,
-        Err(error) => return Err(error).context(name),
-    };
-    Ok(Duration::from_millis(ms))
+            .map(Duration::from_millis)
+            .with_context(|| format!("{name} must be an unsigned integer in milliseconds")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error).context(name),
+    }
+}
+
+fn publish_intervals_from_env() -> Result<(Duration, Duration)> {
+    let min = interval_from_env(DYN_FPM_MIN_PUBLISH_INTERVAL_MS, DEFAULT_INTERVALS.0)?;
+    let max = interval_from_env(DYN_FPM_MAX_PUBLISH_INTERVAL_MS, DEFAULT_INTERVALS.1)?;
+    ensure!(
+        min <= max,
+        "{DYN_FPM_MIN_PUBLISH_INTERVAL_MS} must not exceed {DYN_FPM_MAX_PUBLISH_INTERVAL_MS}"
+    );
+    Ok((min, max))
 }
 
 impl PublishPolicy {
-    pub(super) fn from_env() -> Result<Self> {
+    pub(super) fn from_env() -> Self {
         let value = std::env::var_os(DYN_FPM_PUBLISH_MODE).unwrap_or_else(|| "on_change".into());
-        Ok(match value.to_str().map(str::trim) {
+        match value.to_str().map(str::trim) {
             Some(mode) if mode.eq_ignore_ascii_case("on_change") => {
-                let min_interval = interval_from_env(DYN_FPM_MIN_PUBLISH_INTERVAL_MS, 0)?;
-                let max_interval = interval_from_env(DYN_FPM_MAX_PUBLISH_INTERVAL_MS, 100)?;
-                ensure!(
-                    min_interval <= max_interval,
-                    "{DYN_FPM_MIN_PUBLISH_INTERVAL_MS} must not exceed {DYN_FPM_MAX_PUBLISH_INTERVAL_MS}"
-                );
+                let (min_interval, max_interval) = publish_intervals_from_env().unwrap_or_else(|error| {
+                    tracing::warn!(%error, min_ms = DEFAULT_INTERVALS.0.as_millis(), max_ms = DEFAULT_INTERVALS.1.as_millis(), "Invalid FPM publish intervals, using defaults");
+                    DEFAULT_INTERVALS
+                });
                 Self::OnChange {
                     ranks: HashMap::new(),
                     min_interval,
@@ -281,7 +436,7 @@ impl PublishPolicy {
                 );
                 Self::Full
             }
-        })
+        }
     }
 
     pub(super) fn is_on_change(&self) -> bool {
@@ -307,23 +462,43 @@ impl PublishPolicy {
         })
     }
 
-    fn should_publish_group<T>(&self, batch: &[(Frame, T)]) -> bool {
+    fn refresh_at(&self, rank: u32, first_input: Instant) -> Option<Instant> {
+        let Self::OnChange {
+            ranks,
+            max_interval,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        ranks
+            .get(&rank)
+            .map_or(first_input, |(_, sent)| *sent)
+            .checked_add(*max_interval)
+    }
+
+    // Evaluate once per complete iteration. Partial arrivals only check the cached deadline.
+    fn group_ready_at<'a>(
+        &self,
+        batch: impl Iterator<Item = &'a Frame>,
+        now: Instant,
+    ) -> Option<Instant> {
         let Self::OnChange {
             ranks,
             min_interval,
             max_interval,
         } = self
         else {
-            return true;
+            return Some(now);
         };
-        let now = Instant::now();
-        let mut since_last_send = Duration::MAX;
+        let mut earliest = now;
+        let mut refresh: Option<Instant> = None;
         let mut changed = false;
-        for (frame, _) in batch {
+        for frame in batch {
             if let Some((last, sent)) = ranks.get(&frame.dp_rank) {
-                since_last_send = since_last_send.min(now - *sent);
-                if since_last_send < *min_interval {
-                    return false;
+                earliest = earliest.max(sent.checked_add(*min_interval)?);
+                if let Some(due) = sent.checked_add(*max_interval) {
+                    refresh = Some(refresh.map_or(due, |old| old.min(due)));
                 }
                 changed |= last.iteration_id.is_none()
                     || frame.iteration_id < last.iteration_id
@@ -332,18 +507,11 @@ impl PublishPolicy {
                 changed = true;
             }
         }
-        changed || since_last_send >= *max_interval
-    }
-
-    #[cfg(test)]
-    async fn publish(
-        &mut self,
-        frame: Option<Frame>,
-        send: impl Future<Output = Result<()>>,
-    ) -> Result<()> {
-        send.await?;
-        self.sent(frame);
-        Ok(())
+        if changed {
+            Some(earliest)
+        } else {
+            refresh.map(|due| due.max(earliest))
+        }
     }
 
     fn sent(&mut self, frame: Option<Frame>) {
@@ -372,11 +540,7 @@ mod tests {
         }
     }
 
-    fn policy_from_env(
-        mode: Option<&str>,
-        min: Option<&str>,
-        max: Option<&str>,
-    ) -> Result<PublishPolicy> {
+    fn policy_from_env(mode: Option<&str>, min: Option<&str>, max: Option<&str>) -> PublishPolicy {
         temp_env::with_vars(
             [
                 (DYN_FPM_PUBLISH_MODE, mode),
@@ -397,31 +561,35 @@ mod tests {
             (Some("on_change"), true),
             (Some("on-change"), false),
         ] {
-            assert_eq!(
-                policy_from_env(value, None, None).unwrap().is_on_change(),
-                on_change
-            );
+            assert_eq!(policy_from_env(value, None, None).is_on_change(), on_change);
         }
     }
 
     #[test]
-    fn intervals_are_validated_only_for_on_change() {
-        for (min, max, invalid) in [
-            ("-1", "100", DYN_FPM_MIN_PUBLISH_INTERVAL_MS),
-            ("50", "abc", DYN_FPM_MAX_PUBLISH_INTERVAL_MS),
-            ("101", "100", DYN_FPM_MIN_PUBLISH_INTERVAL_MS),
+    fn blank_intervals_use_individual_defaults_and_invalid_pairs_use_both_defaults() {
+        for (min, max, expected) in [
+            (None, None, (10, 500)),
+            (Some(""), Some(" 200 "), (10, 200)),
+            (Some("50"), Some("  "), (50, 500)),
+            (Some("0"), Some("0"), (0, 0)),
+            (Some("-1"), Some("200"), (10, 500)),
+            (Some("50"), Some("abc"), (10, 500)),
+            (Some("501"), None, (10, 500)),
         ] {
-            let error = policy_from_env(Some("on_change"), Some(min), Some(max))
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains(invalid));
-            assert!(
-                !policy_from_env(Some("full"), Some(min), Some(max))
-                    .unwrap()
-                    .is_on_change()
+            let PublishPolicy::OnChange {
+                min_interval,
+                max_interval,
+                ..
+            } = policy_from_env(Some("on_change"), min, max)
+            else {
+                panic!("expected on_change");
+            };
+            assert_eq!(
+                (min_interval.as_millis(), max_interval.as_millis()),
+                expected
             );
         }
-        assert!(policy_from_env(Some("on_change"), Some("0"), Some("0")).is_ok());
+        assert!(!policy_from_env(Some("full"), Some("50"), Some("bad")).is_on_change());
     }
 
     #[test]
@@ -474,8 +642,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn synchronized_ranks_retain_common_frames_despite_different_loads() -> Result<()> {
-        let mut policy = policy_from_env(Some("on_change"), None, None)?;
+    async fn synchronized_ranks_retain_common_frames_despite_different_loads() {
+        let mut policy = policy_from_env(Some("on_change"), Some("0"), Some("100"));
         let mut pending = decode_pass();
         for id in 0..=33 {
             pending.iteration_id = Some(id);
@@ -489,7 +657,7 @@ mod tests {
                 let frame = Frame::from_direct(&pending);
                 let selected = policy.should_publish(Some(&frame));
                 if selected {
-                    policy.publish(Some(frame), async { Ok(()) }).await?;
+                    policy.sent(Some(frame));
                 }
                 if id % SYNC_ITERATION_STRIDE < 2 {
                     assert!(selected, "rank {rank} skipped shared iteration {id}");
@@ -500,12 +668,11 @@ mod tests {
         }
         pending.iteration_id = Some(0);
         assert!(policy.should_publish(Some(&Frame::from_direct(&pending))));
-        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn configured_intervals_bound_each_rank_from_its_last_successful_send() -> Result<()> {
-        let mut policy = policy_from_env(Some("on_change"), Some("50"), Some("200"))?;
+    async fn configured_intervals_bound_each_rank_from_its_last_successful_send() {
+        let mut policy = policy_from_env(Some("on_change"), Some("50"), Some("200"));
         let stable = Frame {
             iteration_id: Some(14),
             ..Frame::from_direct(&decode_pass())
@@ -522,7 +689,7 @@ mod tests {
         changed.queued_requests.num_prefill_requests = 1;
 
         assert!(policy.should_publish(Some(&stable)));
-        policy.publish(Some(stable), async { Ok(()) }).await?;
+        policy.sent(Some(stable));
         tokio::time::advance(Duration::from_millis(49)).await;
         for frame in [&heartbeat, &sync, &changed] {
             assert!(!policy.should_publish(Some(frame)));
@@ -532,7 +699,7 @@ mod tests {
             ..stable
         };
         assert!(policy.should_publish(Some(&rank1)));
-        policy.publish(Some(rank1), async { Ok(()) }).await?;
+        policy.sent(Some(rank1));
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(!policy.should_publish(Some(&stable)));
         for frame in [&heartbeat, &sync, &changed] {
@@ -540,14 +707,13 @@ mod tests {
         }
         // Rank 1 published later, so the same sync iteration is still inside its minimum.
         assert!(!policy.should_publish(Some(&Frame { dp_rank: 1, ..sync })));
-        policy.publish(Some(heartbeat), async { Ok(()) }).await?;
+        policy.sent(Some(heartbeat));
         assert!(!policy.should_publish(Some(&stable)));
 
         tokio::time::advance(Duration::from_millis(198)).await;
         assert!(!policy.should_publish(Some(&rank1)));
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(policy.should_publish(Some(&rank1)));
-        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -555,7 +721,8 @@ mod tests {
         let mut pending = decode_pass();
         let mut payload = Vec::new();
         for relay in [false, true] {
-            let mut policy = policy_from_env(None, None, None).unwrap();
+            let mut sampler = Sampler::new(policy_from_env(None, Some("0"), Some("100")), 0, 2);
+            let mut ready = Vec::new();
             let mut selected = Vec::new();
             // Same-rank steady passes, another rank, heartbeat, first pass after idle.
             for (counter, rank, wall) in [
@@ -577,26 +744,26 @@ mod tests {
                 } else {
                     Frame::from_direct(&pending)
                 };
-                if !policy.should_publish(Some(&frame)) {
-                    continue;
-                }
-                let result = policy
-                    .publish(Some(frame), async {
-                        if counter == 1 {
-                            anyhow::bail!("transport unavailable");
-                        }
+                if let Some((frame, counter)) = sampler.select(Some(frame), counter, &mut ready) {
+                    let result = if counter == 1 {
+                        Err(anyhow::anyhow!("transport unavailable"))
+                    } else {
                         selected.push(counter);
                         Ok(())
-                    })
-                    .await;
-                assert_eq!(result.is_err(), counter == 1);
+                    };
+                    sampler.record_send(frame, result);
+                }
             }
             assert_eq!(selected, [2, 4, 5, 6, 7]);
             let stable = Frame::from_direct(&pending);
             tokio::time::advance(Duration::from_millis(99)).await;
-            assert!(!policy.should_publish(Some(&stable)));
+            assert!(sampler.select(Some(stable), 8, &mut ready).is_none());
             tokio::time::advance(Duration::from_millis(1)).await;
-            assert!(policy.should_publish(Some(&stable)));
+            let (refresh, _) = sampler.select(Some(stable), 9, &mut ready).unwrap();
+            sampler.record_send(refresh, Err(anyhow::anyhow!("transport unavailable")));
+            let (retry, _) = sampler.select(Some(stable), 10, &mut ready).unwrap();
+            sampler.record_send(retry, Ok(()));
+            assert!(sampler.select(Some(stable), 11, &mut ready).is_none());
         }
     }
 
@@ -624,9 +791,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn synchronized_ranks_publish_the_same_iteration_at_50_and_100_ms() -> Result<()> {
+    async fn default_intervals_limit_changes_at_10_ms_and_refresh_at_500_ms() {
+        let mut sampler = Sampler::new(policy_from_env(None, None, None), 0, 1);
+        assert_eq!(submit(&mut sampler, 0, None, 1), [(0, None)]);
+        tokio::time::advance(Duration::from_millis(9)).await;
+        assert!(submit(&mut sampler, 0, None, 0).is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(submit(&mut sampler, 0, None, 0), [(0, None)]);
+        tokio::time::advance(Duration::from_millis(499)).await;
+        assert!(submit(&mut sampler, 0, None, 0).is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(submit(&mut sampler, 0, None, 0), [(0, None)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn synchronized_ranks_publish_the_same_iteration_at_50_and_100_ms() {
         let mut sampler = Sampler::new(
-            policy_from_env(Some("on_change"), Some("50"), Some("100"))?,
+            policy_from_env(Some("on_change"), Some("50"), Some("100")),
             4,
             2,
         );
@@ -656,15 +837,14 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(
             submit(&mut sampler, 4, Some(6), 8),
-            [(5, Some(6)), (4, Some(6))]
+            [(4, Some(6)), (5, Some(6))]
         );
-        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unnumbered_streams_keep_independent_clocks_at_50_and_100_ms() -> Result<()> {
+    async fn unnumbered_streams_keep_independent_clocks_at_50_and_100_ms() {
         let mut sampler = Sampler::new(
-            policy_from_env(Some("on_change"), Some("50"), Some("100"))?,
+            policy_from_env(Some("on_change"), Some("50"), Some("100")),
             0,
             2,
         );
@@ -674,13 +854,12 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(submit(&mut sampler, 0, None, 32), [(0, None)]);
         assert!(submit(&mut sampler, 1, None, 32).is_empty());
-        Ok(())
     }
 
     #[test]
-    fn a_restarted_rank_does_not_join_a_late_frame_from_the_previous_run() -> Result<()> {
+    fn a_restarted_rank_does_not_join_a_late_frame_from_the_previous_run() {
         let mut sampler = Sampler::new(
-            policy_from_env(Some("on_change"), Some("0"), Some("0"))?,
+            policy_from_env(Some("on_change"), Some("0"), Some("100")),
             0,
             2,
         );
@@ -690,10 +869,10 @@ mod tests {
             assert!(submit(&mut sampler, 0, Some(id), 8).is_empty());
         }
         assert_eq!(
-            sampler.groups.as_ref().unwrap().pending.len(),
+            sampler.groups.as_ref().unwrap().ranks[0].unsent.len(),
             PENDING_ITERATIONS
         );
-        assert!(submit(&mut sampler, 0, Some(1), 8).is_empty());
+        assert!(submit(&mut sampler, 0, Some(1), 32).is_empty());
         assert!(submit(&mut sampler, 0, Some(2), 8).is_empty());
         assert!(submit(&mut sampler, 1, Some(2), 8).is_empty());
         assert_eq!(
@@ -704,34 +883,125 @@ mod tests {
             submit(&mut sampler, 1, Some(2), 8),
             [(0, Some(2)), (1, Some(2))]
         );
-        Ok(())
     }
 
-    #[tokio::test]
-    async fn full_mode_and_unrecognized_wire_payloads_pass_through() {
+    #[tokio::test(start_paused = true)]
+    async fn max_prefers_a_retained_common_iteration_then_the_latest_unsent_per_rank() {
+        let mut sampler = Sampler::new(policy_from_env(None, Some("50"), Some("100")), 0, 2);
+        assert!(submit(&mut sampler, 0, Some(1), 8).is_empty());
+        assert_eq!(submit(&mut sampler, 1, Some(1), 8).len(), 2);
+        assert!(submit(&mut sampler, 0, Some(2), 8).is_empty());
+        assert!(submit(&mut sampler, 1, Some(2), 8).is_empty());
+        assert!(submit(&mut sampler, 1, Some(3), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            submit(&mut sampler, 0, Some(4), 8),
+            [(0, Some(2)), (1, Some(2))]
+        );
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert!(submit(&mut sampler, 0, Some(5), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            submit(&mut sampler, 0, Some(6), 8),
+            [(0, Some(6)), (1, Some(3))]
+        );
+        // The quiet rank has nothing new, even after another refresh interval.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(submit(&mut sampler, 0, Some(7), 8), [(0, Some(7))]);
+        assert!(submit(&mut sampler, 0, Some(8), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert_eq!(
+            submit(&mut sampler, 1, Some(8), 32),
+            [(0, Some(8)), (1, Some(8))]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rank_that_misses_a_restart_refreshes_and_rejoins() {
+        let mut sampler = Sampler::new(policy_from_env(None, Some("50"), Some("100")), 0, 2);
+        assert!(submit(&mut sampler, 0, Some(1), 8).is_empty());
+        assert_eq!(submit(&mut sampler, 1, Some(1), 8).len(), 2);
+        assert!(submit(&mut sampler, 0, Some(20), 8).is_empty());
+        assert!(submit(&mut sampler, 0, Some(0), 8).is_empty());
+        assert!(submit(&mut sampler, 1, Some(5), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            submit(&mut sampler, 0, Some(6), 8),
+            [(0, Some(6)), (1, Some(5))]
+        );
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(submit(&mut sampler, 1, Some(7), 32).is_empty());
+        assert_eq!(
+            submit(&mut sampler, 0, Some(7), 8),
+            [(0, Some(7)), (1, Some(7))]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_incomplete_group_uses_independent_refresh_deadlines() {
+        let mut sampler = Sampler::new(policy_from_env(None, Some("50"), Some("100")), 0, 2);
+        assert!(submit(&mut sampler, 0, Some(1), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(submit(&mut sampler, 1, Some(11), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(51)).await;
+        assert_eq!(submit(&mut sampler, 0, Some(2), 8), [(0, Some(2))]);
+        tokio::time::advance(Duration::from_millis(48)).await;
+        assert!(submit(&mut sampler, 0, Some(3), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(submit(&mut sampler, 0, Some(4), 8), [(1, Some(11))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_refresh_retries_only_the_unsent_peer_sample() {
+        let mut sampler = Sampler::new(policy_from_env(None, Some("50"), Some("100")), 0, 2);
+        assert!(submit(&mut sampler, 0, Some(1), 8).is_empty());
+        assert!(submit(&mut sampler, 1, Some(2), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let mut input = decode_pass();
+        input.iteration_id = Some(3);
+        let mut ready = Vec::new();
+        assert!(
+            sampler
+                .select(Some(Frame::from_direct(&input)), (), &mut ready)
+                .is_none()
+        );
+        assert_eq!(ready.len(), 2);
+        for (member, ()) in ready {
+            let member = member.unwrap();
+            let result = if member.dp_rank == 1 {
+                Err(anyhow::anyhow!("send failed"))
+            } else {
+                Ok(())
+            };
+            sampler.record_send(Some(member), result);
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(submit(&mut sampler, 0, Some(4), 8).is_empty());
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert_eq!(
+            submit(&mut sampler, 0, Some(5), 8),
+            [(0, Some(5)), (1, Some(2))]
+        );
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(submit(&mut sampler, 0, Some(6), 8), [(0, Some(6))]);
+    }
+
+    #[test]
+    fn full_mode_and_unrecognized_wire_payloads_pass_through() {
         let pass = Frame::from_direct(&decode_pass());
-        let mut sent = 0;
-        for (mut policy, frame) in [
+        for (policy, frame) in [
+            (policy_from_env(Some("full"), None, None), Some(pass)),
             (
-                policy_from_env(Some("full"), None, None).unwrap(),
-                Some(pass),
-            ),
-            (
-                policy_from_env(Some("on_change"), Some("50"), None).unwrap(),
+                policy_from_env(Some("on_change"), Some("50"), None),
                 Frame::from_relay(b"opaque"),
             ),
         ] {
+            let mut sampler = Sampler::new(policy, 0, 1);
+            let mut ready = Vec::new();
             for _ in 0..3 {
-                assert!(policy.should_publish(frame.as_ref()));
-                policy
-                    .publish(frame, async {
-                        sent += 1;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
+                let (frame, ()) = sampler.select(frame, (), &mut ready).unwrap();
+                sampler.record_send(frame, Ok(()));
             }
         }
-        assert_eq!(sent, 6);
     }
 }
