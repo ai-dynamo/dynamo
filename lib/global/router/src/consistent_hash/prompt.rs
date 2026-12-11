@@ -90,12 +90,23 @@ pub fn extract_prompt_fields(body: &[u8]) -> PromptFields<'_> {
     loop {
         scanner.skip_ws();
         match scanner.peek() {
-            Some(b'}') | None => break,
+            Some(b'}') => break,
             Some(b'"') => {}
-            Some(_) => return PromptFields::default(),
+            _ => return PromptFields::default(),
         }
         let Some(raw_key) = scanner.scan_string_inner() else {
             return PromptFields::default();
+        };
+        let decoded_key = if raw_key.contains(&b'\\') {
+            match decode_json_string_inner(raw_key) {
+                Some(key) => key,
+                None => return PromptFields::default(),
+            }
+        } else {
+            match std::str::from_utf8(raw_key) {
+                Ok(key) => Cow::Borrowed(key),
+                Err(_) => return PromptFields::default(),
+            }
         };
         scanner.skip_ws();
         if scanner.peek() != Some(b':') {
@@ -109,34 +120,34 @@ pub fn extract_prompt_fields(body: &[u8]) -> PromptFields<'_> {
         };
         let val = &body[val_start..val_end];
 
-        match raw_key {
-            b"system" => {
+        match decoded_key.as_ref() {
+            "system" => {
                 if val != b"null" {
                     fields.prefix.slices[SLOT_SYSTEM] = Some(val);
                 }
                 found_mask |= 1 << 0;
             }
-            b"instructions" => {
+            "instructions" => {
                 if val != b"null" {
                     fields.prefix.slices[SLOT_INSTRUCTIONS] = Some(val);
                 }
                 found_mask |= 1 << 1;
             }
-            b"messages" => {
+            "messages" => {
                 fields.prefix.slices[SLOT_MESSAGES] = strip_array_brackets(val);
                 found_mask |= 1 << 2;
             }
-            b"input" => {
+            "input" => {
                 fields.prefix.slices[SLOT_INPUT] = strip_array_brackets(val);
                 found_mask |= 1 << 3;
             }
-            b"prompt" => {
+            "prompt" => {
                 if val != b"null" {
                     fields.prefix.slices[SLOT_PROMPT] = Some(val);
                 }
                 found_mask |= 1 << 4;
             }
-            b"prompt_cache_key" => {
+            "prompt_cache_key" => {
                 if let Some(key) = decode_json_string(val)
                     && !key.trim().is_empty()
                 {
@@ -154,8 +165,8 @@ pub fn extract_prompt_fields(body: &[u8]) -> PromptFields<'_> {
         scanner.skip_ws();
         match scanner.peek() {
             Some(b',') => scanner.pos += 1,
-            Some(b'}') | None => break,
-            Some(_) => return PromptFields::default(),
+            Some(b'}') => break,
+            _ => return PromptFields::default(),
         }
     }
 
@@ -228,11 +239,15 @@ fn decode_json_string(val: &[u8]) -> Option<Cow<'_, str>> {
     if val.len() < 2 || val[0] != b'"' || val[val.len() - 1] != b'"' {
         return None;
     }
-    let inner = &val[1..val.len() - 1];
+    decode_json_string_inner(&val[1..val.len() - 1])
+}
+
+fn decode_json_string_inner(inner: &[u8]) -> Option<Cow<'_, str>> {
     if !inner.contains(&b'\\') {
         return std::str::from_utf8(inner).ok().map(Cow::Borrowed);
     }
-    // Escaped string: unescape the small key string cleanly via standard rules.
+    // Escaped string: unescape cleanly via RFC 8259 rules including UTF-16
+    // surrogate pairs.
     let mut out = String::with_capacity(inner.len());
     let mut i = 0;
     while i < inner.len() {
@@ -260,10 +275,23 @@ fn decode_json_string(val: &[u8]) -> Option<Cow<'_, str>> {
                 let hex = std::str::from_utf8(inner.get(i..i + 4)?).ok()?;
                 let code = u16::from_str_radix(hex, 16).ok()?;
                 i += 4;
-                if let Some(ch) = char::from_u32(u32::from(code)) {
+                if (0xD800..=0xDBFF).contains(&code) {
+                    // High surrogate must be followed by `\uXXXX` low surrogate.
+                    if inner.get(i..i + 2) != Some(b"\\u") {
+                        return None;
+                    }
+                    i += 2;
+                    let low_hex = std::str::from_utf8(inner.get(i..i + 4)?).ok()?;
+                    let low = u16::from_str_radix(low_hex, 16).ok()?;
+                    i += 4;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    let cp = 0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                    out.push(char::from_u32(cp)?);
+                } else if let Some(ch) = char::from_u32(u32::from(code)) {
                     out.push(ch);
                 } else {
-                    // Surrogate pair or lone surrogate: fall back to raw slice.
                     return None;
                 }
             }
@@ -594,6 +622,12 @@ mod tests {
         let escaped = r#"{"model":"qwen","prompt_cache_key":"a\/b\"c"}"#;
         let fields = extract_prompt_fields(escaped.as_bytes());
         assert_eq!(fields.prompt_cache_key.as_deref(), Some("a/b\"c"));
+
+        // UTF-16 surrogate pair (🚀 = U+1F680 = \uD83D\uDE80) and escaped key name.
+        let surrogate_and_escaped_key = r#"{"model":"qwen","prompt_\u0063ache_key":"rk-\uD83D\uDE80","messa\u0067es":[{"role":"user","content":"hi"}]}"#;
+        let fields = extract_prompt_fields(surrogate_and_escaped_key.as_bytes());
+        assert_eq!(fields.prompt_cache_key.as_deref(), Some("rk-🚀"));
+        assert!(!fields.prefix.is_empty());
     }
 
     #[test]
@@ -602,7 +636,13 @@ mod tests {
         let reordered = r#"{"system":"sys prompt","model":"claude","messages":[{"role":"user","content":"hi"}]}"#;
         assert_eq!(collect_chunks(body, 16), collect_chunks(reordered, 16));
 
-        for bad in ["not json", "[]", r#"{"model":123"#, r#"{"messages":[]}"#] {
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"model":123"#,
+            r#"{"prompt":"truncated""#,
+            r#"{"messages":[]}"#,
+        ] {
             let fields = extract_prompt_fields(bad.as_bytes());
             assert!(fields.prefix.is_empty(), "{bad}");
             assert!(fields.prompt_cache_key.is_none(), "{bad}");

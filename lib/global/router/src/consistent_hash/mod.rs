@@ -12,6 +12,6 @@ mod adaptive;
 mod prompt;
 mod selector;
 
-pub use adaptive::{AdaptivePrefixConfig, AdaptivePrefixHasher, AdaptivePrefixStats};
+pub use adaptive::{AdaptivePrefixConfig, AdaptivePrefixStats};
 pub use prompt::{PromptFields, PromptPrefix, extract_prompt_fields};
 pub use selector::{ConsistentHashConfig, ConsistentHashSelector};

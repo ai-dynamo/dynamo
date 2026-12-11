@@ -30,11 +30,13 @@ pub struct ConsistentHashConfig {
     pub bounded_load_threshold: f64,
     /// Proportional prefill-queue spillover multiplier applied to the request's
     /// estimated prompt tokens. When Relay reports `active_prefill_tokens`, a
-    /// request stays on its primary under-threshold HRW pool unless another
-    /// under-threshold backup pool has at least
+    /// request stays on its primary under-threshold HRW pool unless a later
+    /// under-threshold pool in HRW order has at least
     /// `max(estimated_prompt_tokens, min_spill_prefill_tokens) * prefill_spill_ratio`
-    /// fewer active prefill tokens, in which case it spills to the backup with
-    /// the smallest prefill queue. Set to `0.0` to disable prefill spillover.
+    /// fewer active prefill tokens, in which case it spills to the first such
+    /// backup in HRW order. Walking in HRW order avoids herding all spilling
+    /// keys onto a single backup pool during a Relay window. Set to `0.0` to
+    /// disable prefill spillover.
     pub prefill_spill_ratio: f64,
     /// Floor on the request token estimate used to compute the proportional
     /// prefill spillover margin, preventing short prompts from oscillating on
@@ -72,7 +74,7 @@ impl Default for ConsistentHashConfig {
 /// Key precedence:
 /// 1. Explicit session header (`RoutingRequest::session`), tenant-scoped.
 /// 2. Explicit `prompt_cache_key` (`RoutingRequest::prompt_cache_key`), tenant-scoped.
-/// 3. Adaptive prefix hash over `RoutingRequest::prefix` (zero-tokenizer).
+/// 3. Adaptive prefix hash over `RoutingRequest::prefix`, tenant-scoped (zero-tokenizer).
 /// 4. Least-loaded fallback when no key or prompt bytes are present.
 #[derive(Debug)]
 pub struct ConsistentHashSelector {
@@ -160,9 +162,14 @@ impl ConsistentHashSelector {
         if let Some(prefix) = &request.prefix
             && !prefix.is_empty()
         {
-            return self
-                .adaptive
-                .resolve_at(request.model, prefix, num_pools, !request.retry, now);
+            return self.adaptive.resolve_at(
+                request.model,
+                request.tenant,
+                prefix,
+                num_pools,
+                !request.retry,
+                now,
+            );
         }
         None
     }
@@ -196,33 +203,21 @@ impl ConsistentHashSelector {
             let local_has_relay = local_ranked.iter().any(|c| c.load.is_some());
 
             if local_has_relay {
-                if let Some(chosen) = self.pick_under_threshold(&local_ranked, req_tokens) {
+                if let Some(chosen) = self.pick_from_region_group(&local_ranked, req_tokens) {
                     return Some(chosen);
                 }
-                // All local pools are overloaded or have unknown load: spill to
-                // the nearest remote region that has a pool under threshold.
-                if let Some(remote_pool) =
-                    self.pick_remote_hrw_under_threshold(key_hash, req_tokens, remote)
-                {
+                // All local pools are known and overloaded: spill to the
+                // nearest remote region that has a usable pool.
+                if let Some(remote_pool) = self.pick_remote_hrw_from_groups(
+                    key_hash,
+                    req_tokens,
+                    &self.remote_groups_by_rtt(remote),
+                ) {
                     return Some(remote_pool);
                 }
                 // Fleet-wide saturation: keep traffic local on the least-loaded
                 // local pool (breaking ties by prefill tokens, then HRW rank).
-                return local_ranked
-                    .iter()
-                    .enumerate()
-                    .min_by(|(idx_a, a), (idx_b, b)| {
-                        let la = a.load.unwrap_or(f64::INFINITY);
-                        let lb = b.load.unwrap_or(f64::INFINITY);
-                        la.total_cmp(&lb)
-                            .then_with(|| {
-                                a.active_prefill_tokens
-                                    .unwrap_or(u64::MAX)
-                                    .cmp(&b.active_prefill_tokens.unwrap_or(u64::MAX))
-                            })
-                            .then_with(|| idx_a.cmp(idx_b))
-                    })
-                    .map(|(_, c)| c.pool);
+                return least_loaded_ranked(&local_ranked);
             }
 
             // No Relay signals for local pools: use local in-flight bounded load.
@@ -233,39 +228,48 @@ impl ConsistentHashSelector {
         if remote.is_empty() {
             return None;
         }
-        if let Some(pool) = self.pick_remote_hrw_under_threshold(key_hash, req_tokens, remote) {
+        let groups = self.remote_groups_by_rtt(remote);
+        if let Some(pool) = self.pick_remote_hrw_from_groups(key_hash, req_tokens, &groups) {
             return Some(pool);
         }
         // Fallback within the nearest remote region group.
-        let groups = self.remote_groups_by_rtt(remote);
         let nearest = groups.first()?;
         let ranked = self.rank_hrw(key_hash, nearest);
         if ranked.iter().any(|c| c.load.is_some()) {
-            ranked
-                .iter()
-                .enumerate()
-                .min_by(|(idx_a, a), (idx_b, b)| {
-                    let la = a.load.unwrap_or(f64::INFINITY);
-                    let lb = b.load.unwrap_or(f64::INFINITY);
-                    la.total_cmp(&lb)
-                        .then_with(|| {
-                            a.active_prefill_tokens
-                                .unwrap_or(u64::MAX)
-                                .cmp(&b.active_prefill_tokens.unwrap_or(u64::MAX))
-                        })
-                        .then_with(|| idx_a.cmp(idx_b))
-                })
-                .map(|(_, c)| c.pool)
+            least_loaded_ranked(&ranked)
         } else {
             Some(self.pick_local_in_flight_bounded(&ranked))
         }
     }
 
+    /// Picks a pool within a single region group when at least one pool reports
+    /// Relay occupancy:
+    /// 1. Known-load pools below `bounded_load_threshold` (with HRW-order
+    ///    proportional prefill spillover).
+    /// 2. Reachable unknown-load pools (`load.is_none()`), ranked in HRW order
+    ///    with local in-flight bounded-load fallback, so new pools or pools
+    ///    whose Relay report expired still receive traffic once known pools
+    ///    saturate instead of being starved.
+    fn pick_from_region_group<'a>(
+        &self,
+        ranked: &[RankedPool<'a>],
+        req_tokens: u64,
+    ) -> Option<&'a Pool> {
+        if let Some(chosen) = self.pick_under_threshold(ranked, req_tokens) {
+            return Some(chosen);
+        }
+        let unknown: Vec<&RankedPool<'a>> = ranked.iter().filter(|c| c.load.is_none()).collect();
+        if !unknown.is_empty() {
+            return Some(self.pick_local_in_flight_bounded_refs(&unknown));
+        }
+        None
+    }
+
     /// Selects the primary under-threshold HRW pool unless its active prefill
-    /// queue exceeds an under-threshold backup's queue by more than
+    /// queue exceeds a later under-threshold HRW backup's queue by more than
     /// `max(req_tokens, min_spill_prefill_tokens) * prefill_spill_ratio`.
-    /// Scans all remaining under-threshold backups so hot prefixes spill to
-    /// the least prefill-congested pool rather than hammering only rank 2.
+    /// Walks `ranked[home_idx + 1..]` in HRW order so distinct hot keys spill
+    /// to distinct backups rather than herding onto one pool per Relay window.
     fn pick_under_threshold<'a>(
         &self,
         ranked: &[RankedPool<'a>],
@@ -281,40 +285,29 @@ impl ConsistentHashSelector {
         {
             let eff_tokens = req_tokens.max(self.config.min_spill_prefill_tokens);
             let margin = ((eff_tokens as f64) * self.config.prefill_spill_ratio).ceil() as u64;
-            let best_alt = ranked[home_idx + 1..]
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, c)| {
-                    let under = c
-                        .load
-                        .is_some_and(|load| load < self.config.bounded_load_threshold);
-                    let prefill = c.active_prefill_tokens?;
-                    under.then_some((prefill, offset, c.pool))
-                })
-                .min_by_key(|&(prefill, offset, _)| (prefill, offset));
-
-            if let Some((alt_prefill, _, alt_pool)) = best_alt
-                && home_prefill > alt_prefill.saturating_add(margin)
-            {
-                return Some(alt_pool);
+            if let Some(alt) = ranked[home_idx + 1..].iter().find(|c| {
+                c.load
+                    .is_some_and(|load| load < self.config.bounded_load_threshold)
+                    && c.active_prefill_tokens.is_some_and(|alt_prefill| {
+                        home_prefill > alt_prefill.saturating_add(margin)
+                    })
+            }) {
+                return Some(alt.pool);
             }
         }
 
         Some(home.pool)
     }
 
-    fn pick_remote_hrw_under_threshold<'a>(
+    fn pick_remote_hrw_from_groups<'a>(
         &self,
         key_hash: u64,
         req_tokens: u64,
-        remote: &[&'a Pool],
+        groups: &[Vec<&'a Pool>],
     ) -> Option<&'a Pool> {
-        if remote.is_empty() {
-            return None;
-        }
-        for group in self.remote_groups_by_rtt(remote) {
-            let ranked = self.rank_hrw(key_hash, &group);
-            if let Some(chosen) = self.pick_under_threshold(&ranked, req_tokens) {
+        for group in groups {
+            let ranked = self.rank_hrw(key_hash, group);
+            if let Some(chosen) = self.pick_from_region_group(&ranked, req_tokens) {
                 return Some(chosen);
             }
         }
@@ -365,6 +358,11 @@ impl ConsistentHashSelector {
     }
 
     fn pick_local_in_flight_bounded<'a>(&self, ranked: &[RankedPool<'a>]) -> &'a Pool {
+        let refs: Vec<&RankedPool<'a>> = ranked.iter().collect();
+        self.pick_local_in_flight_bounded_refs(&refs)
+    }
+
+    fn pick_local_in_flight_bounded_refs<'a>(&self, ranked: &[&RankedPool<'a>]) -> &'a Pool {
         let total: u64 = ranked.iter().map(|c| c.in_flight).sum();
         let cap = (((total + 1) as f64 * self.config.in_flight_load_factor) / ranked.len() as f64)
             .ceil() as u64;
@@ -433,6 +431,23 @@ struct RankedPool<'a> {
     load: Option<f64>,
     active_prefill_tokens: Option<u64>,
     in_flight: u64,
+}
+
+fn least_loaded_ranked<'a>(ranked: &[RankedPool<'a>]) -> Option<&'a Pool> {
+    ranked
+        .iter()
+        .enumerate()
+        .min_by(|(idx_a, a), (idx_b, b)| {
+            let la = a.load.unwrap_or(f64::INFINITY);
+            let lb = b.load.unwrap_or(f64::INFINITY);
+            la.total_cmp(&lb)
+                .then_with(|| {
+                    (a.active_prefill_tokens.is_none(), a.active_prefill_tokens)
+                        .cmp(&(b.active_prefill_tokens.is_none(), b.active_prefill_tokens))
+                })
+                .then_with(|| idx_a.cmp(idx_b))
+        })
+        .map(|(_, c)| c.pool)
 }
 
 #[inline]
@@ -736,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn prefill_spillover_keeps_home_within_margin_and_spills_to_least_queued_backup() {
+    fn prefill_spillover_walks_hrw_order_without_herding_and_respects_margin() {
         let in_flight = Arc::new(InFlightTracker::new());
         let signals = Arc::new(PoolSignals::new(in_flight.clone()));
         let pools: Vec<Pool> = ["a", "b", "c", "d"]
@@ -771,12 +786,21 @@ mod tests {
             rank1.id
         );
 
-        // Above margin (home = 25,000 > best_alt 2,000 + 10,000), while rank2 is also
-        // busy (20,000) and rank3 is lightest (2,000): spills across all backups to rank3.
+        // Above margin on rank2 (home = 25,000 > rank2 8,000 + 10,000), even though
+        // rank3 has an even smaller queue (2,000): picks HRW rank2 first so distinct
+        // hot keys do not all herd onto rank3 during a single Relay window.
         set_load_with_prefill(&signals, rank1, 0.25, Some(25_000));
-        set_load_with_prefill(&signals, rank2, 0.25, Some(20_000));
+        set_load_with_prefill(&signals, rank2, 0.25, Some(8_000));
         set_load_with_prefill(&signals, rank3, 0.25, Some(2_000));
-        set_load_with_prefill(&signals, rank4, 0.25, Some(8_000));
+        set_load_with_prefill(&signals, rank4, 0.25, Some(5_000));
+        assert_eq!(
+            selector.select_at(&req, &refs, now).unwrap().pool.id,
+            rank2.id
+        );
+
+        // When rank2 is also prefill-congested (20,000 -> within margin), walks in HRW
+        // order to rank3 (2,000).
+        set_load_with_prefill(&signals, rank2, 0.25, Some(20_000));
         assert_eq!(
             selector.select_at(&req, &refs, now).unwrap().pool.id,
             rank3.id
@@ -789,6 +813,31 @@ mod tests {
             rank4.id
         );
 
+        // Distinct hot keys sharing congested rank1 spill to their own HRW rank2
+        // backups instead of herding onto one pool.
+        set_load_with_prefill(&signals, rank1, 0.25, Some(50_000));
+        set_load_with_prefill(&signals, rank2, 0.25, Some(4_000));
+        set_load_with_prefill(&signals, rank3, 0.25, Some(2_000));
+        set_load_with_prefill(&signals, rank4, 0.25, Some(6_000));
+        let mut spill_targets = std::collections::HashSet::new();
+        for i in 0..64 {
+            let key = format!("burst-key-{i}");
+            let h = hash_explicit_key("qwen", crate::affinity::ANONYMOUS_TENANT, &key);
+            let r = selector.rank_hrw(h, &refs);
+            if r[0].pool.id == rank1.id {
+                let burst_req = RoutingRequest::new("qwen")
+                    .with_prompt_cache_key(Some(&key))
+                    .with_estimated_prompt_tokens(Some(4_000));
+                let chosen = selector.select_at(&burst_req, &refs, now).unwrap().pool;
+                assert_eq!(chosen.id, r[1].pool.id);
+                spill_targets.insert(chosen.id.clone());
+            }
+        }
+        assert!(
+            spill_targets.len() >= 2,
+            "expected distinct hot keys to spill across multiple HRW rank-2 backups, got {spill_targets:?}"
+        );
+
         // When Relay does not report active_prefill_tokens, stays on under-threshold rank1.
         for p in &pools {
             set_load(&signals, p, 0.25);
@@ -797,5 +846,252 @@ mod tests {
             selector.select_at(&req, &refs, now).unwrap().pool.id,
             rank1.id
         );
+    }
+
+    #[test]
+    fn unknown_load_local_pool_takes_traffic_after_known_under_bound_and_before_remote() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        signals.set_region_round_trips(HashMap::from([(
+            "oregon".to_owned(),
+            Duration::from_millis(45),
+        )]));
+        let ohio_a = regional_pool("ohio", "ohio-a", "qwen", &["http://ohio-a:8000"]);
+        let ohio_b = regional_pool("ohio", "ohio-b", "qwen", &["http://ohio-b:8000"]);
+        let oregon = regional_pool("oregon", "oregon-a", "qwen", &["http://oregon-a:8000"]);
+        let pools = [&ohio_a, &ohio_b, &oregon];
+        let selector = selector_with_region(signals.clone(), in_flight, Some("ohio"));
+        let now = Instant::now();
+        let req = RoutingRequest::new("qwen").with_prompt_cache_key(Some("doc-unknown-load"));
+
+        // Known under-threshold local pool beats unknown-load local pool.
+        set_load(&signals, &ohio_a, 0.30);
+        set_load(&signals, &oregon, 0.10);
+        assert_eq!(
+            selector.select_at(&req, &pools, now).unwrap().pool.id,
+            ohio_a.id
+        );
+
+        // Once ohio_a exceeds threshold, reachable unknown-load ohio_b takes traffic
+        // instead of starving or spilling across WAN to oregon.
+        set_load(&signals, &ohio_a, 0.90);
+        assert_eq!(
+            selector.select_at(&req, &pools, now).unwrap().pool.id,
+            ohio_b.id
+        );
+    }
+
+    #[test]
+    fn prefix_routing_is_tenant_scoped_and_shared_when_anonymous() {
+        let in_flight = Arc::new(InFlightTracker::new());
+        let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+        let pools: Vec<Pool> = (0..16)
+            .map(|i| pool(&format!("p{i}"), "qwen", &[&format!("http://p{i}:8000")]))
+            .collect();
+        let refs: Vec<&Pool> = pools.iter().collect();
+        let selector = selector_with_region(signals, in_flight, None);
+        let now = Instant::now();
+
+        let prompt = "A".repeat(256);
+        let prefix = PromptPrefix::from_raw_bytes(prompt.as_bytes());
+
+        // Anonymous requests share the same pool.
+        let anon1 = RoutingRequest::new("qwen").with_prefix(Some(prefix));
+        let anon2 = RoutingRequest::new("qwen").with_prefix(Some(prefix));
+        assert_eq!(
+            selector.select_at(&anon1, &refs, now).unwrap().pool.id,
+            selector.select_at(&anon2, &refs, now).unwrap().pool.id
+        );
+
+        // Distinct authenticated tenants map the same prompt across different pools.
+        let mut distinct_pools = std::collections::HashSet::new();
+        for t in 0..16 {
+            let tenant = format!("tenant-{t}");
+            let req = RoutingRequest::new("qwen")
+                .with_tenant(&tenant)
+                .with_prefix(Some(prefix));
+            distinct_pools.insert(
+                selector
+                    .select_at(&req, &refs, now)
+                    .unwrap()
+                    .pool
+                    .id
+                    .clone(),
+            );
+        }
+        assert!(
+            distinct_pools.len() >= 4,
+            "expected distinct tenants with identical prompt to spread across pools, got {distinct_pools:?}"
+        );
+    }
+
+    /// Repeatable release microbenchmark covering payload scaling (2 KB - 1 MB),
+    /// multi-thread scaling (1 - 16 threads, same model), and the adversarial
+    /// >64 high-cardinality eviction path.
+    ///
+    /// Run with:
+    /// `cargo test --release -p dynamo-global-router --lib consistent_hash_perf_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn consistent_hash_perf_profile() {
+        use std::thread;
+
+        use crate::consistent_hash::extract_prompt_fields;
+
+        let make_pools = || -> Vec<Pool> {
+            (0..8)
+                .map(|i| pool(&format!("p{i}"), "qwen", &[&format!("http://p{i}:8000")]))
+                .collect()
+        };
+
+        let make_body = |size: usize, id: usize| -> Vec<u8> {
+            let prefix =
+                format!(r#"{{"model":"qwen","messages":[{{"role":"user","content":"id-{id:06}-"#);
+            let suffix = r#""}]}"#;
+            let fill = size.saturating_sub(prefix.len() + suffix.len());
+            let mut body = Vec::with_capacity(prefix.len() + fill + suffix.len());
+            body.extend_from_slice(prefix.as_bytes());
+            body.resize(prefix.len() + fill, b'x');
+            body.extend_from_slice(suffix.as_bytes());
+            body
+        };
+
+        // 1. Single-thread payload scaling (2 KB .. 1 MB)
+        println!("\n=== 1. Single-thread payload scaling (extract_prompt_fields + select) ===");
+        let pools = make_pools();
+        let refs: Vec<&Pool> = pools.iter().collect();
+        for &size in &[2 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024] {
+            let in_flight = Arc::new(InFlightTracker::new());
+            let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+            let selector = selector_with_region(signals, in_flight, None);
+            let bodies: Vec<Vec<u8>> = (0..16).map(|i| make_body(size, i)).collect();
+            let iters = if size >= 256 * 1024 { 2_000 } else { 10_000 };
+            let t0 = Instant::now();
+            for i in 0..iters {
+                let body = &bodies[i % bodies.len()];
+                let fields = extract_prompt_fields(body);
+                let req = RoutingRequest::new("qwen")
+                    .with_prefix((!fields.prefix.is_empty()).then_some(fields.prefix));
+                let _ = std::hint::black_box(selector.select_at(&req, &refs, t0));
+            }
+            let elapsed = t0.elapsed();
+            let us_per_req = elapsed.as_secs_f64() * 1e6 / iters as f64;
+            let rps = iters as f64 / elapsed.as_secs_f64();
+            println!(
+                "  size={:>7} B | {:>7.2} us/req | {:>10.0} req/s",
+                size, us_per_req, rps
+            );
+        }
+
+        // 2. Multi-thread contention (64 KB payload, same model, 1..16 threads)
+        println!("\n=== 2. Multi-thread scaling (64 KB, 16 shared repos, same model) ===");
+        for &n_threads in &[1usize, 4, 8, 16] {
+            let in_flight = Arc::new(InFlightTracker::new());
+            let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+            let selector = Arc::new(selector_with_region(signals, in_flight, None));
+            let pools = Arc::new(make_pools());
+            let sys = "S".repeat(16 * 1024);
+            let bodies: Arc<Vec<Vec<u8>>> = Arc::new(
+                (0..16)
+                    .map(|i| {
+                        format!(
+                            r#"{{"model":"qwen","messages":[{{"role":"system","content":"{sys}"}},{{"role":"user","content":"repo-{i:02}-{}"}}]}}"#,
+                            "R".repeat(48 * 1024)
+                        )
+                        .into_bytes()
+                    })
+                    .collect(),
+            );
+            // Warm up adaptive split before steady-state measurement.
+            {
+                let refs: Vec<&Pool> = pools.iter().collect();
+                let now = Instant::now();
+                for i in 0..120 {
+                    let fields = extract_prompt_fields(&bodies[i % bodies.len()]);
+                    let req = RoutingRequest::new("qwen").with_prefix(Some(fields.prefix));
+                    let _ = selector.select_at(&req, &refs, now);
+                }
+            }
+            let per_thread = 5_000usize;
+            let wall = Instant::now();
+            let mut handles = Vec::with_capacity(n_threads);
+            for tid in 0..n_threads {
+                let sel = Arc::clone(&selector);
+                let pools = Arc::clone(&pools);
+                let bodies = Arc::clone(&bodies);
+                handles.push(thread::spawn(move || {
+                    let refs: Vec<&Pool> = pools.iter().collect();
+                    let mut lats = Vec::with_capacity(per_thread);
+                    for i in 0..per_thread {
+                        let start = Instant::now();
+                        let body = &bodies[(tid * 7 + i) % bodies.len()];
+                        let fields = extract_prompt_fields(body);
+                        let req = RoutingRequest::new("qwen").with_prefix(Some(fields.prefix));
+                        let _ = std::hint::black_box(sel.select_at(&req, &refs, start));
+                        lats.push(start.elapsed().as_nanos() as u64);
+                    }
+                    lats
+                }));
+            }
+            let mut all_lats = Vec::with_capacity(n_threads * per_thread);
+            for h in handles {
+                all_lats.extend(h.join().unwrap());
+            }
+            let elapsed = wall.elapsed();
+            all_lats.sort_unstable();
+            let p50 = all_lats[all_lats.len() / 2] as f64 / 1000.0;
+            let p99 = all_lats[(all_lats.len() * 99) / 100] as f64 / 1000.0;
+            let rps = (n_threads * per_thread) as f64 / elapsed.as_secs_f64();
+            println!(
+                "  threads={:>2} | {:>10.0} req/s | p50={:>6.2} us | p99={:>7.2} us",
+                n_threads, rps, p50, p99
+            );
+        }
+
+        // 3. Adversarial >64 high-cardinality eviction path (every request has a
+        //    unique leading 4 KB chunk, forcing `evict_lightest_terminal` every time).
+        println!("\n=== 3. High-cardinality (>64 unique leading chunks, 8 KB payload) ===");
+        for &n_threads in &[1usize, 4, 8, 16] {
+            let in_flight = Arc::new(InFlightTracker::new());
+            let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+            let selector = Arc::new(selector_with_region(signals, in_flight, None));
+            let pools = Arc::new(make_pools());
+            let per_thread = 5_000usize;
+            let bodies: Arc<Vec<Vec<u8>>> =
+                Arc::new((0..10_000).map(|i| make_body(8 * 1024, i)).collect());
+            let wall = Instant::now();
+            let mut handles = Vec::with_capacity(n_threads);
+            for tid in 0..n_threads {
+                let sel = Arc::clone(&selector);
+                let pools = Arc::clone(&pools);
+                let bodies = Arc::clone(&bodies);
+                handles.push(thread::spawn(move || {
+                    let refs: Vec<&Pool> = pools.iter().collect();
+                    let mut lats = Vec::with_capacity(per_thread);
+                    for i in 0..per_thread {
+                        let start = Instant::now();
+                        let body = &bodies[(tid * 997 + i) % bodies.len()];
+                        let fields = extract_prompt_fields(body);
+                        let req = RoutingRequest::new("qwen").with_prefix(Some(fields.prefix));
+                        let _ = std::hint::black_box(sel.select_at(&req, &refs, start));
+                        lats.push(start.elapsed().as_nanos() as u64);
+                    }
+                    lats
+                }));
+            }
+            let mut all_lats = Vec::with_capacity(n_threads * per_thread);
+            for h in handles {
+                all_lats.extend(h.join().unwrap());
+            }
+            let elapsed = wall.elapsed();
+            all_lats.sort_unstable();
+            let p50 = all_lats[all_lats.len() / 2] as f64 / 1000.0;
+            let p99 = all_lats[(all_lats.len() * 99) / 100] as f64 / 1000.0;
+            let rps = (n_threads * per_thread) as f64 / elapsed.as_secs_f64();
+            println!(
+                "  threads={:>2} | {:>10.0} req/s | p50={:>6.2} us | p99={:>7.2} us",
+                n_threads, rps, p50, p99
+            );
+        }
     }
 }

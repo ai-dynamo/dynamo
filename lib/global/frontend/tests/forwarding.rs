@@ -1625,7 +1625,11 @@ async fn consistent_hash_routes_prompt_cache_key_and_adapts_past_shared_system_p
 
 #[tokio::test]
 async fn consistent_hash_failover_routes_to_next_hrw_pool() {
-    use dynamo_global_router::{ConsistentHashConfig, ConsistentHashSelector, PoolSignals};
+    use dynamo_global_router::{
+        AdaptivePrefixConfig, ConsistentHashConfig, ConsistentHashSelector, PoolSignals,
+        RoutingRequest, extract_prompt_fields,
+    };
+    use std::sync::atomic::Ordering;
 
     let blue_server = pool_frontend(axum::Router::new().route(
         "/v1/chat/completions",
@@ -1643,34 +1647,126 @@ async fn consistent_hash_failover_routes_to_next_hrw_pool() {
     ))
     .await;
 
+    let blue = pool("blue", MODEL, &blue_server.url);
+    let green = pool("green", MODEL, &green_server.url);
+    let red = pool("red", MODEL, &red_server.url);
+
+    // Build an identical reference selector over the healthy pools (`green`,
+    // `red`) to verify exact HRW rank-2 selection on failover.
+    let ref_in_flight = Arc::new(InFlightTracker::new());
+    let adaptive_cfg = AdaptivePrefixConfig {
+        chunk_size: 64,
+        max_depth: 12,
+        min_samples: 16.0,
+        probe_samples: 32,
+        ..AdaptivePrefixConfig::default()
+    };
+    let ref_selector = ConsistentHashSelector::new(
+        Arc::new(PoolSignals::new(ref_in_flight.clone())),
+        ref_in_flight,
+        ConsistentHashConfig {
+            prefix: adaptive_cfg.clone(),
+            ..ConsistentHashConfig::default()
+        },
+    );
+
     let in_flight = Arc::new(InFlightTracker::new());
     let selector = Arc::new(ConsistentHashSelector::new(
         Arc::new(PoolSignals::new(in_flight.clone())),
         in_flight.clone(),
-        ConsistentHashConfig::default(),
+        ConsistentHashConfig {
+            prefix: adaptive_cfg,
+            ..ConsistentHashConfig::default()
+        },
     ));
+    let stats = selector.adaptive_stats();
     let global = global_frontend_with(
-        vec![
-            pool("blue", MODEL, &blue_server.url),
-            pool("green", MODEL, &green_server.url),
-            pool("red", MODEL, &red_server.url),
-        ],
+        vec![blue.clone(), green.clone(), red.clone()],
         selector,
         in_flight,
     )
     .await;
 
-    // Even when a key hashes to the failing pool `blue`, failover succeeds and
-    // deterministically picks the same HRW rank-2 pool across repeated calls.
-    for key in 0..16 {
+    // 1. Adaptive prefix path (no prompt_cache_key): find prompts whose HRW
+    // rank-1 pool is the failing `blue` pool, verify failover lands specifically
+    // on HRW rank-2 (matching `ref_selector` over [green, red]), and confirm
+    // retry does not double-count adaptive stats (even across 24 requests,
+    // staying below min_samples=16 + probe_samples=32 = 48 with 1 count/req).
+    let mut failed_over_from_blue = 0usize;
+    for key in 0..24 {
         let body = json!({
             "model": MODEL,
-            "prompt_cache_key": format!("failover-key-{key}"),
-            "messages": [{"role": "user", "content": "hello"}]
+            "messages": [{"role": "user", "content": format!("prefix-failover-{key:02}-{}", "P".repeat(96))}]
         });
-        let first = ok_json(post(&global.server.url, "v1/chat/completions", &body).await).await;
-        let second = ok_json(post(&global.server.url, "v1/chat/completions", &body).await).await;
-        assert_eq!(first["pool"], second["pool"]);
-        assert_ne!(first["pool"], "blue");
+        let raw = serde_json::to_vec(&body).unwrap();
+        let fields = extract_prompt_fields(&raw);
+        let req = RoutingRequest::new(MODEL).with_prefix(Some(fields.prefix));
+        let expected_rank1 = ref_selector
+            .select_at(
+                &req.with_retry(true),
+                &[&blue, &green, &red],
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .pool
+            .id
+            .clone();
+        let expected_rank2 = ref_selector
+            .select_at(
+                &req.with_retry(true),
+                &[&green, &red],
+                std::time::Instant::now(),
+            )
+            .unwrap()
+            .pool
+            .id
+            .clone();
+
+        let short_name = |id: &dynamo_global_common::PoolId| {
+            if *id == blue.id {
+                "blue"
+            } else if *id == green.id {
+                "green"
+            } else {
+                "red"
+            }
+        };
+
+        let resp = ok_json(post(&global.server.url, "v1/chat/completions", &body).await).await;
+        if expected_rank1 == blue.id {
+            failed_over_from_blue += 1;
+            assert_eq!(
+                resp["pool"].as_str().unwrap(),
+                short_name(&expected_rank2),
+                "failover from failing blue must land on exact HRW rank-2 pool"
+            );
+        } else {
+            assert_eq!(resp["pool"].as_str().unwrap(), short_name(&expected_rank1));
+        }
     }
+    assert!(
+        failed_over_from_blue > 0,
+        "expected at least one prefix key to hash to failing blue pool"
+    );
+    assert_eq!(
+        stats.splits_committed.load(Ordering::Relaxed),
+        0,
+        "24 distinct prompts must not double-count retries into premature probing"
+    );
+
+    // 2. Empty/whitespace x-dynamo-session-id must not block x-claude-code-session-id
+    // or prefix routing.
+    let mut empty_dynamo_pools = Vec::new();
+    for text in ["first turn", "completely different second turn"] {
+        let resp = client()
+            .post(global.server.url.join("v1/chat/completions").unwrap())
+            .header("x-dynamo-session-id", "   ")
+            .header("x-claude-code-session-id", "fallback-claude-session")
+            .json(&chat(MODEL, text, false))
+            .send()
+            .await
+            .unwrap();
+        empty_dynamo_pools.push(ok_json(resp).await["pool"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(empty_dynamo_pools[0], empty_dynamo_pools[1]);
 }

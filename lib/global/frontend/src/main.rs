@@ -324,6 +324,9 @@ async fn run() -> Result<()> {
             .context("the router core stopped before applying the first pool snapshot")?;
         app_with_selection_core(applied, selection_core, in_flight, http, metrics, failover)
     } else {
+        // Validate consistent-hash CLI bounds up front so invalid flags fail
+        // fast regardless of the selected policy.
+        let consistent_hash_config = args.consistent_hash.build(args.region.clone())?;
         // Only `affinity` has affinity metrics to export.
         let mut affinity_metrics = None;
         let selector: Arc<dyn PoolSelector> = match args.router_policy {
@@ -365,7 +368,6 @@ async fn run() -> Result<()> {
                 selector
             }
             RouterPolicy::ConsistentHash => {
-                let config = args.consistent_hash.build(args.region.clone())?;
                 if args.region.is_some() {
                     tokio::spawn(measure_round_trips(
                         pools.clone(),
@@ -377,7 +379,7 @@ async fn run() -> Result<()> {
                 Arc::new(ConsistentHashSelector::new(
                     signals,
                     in_flight.clone(),
-                    config,
+                    consistent_hash_config,
                 ))
             }
         };
@@ -640,5 +642,16 @@ mod tests {
         ])
         .unwrap();
         assert!(bad.consistent_hash.build(None).is_err());
+
+        let too_small_chunk = Args::try_parse_from([
+            "global-frontend",
+            pool,
+            "--router-policy",
+            "consistent-hash",
+            "--consistent-hash-chunk-bytes",
+            "1",
+        ])
+        .unwrap();
+        assert!(too_small_chunk.consistent_hash.build(None).is_err());
     }
 }

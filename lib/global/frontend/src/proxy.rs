@@ -271,58 +271,63 @@ async fn forward(
     // already present, keeping zero extra work on other policies and session-
     // keyed requests.
     let uses_prefix_key = matches!(&proxy.selector, Selector::Pool(s) if s.uses_prefix_key());
-    let agent_session = (uses_prefix_key && session.is_none())
+    let prefix_session = uses_prefix_key
         .then(|| session_affinity_from_headers(&headers))
         .flatten();
-    let session_str = session
-        .as_ref()
-        .and_then(|session| session.to_str().ok())
-        .or_else(|| agent_session.as_ref().map(|id| id.as_str()));
-    // O(1) refcount clone so `prompt_fields` can borrow slices without copying
-    // the body while the last attempt still moves `body` into reqwest.
-    let prefix_body = (uses_prefix_key && session_str.is_none()).then(|| body.clone());
-    let prompt_fields = prefix_body.as_deref().map(extract_prompt_fields);
-    let mut request = RoutingRequest::new(&model)
-        .with_session(session_str)
-        .with_tenant(&tenant);
-    if let Some(fields) = &prompt_fields {
-        request = request
-            .with_prompt_cache_key(fields.prompt_cache_key.as_deref())
-            .with_prefix((!fields.prefix.is_empty()).then_some(fields.prefix));
-    }
-    if uses_prefix_key {
-        let prompt_bytes = prompt_fields
-            .as_ref()
-            .map(|f| f.prefix.byte_len())
-            .filter(|&len| len > 0)
-            .unwrap_or(body.len());
-        request = request.with_estimated_prompt_tokens(Some(((prompt_bytes / 4) as u64).max(1)));
-    }
+    let session_str = if uses_prefix_key {
+        prefix_session.as_ref().map(|id| id.as_str())
+    } else {
+        session.as_ref().and_then(|session| session.to_str().ok())
+    };
     let mut failovers = 0;
     // The previous attempt's failure, passed through if no other pool is
     // chosen.
     let mut failed = None;
     let (pool, upstream, in_flight) = loop {
-        // A retry is selected without the session for pin-mutating selectors so
-        // that a failover does not move the session to the pool it falls back
-        // to, and as a retry so that it does not take round robin's turn or
-        // double-count adaptive prefix statistics.
-        let request = match failed {
-            None => request,
-            Some(_) if uses_prefix_key => request.with_retry(true),
-            Some(_) => request.with_session(None).with_retry(true),
-        };
-        let selecting = Instant::now();
-        let selected = match &proxy.selector {
-            Selector::Pool(selector) => selector
-                .select(&request, &candidates)
-                .await
-                .map(|target| (target, proxy.in_flight.start(&target.pool.id))),
-            Selector::SelectionCore(selection_core) => {
-                selection_core.select(&request, &candidates).await
+        // Scope prompt field borrowing to selection so no extra reference to
+        // `body` outlives `std::mem::take(&mut body)` on the last attempt.
+        let selected = {
+            let prompt_fields =
+                (uses_prefix_key && session_str.is_none()).then(|| extract_prompt_fields(&body));
+            let mut request = RoutingRequest::new(&model)
+                .with_session(session_str)
+                .with_tenant(&tenant);
+            if let Some(fields) = &prompt_fields {
+                request = request
+                    .with_prompt_cache_key(fields.prompt_cache_key.as_deref())
+                    .with_prefix((!fields.prefix.is_empty()).then_some(fields.prefix));
             }
+            if uses_prefix_key {
+                let prompt_bytes = prompt_fields
+                    .as_ref()
+                    .map(|f| f.prefix.byte_len())
+                    .filter(|&len| len > 0)
+                    .unwrap_or(body.len());
+                request =
+                    request.with_estimated_prompt_tokens(Some(((prompt_bytes / 4) as u64).max(1)));
+            }
+            // A retry is selected without the session for pin-mutating
+            // selectors so that a failover does not move the session to the
+            // pool it falls back to, and as a retry so that it does not take
+            // round robin's turn or double-count adaptive prefix statistics.
+            let request = match failed {
+                None => request,
+                Some(_) if uses_prefix_key => request.with_retry(true),
+                Some(_) => request.with_session(None).with_retry(true),
+            };
+            let selecting = Instant::now();
+            let selected = match &proxy.selector {
+                Selector::Pool(selector) => selector
+                    .select(&request, &candidates)
+                    .await
+                    .map(|target| (target, proxy.in_flight.start(&target.pool.id))),
+                Selector::SelectionCore(selection_core) => {
+                    selection_core.select(&request, &candidates).await
+                }
+            };
+            metrics.selected(selecting);
+            selected
         };
-        metrics.selected(selecting);
         let Some((target, in_flight)) = selected else {
             match failed {
                 None => {

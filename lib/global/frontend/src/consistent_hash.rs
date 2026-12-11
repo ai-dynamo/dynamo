@@ -91,8 +91,8 @@ impl ConsistentHashArgs {
         if !(self.in_flight_factor.is_finite() && self.in_flight_factor >= 1.0) {
             bail!("--consistent-hash-in-flight-factor must be at least 1");
         }
-        if self.chunk_bytes == 0 {
-            bail!("--consistent-hash-chunk-bytes must be at least 1");
+        if self.chunk_bytes < 64 {
+            bail!("--consistent-hash-chunk-bytes must be at least 64");
         }
         if !(self.min_reuse_rate.is_finite() && (0.0..=1.0).contains(&self.min_reuse_rate)) {
             bail!("--consistent-hash-min-reuse-rate must be between 0 and 1");
