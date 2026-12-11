@@ -15,7 +15,7 @@ Before you switch, check the [sidecar support matrix](../../developer-guide/know
 |---|---|
 | Dynamo operator and platform chart | 1.6.0 or later; 1.7.0 or later for multinode TP and DP |
 | Dynamo frontend and sidecar images | `dynamo-frontend` and `dynamo-sidecar`, 1.6.0 or later; 1.8.0 or later for SGLang v0.5.23 and later |
-| Kubernetes | 1.29 or later, for native sidecar containers |
+| Kubernetes | 1.29 or later, for native sidecar containers; 1.36 or later to [restart the engine and sidecar together](#restart-the-engine-and-sidecar-together) |
 | vLLM | Any release whose `vllm-rs` serves `vllm-proto` 0.1.0 or later. Multinode DP needs 0.3.0 (vLLM v0.31.0 or later), and some request controls need 0.6.0; see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions) |
 | SGLang | v0.5.23 or later, started with `SGLANG_RUST_SERVER=1`, with a 1.8.0 or later `dynamo-sidecar`. Earlier SGLang releases (v0.5.16 to v0.5.22) serve the `sglang.runtime.v1` gRPC API, which the 1.6.x and 1.7.x sidecars used; it is deprecated, and `sglang.api.v1` is a breaking change from it |
 | TensorRT-LLM | A 1.4.0 release candidate or nightly with OpenEngine gRPC; KV-aware routing needs `1.4.0a0.dev202610180820` or later |
@@ -63,6 +63,23 @@ In-process workers take engine and Dynamo flags on one command line. With a side
 | Routing and request migration | Frontend | `DYN_ROUTER_MODE=kv`, `--migration-limit` |
 
 Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engine's parser off (`--reasoning-parser none`) and set the Dynamo parser on the sidecar.
+
+## Restart the Engine and Sidecar Together
+
+Kubernetes restarts `main` and `runtime` separately. When the engine exits, only `main` restarts, and the running sidecar reconnects to the new engine. On Kubernetes 1.36 or later, you can instead restart the whole pod in place when the engine exits, so the sidecar starts again with it. Add a `RestartAllContainers` rule to `main`:
+
+```yaml
+containers:
+  - name: main
+    restartPolicy: Always
+    restartPolicyRules:
+      - action: RestartAllContainers
+        exitCodes:
+          operator: NotIn
+          values: [0]
+```
+
+The pod keeps its node and IP address, and its init containers, `runtime` included, run again. Kubernetes 1.35 accepts the rule only with the `RestartAllContainersOnContainerExits` feature gate enabled on the API server and kubelets; without it, the API server rejects the pod.
 
 ## Examples
 
