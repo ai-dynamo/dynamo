@@ -82,7 +82,7 @@ dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 dynamo-mocker-engine = { path = "../../mocker/engine" }
-dynamo-parsers = { git = "https://github.com/KrishnanPrash/frontend-crates.git", tag = "dynamo-renderer-pr800-4a530e43a89a" }
+dynamo-parsers = { git = "https://github.com/KrishnanPrash/frontend-crates.git", tag = "dynamo-renderer-pr800-57b4211d7f9b" }
 dynamo-backend-common = { path = "../../backends/common" }
 dynamo-engine-plugins = { path = "../../backends/plugins/builtin" }
 dynamo-engine-catalog = { path = "../../backends/plugins/catalog", optional = true }

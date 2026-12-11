@@ -2224,7 +2224,7 @@ dependencies = [
 [[package]]
 name = "dynamo-decisions"
 version = "0.1.2"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "dynamo-protocols",
  "serde",
@@ -2863,7 +2863,7 @@ dependencies = [
 [[package]]
 name = "dynamo-parsers"
 version = "13.0.0"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2887,7 +2887,7 @@ dependencies = [
 [[package]]
 name = "dynamo-parsers-v2"
 version = "0.10.23"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -3001,7 +3001,7 @@ dependencies = [
 [[package]]
 name = "dynamo-protocols"
 version = "12.0.0"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -3091,7 +3091,7 @@ dependencies = [
 [[package]]
 name = "dynamo-renderer"
 version = "11.2.0"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3486,7 +3486,7 @@ dependencies = [
 [[package]]
 name = "dynamo-structural-tag"
 version = "0.1.3"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "anyhow",
  "jsonschema",
@@ -3531,7 +3531,7 @@ dependencies = [
 [[package]]
 name = "dynamo-tokenizers"
 version = "4.5.1"
-source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-4a530e43a89a#4a530e43a89acf0e5aa6ac6e28659019b7b18725"
+source = "git+https://github.com/KrishnanPrash/frontend-crates.git?tag=dynamo-renderer-pr800-57b4211d7f9b#57b4211d7f9b01a14a03f94b11907b68f40492c2"
 dependencies = [
  "aho-corasick",
  "anyhow",
