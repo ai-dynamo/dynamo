@@ -2329,15 +2329,26 @@ mod tests {
         }
     }
 
+    /// The hop whose router classifies requests in the bootstrap test.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ClassifierOn {
+        Neither,
+        /// Decode's own `KvRouter` has the classifier and owns the lifecycle.
+        Decode,
+        /// The prefill router installs the classifier on its KV-routed binding and owns the
+        /// lifecycle, as discovery wires a decode set.
+        Prefill,
+    }
+
     /// On the bootstrap path decode runs while prefill finishes. Prefill fails
     /// with a migratable error after decode streamed `decode_tokens`, and
     /// Migration retries under the same request ID: the retry must book decode
-    /// again and stream from it. With `classifier`, decode classifies the
-    /// request, and the retry must continue the failed attempt's classifier
-    /// lifecycle, as after a decode failure: one classification, no abort.
+    /// again and stream from it. With a classifier on either hop, the retry must
+    /// continue the failed attempt's classifier lifecycle, as after a decode
+    /// failure: one classification, no abort.
     async fn bootstrap_prefill_failure_rebooks_decode(
         decode_tokens: &'static [u32],
-        classifier: bool,
+        classifier: ClassifierOn,
     ) {
         let runtime = Runtime::from_current().unwrap();
         let store = tempfile::tempdir().unwrap();
@@ -2439,23 +2450,50 @@ mod tests {
             .component("workers")
             .unwrap();
         let prefill_endpoint = frontend_workers.endpoint("prefill");
-        let router = PrefillRouter::new_with_selection_policy(
-            None,
-            Arc::new(TestEndpointProvider::default()),
-            RouterMode::KV,
-            false,
-            64,
-            None,
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            SessionAffinityMode::Hard,
-            "test-model".into(),
-            namespace,
-            LoadThresholdHandle::new(Default::default()),
-            frontend_runtime.child_token(),
-            None,
-        );
+        let (classifier_events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let router = if classifier == ClassifierOn::Prefill {
+            let events = classifier_events.clone();
+            PrefillRouter::new_with_plugins(
+                None,
+                Arc::new(TestEndpointProvider::default()),
+                RouterMode::KV,
+                false,
+                64,
+                None,
+                crate::plugins::RouterPluginBuilder::new(
+                    dynamo_kv_router::plugins::host::RouterPlugins::default()
+                        .with_request_classifier(Arc::new(move |_context| {
+                            Box::new(RecordingClassifier(events.clone()))
+                        })),
+                ),
+                None,
+                None,
+                SessionAffinityMode::Hard,
+                "test-model".into(),
+                namespace,
+                LoadThresholdHandle::new(Default::default()),
+                frontend_runtime.child_token(),
+                None,
+            )
+        } else {
+            PrefillRouter::new_with_selection_policy(
+                None,
+                Arc::new(TestEndpointProvider::default()),
+                RouterMode::KV,
+                false,
+                64,
+                None,
+                SelectionPolicySource::Registry,
+                None,
+                None,
+                SessionAffinityMode::Hard,
+                "test-model".into(),
+                namespace,
+                LoadThresholdHandle::new(Default::default()),
+                frontend_runtime.child_token(),
+                None,
+            )
+        };
         let (_admissions, admitted_ids) = watch::channel(
             prefill_workers
                 .iter()
@@ -2520,8 +2558,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (classifier_events, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        if classifier {
+        if classifier == ClassifierOn::Decode {
             decode_router = decode_router
                 .with_request_classifier(RecordingClassifier(classifier_events))
                 .unwrap();
@@ -2577,7 +2614,7 @@ mod tests {
         .await
         .expect("migration must not hang");
         let report = format!(
-            "decode tokens before the failure: {decode_tokens:?}, classifier: {classifier}\n\
+            "decode tokens before the failure: {decode_tokens:?}, classifier: {classifier:?}\n\
              retry dispatch errors: {:#?}\nprefill dispatches: {}, decode dispatches: {}",
             pipeline.errors.lock().unwrap(),
             prefill_calls.load(Ordering::SeqCst),
@@ -2590,9 +2627,11 @@ mod tests {
                  got: {error:#}\n{report}"
             ),
         }
-        if classifier {
+        if classifier != ClassifierOn::Neither {
             let mut expected = vec!["classify", "sent"];
-            if !decode_tokens.is_empty() {
+            // The prefill router sees the failure as an item of the response it observes, so
+            // it reports `responding` for the failed attempt also when decode streamed nothing.
+            if !decode_tokens.is_empty() || classifier == ClassifierOn::Prefill {
                 expected.push("responding");
             }
             expected.extend(["sent", "responding", "completed"]);
@@ -2639,10 +2678,10 @@ mod tests {
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
                 .kill_on_drop(true);
-            // Longer than the three scenarios' timed waits (up to 25 s each), so a
+            // Longer than the five scenarios' timed waits (up to 25 s each), so a
             // hang in one of them fails inside the child, whose output shows where
             // it stopped.
-            let output = tokio::time::timeout(Duration::from_secs(90), child.output())
+            let output = tokio::time::timeout(Duration::from_secs(150), child.output())
                 .await
                 .unwrap()
                 .unwrap();
@@ -2656,12 +2695,16 @@ mod tests {
         }
 
         // Decode has streamed a token when prefill fails.
-        bootstrap_prefill_failure_rebooks_decode(&[5], false).await;
+        bootstrap_prefill_failure_rebooks_decode(&[5], ClassifierOn::Neither).await;
         // Decode routing classifies requests, so the failed attempt's decode
         // also holds a classifier lifecycle under the request ID, before and
         // after decode's first token.
-        bootstrap_prefill_failure_rebooks_decode(&[], true).await;
-        bootstrap_prefill_failure_rebooks_decode(&[5], true).await;
+        bootstrap_prefill_failure_rebooks_decode(&[], ClassifierOn::Decode).await;
+        bootstrap_prefill_failure_rebooks_decode(&[5], ClassifierOn::Decode).await;
+        // The prefill router classifies and owns the lifecycle: the failure reaches it as
+        // an item of decode's response, and it parks the lifecycle for the retry.
+        bootstrap_prefill_failure_rebooks_decode(&[], ClassifierOn::Prefill).await;
+        bootstrap_prefill_failure_rebooks_decode(&[5], ClassifierOn::Prefill).await;
     }
 
     #[tokio::test]

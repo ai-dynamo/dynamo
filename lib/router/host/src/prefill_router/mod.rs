@@ -1051,12 +1051,13 @@ impl PrefillRouter {
         };
         // Where a failed attempt parks the lifecycle for its retry: the request's migration
         // state, unless the request may not be replayed. Read only with a lifecycle, and
-        // captured here because `req` moves into the decode request.
-        let mut migration_state = None;
+        // captured here because `req` moves into the decode request. Not the migration state
+        // `forward_decode` takes below, which every retryable request has.
+        let mut lifecycle_retry_state = None;
         if let Some(lifecycle) = request_lifecycle.as_mut() {
             lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
             tracker.set_classifier_progress(lifecycle.progress_updater());
-            migration_state = req
+            lifecycle_retry_state = req
                 .migration_state
                 .clone()
                 .filter(|_| crate::lora_routing::allows_replay(&req));
@@ -1109,7 +1110,7 @@ impl PrefillRouter {
                     }
                     park_or_abort_lifecycle(
                         Some(lc),
-                        migration_state.as_ref(),
+                        lifecycle_retry_state.as_ref(),
                         Some(error.as_ref()),
                     );
                 }
@@ -1127,7 +1128,7 @@ impl PrefillRouter {
                         ResponseItemOutcome::Failed => {
                             park_or_abort_lifecycle(
                                 Some(lifecycle),
-                                migration_state.as_ref(),
+                                lifecycle_retry_state.as_ref(),
                                 output.error.as_ref().map(|error| error as _),
                             );
                         }
@@ -1205,7 +1206,7 @@ impl PrefillRouter {
             }
             None => decode.await,
         };
-        drive_lifecycle(decode_result, request_lifecycle, migration_state)
+        drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
     }
 
     async fn dispatch_prefill(
