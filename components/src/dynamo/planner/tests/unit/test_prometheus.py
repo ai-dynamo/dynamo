@@ -33,7 +33,7 @@ from dynamo.planner.monitoring.traffic_metrics import (
     Metrics,
     PrometheusAPIClient,
 )
-from tests.utils.port_utils import allocate_port, deallocate_port
+from tests.utils.port_utils import reserved_ports
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -73,11 +73,8 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
 
 @pytest.fixture
 def prometheus_port() -> Iterator[int]:
-    port = allocate_port(9090)
-    try:
-        yield port
-    finally:
-        deallocate_port(port)
+    with reserved_ports(1, 9090) as ports:
+        yield ports[0]
 
 
 @pytest.fixture
