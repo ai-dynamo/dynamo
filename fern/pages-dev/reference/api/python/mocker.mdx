@@ -23,7 +23,7 @@ ProfileDataResult(npz_path: Path | None, tmpdir: tempfile.TemporaryDirectory | N
 ``npz_path`` is the lookup-table file, ``ais_perf_model`` the AIS perf model
 file written for a profiler results directory; at most one is set.
 
-[`components/src/dynamo/mocker/args.py#L35`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L35)
+[`components/src/dynamo/mocker/args.py#L34`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L34)
 
 **Public methods**
 
@@ -35,7 +35,7 @@ __init__(npz_path: Path | None, tmpdir: tempfile.TemporaryDirectory | None, ais_
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L42)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L41)
 </Accordion>
 
 <Accordion id="api-dynamo-core-reasoningconfig" title="ReasoningConfig (class)">
@@ -110,7 +110,7 @@ Env defaults come from ``env`` only, never ``os.environ``. Registers what
 parsing is done here: call ``set_ais_perf_model_attributes`` on the parsed
 namespace before ``old_ais_perf_inputs`` reads it.
 
-[`components/src/dynamo/mocker/args.py#L817`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L817)
+[`components/src/dynamo/mocker/args.py#L809`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L809)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-config-build-runtime-config" title="build_runtime_config (function)">
@@ -264,7 +264,7 @@ parse_args(argv: list[str] | None = None) -> argparse.Namespace
 
 - `argparse.Namespace` — argparse.Namespace: Parsed command-line arguments.
 
-[`components/src/dynamo/mocker/args.py#L836`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L836)
+[`components/src/dynamo/mocker/args.py#L828`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L828)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-args-parse-bootstrap-ports" title="parse_bootstrap_ports (function)">
@@ -278,7 +278,7 @@ from dynamo.mocker.args import parse_bootstrap_ports
 parse_bootstrap_ports(ports_str: str | None) -> list[int]
 ```
 
-[`components/src/dynamo/mocker/args.py#L207`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L207)
+[`components/src/dynamo/mocker/args.py#L206`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L206)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-config-performance-config" title="performance_config (function)">
@@ -356,7 +356,7 @@ Speculative decoding depth recorded in that AIS perf model.
 - `FileNotFoundError` — If path doesn't contain valid profile data in any supported format.
 - `ValueError` — If the points of a directory do not allow a fit.
 
-[`components/src/dynamo/mocker/args.py#L61`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L61)
+[`components/src/dynamo/mocker/args.py#L60`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L60)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-run-mocker-trace-replay" title="run_mocker_trace_replay (function)">
@@ -390,7 +390,7 @@ set_ais_perf_model_attributes(parser: argparse.ArgumentParser, args: argparse.Na
 ``ais_perf_model_source`` (the name of what gave the value). A
 combination with no single meaning is an error of ``parser``.
 
-[`components/src/dynamo/mocker/args.py#L225`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L225)
+[`components/src/dynamo/mocker/args.py#L224`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L224)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-args-use-planner-profile-data" title="use_planner_profile_data (function)">
@@ -413,7 +413,7 @@ profile data is not used for timing, as before.
 The result owns the temporary directory of that AIS perf model: keep it
 until the workers have stopped.
 
-[`components/src/dynamo/mocker/args.py#L134`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L134)
+[`components/src/dynamo/mocker/args.py#L133`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L133)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-config-validate-systemone-serial-config" title="validate_systemone_serial_config (function)">
@@ -441,7 +441,7 @@ from dynamo.mocker.args import validate_worker_type_args
 validate_worker_type_args(args: argparse.Namespace) -> None
 ```
 
-[`components/src/dynamo/mocker/args.py#L161`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L161)
+[`components/src/dynamo/mocker/args.py#L160`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/mocker/args.py#L160)
 </Accordion>
 
 <Accordion id="api-dynamo-mocker-main-worker" title="worker (function)">
