@@ -173,7 +173,7 @@ impl<
                         candidates,
                         available.cloned(),
                         overloaded.cloned(),
-                        overloaded_ranks.cloned(),
+                        overloaded_ranks.map(|snapshot| Arc::clone(&snapshot.ranks)),
                     ))
                 },
             )?;
