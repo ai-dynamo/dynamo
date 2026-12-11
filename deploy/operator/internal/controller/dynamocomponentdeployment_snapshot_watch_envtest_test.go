@@ -9,6 +9,8 @@ package controller
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
+	snapshotcrds "github.com/ai-dynamo/snapshot/api/v1alpha1/crds"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -26,14 +29,28 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 func TestDCDSnapshotDeletionWatchAllowsWorkloadDrain(t *testing.T) {
 	ctx := context.Background()
+	t.Log("Load the upstream PodSnapshot CRD for the dependency watch")
+	snapshotDir := t.TempDir()
+	snapshotPath := filepath.Join(snapshotDir, "podsnapshots.yaml")
+	for _, manifest := range snapshotcrds.All() {
+		metadata := &metav1.PartialObjectMetadata{}
+		require.NoError(t, yaml.Unmarshal([]byte(manifest), metadata))
+		if metadata.Name == "podsnapshots.nvidia.com" {
+			require.NoError(t, os.WriteFile(snapshotPath, []byte(manifest), 0o600))
+		}
+	}
+	require.FileExists(t, snapshotPath)
+
 	t.Log("Start the production DCD controller with the Snapshot API enabled")
 	env := operatorenv.New(operatorenv.Options{
-		SetupWebhooks: setupProductionWebhooks,
-		Config:        &configv1alpha1.OperatorConfiguration{Checkpoint: configv1alpha1.CheckpointConfiguration{Enabled: true}},
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases"), snapshotDir},
+		SetupWebhooks:     setupProductionWebhooks,
+		Config:            &configv1alpha1.OperatorConfiguration{Checkpoint: configv1alpha1.CheckpointConfiguration{Enabled: true}},
 	}).RunT(t)
 	config := env.OperatorConfig().DeepCopy()
 	config.Namespace.Restricted = env.Namespace()
