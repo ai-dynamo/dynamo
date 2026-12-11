@@ -856,8 +856,8 @@ mod tests {
         assert!(submit(&mut sampler, 1, None, 32).is_empty());
     }
 
-    #[test]
-    fn a_restarted_rank_does_not_join_a_late_frame_from_the_previous_run() {
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_rank_does_not_join_a_late_frame_from_the_previous_run() {
         let mut sampler = Sampler::new(
             policy_from_env(Some("on_change"), Some("0"), Some("100")),
             0,
