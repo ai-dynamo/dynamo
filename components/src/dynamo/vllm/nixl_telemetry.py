@@ -182,7 +182,8 @@ def _shared_multiproc_dir(port: int) -> str | None:
     try:
         path = os.path.join(tempfile.gettempdir(), f"nixl-telemetry-{uid}-{port}")
     except OSError as exc:
-        return _no_usable_directory(exc)
+        _no_usable_directory(exc)
+        return None
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)
         if _private_directory(path, uid):
@@ -194,7 +195,8 @@ def _shared_multiproc_dir(port: int) -> str | None:
         fallback = tempfile.mkdtemp(prefix="nixl-telemetry-")
         os.chmod(fallback, 0o700)
     except OSError as exc:
-        return _no_usable_directory(exc)
+        _no_usable_directory(exc)
+        return None
     logger.warning(
         "%s is not a private directory owned by this user. Using %s, so this "
         "process's NIXL metrics are not served with the other ranks'.",
@@ -226,4 +228,3 @@ def _no_usable_directory(exc: OSError) -> None:
         NIXL_TELEMETRY_MULTIPROC_DIR_ENV,
         exc,
     )
-    return None
