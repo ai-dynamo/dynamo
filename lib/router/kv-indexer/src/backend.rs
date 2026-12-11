@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::ConcurrentRadixTreeCompressed;
@@ -684,33 +685,66 @@ impl Indexer {
         }
     }
 
-    /// Forget the layout of a worker rank that left discovery. A remote
-    /// primary's table hears of a worker only through declarations, so no
-    /// removal reaches it another way, and the rank would stay hybrid for the
-    /// life of the router.
-    ///
-    /// A local indexer keeps the rank listed. A reset of the rank clears its
-    /// checkpoints, and only the standalone indexer service issues the
-    /// removal that unlists it. In a frontend the rank therefore stays
-    /// listed for the life of the router. It holds no checkpoint, so no
-    /// lookup credits it, but its registration is kept, the table stays
-    /// active after the last hybrid worker leaves, and a dump announces the
-    /// rank with an empty store. It is not retired here: a tagged store of
-    /// the departed worker that arrives later would register the rank again,
-    /// with its checkpoints.
+    /// Wait for the rank's queued checkpoint changes before admitting attention events.
+    pub async fn wait_for_checkpoint_updates(
+        &self,
+        worker: WorkerWithDpRank,
+    ) -> Result<(), KvRouterError> {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            let owner = crate::prelude::ResidencyOwner::worker(worker);
+            checkpoints_applied(lower_tier.checkpoint_lanes().applied(&[owner])).await?;
+        }
+        Ok(())
+    }
+
+    /// Forget the layout of a worker rank that left discovery on a remote primary.
     pub fn retire_recurrent_layout(&self, worker: WorkerWithDpRank) {
         self.retire_recurrent_layouts(&[worker]);
     }
 
     /// Forget the layouts of the ranks in `workers`, as
-    /// [`Self::retire_recurrent_layout`] does for one, with one copy of the
-    /// table's worker summaries for the call.
+    /// [`Self::retire_recurrent_layout`] does for one. Local layouts follow
+    /// the publisher lifecycle, which can order them after attention removal.
     pub fn retire_recurrent_layouts(&self, workers: &[WorkerWithDpRank]) {
         if let Self::Remote {
             recurrent_layouts, ..
         } = self
         {
             recurrent_layouts.remove_worker_ranks(workers);
+        }
+    }
+
+    /// Retire a batch of local layouts after shutting down the sources and
+    /// clearing their attention state. A listed hybrid rank cannot receive
+    /// dense attention credit while its attention state is being cleared.
+    pub async fn retire_local_recurrent_layouts(
+        &self,
+        workers: &[WorkerWithDpRank],
+    ) -> Result<(), KvRouterError> {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker_ranks(workers)).await?;
+        }
+        Ok(())
+    }
+
+    /// Allow a newly registered source to publish recurrent stores for this
+    /// rank. Registration is ordered on the same lane as earlier removals.
+    pub fn allow_recurrent_stores(&self, worker: WorkerWithDpRank) -> Result<(), KvRouterError> {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier.checkpoint_lanes().allow_worker_rank(worker)?;
+        }
+        Ok(())
+    }
+
+    /// Read the ranks a peer dump must skip while listener registration and retirement are excluded.
+    pub async fn retired_recurrent_ranks(
+        &self,
+    ) -> Result<FxHashSet<WorkerWithDpRank>, KvRouterError> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.checkpoint_lanes().retired_worker_ranks().await
+            }
+            Self::Remote { .. } | Self::None => Ok(FxHashSet::default()),
         }
     }
 
@@ -2505,22 +2539,33 @@ mod tests {
         assert!(!layouts.is_active());
     }
 
-    /// A local indexer keeps a departed rank's layout: the rank's reset
-    /// clears its checkpoints, and only a removal, which the standalone
-    /// indexer service issues, unlists it.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn retiring_a_recurrent_layout_leaves_a_local_indexer_s_table_alone() {
-        let indexer = create_indexer(4, 1);
+    async fn retirement_after_reset_unlists_a_local_recurrent_rank(#[values(1, 2)] threads: usize) {
+        let indexer = create_indexer(4, threads);
         let worker = WorkerWithDpRank::new(7, 0);
+        let lower_tier = local_lower_tier(&indexer);
+        let counts = indexer.track_resident_blocks().unwrap();
         indexer.declare_recurrent_layout(worker);
-        flush(&indexer).await;
-        let Indexer::Single { lower_tier, .. } = &indexer else {
-            unreachable!("one event thread builds a single indexer");
-        };
-        assert!(lower_tier.group_residency().is_hybrid(worker));
-        indexer.retire_recurrent_layout(worker);
+        indexer
+            .try_apply_event(store_event(7, 0, 1, &[], &[77], StorageTier::Device))
+            .await
+            .unwrap();
         flush(&indexer).await;
         assert!(lower_tier.group_residency().is_hybrid(worker));
+        assert_eq!(counts.load().get(worker), Some(1));
+
+        indexer
+            .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+            .await
+            .unwrap();
+        indexer
+            .retire_local_recurrent_layouts(&[worker])
+            .await
+            .unwrap();
+        assert!(!lower_tier.group_residency().is_active());
+        assert_eq!(counts.load().get(worker), None);
+        assert!(indexer.dump_events().await.unwrap().is_empty());
     }
 
     /// The lower-tier indexers of a local indexer, which hold its checkpoint

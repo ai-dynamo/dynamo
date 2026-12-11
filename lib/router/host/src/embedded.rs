@@ -523,6 +523,7 @@ pub(crate) fn worker_request_from_runtime_config(
         endpoint: Some(format!("dyn://{worker_id}")),
         kv_events_endpoints,
         idempotent_stores,
+        has_recurrent_checkpoints: dynamo_state_sync::membership::has_recurrent_checkpoints(config),
         block_size: Some(block_size),
         data_parallel_start_rank: Some(dp_start),
         data_parallel_size: Some(dp_size),
@@ -686,14 +687,20 @@ mod tests {
         );
         // Unsaid, the listener counts a remove per store.
         assert_eq!(request.idempotent_stores, None);
+        assert!(!request.has_recurrent_checkpoints);
 
         config.runtime_data.insert(
             dynamo_model_card::local_model::runtime_config::DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY
                 .to_string(),
             true.into(),
         );
+        config.runtime_data.insert(
+            "kv_cache_group_layout_v1".to_string(),
+            serde_json::json!({"recurrent_groups": [1]}),
+        );
         let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
         assert_eq!(request.idempotent_stores, Some(true));
+        assert!(request.has_recurrent_checkpoints);
     }
 
     #[test]

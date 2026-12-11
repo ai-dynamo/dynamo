@@ -423,12 +423,7 @@ fn recurrent_rank_changes(
         }
         // The worker joins its recurrent groups and publishes one event per
         // complete checkpoint, so the group list only says whether it has any.
-        let is_hybrid = config
-            .runtime_data
-            .get("kv_cache_group_layout_v1")
-            .and_then(|layout| layout.get("recurrent_groups"))
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|groups| !groups.is_empty());
+        let is_hybrid = dynamo_state_sync::membership::has_recurrent_checkpoints(config);
         if !is_hybrid {
             // Hybrid on an earlier pass: the ranks it declared are gone.
             changes.departed.extend(
@@ -1042,10 +1037,9 @@ impl KvRouter {
             let indexer = runtime_ingress.indexer().clone();
             (runtime_ingress.clone(), Some(runtime_ingress), indexer)
         };
-        // Without KV events no checkpoint can arrive, so declaring a worker
-        // hybrid would only take away the credit its recorded prefixes earn.
-        // An indexer that keeps no layouts has nothing to reconcile.
-        if kv_router_config.use_kv_events && indexer.keeps_recurrent_layouts() {
+        // Local layouts follow the publisher lifecycle. A remote primary
+        // has no local publisher subscription and only needs the layouts.
+        if kv_router_config.use_kv_events && matches!(indexer, Indexer::Remote { .. }) {
             start_recurrent_layout_reconciler(
                 indexer.clone(),
                 workers_with_configs.clone(),

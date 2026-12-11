@@ -189,6 +189,8 @@ pub struct WorkerCatalogRecord {
     /// the block (SGLang). Unset means a remove per store (vLLM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotent_stores: Option<bool>,
+    #[serde(skip)]
+    pub has_recurrent_checkpoints: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_schedulable_reasons: Vec<String>,
 }
@@ -224,6 +226,7 @@ impl WorkerCatalogRecord {
             engine_owned_mm_identity: req.engine_owned_mm_identity,
             mm_request_cache_scope: req.mm_request_cache_scope,
             idempotent_stores: req.idempotent_stores,
+            has_recurrent_checkpoints: req.has_recurrent_checkpoints,
             not_schedulable_reasons: Vec::new(),
         }
     }
@@ -335,6 +338,7 @@ impl Default for WorkerRequest {
             engine_owned_mm_identity: None,
             mm_request_cache_scope: None,
             idempotent_stores: None,
+            has_recurrent_checkpoints: false,
         }
     }
 }
@@ -390,6 +394,9 @@ pub struct WorkerRequest {
     /// the block (SGLang). Unset means a remove per store (vLLM).
     #[serde(default, deserialize_with = "strict_bool")]
     pub idempotent_stores: Option<bool>,
+    /// Layout advertised by the runtime config for an embedded direct listener.
+    #[serde(skip)]
+    pub has_recurrent_checkpoints: bool,
 }
 
 #[derive(Debug, Deserialize)]
