@@ -122,7 +122,6 @@ RUN apt-get update && \
         libc-dev-bin \
         libc6 \
         libc6-dev \
-        libc6-i386 \
         libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
