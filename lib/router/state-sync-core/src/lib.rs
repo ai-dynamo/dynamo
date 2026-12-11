@@ -8,6 +8,7 @@
 //! typed msgpack events while keeping a single authoritative local copy of
 //! their state.
 
+mod batch;
 mod bus;
 mod handle;
 
@@ -16,10 +17,11 @@ mod tests;
 
 pub use bytes::Bytes;
 
+pub use batch::{BatchPolicy, BatchedStateSyncEvent, BatchedStateSyncHandle};
 pub use bus::{
-    DEFAULT_CHANNEL_CAPACITY, InboundHandler, InboundItem, ReplicaBus, ReplicaBusError,
-    ReplicaChannel, ReplicaEnvelope, ReplicaMessageError, ReplicaPublishError, ReplicaPublisher,
-    ReplicaSubscriber,
+    AsyncReplicaPublisher, DEFAULT_CHANNEL_CAPACITY, InboundHandler, InboundItem, ReplicaBus,
+    ReplicaBusError, ReplicaChannel, ReplicaEnvelope, ReplicaMessageError, ReplicaPublishError,
+    ReplicaPublisher, ReplicaSubscriber, encode_msgpack_into,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use bus::{InMemoryReplicaBus, InMemoryReplicaCluster};

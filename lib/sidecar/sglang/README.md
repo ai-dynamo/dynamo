@@ -9,10 +9,6 @@ you to.
 
 # SGLang sidecar
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-sglang-sidecar` connects a Dynamo worker to SGLang's Rust native gRPC
 server. See the [sidecar overview](../README.md) for installation.
 
