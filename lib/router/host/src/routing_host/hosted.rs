@@ -14,21 +14,6 @@ pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRe
 use super::*;
 
 impl RoutingHost {
-    #[cfg(test)]
-    pub(super) fn select_hosted_worker(
-        &self,
-        request: &SingleIn<PreprocessedRequest>,
-        target_constraint: Option<AffinityTarget>,
-        affinity_target: Option<AffinityTarget>,
-    ) -> Result<HostedSelection, Error> {
-        self.select_hosted_worker_for_phase(
-            request,
-            request.content().phase(),
-            target_constraint,
-            affinity_target,
-        )
-    }
-
     pub(super) fn select_hosted_worker_for_phase(
         &self,
         request: &SingleIn<PreprocessedRequest>,

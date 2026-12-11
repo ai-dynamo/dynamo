@@ -30,17 +30,6 @@ impl HostedOccupancy {
 
     /// Book `pinned_worker` when given. Otherwise take a full embedding-cache holder, unbooked,
     /// when the routing mode has one, or the picker's choice, booked.
-    #[cfg(test)]
-    pub(crate) fn select_and_reserve(
-        &self,
-        router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
-        picker: &HostedWorkerPicker,
-        request: &PreprocessedRequest,
-        pinned_worker: Option<u64>,
-    ) -> Result<HostedOccupancySelection> {
-        self.select_and_reserve_excluding(router, picker, request, pinned_worker, &[])
-    }
-
     pub(crate) fn select_and_reserve_excluding(
         &self,
         router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
