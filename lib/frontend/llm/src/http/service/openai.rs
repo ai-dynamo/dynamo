@@ -56,6 +56,7 @@ use super::{
     },
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
+    video_form,
 };
 use dynamo_discovery::types::Annotated;
 use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
@@ -6819,10 +6820,21 @@ pub fn images_router(
 async fn videos(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
-    body: Body,
+    http_request: Request<Body>,
 ) -> Result<Response, ErrorResponse> {
-    let body = read_json_request_body(&headers, body).await?;
-    let mut request: NvCreateVideoRequest = parse_json_request("videos", &body)?;
+    let mut request: NvCreateVideoRequest = if video_form::is_multipart(&headers) {
+        video_form::parse(http_request).await?
+    } else {
+        let body = read_json_request_body(&headers, http_request.into_body())
+            .await
+            .map_err(|(status, Json(mut error))| {
+                if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                    error.message = "Expected application/json or multipart/form-data".into();
+                }
+                (status, Json(error))
+            })?;
+        parse_json_request("videos", &body)?
+    };
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
