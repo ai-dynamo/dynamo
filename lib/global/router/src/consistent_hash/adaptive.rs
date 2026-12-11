@@ -20,16 +20,17 @@
 //! system prompts while still refusing to split hot documents followed by
 //! unique one-off user turns, preserving KV cache locality.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use dynamo_global_common::{PrefixHashMode, PrefixHashingConfig};
 use parking_lot::{Mutex, RwLock};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
-use super::prompt::PromptPrefix;
+use super::prompt::{ChunkCursor, ChunkHash, PromptPrefix};
 
 const SCOPE_SEED_2: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -102,6 +103,26 @@ impl Default for AdaptivePrefixConfig {
     }
 }
 
+impl AdaptivePrefixConfig {
+    /// Converts an ASL [`PrefixHashingConfig`] into an [`AdaptivePrefixConfig`].
+    pub fn from_selector_config(cfg: &PrefixHashingConfig) -> Self {
+        Self {
+            enabled: matches!(cfg.mode, PrefixHashMode::Adaptive),
+            chunk_size: cfg.chunk_size,
+            max_depth: cfg.max_depth,
+            half_life: Duration::from_secs(cfg.half_life_secs),
+            min_samples: cfg.min_samples,
+            hot_share_factor: cfg.hot_share_factor,
+            probe_samples: cfg.probe_samples,
+            confirm_probe_samples: cfg.confirm_probe_samples,
+            min_reuse_rate: cfg.min_reuse_rate,
+            max_top_child_share: cfg.max_top_child_share,
+            idle_ttl: Duration::from_secs(cfg.idle_ttl_secs),
+            ..Self::default()
+        }
+    }
+}
+
 /// Cumulative counters for adaptive prefix hashing (primarily for inspection
 /// and tests).
 #[derive(Debug, Default)]
@@ -109,6 +130,50 @@ pub struct AdaptivePrefixStats {
     pub splits_committed: AtomicU64,
     pub splits_rejected: AtomicU64,
     pub splits_pruned: AtomicU64,
+}
+
+/// Point-in-time snapshot of adaptive prefix hashing state exposed to online
+/// control-plane telemetry (e.g. `fleet-sim-mcp` `query_telemetry`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdaptivePrefixTelemetry {
+    pub splits_committed: u64,
+    pub splits_rejected: u64,
+    pub splits_pruned: u64,
+    pub active_scopes: usize,
+    pub active_splits: usize,
+    pub max_active_split_depth: u16,
+    pub split_depth_histogram: BTreeMap<u16, usize>,
+}
+
+trait ChunkStream {
+    fn next_chunk(&mut self) -> Option<ChunkHash>;
+}
+
+impl ChunkStream for ChunkCursor<'_> {
+    #[inline]
+    fn next_chunk(&mut self) -> Option<ChunkHash> {
+        ChunkCursor::next_chunk(self)
+    }
+}
+
+struct SliceChunkStream<'a> {
+    hashes: &'a [u64],
+    idx: usize,
+}
+
+impl<'a> SliceChunkStream<'a> {
+    fn new(hashes: &'a [u64]) -> Self {
+        Self { hashes, idx: 0 }
+    }
+}
+
+impl ChunkStream for SliceChunkStream<'_> {
+    #[inline]
+    fn next_chunk(&mut self) -> Option<ChunkHash> {
+        let &hash = self.hashes.get(self.idx)?;
+        self.idx += 1;
+        Some(ChunkHash { hash, full: true })
+    }
 }
 
 #[derive(Debug)]
@@ -249,6 +314,103 @@ impl AdaptivePrefixHasher {
         self.stats.clone()
     }
 
+    /// Returns a point-in-time telemetry snapshot of active scopes and split
+    /// depths so an outer controller or online planner can tune `max_depth`,
+    /// `fixed_depth`, or `min_reuse_rate`.
+    pub fn snapshot_telemetry(&self) -> AdaptivePrefixTelemetry {
+        let mut active_splits = 0usize;
+        let mut max_depth = 0u16;
+        let mut histogram: BTreeMap<u16, usize> = BTreeMap::new();
+        for entry in self.scopes.iter() {
+            let splits = entry.value().splits.read();
+            for split in splits.values() {
+                active_splits += 1;
+                max_depth = max_depth.max(split.next_depth);
+                *histogram.entry(split.next_depth).or_insert(0) += 1;
+            }
+        }
+        AdaptivePrefixTelemetry {
+            splits_committed: self.stats.splits_committed.load(Ordering::Relaxed),
+            splits_rejected: self.stats.splits_rejected.load(Ordering::Relaxed),
+            splits_pruned: self.stats.splits_pruned.load(Ordering::Relaxed),
+            active_scopes: self.scopes.len(),
+            active_splits,
+            max_active_split_depth: max_depth,
+            split_depth_histogram: histogram,
+        }
+    }
+
+    /// Computes chained chunk hashes `[h0, h1, ...]` up to `max_chunks` for an
+    /// HTTP [`PromptPrefix`], powering explicit-depth ASL builtins
+    /// (`hrw_rank_at(depth)` / `hrw_score_at(depth)`).
+    pub fn chunk_hashes_for_prefix(
+        &self,
+        model: &str,
+        tenant: &str,
+        prefix: &PromptPrefix<'_>,
+        max_chunks: usize,
+    ) -> Vec<u64> {
+        let key = scope_key(model, tenant);
+        let mut cursor = prefix.chunks(self.config.chunk_size);
+        let mut out = Vec::new();
+        let mut acc = key.0;
+        for _ in 0..max_chunks {
+            let Some(chunk) = cursor.next_chunk() else {
+                break;
+            };
+            acc = mix_prefix(acc, chunk.hash);
+            out.push(acc);
+            if !chunk.full {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Computes chained chunk hashes `[h0, h1, ...]` up to `max_chunks` for
+    /// pre-hashed prefix slices (e.g., KV block prefix hashes from offline
+    /// fleet traces), matching [`Self::resolve_chunk_hashes_at`].
+    pub fn chunk_hashes_for_slice(
+        &self,
+        model: &str,
+        tenant: &str,
+        chunk_hashes: &[u64],
+        max_chunks: usize,
+    ) -> Vec<u64> {
+        let key = scope_key(model, tenant);
+        let mut out = Vec::with_capacity(chunk_hashes.len().min(max_chunks));
+        let mut acc = key.0;
+        for &h in chunk_hashes.iter().take(max_chunks) {
+            acc = mix_prefix(acc, h);
+            out.push(acc);
+        }
+        out
+    }
+
+    /// Resolves pre-hashed prefix chunks (e.g., KV block prefix hashes from
+    /// offline fleet traces) through the exact same adaptive split table as
+    /// live HTTP byte streams.
+    pub fn resolve_chunk_hashes_at(
+        &self,
+        model: &str,
+        tenant: &str,
+        chunk_hashes: &[u64],
+        num_pools: usize,
+        update_stats: bool,
+        now: Instant,
+    ) -> Option<u64> {
+        let mut stream = SliceChunkStream::new(chunk_hashes);
+        self.resolve_stream_at(
+            model,
+            tenant,
+            &mut stream,
+            chunk_hashes.len(),
+            num_pools,
+            update_stats,
+            now,
+        )
+    }
+
     fn scope_state(&self, key: (u64, u64), now: Instant) -> Arc<ScopeAdaptiveState> {
         if let Some(existing) = self.scopes.get(&key) {
             return Arc::clone(existing.value());
@@ -306,6 +468,29 @@ impl AdaptivePrefixHasher {
         now: Instant,
     ) -> Option<u64> {
         let mut cursor = prefix.chunks(self.config.chunk_size);
+        let est_chunks = prefix.byte_len() / self.config.chunk_size.max(1);
+        self.resolve_stream_at(
+            model,
+            tenant,
+            &mut cursor,
+            est_chunks,
+            num_pools,
+            update_stats,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_stream_at<S: ChunkStream>(
+        &self,
+        model: &str,
+        tenant: &str,
+        cursor: &mut S,
+        est_chunks: usize,
+        num_pools: usize,
+        update_stats: bool,
+        now: Instant,
+    ) -> Option<u64> {
         let first = cursor.next_chunk()?;
         let key = scope_key(model, tenant);
         let h0 = mix_prefix(key.0, first.hash);
@@ -495,7 +680,6 @@ impl AdaptivePrefixHasher {
             ProbeAction::None => {}
             ProbeAction::Stage1 => {
                 let remaining = usize::from(self.config.max_depth.saturating_sub(depth + 1));
-                let est_chunks = prefix.byte_len() / self.config.chunk_size.max(1);
                 let mut sample = Vec::with_capacity(remaining.min(est_chunks));
                 let mut chain = hash;
                 for _ in 0..remaining {

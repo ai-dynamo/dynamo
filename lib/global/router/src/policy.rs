@@ -8,11 +8,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use dynamo_global_common::{
-    ArrivalContext, CompiledSelector, CostFunctionConfig, PoolEvalContext, PoolId, RolloutPhase,
-    RoutingPolicyDocument, VirtualPoolBinding, VirtualPoolId,
+    ArrivalContext, CompiledSelector, CostFunctionConfig, PoolEvalContext, PoolId, PrefixHashMode,
+    PrefixHashingConfig, RolloutPhase, RoutingPolicyDocument, VirtualPoolBinding, VirtualPoolId,
+    hrw_key_hash_str, hrw_score_unit, hrw_weight,
 };
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -21,6 +23,7 @@ use crate::Pool;
 use crate::affinity::{
     ANONYMOUS_TENANT, AffinityConfig, AffinityKey, AffinitySnapshot, Expected, SessionAffinity,
 };
+use crate::consistent_hash::{AdaptivePrefixConfig, AdaptivePrefixHasher, AdaptivePrefixTelemetry};
 use crate::selector::{Cursors, PoolSelector, PoolTarget, RoutingRequest, reachable, target};
 use crate::signals::PoolSignals;
 
@@ -138,6 +141,152 @@ pub(crate) fn next_u01(state: &AtomicU64) -> f64 {
     }
 }
 
+/// Precomputed per-candidate HRW ranks, normalized scores, and chained prefix
+/// chunk hashes for a single routing decision.
+pub(crate) struct HrwCandidatesContext {
+    pub(crate) ranks: Vec<Option<usize>>,
+    pub(crate) scores: Vec<Option<f64>>,
+    pub(crate) chunk_hashes: Vec<u64>,
+}
+
+/// Gets or lazily rebuilds an [`AdaptivePrefixHasher`] when `cfg` changes.
+pub(crate) fn get_or_rebuild_prefix_hasher(
+    slot: &Mutex<Option<(PrefixHashingConfig, Arc<AdaptivePrefixHasher>)>>,
+    cfg: &PrefixHashingConfig,
+) -> Arc<AdaptivePrefixHasher> {
+    let mut guard = slot.lock();
+    if let Some((cached_cfg, hasher)) = guard.as_ref()
+        && cached_cfg == cfg
+    {
+        return Arc::clone(hasher);
+    }
+    let hasher = Arc::new(AdaptivePrefixHasher::new(
+        AdaptivePrefixConfig::from_selector_config(cfg),
+    ));
+    *guard = Some((cfg.clone(), Arc::clone(&hasher)));
+    hasher
+}
+
+fn hash_scoped_key(model: &str, tenant: &str, key: &str) -> u64 {
+    let mut buf = String::with_capacity(model.len() + tenant.len() + key.len() + 2);
+    buf.push_str(model);
+    buf.push('\0');
+    buf.push_str(tenant);
+    buf.push('\0');
+    buf.push_str(key);
+    hrw_key_hash_str(&buf)
+}
+
+/// Computes `pool.hrw_rank`, `pool.hrw_score`, and `prefix_chunk_hashes` for
+/// `candidate_pool_ids` when `compiled.inputs().reads_hrw` is true.
+///
+/// Zero-cost when `!compiled.inputs().reads_hrw`: does not touch the prefix
+/// hasher or hash any prompt bytes.
+pub(crate) fn compute_hrw_for_candidates(
+    compiled: &CompiledSelector,
+    hasher_slot: &Mutex<Option<(PrefixHashingConfig, Arc<AdaptivePrefixHasher>)>>,
+    request: &RoutingRequest<'_>,
+    candidate_pool_ids: &[&str],
+    now: Instant,
+) -> HrwCandidatesContext {
+    let n = candidate_pool_ids.len();
+    if !compiled.inputs().reads_hrw || n == 0 {
+        return HrwCandidatesContext {
+            ranks: vec![None; n],
+            scores: vec![None; n],
+            chunk_hashes: Vec::new(),
+        };
+    }
+
+    let cfg = compiled.prefix_hashing().cloned().unwrap_or_default();
+    let hasher = get_or_rebuild_prefix_hasher(hasher_slot, &cfg);
+    let max_chunks = usize::from(cfg.max_depth).max(1);
+
+    let chunk_hashes = if let Some(prefix) = &request.prefix
+        && !prefix.is_empty()
+    {
+        hasher.chunk_hashes_for_prefix(request.model, request.tenant, prefix, max_chunks)
+    } else if let Some(hashes) = request.prefix_hashes
+        && !hashes.is_empty()
+    {
+        hasher.chunk_hashes_for_slice(request.model, request.tenant, hashes, max_chunks)
+    } else {
+        Vec::new()
+    };
+
+    let key_hash = if let Some(cache_key) = request.prompt_cache_key
+        && !cache_key.is_empty()
+    {
+        Some(hash_scoped_key(request.model, request.tenant, cache_key))
+    } else if matches!(cfg.mode, PrefixHashMode::FixedDepth) && !chunk_hashes.is_empty() {
+        let idx = usize::from(cfg.fixed_depth).min(chunk_hashes.len() - 1);
+        Some(chunk_hashes[idx])
+    } else if let Some(prefix) = &request.prefix
+        && !prefix.is_empty()
+    {
+        hasher.resolve_at(
+            request.model,
+            request.tenant,
+            prefix,
+            n,
+            !request.retry,
+            now,
+        )
+    } else if let Some(hashes) = request.prefix_hashes
+        && !hashes.is_empty()
+    {
+        hasher.resolve_chunk_hashes_at(
+            request.model,
+            request.tenant,
+            hashes,
+            n,
+            !request.retry,
+            now,
+        )
+    } else if let Some(session) = request.session
+        && !session.is_empty()
+    {
+        Some(hash_scoped_key(request.model, request.tenant, session))
+    } else {
+        None
+    };
+
+    let Some(kh) = key_hash else {
+        return HrwCandidatesContext {
+            ranks: vec![None; n],
+            scores: vec![None; n],
+            chunk_hashes,
+        };
+    };
+
+    let weights: Vec<u64> = candidate_pool_ids
+        .iter()
+        .map(|pid| hrw_weight(kh, pid))
+        .collect();
+    let scores: Vec<Option<f64>> = weights.iter().map(|&w| Some(hrw_score_unit(w))).collect();
+    let mut ranks = vec![None; n];
+    for i in 0..n {
+        let mut r = 0usize;
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            if weights[j] > weights[i]
+                || (weights[j] == weights[i] && candidate_pool_ids[j] < candidate_pool_ids[i])
+            {
+                r += 1;
+            }
+        }
+        ranks[i] = Some(r);
+    }
+
+    HrwCandidatesContext {
+        ranks,
+        scores,
+        chunk_hashes,
+    }
+}
+
 /// Dynamic [`PoolSelector`] backed by an atomically-swapped
 /// [`RoutingPolicyDocument`] (`tokio::sync::watch`).
 ///
@@ -157,6 +306,7 @@ pub struct PolicySelector {
     tie_counter: AtomicUsize,
     rng_state: AtomicU64,
     compiled_cache: Mutex<Option<(Arc<RoutingPolicyDocument>, Arc<CompiledSelector>)>>,
+    prefix_hasher: Mutex<Option<(PrefixHashingConfig, Arc<AdaptivePrefixHasher>)>>,
 }
 
 impl PolicySelector {
@@ -184,7 +334,15 @@ impl PolicySelector {
             tie_counter: AtomicUsize::new(0),
             rng_state: AtomicU64::new(DEFAULT_SELECTOR_RNG_SEED),
             compiled_cache: Mutex::new(None),
+            prefix_hasher: Mutex::new(None),
         }
+    }
+
+    /// Returns a point-in-time snapshot of the adaptive prefix hasher's split
+    /// table, or `None` if no HRW-reading ASL selector has run yet.
+    pub fn prefix_hasher_telemetry(&self) -> Option<AdaptivePrefixTelemetry> {
+        let guard = self.prefix_hasher.lock();
+        guard.as_ref().map(|(_, hasher)| hasher.snapshot_telemetry())
     }
 
     /// Sets the deterministic PRNG seed used by stochastic ASL selection modes
@@ -515,11 +673,23 @@ impl PolicySelector {
             return None;
         }
 
-        for ((binding, pool), pool_id_str) in raw_entries.iter().zip(owned_pool_ids.iter()) {
+        let candidate_pool_ids: Vec<&str> = owned_pool_ids.iter().map(String::as_str).collect();
+        let hrw = compute_hrw_for_candidates(
+            compiled,
+            &self.prefix_hasher,
+            request,
+            &candidate_pool_ids,
+            Instant::now(),
+        );
+
+        for (idx, ((binding, pool), pool_id_str)) in
+            raw_entries.iter().zip(owned_pool_ids.iter()).enumerate()
+        {
             let occupancy = self.signals.occupancy(&pool.id);
             let load = occupancy.map_or(0.0, |o| o.load);
             let slots = occupancy.map_or(0.0, |o| o.slots);
             let kv_util = occupancy.and_then(|o| o.kv).unwrap_or(0.0);
+            let active_prefill_tokens = occupancy.and_then(|o| o.active_prefill_tokens);
             let prefill_queue = self.signals.prefill_queue_ratio(&pool.id).unwrap_or(0.0);
             let rtt_ms = self.region_rtt_ms(pool);
             let (in_flight, max_concurrency) = self.signals.load_counts(&pool.id);
@@ -551,6 +721,11 @@ impl PolicySelector {
                     weight: binding.weight,
                     in_flight,
                     max_concurrency,
+                    active_prefill_tokens,
+                    hrw_rank: hrw.ranks[idx],
+                    hrw_score: hrw.scores[idx],
+                    prefix_chunk_hashes: &hrw.chunk_hashes,
+                    candidate_pool_ids: &candidate_pool_ids,
                 },
                 weighted_rollout_vp,
             });
@@ -592,6 +767,19 @@ fn accepts_new_session(binding: &VirtualPoolBinding) -> bool {
 
 #[async_trait]
 impl PoolSelector for PolicySelector {
+    fn uses_prefix_key(&self) -> bool {
+        let doc = self.policy.borrow().clone();
+        let Some(doc) = doc else {
+            return self.fallback.uses_prefix_key();
+        };
+        if doc.selector_policy.is_some() {
+            return self
+                .compiled_selector_for(&doc)
+                .is_some_and(|compiled| compiled.inputs().reads_hrw);
+        }
+        false
+    }
+
     async fn select<'a>(
         &self,
         request: &RoutingRequest<'_>,
@@ -610,6 +798,8 @@ impl PoolSelector for PolicySelector {
                     model: Some(request.model.to_owned()),
                     org_id: (request.tenant != ANONYMOUS_TENANT).then(|| request.tenant.to_owned()),
                     has_session: request.session.is_some(),
+                    estimated_prompt_tokens: request.estimated_prompt_tokens,
+                    prompt_cache_key: request.prompt_cache_key.map(str::to_owned),
                     ..ArrivalContext::default()
                 };
                 &owned_arrival
@@ -1490,6 +1680,7 @@ mod tests {
             app_lists: BTreeMap::new(),
             expr: "if(coalesce(req.input_tokens, 0) <= 2048, if(pool.vp == 'short', pool.load, pool.load + 5.0), if(pool.vp == 'long', pool.load, pool.load + 5.0))".to_owned(),
             selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
         };
         assert!(!no_aff_selector.compile().unwrap().inputs().reads_affinity);
 
@@ -1569,6 +1760,7 @@ mod tests {
             app_lists: BTreeMap::new(),
             expr: "if(pool.is_pinned, 0.0, 10.0)".to_owned(),
             selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
         };
         assert!(with_aff_selector.compile().unwrap().inputs().reads_affinity);
         tx.send(Some(Arc::new(build_doc(with_aff_selector))))
@@ -1646,6 +1838,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "if(req.sla_tier == 'vip', 0.0, reject)".to_owned(),
                 selection: SelectionMode::ArgMin,
+                prefix_hashing: None,
             },
             three_vps.clone(),
         );
@@ -1679,6 +1872,7 @@ mod tests {
                 expr: "match(pool.vp, 'vp-a' => 1e9, 'vp-b' => 1e9 + 1.0, _ => 1e9 + 100.0)"
                     .to_owned(),
                 selection: SelectionMode::Softmax { temperature: 1.0 },
+                prefix_hashing: None,
             },
             three_vps.clone(),
         );
@@ -1709,6 +1903,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "match(pool.vp, 'vp-a' => 1.0, 'vp-b' => 1.3, _ => 5.0)".to_owned(),
                 selection: SelectionMode::TopKRandom { k: 2, epsilon: 0.5 },
+                prefix_hashing: None,
             },
             three_vps,
         );
@@ -1754,6 +1949,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "pool.load".to_owned(),
                 selection: SelectionMode::ArgMin,
+                prefix_hashing: None,
             },
             rollout_bindings,
         );
@@ -1772,5 +1968,157 @@ mod tests {
             (35..=45).contains(&canary_hits),
             "expected ~40/200 (20%) canary traffic, got {canary_hits}/200"
         );
+    }
+
+    #[tokio::test]
+    async fn asl_hrw_uses_prefix_key_gating_prefill_spillover_and_depth_control() {
+        use dynamo_global_common::{PrefixHashMode, PrefixHashingConfig, SelectionMode, SelectorPolicy};
+        use crate::consistent_hash::extract_prompt_fields;
+
+        let p0 = regional_pool("us-east-1", "p0", "qwen", &["http://p0:8000"]);
+        let p1 = regional_pool("us-east-1", "p1", "qwen", &["http://p1:8000"]);
+        let p2 = regional_pool("us-east-1", "p2", "qwen", &["http://p2:8000"]);
+        let candidates = [&p0, &p1, &p2];
+
+        let bindings = vec![
+            VirtualPoolBinding {
+                virtual_pool_id: vp("pool-0"),
+                physical_pool: pk("us-east-1", "p0"),
+                rollout_id: None,
+                phase: RolloutPhase::Active,
+                weight: 1.0,
+                preserve_sticky_sessions: true,
+            },
+            VirtualPoolBinding {
+                virtual_pool_id: vp("pool-1"),
+                physical_pool: pk("us-east-1", "p1"),
+                rollout_id: None,
+                phase: RolloutPhase::Active,
+                weight: 1.0,
+                preserve_sticky_sessions: true,
+            },
+            VirtualPoolBinding {
+                virtual_pool_id: vp("pool-2"),
+                physical_pool: pk("us-east-1", "p2"),
+                rollout_id: None,
+                phase: RolloutPhase::Active,
+                weight: 1.0,
+                preserve_sticky_sessions: true,
+            },
+        ];
+
+        let make_doc = |sel: SelectorPolicy| {
+            let doc = RoutingPolicyDocument {
+                policy: RoutingPolicy {
+                    org_lists: BTreeMap::new(),
+                    app_lists: BTreeMap::new(),
+                    rules: Vec::new(),
+                    fallback_virtual_pool: vp("pool-0"),
+                    fallback_spillover_virtual_pools: Vec::new(),
+                    default_cost_function: CostFunctionConfig::default(),
+                },
+                virtual_pool_bindings: bindings.clone(),
+                selector_policy: Some(sel),
+            };
+            doc.validate().unwrap();
+            Arc::new(doc)
+        };
+
+        // 1. Non-HRW ASL selector opts out of prefix byte extraction.
+        let load_only = SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "pool.load".to_owned(),
+            selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
+        };
+        let (tx, rx) = watch::channel(Some(make_doc(load_only)));
+        let signals = Arc::new(PoolSignals::new(Arc::new(InFlightTracker::new())));
+        let selector = PolicySelector::new(
+            rx,
+            signals.clone(),
+            Some("us-east-1".into()),
+            Arc::new(RoundRobinSelector::new()),
+        );
+        assert!(!selector.uses_prefix_key());
+        assert!(selector.prefix_hasher_telemetry().is_none());
+
+        // 2. Hot-swap to HRW + active_prefill_tokens spillover -> uses_prefix_key flips true!
+        let hrw_spill = SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "if(coalesce(pool.active_prefill_tokens, 0) > 10000, coalesce(pool.hrw_rank, 0) + 100.0, coalesce(pool.hrw_rank, 0))"
+                .to_owned(),
+            selection: SelectionMode::ArgMin,
+            prefix_hashing: Some(PrefixHashingConfig {
+                mode: PrefixHashMode::FixedDepth,
+                chunk_size: 64,
+                max_depth: 8,
+                fixed_depth: 0,
+                ..PrefixHashingConfig::default()
+            }),
+        };
+        tx.send(Some(make_doc(hrw_spill))).unwrap();
+        assert!(selector.uses_prefix_key());
+
+        let body = br#"{"messages":[{"role":"system","content":"Shared system prefix 0123456789abcdef 0123456789abcdef 0123456789abcdef 0123456789abcdef"},{"role":"user","content":"Question A unique suffix 9876543210"}]}"#;
+        let extracted = extract_prompt_fields(body);
+        let req = RoutingRequest::new("qwen")
+            .with_prefix(Some(extracted.prefix))
+            .with_estimated_prompt_tokens(Some(64));
+
+        // Same prompt prefix deterministically picks rank 0.
+        let first = selector.select(&req, &candidates).await.unwrap().pool.id.clone();
+        for _ in 0..5 {
+            assert_eq!(selector.select(&req, &candidates).await.unwrap().pool.id, first);
+        }
+        assert!(selector.prefix_hasher_telemetry().is_some());
+
+        // Saturate rank-0 pool's active_prefill_tokens -> spills deterministically to rank 1!
+        let relay = RelaySource {
+            runtime_id: 1,
+            incarnation: 1,
+        };
+        signals.record_load(
+            &first,
+            relay,
+            LoadReport {
+                in_flight: 4,
+                generating: 1,
+                max_concurrency: Some(64),
+                active_prefill_tokens: Some(25_000),
+                window: Duration::from_secs(30),
+            },
+        );
+        let spilled = selector.select(&req, &candidates).await.unwrap().pool.id.clone();
+        assert_ne!(spilled, first, "must spill off rank-0 pool when active_prefill_tokens > 10000");
+
+        // 3. Explicit depth built-in `hrw_rank_at(0)` matches FixedDepth { fixed_depth: 0 }.
+        signals.record_load(
+            &first,
+            relay,
+            LoadReport {
+                in_flight: 0,
+                generating: 0,
+                max_concurrency: Some(64),
+                active_prefill_tokens: Some(0),
+                window: Duration::from_secs(30),
+            },
+        );
+        let explicit_depth = SelectorPolicy {
+            org_lists: BTreeMap::new(),
+            app_lists: BTreeMap::new(),
+            expr: "coalesce(hrw_rank_at(0), 0)".to_owned(),
+            selection: SelectionMode::ArgMin,
+            prefix_hashing: Some(PrefixHashingConfig {
+                mode: PrefixHashMode::Adaptive,
+                chunk_size: 64,
+                max_depth: 8,
+                ..PrefixHashingConfig::default()
+            }),
+        };
+        tx.send(Some(make_doc(explicit_depth))).unwrap();
+        let chosen_depth0 = selector.select(&req, &candidates).await.unwrap().pool.id.clone();
+        assert_eq!(chosen_depth0, first);
     }
 }

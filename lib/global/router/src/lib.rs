@@ -23,8 +23,9 @@ pub mod virtual_clock;
 
 pub use affinity::AffinitySelector;
 pub use consistent_hash::{
-    AdaptivePrefixConfig, AdaptivePrefixStats, ConsistentHashConfig, ConsistentHashSelector,
-    PromptFields, PromptPrefix, extract_prompt_fields,
+    AdaptivePrefixConfig, AdaptivePrefixHasher, AdaptivePrefixStats, AdaptivePrefixTelemetry,
+    ConsistentHashConfig, ConsistentHashSelector, PromptFields, PromptPrefix,
+    extract_prompt_fields,
 };
 pub use load::{InFlightGuard, InFlightTracker};
 pub use policy::PolicySelector;

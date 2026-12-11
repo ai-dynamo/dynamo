@@ -547,6 +547,7 @@ impl OnlineFleetSession {
             "pools": snapshots,
             "latest_pool_samples": replayer.latest_pool_samples(),
             "router_stats_by_region": replayer.router_stats_by_region(),
+            "prefix_hasher_telemetry": prefix_hasher_telemetry_json(replayer.router()),
         }))
     }
 
@@ -571,6 +572,7 @@ impl OnlineFleetSession {
             "pools": replayer.pool_snapshots(),
             "latest_pool_samples": replayer.latest_pool_samples(),
             "router_stats_by_region": replayer.router_stats_by_region(),
+            "prefix_hasher_telemetry": prefix_hasher_telemetry_json(replayer.router()),
             "executed_events": replayer.executed_events(),
             "agent_actions": self.actions,
         })
@@ -623,8 +625,11 @@ impl OnlineFleetSession {
                             "reads_kv": inputs.reads_kv,
                             "reads_prefill_queue": inputs.reads_prefill_queue,
                             "reads_rtt": inputs.reads_rtt,
+                            "reads_hrw": inputs.reads_hrw,
+                            "reads_active_prefill_tokens": inputs.reads_active_prefill_tokens,
                             "referenced_virtual_pools": inputs.referenced_virtual_pools,
                         },
+                        "prefix_hashing": compiled.prefix_hashing(),
                         "known_virtual_pools": known_vps,
                         "unknown_virtual_pools": unknown_vps,
                         "audit_nominal": audit,
@@ -1016,6 +1021,31 @@ fn validate_policy_against_vps(policy_json: &Value, known_vps: &BTreeSet<String>
         }
     }
     Ok(())
+}
+
+fn prefix_hasher_telemetry_json(router: &DynamoGlobalRouter) -> Value {
+    let by_region = router.prefix_hasher_telemetry_by_region();
+    let mut map = serde_json::Map::new();
+    for (region, t) in by_region {
+        let hist: serde_json::Map<String, Value> = t
+            .split_depth_histogram
+            .into_iter()
+            .map(|(depth, count)| (depth.to_string(), json!(count)))
+            .collect();
+        map.insert(
+            region,
+            json!({
+                "splits_committed": t.splits_committed,
+                "splits_rejected": t.splits_rejected,
+                "splits_pruned": t.splits_pruned,
+                "active_scopes": t.active_scopes,
+                "active_splits": t.active_splits,
+                "max_active_split_depth": t.max_active_split_depth,
+                "split_depth_histogram": hist,
+            }),
+        );
+    }
+    Value::Object(map)
 }
 
 fn write_actions_jsonl(dir: &Path, actions: &[AgentActionRecord]) -> Result<()> {

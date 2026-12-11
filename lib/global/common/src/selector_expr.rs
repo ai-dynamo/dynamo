@@ -208,6 +208,233 @@ impl SelectionMode {
     }
 }
 
+/// Prefix-hashing strategy attached to a [`SelectorPolicy`] for computing
+/// `pool.hrw_rank` and `pool.hrw_score` without external affinity storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixHashMode {
+    /// Adaptive multi-chunk branch-point detection (skips shared system/tool/repo
+    /// prefixes automatically and commits splits under reuse + spread guards).
+    #[default]
+    Adaptive,
+    /// Hash a fixed chunk depth `fixed_depth` (clamped to the last available chunk).
+    FixedDepth,
+}
+
+fn default_chunk_size() -> usize {
+    4096
+}
+fn default_max_depth() -> u16 {
+    160
+}
+fn default_half_life_secs() -> u64 {
+    30
+}
+fn default_min_samples() -> f64 {
+    32.0
+}
+fn default_hot_share_factor() -> f64 {
+    1.0
+}
+fn default_probe_samples() -> usize {
+    64
+}
+fn default_confirm_probe_samples() -> usize {
+    1024
+}
+fn default_min_reuse_rate() -> f64 {
+    0.20
+}
+fn default_max_top_child_share() -> f64 {
+    0.85
+}
+fn default_idle_ttl_secs() -> u64 {
+    300
+}
+
+/// Hot-tunable prefix-hashing knobs carried inside a [`SelectorPolicy`].
+///
+/// Agents can swap `max_depth`, `mode`, `fixed_depth`, `min_reuse_rate`, etc.
+/// atomically at 0ms alongside `expr` as workload prefix shapes shift.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PrefixHashingConfig {
+    #[serde(default)]
+    pub mode: PrefixHashMode,
+    /// Canonical prompt chunk size in bytes (`>= 64`, default `4096`).
+    #[serde(default = "default_chunk_size")]
+    pub chunk_size: usize,
+    /// Maximum chunk depth inspected during adaptive probing (`>= 1`, default `160`).
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u16,
+    /// Explicit chunk depth used when `mode == PrefixHashMode::FixedDepth`.
+    #[serde(default)]
+    pub fixed_depth: u16,
+    /// Exponential-decay half-life in seconds for terminal traffic weights (`>= 1`).
+    #[serde(default = "default_half_life_secs")]
+    pub half_life_secs: u64,
+    /// Minimum request weight before hot-partition probing activates (`> 0`).
+    #[serde(default = "default_min_samples")]
+    pub min_samples: f64,
+    /// Hotness threshold multiplier relative to `1 / num_pools` (`> 0`).
+    #[serde(default = "default_hot_share_factor")]
+    pub hot_share_factor: f64,
+    /// Stage-1 probe sample window (`>= 1`).
+    #[serde(default = "default_probe_samples")]
+    pub probe_samples: usize,
+    /// Stage-2 depth-locked confirmation probe cap (`>= probe_samples`).
+    #[serde(default = "default_confirm_probe_samples")]
+    pub confirm_probe_samples: usize,
+    /// Minimum repeat fraction required to commit a split (`0.0..=1.0`).
+    #[serde(default = "default_min_reuse_rate")]
+    pub min_reuse_rate: f64,
+    /// Maximum share of the largest child bucket required to commit a split (`(0.0, 1.0]`).
+    #[serde(default = "default_max_top_child_share")]
+    pub max_top_child_share: f64,
+    /// Idle TTL in seconds before stale split entries are pruned (`>= 1`).
+    #[serde(default = "default_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for PrefixHashingConfig {
+    fn default() -> Self {
+        Self {
+            mode: PrefixHashMode::Adaptive,
+            chunk_size: default_chunk_size(),
+            max_depth: default_max_depth(),
+            fixed_depth: 0,
+            half_life_secs: default_half_life_secs(),
+            min_samples: default_min_samples(),
+            hot_share_factor: default_hot_share_factor(),
+            probe_samples: default_probe_samples(),
+            confirm_probe_samples: default_confirm_probe_samples(),
+            min_reuse_rate: default_min_reuse_rate(),
+            max_top_child_share: default_max_top_child_share(),
+            idle_ttl_secs: default_idle_ttl_secs(),
+        }
+    }
+}
+
+impl PrefixHashingConfig {
+    /// Validates all numeric bounds before compiling a [`SelectorPolicy`].
+    pub fn validate(&self) -> Result<(), SelectorError> {
+        let invalid = |msg: String| SelectorError::InvalidPrefixHashing { reason: msg };
+        if self.chunk_size < 64 {
+            return Err(invalid(format!(
+                "chunk_size must be >= 64 bytes, got {}",
+                self.chunk_size
+            )));
+        }
+        if self.max_depth == 0 {
+            return Err(invalid("max_depth must be >= 1".to_owned()));
+        }
+        if self.half_life_secs == 0 {
+            return Err(invalid("half_life_secs must be >= 1".to_owned()));
+        }
+        if !self.min_samples.is_finite() || self.min_samples <= 0.0 {
+            return Err(invalid(format!(
+                "min_samples must be finite and > 0, got {}",
+                self.min_samples
+            )));
+        }
+        if !self.hot_share_factor.is_finite() || self.hot_share_factor <= 0.0 {
+            return Err(invalid(format!(
+                "hot_share_factor must be finite and > 0, got {}",
+                self.hot_share_factor
+            )));
+        }
+        if self.probe_samples == 0 {
+            return Err(invalid("probe_samples must be >= 1".to_owned()));
+        }
+        if self.confirm_probe_samples < self.probe_samples {
+            return Err(invalid(format!(
+                "confirm_probe_samples ({}) must be >= probe_samples ({})",
+                self.confirm_probe_samples, self.probe_samples
+            )));
+        }
+        if !self.min_reuse_rate.is_finite() || !(0.0..=1.0).contains(&self.min_reuse_rate) {
+            return Err(invalid(format!(
+                "min_reuse_rate must be in [0.0, 1.0], got {}",
+                self.min_reuse_rate
+            )));
+        }
+        if !self.max_top_child_share.is_finite()
+            || self.max_top_child_share <= 0.0
+            || self.max_top_child_share > 1.0
+        {
+            return Err(invalid(format!(
+                "max_top_child_share must be in (0.0, 1.0], got {}",
+                self.max_top_child_share
+            )));
+        }
+        if self.idle_ttl_secs == 0 {
+            return Err(invalid("idle_ttl_secs must be >= 1".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// Fast zero-allocation 64-bit SplitMix64 finalizer used for deterministic HRW
+/// mixing inside ASL builtins (`hrw_rank_by`, `hrw_score_by`, `hrw_rank_at`,
+/// `hrw_score_at`).
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic 64-bit hash of an arbitrary string key for stateless HRW.
+#[inline]
+pub fn hrw_key_hash_str(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    splitmix64(h ^ (key.len() as u64))
+}
+
+/// Deterministic Highest-Random-Weight (HRW) score for `(key_hash, pool_id)`.
+#[inline]
+pub fn hrw_weight(key_hash: u64, pool_id: &str) -> u64 {
+    let mut h = splitmix64(key_hash ^ 0x517c_c1b7_2722_0a95);
+    for &b in pool_id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    splitmix64(h ^ (pool_id.len() as u64))
+}
+
+/// Normalizes a 64-bit HRW weight into `[0.0, 1.0)` (higher = stronger affinity).
+#[inline]
+pub fn hrw_score_unit(weight: u64) -> f64 {
+    // Use top 53 bits for exact IEEE-754 f64 representation in [0.0, 1.0).
+    ((weight >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Computes `pool_id`'s 0-based HRW rank among `candidates` (0 = highest weight).
+#[inline]
+fn hrw_rank_in_candidates(key_hash: u64, pool_id: &str, candidates: &[&str]) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let my_weight = hrw_weight(key_hash, pool_id);
+    let mut rank = 0usize;
+    for &other in candidates {
+        if other == pool_id {
+            continue;
+        }
+        let w = hrw_weight(key_hash, other);
+        if w > my_weight || (w == my_weight && other < pool_id) {
+            rank += 1;
+        }
+    }
+    rank
+}
+
 /// Serializable Selector Expression Language ("ASL") policy artifact.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -224,6 +451,10 @@ pub struct SelectorPolicy {
     /// Selection strategy over non-rejected `(pool, cost)` pairs.
     #[serde(default)]
     pub selection: SelectionMode,
+    /// Optional hot-tunable prefix-hashing configuration for `pool.hrw_rank`
+    /// and `pool.hrw_score`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_hashing: Option<PrefixHashingConfig>,
 }
 
 impl SelectorPolicy {
@@ -231,6 +462,9 @@ impl SelectorPolicy {
     /// zero-allocation [`CompiledSelector`].
     pub fn compile(&self) -> Result<CompiledSelector, SelectorError> {
         self.selection.validate()?;
+        if let Some(cfg) = &self.prefix_hashing {
+            cfg.validate()?;
+        }
         validate_selector_lists(&self.org_lists, "org_lists")?;
         validate_selector_lists(&self.app_lists, "app_lists")?;
 
@@ -272,6 +506,7 @@ impl SelectorPolicy {
             org_lists: compiler.compiled_org_lists,
             app_lists: compiler.compiled_app_lists,
             selection: self.selection.clone(),
+            prefix_hashing: self.prefix_hashing.clone(),
             inputs: compiler.inputs,
         })
     }
@@ -294,6 +529,21 @@ pub struct PoolEvalContext<'a> {
     pub weight: f64,
     pub in_flight: u64,
     pub max_concurrency: Option<u64>,
+    /// Uncached prompt tokens waiting for or undergoing prefill across the pool
+    /// (from Relay `PoolOccupancy::active_prefill_tokens`).
+    pub active_prefill_tokens: Option<u64>,
+    /// 0-based HRW consistent-hash rank of this pool for the request's active
+    /// key (`session` -> `prompt_cache_key` -> `prefix_hashing` adaptive/fixed).
+    pub hrw_rank: Option<usize>,
+    /// Normalized `[0.0, 1.0)` HRW weight for this pool (candidate-set
+    /// independent; higher = stronger affinity).
+    pub hrw_score: Option<f64>,
+    /// Optional per-depth chained prefix hashes for `hrw_rank_at(depth)` and
+    /// `hrw_score_at(depth)`. Empty when no prefix bytes/hashes are present.
+    pub prefix_chunk_hashes: &'a [u64],
+    /// Borrowed slice of eligible candidate pool IDs used by `hrw_rank_at` and
+    /// `hrw_rank_by` to compute exact 0-based ranks without allocating.
+    pub candidate_pool_ids: &'a [&'a str],
 }
 
 impl PoolEvalContext<'_> {
@@ -319,6 +569,12 @@ pub struct SelectorInputs {
     pub reads_kv: bool,
     /// True iff `pool.prefill_queue` is referenced.
     pub reads_prefill_queue: bool,
+    /// True iff `pool.active_prefill_tokens` is referenced.
+    pub reads_active_prefill_tokens: bool,
+    /// True iff `pool.hrw_rank`, `pool.hrw_score`, `hrw_rank_at`, or
+    /// `hrw_score_at` is referenced. Routers use this to gate prompt-body
+    /// prefix scanning (`PoolSelector::uses_prefix_key`).
+    pub reads_hrw: bool,
     /// True iff `pool.rtt_ms` is referenced.
     pub reads_rtt: bool,
     /// Every string literal compared against `pool.vp` / `pool.virtual_pool`
@@ -440,6 +696,9 @@ pub enum SelectorError {
     #[error("invalid selection mode: {reason}")]
     InvalidSelectionMode { reason: String },
 
+    #[error("invalid prefix_hashing config: {reason}")]
+    InvalidPrefixHashing { reason: String },
+
     #[error("division by literal zero is forbidden")]
     DivisionByZero,
 
@@ -458,6 +717,7 @@ pub struct CompiledSelector {
     org_lists: Vec<BTreeSet<String>>,
     app_lists: Vec<BTreeSet<String>>,
     selection: SelectionMode,
+    prefix_hashing: Option<PrefixHashingConfig>,
     inputs: SelectorInputs,
 }
 
@@ -465,6 +725,11 @@ impl CompiledSelector {
     /// Static signal and virtual-pool dependency metadata.
     pub fn inputs(&self) -> &SelectorInputs {
         &self.inputs
+    }
+
+    /// Optional hot-tunable prefix-hashing configuration attached to this policy.
+    pub fn prefix_hashing(&self) -> Option<&PrefixHashingConfig> {
+        self.prefix_hashing.as_ref()
     }
 
     /// Selection strategy (`ArgMin`, `Softmax`, or `TopKRandom`).
@@ -542,7 +807,7 @@ impl CompiledSelector {
                     tier_summary.total_probes += 1;
 
                     let mut accepted_any = false;
-                    for &vp in known_vps {
+                    for (vp_idx, &vp) in known_vps.iter().enumerate() {
                         let pool = PoolEvalContext {
                             virtual_pool: vp,
                             pool_id: vp,
@@ -558,6 +823,11 @@ impl CompiledSelector {
                             weight: 1.0,
                             in_flight: (load * 100.0) as u64,
                             max_concurrency: Some(100),
+                            active_prefill_tokens: Some(0),
+                            hrw_rank: Some(vp_idx),
+                            hrw_score: Some(hrw_score_unit(hrw_weight(0x1234_5678, vp))),
+                            prefix_chunk_hashes: &[0x1234_5678, 0x9abc_def0],
+                            candidate_pool_ids: known_vps,
                         };
                         if self.eval(&req, &pool).is_some() {
                             accepted_any = true;
@@ -609,6 +879,10 @@ impl CompiledSelector {
                 ReqField::PrefixReuse => {
                     EvalVal::OptNum(req.prefix_reuse.filter(|v| v.is_finite()))
                 }
+                ReqField::EstimatedPromptTokens => {
+                    EvalVal::OptNum(req.estimated_prompt_tokens.map(|v| v as f64))
+                }
+                ReqField::PromptCacheKey => EvalVal::OptStr(req.prompt_cache_key.as_deref()),
                 ReqField::Stream => EvalVal::OptBool(req.stream),
                 ReqField::HasSession => EvalVal::Bool(req.has_session),
             }),
@@ -651,6 +925,13 @@ impl CompiledSelector {
                 PoolField::InFlight => EvalVal::Num(pool.in_flight as f64),
                 PoolField::MaxConcurrency => {
                     EvalVal::OptNum(pool.max_concurrency.map(|v| v as f64))
+                }
+                PoolField::ActivePrefillTokens => {
+                    EvalVal::OptNum(pool.active_prefill_tokens.map(|v| v as f64))
+                }
+                PoolField::HrwRank => EvalVal::OptNum(pool.hrw_rank.map(|v| v as f64)),
+                PoolField::HrwScore => {
+                    EvalVal::OptNum(pool.hrw_score.filter(|v| v.is_finite()))
                 }
                 PoolField::IsPinned => EvalVal::Bool(pool.is_pinned),
                 PoolField::IsLocalRegion => EvalVal::Bool(pool.is_local_region),
@@ -844,6 +1125,52 @@ impl CompiledSelector {
                     s.is_some_and(|needle| members.contains(needle)),
                 ))
             }
+            IrExpr::HrwRankAt(depth_expr) => {
+                let d = self.eval_node(depth_expr, req, pool, slots)?.as_num()?;
+                if !d.is_finite() || d < 0.0 || pool.prefix_chunk_hashes.is_empty() {
+                    return Ok(EvalVal::OptNum(None));
+                }
+                let idx = d.trunc() as usize;
+                let Some(&chunk_hash) = pool.prefix_chunk_hashes.get(idx) else {
+                    return Ok(EvalVal::OptNum(None));
+                };
+                let rank = hrw_rank_in_candidates(chunk_hash, pool.pool_id, pool.candidate_pool_ids);
+                Ok(EvalVal::OptNum(Some(rank as f64)))
+            }
+            IrExpr::HrwScoreAt(depth_expr) => {
+                let d = self.eval_node(depth_expr, req, pool, slots)?.as_num()?;
+                if !d.is_finite() || d < 0.0 || pool.prefix_chunk_hashes.is_empty() {
+                    return Ok(EvalVal::OptNum(None));
+                }
+                let idx = d.trunc() as usize;
+                let Some(&chunk_hash) = pool.prefix_chunk_hashes.get(idx) else {
+                    return Ok(EvalVal::OptNum(None));
+                };
+                Ok(EvalVal::OptNum(Some(hrw_score_unit(hrw_weight(
+                    chunk_hash,
+                    pool.pool_id,
+                )))))
+            }
+            IrExpr::HrwRankBy(key_expr) => {
+                let key = match self.eval_node(key_expr, req, pool, slots)? {
+                    EvalVal::Str(s) => s,
+                    _ => return Err(EvalAbort),
+                };
+                let key_hash = hrw_key_hash_str(key);
+                let rank = hrw_rank_in_candidates(key_hash, pool.pool_id, pool.candidate_pool_ids);
+                Ok(EvalVal::Num(rank as f64))
+            }
+            IrExpr::HrwScoreBy(key_expr) => {
+                let key = match self.eval_node(key_expr, req, pool, slots)? {
+                    EvalVal::Str(s) => s,
+                    _ => return Err(EvalAbort),
+                };
+                let key_hash = hrw_key_hash_str(key);
+                Ok(EvalVal::Num(hrw_score_unit(hrw_weight(
+                    key_hash,
+                    pool.pool_id,
+                ))))
+            }
         }
     }
 }
@@ -968,6 +1295,8 @@ enum ReqField {
     InputTokens,
     MaxTokens,
     PrefixReuse,
+    EstimatedPromptTokens,
+    PromptCacheKey,
     Stream,
     HasSession,
 }
@@ -986,6 +1315,9 @@ enum PoolField {
     Weight,
     InFlight,
     MaxConcurrency,
+    ActivePrefillTokens,
+    HrwRank,
+    HrwScore,
     IsPinned,
     IsLocalRegion,
 }
@@ -1109,6 +1441,10 @@ enum IrExpr {
         expr: Box<IrExpr>,
         list_idx: usize,
     },
+    HrwRankAt(Box<IrExpr>),
+    HrwScoreAt(Box<IrExpr>),
+    HrwRankBy(Box<IrExpr>),
+    HrwScoreBy(Box<IrExpr>),
 }
 
 fn is_unconditional_reject(expr: &IrExpr) -> bool {
@@ -2074,6 +2410,10 @@ impl<'a> Compiler<'a> {
                     "input_tokens" => (ReqField::InputTokens, ExprType::OptNum),
                     "max_tokens" => (ReqField::MaxTokens, ExprType::OptNum),
                     "prefix_reuse" => (ReqField::PrefixReuse, ExprType::OptNum),
+                    "estimated_prompt_tokens" => {
+                        (ReqField::EstimatedPromptTokens, ExprType::OptNum)
+                    }
+                    "prompt_cache_key" => (ReqField::PromptCacheKey, ExprType::OptStr),
                     "stream" => (ReqField::Stream, ExprType::OptBool),
                     "has_session" => (ReqField::HasSession, ExprType::Bool),
                     other => {
@@ -2108,6 +2448,18 @@ impl<'a> Compiler<'a> {
                     "weight" => (PoolField::Weight, ExprType::Num, false),
                     "in_flight" => (PoolField::InFlight, ExprType::Num, false),
                     "max_concurrency" => (PoolField::MaxConcurrency, ExprType::OptNum, false),
+                    "active_prefill_tokens" => {
+                        self.inputs.reads_active_prefill_tokens = true;
+                        (PoolField::ActivePrefillTokens, ExprType::OptNum, false)
+                    }
+                    "hrw_rank" => {
+                        self.inputs.reads_hrw = true;
+                        (PoolField::HrwRank, ExprType::OptNum, false)
+                    }
+                    "hrw_score" => {
+                        self.inputs.reads_hrw = true;
+                        (PoolField::HrwScore, ExprType::OptNum, false)
+                    }
                     "is_pinned" => {
                         self.inputs.reads_affinity = true;
                         (PoolField::IsPinned, ExprType::Bool, false)
@@ -2396,6 +2748,53 @@ impl<'a> Compiler<'a> {
                         false,
                     ))
                 }
+            }
+            "hrw_rank_at" | "hrw_score_at" => {
+                if args.len() != 1 {
+                    return Err(SelectorError::InvalidArity {
+                        name: name.to_owned(),
+                        expected: "1",
+                        got: args.len(),
+                    });
+                }
+                let (depth_ir, depth_ty, _) = self.compile_expr(&args[0], depth + 1)?;
+                if depth_ty != ExprType::Num {
+                    return Err(SelectorError::TypeMismatch {
+                        context: "hrw_*_at depth argument",
+                        expected: "Num".to_owned(),
+                        found: depth_ty.to_string(),
+                    });
+                }
+                self.inputs.reads_hrw = true;
+                let node = if name == "hrw_rank_at" {
+                    IrExpr::HrwRankAt(Box::new(depth_ir))
+                } else {
+                    IrExpr::HrwScoreAt(Box::new(depth_ir))
+                };
+                Ok((node, ExprType::OptNum, false))
+            }
+            "hrw_rank_by" | "hrw_score_by" => {
+                if args.len() != 1 {
+                    return Err(SelectorError::InvalidArity {
+                        name: name.to_owned(),
+                        expected: "1",
+                        got: args.len(),
+                    });
+                }
+                let (key_ir, key_ty, _) = self.compile_expr(&args[0], depth + 1)?;
+                if key_ty != ExprType::Str {
+                    return Err(SelectorError::TypeMismatch {
+                        context: "hrw_*_by key argument",
+                        expected: "Str".to_owned(),
+                        found: key_ty.to_string(),
+                    });
+                }
+                let node = if name == "hrw_rank_by" {
+                    IrExpr::HrwRankBy(Box::new(key_ir))
+                } else {
+                    IrExpr::HrwScoreBy(Box::new(key_ir))
+                };
+                Ok((node, ExprType::Num, false))
             }
             other => Err(SelectorError::UnknownFunction {
                 name: other.to_owned(),
@@ -2750,6 +3149,7 @@ impl RoutingPolicy {
             app_lists: self.app_lists.clone(),
             expr: out,
             selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
         }
     }
 
@@ -2994,6 +3394,11 @@ mod tests {
             weight: 1.0,
             in_flight: 5,
             max_concurrency: Some(20),
+            active_prefill_tokens: None,
+            hrw_rank: None,
+            hrw_score: None,
+            prefix_chunk_hashes: &[],
+            candidate_pool_ids: &[],
         }
     }
 
@@ -3009,6 +3414,7 @@ mod tests {
             )]),
             expr: expr.to_owned(),
             selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
         }
     }
 
@@ -3521,5 +3927,138 @@ mod tests {
         };
         let compiled_no_aff = no_aff_legacy.to_selector_policy().compile().unwrap();
         assert!(!compiled_no_aff.inputs().reads_affinity);
+    }
+
+    #[test]
+    fn hrw_and_prefill_signals_static_gating_and_evaluation() {
+        // Without HRW / active_prefill_tokens references, static flags stay false.
+        let basic = policy("pool.load").compile().unwrap();
+        assert!(!basic.inputs().reads_hrw);
+        assert!(!basic.inputs().reads_active_prefill_tokens);
+
+        // PR #20508-equivalent bounded-load HRW + proportional active_prefill_tokens spillover.
+        let expr = "let eff_tok = max(coalesce(req.input_tokens, coalesce(req.estimated_prompt_tokens, 1024.0)), 1024.0); \
+            let rank = coalesce(pool.hrw_rank, 0.0); \
+            let prefill_cost = coalesce(pool.active_prefill_tokens, 0.0) / (2.5 * eff_tok); \
+            let overloaded = if(pool.load >= 0.80, 1000.0 + pool.load * 100.0, 0.0); \
+            let remote = if(pool.is_local_region, 0.0, 10000.0 + pool.rtt_ms); \
+            remote + overloaded + rank + prefill_cost";
+        let compiled = policy(expr).compile().unwrap();
+        assert!(compiled.inputs().reads_hrw);
+        assert!(compiled.inputs().reads_active_prefill_tokens);
+        assert!(!compiled.inputs().reads_affinity);
+
+        let req = ArrivalContext {
+            estimated_prompt_tokens: Some(4096),
+            prompt_cache_key: Some("ck-1".to_owned()),
+            ..ArrivalContext::default()
+        };
+        let mut home = base_pool("vp-a");
+        home.pool_id = "p0";
+        home.hrw_rank = Some(0);
+        home.active_prefill_tokens = Some(12_000);
+
+        let mut backup = base_pool("vp-a");
+        backup.pool_id = "p1";
+        backup.hrw_rank = Some(1);
+        backup.active_prefill_tokens = Some(0);
+
+        // Home excess = 12_000 > 2.5 * 4096 (10_240), so backup beats home.
+        let s_home = compiled.eval(&req, &home).unwrap();
+        let s_backup = compiled.eval(&req, &backup).unwrap();
+        assert!(s_backup < s_home, "expected prefill spillover: {s_backup} < {s_home}");
+
+        // Below spillover margin (8_000 < 10_240), home stays preferred.
+        home.active_prefill_tokens = Some(8_000);
+        assert!(compiled.eval(&req, &home).unwrap() < compiled.eval(&req, &backup).unwrap());
+    }
+
+    #[test]
+    fn hrw_depth_and_key_builtins_produce_bijective_ranks_and_scores() {
+        let by_rank = policy("hrw_rank_by(coalesce(req.prompt_cache_key, 'fallback'))")
+            .compile()
+            .unwrap();
+        // Key-based stateless HRW does not require prompt-body prefix scanning.
+        assert!(!by_rank.inputs().reads_hrw);
+
+        let at_rank = policy("coalesce(hrw_rank_at(1.0), 99.0)")
+            .compile()
+            .unwrap();
+        assert!(at_rank.inputs().reads_hrw);
+
+        let at_score = policy("coalesce(hrw_score_at(1.0), -1.0)")
+            .compile()
+            .unwrap();
+        assert!(at_score.inputs().reads_hrw);
+
+        let by_score = policy("hrw_score_by(coalesce(req.app_id, 'default'))")
+            .compile()
+            .unwrap();
+
+        let candidates = ["p0", "p1", "p2", "p3"];
+        let chunks = [0x1111_2222_3333_4444u64, 0xaaaa_bbbb_cccc_dddd];
+        let req = ArrivalContext {
+            prompt_cache_key: Some("tenant-key-42".to_owned()),
+            app_id: Some("code-agent".to_owned()),
+            ..ArrivalContext::default()
+        };
+
+        let mut key_ranks = BTreeSet::new();
+        let mut depth_ranks = BTreeSet::new();
+        for &pid in &candidates {
+            let mut pool = base_pool("vp-a");
+            pool.pool_id = pid;
+            pool.prefix_chunk_hashes = &chunks;
+            pool.candidate_pool_ids = &candidates;
+
+            key_ranks.insert(by_rank.eval(&req, &pool).unwrap() as usize);
+            depth_ranks.insert(at_rank.eval(&req, &pool).unwrap() as usize);
+
+            let sc1 = at_score.eval(&req, &pool).unwrap();
+            let sc2 = by_score.eval(&req, &pool).unwrap();
+            assert!((0.0..1.0).contains(&sc1));
+            assert!((0.0..1.0).contains(&sc2));
+        }
+        assert_eq!(key_ranks, BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(depth_ranks, BTreeSet::from([0, 1, 2, 3]));
+
+        // Out-of-bounds depth yields None -> coalesce fallback 99.0.
+        let oob = policy("coalesce(hrw_rank_at(5.0), 99.0)").compile().unwrap();
+        let mut pool = base_pool("vp-a");
+        pool.prefix_chunk_hashes = &chunks;
+        pool.candidate_pool_ids = &candidates;
+        assert_eq!(oob.eval(&req, &pool), Some(99.0));
+    }
+
+    #[test]
+    fn prefix_hashing_config_validates_bounds_and_serde_roundtrips() {
+        let mut pol = policy("coalesce(pool.hrw_rank, 0.0)");
+        pol.prefix_hashing = Some(PrefixHashingConfig {
+            mode: PrefixHashMode::Adaptive,
+            max_depth: 64,
+            min_reuse_rate: 0.25,
+            ..PrefixHashingConfig::default()
+        });
+        let compiled = pol.compile().unwrap();
+        assert_eq!(compiled.prefix_hashing().unwrap().max_depth, 64);
+
+        let json = serde_json::to_string(&pol).unwrap();
+        let roundtrip: SelectorPolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, pol);
+
+        // Invalid chunk_size (< 64) and max_depth (0) must fail compile().
+        let mut bad = pol.clone();
+        bad.prefix_hashing.as_mut().unwrap().chunk_size = 32;
+        assert!(matches!(
+            bad.compile(),
+            Err(SelectorError::InvalidPrefixHashing { .. })
+        ));
+
+        let mut bad2 = pol.clone();
+        bad2.prefix_hashing.as_mut().unwrap().max_depth = 0;
+        assert!(matches!(
+            bad2.compile(),
+            Err(SelectorError::InvalidPrefixHashing { .. })
+        ));
     }
 }

@@ -30,7 +30,9 @@ use dynamo_global_router::virtual_clock::{
     VirtualAffinityBackend, VirtualAffinityPolicy, VirtualAffinityStoreConfig, VirtualPolicy,
     VirtualRouterGroup, VirtualSelectorPool,
 };
-use dynamo_global_router::{LoadReport, Pool, RelaySource, RoutingRequest};
+use dynamo_global_router::{
+    AdaptivePrefixTelemetry, LoadReport, Pool, RelaySource, RoutingRequest,
+};
 use serde_json::Value;
 use url::Url;
 
@@ -151,6 +153,19 @@ impl DynamoGlobalRouter {
         &self.backend
     }
 
+    /// Returns per-region point-in-time [`AdaptivePrefixTelemetry`] snapshots
+    /// for all regions where an HRW-reading ASL selector has run.
+    pub fn prefix_hasher_telemetry_by_region(&self) -> BTreeMap<String, AdaptivePrefixTelemetry> {
+        self.routers
+            .iter()
+            .filter_map(|(region, group)| {
+                group
+                    .prefix_hasher_telemetry()
+                    .map(|telem| (region.clone(), telem))
+            })
+            .collect()
+    }
+
     fn active_selector_and_arrival(
         &self,
         request: &FleetRoutingRequest<'_>,
@@ -178,6 +193,7 @@ fn fallback_arrival_from_request(request: &FleetRoutingRequest<'_>) -> ArrivalCo
         org_id: (!request.tenant_id.is_empty()).then(|| request.tenant_id.to_owned()),
         region: Some(request.client_region.to_owned()),
         input_tokens: Some(request.input_tokens as u64),
+        estimated_prompt_tokens: Some(request.input_tokens as u64),
         has_session: request.session_id.is_some(),
         ..ArrivalContext::default()
     }
@@ -265,7 +281,7 @@ impl FleetRouter for DynamoGlobalRouter {
             in_flight: load.in_flight,
             generating: load.generating,
             max_concurrency: Some(load.max_concurrency),
-            active_prefill_tokens: None,
+            active_prefill_tokens: load.active_prefill_tokens,
             window,
         };
         group.broadcast_load_report(&pool.id, source, report, now_ms);
@@ -322,6 +338,8 @@ impl FleetRouter for DynamoGlobalRouter {
             let routing_req = RoutingRequest::new(request.model)
                 .with_session(request.session_id)
                 .with_tenant(&tenant_hash)
+                .with_prefix_hashes((!request.prefix_hashes.is_empty()).then_some(request.prefix_hashes))
+                .with_estimated_prompt_tokens(Some(request.input_tokens as u64))
                 .with_arrival(Some(&arrival));
             let decision = group.select_with_selector_at(
                 now_ms,
@@ -527,6 +545,8 @@ fn to_arrival_context(ctx: &FleetArrivalContext<'_>) -> ArrivalContext {
         region: ctx.region.map(ToOwned::to_owned),
         sla_tier: ctx.sla_tier.map(ToOwned::to_owned),
         input_tokens: Some(ctx.input_tokens),
+        estimated_prompt_tokens: Some(ctx.input_tokens),
+        prompt_cache_key: None,
         max_tokens: ctx.max_tokens,
         stream: Some(ctx.stream),
         has_session: ctx.has_session,

@@ -126,6 +126,14 @@ pub struct ArrivalContext {
     /// overlap or prior session turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_reuse: Option<f64>,
+    /// Fast arrival-time prompt token estimate (e.g., `prompt_bytes / 4`) when
+    /// exact tokenization is skipped on the frontend hot path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_prompt_tokens: Option<u64>,
+    /// Explicit cache-affinity key from the request body (e.g., OpenAI's
+    /// `prompt_cache_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     /// Arrival-time request parameters (e.g., `temperature`, `reasoning_effort`,
     /// `tool_choice`, `response_format`, `service_tier`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1200,6 +1208,8 @@ mod tests {
             stream: Some(true),
             has_session: true,
             prefix_reuse: Some(0.5),
+            estimated_prompt_tokens: None,
+            prompt_cache_key: None,
             request_params: BTreeMap::from([
                 ("temperature".to_owned(), ParamValue::Float(0.2)),
                 ("n".to_owned(), ParamValue::Int(2)),

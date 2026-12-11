@@ -30,6 +30,9 @@ pub struct RoutingRequest<'a> {
     /// populated only when the active selector opts in via
     /// [`PoolSelector::uses_prefix_key`].
     pub prefix: Option<PromptPrefix<'a>>,
+    /// Pre-hashed prefix block hashes (e.g., from offline fleet traces) when
+    /// raw prompt bytes are unavailable.
+    pub prefix_hashes: Option<&'a [u64]>,
     /// Rough prompt size in tokens (e.g. `bytes / 4`), used by prefill-aware
     /// spillover heuristics without tokenizing on the Global Frontend hot path.
     pub estimated_prompt_tokens: Option<u64>,
@@ -52,6 +55,7 @@ impl<'a> RoutingRequest<'a> {
             session: None,
             prompt_cache_key: None,
             prefix: None,
+            prefix_hashes: None,
             estimated_prompt_tokens: None,
             tenant: ANONYMOUS_TENANT,
             arrival: None,
@@ -71,6 +75,11 @@ impl<'a> RoutingRequest<'a> {
 
     pub fn with_prefix(mut self, prefix: Option<PromptPrefix<'a>>) -> Self {
         self.prefix = prefix;
+        self
+    }
+
+    pub fn with_prefix_hashes(mut self, prefix_hashes: Option<&'a [u64]>) -> Self {
+        self.prefix_hashes = prefix_hashes;
         self
     }
 

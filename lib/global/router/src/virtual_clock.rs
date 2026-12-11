@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dynamo_global_common::{
-    ArrivalContext, CompiledSelector, PoolEvalContext, PoolId, RolloutPhase,
+    ArrivalContext, CompiledSelector, PoolEvalContext, PoolId, PrefixHashingConfig, RolloutPhase,
 };
 use parking_lot::Mutex;
 
@@ -23,8 +23,11 @@ use crate::affinity::{
     ANONYMOUS_TENANT, AffinityBinding, AffinityConfig, AffinityError, AffinityKey, AffinityStats,
     Breaker, CacheStats, Expected, StoreBackedSessionAffinity, WriteOutcome, headroom, place_at,
 };
+use crate::consistent_hash::{AdaptivePrefixHasher, AdaptivePrefixTelemetry};
 use crate::load::{InFlightGuard, InFlightTracker};
-use crate::policy::{SelectorPoolCandidate, next_u01, select_with_compiled_selector};
+use crate::policy::{
+    SelectorPoolCandidate, compute_hrw_for_candidates, next_u01, select_with_compiled_selector,
+};
 use crate::pool::Pool;
 use crate::selector::{Cursors, RoutingRequest, reachable};
 use crate::signals::{LoadReport, PoolSignals, RelaySource};
@@ -455,6 +458,7 @@ struct VirtualReplica {
     cache: Option<VirtualAffinityCache>,
     affinity_stats: Arc<AffinityStats>,
     cache_stats: Arc<CacheStats>,
+    prefix_hasher: Mutex<Option<(PrefixHashingConfig, Arc<AdaptivePrefixHasher>)>>,
     requests: AtomicU64,
 }
 
@@ -528,6 +532,7 @@ impl VirtualRouterGroup {
                 cache,
                 affinity_stats,
                 cache_stats,
+                prefix_hasher: Mutex::new(None),
                 requests: AtomicU64::new(0),
             });
         }
@@ -548,6 +553,33 @@ impl VirtualRouterGroup {
 
     pub fn replica_count(&self) -> usize {
         self.replicas.len()
+    }
+
+    /// Aggregates point-in-time [`AdaptivePrefixTelemetry`] across all replicas
+    /// in this regional group, or returns `None` if no HRW-reading ASL selector
+    /// has run yet.
+    pub fn prefix_hasher_telemetry(&self) -> Option<AdaptivePrefixTelemetry> {
+        let mut combined = AdaptivePrefixTelemetry::default();
+        let mut any = false;
+        for replica in &self.replicas {
+            let guard = replica.prefix_hasher.lock();
+            if let Some((_, hasher)) = guard.as_ref() {
+                let snap = hasher.snapshot_telemetry();
+                any = true;
+                combined.splits_committed += snap.splits_committed;
+                combined.splits_rejected += snap.splits_rejected;
+                combined.splits_pruned += snap.splits_pruned;
+                combined.active_scopes += snap.active_scopes;
+                combined.active_splits += snap.active_splits;
+                combined.max_active_split_depth = combined
+                    .max_active_split_depth
+                    .max(snap.max_active_split_depth);
+                for (depth, count) in snap.split_depth_histogram {
+                    *combined.split_depth_histogram.entry(depth).or_insert(0) += count;
+                }
+            }
+        }
+        any.then_some(combined)
     }
 
     fn instant_at(&self, now_ms: f64) -> Instant {
@@ -819,6 +851,8 @@ impl VirtualRouterGroup {
                     model: Some(request.model.to_owned()),
                     org_id: (request.tenant != ANONYMOUS_TENANT).then(|| request.tenant.to_owned()),
                     has_session: request.session.is_some(),
+                    estimated_prompt_tokens: request.estimated_prompt_tokens,
+                    prompt_cache_key: request.prompt_cache_key.map(str::to_owned),
                     ..ArrivalContext::default()
                 };
                 &owned_arrival
@@ -828,24 +862,55 @@ impl VirtualRouterGroup {
         let has_draining = live.iter().any(|c| c.phase == RolloutPhase::Draining);
         let needs_affinity_read = compiled.inputs().reads_affinity || has_draining;
 
-        let build_candidates = |pinned_id: Option<&PoolId>| -> Vec<SelectorPoolCandidate<'_, '_>> {
-            live.iter()
+        let pick_pool = |pinned_id: Option<&PoolId>| -> Option<&Pool> {
+            // Preserve sticky sessions pinned to a Draining pool.
+            if let Some(pid) = pinned_id
+                && let Some(draining) = live
+                    .iter()
+                    .find(|c| c.phase == RolloutPhase::Draining && c.pool.id == *pid)
+            {
+                return Some(draining.pool);
+            }
+            let eligible_live: Vec<VirtualSelectorPool<'_>> = live
+                .iter()
+                .copied()
                 .filter(|c| {
                     matches!(c.phase, RolloutPhase::Active | RolloutPhase::Canary) && c.weight > 0.0
                 })
-                .map(|c| {
+                .collect();
+            if eligible_live.is_empty() {
+                return None;
+            }
+            let candidate_pool_ids: Vec<&str> = eligible_live.iter().map(|c| c.pool_name).collect();
+            let hrw = compute_hrw_for_candidates(
+                compiled,
+                &replica.prefix_hasher,
+                request,
+                &candidate_pool_ids,
+                now_instant,
+            );
+            let scored_candidates: Vec<SelectorPoolCandidate<'_, '_>> = eligible_live
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| {
                     let occupancy = replica.signals.occupancy_at(&c.pool.id, now_instant);
                     let (sig_in_flight, sig_max_conc) =
                         replica.signals.load_counts_at(&c.pool.id, now_instant);
                     let max_concurrency = sig_max_conc.or(c.max_concurrency);
-                    let (load, slots, kv_util, in_flight) = match occupancy {
-                        Some(occ) => (occ.load, occ.slots, occ.kv.unwrap_or(0.0), sig_in_flight),
+                    let (load, slots, kv_util, in_flight, active_prefill_tokens) = match occupancy {
+                        Some(occ) => (
+                            occ.load,
+                            occ.slots,
+                            occ.kv.unwrap_or(0.0),
+                            sig_in_flight,
+                            occ.active_prefill_tokens,
+                        ),
                         None => {
                             let inf = c.fallback_in_flight.unwrap_or(sig_in_flight);
                             let sl = max_concurrency
                                 .filter(|&cap| cap > 0)
                                 .map_or(0.0, |cap| inf as f64 / cap as f64);
-                            (sl, sl, 0.0, inf)
+                            (sl, sl, 0.0, inf, None)
                         }
                     };
                     let prefill_queue = replica
@@ -872,26 +937,16 @@ impl VirtualRouterGroup {
                             weight: c.weight,
                             in_flight,
                             max_concurrency,
+                            active_prefill_tokens,
+                            hrw_rank: hrw.ranks[idx],
+                            hrw_score: hrw.scores[idx],
+                            prefix_chunk_hashes: &hrw.chunk_hashes,
+                            candidate_pool_ids: &candidate_pool_ids,
                         },
                         weighted_rollout_vp: c.phase == RolloutPhase::Canary,
                     }
                 })
-                .collect()
-        };
-
-        let pick_pool = |pinned_id: Option<&PoolId>| -> Option<&Pool> {
-            // Preserve sticky sessions pinned to a Draining pool.
-            if let Some(pid) = pinned_id
-                && let Some(draining) = live
-                    .iter()
-                    .find(|c| c.phase == RolloutPhase::Draining && c.pool.id == *pid)
-            {
-                return Some(draining.pool);
-            }
-            let scored_candidates = build_candidates(pinned_id);
-            if scored_candidates.is_empty() {
-                return None;
-            }
+                .collect();
             let u01 = next_u01(&replica.rng_state);
             let tie_turn = replica.lif_ties.fetch_add(1, Ordering::Relaxed);
             select_with_compiled_selector(
@@ -1645,6 +1700,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "if(coalesce(req.input_tokens, 0) <= 2048, if(pool.vp == 'short', pool.load, pool.load + 10.0), if(pool.vp == 'long', pool.load, pool.load + 10.0))".to_owned(),
                 selection: SelectionMode::ArgMin,
+                prefix_hashing: None,
             }
             .compile()
             .unwrap(),
@@ -1688,6 +1744,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "if(pool.is_pinned, 0.0, 5.0)".to_owned(),
                 selection: SelectionMode::ArgMin,
+                prefix_hashing: None,
             }
             .compile()
             .unwrap(),
@@ -1728,6 +1785,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "if(pool.load < 0.0, 0.0, reject)".to_owned(),
                 selection: SelectionMode::ArgMin,
+                prefix_hashing: None,
             }
             .compile()
             .unwrap(),
@@ -1753,6 +1811,7 @@ mod tests {
                 app_lists: BTreeMap::new(),
                 expr: "if(pool.vp == 'a', 1.0, 2.0)".to_owned(),
                 selection: SelectionMode::TopKRandom { k: 2, epsilon: 0.0 },
+                prefix_hashing: None,
             }
             .compile()
             .unwrap(),
@@ -1779,5 +1838,79 @@ mod tests {
             }
         }
         assert!(a_cnt > 25 && b_cnt > 25, "a={a_cnt} b={b_cnt}");
+    }
+
+    #[test]
+    fn virtual_selector_adaptive_prefix_hashes_commits_splits_and_reports_telemetry() {
+        use dynamo_global_common::{PrefixHashMode, PrefixHashingConfig, SelectionMode, SelectorPolicy};
+
+        let p0 = regional_pool("us-east-2", "p0", "qwen", &["http://p0:8000"]);
+        let p1 = regional_pool("us-east-2", "p1", "qwen", &["http://p1:8000"]);
+        let p2 = regional_pool("us-east-2", "p2", "qwen", &["http://p2:8000"]);
+        let p3 = regional_pool("us-east-2", "p3", "qwen", &["http://p3:8000"]);
+        let pools = [&p0, &p1, &p2, &p3];
+        let vp_map = HashMap::from([
+            (p0.id.clone(), "p0".to_owned()),
+            (p1.id.clone(), "p1".to_owned()),
+            (p2.id.clone(), "p2".to_owned()),
+            (p3.id.clone(), "p3".to_owned()),
+        ]);
+
+        let adaptive_sel = Arc::new(
+            SelectorPolicy {
+                org_lists: BTreeMap::new(),
+                app_lists: BTreeMap::new(),
+                expr: "coalesce(pool.hrw_rank, 0)".to_owned(),
+                selection: SelectionMode::ArgMin,
+                prefix_hashing: Some(PrefixHashingConfig {
+                    mode: PrefixHashMode::Adaptive,
+                    chunk_size: 64,
+                    max_depth: 8,
+                    min_samples: 8.0,
+                    hot_share_factor: 1.5,
+                    probe_samples: 12,
+                    confirm_probe_samples: 24,
+                    min_reuse_rate: 0.4,
+                    max_top_child_share: 0.6,
+                    ..PrefixHashingConfig::default()
+                }),
+            }
+            .compile()
+            .unwrap(),
+        );
+        let group = VirtualRouterGroup::new(
+            "us-east-2",
+            1,
+            VirtualPolicy::Selector(
+                VirtualSelectorPolicy::new(adaptive_sel).with_virtual_pools(vp_map),
+            ),
+            None,
+        );
+
+        // Shared 2-block system prompt [1001, 1002], diverging at depth 2 into 4 reused sub-prefixes.
+        let mut distinct_after_split = std::collections::HashSet::new();
+        for i in 0..80u64 {
+            let sub_branch = 5000 + (i % 4);
+            let hashes = [1001u64, 1002, sub_branch, 9000 + i];
+            let req = RoutingRequest::new("qwen").with_prefix_hashes(Some(&hashes));
+            let dec = group.select_at((i * 10) as f64, &req, &pools).unwrap();
+            if i >= 40 {
+                distinct_after_split.insert(dec.pool_id);
+            }
+        }
+
+        let telem = group
+            .prefix_hasher_telemetry()
+            .expect("telemetry must be populated after HRW requests");
+        assert!(
+            telem.splits_committed >= 1,
+            "expected adaptive split to commit on shared prefix diverging into 4 reused branches: {telem:?}"
+        );
+        assert!(telem.active_splits >= 1);
+        assert_eq!(telem.max_active_split_depth, 2);
+        assert!(
+            distinct_after_split.len() >= 2,
+            "expected traffic to fan out across multiple pools after split, got {distinct_after_split:?}"
+        );
     }
 }

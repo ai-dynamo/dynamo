@@ -62,8 +62,8 @@ pub use routing_policy::{
 };
 pub use selector_expr::{
     CompiledSelector, ExprType, MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_BYTES, PoolEvalContext,
-    SelectionMode, SelectorAuditReport, SelectorError, SelectorInputs, SelectorPolicy,
-    TierAuditSummary,
+    PrefixHashMode, PrefixHashingConfig, SelectionMode, SelectorAuditReport, SelectorError,
+    SelectorInputs, SelectorPolicy, TierAuditSummary, hrw_key_hash_str, hrw_score_unit, hrw_weight,
 };
 pub use virtual_pool::{
     MAX_IDENTIFIER_LEN, RolloutId, RolloutPhase, VirtualPoolBinding, VirtualPoolBindingError,

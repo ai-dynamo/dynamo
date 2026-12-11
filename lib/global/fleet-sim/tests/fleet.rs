@@ -1179,3 +1179,142 @@ fn online_stepping_mcp_multi_point_asl_plan_change_budget_and_causality() {
     assert!(out_dir.path().join("summary.json").exists());
     assert!(out_dir.path().join("agent_actions.jsonl").exists());
 }
+
+#[test]
+fn fleet_sim_mcp_exposes_adaptive_prefix_hasher_telemetry_and_hotswaps_depth() {
+    use dynamo_global_fleet_sim::{FleetSimMcpServer, OnlineFleetSession, OnlineSessionOptions};
+    use serde_json::json;
+
+    // 80 requests sharing a 2-block system prompt [1001, 1002], diverging at depth 2 into
+    // 4 reused branches [5000..5003] across 4 equal pools.
+    let trace_requests: Vec<serde_json::Value> = (0..80u64)
+        .map(|i| {
+            json!({
+                "request_id": format!("req-{i}"),
+                "arrival_ms": (i * 10) as f64,
+                "model": "m",
+                "client_region": "east",
+                "sla_tier": "interactive",
+                "input_tokens": 512,
+                "output_tokens": 8,
+                "prefix_hashes": [1001u64, 1002, 5000 + (i % 4), 9000 + i],
+            })
+        })
+        .collect();
+
+    let cfg_val = json!({
+        "seed": 7,
+        "regions": ["east"],
+        "pools": [
+            { "id": "p0", "virtual_pool_id": "vp0", "region": "east", "model": "m", "engine": { "hardware": "H200", "replicas": 1 } },
+            { "id": "p1", "virtual_pool_id": "vp1", "region": "east", "model": "m", "engine": { "hardware": "H200", "replicas": 1 } },
+            { "id": "p2", "virtual_pool_id": "vp2", "region": "east", "model": "m", "engine": { "hardware": "H200", "replicas": 1 } },
+            { "id": "p3", "virtual_pool_id": "vp3", "region": "east", "model": "m", "engine": { "hardware": "H200", "replicas": 1 } }
+        ],
+        "routing": {
+            "policy": "least_in_flight",
+            "ingress_replicas_per_region": 1,
+            "relay_interval_ms": 50.0,
+            "relay_window_ms": 500.0
+        },
+        "routing_policy": {
+            "expr": "coalesce(pool.hrw_rank, 0) + 0.0001 * coalesce(pool.active_prefill_tokens, 0)",
+            "selection": { "mode": "arg_min" },
+            "prefix_hashing": {
+                "mode": "adaptive",
+                "chunk_size": 64,
+                "max_depth": 8,
+                "min_samples": 8.0,
+                "hot_share_factor": 1.5,
+                "probe_samples": 12,
+                "confirm_probe_samples": 24,
+                "min_reuse_rate": 0.4,
+                "max_top_child_share": 0.6
+            }
+        },
+        "duration_ms": 0.0,
+        "sla_tiers": [{ "tier": "interactive", "max_ttft_ms": 2000.0, "max_tpot_ms": 100.0, "target_goodrate": 0.90 }],
+        "requests": trace_requests
+    });
+
+    let cfg: FleetSimConfig = serde_json::from_value(cfg_val).expect("parse FleetSimConfig");
+    let session = OnlineFleetSession::new(
+        cfg,
+        OnlineSessionOptions {
+            actor: "hrw-test-agent".to_owned(),
+            ..OnlineSessionOptions::default()
+        },
+    )
+    .expect("create OnlineFleetSession");
+    let mut server = FleetSimMcpServer::new(session);
+
+    let call = |srv: &mut FleetSimMcpServer, id: u64, name: &str, args: serde_json::Value| {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let reply = srv.handle_message(&req.to_string()).expect("response");
+        serde_json::from_str::<serde_json::Value>(&reply).expect("valid json")
+    };
+
+    // 1. validate_asl surfaces reads_hrw, reads_active_prefill_tokens, and prefix_hashing.
+    let val = call(
+        &mut server,
+        1,
+        "validate_asl",
+        json!({
+            "policy": {
+                "expr": "coalesce(pool.hrw_rank, 0) + 0.0001 * coalesce(pool.active_prefill_tokens, 0)",
+                "selection": { "mode": "arg_min" },
+                "prefix_hashing": { "mode": "fixed_depth", "fixed_depth": 2, "max_depth": 8 }
+            }
+        }),
+    );
+    assert_eq!(val["result"]["isError"], false, "validate_asl error: {val}");
+    let vs = &val["result"]["structuredContent"];
+    assert_eq!(vs["valid"], true);
+    assert_eq!(vs["inputs"]["reads_hrw"], true);
+    assert_eq!(vs["inputs"]["reads_active_prefill_tokens"], true);
+    assert_eq!(vs["prefix_hashing"]["mode"], "fixed_depth");
+    assert_eq!(vs["prefix_hashing"]["fixed_depth"], 2);
+
+    // 2. Advance past the first 60 requests -> adaptive splitter commits a split at depth 2!
+    let step1 = call(&mut server, 2, "advance_to", json!({ "until_ms": 600.0 }));
+    assert_eq!(step1["result"]["isError"], false, "step1 error: {step1}");
+    let east_telem = &step1["result"]["structuredContent"]["prefix_hasher_telemetry"]["east"];
+    assert!(
+        east_telem["splits_committed"].as_u64().unwrap_or(0) >= 1,
+        "expected splits_committed >= 1 in advance_to telemetry: {east_telem}"
+    );
+    assert_eq!(east_telem["max_active_split_depth"], 2);
+
+    // 3. query_telemetry also surfaces the live split table for the outer agent.
+    let qt = call(&mut server, 3, "query_telemetry", json!({}));
+    assert_eq!(qt["result"]["isError"], false);
+    assert_eq!(
+        qt["result"]["structuredContent"]["prefix_hasher_telemetry"]["east"]["max_active_split_depth"],
+        2
+    );
+
+    // 4. Online agent hot-swaps prefix_hashing to FixedDepth { fixed_depth: 1 } at 0ms.
+    let swap = call(
+        &mut server,
+        4,
+        "apply_routing_update",
+        json!({
+            "summary": "switch to explicit fixed_depth=1 HRW with active_prefill_tokens tie-break",
+            "policy": {
+                "expr": "coalesce(hrw_rank_at(1), 0) + 0.0001 * coalesce(pool.active_prefill_tokens, 0)",
+                "selection": { "mode": "arg_min" },
+                "prefix_hashing": { "mode": "fixed_depth", "fixed_depth": 1, "max_depth": 8 }
+            }
+        }),
+    );
+    assert_eq!(swap["result"]["isError"], false, "swap error: {swap}");
+
+    let step2 = call(&mut server, 5, "advance_to", json!({ "until_ms": 2000.0 }));
+    assert_eq!(step2["result"]["isError"], false);
+    assert_eq!(step2["result"]["structuredContent"]["step"]["completed_total"], 80);
+}

@@ -723,6 +723,7 @@ mod tests {
             app_lists: BTreeMap::new(),
             expr: "if(pool.vp == 'fast', pool.load, pool.load + 1.0)".to_owned(),
             selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
         });
         doc.validate().unwrap();
         let with_selector_digest = doc.digest();
@@ -734,6 +735,7 @@ mod tests {
             app_lists: BTreeMap::new(),
             expr: "if(pool.vp == 'nonexistent', pool.load, reject)".to_owned(),
             selection: SelectionMode::ArgMin,
+            prefix_hashing: None,
         });
         assert!(matches!(
             bad_vp.validate(),
