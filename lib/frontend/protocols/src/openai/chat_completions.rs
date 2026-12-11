@@ -241,11 +241,10 @@ impl NvCreateChatCompletionRequest {
                 Some("enabled") => Some(true),
                 Some("disabled") => Some(false),
                 // Only a string is a grade; anything else decides nothing.
-                // `off` is the Qwen4 spelling of `none`.
                 _ => reasoning_effort
                     .as_ref()
                     .and_then(|effort| effort.as_str())
-                    .map(|effort| !matches!(effort, "none" | "off")),
+                    .map(|effort| !reasoning_effort_disables_thinking(effort)),
             });
         if let Some(on) = decided {
             set_thinking(args, on);
@@ -270,6 +269,12 @@ const THINKING_KEYS: [&str; 3] = ["thinking", "enable_thinking", "thinking_mode"
 /// A `chat_template_kwargs` key that the normalizer reads as a thinking control.
 pub fn is_thinking_control_key(key: &str) -> bool {
     THINKING_KEYS.contains(&key) || key == "reasoning_effort"
+}
+
+/// Whether a `reasoning_effort` grade turns thinking off. `off` is the Qwen4
+/// spelling of `none`; a nested one reaches the model's readers as written.
+pub fn reasoning_effort_disables_thinking(effort: &str) -> bool {
+    matches!(effort, "none" | "off")
 }
 
 fn set_thinking(args: &mut HashMap<String, serde_json::Value>, on: bool) {

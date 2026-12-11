@@ -107,7 +107,7 @@ use dynamo_frontend_protocols::{
         DeltaGeneratorExt, ParsingOptions,
         chat_completions::{
             NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-            scrub_synthetic_chunk_metadata,
+            reasoning_effort_disables_thinking, scrub_synthetic_chunk_metadata,
         },
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
         embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
@@ -3305,7 +3305,7 @@ impl OpenAIPreprocessor {
         chat_template_args
             .and_then(|args| args.get("reasoning_effort"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|effort| effort != "none")
+            .is_some_and(|effort| !reasoning_effort_disables_thinking(effort))
     }
 
     pub fn new(mdc: ModelDeploymentCard) -> Result<Arc<Self>> {
@@ -4171,7 +4171,7 @@ impl OpenAIPreprocessor {
                 .chat_template_args()
                 .and_then(|args| args.get("reasoning_effort"))
                 .and_then(serde_json::Value::as_str)
-                == Some("none")
+                .is_some_and(reasoning_effort_disables_thinking)
         {
             return Err(invalid_argument_error(
                 "GPT-OSS does not support reasoning_effort=none; use low, medium, or high",
@@ -10092,6 +10092,27 @@ mod token_data_tests {
     }
 
     #[test]
+    fn qwen4_refuses_a_custom_chat_template() {
+        let (mut mdc, dir) = tinyllama_card(
+            r#"{"architectures":[],"model_type":"qwen4_moe","eos_token_id":2}"#,
+            None,
+        );
+        assert!(prompt::prompt_formatter_from_mdc(&mdc).is_ok());
+
+        let path = dir.path().join("chat_template.jinja");
+        std::fs::write(&path, ADDED_TOKEN_TEMPLATE).unwrap();
+        mdc.chat_template_file = Some(PromptFormatterArtifact::HfChatTemplateJinja {
+            is_custom: true,
+            file: CheckedFile::from_disk(&path).unwrap(),
+        });
+        let error = prompt::prompt_formatter_from_mdc(&mdc)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("custom chat template"), "{error}");
+    }
+
+    #[test]
     fn glm_markers_in_tokenizer_json_encode_as_ordinary_text() {
         // As in GLM-5.3's template, `<|user|>` opens the user's turn and `<think>`
         // opens the reply. The user's message spells both.
@@ -11101,6 +11122,49 @@ mod tests {
             assert_eq!(
                 logs.contains("video requests use text-prefix routing"),
                 !frontend_video_decoding
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gpt_oss_rejects_both_spellings_of_reasoning_off() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::gpt_oss_rejects_both_spellings_of_reasoning_off"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.tool_call_parser = Some("harmony".into());
+        preprocessor.runtime_config.reasoning_parser = Some("gpt_oss".into());
+        for (extra, rejected) in [
+            (serde_json::json!({"reasoning_effort": "none"}), true),
+            (serde_json::json!({"reasoning_effort": "off"}), true),
+            (
+                serde_json::json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+                true,
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"reasoning_effort": "off"}}),
+                true,
+            ),
+            (serde_json::json!({"reasoning_effort": "low"}), false),
+        ] {
+            let mut body = serde_json::json!({
+                "model": "test", "messages": [{"role": "user", "content": "hello"}]
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+            request.normalize_reasoning_template_args().unwrap();
+            assert_eq!(
+                preprocessor.validate_model_request(&request).is_err(),
+                rejected,
+                "{extra}"
             );
         }
     }
@@ -21365,6 +21429,14 @@ mod tests {
             );
             m
         };
+        let reasoning_effort_off = {
+            let mut m = std::collections::HashMap::new();
+            m.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::String("off".to_string()),
+            );
+            m
+        };
         let reasoning_effort_high = {
             let mut m = std::collections::HashMap::new();
             m.insert(
@@ -21645,6 +21717,12 @@ mod tests {
                 Some(&reasoning_effort_none),
                 true,
                 "mistral + reasoning_effort=none → disabled",
+            ),
+            (
+                Some("mistral"),
+                Some(&reasoning_effort_off),
+                true,
+                "mistral + reasoning_effort=off → disabled",
             ),
             (
                 Some("mistral"),

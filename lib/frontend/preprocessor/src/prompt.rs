@@ -423,6 +423,16 @@ fn prompt_formatter_with_history_from_mdc_with(
         &model_type_lower,
         mdc.runtime_config.exclude_tools_when_tool_choice_none,
     ) {
+        // The checkpoint ships no Jinja template and this model has no template
+        // route, so an explicit override is refused instead of dropped.
+        let custom_template = mdc
+            .chat_template_file
+            .as_ref()
+            .is_some_and(|template| template.is_custom());
+        anyhow::ensure!(
+            !custom_template,
+            "Qwen4 is rendered by its native formatter; remove the custom chat template"
+        );
         return Ok((formatter, PromptToolHistory::AsProvided));
     }
 
