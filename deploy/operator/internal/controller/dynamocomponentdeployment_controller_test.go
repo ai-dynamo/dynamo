@@ -180,6 +180,8 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		name             string
 		dcdName          string
 		multinode        bool
+		foreignSelected  bool // another owner holds the bounded LWS name
+		staleTarget      bool // first read sees a canceled zero target
 		legacyWorkload   bool // the LWS uses the legacy name, which is not selected while unready
 		renderable       bool // no checkpointRef, so rendering succeeds and only the create fails
 		readTimeout      bool // dependency read fails instead of reporting a missing snapshot
@@ -197,6 +199,11 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 		{name: "LeaderWorkerSet of a DCD that wants replicas keeps failing", multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantErr: "get referenced PodSnapshot default/missing-snapshot", wantReplicas: 1},
 		{name: "Deployment controlled by another object is not scaled down", replicas: 0, workloadOwner: "other", workloadReplicas: 1, wantErr: "already owned by another DynamoComponentDeployment", wantReplicas: 1},
 		{name: "unready legacy LeaderWorkerSet of a DCD scaled to zero is scaled down", dcdName: strings.Repeat("a", 49), multinode: true, legacyWorkload: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0},
+		{name: "foreign bounded LWS does not block an owned legacy drain", dcdName: strings.Repeat("a", 49), multinode: true, legacyWorkload: true, foreignSelected: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0, wantErr: "already owned by another DynamoComponentDeployment"},
+		{name: "Deployment recovers a canceled drain", staleTarget: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot"},
+		{name: "LeaderWorkerSet recovers a canceled drain", staleTarget: true, multinode: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot"},
+		{name: "legacy LeaderWorkerSet recovers a canceled drain", dcdName: strings.Repeat("a", 49), staleTarget: true, multinode: true, legacyWorkload: true, replicas: 1, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot"},
+		{name: "Deployment recovery stays below the original replica count", staleTarget: true, replicas: 3, workloadOwner: "dcd", workloadReplicas: 1, wantReplicas: 0, wantErr: "get referenced PodSnapshot default/missing-snapshot"},
 		{name: "failed create of a rendered Deployment stays an error", renderable: true, replicas: 0, wantErr: "injected create failure"},
 		{name: "Deployment dependency timeout stays retryable at zero", readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
 		{name: "LeaderWorkerSet dependency timeout stays retryable at zero", multinode: true, readTimeout: true, replicas: 0, workloadOwner: "dcd", workloadReplicas: 0, wantErr: "injected snapshot read timeout"},
@@ -215,6 +222,8 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				dcd.Spec.Multinode = nil
 			}
 			dcd.Generation = 2
+			controller_common.AddFinalizer(dcd)
+			dcd.Status.ObservedGeneration = 1
 			dcd.Spec.Replicas = new(tt.replicas)
 			if !tt.renderable {
 				dcd.Spec.Experimental = &v1beta1.ExperimentalSpec{
@@ -256,6 +265,16 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			if tt.workloadOwner != "" {
 				objects = append(objects, workload)
 			}
+			if tt.foreignSelected {
+				foreign := &leaderworkersetv1.LeaderWorkerSet{
+					Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace,
+					Spec:            leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(multinodeLWSTestDCD(t, "foreign"), v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))},
+				}
+				objects = append(objects, foreign)
+			}
+			statusWrites := 0
+			staleRead := tt.staleTarget
 			kubeClient := fake.NewClientBuilder().
 				WithScheme(scheme.Scheme).
 				WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
@@ -266,7 +285,21 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 						if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok && tt.readTimeout {
 							return k8serrors.NewTimeoutError("injected snapshot read timeout", 1)
 						}
-						return c.Get(ctx, key, obj, opts...)
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if observed, ok := obj.(*v1beta1.DynamoComponentDeployment); ok && staleRead {
+							observed.Generation = 1
+							observed.Spec.Replicas = new(int32(0))
+							staleRead = false
+						}
+						return nil
+					},
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						if _, ok := obj.(*v1beta1.DynamoComponentDeployment); ok && subResource == "status" {
+							statusWrites++
+						}
+						return c.SubResource(subResource).Update(ctx, obj, opts...)
 					},
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 						if _, ok := obj.(*appsv1.Deployment); ok && tt.renderable {
@@ -289,7 +322,9 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 
 			t.Log("Reconcile the DCD")
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
-			if tt.wantErr != "" {
+			if tt.staleTarget {
+				require.NoError(t, err, "the stale zero target starts a drain")
+			} else if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
@@ -304,6 +339,24 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 				case *leaderworkersetv1.LeaderWorkerSet:
 					require.Equal(t, tt.wantReplicas, *live.Spec.Replicas)
 				}
+			}
+			if tt.staleTarget {
+				t.Log("Reconcile the current target and recover the replicas removed by the stale drain")
+				statusWrites = 0
+				_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Equal(t, 1, statusWrites)
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(workload), workload))
+				switch live := workload.(type) {
+				case *appsv1.Deployment:
+					require.Equal(t, int32(1), *live.Spec.Replicas)
+				case *leaderworkersetv1.LeaderWorkerSet:
+					require.Equal(t, int32(1), *live.Spec.Replicas)
+				}
+				return
+			}
+			if tt.wantErr != "" {
+				require.Equal(t, 1, statusWrites, "one complete failure status is written per pass")
 			}
 			if tt.readTimeout {
 				require.True(t, k8serrors.IsTimeout(err), "the original API read error stays visible")
@@ -327,10 +380,21 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			require.Equal(t, metav1.ConditionFalse, available.Status)
 			if tt.wantErr == "" {
 				require.Equal(t, dcdReasonScaledDownWithoutRender, available.Reason)
-			} else {
+			} else if !tt.foreignSelected {
 				require.Equal(t, "Reconciling", available.Reason)
 			}
-			require.Contains(t, available.Message, "missing-snapshot")
+			require.Equal(t, dcd.Generation, available.ObservedGeneration)
+			ready := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
+			require.NotNil(t, ready)
+			require.Equal(t, dcd.Generation, ready.ObservedGeneration)
+			if tt.foreignSelected {
+				require.Contains(t, available.Message, "already owned")
+				foreign := &leaderworkersetv1.LeaderWorkerSet{}
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace}, foreign))
+				require.Equal(t, int32(1), *foreign.Spec.Replicas)
+			} else {
+				require.Contains(t, available.Message, "missing-snapshot")
+			}
 
 			noChanges := false
 			for len(recorder.Events) > 0 {
