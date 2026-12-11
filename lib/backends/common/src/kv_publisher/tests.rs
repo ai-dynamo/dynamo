@@ -398,7 +398,7 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -435,7 +435,7 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -453,7 +453,7 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -514,7 +514,7 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -532,7 +532,7 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -1027,6 +1027,7 @@ mod tests_startup_helpers {
                 mm_request_cache_scope,
                 idempotent_stores: false,
                 recurrent_groups,
+                hash_lookahead_tokens: None,
                 recovery: None,
             };
         let check = |groups: Option<Vec<u32>>, local_indexer: bool| {
@@ -1547,6 +1548,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1752,6 +1754,7 @@ mod tests_startup_helpers {
             false,
             Some(vec![0, 1, 2]),
             None,
+            None,
         ));
 
         // The engine reports each of the three recurrent groups on its own,
@@ -1860,6 +1863,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1966,6 +1970,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -2065,6 +2070,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -2082,7 +2088,7 @@ mod tests_startup_helpers {
                 cache_namespace: None,
                 request_cache_salt: None,
                 block_mm_infos: None,
-                is_eagle: None,
+                lookahead_tokens: None,
                 group_idx: None,
                 kv_cache_spec_kind: None,
                 kv_cache_spec_sliding_window: None,

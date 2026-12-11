@@ -169,15 +169,16 @@ pub use kv_hints::{
 pub use kv_indexer::{KvEventSender, KvIndexer};
 pub use local::LocalKvIndexer;
 pub use lookup::HashInput;
+pub(crate) use lower_tier::InlineLowerTierIndexer;
 pub use lower_tier::{
     CacheOwnerBlockCounts, KvTransferExtensions, LowerTierContinuation, LowerTierIndexer,
     LowerTierMatchDetails,
 };
 pub(crate) use lower_tier_indexers::query_lower_tiers_with_hybrid;
 pub use lower_tier_indexers::{
-    LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, TieredMatchProvider,
-    lower_tier_query_order, max_reusable_blocks, query_lower_tiers_with_options,
-    query_lower_tiers_with_options_and_snapshot,
+    InlineLowerTierIndexers, LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails,
+    TieredMatchProvider, lower_tier_query_order, max_reusable_blocks,
+    query_lower_tiers_with_options, query_lower_tiers_with_options_and_snapshot,
 };
 pub(crate) use match_observer::{MatchEdge, MatchObserver};
 pub use metrics::{
