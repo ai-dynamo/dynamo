@@ -237,6 +237,15 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>TRT-LLM</span><span>2-8x GPU</span><span>Static ISL-OSL</span></div>
   <a className="dynamo-card-link" href="qwen3-32b-fp8.mdx" aria-label="Open the Qwen3-32B FP8 recipe">Open recipe</a>
   </div>
+  <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm" data-hardware="gb300 blackwell h100" data-technique="aggregated" data-workload="decision" data-targets="vllm-agg-gb300-nvfp4 vllm-agg-rtx6000-pro-nvfp4 vllm-agg-h100-bf16">
+    <div className="dynamo-model-card-top">
+      <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/nvidia.webp" alt="" />
+      <div><h3>Nemotron 3.5 Decision 8B</h3><p>NVIDIA</p></div>
+    </div>
+    <p className="dynamo-model-summary">Single-GPU vLLM decision serving with per-request packing: NVFP4 on GB300 or RTX PRO 6000, and BF16 on H100.</p>
+    <div className="dynamo-model-tags"><span>vLLM</span><span>GB300 · RTX PRO 6000 · H100</span><span>Decision scoring</span></div>
+    <a className="dynamo-card-link" href="nemotron-3-5-decision.mdx" aria-label="Open the Nemotron 3.5 Decision 8B recipe">Open recipe</a>
+  </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm trtllm" data-hardware="h100 h200 b200 b300 gb200 gb300 vr200" data-technique="aggregated disaggregated kv-routing spec-decoding" data-workload="agentic-coding long-context-reuse" data-targets="vllm-agg-h100 vllm-disagg-h100 vllm-agg-h200 vllm-disagg-h200 vllm-agg-b200 vllm-disagg-b200 vllm-agg-b200-certified vllm-disagg-b200-certified vllm-agg-gb200 vllm-disagg-gb200 vllm-agg-b300 vllm-disagg-b300 vllm-agg-gb300 vllm-disagg-gb300 vllm-agg-vr200 vllm-disagg-vr200 trtllm-agg-b200 trtllm-disagg-b200">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/nvidia.webp" alt="" />

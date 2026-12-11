@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+id: nemotron-3-5-decision
+title: Nemotron 3.5 Decision 8B
+page: pages/recipes/model-recipes/nemotron-3-5-decision.mdx
+provider: nvidia
+model:
+  name: NVIDIA-Nemotron-3.5-Decision-8B
+  hf_id: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4
+  precision: NVFP4 or BF16
+status: experimental
+maintainer: null
+targets:
+- id: vllm-agg-gb300-nvfp4
+  recommended: false
+  badge: functional
+  hardware:
+    gpu: GB300
+    count: 1
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1-nemotron-3.5-decision-8b-post.1
+  topology: aggregated
+  techniques:
+  - nvfp4
+  - packed-questions
+  - worker-decision-scoring
+  - per-request-packing
+  workload:
+    type: decision
+    traffic: Synthetic 4096-token state, 8 questions with 4 choices each, concurrency 64
+  deploy:
+    asset: recipes/nemotron-3.5-decision/vllm/agg-gb300-nvfp4/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3.5-decision/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 'Measured at concurrency 64: 214.39 questions/s packed and 39.93 unpacked;
+      one GPU, 4096-token state, eight questions/request.'
+- id: vllm-agg-rtx6000-pro-nvfp4
+  recommended: false
+  badge: functional
+  hardware:
+    gpu: RTX PRO 6000 Blackwell Server Edition
+    count: 1
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1-nemotron-3.5-decision-8b-post.1
+  topology: aggregated
+  techniques:
+  - nvfp4
+  - packed-questions
+  - worker-decision-scoring
+  - per-request-packing
+  workload:
+    type: decision
+    traffic: Synthetic 4096-token state, 8 questions with 4 choices each, concurrency 64
+  deploy:
+    asset: recipes/nemotron-3.5-decision/vllm/agg-rtx6000-pro-nvfp4/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3.5-decision/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 'Measured at concurrency 64: 43.27 questions/s packed and 6.58 unpacked; one
+      GPU, 4096-token state, eight questions/request.
+      Software thermal throttling was observed.'
+- id: vllm-agg-h100-bf16
+  recommended: false
+  badge: functional
+  hardware:
+    gpu: H100
+    count: 1
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1-nemotron-3.5-decision-8b-post.1
+  topology: aggregated
+  techniques:
+  - bf16
+  - packed-questions
+  - worker-decision-scoring
+  - per-request-packing
+  workload:
+    type: decision
+    traffic: Synthetic 4096-token state, 8 questions with 4 choices each, concurrency 64
+  deploy:
+    asset: recipes/nemotron-3.5-decision/vllm/agg-h100-bf16/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3.5-decision/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 'Measured at concurrency 64: 56.29 questions/s packed and 8.78 unpacked; one
+      GPU, 4096-token state, eight questions/request.'
+related_benchmarks: []
+gaps:
+- Pin the published multi-architecture digest for release 1.7.1-nemotron-3.5-decision-8b-post.1.
+- The portable manifests require qualification with the final release images and cluster overlays.
+- The RTX PRO 6000 serving configuration was exercised outside Kubernetes; its DGD requires target-cluster
+  validation.
+- Maintainer not assigned.
