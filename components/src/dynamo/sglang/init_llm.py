@@ -109,14 +109,11 @@ async def _run_custom_warmups(engine, server_args) -> None:
         return
     warmup_dir = Path(os.environ[ENV_WARMUP_DIR]) if is_gateway_child() else None
     if warmup_dir is not None and gateway_child_index() != 0:
-
-        async def wait_for_warmup():
-            while not (warmup_dir / "ready").exists():
-                if (warmup_dir / "failed").exists():
-                    raise RuntimeError("Gateway child 0 custom warmup failed")
-                await asyncio.sleep(0.05)
-
-        await asyncio.wait_for(wait_for_warmup(), timeout=_warmup_timeout())
+        # The parent supervises child exits; only child 0 times the warmup.
+        while not (warmup_dir / "ready").exists():
+            if (warmup_dir / "failed").exists():
+                raise RuntimeError("Gateway child 0 custom warmup failed")
+            await asyncio.sleep(0.05)
         return
 
     succeeded = False

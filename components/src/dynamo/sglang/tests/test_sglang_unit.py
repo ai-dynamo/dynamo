@@ -3490,7 +3490,8 @@ async def test_gateway_children_wait_for_custom_warmups(
                 results[0], ValueError if outcome == "failure" else asyncio.TimeoutError
             )
             assert all(
-                isinstance(result, (RuntimeError, asyncio.TimeoutError))
+                isinstance(result, RuntimeError)
+                and str(result) == "Gateway child 0 custom warmup failed"
                 for result in results[1:]
             )
             assert events == []
@@ -3498,6 +3499,35 @@ async def test_gateway_children_wait_for_custom_warmups(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_gateway_sibling_waits_for_late_warmup_owner(
+    monkeypatch, tmp_path, warmup_startup
+):
+    import dynamo.sglang.gateway as gateway
+
+    events, start = warmup_startup
+    timeout = 0.1
+    monkeypatch.setattr(init_llm_mod, "_warmup_timeout", lambda: timeout)
+    monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
+    monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
+    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "1")
+    sibling = asyncio.create_task(start("null", attached=True))
+    try:
+        done, _ = await asyncio.wait({sibling}, timeout=2 * timeout)
+        assert not done
+        assert events == []
+
+        monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
+        await start("null", attached=True)
+        await sibling
+        assert sum(event[0] == "custom" for event in events) == 1
+        assert sum(event[0] == "register" for event in events) == 2
+    finally:
+        sibling.cancel()
+        await asyncio.gather(sibling, return_exceptions=True)
 
 
 @pytest.fixture
