@@ -49,7 +49,7 @@ PROTECTED_NATIVE = (
     "sglang-kernel",
     "sgl-deep-gemm",
 )
-REMOVED = {"termplotlib", "sglang-router", "easydict"}
+REMOVED = {"termplotlib", "sglang-router", "easydict", "pulp"}
 
 
 def require(condition: bool, message: str) -> None:
@@ -241,7 +241,7 @@ def check_ffmpeg() -> None:
 
 def check(before: dict) -> None:
     validate_changes(before, snapshot())
-    for name in ("termplotlib", "sglang_router", "easydict"):
+    for name in ("termplotlib", "sglang_router", "easydict", "pulp"):
         require(
             importlib.util.find_spec(name) is None, f"removed import remains: {name}"
         )

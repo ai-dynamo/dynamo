@@ -157,7 +157,7 @@ RUN --mount=type=bind,source=container/inkling-2-mini-rt,target=/patch \
     /opt/sglang/bin/python3 /patch/verify_runtime.py snapshot /tmp/inkling-2-mini-before.json
 
 RUN set -eu; \
-    uv pip uninstall --python /opt/sglang/bin/python3 easydict sglang-router termplotlib; \
+    uv pip uninstall --python /opt/sglang/bin/python3 easydict sglang-router termplotlib pulp; \
     rm -f /usr/local/bin/ffmpeg /usr/local/bin/ffprobe; \
     for name in avcodec avdevice avfilter avformat avutil swresample swscale; do \
         rm -f /usr/local/lib/lib${name}_dynamo.so* \
