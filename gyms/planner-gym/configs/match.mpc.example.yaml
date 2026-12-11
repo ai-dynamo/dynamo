@@ -85,12 +85,8 @@ backend:
       config:
         forward_model: ais
         poll_interval_s: 5
-        horizon: 5
         slo_ttft_ms: 2000
         slo_itl_ms: 50
-        scale_up_penalty: 0
-        scale_down_penalty: 0
-        reactive_queue_threshold: 6
         min_replicas: 1
         max_replicas: 8
         cold_start_s: 30

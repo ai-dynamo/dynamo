@@ -108,7 +108,7 @@ To do: optimize Dynamo-Agent per trace
 
 The optional policy key `dynamo_mpc_config` names a JSON file with the same
 format and the same path rules. A case's mapping holds settings of the `mpc`
-adapter, for example `{"scale_down_penalty": 100}`. Preparation merges it into
+adapter, for example `{"patience": 0.3}`. Preparation merges it into
 `backend.autoscalers[0].config` of the case's Dynamo-MPC job, after the keys it
 sets itself; `{}` keeps the adapter's defaults. The file names every case of
 the catalog. `min_replicas`, `max_replicas`, `slo_ttft_ms`, `slo_itl_ms` and
