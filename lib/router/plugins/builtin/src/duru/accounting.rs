@@ -6,10 +6,13 @@
 use super::history::IDLE_SESSION_TTL;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::calibration::CostModel;
+
+pub(super) const MIN_RECHECK_DELAY: Duration = Duration::from_millis(1);
 
 /// Tracks per-root accumulated fair-share entitlement `E` and standalone work `W`,
 /// producing normalized slowdown `U = E / W` (higher means more underserved).
@@ -184,7 +187,8 @@ impl LiveU {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return None;
         }
-        now.checked_add(std::time::Duration::from_secs_f64(dt_secs.min(86_400.0)))
+        let nanos = (dt_secs.min(86_400.0) * 1e9).ceil() as u64;
+        now.checked_add(Duration::from_nanos(nanos).max(MIN_RECHECK_DELAY))
     }
 }
 
@@ -223,8 +227,6 @@ impl DuruPolicy {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -280,5 +282,20 @@ mod tests {
         assert!(live.measured("fresh").is_none());
         let score = live.effective_score("fresh", 512, 0, &model, 512).unwrap();
         assert!(score > 0.0);
+    }
+
+    #[test]
+    fn fractional_entitlement_rearms_after_a_rounded_crossing() {
+        let mut live = LiveU::new(1.0);
+        let start = Instant::now();
+        for root in ["a", "b", "waiter"] {
+            live.start_request(root, root, start);
+        }
+        let now = start + Duration::from_millis(255);
+        live.advance(now);
+        let next = live
+            .next_alpha_crossing("waiter", Some(0.085), 1.0, now)
+            .unwrap();
+        assert_eq!(next - now, MIN_RECHECK_DELAY);
     }
 }

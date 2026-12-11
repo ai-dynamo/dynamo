@@ -241,7 +241,7 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> DispatchDecision {
-        self.check_with_policy(request_id, capacities, now, None, false, true)
+        self.check_with_policy(request_id, capacities, now, false, false, true)
     }
 
     /// Policy-parameterized check shared with Duru: optionally overrides the new-program
@@ -253,7 +253,7 @@ impl State {
         request_id: &str,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
-        new_program_ceiling_override: Option<f64>,
+        use_resume_ceiling_for_new: bool,
         allow_alpha_exception: bool,
         allow_timeout_force: bool,
     ) -> DispatchDecision {
@@ -332,16 +332,16 @@ impl State {
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
-        let ceiling = if resume {
+        let use_resume_ceiling = resume || use_resume_ceiling_for_new;
+        let ceiling = if use_resume_ceiling {
             (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
         } else {
-            new_program_ceiling_override.unwrap_or(1.0)
+            1.0
         };
         let pinned_worker = request_pin;
         // Most held heads are refused here, from one cached number, without a rank walk.
         let may_fit = pinned_worker.is_some()
-            || (!resume && new_program_ceiling_override.is_some())
-            || required <= self.largest_room(capacities, resume);
+            || required <= self.largest_room(capacities, use_resume_ceiling);
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
@@ -360,10 +360,6 @@ impl State {
             return go(target);
         }
         hold()
-    }
-
-    pub(crate) fn resume_ceiling(&self) -> f64 {
-        (self.config.pause_threshold - self.config.resume_hysteresis).clamp(0.0, 1.0)
     }
 
     pub(crate) fn next_retention_expiry(&self) -> Option<Instant> {
@@ -1477,6 +1473,24 @@ mod tests {
             state.check("b1", &caps, now),
             DispatchDecision::go(Some(worker(2)))
         );
+    }
+
+    #[test]
+    fn new_request_uses_cached_resume_room_when_a_paused_program_waits() {
+        let mut state = state(config());
+        let now = Instant::now();
+        let cards = capacities(&[(1, 1000), (2, 900)]);
+        // With the 100-token buffer, this needs 900 tokens. Only the ordinary ceiling fits.
+        register(&mut state, "r", "s", 800, now);
+        assert!(matches!(
+            state.check_with_policy("r", &cards, now, true, false, true),
+            DispatchDecision::Hold { .. }
+        ));
+        assert!(state.room_cache.is_some());
+        assert!(matches!(
+            state.check("r", &cards, now),
+            DispatchDecision::Go { .. }
+        ));
     }
 
     #[test]
