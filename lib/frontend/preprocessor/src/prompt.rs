@@ -532,7 +532,7 @@ pub(crate) struct FinalMessageTags {
 }
 
 impl FinalMessageTags {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
         Self {
             start: format!("DYNAMO_FINAL_MESSAGE_{id}_BEGIN"),

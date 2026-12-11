@@ -493,20 +493,18 @@ async fn interrupted_final_answer_leaves_completed_commentary_intact() {
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
         "<|start|>assistant to=user<|message|>Unfinished"
     );
-    let chunks: Vec<_> =
-        crate::openai::chat_completions::tool_parser_v2::apply_unified_stream_with_phases(
-            futures::stream::iter([Annotated::from_data(raw_chunk(turn, Some("length")))]),
-            None,
-            "muse_spark".into(),
-            crate::openai::GuidedToolConstraint::None,
-            dynamo_parsers_v2::unified::UnifiedParserStartingState::None,
-            false,
-            true,
-            true,
-        )
-        .filter_map(|chunk| async move { chunk.data })
-        .collect()
-        .await;
+    let chunks: Vec<_> = crate::openai::chat_completions::unified_parser::apply_stream_with_policy(
+        futures::stream::iter([Annotated::from_data(raw_chunk(turn, Some("length")))]),
+        None,
+        crate::openai::GuidedToolConstraint::None,
+        dynamo_parsers_v2::unified::UnifiedParserStartingState::None,
+        "muse_spark",
+        false,
+        Default::default(),
+    )
+    .filter_map(|chunk| async move { chunk.data })
+    .collect()
+    .await;
     let mut converter =
         stream_converter::ResponseStreamConverter::new("/model".into(), Default::default());
     let mut events = Vec::new();

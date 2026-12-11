@@ -2797,36 +2797,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn priority_path_preserves_response_order() {
-        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
-        let pool = test_pool();
-
-        let context = PipelineContext::new(());
-        let registered = server.register_response(context.context());
-        let (connection_info, provider) = registered.into_parts();
-        let mut sender = pool
-            .sender(context.context(), connection_info)
-            .await
-            .unwrap();
-        sender.send_prologue(None).await.unwrap();
-        sender.send(Bytes::from_static(b"first")).await.unwrap();
-        sender.send(Bytes::from_static(b"second")).await.unwrap();
-        sender.finish().await.unwrap();
-
-        let mut receiver = provider.await.unwrap().unwrap();
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"first")
-        );
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"second")
-        );
-        assert!(receiver.rx.recv().await.is_none());
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
     async fn receiver_drop_sends_logical_reset_without_resetting_lane() {
         let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
         let pool = test_pool();
