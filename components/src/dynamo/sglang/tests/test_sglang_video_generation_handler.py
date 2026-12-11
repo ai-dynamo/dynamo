@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 
 from dynamo.common.http.url_validator import UrlValidationError
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.request_handlers.video_generation.video_generation_handler import (
     VideoGenerationWorkerHandler,
 )
@@ -147,6 +148,7 @@ async def test_generate_keeps_an_explicit_value_that_differs_from_the_default(
         "model": "wan",
         "seconds": 1,
         "size": "256x256",
+        "input_reference": "reference.png",
         "nvext": {"fps": 1, "num_inference_steps": 1, "guidance_scale": 0.0},
     }
 
@@ -156,7 +158,27 @@ async def test_generate_keeps_an_explicit_value_that_differs_from_the_default(
     assert (kwargs["width"], kwargs["height"]) == (256, 256)
     assert (kwargs["fps"], kwargs["num_frames"]) == (1, 1)
     assert (kwargs["num_inference_steps"], kwargs["guidance_scale"]) == (1, 0.0)
+    assert kwargs["input_reference"] == "reference.png"
     assert responses[0]["status"] == "completed"
+
+
+async def test_generate_rejects_multipart_reference_uploads(handler) -> None:
+    handler._generate_video = AsyncMock(return_value=b"mp4-bytes")
+    context = MagicMock()
+    context.id.return_value = "req-1"
+    request = {
+        "prompt": "a cat",
+        "model": "wan",
+        "response_format": "b64_json",
+        "extra_args": {
+            "video_reference_uploads": [{"field": "image_reference", "data": "eA=="}]
+        },
+    }
+
+    with pytest.raises(InvalidArgument, match="SGLang video workers"):
+        await anext(handler.generate(request, context))
+
+    handler._generate_video.assert_not_awaited()
 
 
 async def test_generate_rejects_zero_inference_steps(handler) -> None:

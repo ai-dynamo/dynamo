@@ -13,7 +13,6 @@ from pydantic import StrictStr, TypeAdapter, ValidationError
 from dynamo.llm.exceptions import InvalidArgument
 
 VIDEO_REFERENCE_UPLOADS = "video_reference_uploads"
-VIDEO_REFERENCE_CAPABILITY = "video_reference_uploads_v1"
 
 ReferenceKind = Literal["image", "video", "audio"]
 ReferenceRole = Literal["first_frame", "last_frame"]

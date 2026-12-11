@@ -60,7 +60,7 @@ where
         mode: RouterMode,
         request: SingleIn<T>,
     ) -> anyhow::Result<ManyOut<U>> {
-        self.select_and_dispatch_by(mode, request, None, |_, _| Ok(()))
+        self.select_and_dispatch_by(mode, request, |_, _| Ok(()))
             .await
             .map(|(_, stream)| stream)
     }
@@ -71,13 +71,12 @@ where
         &self,
         mode: RouterMode,
         request: SingleIn<T>,
-        allowed: Option<&HashSet<u64>>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by_within(mode, Some(request.content()), allowed)?;
+        let selected = self.select_by(mode, Some(request.content()))?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -85,15 +84,8 @@ where
             load = selected.load,
             "Selected worker"
         );
-        let fallback = allowed.map_or(TransportFallback::Allow, TransportFallback::Within);
-        self.dispatch_selected(
-            selected.instance_id,
-            request,
-            selected.reservation,
-            fallback,
-            prepare,
-        )
-        .await
+        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
+            .await
     }
 
     /// Issue a request to exactly one endpoint without transport fallback.
@@ -257,23 +249,7 @@ where
     where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
-        self.select_and_dispatch_instance(request, None, |request, instance| {
-            prepare(request, instance.id())
-        })
-        .await
-    }
-
-    /// Apply the configured routing mode and transport fallback within an admitted subset.
-    pub async fn select_and_dispatch_within<M, F>(
-        &self,
-        request: SingleIn<T>,
-        allowed: &HashSet<u64>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        self.select_and_dispatch_instance(request, Some(allowed), |request, instance| {
+        self.select_and_dispatch_instance(request, |request, instance| {
             prepare(request, instance.id())
         })
         .await
@@ -284,7 +260,7 @@ where
         &self,
         request: SingleIn<T>,
     ) -> anyhow::Result<(PinnedRoute<T, U>, ManyOut<U>)> {
-        self.select_and_dispatch_instance(request, None, |_, instance| {
+        self.select_and_dispatch_instance(request, |_, instance| {
             Ok(PinnedRoute::new(
                 self.addressed.clone(),
                 instance,
@@ -298,7 +274,6 @@ where
     async fn select_and_dispatch_instance<M, F>(
         &self,
         request: SingleIn<T>,
-        allowed: Option<&HashSet<u64>>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -309,10 +284,7 @@ where
             RouterMode::Direct => anyhow::bail!(
                 "Direct routing should use direct_within_prepared instead of select_and_dispatch"
             ),
-            mode => {
-                self.select_and_dispatch_by(mode, request, allowed, prepare)
-                    .await
-            }
+            mode => self.select_and_dispatch_by(mode, request, prepare).await,
         }
     }
 
@@ -321,7 +293,6 @@ where
         instance_id: u64,
         request: SingleIn<T>,
         mut reservation: Option<OccupancyReservation>,
-        fallback: TransportFallback<'_>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -331,7 +302,7 @@ where
             .dispatch_with_fault_detection(
                 instance_id,
                 request,
-                fallback,
+                TransportFallback::Allow,
                 OverloadCheck::Required,
                 |request, instance| {
                     if let Some(reservation) = reservation.as_mut() {

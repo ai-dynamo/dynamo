@@ -10,7 +10,6 @@
 pub mod image_edits;
 pub mod lora;
 mod model;
-mod video_references;
 pub use model::Model;
 pub use model::{
     ChatEngineSelection, DecisionEngine, GenerateEngineSelection, SystemOneExecutionSelection,

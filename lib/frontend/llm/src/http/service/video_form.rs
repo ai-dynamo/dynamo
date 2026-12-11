@@ -12,8 +12,7 @@ use axum::{
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use dynamo_error::{ErrorClass, http::HttpError};
 use dynamo_frontend_protocols::{
-    openai::videos::{NvCreateVideoRequest, VIDEO_REFERENCE_UPLOADS},
-    worker::unique_json::UniqueJsonValue,
+    openai::videos::NvCreateVideoRequest, worker::unique_json::UniqueJsonValue,
 };
 use dynamo_http_server::request::get_body_limit;
 use serde_json::{Map, Value};
@@ -154,7 +153,7 @@ pub(super) async fn parse(
         // JSON clients' extra_args are nested under media_passthrough. Only
         // the multipart parser sets this worker-boundary entry.
         request.extra_args = Some(Map::from_iter([(
-            VIDEO_REFERENCE_UPLOADS.to_string(),
+            "video_reference_uploads".to_string(),
             Value::Array(encoded),
         )]));
     }

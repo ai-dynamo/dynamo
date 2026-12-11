@@ -12,14 +12,7 @@ import logging
 from typing import Optional
 
 from dynamo.common.model_taints import register_model_taint_route
-from dynamo.common.protocols.video_references import VIDEO_REFERENCE_CAPABILITY
-from dynamo.llm import (
-    ModelInput,
-    ModelRuntimeConfig,
-    ModelType,
-    WorkerType,
-    register_model,
-)
+from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime
 from dynamo.trtllm.args import Config
 
@@ -99,15 +92,12 @@ async def init_video_diffusion_worker(
     # Diffusion has no prefill/decode split: a single worker owns the
     # whole pipeline, so it advertises as Aggregated with no peer
     # dependencies.
-    runtime_config = ModelRuntimeConfig()
-    runtime_config.set_engine_specific(VIDEO_REFERENCE_CAPABILITY, "true")
     await register_model(
         ModelInput.Text,
         model_type,
         endpoint,
         config.model,
         model_name,
-        runtime_config=runtime_config,
         worker_type=WorkerType.Aggregated,
         needs=[],
     )

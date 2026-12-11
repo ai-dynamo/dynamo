@@ -1393,18 +1393,6 @@ impl ModelManager {
             .get_videos_engine()
     }
 
-    pub fn get_videos_engine_for_uploads(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_videos_engine_for_uploads()
-    }
-
     pub fn get_audios_engine(
         &self,
         model: &str,

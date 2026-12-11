@@ -833,27 +833,6 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_videos_engine()))
     }
 
-    pub(crate) fn get_videos_engine_for_uploads(
-        &self,
-    ) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
-        use super::video_references::VIDEO_REFERENCE_CAPABILITY;
-
-        self.select_worker_set_with(|ws| {
-            let engine = ws.videos_engine.as_ref()?;
-            let admitted = ws.decision_admissions()?.borrow();
-            let configs = ws.runtime_configs()?.borrow();
-            admitted
-                .iter()
-                .any(|id| {
-                    configs.get(id).is_some_and(|config| {
-                        config.supports_runtime_capability(VIDEO_REFERENCE_CAPABILITY)
-                    })
-                })
-                .then(|| engine.clone())
-        })
-        .map_or_else(|| self.get_videos_engine(), Ok)
-    }
-
     pub fn get_audios_engine(&self) -> Result<OpenAIAudiosStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.audios_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_audios_engine()))

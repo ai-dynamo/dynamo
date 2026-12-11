@@ -36,10 +36,7 @@ from dynamo.common.protocols import sanitize_media_passthrough
 from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
 from dynamo.common.protocols.image_protocol import ImageNvExt, NvCreateImageRequest
 from dynamo.common.protocols.video_protocol import NvCreateVideoRequest, VideoNvExt
-from dynamo.common.protocols.video_references import (
-    VIDEO_REFERENCE_CAPABILITY,
-    VIDEO_REFERENCE_UPLOADS,
-)
+from dynamo.common.protocols.video_references import VIDEO_REFERENCE_UPLOADS
 from dynamo.common.rl import RLAdminValidationError
 from dynamo.common.utils.output_modalities import (
     RequestType,
@@ -310,11 +307,6 @@ class OmniHandler(BaseOmniHandler):
             return
 
         runtime_config = ModelRuntimeConfig()
-        if (
-            self.config.output_modalities
-            and self.config.output_modalities[0].lower() == "video"
-        ):
-            runtime_config.set_engine_specific(VIDEO_REFERENCE_CAPABILITY, "true")
         model_type = get_output_modalities(
             self.config.output_modalities,
             self.config.model,

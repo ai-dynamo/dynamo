@@ -94,7 +94,7 @@ use dynamo_frontend_protocols::openai::{
         NvCreateResponse, NvResponse, ResponseParams, ResponsesConversionError,
         chat_completion_to_response, request_compat::ResponseToolIndices,
     },
-    videos::{NvCreateVideoRequest, NvVideosResponse, VIDEO_REFERENCE_UPLOADS},
+    videos::{NvCreateVideoRequest, NvVideosResponse},
 };
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_frontend_protocols::worker::lora_errors;
@@ -6855,17 +6855,11 @@ async fn videos(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let manager = state.manager();
-    let engine = if request
-        .extra_args
-        .as_ref()
-        .is_some_and(|args| args.contains_key(VIDEO_REFERENCE_UPLOADS))
-    {
-        manager.get_videos_engine_for_uploads(&model)
-    } else {
-        manager.get_videos_engine(&model)
-    }
-    .map_err(|e| ErrorMessage::from_model_error(&e))?;
+    // Get the video generation engine
+    let engine = state
+        .manager()
+        .get_videos_engine(&model)
+        .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     // this will increment the inflight gauge for the model
     let mut inflight = state.metrics_clone().create_inflight_guard(

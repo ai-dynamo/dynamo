@@ -565,27 +565,45 @@ async def test_generate_forwards_raw_request_to_stage0():
         stage_configs=[_make_stage_cfg(0)],
         stage_clients={"stage0": _StageClient(stage0_handler)},
         formatter=mock_formatter,
+        output_modalities=["video"],
     )
 
     request = {
+        "model": "test-model",
         "prompt": "a dog",
         "size": "832x480",
+        "input_reference": "https://example.com/reference.png",
         "nvext": {"num_inference_steps": 30},
     }
-    with patch(
-        "dynamo.vllm.omni.stage_router.parse_request_type",
-        return_value=(None, "video_generation"),
+    with (
+        patch("dynamo.vllm.omni.stage_router.uuid.uuid4", return_value="req-raw"),
+        patch.object(stage_router, "shm_deserialize", return_value=SimpleNamespace()),
     ):
-        with patch("dynamo.vllm.omni.stage_router.uuid.uuid4", return_value="req-raw"):
-            with patch.object(
-                stage_router, "shm_deserialize", return_value=SimpleNamespace()
-            ):
-                [c async for c in router.generate(request, None)]
+        [c async for c in router.generate(request, None)]
 
-    assert stage0_received["request_id"] == "req-raw"
-    assert stage0_received["prompt"] == "a dog"
-    assert stage0_received["size"] == "832x480"
-    assert stage0_received["nvext"] == {"num_inference_steps": 30}
+    assert stage0_received == {"request_id": "req-raw", **request}
+
+
+@pytest.mark.asyncio
+async def test_generate_rejects_multipart_reference_uploads_before_stage0():
+    stage0 = AsyncMock(return_value={"error": "stage was reached", "finished": True})
+    router = _make_router(
+        stage_configs=[_make_stage_cfg(0)],
+        stage_clients={"stage0": _StageClient(stage0)},
+        output_modalities=["video"],
+    )
+    request = {
+        "model": "test-model",
+        "prompt": "a dog",
+        "extra_args": {
+            "video_reference_uploads": [{"field": "image_reference", "data": "eA=="}]
+        },
+    }
+
+    with pytest.raises(InvalidArgument, match="staged vLLM-Omni"):
+        await anext(router.generate(request, None))
+
+    stage0.assert_not_awaited()
 
 
 # ── Context normalization: audio data_source vs non-audio ─────────────────

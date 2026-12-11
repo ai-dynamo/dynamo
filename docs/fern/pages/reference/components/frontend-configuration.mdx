@@ -1166,11 +1166,11 @@ The worker request includes base64-encoded media, so a smaller request-plane
 limit, such as NATS `max_payload`, can lower the effective upload limit.
 
 TensorRT-LLM VisualGen validates reference kinds, roles, and counts against the
-loaded pipeline. vLLM-Omni supports first and last images on Wan I2V and its
+loaded pipeline. Aggregated vLLM-Omni supports first and last images on Wan I2V and its
 DMD2 variant, one image and one audio file on Wan S2V, ordered images on Wan
 VACE, and image, video, and audio references on MiniMax H3. MiniMax H3 accepts
-up to two images for image-only conditioning. Dynamo routes uploads to workers
-that advertise upload support. Unsupported combinations return a client error.
+up to two images for image-only conditioning. SGLang and staged vLLM-Omni reject
+reference uploads with a client error.
 
 ```bash
 curl http://localhost:8000/v1/videos/sync \

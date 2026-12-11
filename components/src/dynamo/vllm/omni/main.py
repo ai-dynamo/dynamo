@@ -13,20 +13,12 @@ from vllm_omni.model_extras import get_model_class_name
 from dynamo import prometheus_names
 from dynamo.common.config_dump import dump_config
 from dynamo.common.model_taints import register_model_taint_route
-from dynamo.common.protocols.video_references import VIDEO_REFERENCE_CAPABILITY
 from dynamo.common.rl import first_endpoint_response
 from dynamo.common.storage import get_fs
 from dynamo.common.utils.graceful_shutdown import install_signal_handlers
 from dynamo.common.utils.output_modalities import get_output_modalities
 from dynamo.common.utils.runtime import create_runtime
-from dynamo.llm import (
-    ModelInput,
-    ModelRuntimeConfig,
-    ModelType,
-    WorkerType,
-    fetch_model,
-    register_model,
-)
+from dynamo.llm import ModelInput, ModelType, WorkerType, fetch_model, register_model
 from dynamo.runtime import DistributedRuntime
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.handlers import get_lora_manager
@@ -153,10 +145,6 @@ async def init_omni(
     has_image_output = model_type == ModelType.Images or any(
         modality.lower() == "image" for modality in config.output_modalities
     )
-    runtime_config = None
-    if config.output_modalities and config.output_modalities[0].lower() == "video":
-        runtime_config = ModelRuntimeConfig()
-        runtime_config.set_engine_specific(VIDEO_REFERENCE_CAPABILITY, "true")
 
     try:
         await register_model(
@@ -166,7 +154,6 @@ async def init_omni(
             config.model,
             config.served_model_name,
             kv_cache_block_size=config.engine_args.block_size,
-            runtime_config=runtime_config,
             # Omni workers serve the full multi-stage pipeline behind one
             # endpoint; there is no prefill/decode split visible to the
             # frontend, so they register as Aggregated.
