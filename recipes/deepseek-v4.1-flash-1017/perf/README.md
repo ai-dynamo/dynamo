@@ -19,10 +19,10 @@ for the variant to reproduce its published result.
 |---|---|---|---|
 | `agg-h200-agentx` | `dsv41-flash-h200-agg` | 4 | 111 |
 | `disagg-h200-agentx` | `dsv41-flash-h200-disagg` | 16 | 600 |
-| `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 800 |
+| `agg-b200-agentx` | `dsv41-flash-b200-agg` | 4 | 860 |
 | `disagg-b200-agentx` | `dsv41-flash-b200-disagg` | 28 | 6000 |
-| `agg-gb300-agentx` | `dsv41-flash-gb300-agg` | 4 | 1180 |
-| `disagg-gb300-agentx` | `dsv41-flash-gb300-disagg` | 4 | 1250 |
+| `agg-gb300-agentx` | `dsv41-flash-gb300-agg` | 4 | 1350 |
+| `disagg-gb300-agentx` | `dsv41-flash-gb300-disagg` | 4 | 1350 |
 
 tok/s/GPU is the total output tokens per second printed in the aiperf summary, divided by the GPU count. A point passes
 when decode p50 is at least 50 tok/s/user, TTFT p50 is under 2 s and errors are under 5%.
@@ -49,7 +49,7 @@ a different workload and the result is not comparable to the published numbers.
 kubectl apply -f recipes/deepseek-v4.1-flash-1017/vllm/<recipe>/deploy.yaml -n ${NAMESPACE}
 
 # 2. render and apply the Job (CACHE_SALT must be fresh for every run so earlier runs do not warm the prefix cache)
-CONCURRENCY=1180 ENDPOINT=http://dsv41-flash-gb300-agg-frontend:8000 CACHE_SALT=$(openssl rand -hex 12) \
+CONCURRENCY=1350 ENDPOINT=http://dsv41-flash-gb300-agg-frontend:8000 CACHE_SALT=$(openssl rand -hex 12) \
   envsubst '$CONCURRENCY $ENDPOINT $CACHE_SALT' < recipes/deepseek-v4.1-flash-1017/perf/perf.yaml \
   | kubectl apply -f - -n ${NAMESPACE}
 
