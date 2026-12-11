@@ -1137,3 +1137,37 @@ fn request_weight_default_applies_only_to_plain_decode() {
         );
     }
 }
+
+#[test]
+fn role_policy_resolves_the_request_weight_as_the_factory_does() {
+    let weight = |config: &KvRouterConfig, role| {
+        dynamo_router_policies::default_role_policy_with_rng(
+            SelectionConfig::from(config),
+            role,
+            "test",
+            Some(Arc::new(Mutex::new(fastrand::Rng::with_seed(7)))),
+        )
+        .runtime_config()
+        .unwrap()
+        .parameters()["decode_active_request_weight"]
+            .as_f64()
+            .unwrap()
+    };
+    let disagg = KvRouterConfig::default();
+    assert_eq!(
+        weight(&disagg, WorkerType::Decode),
+        dynamo_router_policies::PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT
+    );
+    assert_eq!(weight(&disagg, WorkerType::Aggregated), 0.0);
+    assert_eq!(weight(&disagg, WorkerType::Prefill), 0.0);
+    let conditional = KvRouterConfig {
+        conditional_disagg_enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(weight(&conditional, WorkerType::Decode), 0.0);
+    let configured = KvRouterConfig {
+        decode_active_request_weight: 32.0,
+        ..Default::default()
+    };
+    assert_eq!(weight(&configured, WorkerType::Decode), 32.0);
+}

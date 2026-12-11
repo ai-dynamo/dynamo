@@ -48,6 +48,20 @@ pub fn default_policy_with_rng(
     runtime_policy(config, parameters, Preset::Default, worker_label, rng)
 }
 
+/// [`default_policy_with_rng`] for one worker role, resolved as [`default_factory`] resolves it:
+/// a plain decode role (decode without conditional disaggregation) scores no cache credit and
+/// takes [`PLAIN_DECODE_ACTIVE_REQUEST_WEIGHT`] when no request weight is configured. Offline
+/// replay builds its default selector with this, so it routes as the live router does.
+pub fn default_role_policy_with_rng(
+    config: SelectionConfig,
+    role: WorkerType,
+    worker_label: &'static str,
+    rng: Option<Arc<Mutex<fastrand::Rng>>>,
+) -> WorkerSelectionPolicy {
+    let parameters = role_parameters(&config, role, PolicyParameters::from(&config));
+    runtime_policy(config, parameters, Preset::Default, worker_label, rng)
+}
+
 /// Construct the `kvcr` preset from configured policy parameters: the default cost plus credit for
 /// the blocks a worker could copy from a peer, weighted by `shared_cache_multiplier`. The selected
 /// worker is committed to the copy its cost assumed.
