@@ -22,7 +22,11 @@ from dynamo.common.forward_pass_metrics import (
 )
 from dynamo.common.forward_pass_metrics import encode as encode_fpm
 from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
-from dynamo.planner.config.fleet_bounds import MAX_POLICY_FLEETS, feasible_fleet_count
+from dynamo.planner.config.fleet_bounds import (
+    MAX_POLICY_FLEETS,
+    feasible_decodes,
+    feasible_fleet_count,
+)
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core import agent_scaling, mpc_scaling
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
@@ -855,27 +859,60 @@ def test_the_limit_counts_the_fleets_the_gpu_budget_leaves():
     assert len(fleets) == 79_800
 
 
+def test_wide_replica_bounds_under_a_small_budget_are_not_scanned():
+    # One fleet among 50,001 x 50,001 pairs of replica bounds.
+    limits = {
+        "topology": "disagg",
+        "gpu_budget": 100_000,
+        "prefill_gpus": 1,
+        "decode_gpus": 1,
+        "min_prefill": 50_000,
+        "max_prefill": 100_000,
+        "min_decode": 50_000,
+        "max_decode": 100_000,
+        "max_total": 200_000,
+    }
+
+    assert sum(1 for _ in feasible_decodes(**limits)) == 1
+    assert feasible_fleets(**limits) == ((50_000, 50_000),)
+
+
 @pytest.mark.parametrize("topology", ["agg", "disagg"])
 @pytest.mark.parametrize("gpu_budget", [8, 24, 41])
 @pytest.mark.parametrize("bounds", [(1, 4, 1, 6), (2, 3, 3, 16), (1, None, 2, None)])
-@pytest.mark.parametrize("totals", [(1, None), (4, 7)])
-def test_the_count_of_fleets_is_the_number_enumerated(
+@pytest.mark.parametrize("totals", [(1, None), (4, 7), (6, 6)])
+def test_the_fleets_are_those_of_every_pair_checked_against_the_limits(
     topology, gpu_budget, bounds, totals
 ):
+    prefill_gpus, decode_gpus = (4 if topology == "disagg" else 0), 8
+    min_prefill, max_prefill, min_decode, max_decode = bounds
+    min_total, max_total = totals
     limits = {
         "topology": topology,
         "gpu_budget": gpu_budget,
-        "prefill_gpus": 4 if topology == "disagg" else 0,
-        "decode_gpus": 8,
-        "min_prefill": bounds[0],
-        "max_prefill": bounds[1],
-        "min_decode": bounds[2],
-        "max_decode": bounds[3],
-        "min_total": totals[0],
-        "max_total": totals[1],
+        "prefill_gpus": prefill_gpus,
+        "decode_gpus": decode_gpus,
+        "min_prefill": min_prefill,
+        "max_prefill": max_prefill,
+        "min_decode": min_decode,
+        "max_decode": max_decode,
+        "min_total": min_total,
+        "max_total": max_total,
     }
+    most = gpu_budget if max_total is None else max_total
+    prefills = (
+        range(min_prefill, (max_prefill or most) + 1) if topology == "disagg" else (0,)
+    )
+    expected = tuple(
+        (p, d)
+        for p in prefills
+        for d in range(min_decode, (max_decode or most) + 1)
+        if min_total <= p + d <= most
+        and p * prefill_gpus + d * decode_gpus <= gpu_budget
+    )
 
-    assert feasible_fleet_count(**limits) == len(feasible_fleets(**limits))
+    assert feasible_fleets(**limits) == expected
+    assert feasible_fleet_count(**limits) == len(expected)
 
 
 async def test_an_answer_outside_the_options_is_not_applied():

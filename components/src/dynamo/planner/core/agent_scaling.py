@@ -29,7 +29,11 @@ from pathlib import Path
 from typing import Any
 
 from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
-from dynamo.planner.config.fleet_bounds import MAX_POLICY_FLEETS, feasible_fleet_count
+from dynamo.planner.config.fleet_bounds import (
+    MAX_POLICY_FLEETS,
+    feasible_decodes,
+    feasible_fleet_count,
+)
 from dynamo.planner.core.fleet_signals import (
     Role,
     aggregate_kv_util,
@@ -87,36 +91,27 @@ def feasible_fleets(
         raise ValueError("fleets require agg or disagg topology")
     if decode_gpus < 1 or (topology == "disagg" and prefill_gpus < 1):
         raise ValueError("active pools must have positive GPU costs")
-    if max_total is None:
-        max_total = gpu_budget
-    d_max = min(max_total, max_decode or max_total, gpu_budget // decode_gpus)
-    prefills: Any = (0,)
-    if topology == "disagg":
-        p_max = min(max_total, max_prefill or max_total, gpu_budget // prefill_gpus)
-        prefills = range(min_prefill, p_max + 1)
-    fleets = feasible_fleet_count(
-        topology=topology,
-        gpu_budget=gpu_budget,
-        prefill_gpus=prefill_gpus,
-        decode_gpus=decode_gpus,
-        min_prefill=min_prefill,
-        max_prefill=max_prefill,
-        min_decode=min_decode,
-        max_decode=max_decode,
-        min_total=min_total,
-        max_total=max_total,
-    )
-    if fleets > MAX_POLICY_FLEETS:
+    limits: dict[str, Any] = {
+        "topology": topology,
+        "gpu_budget": gpu_budget,
+        "prefill_gpus": prefill_gpus,
+        "decode_gpus": decode_gpus,
+        "min_prefill": min_prefill,
+        "max_prefill": max_prefill,
+        "min_decode": min_decode,
+        "max_decode": max_decode,
+        "min_total": min_total,
+        "max_total": max_total,
+    }
+    if feasible_fleet_count(**limits) > MAX_POLICY_FLEETS:
         raise ValueError(
             "the replica bounds and the GPU budget leave more than "
             f"{MAX_POLICY_FLEETS} fleets; lower max_replicas or max_gpu_budget"
         )
     return tuple(
-        (p, d)
-        for p in prefills
-        for d in range(min_decode, d_max + 1)
-        if min_total <= p + d <= max_total
-        and p * prefill_gpus + d * decode_gpus <= gpu_budget
+        (prefill, decode)
+        for prefill, decodes in feasible_decodes(**limits)
+        for decode in decodes
     )
 
 
