@@ -278,6 +278,7 @@ FAILING_ENDPOINT = "gil_fail_test.backend.generate"
 FAILING_CLIENT_SCRIPT = textwrap.dedent(
     """
     import asyncio, http.client, json, sys, threading, time
+    from concurrent.futures import ThreadPoolExecutor
     from dynamo.llm.exceptions import InvalidArgument
     from dynamo.runtime import DistributedRuntime
 
@@ -321,7 +322,10 @@ FAILING_CLIENT_SCRIPT = textwrap.dedent(
 
     async def main():
         runtime = client = None
-        if not endpoint.startswith("/engine/"):
+        if endpoint.startswith("/engine/"):
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(max_workers=streams))
+        else:
             runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
             client = await runtime.endpoint(endpoint).client()
             await asyncio.wait_for(client.wait_for_instances(), timeout=30)
@@ -577,8 +581,11 @@ class EndlessEngine(LLMEngine):
 @pytest.mark.asyncio
 @pytest.mark.forked
 @pytest.mark.timeout(90)
-async def test_dropped_worker_streams_close_their_generators(tmp_path, monkeypatch):
-    """A Worker stream the client drops still closes its generator while the worker is idle.
+@pytest.mark.parametrize("adapter", ["worker", "endpoint"])
+async def test_dropped_worker_streams_close_their_generators(
+    adapter, tmp_path, monkeypatch
+):
+    """A dropped Worker or endpoint stream closes its generator while the worker is idle.
 
     The generator must be released under the GIL; released without it, pyo3 defers the release
     to the next time Rust takes the GIL, and the handler's `finally` waits for the next request.
@@ -587,20 +594,25 @@ async def test_dropped_worker_streams_close_their_generators(tmp_path, monkeypat
     monkeypatch.delenv("DYN_SYSTEM_PORT", raising=False)
     loop = asyncio.get_running_loop()
     engine = EndlessEngine()
-    server = client = None
+    runtime = server = client = None
     try:
-        namespace, component, endpoint = DROPPED_ENDPOINT.split(".")
-        config = backend.WorkerConfig(
-            namespace,
-            component,
-            endpoint,
-            model_input=ModelInput.Tokens,
-            enable_local_indexer=False,
-            enable_kv_routing=False,
-            runtime=backend.RuntimeConfig("file", "tcp", "zmq"),
-        )
-        server = asyncio.ensure_future(backend.Worker(engine, config, loop).run())
-
+        if adapter == "endpoint":
+            runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
+            server = asyncio.ensure_future(
+                runtime.endpoint(DROPPED_ENDPOINT).serve_endpoint(engine.generate)
+            )
+        else:
+            namespace, component, endpoint = DROPPED_ENDPOINT.split(".")
+            config = backend.WorkerConfig(
+                namespace,
+                component,
+                endpoint,
+                model_input=ModelInput.Tokens,
+                enable_local_indexer=False,
+                enable_kv_routing=False,
+                runtime=backend.RuntimeConfig("file", "tcp", "zmq"),
+            )
+            server = asyncio.ensure_future(backend.Worker(engine, config, loop).run())
         client = await asyncio.create_subprocess_exec(
             sys.executable,
             "-c",
@@ -628,3 +640,5 @@ async def test_dropped_worker_streams_close_their_generators(tmp_path, monkeypat
             await _kill(client)
         if server is not None:
             await _cancel(server)
+        if runtime is not None:
+            runtime.shutdown()

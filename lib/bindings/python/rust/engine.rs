@@ -785,6 +785,9 @@ where
             }
         }
 
+        // Drop under the GIL so PyO3 does not defer the generator's cleanup.
+        tokio::task::spawn_blocking(move || Python::attach(|_| drop(stream)));
+
         tracing::debug!(
             request_id,
             "finished processing python async generator stream"
@@ -931,7 +934,8 @@ impl Drop for DirectPythonResponseStream {
         runtime.spawn(async move {
             // Cooperative Python generators inspect their Context when polled.
             // Discard the result: the client has already dropped its stream.
-            let _ = stream.next().await;
+            let item = stream.next().await;
+            tokio::task::spawn_blocking(move || Python::attach(|_| drop((stream, item))));
             tracing::trace!(
                 request_id,
                 "polled direct Python response generator after cancellation"
