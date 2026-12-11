@@ -1,0 +1,143 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 890" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">How Dynamo components connect</title>
+<desc id="dyo-desc">Each line is an interface you must provide if you replace or drop the component at one end. Clients call the frontend over the OpenAI or Anthropic compatible HTTP API. Backend workers register their endpoints and model card with discovery (etcd or Kubernetes), which the frontend watches. Workers fetch model files from Model Express when MODEL_EXPRESS_URL is set. The frontend and its router call backend workers over the request plane (TCP by default, or NATS), sending the tokenized request, routing hints and NIXL transfer metadata. Workers publish KV events and forward pass metrics on the event plane (ZMQ by default, or NATS); the router consumes KV events and the planner consumes forward pass metrics. The frontend exposes Prometheus metrics that the planner reads. The planner writes replica targets through the DynamoGraphDeployment or its scaling adapter, or through the virtual connector outside Kubernetes. Orchestration (the Dynamo Operator and Grove, Kubernetes only) turns them into worker pods. Simulation (AISim and DynoSim) produces parallelism and replica counts that you put into the deployment.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="20" y="30" width="320" height="100" class="dyo-nbox"/>
+<text x="180" y="72.3333" text-anchor="middle" class="t-title">CLIENT</text>
+<text x="180" y="104.333" text-anchor="middle" class="t-sub">Your application</text>
+<rect x="420" y="30" width="260" height="100" class="dyo-gbox"/>
+<text x="550" y="72.3333" text-anchor="middle" class="t-gtitle">DISCOVERY</text>
+<text x="550" y="104.333" text-anchor="middle" class="t-sub">etcd or Kubernetes</text>
+<rect x="740" y="30" width="240" height="100" class="dyo-gbox"/>
+<text x="860" y="71.5" text-anchor="middle" class="t-gname">MODEL EXPRESS</text>
+<text x="860" y="103.5" text-anchor="middle" class="t-sub">Separate project</text>
+<rect x="36" y="248" width="320" height="240" class="dyo-shadow"/>
+<rect x="28" y="254" width="320" height="240" class="dyo-shadow"/>
+<rect x="20" y="260" width="320" height="240" class="dyo-gbox-strong"/>
+<text x="180" y="299.81" text-anchor="middle" class="t-gtitle">FRONTEND</text>
+<rect x="45" y="320" width="270" height="96" class="dyo-gbox"/>
+<text x="180" y="359.5" text-anchor="middle" class="t-gname">ROUTER</text>
+<text x="180" y="391.5" text-anchor="middle" class="t-sub">Embedded or standalone</text>
+<text x="180" y="465" text-anchor="middle" class="t-sub">Preprocess · route · stream</text>
+<rect x="636" y="248" width="360" height="240" class="dyo-shadow"/>
+<rect x="628" y="254" width="360" height="240" class="dyo-shadow"/>
+<rect x="620" y="260" width="360" height="240" class="dyo-gbox"/>
+<text x="800" y="299.81" text-anchor="middle" class="t-gtitle">BACKEND WORKERS</text>
+<text x="800" y="331.81" text-anchor="middle" class="t-sub">SGLang · TensorRT-LLM · vLLM</text>
+<rect x="729" y="351" width="22" height="22" class="dyo-chip"/>
+<rect x="735" y="357" width="10" height="10" class="dyo-chip-core"/>
+<rect x="769" y="351" width="22" height="22" class="dyo-chip"/>
+<rect x="775" y="357" width="10" height="10" class="dyo-chip-core"/>
+<rect x="809" y="351" width="22" height="22" class="dyo-chip"/>
+<rect x="815" y="357" width="10" height="10" class="dyo-chip-core"/>
+<rect x="849" y="351" width="22" height="22" class="dyo-chip"/>
+<rect x="855" y="357" width="10" height="10" class="dyo-chip-core"/>
+<rect x="642" y="396" width="316" height="40" class="dyo-bar"/>
+<text x="800" y="424" text-anchor="middle" class="t-gname">KV Cache Management</text>
+<rect x="642" y="446" width="316" height="40" class="dyo-bar"/>
+<text x="800" y="474" text-anchor="middle" class="t-gname">NIXL</text>
+<polyline points="110,130 110,244" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="125" y="166" text-anchor="start" class="t-label-strong">HTTP</text>
+<text x="125" y="191" text-anchor="start" class="t-italic">OpenAI / Anthropic API</text>
+<polyline points="470,130 470,222 300,222 300,244" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="458" y="200" text-anchor="end" class="t-label">Watch</text>
+<polyline points="660,246 660,134" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="648" y="162" text-anchor="end" class="t-label">Register endpoint</text>
+<text x="648" y="187" text-anchor="end" class="t-label">+ model card</text>
+<polyline points="900,130 900,244" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="888" y="162" text-anchor="end" class="t-label">Model files</text>
+<text x="888" y="187" text-anchor="end" class="t-italic">MODEL_EXPRESS_URL</text>
+<polyline points="356,330 616,330" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="486" y="300" text-anchor="middle" class="t-label-strong">Request plane RPC</text>
+<text x="486" y="360" text-anchor="middle" class="t-italic">TCP (default) or NATS</text>
+<text x="486" y="384" text-anchor="middle" class="t-italic">Tokenized request</text>
+<text x="486" y="408" text-anchor="middle" class="t-italic">routing hints</text>
+<text x="486" y="432" text-anchor="middle" class="t-italic">NIXL transfer metadata</text>
+<rect x="380" y="600" width="260" height="100" class="dyo-gbox"/>
+<text x="510" y="642.333" text-anchor="middle" class="t-gtitle">EVENT PLANE</text>
+<text x="510" y="674.333" text-anchor="middle" class="t-sub">ZMQ (default) or NATS</text>
+<polyline points="700,504 700,650 644,650" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="712" y="560" text-anchor="start" class="t-label">KV events</text>
+<text x="712" y="582" text-anchor="start" class="t-label">Forward pass</text>
+<text x="712" y="604" text-anchor="start" class="t-label">metrics</text>
+<polyline points="380,650 260,650 260,504" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="272" y="570" text-anchor="start" class="t-label">KV events</text>
+<rect x="20" y="800" width="320" height="110" class="dyo-gbox"/>
+<text x="180" y="847.333" text-anchor="middle" class="t-gtitle">PLANNER</text>
+<text x="180" y="879.333" text-anchor="middle" class="t-sub">SLO-based scale-out</text>
+<polyline points="80,504 80,796" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="92" y="740" text-anchor="start" class="t-label">Prometheus</text>
+<text x="92" y="762" text-anchor="start" class="t-label">metrics</text>
+<polyline points="470,700 470,760 280,760 280,796" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="362" y="748" text-anchor="middle" class="t-label">Forward pass metrics</text>
+<rect x="620" y="800" width="360" height="110" class="dyo-gbox"/>
+<text x="800" y="834.333" text-anchor="middle" class="t-gtitle">ORCHESTRATION</text>
+<text x="800" y="866.333" text-anchor="middle" class="t-sub">Dynamo Operator · Grove</text>
+<text x="800" y="892.333" text-anchor="middle" class="t-sub">Kubernetes only</text>
+<polyline points="340,840 616,840" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="478" y="828" text-anchor="middle" class="t-label-strong">Replica targets</text>
+<text x="478" y="866" text-anchor="middle" class="t-italic">DGD or scaling adapter</text>
+<text x="478" y="890" text-anchor="middle" class="t-italic">Elsewhere: virtual connector</text>
+<polyline points="920,800 920,504" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="908" y="740" text-anchor="end" class="t-label">Pods</text>
+<rect x="20" y="960" width="320" height="90" class="dyo-gbox"/>
+<text x="180" y="996.5" text-anchor="middle" class="t-gname">SIMULATION</text>
+<text x="180" y="1028.5" text-anchor="middle" class="t-sub">AISim · DynoSim</text>
+<polyline points="340,1005 800,1005 800,914" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="570" y="993" text-anchor="middle" class="t-label">Parallelism · replica counts</text>
+<text x="570" y="1032" text-anchor="middle" class="t-italic">Into the DGD or worker flags</text>
+</g>
+</svg>

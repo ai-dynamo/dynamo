@@ -1,14 +1,15 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Local Guide
-sidebar-title: Introduction
+title: Getting Started Locally
 subtitle: Install, deploy, and operate Dynamo without Kubernetes
 ---
 
-<Note>
-This page covers local deployments on a workstation or virtual machine. For operator-managed deployments on a Kubernetes cluster, see the [Kubernetes Guide](../../kubernetes/getting-started/introduction.mdx).
-</Note>
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch current="local" kubernetes="../kubernetes/getting-started" local="getting-started" />
+
+This guide takes you from a machine without Kubernetes to a running Dynamo model, then adds features one at a time. Start with the quickstart below, or jump to the step you need.
 
 ## Jump Right In
 
@@ -28,6 +29,9 @@ This page covers local deployments on a workstation or virtual machine. For oper
     <CardGroup cols={2}>
       <Card title="Quickstart" icon="regular laptop-code" href="quickstart.mdx">
         Start the frontend and a model worker on one machine.
+      </Card>
+      <Card title="Compatibility" icon="regular table-list" href="../../reference/general/compatibility.mdx">
+        Check supported platforms, backends, features, and dependencies.
       </Card>
     </CardGroup>
   </Accordion>

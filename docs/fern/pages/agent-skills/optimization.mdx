@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 title: Performance Optimization Skills
 subtitle: The evidence-driven loop that benchmarks a confirmed baseline and challenges it with candidates.
+slug: agent-skills/optimization
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 These skills form the optimization workflow: capture a workload contract, benchmark a confirmed
 baseline, then challenge it with one candidate at a time until the Service Level Objectives (SLOs)

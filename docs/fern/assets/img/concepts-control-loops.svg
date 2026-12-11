@@ -1,0 +1,127 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 722" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Dynamo control loops</title>
+<desc id="dyo-desc">Serving loop: the frontend&#x27;s router sends requests to backend workers, and workers send KV events back over the event plane, which the router uses for the next routing decision. Resilience loop: workers register with discovery (etcd or Kubernetes) and hold a lease; the frontend watches discovery for membership changes and stops routing to workers that leave or fail. Planning loop: the planner reads request metrics (TTFT, ITL, request rate) from the frontend and forward pass metrics from workers, compares them with your SLO targets, and sends replica targets to orchestration (the Dynamo Operator and Grove), which allocates or removes workers from the resource pool.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="380" y="30" width="240" height="100" class="dyo-gbox"/>
+<text x="500" y="72.3333" text-anchor="middle" class="t-gtitle">DISCOVERY</text>
+<text x="500" y="104.333" text-anchor="middle" class="t-sub">etcd or Kubernetes</text>
+<polyline points="700,208 700,80 624,80" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="712" y="150" text-anchor="start" class="t-label">Register · lease</text>
+<polyline points="380,80 300,80 300,204" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="288" y="150" text-anchor="end" class="t-label">Membership</text>
+<text x="500" y="160" text-anchor="middle" class="t-italic">Resilience loop</text>
+<rect x="36" y="208" width="380" height="220" class="dyo-shadow"/>
+<rect x="28" y="214" width="380" height="220" class="dyo-shadow"/>
+<rect x="20" y="220" width="380" height="220" class="dyo-gbox-strong"/>
+<text x="210" y="259.81" text-anchor="middle" class="t-gtitle">FRONTEND</text>
+<rect x="50" y="280" width="320" height="100" class="dyo-gbox"/>
+<text x="210" y="321.5" text-anchor="middle" class="t-gname">ROUTER</text>
+<text x="210" y="353.5" text-anchor="middle" class="t-sub">KV overlap · load</text>
+<text x="210" y="418" text-anchor="middle" class="t-sub">Runs as replicas</text>
+<rect x="616" y="208" width="380" height="220" class="dyo-shadow"/>
+<rect x="608" y="214" width="380" height="220" class="dyo-shadow"/>
+<rect x="600" y="220" width="380" height="220" class="dyo-gbox"/>
+<text x="790" y="259.81" text-anchor="middle" class="t-gtitle">BACKEND WORKERS</text>
+<rect x="622" y="270" width="104" height="110" class="dyo-pool"/>
+<text x="674" y="307.429" text-anchor="middle" class="t-name">Pool A</text>
+<rect x="643" y="334" width="22" height="22" class="dyo-chip"/>
+<rect x="649" y="340" width="10" height="10" class="dyo-chip-core"/>
+<rect x="683" y="334" width="22" height="22" class="dyo-chip"/>
+<rect x="689" y="340" width="10" height="10" class="dyo-chip-core"/>
+<rect x="738" y="270" width="104" height="110" class="dyo-pool"/>
+<text x="790" y="307.429" text-anchor="middle" class="t-name">Pool B</text>
+<rect x="759" y="334" width="22" height="22" class="dyo-chip"/>
+<rect x="765" y="340" width="10" height="10" class="dyo-chip-core"/>
+<rect x="799" y="334" width="22" height="22" class="dyo-chip"/>
+<rect x="805" y="340" width="10" height="10" class="dyo-chip-core"/>
+<rect x="854" y="270" width="104" height="110" class="dyo-pool"/>
+<text x="906" y="307.429" text-anchor="middle" class="t-name">Pool C</text>
+<rect x="875" y="334" width="22" height="22" class="dyo-chip"/>
+<rect x="881" y="340" width="10" height="10" class="dyo-chip-core"/>
+<rect x="915" y="334" width="22" height="22" class="dyo-chip"/>
+<rect x="921" y="340" width="10" height="10" class="dyo-chip-core"/>
+<text x="790" y="418" text-anchor="middle" class="t-sub">Prefill, decode or aggregated</text>
+<polyline points="416,300 596,300" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="506" y="288" text-anchor="middle" class="t-label-strong">Requests</text>
+<polyline points="600,370 420,370" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="510" y="358" text-anchor="middle" class="t-label">KV events</text>
+<text x="510" y="398" text-anchor="middle" class="t-italic">Serving loop</text>
+<rect x="20" y="580" width="380" height="120" class="dyo-gbox"/>
+<text x="210" y="632.333" text-anchor="middle" class="t-gtitle">PLANNER</text>
+<text x="210" y="664.333" text-anchor="middle" class="t-sub">SLO-based scale-out</text>
+<polyline points="100,444 100,576" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="115" y="500" text-anchor="start" class="t-label">Request metrics</text>
+<text x="115" y="525" text-anchor="start" class="t-italic">TTFT · ITL · rate</text>
+<polyline points="650,444 650,520 320,520 320,576" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="485" y="508" text-anchor="middle" class="t-label">Forward pass metrics</text>
+<rect x="600" y="580" width="380" height="120" class="dyo-gbox"/>
+<text x="790" y="632.333" text-anchor="middle" class="t-gtitle">ORCHESTRATION</text>
+<text x="790" y="664.333" text-anchor="middle" class="t-sub">Dynamo Operator · Grove</text>
+<polyline points="400,640 596,640" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="498" y="628" text-anchor="middle" class="t-label-strong">Replica targets</text>
+<text x="498" y="668" text-anchor="middle" class="t-italic">Planning loop</text>
+<polyline points="920,580 920,448" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="905" y="520" text-anchor="end" class="t-label">Allocate · scale</text>
+<rect x="20" y="760" width="380" height="80" class="dyo-nbox"/>
+<text x="210" y="791.5" text-anchor="middle" class="t-name">SLO TARGETS</text>
+<text x="210" y="823.5" text-anchor="middle" class="t-sub">TTFT · ITL</text>
+<polyline points="210,760 210,704" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<rect x="600" y="760" width="380" height="80" class="dyo-nbox"/>
+<text x="790" y="791.5" text-anchor="middle" class="t-name">RESOURCE POOL</text>
+<text x="790" y="823.5" text-anchor="middle" class="t-sub">Compute · network · storage</text>
+<polyline points="790,760 790,704" class="dyo-green" marker-end="url(#ah-green)"/>
+</g>
+</svg>

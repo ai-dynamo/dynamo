@@ -5,6 +5,10 @@ title: Size a Local Deployment with AIConfigurator
 subtitle: Choose parallelism and worker counts before launching local Dynamo processes
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 AIConfigurator estimates inference performance across candidate parallelism and deployment layouts.
 Use it before launching a local Dynamo deployment to choose tensor parallelism (TP), pipeline
 parallelism (PP), and the number of worker replicas to validate.

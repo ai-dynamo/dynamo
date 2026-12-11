@@ -62,6 +62,10 @@ These are scaling targets, not guarantees that every request or a particular
 latency percentile will meet them. Check observed request latency and errors on
 your workload before relying on a policy.
 
+## Use It With Dynamo or On Its Own
+
+The Planner works only with Dynamo: it reads metrics that the Dynamo frontend and workers emit. It consumes frontend metrics from Prometheus, forward pass metrics from the event plane, and your TTFT and ITL targets, and produces replica targets for each worker pool. On Kubernetes the Dynamo Operator applies them; outside Kubernetes, the virtual connector hands them to your own tooling. For how the Planner fits with the other components, see [How Components Connect](../../concepts/system-architecture/how-components-connect.md) and [Control Loops](../../concepts/system-architecture/control-loops.md).
+
 ## Start with the capability you need
 
 <a id="feature-matrix"></a>
@@ -95,6 +99,10 @@ shrinks. Review
 [scale-down limitations](planner-operations.md#general) before enabling autoscaling
 on traffic that must not be interrupted.
 
+The Planner scales workers that run in process (`dynamo.vllm`, `dynamo.sglang`,
+`dynamo.trtllm`). [Sidecar engines](../../concepts/system-architecture/sidecar-backends.mdx)
+do not support the Planner yet.
+
 ## Monitoring
 
 <a id="prometheus-metrics"></a>
@@ -121,7 +129,10 @@ recommendations, and decision reasons over time.
 | Choose settings after trying the default | [Choose a Planner Mode](choose-planner-mode.md) |
 | Find a setting, or configure the performance model or periodic retune | [Configure Planner](planner-guide.md) |
 | Investigate replica decisions, metrics, or missing inputs | [Planner Operations](planner-operations.md) |
+| Check that the Planner sees your workers and scales them | [Verify and Monitor the Planner](verify-and-monitor-the-planner.mdx) |
+| Fix a Planner that does not scale, or scales at the wrong load | [Troubleshoot the Planner](troubleshoot-the-planner.mdx) |
 | Check a policy against recorded traffic | [Simulate Planner Decisions](aisimulate-planner-replay.mdx) |
 | Explore configuration and integration examples | [Planner Examples](planner-examples.md) |
 | Extend policy or actuation | [Planner Design](planner-design.md) |
+| Add your own forecast, proposal or limit as a gRPC plugin | [Write a Planner Plugin](write-a-planner-plugin.mdx) |
 | Look up fields and defaults | [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) |

@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 title: Compatibility
 subtitle: Hardware, platform, feature, and mixed-version support for Dynamo
+slug: reference/compatibility
 ---
 
 import { ReferenceStyles } from "@/components/ReferenceStyles";
@@ -10,6 +11,9 @@ import { CompatibilityHero } from "@/components/CompatibilityHero";
 import { FeatureHeatmap } from "@/components/FeatureHeatmap";
 import { FeatureInteractions } from "@/components/FeatureInteractions";
 import { ReleaseSupportMatrix } from "@/components/ReleaseSupportMatrix";
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 <ReferenceStyles />
 
@@ -85,7 +89,7 @@ vLLM offers the broadest feature coverage in Dynamo, with full support for disag
 | **Request Cancellation**  | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                              |
 | **LoRA**                  | <span className="dynref-badge dynref-badge--green">✓</span> | Dynamic load/unload; KV-aware routing supports adapter affinity                                                                              |
 | **Tool Calling**          | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                              |
-| **Speculative Decoding**  | <span className="dynref-badge dynref-badge--green">✓</span> | Eagle3 ([Source](../../developer-guide/additional-resources/speculative-decoding/speculative-decoding-with-vllm.md))                                                                                                                 |
+| **Speculative Decoding**  | <span className="dynref-badge dynref-badge--green">✓</span> | Eagle3 ([Source](../../developer-guide/additional-resources/speculative-decoding/overview.mdx))                                                                                                                 |
 | **GPU Memory Service** | <span className="dynref-badge dynref-badge--green">✓</span> | Weights and KV; upstream integration remains in progress |
 | **Shadow Engine Failover** | <span className="dynref-badge dynref-badge--amber">!</span> | Software-process failover only; no KV-cache reuse or hardware fault tolerance |
 | **[Dynamo Snapshot API](../kubernetes-api/full-api-reference.mdx#componentcheckpointconfig)** | <span className="dynref-badge dynref-badge--amber">!</span> | Single-node single- and multi-GPU supported; multinode remains in progress |
@@ -102,7 +106,7 @@ SGLang is optimized for high-throughput serving with fast primitives, providing 
 | **Disaggregated Serving** | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                       |
 | **KV-Aware Routing**      | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                       |
 | **SLA-Based Planner**     | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                       |
-| **Multimodal**            | <span className="dynref-badge dynref-badge--green">✓</span> | Image + video. KV-aware routing supported on Dynamo's SGLang image; a custom build without the hash-forwarding patch falls back to text-prefix routing. Disagg patterns: EPD, E/PD, E/P/D (not traditional EP/D) ([Source](../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md)) |
+| **Multimodal**            | <span className="dynref-badge dynref-badge--green">✓</span> | Image + video. KV-aware routing supported on Dynamo's SGLang image; a custom build without the hash-forwarding patch falls back to text-prefix routing. Disagg patterns: EPD, E/PD, E/P/D (not traditional EP/D) ([Source](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)) |
 | **Request Migration**     | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                       |
 | **Request Cancellation**  | <span className="dynref-badge dynref-badge--wip">WIP</span> | Remote-prefill-phase cancellation not supported in disaggregated mode ([Source](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md))                                       |
 | **LoRA**                  | <span className="dynref-badge dynref-badge--gray">—</span> | Not supported                                                                                                                         |
@@ -124,7 +128,7 @@ TensorRT-LLM delivers maximum inference performance and optimization, with robus
 | **Disaggregated Serving** | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                                                               |
 | **KV-Aware Routing**      | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                                                               |
 | **SLA-Based Planner**     | <span className="dynref-badge dynref-badge--green">✓</span> |                                                                                                                                                                               |
-| **Multimodal**            | <span className="dynref-badge dynref-badge--green">✓</span> | Image only (URLs + pre-computed embeddings). Disagg: EP/D + E/P/D. With KV-aware routing, via dedicated MM Router Worker (requires KV event publishing) ([Source](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md)) |
+| **Multimodal**            | <span className="dynref-badge dynref-badge--green">✓</span> | Image only (URLs + pre-computed embeddings). Disagg: EP/D + E/P/D. With KV-aware routing, via dedicated MM Router Worker (requires KV event publishing) ([Source](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)) |
 | **Request Migration**     | <span className="dynref-badge dynref-badge--green">✓</span> | Work in progress with multimodal                                                                                                                                                             |
 | **Request Cancellation**  | <span className="dynref-badge dynref-badge--amber">!</span> | Engine temporarily not notified of cancellations — resources for cancelled requests are not freed (known issue)                                                               |
 | **LoRA**                  | <span className="dynref-badge dynref-badge--gray">—</span> | Not supported                                                                                                                                                                 |
@@ -180,7 +184,7 @@ Driver already installed? Read across from your version — each cell is the new
 
 ### Sidecar Protocol Versions
 
-[Sidecar workers](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md) run the stock engine image, so the engine pins above do not apply to them. Instead, the sidecar and the engine must speak compatible versions of the engine's gRPC contract:
+[Sidecar workers](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx) run the stock engine image, so the engine pins above do not apply to them. Instead, the sidecar and the engine must speak compatible versions of the engine's gRPC contract:
 
 | Engine | Engine gRPC server | Proto package | Rust crate |
 |---|---|---|---|

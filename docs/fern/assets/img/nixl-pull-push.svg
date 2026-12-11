@@ -1,0 +1,101 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 620" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Who starts a KV transfer: vLLM pulls, SGLang pushes</title>
+<desc id="dyo-desc">Top, vLLM: step 1, the prefill worker returns its block IDs and NIXL address with the prefill response, and the frontend passes them to the decode worker. Step 2, the decode worker posts a NIXL READ and the KV blocks move from the prefill worker&#x27;s GPU memory to the decode worker&#x27;s. Step 3, the decode worker notifies the prefill worker, which frees the blocks. Bottom, SGLang: step 1, the decode worker allocates KV pages and sends their indices to the prefill worker&#x27;s bootstrap server. Step 2, after its forward pass the prefill worker posts a NIXL WRITE and the KV blocks move into the decode worker&#x27;s GPU memory. Step 3, the decode worker polls until the transfer completes. In both cases the data flows from prefill to decode; the side that posts the transfer differs.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<text x="30" y="36" text-anchor="start" class="t-gname">vLLM: decode reads (pull)</text>
+<rect x="30" y="60" width="250" height="120" class="dyo-gbox"/>
+<text x="155" y="102" text-anchor="middle" class="t-gtitle">PREFILL WORKER</text>
+<text x="155" y="130" text-anchor="middle" class="t-sub">NIXL agent</text>
+<text x="155" y="152" text-anchor="middle" class="t-sub">GPU KV cache</text>
+<rect x="560" y="60" width="250" height="120" class="dyo-pick"/>
+<text x="685" y="102" text-anchor="middle" class="t-gtitle">DECODE WORKER</text>
+<text x="685" y="130" text-anchor="middle" class="t-sub">NIXL agent</text>
+<text x="685" y="152" text-anchor="middle" class="t-sub">Posts the READ</text>
+<polyline points="284,100 556,100" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="420" y="90" text-anchor="middle" class="t-label-strong">KV blocks</text>
+<circle cx="362" cy="84" r="15" class="dyo-step"/>
+<text x="362" y="90" text-anchor="middle" class="t-step">2</text>
+<polyline points="556,150 284,150" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="420" y="140" text-anchor="middle" class="t-label">Done notification</text>
+<circle cx="328" cy="134" r="15" class="dyo-step"/>
+<text x="328" y="140" text-anchor="middle" class="t-step">3</text>
+<polyline points="155,184 155,222 685,222 685,184" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="420" y="212" text-anchor="middle" class="t-label">Block IDs · NIXL address</text>
+<circle cx="298" cy="206" r="15" class="dyo-step"/>
+<text x="298" y="212" text-anchor="middle" class="t-step">1</text>
+<text x="420" y="248" text-anchor="middle" class="t-italic">In the prefill response, passed on by the frontend</text>
+<text x="30" y="336" text-anchor="start" class="t-gname">SGLang: prefill writes (push)</text>
+<rect x="30" y="360" width="250" height="120" class="dyo-pick"/>
+<text x="155" y="402" text-anchor="middle" class="t-gtitle">PREFILL WORKER</text>
+<text x="155" y="430" text-anchor="middle" class="t-sub">NIXL agent</text>
+<text x="155" y="452" text-anchor="middle" class="t-sub">Posts the WRITE</text>
+<rect x="560" y="360" width="250" height="120" class="dyo-gbox"/>
+<text x="685" y="402" text-anchor="middle" class="t-gtitle">DECODE WORKER</text>
+<text x="685" y="430" text-anchor="middle" class="t-sub">NIXL agent</text>
+<text x="685" y="452" text-anchor="middle" class="t-sub">GPU KV cache</text>
+<polyline points="284,400 556,400" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="420" y="390" text-anchor="middle" class="t-label-strong">KV blocks</text>
+<circle cx="362" cy="384" r="15" class="dyo-step"/>
+<text x="362" y="390" text-anchor="middle" class="t-step">2</text>
+<text x="436" y="448" text-anchor="middle" class="t-italic">Decode polls until complete</text>
+<circle cx="304" cy="442" r="15" class="dyo-step"/>
+<text x="304" y="448" text-anchor="middle" class="t-step">3</text>
+<polyline points="685,484 685,522 155,522 155,484" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="420" y="512" text-anchor="middle" class="t-label">Destination page indices</text>
+<circle cx="306" cy="506" r="15" class="dyo-step"/>
+<text x="306" y="512" text-anchor="middle" class="t-step">1</text>
+<text x="420" y="548" text-anchor="middle" class="t-italic">Sent to the prefill worker&#x27;s bootstrap server</text>
+<text x="30" y="600" text-anchor="start" class="t-small">Highlighted: the worker whose NIXL agent posts the transfer and counts its bytes.</text>
+</svg>

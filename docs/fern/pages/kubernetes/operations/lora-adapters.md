@@ -5,6 +5,10 @@ title: LoRA Adapters
 subtitle: Serve fine-tuned LoRA adapters with dynamic loading and routing in Dynamo
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 ## What Are LoRA Adapters
 
 Low-Rank Adaptation (LoRA) serves specialized model variants without duplicating full base weights. Dynamo supports dynamic LoRA lifecycle management with vLLM and SGLang, with different validation levels for each backend. It provides:

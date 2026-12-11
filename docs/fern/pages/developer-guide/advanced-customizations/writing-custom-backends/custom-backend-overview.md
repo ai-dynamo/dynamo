@@ -1,9 +1,23 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Custom Backend Overview
-subtitle: Choose the right path for bringing your own engine to Dynamo
+title: Bring Your Own Engine
+subtitle: Choose the right path for connecting your own inference engine to Dynamo
 ---
+
+## First: Do You Need a Custom Backend?
+
+If your engine is vLLM, SGLang, or TensorRT-LLM and you want to run it as it ships, with its own
+serve command and arguments, you do not need to write a backend. Run it as a **sidecar
+engine**: the stock engine server runs beside a CPU-only Dynamo sidecar, which registers it with
+Dynamo and calls the engine's native gRPC API. See [In-Process and Sidecar Engines](../../knowledge-base/concepts/system-architecture/sidecar-backends.mdx)
+for what the sidecar supports per engine. **Experimental.**
+
+Each sidecar is a small adapter for one engine's gRPC API, in
+[`lib/sidecar`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar), with shared code in
+`lib/sidecar/common`. An engine without a sidecar adapter needs one of the backend paths below.
+
+## Write a Backend
 
 Dynamo supports custom backends through one preferred unified contract, a
 lower-level worker path, and a packaging path:

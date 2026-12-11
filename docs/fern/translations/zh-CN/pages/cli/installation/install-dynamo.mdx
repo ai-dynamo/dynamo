@@ -6,6 +6,10 @@ sidebar-title: 本地安装
 description: 使用容器或 PyPI 在本地机器或 VM 上安装并运行 Dynamo
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 本指南介绍如何在配备一个或多个 GPU 或 XPU 的本地机器或 VM 上安装并运行 Dynamo。完成后，你将拥有一个可工作的 OpenAI 兼容端点，用于提供模型服务。
 
 对于生产环境的多节点集群，请参阅 [Kubernetes 部署指南](../../../../../pages/kubernetes/getting-started/quickstart.mdx)。如需为开发从源码构建，请参阅[从源码构建](../../developer-guide/advanced-customizations/building-from-source.md)。

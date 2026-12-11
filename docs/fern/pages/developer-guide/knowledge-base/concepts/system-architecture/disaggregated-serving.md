@@ -21,27 +21,7 @@ The key to high-performance disaggregation is efficient KV transfer. Dynamo leve
 
 The disaggregated serving flow is orchestrated by the `PrefillRouter`:
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Frontend
-    participant Router as PrefillRouter
-    participant Prefill as Prefill Worker
-    participant Decode as Decode Worker
-
-    Client->>Frontend: Request
-    Frontend->>Router: Preprocessed Request
-    Router->>Router: Select prefill worker
-    Router->>Prefill: Prefill request
-    Prefill->>Prefill: Compute KV cache
-    Prefill-->>Router: disaggregated_params
-    Router->>Router: Select decode worker
-    Router->>Decode: Decode request + transfer metadata
-    Decode<<->>Prefill: KV transfer (NIXL)
-    Decode->>Decode: Generate tokens
-    Decode-->>Frontend: Stream tokens
-    Frontend-->>Client: Response
-```
+![The client sends a request to the frontend (step 1), which preprocesses it and passes it to the prefill router (step 2). The prefill router picks a prefill worker (step 3) and sends it the prefill request (step 4). The prefill worker computes the prompt's KV cache and returns disaggregated_params with the transfer metadata (step 5). The router picks a decode worker (step 6) and sends it the decode request with the transfer metadata (step 7). The KV blocks move from the prefill worker to the decode worker over NIXL (step 8; with vLLM the decode worker pulls them, with SGLang and TensorRT-LLM the prefill worker pushes them). The decode worker generates tokens and streams them to the frontend (step 9), which returns the response to the client (step 10).](../../../../../assets/img/concepts-disaggregated-flow.svg)
 
 1. **Worker Selection**: The router selects a prefill worker using KV-aware routing (based on cache overlap scores and load) or simple load balancing.
 
@@ -130,3 +110,7 @@ router uses those signals to route requests within the current prefill and decod
 User-facing measurement and adjustment steps belong in
 [Advanced Performance Tuning](../../../../kubernetes/operations/performance-tuning.md); configuration fields belong in the
 component and backend references.
+
+## Background
+
+Splitting prefill and decode onto separate GPUs follows [DistServe](https://arxiv.org/abs/2401.09670), which showed that prefill/decode interference leaves GPUs underused when the traffic mix shifts.

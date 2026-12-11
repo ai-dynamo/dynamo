@@ -1,0 +1,112 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 672" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Sweeper flow</title>
+<desc id="dyo-desc">Setup, in the main process: validate the SmartSearchConfig, preflight the runner&#x27;s capabilities, enumerate backend branches, resolve the configured SweepConfigProvider adapters, and generate namespaced search dimensions. The search loop then asks the sampler for a suggestion, materializes backend and adapter configuration, and builds a serializable ReplaySpec. A worker process runs the replay with its reused runner. The main process scores the result and tells the sampler, then asks for the next trial. When the search finishes, it ranks candidates or computes the Pareto front.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<text x="20" y="40" text-anchor="start" class="t-section">SETUP</text>
+<rect x="20" y="60" width="380" height="80" class="dyo-pool"/>
+<text x="210" y="91.5" text-anchor="middle" class="t-name">Validate config</text>
+<text x="210" y="123.5" text-anchor="middle" class="t-sub">SmartSearchConfig</text>
+<rect x="20" y="170" width="380" height="80" class="dyo-pool"/>
+<text x="210" y="201.5" text-anchor="middle" class="t-name">Preflight the runner</text>
+<text x="210" y="233.5" text-anchor="middle" class="t-sub">Spec version · topology · hooks</text>
+<polyline points="210,140 210,166" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<rect x="20" y="280" width="380" height="80" class="dyo-pool"/>
+<text x="210" y="311.5" text-anchor="middle" class="t-name">Enumerate backends</text>
+<text x="210" y="343.5" text-anchor="middle" class="t-sub">One branch per backend</text>
+<polyline points="210,250 210,276" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<rect x="20" y="390" width="380" height="80" class="dyo-pool"/>
+<text x="210" y="421.5" text-anchor="middle" class="t-name">Resolve providers</text>
+<text x="210" y="453.5" text-anchor="middle" class="t-sub">SweepConfigProvider adapters</text>
+<polyline points="210,360 210,386" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<rect x="20" y="500" width="380" height="80" class="dyo-pool"/>
+<text x="210" y="531.5" text-anchor="middle" class="t-name">Generate search space</text>
+<text x="210" y="563.5" text-anchor="middle" class="t-sub">adapter::&lt;name&gt;::&lt;param&gt;</text>
+<polyline points="210,470 210,496" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="520" y="40" text-anchor="start" class="t-section">SEARCH LOOP</text>
+<rect x="520" y="60" width="360" height="80" class="dyo-pool"/>
+<text x="700" y="91.5" text-anchor="middle" class="t-name">Ask the sampler</text>
+<text x="700" y="123.5" text-anchor="middle" class="t-sub">Next suggestion</text>
+<rect x="520" y="170" width="360" height="80" class="dyo-pool"/>
+<text x="700" y="201.5" text-anchor="middle" class="t-name">Materialize config</text>
+<text x="700" y="233.5" text-anchor="middle" class="t-sub">Backend + materialize_replay</text>
+<rect x="520" y="280" width="360" height="80" class="dyo-pool"/>
+<text x="700" y="311.5" text-anchor="middle" class="t-name">Build ReplaySpec</text>
+<text x="700" y="343.5" text-anchor="middle" class="t-sub">Serializable, no provider objects</text>
+<polyline points="700,140 700,166" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="700,250 700,276" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<rect x="505" y="380" width="390" height="130" rx="6" class="dyo-group"/>
+<text x="521" y="408" text-anchor="start" class="t-section">WORKER</text>
+<rect x="520" y="420" width="360" height="76" class="dyo-pool"/>
+<text x="700" y="449.5" text-anchor="middle" class="t-name">Execute replay</text>
+<text x="700" y="481.5" text-anchor="middle" class="t-sub">One runner per worker, reused</text>
+<polyline points="700,360 700,416" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<rect x="520" y="550" width="360" height="80" class="dyo-pool"/>
+<text x="700" y="581.5" text-anchor="middle" class="t-name">Score, tell sampler</text>
+<text x="700" y="613.5" text-anchor="middle" class="t-sub">Failures become infeasible trials</text>
+<polyline points="700,496 700,546" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="400,540 450,540 450,100 516,100" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="880,590 930,590 930,100 884,100" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="940" y="330" text-anchor="start" class="t-label-strong">Next</text>
+<text x="940" y="354" text-anchor="start" class="t-label-strong">trial</text>
+<polyline points="700,630 700,706" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="712" y="676" text-anchor="start" class="t-label-strong">Search done</text>
+<rect x="540" y="710" width="320" height="56" rx="28.0" class="dyo-terminal"/>
+<text x="700" y="745" text-anchor="middle" class="t-label-strong">Rank or Pareto front</text>
+<text x="20" y="640" text-anchor="start" class="t-small">Setup and the loop run in the</text>
+<text x="20" y="666" text-anchor="start" class="t-small">main process. Workers receive</text>
+<text x="20" y="692" text-anchor="start" class="t-small">only the ReplaySpec.</text>
+</g>
+</svg>

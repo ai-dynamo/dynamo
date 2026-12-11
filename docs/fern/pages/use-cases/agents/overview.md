@@ -12,9 +12,12 @@ Agent traffic looks different from chat. Each turn repeats a growing prefix, too
 | I want to… | Use | Guide |
 |---|---|---|
 | Point a coding agent at Dynamo | A local endpoint and a harness config | [Run an agent on Dynamo](run-an-agent-on-dynamo.md) |
+| Connect Claude Code, Codex, OpenCode, or another coding agent | Harness settings that send session IDs | [Connect an agent harness](agent-harnesses.mdx) |
 | Tell Dynamo which requests belong to which agent | Session IDs | [Identify agent sessions](session-ids.mdx) |
 | Keep a session's turns on the worker that holds its KV cache | Session affinity | [Maintain session affinity](session-affinity.md) |
 | Let interactive requests go ahead of background work | Priority hints | [Prioritize requests](priority-scheduling.mdx) |
+| Run coding agents in task sandboxes against a Dynamo endpoint | Harbor, Pi, and Agent Substrate | [Sandboxed coding agents](harbor-substrate.mdx) |
+| Capture sandboxed tool events alongside inference | Substrate egress and request tracing | [Trace sandboxed agents](trace-sandboxed-agents.mdx) |
 | See where time goes between LLM calls and tools | Request tracing | [Trace an Agent Run](agent-tracing.md) |
 | Compare serving configurations without rerunning the agent | Trace replay | [Simulate an Agent Run](agent-simulation.mdx) |
 | Free KV cache held by agents that are waiting on tools | ThunderAgent | [Schedule Agents with ThunderAgent](thunderagent-program-scheduler.md) |

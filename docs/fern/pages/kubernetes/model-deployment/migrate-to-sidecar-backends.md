@@ -5,9 +5,13 @@ title: Migrate to Sidecar Backends
 subtitle: Move a DynamoGraphDeployment from in-process workers to a stock engine with a Dynamo sidecar.
 ---
 
-An in-process worker runs the engine inside Dynamo's Python process (`python3 -m dynamo.vllm`, `dynamo.sglang`, or `dynamo.trtllm`) in a Dynamo runtime image. A [sidecar worker](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md) runs the stock engine image unchanged, with the CPU-only Dynamo sidecar beside it. The frontend, router, and discovery work the same way.
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
-Before you switch, check the [sidecar support matrix](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md#backend-support-matrix) for the features your deployment uses.
+<DeploymentPathSwitch />
+
+An in-process worker runs the engine inside Dynamo's Python process (`python3 -m dynamo.vllm`, `dynamo.sglang`, or `dynamo.trtllm`) in a Dynamo runtime image. A [sidecar worker](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx) runs the stock engine image unchanged, with the CPU-only Dynamo sidecar beside it. The frontend, router, and discovery work the same way.
+
+Before you switch, check the [sidecar support matrix](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx#engine-support-matrix) for the features your deployment uses.
 
 ## Requirements
 
@@ -65,4 +69,4 @@ Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engi
 
 ## Examples
 
-Each engine's deployment manifests cover aggregated, disaggregated, and multinode serving: [vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes), and [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
+Each engine's deployment manifests cover aggregated, disaggregated, and multinode serving; see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx).

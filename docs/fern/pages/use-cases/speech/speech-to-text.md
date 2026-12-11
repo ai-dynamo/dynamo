@@ -190,6 +190,6 @@ as the reference client implementation.
 
 - [Voice Pipelines](voice-pipelines.md): connect ASR to an LLM and TTS.
 - [Speech-to-Speech](speech-to-speech.md): one model that takes and returns audio.
-- [vLLM multimodal guide](../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md):
+- [vLLM multimodal guide](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx):
   ask questions about audio with an audio-capable chat model through `audio_url`
   in `/v1/chat/completions`.

@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 title: Agent Skills
 subtitle: Repository-native skills that AI coding agents use to develop, deploy, operate, and optimize Dynamo.
+slug: agent-skills/overview
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 Dynamo includes agent skills for development, documentation, deployment, operations, and
 performance optimization. Compatible coding agents discover the skills from the repository and

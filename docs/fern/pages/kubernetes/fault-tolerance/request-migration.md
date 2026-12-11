@@ -115,3 +115,4 @@ Migration preserves partial generations rather than restarting them, so individu
 - [Request Migration Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-migration-architecture.md) - Pipeline position, token-state tracking, and failure scenarios
 - [Graceful Shutdown](graceful-shutdown.md) - Draining in-flight requests on planned shutdown
 - [Metrics Catalog](../../reference/observability/metrics-catalog.mdx#migration) - Migration metrics
+- [Test Fault Handling](../../developer-guide/knowledge-base/concepts/fault-tolerance/test-fault-handling.mdx#kill-a-worker-under-load) - Kill a worker under load and confirm the migrations

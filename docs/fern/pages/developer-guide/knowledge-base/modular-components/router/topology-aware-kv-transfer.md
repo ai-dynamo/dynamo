@@ -60,21 +60,7 @@ The KV-transfer policy uses only `kv_transfer_domain` to derive the decode const
 
 ## Request Flow
 
-```mermaid
-sequenceDiagram
-    participant F as Frontend
-    participant PR as Prefill Router
-    participant P as Prefill Worker
-    participant DR as Decode Router
-    participant D as Decode Worker
-
-    F->>PR: request
-    PR->>P: select prefill worker
-    PR->>PR: read selected worker topology metadata
-    PR->>PR: build RoutingConstraints
-    PR->>DR: decode request + topology constraints
-    DR->>D: select compatible or preferred decode worker
-```
+![The frontend sends a request to the prefill router (step 1). The prefill router picks a prefill worker and derives a decode constraint from that worker's transfer-domain topology label, for example zone us-east-1a (steps 2 and 3). It sends the prefill request (step 4) and receives transfer metadata (step 5). It then sends the decode request with the constraint to the decode router (step 6), which picks a decode worker in the same island, required or preferred depending on the policy, and dispatches it (step 7).](../../../../../assets/img/router-topology-aware-flow.svg)
 
 The prefill router builds the decode constraint before dispatching prefill when the selected worker is already known. This keeps `required` policy fail-closed: if the router cannot derive authoritative decode constraints for a required policy, it fails the request instead of dispatching prefill and then discovering that decode cannot be routed safely.
 
@@ -150,7 +136,7 @@ User-provided constraints still apply. A decode worker must satisfy all required
 
 ## KV Fetch Hints
 
-When workers advertise router-hint support, as vLLM workers with KVCR do, the router can attach a `kv.fetch` hint to the selected worker. The hint names a peer that can supply missing KV beyond the worker's local prefix, so the worker can fetch that KV instead of computing it. A fetch over a slow link, such as TCP between hosts without RDMA, is usually slower than recomputing, so with topology enabled the fetch source must be in the target worker's island: its value for the target's `kv_transfer_domain` must equal the target's value.
+When workers advertise router-hint support, as vLLM workers with [KVCR](../../kv-offload/kvcr.md) do, the router can attach a `kv.fetch` hint to the selected worker. The hint names a peer that can supply missing KV beyond the worker's local prefix, so the worker can fetch that KV instead of computing it. A fetch over a slow link, such as TCP between hosts without RDMA, is usually slower than recomputing, so with topology enabled the fetch source must be in the target worker's island: its value for the target's `kv_transfer_domain` must equal the target's value.
 
 - The target worker's `kv_transfer_domain` and `kv_transfer_enforcement` apply. This is the reverse of prefill-to-decode routing, where the prefill worker's policy applies.
 - A source with no value for that domain is in no island.

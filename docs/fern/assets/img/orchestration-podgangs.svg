@@ -1,0 +1,99 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 578" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Anchor and tail PodGangs</title>
+<desc id="dyo-desc">A PodCliqueSet has a frontend PodClique with 1 pod and a multinode prefill scaling group with 3 replicas and minAvailable 1. Each prefill replica has a leader pod and a worker pod. The anchor PodGang holds the frontend pod and prefill replica 0. Prefill replicas 1 and 2 are each a separate tail PodGang. Each PodGang goes to KAI Scheduler, which binds a gang only if all of its pods fit.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:22.9px;font-weight:700;}
+.dyo .t-gtitle{font-size:22.9px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:20.6px;font-weight:700;}
+.dyo .t-gname{font-size:20.6px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:19.4px;}
+.dyo .t-sub{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:18.3px;}
+.dyo .t-italic{font-size:18.3px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:18.3px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:18.3px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:18.3px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.875000)">
+<rect x="20" y="20" width="450" height="340" rx="6" class="dyo-group"/>
+<text x="36" y="48" text-anchor="start" class="t-section">ANCHOR PODGANG</text>
+<rect x="45" y="75" width="170" height="110" class="dyo-pool"/>
+<text x="130" y="121.7" text-anchor="middle" class="t-name">frontend</text>
+<text x="130" y="152.7" text-anchor="middle" class="t-sub">1 pod</text>
+<rect x="235" y="75" width="215" height="260" class="dyo-pool"/>
+<text x="342.5" y="111.571" text-anchor="middle" class="t-name">prefill 0</text>
+<text x="342.5" y="142.571" text-anchor="middle" class="t-sub">Replica 0</text>
+<rect x="255" y="170" width="175" height="66" class="dyo-pool"/>
+<text x="342.5" y="210.2" text-anchor="middle" class="t-name">prefill-ldr</text>
+<rect x="255" y="250" width="175" height="66" class="dyo-pool"/>
+<text x="342.5" y="290.2" text-anchor="middle" class="t-name">prefill-wkr</text>
+<rect x="490" y="20" width="215" height="340" rx="6" class="dyo-group"/>
+<text x="506" y="48" text-anchor="start" class="t-section">TAIL PODGANG</text>
+<rect x="505" y="75" width="185" height="260" class="dyo-pool"/>
+<text x="597.5" y="111.571" text-anchor="middle" class="t-name">prefill 1</text>
+<text x="597.5" y="142.571" text-anchor="middle" class="t-sub">Replica 1</text>
+<rect x="520" y="170" width="155" height="66" class="dyo-pool"/>
+<text x="597.5" y="210.2" text-anchor="middle" class="t-name">prefill-ldr</text>
+<rect x="520" y="250" width="155" height="66" class="dyo-pool"/>
+<text x="597.5" y="290.2" text-anchor="middle" class="t-name">prefill-wkr</text>
+<rect x="725" y="20" width="215" height="340" rx="6" class="dyo-group"/>
+<text x="741" y="48" text-anchor="start" class="t-section">TAIL PODGANG</text>
+<rect x="740" y="75" width="185" height="260" class="dyo-pool"/>
+<text x="832.5" y="111.571" text-anchor="middle" class="t-name">prefill 2</text>
+<text x="832.5" y="142.571" text-anchor="middle" class="t-sub">Replica 2</text>
+<rect x="755" y="170" width="155" height="66" class="dyo-pool"/>
+<text x="832.5" y="210.2" text-anchor="middle" class="t-name">prefill-ldr</text>
+<rect x="755" y="250" width="155" height="66" class="dyo-pool"/>
+<text x="832.5" y="290.2" text-anchor="middle" class="t-name">prefill-wkr</text>
+<rect x="200" y="450" width="560" height="110" class="dyo-nbox"/>
+<text x="480" y="497.5" text-anchor="middle" class="t-title">KAI SCHEDULER</text>
+<text x="480" y="528.5" text-anchor="middle" class="t-sub">Binds a gang only if all of its pods fit</text>
+<polyline points="245,360 245,446" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="257" y="410" text-anchor="start" class="t-label">PodGang</text>
+<polyline points="597,360 597,446" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="609" y="410" text-anchor="start" class="t-label">PodGang</text>
+<polyline points="832,360 832,405 720,405 720,446" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="20" y="610" text-anchor="start" class="t-small">prefill: replicas 3, minAvailable 1. Replica 0 joins the anchor gang;</text>
+<text x="20" y="635" text-anchor="start" class="t-small">replicas 1 and 2 are tail gangs that schedule independently.</text>
+</g>
+</svg>
