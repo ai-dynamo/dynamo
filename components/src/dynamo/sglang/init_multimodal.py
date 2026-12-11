@@ -256,6 +256,9 @@ async def init_multimodal_prefill_worker(
                 graceful_shutdown=True,
                 metrics_labels=[("model", server_args.served_model_name)],
                 health_check_payload=health_check_payload,
+                # The bootstrap reply is sent before the scheduler runs, so only a
+                # prefill that ends is engine progress for the health check.
+                health_check_on_completion_only=True,
             ),
             register_model_with_readiness_gate(
                 engine,

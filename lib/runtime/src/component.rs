@@ -280,6 +280,7 @@ impl Component {
             metrics_registry: crate::MetricsRegistry::new(),
             inflight_requests: Arc::new(OnceLock::new()),
             track_response_completion: false,
+            health_check_on_completion_only: false,
             lifecycle_operation_role: Arc::new(OnceLock::new()),
         };
         // Attach endpoint registry so scrapes traverse separate registries (avoids collisions).
@@ -369,6 +370,7 @@ pub struct Endpoint {
 
     pub(crate) inflight_requests: Arc<OnceLock<prometheus::IntGauge>>,
     pub(crate) track_response_completion: bool,
+    pub(crate) health_check_on_completion_only: bool,
 
     /// Topology role shared by all clones of this endpoint.
     lifecycle_operation_role: Arc<OnceLock<crate::telemetry::LifecycleOperationRole>>,

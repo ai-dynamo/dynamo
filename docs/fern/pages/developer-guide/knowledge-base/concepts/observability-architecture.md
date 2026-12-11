@@ -127,7 +127,8 @@ different default; see
 1. **Observe successful activity.** A response chunk without an error, or a clean end of stream,
    marks the endpoint ready and resets its idle timer. Neither counts once the request is cancelled,
    because the backend replies to a cancel even when its engine is stuck, so that reply doesn't show
-   engine progress.
+   engine progress. A disaggregated SGLang prefill worker sends its bootstrap reply before its
+   scheduler runs, so on that worker only the clean end of a live request counts.
 2. **Wait for the endpoint to become idle.** If no successful activity arrives for
    `DYN_CANARY_WAIT_TIME`, the endpoint's timer expires.
 3. **Send the backend canary payload.** Dynamo sends the backend's minimal health-check payload

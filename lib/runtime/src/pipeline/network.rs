@@ -1426,6 +1426,8 @@ pub struct Ingress<Req: PipelineIO, Resp: PipelineIO, Adapter = SerdeIngressPayl
     payload_adapter: Arc<Adapter>,
     lifecycle_operation_role: OnceLock<Arc<OnceLock<LifecycleOperationRole>>>,
     track_response_completion: OnceLock<bool>,
+    /// Per-frame output does not reset the health-check canary; only a clean end does.
+    health_check_on_completion_only: OnceLock<bool>,
 }
 
 impl<Req: PipelineIO + Sync, Resp: PipelineIO> Ingress<Req, Resp> {
@@ -1477,6 +1479,7 @@ where
             payload_adapter: Arc::new(payload_adapter),
             lifecycle_operation_role: OnceLock::new(),
             track_response_completion: OnceLock::new(),
+            health_check_on_completion_only: OnceLock::new(),
         })
     }
 
@@ -1614,6 +1617,9 @@ where
         let _ = self
             .track_response_completion
             .set(endpoint.track_response_completion);
+        let _ = self
+            .health_check_on_completion_only
+            .set(endpoint.health_check_on_completion_only);
         // Endpoint tasks retain this ingress. Keep a weak back-reference so
         // those tasks cannot keep their own Tokio runtime alive.
         let _ = self.velo_response_owner.set(Arc::downgrade(

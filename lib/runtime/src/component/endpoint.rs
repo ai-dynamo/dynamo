@@ -380,6 +380,14 @@ impl Endpoint {
         self
     }
 
+    /// Reset the health-check canary only when a live request's stream ends
+    /// cleanly, not on each response frame. For endpoints whose early frames are
+    /// sent before the engine runs, such as a disaggregated prefill bootstrap reply.
+    pub fn health_check_on_completion_only(mut self) -> Self {
+        self.health_check_on_completion_only = true;
+        self
+    }
+
     /// Active requests on an endpoint configured to track response completion.
     pub fn inflight_requests(&self) -> Option<i64> {
         self.inflight_requests.get().map(prometheus::IntGauge::get)
