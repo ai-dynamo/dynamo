@@ -278,7 +278,10 @@ impl<'a> RecoveryIngest<'a> {
                         batch,
                         self.normalizer,
                         self.worker,
-                        self.next_event_id,
+                        || {
+                            self.next_event_id
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        },
                         &mut events,
                     );
                     if !events.is_empty() {
