@@ -135,7 +135,7 @@ Successful consumption adds no cleanup wait.
   gates the request. `PrefillRouter` then emits `Sent(prefill_worker)` and judges the decode
   response stream as decode's own monitor does: `Responding` on the first item, `Completed` at
   a clean end, and `Aborted` on a client stop, a failed terminal frame, or an error item. One
-  difference: a failure item does not report `Responding`, where decode's monitor reports it
+  difference: an error item does not report `Responding`, where decode's monitor reports it
   for any first item. An error that migration can retry parks the lifecycle instead. A
   prefill that finishes the whole request completes the lifecycle directly.
 - No event names a decode worker. `Sent`, `Responding` and `Completed` name the prefill

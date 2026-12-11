@@ -879,7 +879,7 @@ impl futures::Stream for LifecycleStream {
             return std::task::Poll::Ready(None);
         };
         let outcome = classify_response_item(&item);
-        // A failure item is not a response: when background prefill fails, the hop builds one
+        // An error item is not a response: when background prefill fails, the hop builds one
         // for an attempt whose decode may have produced nothing.
         if !matches!(outcome, ResponseItemOutcome::Failed) {
             lifecycle.responding();
