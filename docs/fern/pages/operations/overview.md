@@ -35,6 +35,7 @@ To install the Kubernetes monitoring stack, see [Install the Observability Stack
 | [Performance Tuning](../kubernetes/operations/performance-tuning.md) | Measure a deployed configuration and tune what is left for your workload. |
 | [Benchmark on Kubernetes with AIPerf](../kubernetes/operations/benchmarking-with-aiperf.mdx) | Measure latency and throughput through a DynamoGraphDeployment frontend. |
 | [Benchmark a Local Deployment with AIPerf](../cli/operations/benchmarking-with-aiperf.mdx) | Measure latency and throughput through a local frontend. |
+| [NUMA Binding](../cli/operations/numa-binding.md) | Bind frontend and worker threads to local CPUs and choose nearby memory and network devices. |
 | [Planner Live Retune](../kubernetes/auto-deployment/planner-live-retune.md) | Let the Planner retune the router and its own scaling from recorded traffic. |
 
 ## Security

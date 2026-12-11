@@ -48,6 +48,9 @@ class OutcomeFeedback:
         self.latest = None
         self._counters = None
         self._windows = deque()
+        # The interval of the newest sample, or None when it added no time.
+        self.latest_interval = None
+        self._sums = [0, 0, 0, 0.0, 0.0, 0, 0.0, 0]
 
     def observe(self, sample):
         if isinstance(sample, (str, bytes, bytearray)):
@@ -146,10 +149,23 @@ class OutcomeFeedback:
         # rejected sample can be corrected and observed again.
         self._counters = counters
         self.latest = dict(sample)
+        self.latest_interval = interval
         if interval is not None:
             self._windows.append(interval)
+            self._add(interval, 1)
         while self._windows and self._windows[0].end_s <= at - self.window_s:
-            self._windows.popleft()
+            self._add(self._windows.popleft(), -1)
+
+    def _add(self, w, sign):
+        sums = self._sums
+        sums[0] += sign * w.terminal
+        sums[1] += sign * w.completed
+        sums[2] += sign * w.good
+        sums[3] += sign * w.gpu_seconds
+        sums[4] += sign * w.ttft_sum
+        sums[5] += sign * w.ttft_count
+        sums[6] += sign * w.itl_sum
+        sums[7] += sign * w.itl_count
 
     def view(self, now_s):
         if self.latest is None:
@@ -162,89 +178,162 @@ class OutcomeFeedback:
         if not self._windows:
             return None
         windows = self._windows
-        terminal = sum(w.terminal for w in windows)
-        good = sum(w.good for w in windows)
-        gpu_seconds = sum(w.gpu_seconds for w in windows)
-        ttft_count = sum(w.ttft_count for w in windows)
-        itl_count = sum(w.itl_count for w in windows)
+        (
+            terminal,
+            completed,
+            good,
+            gpu_seconds,
+            ttft_sum,
+            ttft_count,
+            itl_sum,
+            itl_count,
+        ) = self._sums
+        gpu_seconds = max(0.0, gpu_seconds)
         duration = at - windows[0].start_s
         return {
             "basis": "past_completion_window",
             "start_s": windows[0].start_s,
             "end_s": at,
             "terminal_requests": terminal,
-            "completed_requests": sum(w.completed for w in windows),
+            "completed_requests": completed,
             "good_requests": good,
             "gpu_seconds": gpu_seconds,
             "good_rate": good / terminal if terminal else None,
             "goodput_rps": good / duration,
             "goodput_per_gpu": good / gpu_seconds if gpu_seconds else None,
             "average_gpus": gpu_seconds / duration,
-            "mean_ttft_ms": (
-                sum(w.ttft_sum for w in windows) / ttft_count if ttft_count else None
-            ),
-            "mean_itl_ms": (
-                sum(w.itl_sum for w in windows) / itl_count if itl_count else None
-            ),
+            "mean_ttft_ms": ttft_sum / ttft_count if ttft_count else None,
+            "mean_itl_ms": itl_sum / itl_count if itl_count else None,
             "short_output_itl": self.short_output_itl,
         }
 
 
-class LatencyCalibration:
-    """Bounded paired residuals learned only from stable, completed intervals."""
+class FadingShare:
+    """The share of requests of one kind among all; the counts fade with a half-life."""
 
-    def __init__(self, ttft_slo, itl_slo, *, short_output_itl="skip"):
-        self.ttft_slo, self.itl_slo = ttft_slo, itl_slo
-        self.short_output_itl = short_output_itl
-        self.residuals = deque(maxlen=256)
-        self.last_sample_s = None
+    def __init__(self, *, half_life_s=900.0):
+        self._decay = math.log(2.0) / half_life_s
+        self._part = self._whole = 0.0
+        self._at = None
 
-    def observe(self, sample, prediction, fleet):
-        at = sample["sampled_at_ms"] / 1000
-        if self.last_sample_s == at:
+    def observe(self, part, whole, at_s):
+        if whole <= 0:
             return
-        self.last_sample_s = at
-        while self.residuals and self.residuals[0][2] < at - 60:
-            self.residuals.popleft()
-        if prediction is None:
-            return
-        # A prediction belongs to the previous interval's fleet. Never attribute
-        # a mixed startup/drain interval's completions to the new action alone.
-        actual_fleet = tuple(
-            len(sample["active_" + role + "_ids"]) for role in ("prefill", "decode")
+        if self._at is not None and at_s > self._at:
+            fade = math.exp(-self._decay * (at_s - self._at))
+            self._part *= fade
+            self._whole *= fade
+        self._at = at_s if self._at is None else max(self._at, at_s)
+        self._part += part
+        self._whole += whole
+
+    @property
+    def share(self):
+        return self._part / self._whole if self._whole > 0 else 0.0
+
+
+class GoodnessCurve:
+    """Share of requests within one latency objective against the mean latency, learned online.
+
+    The margin is a mean latency over its objective: below 1 the mean holds
+    the objective. Each batch of completed requests is recorded under the
+    margin of its own mean, with the share of the batch that held the
+    objective. The curve answers what share to expect at another margin, such
+    as that of a larger or a smaller fleet. It does not assume that latencies
+    scale with their mean: where requests divide into fast and slow ones, it
+    holds the measured share of each load level. One curve is kept per
+    objective, so that a latency far inside its objective earns nothing more
+    by falling further.
+
+    Counts fade with a half-life, so the curve follows a changing request
+    mix. Every bin starts from the model's own expectation with a small weight,
+    and the shares are made non-increasing in the margin.
+    """
+
+    #: Margins from 0.1 to 10 in steps of 12 percent.
+    _LOW, _STEP, _BINS = 0.1, 1.12, 41
+    #: A neighbour counts for at most this many requests, and e times less for
+    #: every factor of e**0.35 (about 1.4) between the two margins.
+    _VOICE, _REACH = 50.0, 0.35
+
+    def __init__(self, *, half_life_s=900.0, prior_weight=8.0, width=0.3):
+        self._decay = math.log(2.0) / half_life_s
+        self._prior_weight = prior_weight
+        self._width = width
+        self._good = [0.0] * self._BINS
+        self._total = [0.0] * self._BINS
+        self._at = None
+        self._shares = None
+
+    def _bin(self, margin):
+        if margin <= self._LOW:
+            return 0
+        return min(
+            self._BINS - 1, int(math.log(margin / self._LOW) / math.log(self._STEP))
         )
-        if (
-            prediction[0] != fleet
-            or actual_fleet != fleet
-            or sample["interval_start_ms"] / 1000 < prediction[3]
-            or any(
-                sample[state + "_" + role + "_ids"]
-                for state in ("starting", "draining")
-                for role in ("prefill", "decode")
-            )
-        ):
-            return
-        pt, pi = prediction[1:3]
-        if pt <= 0 or pi <= 0:
-            return
-        for ttft, itl in sample["completion_feedback"]["latency_samples"]:
-            self.residuals.append((ttft / pt, None if itl is None else itl / pi, at))
 
-    def fraction(self, ttft, itl, prior):
-        if not self.residuals:
-            return prior
-        empirical = sum(
-            ttft * rt <= self.ttft_slo
-            and (
-                (self.short_output_itl == "skip")
-                if ri is None
-                else itl * ri <= self.itl_slo
-            )
-            for rt, ri, _ in self.residuals
-        ) / len(self.residuals)
-        weight = min(1.0, len(self.residuals) / 32)
-        return weight * empirical + (1 - weight) * prior
+    def prior(self, margin):
+        """The model's expectation: all good well inside the objective, none far outside.
 
-    def mean_itl(self, prediction):
-        ratios = [ri for _, ri, _ in self.residuals if ri is not None]
-        return prediction * sum(ratios) / len(ratios) if ratios else prediction
+        The expectation falls gradually around the objective, not at it, over
+        the width given: requests differ, and a request is slower or faster
+        than the mean of its interval.
+        """
+        x = (1.0 - margin) / self._width
+        if x >= 0:
+            return 1.0 / (1.0 + math.exp(-x))
+        e = math.exp(x)
+        return e / (1.0 + e)
+
+    def observe(self, margin, good, terminal, at_s):
+        if terminal <= 0 or not math.isfinite(margin) or margin <= 0:
+            return
+        if self._at is not None and at_s > self._at:
+            fade = math.exp(-self._decay * (at_s - self._at))
+            self._good = [g * fade for g in self._good]
+            self._total = [t * fade for t in self._total]
+        self._at = at_s if self._at is None else max(self._at, at_s)
+        index = self._bin(margin)
+        self._good[index] += good
+        self._total[index] += terminal
+        self._shares = None
+
+    def _fit(self):
+        # A bin also hears from its neighbours, less with their distance and
+        # with a bounded voice, so that a margin never visited starts from the
+        # nearest measured share and returns to the model's expectation far
+        # from any measurement.
+        reach = math.log(self._STEP) / self._REACH
+        heard = [min(1.0, self._VOICE / t) if t > 0 else 0.0 for t in self._total]
+        # Pool adjacent bins that violate the order (share falls as margin grows).
+        blocks = []
+        for index in range(self._BINS):
+            centre = self._LOW * self._STEP ** (index + 0.5)
+            weight = self._total[index] + self._prior_weight
+            good = self._good[index] + self._prior_weight * self.prior(centre)
+            for other in range(self._BINS):
+                if other != index and heard[other] > 0:
+                    k = heard[other] * math.exp(-abs(other - index) * reach)
+                    weight += k * self._total[other]
+                    good += k * self._good[other]
+            blocks.append([good, weight, 1])
+            while len(blocks) > 1 and (
+                blocks[-2][0] / blocks[-2][1] < blocks[-1][0] / blocks[-1][1]
+            ):
+                good, weight, count = blocks.pop()
+                blocks[-1][0] += good
+                blocks[-1][1] += weight
+                blocks[-1][2] += count
+        shares = []
+        for good, weight, count in blocks:
+            shares.extend([good / weight] * count)
+        self._shares = shares
+
+    def fraction(self, margin):
+        if self._shares is None:
+            self._fit()
+        return self._shares[self._bin(max(margin, 1e-9))]
+
+    @property
+    def observed(self):
+        return sum(self._total)

@@ -1614,6 +1614,9 @@ navigation:
           - page: Benchmark a Local Deployment with AIPerf
             path: pages/cli/operations/benchmarking-with-aiperf.mdx
             slug: cli/operations/benchmarking-with-ai-perf
+          - page: NUMA Binding
+            path: pages/cli/operations/numa-binding.md
+            slug: cli/operations/numa-binding
           - page: Planner Live Retune
             path: pages/kubernetes/auto-deployment/planner-live-retune.md
             slug: kubernetes/auto-deployment/planner-live-retune

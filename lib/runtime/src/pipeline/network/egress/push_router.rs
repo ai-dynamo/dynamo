@@ -163,6 +163,14 @@ impl RouterMode {
             Self::RoundRobin | Self::Random | Self::LeastLoaded | Self::DeviceAwareWeighted
         )
     }
+
+    /// Whether the bidirectional `generate` routes this mode, whatever the session carries.
+    /// It picks the session's worker with a selector before any frame arrives. That leaves
+    /// out `DeviceAwareWeighted`, which also has a selector but first reads the request for
+    /// its embedding cache keys.
+    pub const fn supports_bidirectional(self) -> bool {
+        matches!(self, Self::RoundRobin | Self::Random | Self::LeastLoaded)
+    }
 }
 
 /// The selectors a router keeps: its configured mode's, required when that mode picks with
