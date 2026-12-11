@@ -47,6 +47,11 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         apt \
         apt-utils \
+        dbus \
+        dbus-bin \
+        dbus-daemon \
+        dbus-session-bus-common \
+        dbus-system-bus-common \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -59,10 +64,17 @@ RUN apt-get update && \
         keyboxd \
         libapt-pkg6.0t64 \
         libbrotli1 \
+        libc-bin \
+        libc-dev-bin \
+        libc6 \
+        libc6-dev \
+        libc6-i386 \
+        libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
         libperl5.38t64 \
         libssl3t64 \
+        locales \
         openssh-client \
         openssh-server \
         openssh-sftp-server \
