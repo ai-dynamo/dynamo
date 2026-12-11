@@ -4,6 +4,7 @@
 #   core     -> dynamo build-test, all backend builds (vllm/sglang/trtllm)
 #   operator -> operator build and test
 #   snapshot / snapshot_vllm / snapshot_sglang / snapshot_trtllm -> snapshot-related PR builds and operator checks
+#   snapshot_operator -> vLLM checkpoint deploy test
 #   power_agent -> power-agent image build
 #   global_discovery_mcs -> Multi-Cluster Services module checks
 #   deploy   -> deploy tests
@@ -318,8 +319,17 @@ snapshot:
   - 'deploy/helm/charts/platform/Chart.yaml'
   - 'deploy/helm/charts/platform/values.yaml'
 
-# Snapshot-related changes gate PR image builds and operator checks. Checkpoint
-# deploy tests run in post-merge CI.
+# Snapshot-related changes gate PR image builds and operator checks. The narrow
+# operator filter also gates one vLLM checkpoint deploy test before merge.
+snapshot_operator:
+  - 'deploy/operator/internal/checkpoint/**'
+  - 'deploy/operator/internal/controller/*checkpoint*'
+  - 'deploy/operator/internal/controller/*snapshot*'
+  - 'deploy/operator/internal/webhook/mutation/pod_checkpoint_restore_handler*'
+  - 'deploy/checkpoint-placeholder/**'
+  - 'tests/deploy/test_dynamocheckpoint.py'
+  - '.github/actions/setup-snapshot-agent/action.yml'
+
 snapshot_vllm:
   - 'components/src/dynamo/vllm/snapshot.py'
   - 'components/src/dynamo/vllm/handlers.py'
