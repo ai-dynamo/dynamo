@@ -883,7 +883,7 @@ request trace, and its error names the AISimulate setting.
 | `components/src/dynamo/planner/core/mpc_scaling.py` | `mpc_scaling` policy: capacity model, arrival forecast, and the plan over the cold-start horizon. |
 | `components/src/dynamo/planner/core/agent_scaling.py` | `agent_scaling` policy: the decision request, the endpoint client, and answer validation. |
 | `components/src/dynamo/planner/core/outcome_feedback.py` | Completion feedback both policies learn from. |
-| `components/src/dynamo/planner/core/frontend_feedback.py` | That feedback built from the frontend's Prometheus series, one scrape at a time. |
+| `components/src/dynamo/planner/core/frontend_feedback.py` | Completion feedback built from the frontend's Prometheus series, one scrape at a time. |
 | `components/src/dynamo/planner/plugins/builtins/policy_engines.py` | Builtin PROPOSE plugins that run `mpc_scaling` and `agent_scaling`. |
 | `components/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
 | `components/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |

@@ -3198,7 +3198,7 @@ class PlannerConfig(BaseModel):
             )
 
         # A whole-fleet policy takes the place of the load and throughput
-        # loops: they are off with it unless the config turns one on, which
+        # loops: it turns both off, and a config that sets either one to true
         # is refused.
         policy = self.fleet_policy()
         if policy is not None:
