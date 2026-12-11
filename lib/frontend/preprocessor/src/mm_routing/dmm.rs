@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use dynamo_multimodal::models::gemma4::Gemma4Processor;
 use dynamo_multimodal::models::glm5_next::Glm5NextProcessor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
@@ -29,12 +30,14 @@ const QWEN_VL_MODEL_TYPES: &[&str] = &[
 const KIMI_K3_MODEL_TYPES: &[&str] = &["kimi_k3", "kimi_k31"];
 const KIMI_K25_MODEL_TYPE: &str = "kimi_k25";
 const GLM5_NEXT_MODEL_TYPE: &str = "glm5_next";
+const GEMMA4_MODEL_TYPES: &[&str] = &["gemma4", "gemma4_unified"];
 
 pub(super) fn supports_model_type(model_type: &str) -> bool {
     QWEN_VL_MODEL_TYPES.contains(&model_type)
         || KIMI_K3_MODEL_TYPES.contains(&model_type)
         || model_type == KIMI_K25_MODEL_TYPE
         || model_type == GLM5_NEXT_MODEL_TYPE
+        || GEMMA4_MODEL_TYPES.contains(&model_type)
 }
 
 enum Planner {
@@ -42,6 +45,11 @@ enum Planner {
     KimiK3(Box<KimiK3Processor>),
     KimiK25(Box<KimiK25Processor>),
     Glm5Next(Box<Glm5NextProcessor>),
+    Gemma4 {
+        processor: Box<Gemma4Processor>,
+        image_start: TokenIdType,
+        image_end: TokenIdType,
+    },
 }
 
 pub(super) struct DmmImageRoutingBackend {
@@ -88,6 +96,21 @@ impl DmmImageRoutingBackend {
                     video_id,
                 )
             }
+            ProcessorSpec::Gemma4(spec) => {
+                let (id, image_start, image_end) =
+                    (spec.image_token_id, spec.boi_token_id, spec.eoi_token_id);
+                (
+                    Planner::Gemma4 {
+                        processor: Box::new(Gemma4Processor::new(spec)?),
+                        image_start: TokenIdType::try_from(image_start)
+                            .context("mm-routing: Gemma 4 image start token id is negative")?,
+                        image_end: TokenIdType::try_from(image_end)
+                            .context("mm-routing: Gemma 4 image end token id is negative")?,
+                    },
+                    id,
+                    None,
+                )
+            }
             _ => bail!(
                 "mm-routing: config.json of model_type {model_type:?} resolves to a dynamo-multimodal family that routing does not plan"
             ),
@@ -114,6 +137,12 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
             Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
             Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
+            // The span counts `<|image>` and `<image|>`, which the routing layout
+            // adds around the pad run itself.
+            Planner::Gemma4 { processor, .. } => processor
+                .num_media_tokens(&image)?
+                .checked_sub(2)
+                .context("mm-routing: Gemma 4 image span has no delimiters")?,
         })
     }
 
@@ -139,6 +168,14 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             Planner::QwenVl(_) | Planner::KimiK25(_) | Planner::Glm5Next(_) => {
                 ImagePromptKind::RepeatedPad
             }
+            Planner::Gemma4 {
+                image_start,
+                image_end,
+                ..
+            } => ImagePromptKind::Delimited {
+                image_start,
+                image_end,
+            },
         })
     }
 
@@ -168,6 +205,33 @@ pub(crate) mod tests {
             (
                 "processor_config.json",
                 include_str!("../../../llm/tests/data/glm5-next-routing/processor_config.json"),
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), contents).unwrap();
+        }
+        dir
+    }
+
+    /// Trimmed google/gemma-4-31B-it metadata: the image processor settings and
+    /// the image placeholder, start and end tokens.
+    pub(crate) fn gemma4_model_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            (
+                "config.json",
+                include_str!("../../../llm/tests/data/gemma4-routing/config.json"),
+            ),
+            (
+                "processor_config.json",
+                include_str!("../../../llm/tests/data/gemma4-routing/processor_config.json"),
+            ),
+            (
+                "tokenizer_config.json",
+                include_str!("../../../llm/tests/data/gemma4-routing/tokenizer_config.json"),
+            ),
+            (
+                "tokenizer.json",
+                include_str!("../../../llm/tests/data/gemma4-routing/tokenizer.json"),
             ),
         ] {
             std::fs::write(dir.path().join(name), contents).unwrap();
@@ -555,6 +619,29 @@ pub(crate) mod tests {
                 .unwrap(),
             64
         );
+    }
+
+    #[test]
+    fn gemma4_checkpoint_counts_the_pad_run_between_its_delimiters() {
+        let dir = gemma4_model_dir();
+        let processor = counter("gemma4", dir.path());
+        // 800x600 resizes to 19 x 14 pooling windows (frontend-crates' Gemma 4
+        // doc example); the routing layout adds `<|image>` and `<image|>`.
+        for ((w, h), expected) in [((800, 600), 266), ((600, 800), 266)] {
+            assert_eq!(processor.count_tokens(w, h).unwrap(), expected);
+        }
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::Delimited {
+                image_start: 255999,
+                image_end: 258882,
+            })
+        );
+        assert_eq!(
+            resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
+            Some(258880)
+        );
+        assert!(processor.count_tokens(0, 600).is_err());
     }
 
     #[test]

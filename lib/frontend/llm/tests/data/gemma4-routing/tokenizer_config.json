@@ -1,0 +1,6 @@
+{
+  "boi_token": "<|image>",
+  "eoi_token": "<image|>",
+  "image_token": "<|image|>",
+  "processor_class": "Gemma4Processor"
+}
