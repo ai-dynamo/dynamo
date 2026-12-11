@@ -11,7 +11,7 @@
 //! large request payloads as Bytes instead of copying them into flattened buffers.
 
 use super::unified_client::{ClientStats, Headers, RequestPlaneClient};
-use crate::error::{DynamoError, ErrorType};
+use crate::error::{DynamoError, ErrorType, match_error_chain};
 use crate::metrics::transport_metrics::{
     TCP_BYTES_RECEIVED_TOTAL, TCP_BYTES_SENT_TOTAL, TCP_ERRORS_TOTAL,
 };
@@ -484,7 +484,10 @@ impl TcpConnection {
     ) -> Result<Self> {
         let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
-            .map_err(|_| anyhow::anyhow!("TCP connect timeout to {}", addr))??;
+            .map_err(|_| {
+                cannot_connect_error(addr, anyhow::anyhow!("TCP connect timeout to {}", addr))
+            })?
+            .map_err(|e| cannot_connect_error(addr, e.into()))?;
 
         // Configure socket for lower latency
         Self::configure_socket(&stream)?;
@@ -501,8 +504,18 @@ impl TcpConnection {
                 connector.connect(server_name, stream),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("Request plane TLS handshake timed out to {}", addr))?
-            .map_err(|e| anyhow::anyhow!("Request plane TLS handshake failed to {}: {e}", addr))?;
+            .map_err(|_| {
+                cannot_connect_error(
+                    addr,
+                    anyhow::anyhow!("Request plane TLS handshake timed out to {}", addr),
+                )
+            })?
+            .map_err(|e| {
+                cannot_connect_error(
+                    addr,
+                    anyhow::anyhow!("Request plane TLS handshake failed to {}: {e}", addr),
+                )
+            })?;
             let (r, w) = tokio::io::split(tls_stream);
             (Box::new(r), Box::new(w))
         } else {
@@ -1245,7 +1258,15 @@ impl HostPool {
 
                 // Record the outcome before opening the gate so a waiter that
                 // exhausts its retries right after sees this dial's result.
-                self.record_dial(connect_result.is_err());
+                // Local TLS setup and socket configuration errors say nothing
+                // about whether the worker is reachable.
+                if connect_result.is_ok()
+                    || connect_result.as_ref().is_err_and(|e| {
+                        match_error_chain(e.as_ref(), &[ErrorType::CannotConnect], &[])
+                    })
+                {
+                    self.record_dial(connect_result.is_err());
+                }
                 self.connecting.store(false, Ordering::Release);
 
                 match connect_result {
@@ -1280,7 +1301,7 @@ impl HostPool {
                     }
                     Err(e) => {
                         self.connect_notify.notify_waiters();
-                        return Err(cannot_connect_error(self.addr, e));
+                        return Err(e);
                     }
                 }
             }
@@ -2268,6 +2289,111 @@ mod tests {
         });
 
         (addr, conn_count)
+    }
+
+    #[tokio::test]
+    async fn test_local_tls_setup_failure_does_not_mark_worker_unreachable() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_local_tls_setup_failure_does_not_mark_worker_unreachable"
+            ),
+            &[],
+        ) {
+            return;
+        }
+
+        let (cert, key) = self_signed_pair();
+        let server_config =
+            crate::tls_utils::server_tls_config(cert.path(), key.path(), None).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = HostPool::new(
+            addr,
+            &TcpRequestConfig {
+                connect_timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
+        );
+        let missing_ca = tempfile::tempdir().unwrap().path().join("missing-ca.pem");
+        let limiter = tokio::sync::Semaphore::new(1);
+        let permit = limiter.acquire().await.unwrap();
+
+        let (owner, waiter, ()) = temp_env::async_with_vars(
+            [
+                (
+                    "DYN_TCP_TLS_CA_CERT_PATH",
+                    Some(missing_ca.to_str().unwrap()),
+                ),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            async {
+                tokio::join!(
+                    async {
+                        let result = pool.get_connection(&limiter).await;
+                        // Hold the gate again before the notified waiter runs,
+                        // so it exhausts retries after the local setup failure.
+                        pool.connecting.store(true, Ordering::Release);
+                        result
+                    },
+                    pool.get_connection(&limiter),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(125)).await;
+                        drop(permit);
+                    },
+                )
+            },
+        )
+        .await;
+        let owner_error = owner.err().expect("missing CA must fail TLS setup");
+        assert!(!match_error_chain(
+            owner_error.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[]
+        ));
+        assert_eq!(pool.dial_outcome.load(Ordering::Acquire), 0);
+        let waiter_error = waiter.err().expect("waiter must exhaust retries");
+        assert!(match_error_chain(
+            waiter_error.as_ref(),
+            &[ErrorType::Unavailable],
+            &[]
+        ));
+        assert!(!match_error_chain(
+            waiter_error.as_ref(),
+            &[ErrorType::CannotConnect],
+            &[]
+        ));
+
+        pool.connecting.store(false, Ordering::Release);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.unwrap()
+        });
+        let connection = temp_env::async_with_vars(
+            [
+                (
+                    "DYN_TCP_TLS_CA_CERT_PATH",
+                    Some(cert.path().to_str().unwrap()),
+                ),
+                ("DYN_TCP_TLS_SERVER_NAME", Some("localhost")),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            tokio::time::timeout(Duration::from_secs(5), pool.get_connection(&limiter)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _server_stream = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(connection.is_healthy());
+        assert!(!pool.failed_dial_since(0));
     }
 
     /// Env parsing for the request-plane client connector (independent of the
