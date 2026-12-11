@@ -2944,29 +2944,28 @@ impl PromptFormatterArtifact {
     }
 
     pub fn chat_template_from_disk(directory: &Path) -> Result<Option<Self>> {
-        // Try chat_template.jinja first (raw Jinja template)
-        let jinja_path = directory.join("chat_template.jinja");
-        if jinja_path.exists() {
-            let f = CheckedFile::from_disk(&jinja_path)
-                .with_context(|| format!("Failed to load {}", jinja_path.display()))?;
-            return Ok(Some(Self::HfChatTemplateJinja {
-                file: f,
-                is_custom: false,
-            }));
-        }
+        use dynamo_renderer::model::ChatTemplateFile;
 
-        // Try chat_template.json (JSON with "chat_template" key, e.g. Qwen3-Omni)
-        let json_path = directory.join("chat_template.json");
-        if json_path.exists() {
-            let f = CheckedFile::from_disk(&json_path)
-                .with_context(|| format!("Failed to load {}", json_path.display()))?;
-            return Ok(Some(Self::HfChatTemplateJson {
-                file: f,
+        let Some(source) = ChatTemplateFile::discover(directory) else {
+            return Ok(None);
+        };
+        let (path, is_jinja) = match source {
+            ChatTemplateFile::Jinja(path) => (path, true),
+            ChatTemplateFile::Json(path) => (path, false),
+        };
+        let file = CheckedFile::from_disk(&path)
+            .with_context(|| format!("Failed to load {}", path.display()))?;
+        Ok(Some(if is_jinja {
+            Self::HfChatTemplateJinja {
+                file,
                 is_custom: false,
-            }));
-        }
-
-        Ok(None)
+            }
+        } else {
+            Self::HfChatTemplateJson {
+                file,
+                is_custom: false,
+            }
+        }))
     }
 }
 

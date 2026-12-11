@@ -19,9 +19,10 @@ use anyhow::{Context, Result};
 use dynamo_runtime::config::{environment_names::llm as env_llm, parse_bool_opt};
 use dynamo_runtime::error::{DynamoError, ErrorType};
 
-use dynamo_renderer::{
-    ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
-    RenderedSegment, kimi_k3_formatter_for, native_formatter_for,
+use dynamo_renderer::{ContextMixins, PromptFormatter, RenderedPrompt, RenderedSegment};
+
+use dynamo_renderer::model::{
+    ChatTemplateFile, FormatterKind, FormatterSelection, load_hf_template,
 };
 
 use dynamo_frontend_protocols::openai::{
@@ -365,157 +366,89 @@ fn prompt_formatter_with_history_from_mdc_with(
     mdc: &ModelDeploymentCard,
     request_control_tokens_as_text: bool,
 ) -> Result<(PromptFormatter, PromptToolHistory)> {
-    // Mistral checkpoints with a tekken.json tokenizer get Mistral's own renderer.
-    // It builds each prompt exactly the way the mistral-common library does, which
-    // is also what stock vLLM uses for these checkpoints by default.
-    //
-    // The public mistralai/Mistral-Large-4-1T-A52B and
-    // mistralai/Mistral-Large-4-1T-A52B-NVFP4 also ship a Hugging Face
-    // chat_template.jinja and tokenizer.json. We don't use them, for two reasons:
-    // - The NVFP4 checkpoint has no config.json, so its card has no Hugging Face
-    //   tokenizer or template to use.
-    // - Their prompts can differ from mistral-common's. The template copies each
-    //   tool exactly as the client sent it, while mistral-common rewrites every
-    //   tool into one fixed shape, so a tool with `"strict": true`, no description,
-    //   or its keys in another order gives different tokens. And tokenizer.json
-    //   reads `[INST]` typed by a user as the real `[INST]` marker, while
-    //   mistral-common keeps it as plain text.
-    //
-    // A checkpoint that has config.json can still use its template: pass it as a
-    // custom chat template, and the card then skips tekken.json.
-    if let Some(checked_file) = mdc.tokenizer.as_ref().and_then(TokenizerKind::tekken_file) {
-        let metadata = TekkenMetadata::from_checked_file(checked_file)?;
-        let version = metadata
-            .version()
-            .context("tekken.json has no numeric version")?;
-        let formatter = dynamo_renderer::mistral::MistralFormatter::new(
-            version,
+    // Keep model-card eligibility and verification here. The renderer only
+    // needs version/settings, not the tokenizer or its deployment card.
+    let tekken = mdc
+        .tokenizer
+        .as_ref()
+        .and_then(TokenizerKind::tekken_file)
+        .map(TekkenMetadata::from_checked_file)
+        .transpose()?;
+    let model_type = if tekken.is_none() {
+        mdc.model_info
+            .as_ref()
+            .and_then(|info| info.get_model_info().ok())
+            .map(|info| info.model_type())
+    } else {
+        None
+    };
+
+    let mut selection = FormatterSelection::default();
+    selection.model_type = model_type.as_deref();
+    selection.display_name = &mdc.display_name;
+    selection.exclude_tools_when_tool_choice_none =
+        mdc.runtime_config.exclude_tools_when_tool_choice_none;
+    if let Some(metadata) = &tekken {
+        selection.tekken = Some((
+            metadata
+                .version()
+                .context("tekken.json has no numeric version")?,
             metadata.model_settings_builder(),
-        )?;
-        return Ok((
-            PromptFormatter::OAI(std::sync::Arc::new(formatter)),
-            PromptToolHistory::AsProvided,
         ));
     }
-    // Prefer the authoritative `model_type` from config.json — it's set by the
-    // model author and survives any `--served-model-name` rename. An empty
-    // `model_type` carries no signal — normalize to `None` so the display-name
-    // fallback still runs.
-    let model_type_lower = mdc
-        .model_info
-        .as_ref()
-        .and_then(|info| info.get_model_info().ok())
-        .map(|info| info.model_type().to_lowercase())
-        .filter(|s| !s.is_empty());
-    let display_name_lower = mdc.display_name.to_lowercase();
-
-    if let Some(formatter) = kimi_k3_formatter_for(
-        &model_type_lower,
-        &display_name_lower,
-        mdc.runtime_config.exclude_tools_when_tool_choice_none,
-    ) {
-        return Ok((formatter, PromptToolHistory::Positional));
-    }
-
-    if let Some(formatter) = native_formatter_for(&model_type_lower, &display_name_lower) {
-        return Ok((formatter, PromptToolHistory::AsProvided));
-    }
-
-    let formatter = match mdc
-        .prompt_formatter
-        .as_ref()
-        .ok_or(anyhow::anyhow!("MDC does not contain a prompt formatter"))?
-    {
-        PromptFormatterArtifact::HfTokenizerConfigJson(checked_file) => {
-            let Some(file) = checked_file.path() else {
-                anyhow::bail!(
-                    "HfTokenizerConfigJson for {} is a URL, cannot load",
-                    mdc.display_name
-                );
-            };
-            let contents = std::fs::read_to_string(file).with_context(|| {
-                format!(
-                    "prompt_formatter_from_mdc fs:read_to_string '{}'",
-                    file.display()
-                )
-            })?;
-            let mut config: ChatTemplate = serde_json::from_str(&contents).inspect_err(|err| {
-                dynamo_tokenizers::log_json_err(&file.display().to_string(), &contents, err)
-            })?;
-
-            // Some HF models (e.g. DeepSeek-R1) list their chat markers only in
-            // tokenizer.json, so pass its added tokens to the renderer as well.
-            if let Some(TokenizerKind::HfTokenizerJson(tokenizer_file)) = &mdc.tokenizer
-                && let Some(path) = tokenizer_file.path()
-            {
-                let tokenizer_json = std::fs::read_to_string(path)
-                    .with_context(|| format!("fs:read_to_string '{}'", path.display()))?;
-                config = config
-                    .with_tokenizer_json(&tokenizer_json)
-                    .with_context(|| format!("added_tokens in '{}'", path.display()))?;
-            }
-            config = config.with_request_control_tokens_as_text(request_control_tokens_as_text);
-
-            // Some HF models (e.g. Llama-4-Maverick) store the chat template in a
-            // separate file, or it may be a custom template provided via CLI flag.
-            match mdc.chat_template_file.as_ref() {
-                Some(PromptFormatterArtifact::HfChatTemplateJinja {
-                    file: checked_file, ..
-                }) => {
-                    let Some(path) = checked_file.path() else {
-                        anyhow::bail!(
-                            "HfChatTemplateJinja for {} is a URL, cannot load",
-                            mdc.display_name
-                        );
-                    };
-                    let chat_template = std::fs::read_to_string(path)
-                        .with_context(|| format!("fs:read_to_string '{}'", path.display()))?;
-                    config.chat_template = Some(ChatTemplateValue(either::Left(chat_template)));
-                }
-                Some(PromptFormatterArtifact::HfChatTemplateJson {
-                    file: checked_file, ..
-                }) => {
-                    let Some(path) = checked_file.path() else {
-                        anyhow::bail!(
-                            "HfChatTemplateJson for {} is a URL, cannot load",
-                            mdc.display_name
-                        );
-                    };
-                    let raw = std::fs::read_to_string(path)
-                        .with_context(|| format!("fs:read_to_string '{}'", path.display()))?;
-                    let wrapper: serde_json::Value = serde_json::from_str(&raw)
-                        .with_context(|| format!("Failed to parse '{}' as JSON", path.display()))?;
-                    let field = wrapper.get("chat_template").ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "'{}' does not contain a 'chat_template' field",
-                            path.display()
-                        )
-                    })?;
-                    let value = serde_json::from_value::<ChatTemplateValue>(field.clone())
-                        .with_context(|| {
-                            format!(
-                                "Failed to deserialize 'chat_template' in '{}'",
-                                path.display()
-                            )
-                        })?;
-                    config.chat_template = Some(value);
-                }
-                _ => {}
-            }
-            PromptFormatter::from_parts(
-                config,
-                mdc.prompt_context
-                    .clone()
-                    .map_or(ContextMixins::default(), |x| ContextMixins::new(&x)),
-                mdc.runtime_config.exclude_tools_when_tool_choice_none,
+    let (formatter, kind) = selection.select(|| {
+        let artifact = mdc
+            .prompt_formatter
+            .as_ref()
+            .context("MDC does not contain a prompt formatter")?;
+        let PromptFormatterArtifact::HfTokenizerConfigJson(config) = artifact else {
+            anyhow::bail!("prompt_formatter should not have type HfChatTemplate*");
+        };
+        let config = config.path().with_context(|| {
+            format!(
+                "HfTokenizerConfigJson for {} is a URL, cannot load",
+                mdc.display_name
             )
-        }
-        PromptFormatterArtifact::HfChatTemplateJinja { .. }
-        | PromptFormatterArtifact::HfChatTemplateJson { .. } => Err(anyhow::anyhow!(
-            "prompt_formatter should not have type HfChatTemplate*"
-        )),
-    }?;
-    Ok((formatter, PromptToolHistory::AsProvided))
+        })?;
+        let tokenizer = match &mdc.tokenizer {
+            Some(TokenizerKind::HfTokenizerJson(file)) => file.path(),
+            _ => None,
+        };
+        let standalone = match mdc.chat_template_file.as_ref() {
+            Some(PromptFormatterArtifact::HfChatTemplateJinja { file, .. }) => Some((
+                file,
+                "HfChatTemplateJinja",
+                ChatTemplateFile::Jinja as fn(_) -> _,
+            )),
+            Some(PromptFormatterArtifact::HfChatTemplateJson { file, .. }) => Some((
+                file,
+                "HfChatTemplateJson",
+                ChatTemplateFile::Json as fn(_) -> _,
+            )),
+            _ => None,
+        };
+        let standalone = standalone
+            .map(|(file, kind, wrap)| -> Result<_> {
+                let path = file.path().with_context(|| {
+                    format!("{kind} for {} is a URL, cannot load", mdc.display_name)
+                })?;
+                Ok(wrap(path.to_owned()))
+            })
+            .transpose()?;
+        let template = load_hf_template(config, tokenizer, standalone.as_ref())?
+            .with_request_control_tokens_as_text(request_control_tokens_as_text);
+        let context = mdc
+            .prompt_context
+            .as_ref()
+            .map_or_else(ContextMixins::default, |mixins| ContextMixins::new(mixins));
+        Ok((template, context))
+    })?;
+    let history = if kind == FormatterKind::KimiK3 {
+        PromptToolHistory::Positional
+    } else {
+        PromptToolHistory::AsProvided
+    };
+    Ok((formatter, history))
 }
 
 const CONTINUE_FINAL_MESSAGE_NOT_FOUND: &str =
