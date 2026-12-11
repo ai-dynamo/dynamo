@@ -542,7 +542,9 @@ fn output_token_limit_caps_the_decode_budget() {
     assert_eq!(build(Some(8), None, ceiling).unwrap(), 8);
     assert_eq!(build(Some(64), None, ceiling).unwrap(), 32);
     assert_eq!(build(None, None, ceiling).unwrap(), 32);
+    assert_eq!(build(Some(0), None, ceiling).unwrap(), 32);
     assert_eq!(build(Some(64), None, None).unwrap(), 64);
+    assert_eq!(build(Some(0), None, None).unwrap(), 0);
     assert_eq!(build(None, Some(32), ceiling).unwrap(), 32);
     let error = build(None, Some(33), ceiling).unwrap_err();
     assert!(

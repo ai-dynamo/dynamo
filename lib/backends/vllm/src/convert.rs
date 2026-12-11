@@ -174,9 +174,10 @@ pub(crate) fn build_generate_request(
     let max_new_tokens = if mode.is_prefill() || mode.is_encode() {
         1
     } else {
-        // 0 asks vLLM for its default budget.
+        // 0 asks vLLM for its default budget, so an explicit 0 is capped like
+        // an omitted budget.
         cap_output_tokens(
-            request.stop_conditions.max_tokens,
+            request.stop_conditions.max_tokens.filter(|&max| max > 0),
             max_output_tokens,
             request.stop_conditions.min_tokens,
         )?

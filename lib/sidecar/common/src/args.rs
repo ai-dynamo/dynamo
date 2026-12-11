@@ -74,7 +74,10 @@ impl GrpcTransportArgs {
 #[derive(Args, Clone, Debug)]
 pub struct OutputTokenLimitArgs {
     /// Worker-side output token ceiling. Smaller client budgets are honored;
-    /// larger or omitted budgets are clamped to it. Disabled by default.
+    /// larger or omitted budgets are clamped to it. A native SGLang `/generate`
+    /// request with no `max_new_tokens` keeps SGLang's default; set
+    /// `SGLANG_MAX_NEW_TOKENS_LIMIT` on the SGLang server to bound it.
+    /// Disabled by default.
     #[arg(long = "max-output-tokens", env = "DYN_OUTPUT_TOKEN_LIMIT")]
     pub max_output_tokens: Option<NonZeroU32>,
 }
