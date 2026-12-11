@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use self::actor_slots::ActorSlots;
+use self::buckets::{BucketDispatch, BucketHome, BucketQueue, BucketWait};
 use self::capacity::CapacityUpdates;
 use self::cleanup::{AdmissionCleanup, AdmissionLifecycleTransfer, DirectBookingRelease, Release};
 pub use self::cleanup::{
@@ -77,6 +78,7 @@ mod actor;
 mod actor_slots;
 mod admit;
 mod arrival;
+mod buckets;
 mod capacity;
 mod cleanup;
 mod dispatch;
@@ -93,7 +95,7 @@ mod refresh;
 /// made while it projected, and any releases the actor applies itself are the writes
 /// the actor re-reads; past ranks / `PREPARED_LOAD_MAX_STALE` of them (128 at 2048
 /// ranks) it projects every rank itself for each booking.
-const ADMISSION_CHANNEL_CAPACITY: usize = 32;
+pub(super) const ADMISSION_CHANNEL_CAPACITY: usize = 32;
 
 /// Commands the actor takes from the channel in one receive. A receive spends one unit of
 /// the task's cooperative budget whatever it returns, so a backlog costs the actor a yield
@@ -142,6 +144,8 @@ struct QueuedRequest {
     /// The dispatch gate's last `Go` target for this head, written by the dispatch predicate
     /// and taken when the head leaves the queue. Only the actor touches it.
     gate_target: Cell<Option<WorkerWithDpRank>>,
+    // Allocate bucket state only for requests served by an opted-in Prefill router.
+    bucket: Option<Box<BucketWait>>,
 }
 
 impl QueuedRequest {
@@ -330,6 +334,7 @@ struct AdmissionContext {
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    bucket_dispatch: Option<BucketDispatch>,
 }
 
 /// The host's reject thresholds as its provider reports them now, when any is configured.
@@ -400,6 +405,20 @@ enum Admission {
     Refused,
 }
 
+struct QueueArrival {
+    metadata: QueueMetadata,
+    bucket: Option<BucketHome>,
+}
+
+impl From<QueueMetadata> for QueueArrival {
+    fn from(metadata: QueueMetadata) -> Self {
+        Self {
+            metadata,
+            bucket: None,
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum AdmissionCommand {
     PolicyConfig {
@@ -412,7 +431,7 @@ enum AdmissionCommand {
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         block_hashes: Option<Vec<LocalBlockHash>>,
         prepared: Option<Box<PreparedAdmission>>,
-        queue_metadata: QueueMetadata,
+        queue_metadata: QueueArrival,
         lease: Option<Box<RequestLifecycleLease>>,
         ack_tx: oneshot::Sender<Option<Box<RequestLifecycleLease>>>,
     },
@@ -500,6 +519,7 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     cleanup: Arc<AdmissionCleanup>,
     capacity_updates: Arc<CapacityUpdates>,
     capacity_workers: FxHashSet<WorkerWithDpRank>,
+    buckets: Option<BucketQueue>,
     profile: Arc<PolicyProfile>,
     class_counters: Arc<Vec<ClassQueueCounters>>,
     slots: ActorSlots<P>,
@@ -569,6 +589,7 @@ pub struct SchedulerQueue<
     start_time: Instant,
     eligibility: QueueEligibility,
     supports_overlap_refresh: bool,
+    prefill_buckets: Option<Arc<crate::PrefillBuckets>>,
     non_max_overlap_selection_observer: Arc<OnceLock<NonMaxOverlapSelectionObserver>>,
     /// Per-candidate cost capture for admitted selections, installed once by the host.
     selection_trace: Arc<OnceLock<SelectionTraceSpec>>,
@@ -639,11 +660,12 @@ impl<
             available_worker_provider,
             reject_thresholds,
             ADMISSION_CHANNEL_CAPACITY,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_capacity(
+    pub(crate) fn new_with_capacity(
         slots: Arc<ActiveSequencesMultiWorker<P>>,
         workers_with_configs: watch::Receiver<HashMap<WorkerId, C>>,
         profile: PolicyProfile,
@@ -655,14 +677,16 @@ impl<
         available_worker_provider: Option<WorkerAvailabilityProvider>,
         reject_thresholds: Option<RejectThresholdsProvider>,
         admission_channel_capacity: usize,
+        prefill_buckets: Option<Arc<crate::PrefillBuckets>>,
     ) -> Self {
         let profile = Arc::new(profile);
         let pending = PolicyQueue::with_class_budget_expiry(&profile);
         let pending_stats = pending.shared_stats();
-        let queueing_enabled = profile
-            .classes()
-            .iter()
-            .any(PolicyClassConfig::queueing_enabled);
+        let queueing_enabled = prefill_buckets.is_some()
+            || profile
+                .classes()
+                .iter()
+                .any(PolicyClassConfig::queueing_enabled);
         for class in profile.classes() {
             tracing::info!(
                 policy_class = class.name,
@@ -758,6 +782,7 @@ impl<
             cleanup: Arc::clone(&cleanup),
             capacity_updates: Arc::clone(&actor_wake),
             capacity_workers: FxHashSet::default(),
+            buckets: prefill_buckets.clone().map(BucketQueue::new),
             profile: Arc::clone(&profile),
             class_counters: Arc::clone(&class_counters),
             slots: ActorSlots::new(slots, Arc::clone(&actor_writes)),
@@ -803,6 +828,7 @@ impl<
             start_time,
             eligibility,
             supports_overlap_refresh: overlap_refresh_after.is_some(),
+            prefill_buckets,
             non_max_overlap_selection_observer,
             selection_trace,
             resident_blocks,
@@ -855,6 +881,10 @@ impl<
     /// Returns `false` when counts are already installed.
     pub fn set_resident_block_counts(&self, counts: ResidentBlockCountsHandle) -> bool {
         self.resident_blocks.set(counts).is_ok()
+    }
+
+    pub(crate) fn uses_prefill_buckets(&self) -> bool {
+        self.prefill_buckets.is_some()
     }
 
     /// Enqueue a new request through the router-owned policy queue.
@@ -952,7 +982,7 @@ impl<
                 eligibility_refresh.as_ref(),
             ),
         };
-        let queue_metadata = match queue_metadata {
+        let mut metadata = match queue_metadata {
             Ok(metadata) => metadata,
             Err(error) => {
                 request.respond(Err(error));
@@ -966,6 +996,35 @@ impl<
             request.respond(Err(error));
             return None;
         }
+        let bucket = self.prefill_buckets.as_ref().map(|policy| {
+            self.with_queue_eligibility(
+                &request,
+                eligibility_refresh.as_ref(),
+                |workers, _, base| {
+                    let home = BucketHome::classify(
+                        policy,
+                        &request,
+                        block_hashes.is_some(),
+                        workers,
+                        base,
+                        self.block_size,
+                    );
+                    let mut ranks = FxHashSet::default();
+                    base.for_each_eligible_worker_rank(workers, |rank, config| {
+                        if crate::prefill_buckets::worker_group(config.taints())
+                            == Some(home.group.as_str())
+                        {
+                            ranks.insert(rank);
+                        }
+                    });
+                    let cached = SchedulingContext::new(&request, workers)
+                        .with_eligibility(base.with_allowed_ranks(&ranks))
+                        .best_cached_tokens();
+                    metadata.snapshot = QueueSnapshot::new(request.isl_tokens, cached);
+                    home
+                },
+            )
+        });
 
         let Ok(slot) = self.admission_tx.reserve().await else {
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
@@ -981,7 +1040,7 @@ impl<
             block_hashes: block_hashes
                 .filter(|hashes| self.supports_overlap_refresh && !hashes.is_empty()),
             prepared,
-            queue_metadata,
+            queue_metadata: QueueArrival { metadata, bucket },
             lease,
             ack_tx,
         });
@@ -2169,6 +2228,7 @@ mod tests {
             None,
             None,
             admission_channel_capacity,
+            None,
         ));
 
         (queue, slots)
@@ -2205,6 +2265,129 @@ mod tests {
             resp_tx: Some(tx),
         };
         (req, rx)
+    }
+
+    #[tokio::test]
+    async fn prefill_buckets_isolate_long_prefills_and_lend_after_native_work() {
+        let policy: crate::PrefillBuckets = serde_json::from_value(serde_json::json!({
+            "default": {"group": "normal"},
+            "buckets": [{
+                "name": "long-cold",
+                "group": "long",
+                "match": {"min_input_tokens": 128, "cache_hit_ratio_below": 0.25},
+                "allow_default_borrow": true,
+                "default_busy_threshold": 0.8
+            }]
+        }))
+        .unwrap();
+        policy.validate().unwrap();
+        let workers: HashMap<_, _> = [(1, "normal"), (2, "long")]
+            .into_iter()
+            .map(|(id, group)| {
+                (
+                    id,
+                    SimpleWorkerConfig {
+                        max_num_batched_tokens: Some(100),
+                        taints: HashSet::from([format!("prefill-group={group}")]),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let slots = Arc::new(ActiveSequencesMultiWorker::new(
+            NoopSequencePublisher,
+            16,
+            HashMap::from([(1, (0, 1)), (2, (0, 1))]),
+            false,
+            0,
+            "test",
+        ));
+        let (_config, config_rx) = watch::channel(workers);
+        let queue = SchedulerQueue::new_with_capacity(
+            Arc::clone(&slots),
+            config_rx,
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            DefaultWorkerSelector::new(None, "test"),
+            None,
+            None::<Arc<NoopOverlapScoresRefresh>>,
+            None,
+            None,
+            None,
+            ADMISSION_CHANNEL_CAPACITY,
+            Some(Arc::new(policy)),
+        );
+        let wait_for = |rx: oneshot::Receiver<Result<SchedulingResponse, KvSchedulerError>>| async {
+            tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .best_worker
+                .worker_id
+        };
+        let release = |id: &str, rank| {
+            slots.free(&id.to_owned(), Instant::now()).unwrap();
+            queue.capacity_changed(Some(WorkerWithDpRank::from_worker_id(rank)));
+        };
+
+        let normal = WorkerWithDpRank::from_worker_id(1);
+        let (mut hot, hot_rx) = make_request("hot", 128);
+        hot.overlap.tier_overlap_blocks.device.insert(normal, 4);
+        hot.overlap.effective_cached_tokens.insert(normal, 64);
+        queue.enqueue_with_block_hashes(hot, Some(vec![])).await;
+        assert_eq!(wait_for(hot_rx).await, 1);
+        release("hot", 1);
+
+        let (cold, cold_rx) = make_request("cold", 128);
+        queue.enqueue_with_block_hashes(cold, Some(vec![])).await;
+        assert_eq!(wait_for(cold_rx).await, 2);
+
+        let (ordinary, ordinary_rx) = make_request("ordinary", 80);
+        queue.enqueue(ordinary).await;
+        assert_eq!(wait_for(ordinary_rx).await, 1);
+        let (boundary, boundary_rx) = make_request("boundary", 10);
+        queue.enqueue(boundary).await;
+        assert_eq!(wait_for(boundary_rx).await, 1);
+
+        let (overflow, mut overflow_rx) = make_request("overflow", 10);
+        queue.enqueue(overflow).await;
+        assert!(matches!(
+            overflow_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let (native, mut native_rx) = make_request("native", 128);
+        queue.enqueue_with_block_hashes(native, Some(vec![])).await;
+        assert!(matches!(
+            native_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        release("cold", 2);
+        assert_eq!(wait_for(native_rx).await, 2);
+        assert!(matches!(
+            overflow_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release("native", 2);
+        assert_eq!(wait_for(overflow_rx).await, 2);
+
+        let (next, mut next_rx) = make_request("next", 10);
+        queue.enqueue(next).await;
+        assert!(matches!(
+            next_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        slots
+            .mark_prefill_completed(&"overflow".to_owned(), Instant::now())
+            .unwrap();
+        queue.capacity_changed(Some(WorkerWithDpRank::from_worker_id(2)));
+        assert_eq!(wait_for(next_rx).await, 2);
+        release("overflow", 2);
+        release("next", 2);
+        release("boundary", 1);
+        release("ordinary", 1);
+        slots.assert_completely_drained(Instant::now());
     }
 
     struct CountingPreparedPolicy {
@@ -3106,7 +3289,7 @@ mod tests {
                 attempt_tx: None,
                 block_hashes: Some(vec![LocalBlockHash(42)]),
                 prepared: None,
-                queue_metadata,
+                queue_metadata: queue_metadata.into(),
                 lease: None,
                 ack_tx,
             })
@@ -3225,6 +3408,7 @@ mod tests {
                 attempt_tx: None,
                 lifecycle_transfer: None,
                 eligibility_refresh: None,
+                bucket_dispatch: None,
             }
         }
     }
@@ -3255,7 +3439,7 @@ mod tests {
                 attempt_tx: None,
                 block_hashes: None,
                 prepared,
-                queue_metadata,
+                queue_metadata: queue_metadata.into(),
                 lease: None,
                 ack_tx,
             };
@@ -3506,6 +3690,7 @@ mod tests {
             cleanup: Arc::clone(&queue.cleanup),
             capacity_updates: Arc::new(CapacityUpdates::new()),
             capacity_workers: FxHashSet::default(),
+            buckets: None,
             profile: Arc::clone(&queue.profile),
             class_counters: Arc::clone(&queue.class_counters),
             slots: ActorSlots::new(Arc::clone(slots), Arc::clone(&queue.actor_writes)),
@@ -6995,7 +7180,7 @@ mod tests {
                 attempt_tx: None,
                 block_hashes: None,
                 prepared: None,
-                queue_metadata,
+                queue_metadata: queue_metadata.into(),
                 lease,
                 ack_tx,
             })

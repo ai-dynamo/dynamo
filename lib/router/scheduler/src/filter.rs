@@ -8,6 +8,7 @@ use crate::protocols::{RoutingConstraints, WorkerConfigLike};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::FullRankCounts;
+use rustc_hash::FxHashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkerEligibilityError {
@@ -51,6 +52,7 @@ pub struct RoutingEligibility<'a> {
     affinity_target: Option<WorkerAffinityTarget>,
     routing_constraints: &'a RoutingConstraints,
     reject: Option<RejectCheck<'a>>,
+    allowed_ranks: Option<&'a FxHashSet<WorkerWithDpRank>>,
 }
 
 impl<'a> RoutingEligibility<'a> {
@@ -69,7 +71,20 @@ impl<'a> RoutingEligibility<'a> {
             affinity_target: None,
             routing_constraints,
             reject: None,
+            allowed_ranks: None,
         }
+    }
+
+    pub(crate) fn with_allowed_ranks<'b>(
+        self,
+        ranks: &'b FxHashSet<WorkerWithDpRank>,
+    ) -> RoutingEligibility<'b>
+    where
+        'a: 'b,
+    {
+        let mut eligibility: RoutingEligibility<'b> = self;
+        eligibility.allowed_ranks = Some(ranks);
+        eligibility
     }
 
     /// Skip workers whose every rank the request's load projection found past the host's
@@ -221,7 +236,11 @@ impl<'a> RoutingEligibility<'a> {
         workers: &'w HashMap<WorkerId, C>,
         worker: WorkerWithDpRank,
     ) -> Result<&'w C, WorkerEligibilityError> {
-        if !self.caller_allows_worker_id(worker.worker_id) {
+        if !self.caller_allows_worker_id(worker.worker_id)
+            || self
+                .allowed_ranks
+                .is_some_and(|ranks| !ranks.contains(&worker))
+        {
             return Err(WorkerEligibilityError::WorkerNotAllowed {
                 worker_id: worker.worker_id,
             });
@@ -390,6 +409,16 @@ impl<'a> RoutingEligibility<'a> {
         C: WorkerConfigLike,
         F: FnMut(WorkerWithDpRank, &C),
     {
+        if let Some(ranks) = self.allowed_ranks {
+            for &rank in ranks {
+                if self.pinned_worker.is_none_or(|pinned| pinned == rank)
+                    && let Ok(config) = self.validate_worker_rank(workers, rank)
+                {
+                    visit(rank, config);
+                }
+            }
+            return;
+        }
         self.any_eligible_worker_rank(workers, |worker, config| {
             visit(worker, config);
             false

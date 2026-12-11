@@ -194,7 +194,46 @@ where
         worker_type: &'static str,
         monitor_worker_configs: bool,
     ) -> Self {
-        let queue = Arc::new(SchedulerQueue::new(
+        Self::new_with_prefill_buckets(
+            slots,
+            workers_with_configs,
+            profile,
+            block_size,
+            selector,
+            prefill_load_estimator,
+            overlap_scores_refresh,
+            overloaded_worker_provider,
+            available_worker_provider,
+            reject_thresholds,
+            recheck_interval,
+            track_prefill_tokens_default,
+            cancellation_token,
+            worker_type,
+            monitor_worker_configs,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_prefill_buckets(
+        slots: Arc<ActiveSequencesMultiWorker<P>>,
+        workers_with_configs: watch::Receiver<HashMap<WorkerId, C>>,
+        profile: PolicyProfile,
+        block_size: u32,
+        selector: Sel,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        overlap_scores_refresh: Option<Arc<RF>>,
+        overloaded_worker_provider: Option<OverloadedWorkerProvider>,
+        available_worker_provider: Option<WorkerAvailabilityProvider>,
+        reject_thresholds: Option<RejectThresholdsProvider>,
+        recheck_interval: Duration,
+        track_prefill_tokens_default: bool,
+        cancellation_token: CancellationToken,
+        worker_type: &'static str,
+        monitor_worker_configs: bool,
+        prefill_buckets: Option<Arc<crate::PrefillBuckets>>,
+    ) -> Self {
+        let queue = Arc::new(SchedulerQueue::new_with_capacity(
             Arc::clone(&slots),
             workers_with_configs.clone(),
             profile,
@@ -205,6 +244,8 @@ where
             overloaded_worker_provider,
             available_worker_provider,
             reject_thresholds,
+            crate::queue::ADMISSION_CHANNEL_CAPACITY,
+            prefill_buckets,
         ));
 
         let (queue_updates, _) = watch::channel(());
@@ -734,7 +775,12 @@ where
             .map_err(|error| KvSchedulerError::BookingFailed(error.to_string()))?;
         Ok(match completion {
             PrefillCompletion::Unchanged => LifecycleMutationOutcome::NoChange,
-            PrefillCompletion::PhaseChanged => LifecycleMutationOutcome::Applied,
+            PrefillCompletion::PhaseChanged => {
+                if self.queue.uses_prefill_buckets() {
+                    self.queue.capacity_changed(Some(booking.worker));
+                }
+                LifecycleMutationOutcome::Applied
+            }
             PrefillCompletion::LoadReleased => {
                 self.queue.capacity_changed(Some(booking.worker));
                 LifecycleMutationOutcome::Applied

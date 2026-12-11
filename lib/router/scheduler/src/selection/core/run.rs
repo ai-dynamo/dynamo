@@ -57,6 +57,7 @@ pub(super) struct PreparedSelectionInputs {
     pub(super) sequence_hashes: Vec<SequenceHash>,
     pub(super) isl_tokens: usize,
     pub(super) overlap: OverlapSignals,
+    pub(super) cache_lookup_succeeded: bool,
     pub(super) shared_cache_hits: Option<SharedCacheHits>,
     pub(super) kv_transfer_candidates: Option<KvTransferCandidates>,
 }
@@ -309,6 +310,11 @@ impl SelectionCore {
             replay_id,
         } = operation;
         let entry = self.ready_entry(&key)?;
+        let allow_cache_credit = allow_cache_credit
+            || self
+                .prefill_buckets
+                .as_ref()
+                .is_some_and(|policy| policy.needs_cache());
         let book = admission.is_booking();
         let claim = match &admission {
             SelectionAdmission::Book { selection_id } => {
@@ -372,6 +378,7 @@ impl SelectionCore {
             sequence_hashes,
             isl_tokens,
             overlap,
+            cache_lookup_succeeded,
             shared_cache_hits,
             kv_transfer_candidates,
         } = self
@@ -446,7 +453,7 @@ impl SelectionCore {
             mode,
             token_seq: track_active_blocks.then_some(sequence_hashes),
             // Queued overlap refresh must not restore credit for an uncached request.
-            block_hashes: allow_cache_credit.then_some(block_hashes),
+            block_hashes: cache_lookup_succeeded.then_some(block_hashes),
             isl_tokens,
             overlap,
             kv_transfer_candidates,
@@ -841,7 +848,15 @@ impl SelectionCore {
         // Recorded before `?` so a shared-cache failure is still accounted
         // when the index lookup fails.
         *lookup = Some(timings);
-        let tiered = tiered?;
+        let cache_lookup_succeeded = allow_cache_credit && tiered.is_ok();
+        let tiered = match tiered {
+            Ok(matches) => matches,
+            Err(error) if self.prefill_buckets.is_some() => {
+                tracing::warn!(%error, "Prefill cache lookup unavailable; using length-only matches where configured");
+                TieredMatchDetails::default()
+            }
+            Err(error) => return Err(error),
+        };
         let overlap = OverlapAnalysis::new(
             &CacheHitWeights::from(&self.config.selection),
             entry.block_size,
@@ -856,6 +871,7 @@ impl SelectionCore {
             sequence_hashes: normalized.sequence_hashes,
             isl_tokens: normalized.isl_tokens,
             overlap,
+            cache_lookup_succeeded,
             shared_cache_hits,
             kv_transfer_candidates,
         })

@@ -268,6 +268,21 @@ impl SelectionServiceBuilder {
         let config = RouterConfig::from(&self.kv_router_config)
             .validate()
             .map_err(anyhow::Error::from)?;
+        let prefill_buckets = if self.worker_type == WorkerType::Prefill {
+            self.kv_router_config
+                .prefill_buckets()?
+                .cloned()
+                .map(Arc::new)
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            self.kv_router_config.router_track_prefill_tokens
+                || !prefill_buckets
+                    .as_ref()
+                    .is_some_and(|policy| policy.can_borrow()),
+            "prefill bucket borrowing requires router_track_prefill_tokens"
+        );
         let core = SelectionCore::new(
             config,
             self.indexer_threads,
@@ -282,7 +297,8 @@ impl SelectionServiceBuilder {
             indexer_policy,
             self.session_affinity_ttl
                 .map(|ttl| SessionAffinityConfig::new(ttl).with_mode(self.session_affinity_mode)),
-        );
+        )
+        .with_prefill_buckets(prefill_buckets);
         let (core, session_binding_rx) = match self.session_replication_writer_id {
             Some(writer_id) => {
                 let (core, rx) = core.with_session_binding_publisher(writer_id);
