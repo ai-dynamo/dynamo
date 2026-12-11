@@ -1140,6 +1140,22 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/stream` | Experimental Motion JPEG (MJPEG) streaming for workers that emit JPEG frames |
 | `GET` | `/v1/models` | List available models |
 
+`POST /v1/videos/sync` and its `/v1/videos` alias accept JSON and text-only
+`multipart/form-data` requests. Send `model` and `prompt` as form fields. Optional
+fields are `size`, `seconds`, `user`, `response_format`, `output_format`, `stream`,
+and `nvext`. Send `nvext` as a JSON object in a single field. The routes limit
+form text to 64 KiB and the multipart body to 128 KiB. They reject file parts
+and repeated fields.
+
+```bash
+curl http://localhost:8000/v1/videos/sync \
+  -F 'model=Wan-AI/Wan2.1-T2V-1.3B-Diffusers' \
+  -F 'prompt=A kayak glides across a calm lake' \
+  -F 'size=832x480' \
+  -F 'response_format=b64_json' \
+  -F 'nvext={"fps":16,"num_frames":33}'
+```
+
 Set `"stream": true` in a request to `/v1/videos` or `/v1/videos/sync` to receive
 worker responses as Server-Sent Events (SSE).
 

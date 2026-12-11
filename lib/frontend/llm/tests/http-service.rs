@@ -4008,6 +4008,196 @@ async fn test_videos_non_positive_counts_return_400() {
     task.await.unwrap().unwrap();
 }
 
+#[derive(Default)]
+struct CaptureVideosEngine {
+    requests: std::sync::Mutex<Vec<NvCreateVideoRequest>>,
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+    for CaptureVideosEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        self.requests.lock().unwrap().push(request);
+        let results = futures::stream::iter([Annotated::from_data(NvVideosResponse::empty())]);
+        Ok(ResponseStream::new(Box::pin(results), context.context()))
+    }
+}
+
+#[tokio::test]
+async fn test_video_multipart_and_json_dispatch_the_same_request() {
+    use reqwest::multipart::Form;
+
+    let engine = Arc::new(CaptureVideosEngine::default());
+    let (port, _, token, task) = start_videos_service(engine.clone()).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://localhost:{port}/v1/videos/sync");
+    let prompt = "A cat walks through 雪";
+    let json = serde_json::json!({
+        "model": "video-model",
+        "prompt": prompt,
+        "size": "832x480",
+        "seconds": 3,
+        "response_format": "b64_json",
+        "output_format": "mp4",
+        "stream": false,
+        "user": "video-client",
+        "nvext": {"fps": 16, "num_inference_steps": 8, "seed": 123},
+    });
+    let json_response = client.post(&url).json(&json).send().await.unwrap();
+    assert_eq!(json_response.status(), StatusCode::OK);
+    let json_body = json_response.bytes().await.unwrap();
+
+    for route in ["/v1/videos/sync", "/v1/videos"] {
+        let form = Form::new()
+            .text("prompt", prompt)
+            .text("model", "video-model")
+            .text("size", "832x480")
+            .text("seconds", "3")
+            .text("response_format", "b64_json")
+            .text("output_format", "mp4")
+            .text("stream", "false")
+            .text("user", "video-client")
+            .text("nvext", r#"{"fps":16,"num_inference_steps":8,"seed":123}"#);
+        let response = client
+            .post(format!("http://localhost:{port}{route}"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.bytes().await.unwrap(), json_body);
+    }
+    let mut json_with_reference = json.clone();
+    json_with_reference["input_reference"] = serde_json::json!("data:image/png;base64,aW1hZ2U=");
+    let response = client
+        .post(&url)
+        .json(&json_with_reference)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = std::mem::take(&mut *engine.requests.lock().unwrap());
+    assert_eq!(requests.len(), 4);
+    for (request, expected) in requests
+        .into_iter()
+        .zip([&json, &json, &json, &json_with_reference])
+    {
+        assert_eq!(&serde_json::to_value(request).unwrap(), expected);
+    }
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_invalid_video_multipart_is_rejected_before_dispatch() {
+    use reqwest::multipart::{Form, Part};
+
+    let (port, _, token, task) = start_videos_service(Arc::new(UncalledVideosEngine {})).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://localhost:{port}/v1/videos/sync");
+    let form = || {
+        Form::new()
+            .text("model", "video-model")
+            .text("prompt", "cat")
+    };
+    for (form, status, message) in [
+        (
+            form().text("seconds", "0"),
+            StatusCode::BAD_REQUEST,
+            "seconds must be at least 1",
+        ),
+        (
+            form().text("prompt", "duplicate"),
+            StatusCode::BAD_REQUEST,
+            "Duplicate video form field: prompt",
+        ),
+        (
+            form().text("nvext", r#"{"fps":16,"fps":24}"#),
+            StatusCode::BAD_REQUEST,
+            "nvext must be a JSON object with unique keys",
+        ),
+        (
+            form().part(
+                "input_reference",
+                Part::bytes(b"image".to_vec()).file_name("image.png"),
+            ),
+            StatusCode::BAD_REQUEST,
+            "Multipart reference uploads are not supported",
+        ),
+        (
+            Form::new()
+                .text("model", "video-model")
+                .text("prompt", "a".repeat(40 * 1024))
+                .text("user", "b".repeat(26 * 1024)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "64 KiB text limit",
+        ),
+    ] {
+        let response = client.post(&url).multipart(form).send().await.unwrap();
+        let actual = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(actual, status, "{body}");
+        assert!(body.contains(message), "{body}");
+    }
+
+    let response = client
+        .post(&url)
+        .header("content-type", "multipart/form-data")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("multipart boundary")
+    );
+
+    let response = client
+        .post(&url)
+        .header(
+            "content-type",
+            "multipart/form-data; boundary=test-boundary",
+        )
+        .body(vec![b'x'; 128 * 1024 + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(response.text().await.unwrap().contains("128 KiB limit"));
+
+    let response = client
+        .post(&url)
+        .header("content-type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let body = response.text().await.unwrap();
+    assert!(
+        body.contains("application/json or multipart/form-data"),
+        "{body}"
+    );
+
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
 struct ErrorVideosEngine;
 
 #[async_trait]

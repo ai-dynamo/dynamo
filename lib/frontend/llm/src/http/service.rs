@@ -26,6 +26,7 @@ mod image_omission;
 pub mod metadata;
 mod openai;
 mod transcriptions;
+mod video_form;
 
 pub mod busy_threshold;
 pub mod disconnect;
