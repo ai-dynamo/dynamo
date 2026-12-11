@@ -65,7 +65,7 @@ impl HandoffBlameTracker {
         &self,
         prefill_worker_id: u64,
         decode_worker_id: u64,
-        prefill_client: Option<&Client>,
+        prefill_client: &Client,
         decode_client: &Client,
     ) -> HandoffBlameOutcome {
         enum Blame {
@@ -124,17 +124,15 @@ impl HandoffBlameTracker {
 
         match blame {
             Blame::Prefill => {
-                if let Some(client) = prefill_client {
-                    tracing::warn!(
-                        prefill_worker_id,
-                        decode_worker_id,
-                        threshold = HANDOFF_BLAME_THRESHOLD,
-                        "prefill worker timed out KV handoffs across multiple decode workers — quarantining prefill worker"
-                    );
-                    client.report_instance_down(prefill_worker_id);
-                }
+                tracing::warn!(
+                    prefill_worker_id,
+                    decode_worker_id,
+                    threshold = HANDOFF_BLAME_THRESHOLD,
+                    "prefill worker timed out KV handoffs across multiple decode workers — quarantining prefill worker"
+                );
+                prefill_client.report_instance_down(prefill_worker_id);
                 HandoffBlameOutcome::SuspectPrefill {
-                    prefill_quarantined: prefill_client.is_some(),
+                    prefill_quarantined: true,
                 }
             }
             Blame::Decode => {
@@ -177,8 +175,7 @@ impl HandoffBlameTracker {
 
 #[derive(Clone)]
 pub(crate) struct PrefillHandoffContext {
-    pub(crate) prefill_client: Option<Client>,
-    pub(crate) available_prefill_workers: usize,
+    pub(crate) prefill_client: Client,
     pub(crate) blame_tracker: Arc<HandoffBlameTracker>,
 }
 

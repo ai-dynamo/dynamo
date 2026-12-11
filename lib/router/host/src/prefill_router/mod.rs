@@ -881,8 +881,7 @@ impl PrefillRouter {
             decode_context.insert_arc(
                 PREFILL_HANDOFF_CONTEXT_KEY,
                 Arc::new(PrefillHandoffContext {
-                    prefill_client: Some(binding.router.client().clone()),
-                    available_prefill_workers: binding.router.selectable_worker_count(),
+                    prefill_client: binding.router.client().clone(),
                     blame_tracker: Arc::clone(&self.handoff_blame),
                 }),
             );

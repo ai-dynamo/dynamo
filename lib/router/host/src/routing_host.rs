@@ -433,12 +433,6 @@ impl RoutingHost {
         &self.inner.client
     }
 
-    pub(crate) fn selectable_worker_count(&self) -> usize {
-        self.inner
-            .with_selectable_worker_ids(<[u64]>::len)
-            .unwrap_or(0)
-    }
-
     fn prepare_handoff_context(
         &self,
         request: &SingleIn<PreprocessedRequest>,
