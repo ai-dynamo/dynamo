@@ -1344,6 +1344,12 @@ mod tests {
 
     /// Compiles only while `DynamoError` is `std::error::Error + Send + Sync + 'static`.
     #[test]
+    fn dynamo_error_is_error_send_sync_static() {
+        fn assert_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+        assert_bounds::<DynamoError>();
+    }
+
+    #[test]
     fn queue_budget_expiry_uses_a_legacy_capacity_envelope() {
         let error = DynamoError::builder()
             .error_type(ErrorClass::ResourceExhausted)
@@ -1365,12 +1371,6 @@ mod tests {
         wire["queue_budget_expired"] = serde_json::json!(true);
         let invalid: DynamoError = serde_json::from_value(wire).unwrap();
         assert_eq!(invalid.reason().as_str(), "runtime.invalid_error");
-    }
-
-    #[test]
-    fn dynamo_error_is_error_send_sync_static() {
-        fn assert_bounds<T: std::error::Error + Send + Sync + 'static>() {}
-        assert_bounds::<DynamoError>();
     }
 
     #[test]

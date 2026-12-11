@@ -4,8 +4,9 @@
 use axum::http::StatusCode;
 
 use dynamo_error::{
-    REQUEST_DEADLINE_EXCEEDED_MESSAGE, http::SanitizedError, request_deadline_exceeded,
-    request_was_cancelled, request_was_rejected, request_was_unavailable,
+    REQUEST_DEADLINE_EXCEEDED_MESSAGE, http::SanitizedError, queue_budget_error,
+    request_deadline_exceeded, request_was_cancelled, request_was_rejected,
+    request_was_unavailable,
 };
 use dynamo_metrics::request::ErrorType;
 
@@ -51,7 +52,8 @@ impl WorkerError {
     /// supplies its validation message; transport failures take precedence.
     /// Dispatch counts `Overload` as an unavailable request plus a rejection.
     pub fn dispatch(error: &(dyn std::error::Error + 'static), invalid: Option<String>) -> Self {
-        if request_deadline_exceeded(error) {
+        // Native Generate retains its pre-dispatch deadline response for class budget expiry.
+        if request_deadline_exceeded(error) || queue_budget_error(error).is_some() {
             Self::new(
                 ErrorType::Cancelled,
                 StatusCode::TOO_MANY_REQUESTS,
