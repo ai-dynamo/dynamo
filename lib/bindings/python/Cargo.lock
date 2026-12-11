@@ -2889,7 +2889,7 @@ dependencies = [
 [[package]]
 name = "dynamo-parsers-v2"
 version = "0.11.0"
-source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=9071deade693237e5adad590fdd5279d4646d570#9071deade693237e5adad590fdd5279d4646d570"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=d9cbe450851c3279d2955249db4919d20d58817c#d9cbe450851c3279d2955249db4919d20d58817c"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -3509,7 +3509,7 @@ dependencies = [
 [[package]]
 name = "dynamo-structural-tag"
 version = "0.1.3"
-source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=9071deade693237e5adad590fdd5279d4646d570#9071deade693237e5adad590fdd5279d4646d570"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=d9cbe450851c3279d2955249db4919d20d58817c#d9cbe450851c3279d2955249db4919d20d58817c"
 dependencies = [
  "anyhow",
  "jsonschema",
