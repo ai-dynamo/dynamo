@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
+use dynamo_kv_events::event::{BlockIdMappingUpdate, KvCacheEventData, RouterEvent};
 use dynamo_kv_events::placement::{Placement, PlacementEvent};
 use dynamo_kv_events::residency::ResidencyDomain;
 use dynamo_kv_events::zmq_wire::{EventDedupFilter, EventDedupPolicy};
@@ -90,6 +90,7 @@ impl<K: Eq> PlacementEventCoalescer<K> {
             pending_key == &key
                 && pending.event.dp_rank == event.event.dp_rank
                 && pending.session_id == event.session_id
+                && compatible_mappings(&pending.block_id_mapping, &event.block_id_mapping)
                 && compatible_data(&pending.event.data, &event.event.data, is_recurrent)
         });
         if can_merge {
@@ -98,14 +99,20 @@ impl<K: Eq> PlacementEventCoalescer<K> {
                 .expect("merge compatibility requires one pending event")
                 .1;
             merge_data(&mut pending.event.data, event.event.data);
-            if event_block_count(pending) >= max_batch_blocks {
+            if let (Some(pending), Some(next)) =
+                (&mut pending.block_id_mapping, event.block_id_mapping)
+            {
+                pending.stored.extend(next.stored);
+                pending.removed.extend(next.removed);
+            }
+            if pending.block_count() >= max_batch_blocks {
                 return [lane.take().map(|(_, event)| event), None];
             }
             return [None, None];
         }
 
         let flushed = lane.take().map(|(_, event)| event);
-        if event_block_count(&event) >= max_batch_blocks {
+        if event.block_count() >= max_batch_blocks {
             return [flushed, Some(event)];
         }
         *lane = Some((key, event));
@@ -117,6 +124,22 @@ impl<K: Eq> PlacementEventCoalescer<K> {
             .take()
             .or_else(|| self.recurrent_pending.take())
             .map(|(_, event)| event)
+    }
+}
+
+fn compatible_mappings(
+    pending: &Option<Box<BlockIdMappingUpdate>>,
+    next: &Option<Box<BlockIdMappingUpdate>>,
+) -> bool {
+    match (pending, next) {
+        (None, None) => true,
+        (Some(pending), Some(next)) => {
+            // Alias-only stores are routing no-ops, but must not be reordered
+            // across removals of the same native ID by coalescing.
+            pending.removed.is_empty() && next.removed.is_empty()
+                || pending.stored.is_empty() && next.stored.is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -150,14 +173,6 @@ fn compatible_data(
         }
         (KvCacheEventData::Removed(_), KvCacheEventData::Removed(_)) => true,
         _ => false,
-    }
-}
-
-fn event_block_count(event: &PlacementEvent) -> usize {
-    match &event.event.data {
-        KvCacheEventData::Stored(data) => data.blocks.len(),
-        KvCacheEventData::Removed(data) => data.block_hashes.len(),
-        KvCacheEventData::Cleared => 0,
     }
 }
 
@@ -257,39 +272,14 @@ impl BatchingState {
         dedup: &mut EventDedupFilter,
         output: &mut Vec<RouterEvent>,
     ) {
-        let tier = placement_event.placement.tier;
-        let domain = placement_event.placement.residency_domain;
-        let kv_cache_group = placement_event.placement.kv_cache_group;
-        let policy = self.dedup_policy(domain);
-        let session_id = placement_event.session_id;
-        let mut event = placement_event.event;
-        // Recurrent-group events are set-like presence at hashes the attention
-        // group also uses; keep them out of the attention reference counts.
-        event.data = match event.data {
-            data if kv_cache_group.is_some() => data,
-            KvCacheEventData::Removed(data) => {
-                let Some(filtered) =
-                    dedup.filter_remove_in_domain(event.dp_rank, tier, domain, policy, data)
-                else {
-                    return;
-                };
-                KvCacheEventData::Removed(filtered)
-            }
-            KvCacheEventData::Stored(data) => {
-                dedup.track_store_in_domain(event.dp_rank, tier, domain, policy, &data);
-                KvCacheEventData::Stored(data)
-            }
-            KvCacheEventData::Cleared => {
-                unreachable!("Cleared is handled by the publisher's barrier policy")
-            }
+        let policy = self.dedup_policy(placement_event.placement.residency_domain);
+        let Some(mut placement_event) = dedup.admit(policy, placement_event) else {
+            return;
         };
-        event.event_id = self.next_publish_id;
+        placement_event.event.event_id = self.next_publish_id;
         let _ = emit(
             local_indexer,
-            worker_id,
-            &placement_event.placement,
-            event,
-            session_id,
+            placement_event.into_router_event_for_worker(worker_id),
             output,
         )
         .await;
@@ -303,7 +293,7 @@ impl BatchingState {
 #[cfg(test)]
 mod tests {
     use dynamo_kv_events::event::{
-        KvCacheEvent, KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData,
+        BlockIdMapping, KvCacheEvent, KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData,
     };
     use dynamo_kv_events::placement::Placement;
     use dynamo_kv_events::residency::{ResidencyDomain, StorageTier};
@@ -338,6 +328,77 @@ mod tests {
         event(KvCacheEventData::Removed(KvCacheRemoveData {
             block_hashes: vec![ExternalSequenceBlockHash(block)],
         }))
+    }
+
+    #[tokio::test]
+    async fn native_alias_updates_survive_batching_dedup_and_wire_roundtrip() {
+        let native_a = ExternalSequenceBlockHash(u64::MAX - 1);
+        let native_b = ExternalSequenceBlockHash(u64::MAX);
+        let routing = ExternalSequenceBlockHash(1);
+        let with_alias = |mut event: PlacementEvent, native, stored: bool| {
+            event.block_id_mapping = Some(Box::new(if stored {
+                BlockIdMappingUpdate {
+                    stored: vec![BlockIdMapping { native, routing }],
+                    removed: vec![],
+                }
+            } else {
+                BlockIdMappingUpdate {
+                    stored: vec![],
+                    removed: vec![native],
+                }
+            }));
+            event
+        };
+        let noop = || {
+            event(KvCacheEventData::Removed(KvCacheRemoveData {
+                block_hashes: vec![],
+            }))
+        };
+        for policy in [EventDedupPolicy::SetLike, EventDedupPolicy::RefCounted] {
+            let mut batching = BatchingState::new(128, policy);
+            let mut dedup = EventDedupFilter::new();
+            let mut output = Vec::new();
+            for input in [
+                with_alias(stored(None, 1), native_a, true),
+                with_alias(noop(), native_b, true),
+                with_alias(noop(), native_a, false),
+                with_alias(noop(), native_a, true),
+                with_alias(noop(), native_b, false),
+                with_alias(removed(1), native_a, false),
+            ] {
+                batching
+                    .push(input, &None, 7, &mut dedup, &mut output)
+                    .await;
+            }
+            batching.flush(&None, 7, &mut dedup, &mut output).await;
+            let bytes = rmp_serde::to_vec_named(&output).unwrap();
+            let decoded: Vec<RouterEvent> = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, output);
+            let changes: Vec<_> = decoded
+                .iter()
+                .flat_map(|event| {
+                    let mapping = event.block_id_mapping.as_ref().unwrap();
+                    mapping
+                        .stored
+                        .iter()
+                        .map(|mapping| (mapping.native, true))
+                        .chain(mapping.removed.iter().map(|&native| (native, false)))
+                })
+                .collect();
+            assert_eq!(
+                changes,
+                [
+                    (native_a, true),
+                    (native_b, true),
+                    (native_a, false),
+                    (native_a, true),
+                    (native_b, false),
+                    (native_a, false)
+                ]
+            );
+            assert!(matches!(&decoded.last().unwrap().event.data,
+                KvCacheEventData::Removed(data) if data.block_hashes == [routing]));
+        }
     }
 
     #[test]

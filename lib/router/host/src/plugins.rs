@@ -9,7 +9,9 @@ use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::worker_selection::{WorkerInputs, WorkerSelectionPolicyFactory};
+use dynamo_runtime::component::DeviceType;
 use dynamo_runtime::pipeline::{InstanceSelector, ModeSelectors, PushRouterOptions};
+use dynamo_worker_selection::WorkerDevice;
 use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker};
 
 use super::{KvRouter, SelectionPolicySource};
@@ -70,11 +72,23 @@ impl InstanceSelector for HostedInstanceSelector {
         &self,
         instance_ids: &[u64],
         active_requests: &dyn Fn(u64) -> u64,
+        device_type: &dyn Fn(u64) -> Option<DeviceType>,
         preview: bool,
     ) -> Option<u64> {
         let request = HostedSelectionRequest::new(0).with_preview(preview);
         let active_requests = self.reads_active_requests().then_some(active_requests);
-        self.0.select(instance_ids, active_requests, &request).ok()
+        let devices = |instance_id| device_type(instance_id).map(worker_device);
+        self.0
+            .select_with_devices(instance_ids, active_requests, &devices, &request)
+            .ok()
+    }
+}
+
+/// A registered device in the plugin API's terms.
+pub(crate) fn worker_device(device: DeviceType) -> WorkerDevice {
+    match device {
+        DeviceType::Cpu => WorkerDevice::Cpu,
+        DeviceType::Cuda => WorkerDevice::Accelerator,
     }
 }
 

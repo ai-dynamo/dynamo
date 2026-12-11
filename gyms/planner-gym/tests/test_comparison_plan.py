@@ -1599,10 +1599,10 @@ def test_committed_autoscaler_file_is_valid_for_every_case(campaign, tmp_path, p
 
 
 MPC_BY_CASE = {
-    "A-HT-S01": {"scale_down_penalty": 100},
+    "A-HT-S01": {"patience": 0.3},
     "A-LC-S05": {},
-    "D-HT-S05": {"scale_up_penalty": 15, "horizon": 2},
-    "D-LC-L01": {"poll_interval_s": 30, "rho_window_s": 1800},
+    "D-HT-S05": {"target_margin": 1.25, "scale_down": False},
+    "D-LC-L01": {"poll_interval_s": 30, "rho_scale": 0.5},
 }
 
 
@@ -1647,11 +1647,11 @@ MPC_RESERVED = (
     [
         (D, None, r"dynamo_mpc_config\.json: no autoscaler_config for D-LC-L01"),
         (A, {"max_replicas": 9}, MPC_RESERVED + r".'max_replicas'.$"),
-        (D, {"horizon": 2, "slo_ttft_ms": 100}, MPC_RESERVED + r".'slo_ttft_ms'.$"),
+        (D, {"patience": 2, "slo_ttft_ms": 100}, MPC_RESERVED + r".'slo_ttft_ms'.$"),
         (A, {"cold_start_s": 1}, MPC_RESERVED + r".'cold_start_s'.$"),
-        (A, {"scale_down": 3}, "config: unknown fields: .'scale_down'."),
-        (D, {"horizon": 0}, r"config\.horizon: must be > 0"),
-        (A, {"horizon": 2.5}, r"config\.horizon: expected an integer"),
+        (A, {"horizon": 2}, "config: unknown fields: .'horizon'."),
+        (D, {"rho_scale": 0}, r"config\.rho_scale: must be > 0"),
+        (A, {"scale_down": 3}, r"config\.scale_down: expected true or false"),
         (D, {"forward_model": "other"}, r"config\.forward_model: expected one of"),
     ],
     ids=[
@@ -1660,8 +1660,8 @@ MPC_RESERVED = (
         "reserved_slo",
         "reserved_cold_start",
         "unknown_key",
-        "horizon_zero",
-        "float_for_integer",
+        "rho_scale_zero",
+        "number_for_switch",
         "forward_model",
     ],
 )

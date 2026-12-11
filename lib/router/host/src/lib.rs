@@ -1157,7 +1157,7 @@ impl KvRouter {
 
         // Inbound lifecycle events start only now that their consumer can
         // release bookings.
-        replica_ingress.start().await;
+        replica_ingress.start().await?;
         tracing::info!("KV Routing initialized");
         let cancellation_token = cancellation_guard.disarm();
         Ok(Self {
