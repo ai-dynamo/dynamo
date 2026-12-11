@@ -902,9 +902,9 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 ### Direct engine mode
 
 In direct mode the frontend dials inference engines over their native gRPC API. The engines run with
-no Dynamo sidecar beside them, and the frontend needs no discovery service. For SGLang engines,
-routing, disaggregated prefill and decode serving, and request migration work as they do with
-sidecars. For the limits, see
+no Dynamo sidecar beside them, and the frontend needs no discovery service. For SGLang and supported
+vLLM configurations, routing, separate prefill and decode serving, and request migration use the
+same paths as sidecar mode. For the limits, see
 the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
 
 <ParamField path="--direct" type="boolean" default="false">
@@ -917,18 +917,31 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: `sglang` or the experimental `policy-scheduler` described
-  below, which Dynamo ships, or an engine type that a custom image adds through the engine
+  Engine type behind `--engine-url`: `sglang`, `vllm`, or the experimental `policy-scheduler`
+  described below, which Dynamo ships, or an engine type that a custom image adds through the engine
   catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
   or later) started with `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to
   cumulative output, and the frontend does not serve an engine that reports it. Direct mode does
-  not accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An
-  unknown type fails startup with the list of accepted ones.
+  not accept LPX, Triton, or TensorRT-LLM. An unknown type fails startup with the list of accepted
+  ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
     --grpc-port 30001 --incremental-streaming-output
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
+  ```
+
+  For `vllm`, use a vLLM Rust frontend that reports its fixed role in frontend-orchestrated
+  disaggregated prefill/decode through `vllm-proto` 0.7 metadata. No released vLLM version contains
+  this metadata yet. The frontend maps no KV transfer to aggregated, `kv_producer` to prefill, and
+  `kv_consumer` to decode. It rejects `kv_both`, mixed roles behind one URL, missing or unknown
+  roles, and servers that do not report this metadata. For disaggregated serving, list separate
+  producer and consumer URLs.
+
+  ```bash
+  VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B --grpc-port 50051
+  python -m dynamo.frontend --direct --direct-backend vllm \
+    --engine-url grpc://127.0.0.1:50051
   ```
 
   The experimental `policy-scheduler` plugin serves OpenPI clients at
@@ -984,9 +997,10 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
 <ParamField path="--engine-url" type="string" default="[]">
   gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
-  option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
-  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
-  parsers, so aggregated and disaggregated deployments are listed the same way. For
+  option to list several engines. List one URL per engine. For `sglang`, each of a data-parallel
+  node's gRPC listeners reports the whole node, so listing two of them serves the node twice. Each
+  SGLang or vLLM engine reports its own role (aggregated, prefill, or decode), model, and parsers.
+  For a disaggregated deployment, list separate producer and consumer URLs. For
   `policy-scheduler`, list one URL per scheduler replica; each replica registers its own endpoint
   under the model name it reports from `Describe`.
   Requires `--direct`.

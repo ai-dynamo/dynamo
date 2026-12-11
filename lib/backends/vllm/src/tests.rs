@@ -11,10 +11,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use dynamo_backend_common::plugins::{EngineBuild, EngineHost, EngineTarget};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
     MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl, RlWorkerMetadata,
+    WorkerConfig,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
@@ -312,6 +314,33 @@ impl pb::control_server::Control for FakeVllm {
     ) -> Result<Response<pb::ShutdownResponse>, Status> {
         Err(Status::unimplemented(
             "shutdown is not supported by the test server",
+        ))
+    }
+
+    async fn reset_prefix_cache(
+        &self,
+        _: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        Err(Status::unimplemented(
+            "reset_prefix_cache is not supported by the test server",
+        ))
+    }
+
+    async fn start_profile(
+        &self,
+        _: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        Err(Status::unimplemented(
+            "start_profile is not supported by the test server",
+        ))
+    }
+
+    async fn stop_profile(
+        &self,
+        _: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        Err(Status::unimplemented(
+            "stop_profile is not supported by the test server",
         ))
     }
 
@@ -916,6 +945,117 @@ async fn encode_startup_rejects_non_multimodal_engine() {
             .to_string()
             .contains("encode mode requires a multimodal engine")
     );
+}
+
+async fn plugin_worker(
+    endpoint: &str,
+    host: EngineHost,
+    configured_mode: DisaggregationMode,
+) -> Result<WorkerConfig, dynamo_backend_common::DynamoError> {
+    let target = EngineTarget::new(
+        endpoint,
+        host,
+        WorkerConfig {
+            disaggregation_mode: configured_mode,
+            ..WorkerConfig::default()
+        },
+    );
+    let build = crate::plugin::engine_factory(Default::default())(target).await?;
+    let EngineBuild::Engines(mut engines) = build else {
+        panic!("vLLM must build an engine")
+    };
+    assert_eq!(engines.len(), 1);
+    Ok(engines.pop().expect("one engine").1)
+}
+
+#[tokio::test]
+async fn direct_plugin_uses_reported_kv_transfer_role() {
+    let service = FakeVllm::default();
+    let server = FakeServer::start(service.clone()).await;
+    for (role, expected_mode, expected_component) in [
+        (
+            pb::KvTransferRole::None,
+            DisaggregationMode::Aggregated,
+            "backend",
+        ),
+        (
+            pb::KvTransferRole::Producer,
+            DisaggregationMode::Prefill,
+            "prefill",
+        ),
+        (
+            pb::KvTransferRole::Consumer,
+            DisaggregationMode::Decode,
+            "backend",
+        ),
+    ] {
+        let mut info = server_info();
+        info.kv_transfer_role = role.into();
+        *service.server_info_override.lock().await = Some(info);
+
+        let worker = plugin_worker(
+            &server.endpoint,
+            EngineHost::Direct,
+            DisaggregationMode::Decode,
+        )
+        .await
+        .expect("connect");
+        assert_eq!(worker.disaggregation_mode, expected_mode);
+        assert_eq!(worker.component, expected_component);
+    }
+}
+
+#[tokio::test]
+async fn direct_plugin_rejects_roles_it_cannot_represent() {
+    for (role, expected) in [
+        (
+            pb::KvTransferRole::Unspecified.into(),
+            "does not report its KV-transfer role",
+        ),
+        (
+            pb::KvTransferRole::Both.into(),
+            "does not support `kv_both`",
+        ),
+        (
+            pb::KvTransferRole::Mixed.into(),
+            "use separate URLs for mixed roles",
+        ),
+        (i32::MAX, "unknown KV-transfer role"),
+    ] {
+        let service = FakeVllm::default();
+        let mut info = server_info();
+        info.kv_transfer_role = role;
+        *service.server_info_override.lock().await = Some(info);
+        let server = FakeServer::start(service).await;
+
+        let error = plugin_worker(
+            &server.endpoint,
+            EngineHost::Direct,
+            DisaggregationMode::Aggregated,
+        )
+        .await
+        .expect_err("unsupported role must fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn sidecar_plugin_preserves_configured_role_without_metadata() {
+    let service = FakeVllm::default();
+    let mut info = server_info();
+    info.kv_transfer_role = pb::KvTransferRole::Unspecified.into();
+    *service.server_info_override.lock().await = Some(info);
+    let server = FakeServer::start(service).await;
+
+    let worker = plugin_worker(
+        &server.endpoint,
+        EngineHost::Sidecar,
+        DisaggregationMode::Prefill,
+    )
+    .await
+    .expect("sidecar uses its configured role");
+    assert_eq!(worker.disaggregation_mode, DisaggregationMode::Prefill);
+    assert_eq!(worker.component, "prefill");
 }
 
 #[tokio::test]

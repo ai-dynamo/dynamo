@@ -66,6 +66,7 @@ pub(crate) fn server_info() -> pb::ServerInfo {
         max_loras: 4,
         effective_attention_block_size: None,
         num_hash_lookahead_tokens: None,
+        kv_transfer_role: pb::KvTransferRole::None.into(),
         rl_capabilities: Some(pb::RlCapabilities {
             weight_transfer_enabled: true,
             weight_transfer_backend: "nccl".to_string(),

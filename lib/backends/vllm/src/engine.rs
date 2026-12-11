@@ -74,8 +74,8 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
-    /// The caller's worker settings, including its disaggregation role, which
-    /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
+    /// The caller's worker settings, including its disaggregation role.
+    /// [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
     /// `Tokens`, and replaces a disaggregated role's `component` with that
     /// role's and `rl_metadata` with vLLM's (unset unless `enable_rl`). An
@@ -161,9 +161,33 @@ impl VllmEngine {
         Self::from_discovered(options, model)
     }
 
+    /// Connect for a direct host, deriving the routing role from vLLM metadata.
+    pub(crate) async fn connect_direct(
+        options: VllmEngineOptions,
+    ) -> Result<(Self, WorkerConfig), DynamoError> {
+        options.validate()?;
+        let endpoint = &options.endpoint;
+        let transport = options.transport;
+        let bootstrap_deadline = client::startup_deadline(transport.startup_deadline)?;
+        tracing::info!(%endpoint, startup_deadline = ?transport.startup_deadline,
+            "Discovering vLLM model metadata");
+        let model = bootstrap_discover(endpoint, transport, bootstrap_deadline).await?;
+        let mode = model.disaggregation_mode()?;
+        Self::from_discovered_with_mode(options, model, mode)
+    }
+
     fn from_discovered(
         options: VllmEngineOptions,
         model: DiscoveredModel,
+    ) -> Result<(Self, WorkerConfig), DynamoError> {
+        let mode = options.worker.disaggregation_mode;
+        Self::from_discovered_with_mode(options, model, mode)
+    }
+
+    fn from_discovered_with_mode(
+        options: VllmEngineOptions,
+        model: DiscoveredModel,
+        mode: DisaggregationMode,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         let rl_admin_base_url = options.rl_admin_base_url()?;
         let VllmEngineOptions {
@@ -212,8 +236,6 @@ impl VllmEngine {
             _ => {}
         }
         let rl_world_size = rl_world_size.map(|world_size| world_size.get());
-        // vLLM does not report its role, so the caller's is used.
-        let mode = worker.disaggregation_mode;
         if mode.is_encode() && !model.supports_multimodal {
             return Err(client::invalid_argument(format!(
                 "encode mode requires a multimodal engine; `{}` does not advertise multimodal support",
@@ -232,6 +254,7 @@ impl VllmEngine {
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
         let config = WorkerConfig {
             component: mode.registration_component(&worker.component).to_string(),
+            disaggregation_mode: mode,
             model_name: model.source.clone(),
             served_model_name: Some(model.served_name.clone()),
             model_input: ModelInput::Tokens,

@@ -15,3 +15,4 @@ description = "Engine plugins shipped with Dynamo"
 dynamo-backend-common = { workspace = true }
 dynamo-robot-policy = { workspace = true }
 dynamo-sglang = { workspace = true }
+dynamo-vllm = { workspace = true }
