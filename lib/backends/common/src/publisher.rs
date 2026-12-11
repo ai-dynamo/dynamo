@@ -55,10 +55,7 @@ impl PublisherHandles {
     }
 }
 
-// Sync — `KvEventPublisher::new_with_local_indexer` doesn't await. The
-// snapshot router-publisher construction below is async because
-// `create_endpoint` does.
-fn setup_kv_publishers(
+async fn setup_kv_publishers(
     endpoint: &Endpoint,
     kv_state_endpoint: &EndpointId,
     sources: Vec<KvEventSource>,
@@ -110,7 +107,19 @@ fn setup_kv_publishers(
             // have already started threads. The unwind path runs
             // `engine.cleanup` (see `Worker::cleanup_once`), which is the
             // sole hook for joining them.
-            on_ready(publisher.clone()).map_err(|e| {
+            let ready_publisher = publisher.clone();
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || {
+                let _entered = span.enter();
+                on_ready(ready_publisher)
+            })
+            .await
+            .map_err(|e| {
+                publisher_err(format!(
+                    "kv publisher on_ready offload (dp_rank={dp_rank}): {e}"
+                ))
+            })?
+            .map_err(|e| {
                 publisher_err(format!("kv publisher on_ready (dp_rank={dp_rank}): {e}"))
             })?;
         }
@@ -175,7 +184,8 @@ pub(crate) async fn setup_publishers(
             kv_sources,
             block_size,
             enable_local_indexer,
-        )?
+        )
+        .await?
     } else {
         if !kv_sources.is_empty() {
             tracing::warn!(
@@ -193,8 +203,15 @@ pub(crate) async fn setup_publishers(
         let gauges = Arc::new(ComponentGauges::new(engine_metrics, &dp_ranks)?);
         let publisher = Arc::new(SnapshotPublisher::new(gauges, router_publishers));
         if let Some(on_ready) = on_publisher_ready {
-            on_ready(publisher.clone())
-                .map_err(|e| publisher_err(format!("snapshot publisher on_ready: {e}")))?;
+            let ready_publisher = publisher.clone();
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || {
+                let _entered = span.enter();
+                on_ready(ready_publisher)
+            })
+            .await
+            .map_err(|e| publisher_err(format!("snapshot publisher on_ready offload: {e}")))?
+            .map_err(|e| publisher_err(format!("snapshot publisher on_ready: {e}")))?;
         }
         Some(publisher)
     };
