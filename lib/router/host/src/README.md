@@ -177,6 +177,10 @@ Successful consumption adds no cleanup wait.
 - If background prefill fails while decode is still being dispatched, the hop returns the
   failure at once and drops decode's request, which aborts its classifier lifecycle with no
   cause; the retry starts a new one.
+- The two cases above describe a classifier lifecycle that decode's routing host holds. A
+  lifecycle that `PrefillRouter` owns sees a background prefill failure as a failed dispatch,
+  or as a failed item of the response it observes: it is parked for a retry that migration can
+  make, and aborted with the cause otherwise.
 - A prefill that finishes the whole request (for example EOS on the one-token step) is returned
   directly; decode does not run.
 - Its KV router tracks neither active nor output blocks, whatever the prefill card, the decode
