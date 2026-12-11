@@ -10,9 +10,7 @@ use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
 
 use super::extra_keys::{extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace};
-use super::filter::{
-    BlockStoredTrailingField, KvCacheEventMetadata, KvCacheEventTrailingField, KvCacheSpecKind,
-};
+use super::filter::{KvCacheEventMetadata, KvCacheEventTrailingField, KvCacheSpecKind};
 use super::trtllm::{self, MapTokenIds};
 use super::types::{
     BlockHashValue, ExtraKeyItem, KvTokenIds, Locality, MmRoutingSpanWire, RawKvEvent,
@@ -73,6 +71,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
         let mut locality: Option<Option<Locality>> = None;
         let mut ownership: Option<Option<String>> = None;
         let mut session_id: Option<Option<String>> = None;
+        let mut lookahead_token_ids: Option<Option<Vec<Vec<u64>>>> = None;
         let mut metadata = KvCacheEventMetadata::default();
 
         while let Some(key) = map.next_key::<String>()? {
@@ -137,6 +136,9 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 "session_id" => {
                     session_id = Some(map.next_value()?);
                 }
+                "lookahead_token_ids" => {
+                    lookahead_token_ids = Some(map.next_value()?);
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -150,7 +152,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 let token_ids = token_ids.ok_or_else(|| de::Error::missing_field("token_ids"))?;
                 let block_size =
                     block_size.ok_or_else(|| de::Error::missing_field("block_size"))?;
-                let (mut raw_token_ids, is_eagle) = match (token_ids, trtllm_routing) {
+                let (raw_token_ids, lookahead_tokens) = match (token_ids, trtllm_routing) {
                     (MapTokenIds::Plain(ids), None) => normalize_token_ids(ids),
                     (ids, Some(metadata)) => {
                         let Some(tokens) = trtllm::token_ids(
@@ -162,10 +164,25 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                         ) else {
                             return Ok(RawKvEvent::Ignored);
                         };
-                        (tokens, false)
+                        (tokens, 0)
                     }
                     _ => return Ok(RawKvEvent::Ignored),
                 };
+                // A sliding-window or Mamba group lists lookahead tokens only for
+                // the blocks it keeps, while `token_ids` covers every block. The
+                // router hashes no tokens of those groups, so their lookahead is
+                // not read.
+                let lookahead_token_ids = lookahead_token_ids.unwrap_or(None).filter(|_| {
+                    metadata
+                        .kv_cache_spec_kind
+                        .is_none_or(KvCacheSpecKind::is_main_attention)
+                });
+                let (mut raw_token_ids, lookahead_tokens) = apply_lookahead_token_ids(
+                    raw_token_ids,
+                    lookahead_tokens,
+                    block_size,
+                    lookahead_token_ids,
+                );
                 let medium = normalize_medium(medium.unwrap_or(None));
                 let lora_name = lora_name.unwrap_or(None);
                 let extra_keys = extra_keys.unwrap_or(None);
@@ -191,7 +208,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     cache_namespace,
                     request_cache_salt,
                     block_mm_infos,
-                    is_eagle: Some(is_eagle),
+                    lookahead_tokens: Some(lookahead_tokens),
                     group_idx: metadata.group_idx,
                     kv_cache_spec_kind: metadata.kv_cache_spec_kind,
                     kv_cache_spec_sliding_window: metadata.kv_cache_spec_sliding_window,
@@ -266,7 +283,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 let mut trailing = std::array::from_fn(|_| None);
                 let mut trailing_len = 0;
                 while trailing_len < trailing.len() {
-                    let Some(field) = seq.next_element::<Option<BlockStoredTrailingField>>()?
+                    let Some(field) = seq.next_element::<Option<KvCacheEventTrailingField>>()?
                     else {
                         break;
                     };
@@ -275,16 +292,14 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 }
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
 
-                let parsed = parse_block_stored_trailing::<A::Error>(trailing, trailing_len)?;
+                let parsed = parse_common_trailing::<A::Error>(trailing, trailing_len)?;
 
                 let cache_namespace = cache_namespace.or_else(|| {
                     extra_keys_to_cache_namespace(extra_keys.as_deref(), lora_name.as_deref())
                 });
-                let (mut raw_token_ids, is_eagle) = normalize_token_ids(token_ids);
+                let (mut raw_token_ids, lookahead_tokens) = normalize_token_ids(token_ids);
                 mark_first_raw_key_block(&mut raw_token_ids, block_size, extra_keys.as_deref());
-                let block_mm_infos = parsed
-                    .block_mm_infos
-                    .or_else(|| extra_keys_to_block_mm_infos(extra_keys));
+                let block_mm_infos = extra_keys_to_block_mm_infos(extra_keys);
 
                 Ok(RawKvEvent::BlockStored {
                     block_hashes,
@@ -296,14 +311,14 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     cache_namespace,
                     request_cache_salt: None,
                     block_mm_infos,
-                    is_eagle: Some(is_eagle),
+                    lookahead_tokens: Some(lookahead_tokens),
                     group_idx: parsed.metadata.group_idx,
                     kv_cache_spec_kind: parsed.metadata.kv_cache_spec_kind,
                     kv_cache_spec_sliding_window: parsed.metadata.kv_cache_spec_sliding_window,
                     locality: parsed.locality,
                     ownership: parsed.ownership,
-                    // vLLM emits session_id in its named-map format. Legacy
-                    // positional layouts have no unambiguous session slot.
+                    // vLLM emits session_id in its named-map format. The
+                    // positional layout has no session slot.
                     session_id: None,
                 })
             }
@@ -358,68 +373,6 @@ struct ParsedCommonTrailing {
     ownership: Option<String>,
 }
 
-struct ParsedBlockStoredTrailing {
-    metadata: KvCacheEventMetadata,
-    block_mm_infos: Option<Vec<Option<BlockExtraInfo>>>,
-    locality: Option<Locality>,
-    ownership: Option<String>,
-}
-
-fn parse_block_stored_trailing<E>(
-    trailing: [Option<BlockStoredTrailingField>; 5],
-    trailing_len: usize,
-) -> Result<ParsedBlockStoredTrailing, E>
-where
-    E: de::Error,
-{
-    let trailing_fields = &trailing[..trailing_len];
-    let has_legacy_mm_infos = trailing_fields
-        .iter()
-        .flatten()
-        .any(|field| matches!(field, BlockStoredTrailingField::BlockMmInfos(_)));
-
-    if trailing_len >= 4
-        && !has_legacy_mm_infos
-        && fixed_trailing_layout_matches(|index| {
-            trailing_fields.get(index).and_then(|field| match field {
-                Some(BlockStoredTrailingField::Common(field)) => Some(field),
-                Some(BlockStoredTrailingField::BlockMmInfos(_)) | None => None,
-            })
-        })
-    {
-        let common = trailing.map(|field| match field {
-            Some(BlockStoredTrailingField::Common(field)) => Some(field),
-            Some(BlockStoredTrailingField::BlockMmInfos(_)) => unreachable!(),
-            None => None,
-        });
-        let parsed = parse_fixed_trailing::<E>(common)?;
-        return Ok(ParsedBlockStoredTrailing {
-            metadata: parsed.metadata,
-            block_mm_infos: None,
-            locality: parsed.locality,
-            ownership: parsed.ownership,
-        });
-    }
-
-    // Compatibility with v1.2 vLLM tuples during v1.4 rolling upgrades. These
-    // forms appended metadata opportunistically and could include block_mm_infos.
-    // TODO(v1.5): Remove when v1.2 falls outside the N-2 compatibility window.
-    let mut metadata = KvCacheEventMetadata::default();
-    let mut block_mm_infos = None;
-    for field in trailing.into_iter().take(trailing_len).flatten() {
-        match field {
-            BlockStoredTrailingField::Common(field) => metadata.record_legacy_trailing(field),
-            BlockStoredTrailingField::BlockMmInfos(infos) => block_mm_infos = Some(infos),
-        }
-    }
-    Ok(ParsedBlockStoredTrailing {
-        metadata,
-        block_mm_infos,
-        locality: None,
-        ownership: None,
-    })
-}
-
 fn parse_common_trailing<E>(
     trailing: [Option<KvCacheEventTrailingField>; 5],
     trailing_len: usize,
@@ -427,26 +380,16 @@ fn parse_common_trailing<E>(
 where
     E: de::Error,
 {
-    if trailing_len >= 4
-        && fixed_trailing_layout_matches(|index| {
-            trailing[..trailing_len].get(index).and_then(Option::as_ref)
-        })
-    {
-        return parse_fixed_trailing::<E>(trailing);
+    // A tail may stop after any slot, so only the slots that were sent are checked.
+    if !fixed_trailing_layout_matches(|index| {
+        trailing[..trailing_len].get(index).and_then(Option::as_ref)
+    }) {
+        return Err(E::custom(
+            "positional KV event metadata tail does not match the supported layout \
+             [group_idx, kv_cache_spec_kind, kv_cache_spec_sliding_window, locality, ownership]",
+        ));
     }
-
-    // Compatibility with v1.2 vLLM tuples during v1.4 rolling upgrades. These
-    // forms omitted unused slots and therefore had no fixed trailing layout.
-    // TODO(v1.5): Remove when v1.2 falls outside the N-2 compatibility window.
-    let mut metadata = KvCacheEventMetadata::default();
-    for field in trailing.into_iter().take(trailing_len).flatten() {
-        metadata.record_legacy_trailing(field);
-    }
-    Ok(ParsedCommonTrailing {
-        metadata,
-        locality: None,
-        ownership: None,
-    })
+    parse_fixed_trailing::<E>(trailing)
 }
 
 fn fixed_trailing_layout_matches<'a>(
@@ -569,9 +512,69 @@ fn mark_first_raw_key_block(
     }
 }
 
-fn normalize_token_ids(token_ids: KvTokenIds) -> (Vec<u32>, bool) {
+/// Fold vLLM lookahead block hashes into the router's lookahead representation.
+///
+/// vLLM hashes each block over its tokens plus the next `L` tokens and reports
+/// those tokens per block in `lookahead_token_ids`. The router hashes the same
+/// windows (`block_size + L` tokens, stride `block_size`) from one flat token
+/// stream, so the last block's lookahead is appended to the event's tokens.
+/// Layouts that do not describe one consistent stream fall back to plain
+/// hashing.
+fn apply_lookahead_token_ids(
+    mut token_ids: Vec<u32>,
+    lookahead_tokens: u32,
+    block_size: usize,
+    lookahead: Option<Vec<Vec<u64>>>,
+) -> (Vec<u32>, u32) {
+    let Some(lookahead) = lookahead else {
+        return (token_ids, lookahead_tokens);
+    };
+    if lookahead_tokens > 0 || lookahead.is_empty() {
+        return (token_ids, lookahead_tokens);
+    }
+
+    let width = lookahead[0].len();
+    let uniform = width > 0 && lookahead.iter().all(|tokens| tokens.len() == width);
+    let block_tokens = token_ids.len();
+    let valid = uniform
+        && block_size > 0
+        && lookahead.len().checked_mul(block_size) == Some(block_tokens)
+        && u32::try_from(width).is_ok();
+    if valid {
+        let tail = lookahead[lookahead.len() - 1]
+            .iter()
+            .map(|&t| narrow_token_id(t));
+        token_ids.extend(tail);
+        // Every block's lookahead must be exactly the tokens that follow it.
+        let consistent = lookahead.iter().enumerate().all(|(block_idx, tokens)| {
+            let start = (block_idx + 1) * block_size;
+            let next = start
+                .checked_add(width)
+                .and_then(|end| token_ids.get(start..end));
+            next.is_some_and(|next| {
+                next.iter()
+                    .zip(tokens)
+                    .all(|(&a, &b)| a == narrow_token_id(b))
+            })
+        });
+        if consistent {
+            return (token_ids, width as u32);
+        }
+        token_ids.truncate(block_tokens);
+    }
+
+    // Debug, not warn: on a worker that registers a lookahead, the normalizer
+    // filters this store as `lookahead_mismatch` and warns once for the worker.
+    tracing::debug!(
+        blocks = lookahead.len(),
+        "Inconsistent lookahead_token_ids layout; hashing without lookahead"
+    );
+    (token_ids, 0)
+}
+
+fn normalize_token_ids(token_ids: KvTokenIds) -> (Vec<u32>, u32) {
     match token_ids {
-        KvTokenIds::Single(tids) => (tids.into_iter().map(narrow_token_id).collect(), false),
+        KvTokenIds::Single(tids) => (tids.into_iter().map(narrow_token_id).collect(), 0),
         KvTokenIds::Bigram(tids) => {
             let mut new_tids: Vec<u32> = tids
                 .iter()
@@ -580,7 +583,7 @@ fn normalize_token_ids(token_ids: KvTokenIds) -> (Vec<u32>, bool) {
             if let Some(&(_, last_token)) = tids.last() {
                 new_tids.push(narrow_token_id(last_token));
             }
-            (new_tids, true)
+            (new_tids, 1)
         }
     }
 }

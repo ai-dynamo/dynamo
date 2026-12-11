@@ -8,7 +8,7 @@ from feedback_fixtures import SLO, sample
 
 pytest.importorskip("dynamo.planner.core.types")
 from autoscaling_arena.adapters.outcome_feedback import (  # noqa: E402
-    LatencyCalibration,
+    GoodnessCurve,
     OutcomeFeedback,
 )
 
@@ -107,41 +107,51 @@ def test_feedback_rejects_time_travel_stale_state_and_counter_reset():
         feedback.observe(sample(10))
 
 
-def test_calibration_measures_joint_success_not_success_of_mean_latencies():
-    calibration = LatencyCalibration(100, 20)
-    # Means (90 ms, 15 ms) pass both bounds, but each request violates one.
-    observation = sample(5, pairs=[(150, 5), (30, 25)] * 16)
-    calibration.observe(observation, ((1, 1), 90, 15, 0), (1, 1))
-    assert calibration.fraction(90, 15, 0.99) == 0
-    assert calibration.fraction(45, 7.5, 0.99) == 1
-    calibration.observe(observation, ((1, 1), 90, 15, 0), (1, 1))
-    assert len(calibration.residuals) == 32
+def test_goodness_curve_starts_from_an_expectation_around_the_objective():
+    curve = GoodnessCurve(width=0.3)
+    assert curve.fraction(0.2) > 0.9
+    assert curve.fraction(1.0) == pytest.approx(0.5, abs=0.06)
+    assert curve.fraction(3.0) < 0.01
+    # A narrower expectation falls faster around the objective.
+    narrow = GoodnessCurve(width=0.15)
+    assert narrow.fraction(0.8) > curve.fraction(0.8)
+    assert narrow.fraction(1.3) < curve.fraction(1.3)
 
 
-@pytest.mark.parametrize("short_policy,expected", [("skip", 1), ("fail", 0)])
-def test_calibration_respects_short_outputs(short_policy, expected):
-    calibration = LatencyCalibration(100, 20, short_output_itl=short_policy)
-    calibration.observe(sample(5, pairs=[(50, None)] * 32), ((1, 1), 50, 10, 0), (1, 1))
-    assert calibration.fraction(50, 10, 0.99) == expected
+def test_goodness_curve_learns_the_measured_share_at_a_margin():
+    """The mean holds the objective, but a third of the requests do not."""
+    curve = GoodnessCurve()
+    for at in range(0, 300, 5):
+        curve.observe(0.6, good=20, terminal=30, at_s=at)
+    assert curve.fraction(0.6) == pytest.approx(2 / 3, abs=0.03)
+    # A margin never visited starts from the nearest measured share,
+    assert curve.fraction(0.7) == pytest.approx(2 / 3, abs=0.08)
+    # and far from any measurement the expectation still holds.
+    assert curve.fraction(5.0) < 0.05
 
 
-@pytest.mark.parametrize(
-    "fault", ["fleet", "drain", "start", "prediction_after_interval", "actual_fleet"]
-)
-def test_calibration_ignores_intervals_that_do_not_match_the_prediction(fault):
-    calibration = LatencyCalibration(100, 20)
-    observation = sample(5, pairs=[(50, 10)])
-    prediction = (
-        (2, 1) if fault == "fleet" else (1, 1),
-        50,
-        10,
-        1 if fault == "prediction_after_interval" else 0,
-    )
-    if fault == "drain":
-        observation["draining_decode_ids"] = [1]
-    if fault == "start":
-        observation["starting_decode_ids"] = [1]
-    if fault == "actual_fleet":
-        observation["active_decode_ids"] = [0, 1]
-    calibration.observe(observation, prediction, (1, 1))
-    assert not calibration.residuals
+def test_goodness_curve_never_rises_with_the_margin():
+    curve = GoodnessCurve()
+    # A worse share at the smaller margin: noise, not how latencies behave.
+    curve.observe(0.5, good=10, terminal=100, at_s=0)
+    curve.observe(0.9, good=90, terminal=100, at_s=5)
+    shares = [curve.fraction(0.1 * 1.12**k) for k in range(41)]
+    assert all(a >= b - 1e-12 for a, b in zip(shares, shares[1:]))
+
+
+def test_goodness_curve_forgets_with_its_half_life():
+    curve = GoodnessCurve(half_life_s=900)
+    curve.observe(0.6, good=0, terminal=100, at_s=0)
+    assert curve.observed == 100
+    curve.observe(0.6, good=100, terminal=100, at_s=900)
+    assert curve.observed == pytest.approx(150)
+    # The recent batch counts twice the old one.
+    assert curve.fraction(0.6) > 0.55
+
+
+def test_goodness_curve_ignores_empty_and_invalid_batches():
+    curve = GoodnessCurve()
+    curve.observe(0.6, good=0, terminal=0, at_s=0)
+    curve.observe(float("nan"), good=1, terminal=1, at_s=0)
+    curve.observe(0.0, good=1, terminal=1, at_s=0)
+    assert curve.observed == 0

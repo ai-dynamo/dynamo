@@ -1549,8 +1549,8 @@ mod tests {
 
         // An inhibited replica still present in discovery becomes selectable on the next
         // tick without a fresh registration or a membership update. A direct-mode policy
-        // pool relies on this: it is one instance, registered once, and the router
-        // inhibits it after a session fails to open.
+        // replica relies on this: it is registered once, and the router inhibits it after
+        // it refuses to open a session.
         let worker_id = drt.connection_id();
         let mut available = client.instance_avail_watcher();
         endpoint.register_endpoint_instance().await.unwrap();

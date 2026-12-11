@@ -115,6 +115,7 @@ dynamo-vllm = { path = "lib/backends/vllm", version = "1.9.0" }
 dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.9.0" }
 dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
+dynamo-robot-policy = { path = "lib/backends/robot-policy", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
 dynamo-tokenizers = { version = "=4.3.2" }
 dynamo-renderer = { version = "=11.0.1" }
@@ -159,7 +160,7 @@ dynamo-parsers = { version = "=12.0.2" }
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.10.17" }
+dynamo-parsers-v2 = { version = "=0.10.20" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
 dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }

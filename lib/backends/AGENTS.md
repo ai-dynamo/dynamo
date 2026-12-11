@@ -15,7 +15,7 @@ Each engine crate here holds what Dynamo knows about one engine: the engine that
 | `vllm/` | `dynamo-vllm` | `VllmEngine` for vLLM's native gRPC server, its engine plugin (`plugin`), which the vLLM sidecar builds it through, and vLLM's `/generate` format |
 | `trtllm/` | `dynamo-trtllm` | `TrtllmEngine` for TensorRT-LLM's OpenEngine gRPC server, `TrtllmNode` for a multi-node engine's leader and followers, and its engine plugin (`plugin`), which the TensorRT-LLM sidecar builds a node through |
 | `lpx/` | `dynamo-lpx` | `LpxEngine` for the LPX engines' OpenEngine gRPC servers, and its engine plugin (`plugin`), which the LPX sidecar builds it through |
-| `robot-policy/` | `dynamo-robot-policy` | Experimental. `Policy`, an `ActionEngine` over a pool of gRPC policy schedulers (`robotics.scheduler.v1.PolicyScheduler`), the factory a direct-mode frontend builds it with (`direct_pool`), and its OpenPI frame translation |
+| `robot-policy/` | `dynamo-robot-policy` | Experimental. `PolicyReplica`, an `ActionEngine` for one gRPC policy scheduler (`robotics.scheduler.v1.PolicyScheduler`), its engine plugin (`plugin`), which a direct-mode frontend builds it through, and its OpenPI frame translation |
 | `triton/` | `dynamo-triton` | Engines for NVIDIA Triton Inference Server's KServe v2 gRPC and HTTP APIs: `TritonModelEngine` for tensor models, the classify and embeddings engines, and its engine plugin (`plugin`), which the Triton sidecar builds one engine per model through |
 
 In an engine crate, the engine is the code that translates between Dynamo and the engine's native API: discovery, transport, and request and response conversion. The sidecar crate in `lib/sidecar/<engine>` holds the command line and the launcher, and hosts the engine in a Dynamo worker.
