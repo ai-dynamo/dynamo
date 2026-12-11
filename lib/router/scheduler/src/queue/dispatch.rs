@@ -338,7 +338,7 @@ impl<
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
                 eligibility_refresh: queued.eligibility_refresh,
-                gate_backend_priority,
+                backend_priority: gate_backend_priority.or(queued.ingress_priority),
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.

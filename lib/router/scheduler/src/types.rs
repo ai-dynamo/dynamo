@@ -216,9 +216,6 @@ pub struct SchedulingResponse {
     /// Fields the routing task logs the selection with; see
     /// [`crate::protocols::WorkerSelectionResult::log_fields`].
     pub log_fields: Option<SelectionLogFields>,
-    /// Optional dispatch-time backend priority set by [`dynamo_admission::DispatchDecision::Go`],
-    /// overriding any ingress classifier priority when `Some`.
-    pub backend_priority: Option<i32>,
 }
 
 /// A scheduling response paired with its admission attempt. Hosts that track request
@@ -227,7 +224,7 @@ pub struct SchedulingResponse {
 pub struct AdmittedSchedulingResponse {
     pub response: SchedulingResponse,
     pub attempt: AdmissionAttempt,
-    /// Set by the request classifier for the engine's own admission order.
+    /// Priority for the engine, including any override from the dispatch gate.
     pub backend_priority: Option<i32>,
 }
 
@@ -414,7 +411,8 @@ pub struct SchedulingRequest {
 
     /// Sender half of the admission ownership handoff. For tracked requests,
     /// the actor must book before sending and undo the booking if delivery fails.
-    pub resp_tx: Option<tokio::sync::oneshot::Sender<Result<SchedulingResponse, KvSchedulerError>>>,
+    pub resp_tx:
+        Option<tokio::sync::oneshot::Sender<Result<AdmittedSchedulingResponse, KvSchedulerError>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -578,7 +576,10 @@ impl SchedulingRequest {
         self.resp_tx.as_ref().is_none_or(|tx| tx.is_closed())
     }
 
-    pub fn respond(&mut self, result: Result<SchedulingResponse, KvSchedulerError>) -> bool {
+    pub fn respond(
+        &mut self,
+        result: Result<AdmittedSchedulingResponse, KvSchedulerError>,
+    ) -> bool {
         let Some(tx) = self.resp_tx.take() else {
             tracing::error!("respond called multiple times on same request");
             return false;
