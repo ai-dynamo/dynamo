@@ -3253,6 +3253,7 @@ class TestRoutedEnginePath:
         if with_routing:
             # Emit the local stop immediately while the sibling keeps generating.
             request.pop("prompt_logprobs")
+            request["stream"] = True
             request["nvext"] = {"extra_fields": ["worker_id"]}
             request["stream_options"] = {
                 "include_usage": True,
