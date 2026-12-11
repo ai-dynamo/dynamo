@@ -843,7 +843,7 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     )
 
     publishers = vllm_main.setup_kv_event_publisher(
-        config, SimpleNamespace(), SimpleNamespace()
+        config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
     )
 
     assert publishers is not None and len(publishers) == 1
@@ -857,8 +857,6 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
         # vLLM 0.35 under MTP with three speculative tokens.
         (SimpleNamespace(num_hash_lookahead_tokens=3), 3),
         (SimpleNamespace(num_hash_lookahead_tokens=0), 0),
-        # Older vLLM has no such attribute and hashes plain blocks.
-        (SimpleNamespace(), 0),
     ],
 )
 def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, expected):
@@ -912,6 +910,7 @@ def _hybrid_vllm_config() -> SimpleNamespace:
         ),
         speculative_config=None,
         kv_transfer_config=None,
+        num_hash_lookahead_tokens=0,
         additional_config={
             "dynamo_kv_event_block_size": unit,
             "dynamo_kv_cache_groups": [
@@ -3309,7 +3308,6 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         "publish_kv_hint_capabilities",
         "publish_vllm_token_budget",
         "publish_vllm_max_logprobs",
-        "publish_vllm_lookahead_block_hashing",
         "apply_topology_config",
         "_register_model_source_path",
         "build_router_config",
@@ -3356,6 +3354,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         ),
     )
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,

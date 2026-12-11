@@ -84,10 +84,8 @@ from .capacity import (
     get_metrics_model_name,
     get_spec_decode_runtime_data,
     per_rank_kv_blocks,
-    publish_vllm_lookahead_block_hashing,
     publish_vllm_max_logprobs,
     publish_vllm_token_budget,
-    vllm_hash_lookahead_tokens,
 )
 from .constants import MX_LOAD_FORMATS
 from .decision_execution import (
@@ -715,7 +713,7 @@ def setup_kv_event_publisher(
             ),
             # Events whose lookahead differs from the registered one are
             # dropped, because the router cannot match them.
-            hash_lookahead_tokens=vllm_hash_lookahead_tokens(vllm_config),
+            hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
         kv_publishers.append(kv_publisher)
 
@@ -1185,7 +1183,7 @@ async def register_vllm_model(
         )
         logging.info("Published vLLM spec decode runtime metadata: %s", spec_decode)
 
-    publish_vllm_lookahead_block_hashing(runtime_config, vllm_config)
+    runtime_config.hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
     # Set topology and KV transfer policy for topology-aware routing
     apply_topology_config(runtime_config, _worker_topology_config())

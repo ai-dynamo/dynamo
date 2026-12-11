@@ -39,11 +39,7 @@ pub struct PromptRequest {
     pub lora_name: Option<String>,
     #[serde(default, rename = "cache_salt")]
     pub cache_namespace: Option<String>,
-    #[serde(
-        default,
-        alias = "is_eagle",
-        deserialize_with = "super::types::strict_lookahead_tokens"
-    )]
+    #[serde(alias = "is_eagle")]
     pub lookahead_tokens: Option<u32>,
 }
 

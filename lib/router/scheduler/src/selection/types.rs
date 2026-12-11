@@ -359,11 +359,7 @@ pub struct WorkerRequest {
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     pub cache_owner_capacity_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
-    #[serde(
-        default,
-        alias = "is_eagle",
-        deserialize_with = "strict_lookahead_tokens"
-    )]
+    #[serde(alias = "is_eagle")]
     pub lookahead_tokens: Option<u32>,
     #[serde(default)]
     pub taints: HashSet<String>,
@@ -408,11 +404,7 @@ pub struct WorkerPatchRequest {
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
-    #[serde(
-        default,
-        alias = "is_eagle",
-        deserialize_with = "strict_lookahead_tokens"
-    )]
+    #[serde(alias = "is_eagle")]
     pub lookahead_tokens: Option<u32>,
     pub taints: Option<HashSet<String>>,
     pub topology_domains: Option<HashMap<String, String>>,
@@ -534,7 +526,7 @@ macro_rules! inline_prompt_wire {
             lora_name: Option<String>,
             #[serde(default, rename = "cache_salt")]
             cache_namespace: Option<String>,
-            #[serde(default, alias = "is_eagle", deserialize_with = "strict_lookahead_tokens")]
+            #[serde(alias = "is_eagle")]
             lookahead_tokens: Option<u32>,
         }
 
@@ -585,50 +577,6 @@ fn strict_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool
     }
 
     deserializer.deserialize_any(StrictBool)
-}
-
-/// A boolean, a non-negative integer, or null; nothing else. A typed integer field
-/// would let pythonize coerce truthy objects, so `"is_eagle": "false"` would
-/// enable lookahead hashing. `true` is one lookahead token (the Eagle window) and
-/// `false` is none, which keeps the legacy `is_eagle` boolean working.
-pub(crate) fn strict_lookahead_tokens<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<u32>, D::Error> {
-    struct StrictLookahead;
-
-    impl Visitor<'_> for StrictLookahead {
-        type Value = Option<u32>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a boolean, a non-negative integer, or null")
-        }
-
-        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-            Ok(Some(u32::from(value)))
-        }
-
-        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            u32::try_from(value)
-                .map(Some)
-                .map_err(|_| E::custom("lookahead_tokens is out of range"))
-        }
-
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            u32::try_from(value)
-                .map(Some)
-                .map_err(|_| E::custom("lookahead_tokens must be a non-negative integer"))
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-    }
-
-    deserializer.deserialize_any(StrictLookahead)
 }
 
 #[derive(Debug, Deserialize)]

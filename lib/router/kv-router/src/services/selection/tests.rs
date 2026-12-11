@@ -541,7 +541,7 @@ fn prompt_carrying_requests_read_top_level_prompt_fields() {
         "worker_id": 7,
         "token_ids": [1, 2, 3],
         "cache_salt": "tenant-a",
-        "is_eagle": true,
+        "is_eagle": 1,
     });
     let assert_prompt = |prompt: &PromptRequest| {
         assert_eq!(prompt.token_ids.as_deref(), Some(&[1, 2, 3][..]));

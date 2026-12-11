@@ -279,19 +279,25 @@ fn test_deserialize_bigram_block_stored() {
     }
 }
 
-fn decode_lookahead_event(
-    token_ids: Vec<u32>,
-    lookahead: serde_json::Value,
-) -> (Vec<u32>, Option<u32>) {
-    let event = serde_json::json!({
+/// A vLLM store of blocks [10,11] and [12,13], as vLLM's named map encodes it,
+/// with `fields` added or replaced.
+fn vllm_store(fields: serde_json::Value) -> RawKvEvent {
+    let mut event = serde_json::json!({
         "type": "BlockStored",
         "block_hashes": [11, 12],
         "parent_block_hash": null,
-        "token_ids": token_ids,
+        "token_ids": [10, 11, 12, 13],
         "block_size": 2,
-        "lookahead_token_ids": lookahead,
     });
-    match serde_json::from_value::<RawKvEvent>(event).unwrap() {
+    let serde_json::Value::Object(fields) = fields else {
+        panic!("fields must be a map");
+    };
+    event.as_object_mut().unwrap().extend(fields);
+    serde_json::from_value(event).unwrap()
+}
+
+fn stored_window(fields: serde_json::Value) -> (Vec<u32>, Option<u32>) {
+    match vllm_store(fields) {
         RawKvEvent::BlockStored {
             token_ids,
             lookahead_tokens,
@@ -301,11 +307,14 @@ fn decode_lookahead_event(
     }
 }
 
+fn decode_lookahead(lookahead: serde_json::Value) -> (Vec<u32>, Option<u32>) {
+    stored_window(serde_json::json!({ "lookahead_token_ids": lookahead }))
+}
+
 #[test]
 fn lookahead_one_maps_to_eagle_window() {
     // Blocks [10,11] and [12,13]; vLLM hashes them with lookahead 12 and 14.
-    let (token_ids, lookahead_tokens) =
-        decode_lookahead_event(vec![10, 11, 12, 13], serde_json::json!([[12], [14]]));
+    let (token_ids, lookahead_tokens) = decode_lookahead(serde_json::json!([[12], [14]]));
     assert_eq!(token_ids, vec![10, 11, 12, 13, 14]);
     assert_eq!(lookahead_tokens, Some(1));
 }
@@ -314,18 +323,13 @@ fn lookahead_one_maps_to_eagle_window() {
 fn lookahead_of_any_width_extends_the_window() {
     // Block size 2, two blocks. L = 2: block 0 covers [10,11]+[12,13] and block 1
     // covers [12,13]+[14,15].
-    let (token_ids, lookahead_tokens) = decode_lookahead_event(
-        vec![10, 11, 12, 13],
-        serde_json::json!([[12, 13], [14, 15]]),
-    );
+    let (token_ids, lookahead_tokens) = decode_lookahead(serde_json::json!([[12, 13], [14, 15]]));
     assert_eq!(token_ids, vec![10, 11, 12, 13, 14, 15]);
     assert_eq!(lookahead_tokens, Some(2));
 
     // L = 3 is wider than a block: block 0's lookahead reaches into the tail.
-    let (token_ids, lookahead_tokens) = decode_lookahead_event(
-        vec![10, 11, 12, 13],
-        serde_json::json!([[12, 13, 14], [14, 15, 16]]),
-    );
+    let (token_ids, lookahead_tokens) =
+        decode_lookahead(serde_json::json!([[12, 13, 14], [14, 15, 16]]));
     assert_eq!(token_ids, vec![10, 11, 12, 13, 14, 15, 16]);
     assert_eq!(lookahead_tokens, Some(3));
 }
@@ -339,7 +343,7 @@ fn lookahead_unsupported_layouts_fall_back_to_plain_hashing() {
         serde_json::json!([[12, 99], [14, 15]]), // wider lookahead disagrees with the next block
         serde_json::json!([[], []]),     // empty lookahead
     ] {
-        let (token_ids, lookahead_tokens) = decode_lookahead_event(vec![10, 11, 12, 13], lookahead);
+        let (token_ids, lookahead_tokens) = decode_lookahead(lookahead);
         assert_eq!(token_ids, vec![10, 11, 12, 13]);
         assert_eq!(lookahead_tokens, Some(0));
     }
@@ -347,8 +351,7 @@ fn lookahead_unsupported_layouts_fall_back_to_plain_hashing() {
 
 #[test]
 fn missing_or_null_lookahead_is_unchanged() {
-    let (token_ids, lookahead_tokens) =
-        decode_lookahead_event(vec![10, 11, 12, 13], serde_json::Value::Null);
+    let (token_ids, lookahead_tokens) = decode_lookahead(serde_json::Value::Null);
     assert_eq!(token_ids, vec![10, 11, 12, 13]);
     assert_eq!(lookahead_tokens, Some(0));
 }
@@ -360,23 +363,11 @@ fn missing_or_null_lookahead_is_unchanged() {
 #[test]
 fn only_main_attention_stores_read_their_lookahead() {
     let decode = |kind: &str, block_hashes: serde_json::Value, lookahead: serde_json::Value| {
-        let event = serde_json::json!({
-            "type": "BlockStored",
-            "block_hashes": block_hashes,
-            "parent_block_hash": null,
-            "token_ids": [10, 11, 12, 13],
-            "block_size": 2,
+        stored_window(serde_json::json!({
             "kv_cache_spec_kind": kind,
+            "block_hashes": block_hashes,
             "lookahead_token_ids": lookahead,
-        });
-        match serde_json::from_value::<RawKvEvent>(event).unwrap() {
-            RawKvEvent::BlockStored {
-                token_ids,
-                lookahead_tokens,
-                ..
-            } => (token_ids, lookahead_tokens),
-            other => panic!("expected BlockStored, got {other:?}"),
-        }
+        }))
     };
     let kept_last = || (serde_json::json!([12]), serde_json::json!([[14]]));
     let kept_both = || (serde_json::json!([11, 12]), serde_json::json!([[12], [14]]));
@@ -396,27 +387,14 @@ fn only_main_attention_stores_read_their_lookahead() {
     );
 }
 
-/// A vLLM store of blocks [10,11] and [12,13], as vLLM's named map encodes it.
-fn vllm_store(lookahead: serde_json::Value) -> RawKvEvent {
-    serde_json::from_value(serde_json::json!({
-        "type": "BlockStored",
-        "block_hashes": [11, 12],
-        "parent_block_hash": null,
-        "token_ids": [10, 11, 12, 13],
-        "block_size": 2,
-        "lookahead_token_ids": lookahead,
-    }))
-    .unwrap()
-}
-
 /// The router hashes requests with the lookahead the worker registered, so a
 /// store with another lookahead names no block a request can match. It is
 /// filtered; a store with the registered lookahead passes.
 #[test]
 fn store_with_a_different_lookahead_than_registered_is_filtered() {
     let worker = WorkerWithDpRank::new(7, 0);
-    let wide = || vllm_store(serde_json::json!([[12, 13], [14, 15]])); // L = 2
-    let plain = || vllm_store(serde_json::Value::Null); // L = 0
+    let wide = || vllm_store(serde_json::json!({"lookahead_token_ids": [[12, 13], [14, 15]]})); // L = 2
+    let plain = || vllm_store(serde_json::json!({})); // L = 0
     let mismatch = Some(ZmqEventFilterReason::LookaheadMismatch);
 
     let mut registered_two = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
@@ -473,15 +451,12 @@ fn cpu_offload_store_is_checked_only_when_it_carries_tokens() {
     let worker = WorkerWithDpRank::new(7, 0);
     let mut normalizer = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
     let cpu_store = |token_ids: &[u32], block_size: usize| {
-        serde_json::from_value::<RawKvEvent>(serde_json::json!({
-            "type": "BlockStored",
+        vllm_store(serde_json::json!({
             "block_hashes": [11],
-            "parent_block_hash": null,
             "token_ids": token_ids,
             "block_size": block_size,
             "medium": "CPU",
         }))
-        .unwrap()
     };
 
     assert!(
