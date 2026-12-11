@@ -32,6 +32,8 @@ In SGLang 1.0.0, the Rust server falls back to SGLang's Python multimodal proces
 
 SGLang's Rust server does not support LoRA adapters.
 
+The sidecar registers SGLang's memory controls, `release_memory_occupation` and `resume_memory_occupation`. They need SGLang v1.0.0 or later. One call reaches every DP rank of the deployment. The controls free memory only when the engine runs with SGLang's memory saver (`--enable-memory-saver`).
+
 Configure HiCache and speculative decoding in the native engine. The sidecar reports HiCache capacity for configurations that it recognizes. It also handles EAGLE-family routing metadata and draft-token reserves; the reserves need [sgl-project/sglang#45859](https://github.com/sgl-project/sglang/pull/45859), and without it an EAGLE engine gets no token budget. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
 
 Request migration can retry a stream that closes early without an error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
@@ -75,6 +77,8 @@ Dynamo provides runtime metrics, logs, and request spans. Collect native engine 
 The sidecars do not have a supported workflow for service-level agreement (SLA) autoscaling. The planner can discover workers in Kubernetes. The sidecars do not publish or forward per-iteration Forward Pass Metrics (FPM). The default load-based planner needs these metrics to make scaling decisions. Predictive scaling uses a separate code path. That path does not provide a supported autoscaling workflow for sidecars. See [Planner Limitations](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/overview.md#current-limitations).
 
 GPU Memory Service (GMS), checkpoint/restore, and shadow-engine failover require separate integration. A Dynamo engine container or upstream engine settings can provide components for these integrations. Each backend and deployment mode needs its own setup and tests. These requirements do not mean that every combination works.
+
+A sidecar can stand by in a shadow-engine failover group. With `FAILOVER_LOCK_PATH` set, the sidecar waits for the group's lock after its engine starts, and registers only once it holds the lock. If the engine reports a sleep and wake control pair (vLLM sleep mode, SGLang's memory controls), the sidecar puts the engine to sleep while it waits and wakes it when it takes the lock. Otherwise the engine stays awake and keeps its GPU memory. The sidecar holds the lock, not the engine. If a sidecar stops while its engine keeps running, another engine of the group can wake before that engine has freed its GPU memory. A sidecar that runs inside the engine's process (SGLang's `--sidecar`) does not have this gap. The sidecar does not share model weights between the engines of a group. The engines need their own way to do that. This path has unit tests only.
 
 The Kubernetes operator rejects sidecar mode with GMS, enabled checkpointing, or shadow-engine failover. This restriction applies to all engine images. Changing the engine image alone does not enable these operator-managed features. See the [sidecar deployment contract](../../docs/fern/pages/reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode).
 

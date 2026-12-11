@@ -38,6 +38,7 @@ use crate::engine::{
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::experimental::actions::ActionEngine;
+use crate::failover::{FailoverLock, HeldFailoverLock};
 use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
@@ -232,6 +233,10 @@ pub struct WorkerConfig {
     pub media_fetcher: Option<MediaFetcher>,
     /// Deployment-level default thinking mode written to runtime metadata.
     pub default_thinking_mode: Option<String>,
+    /// The lock of this engine's shadow-engine failover group. When set, the
+    /// worker stands by after its engine starts, and registers only once it
+    /// holds the lock.
+    pub failover_lock: Option<FailoverLock>,
 }
 
 impl WorkerConfig {
@@ -271,6 +276,7 @@ impl Default for WorkerConfig {
             media_decoder: None,
             media_fetcher: None,
             default_thinking_mode: None,
+            failover_lock: None,
         }
     }
 }
@@ -489,6 +495,8 @@ pub struct Worker {
     /// network requests through. Created as the worker serves, for its
     /// component; anything else serving for this worker holds a clone.
     admission_gate: WorkerAdmissionGate,
+    /// Held from the end of standby until the worker is dropped.
+    failover_lock: Option<HeldFailoverLock>,
 }
 
 impl Worker {
@@ -524,6 +532,7 @@ impl Worker {
             publishers: None,
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
+            failover_lock: None,
         }
     }
 
@@ -805,8 +814,80 @@ impl Worker {
             return Ok(());
         }
 
+        if let Some(lock) = self.config.failover_lock.clone() {
+            let Some(held) = self.stand_by(&lock, shutdown).await? else {
+                tracing::info!("Shutdown signal observed in standby; running orchestrator");
+                self.orchestrator_steps(&endpoint).await;
+                return Ok(());
+            };
+            self.failover_lock = Some(held);
+        }
+
         self.serve_with_orchestrator(&engine_config, endpoint, shutdown.clone())
             .await
+    }
+
+    /// Shadow-engine failover: put the engine to sleep, wait for the group's
+    /// lock, wake the engine. Nothing is registered until this returns, so
+    /// no request reaches a standby. `None` when shutdown came first.
+    async fn stand_by(
+        &self,
+        lock: &FailoverLock,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<HeldFailoverLock>, DynamoError> {
+        let controls = self.engine.supported_controls().await?;
+        let advertised = |control: &str| controls.iter().any(|c| c == control);
+        let sleep_wake = STANDBY_CONTROLS
+            .iter()
+            .find(|(sleep, wake)| advertised(sleep) && advertised(wake));
+        if let Some((sleep, _)) = sleep_wake {
+            self.standby_control(sleep).await?;
+        }
+        tracing::info!(
+            path = %lock.path.display(),
+            engine_id = %lock.engine_id,
+            asleep = sleep_wake.is_some(),
+            "Standing by for the failover lock"
+        );
+        let held = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(None),
+            held = lock.acquire() => held.map_err(|e| {
+                err(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("failover lock {}: {e}", lock.path.display()),
+                )
+            })?,
+        };
+        if let Some((_, wake)) = sleep_wake {
+            let response = self.standby_control(wake).await?;
+            if !control_response_allows_registration(&response) {
+                return Err(err(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("standby engine control {wake} left the engine asleep: {response}"),
+                ));
+            }
+        }
+        tracing::info!(
+            engine_id = %lock.engine_id,
+            takeover = held.contended,
+            "Failover lock acquired"
+        );
+        Ok(Some(held))
+    }
+
+    async fn standby_control(&self, control: &str) -> Result<serde_json::Value, DynamoError> {
+        let response = self
+            .engine
+            .engine_control(control.to_string(), serde_json::json!({}))
+            .await?;
+        if control_response_is_error(&response) {
+            return Err(err(
+                ErrorType::Backend(BackendError::Unknown),
+                format!("standby engine control {control} failed: {response}"),
+            ));
+        }
+        Ok(response)
     }
 
     /// Build KV-event publishers and the `SnapshotPublisher` from the
@@ -1697,6 +1778,14 @@ fn grace_period_secs_from(value: Option<&str>) -> f64 {
         _ => DEFAULT_GRACE_PERIOD_SECS,
     }
 }
+
+/// The (sleep, wake) engine controls a failover standby uses, by the names
+/// engines advertise them under. A standby whose engine advertises no pair
+/// stays awake while it waits.
+const STANDBY_CONTROLS: [(&str, &str); 2] = [
+    ("sleep", "wake_up"),
+    ("release_memory_occupation", "resume_memory_occupation"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EngineControlPolicy {
@@ -5150,5 +5239,188 @@ mod handoff_and_lifecycle_tests {
             routes.get(MODEL_TAINT_UPDATE_ROUTE).is_none(),
             "model taint updates must not be registered after a fatal handoff"
         );
+    }
+}
+
+// Shadow-engine failover standby: what the worker asks of its engine while
+// it waits for the group's lock.
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+    use crate::engine::PreprocessedRequest;
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use std::sync::Mutex as StdMutex;
+
+    /// Advertises `controls` and records the controls it is asked to run.
+    struct StandbyMockEngine {
+        controls: Vec<String>,
+        failing: Option<&'static str>,
+        ran: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LLMEngine for StandbyMockEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig::default())
+        }
+
+        async fn generate(
+            &self,
+            _request: PreprocessedRequest,
+            _ctx: crate::engine::GenerateContext,
+        ) -> Result<
+            BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
+            DynamoError,
+        > {
+            unreachable!("a standby serves no request")
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+
+        async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
+            Ok(self.controls.clone())
+        }
+
+        async fn engine_control(
+            &self,
+            control: String,
+            _body: serde_json::Value,
+        ) -> Result<serde_json::Value, DynamoError> {
+            let response = match self.failing {
+                Some(failing) if failing == control => serde_json::json!({"status": "error"}),
+                // A wake that reclaimed only part of the engine's memory.
+                Some("partial wake") if control == "wake_up" => {
+                    serde_json::json!({"status": "ok", "is_sleeping": true})
+                }
+                _ => serde_json::json!({"status": "ok"}),
+            };
+            self.ran.lock().unwrap().push(control);
+            Ok(response)
+        }
+    }
+
+    struct Standby {
+        worker: Worker,
+        lock: FailoverLock,
+        ran: Arc<StdMutex<Vec<String>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Standby {
+        fn ran(&self) -> Vec<String> {
+            self.ran.lock().unwrap().clone()
+        }
+
+        /// The lock as another engine of the group asks for it.
+        fn peer_lock(&self) -> FailoverLock {
+            FailoverLock {
+                engine_id: "engine-0".to_string(),
+                ..self.lock.clone()
+            }
+        }
+    }
+
+    fn standby(controls: &[&str], failing: Option<&'static str>) -> Standby {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = Arc::new(StdMutex::new(Vec::new()));
+        let engine = StandbyMockEngine {
+            controls: controls.iter().map(|c| c.to_string()).collect(),
+            failing,
+            ran: ran.clone(),
+        };
+        Standby {
+            worker: Worker::from_kind(EngineKind::Llm(Arc::new(engine)), WorkerConfig::default()),
+            lock: FailoverLock {
+                path: dir.path().join("failover.lock"),
+                engine_id: "engine-1".to_string(),
+            },
+            ran,
+            _dir: dir,
+        }
+    }
+
+    const SLEEP_WAKE: [&str; 2] = ["release_memory_occupation", "resume_memory_occupation"];
+
+    #[tokio::test]
+    async fn a_standby_sleeps_until_it_holds_the_lock_then_wakes() {
+        let standby = standby(&SLEEP_WAKE, None);
+        let active = standby.peer_lock().acquire().await.unwrap();
+        let shutdown = CancellationToken::new();
+
+        let waiting = standby.worker.stand_by(&standby.lock, &shutdown);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+                .await
+                .is_err(),
+            "the active engine holds the lock"
+        );
+        assert_eq!(standby.ran(), ["release_memory_occupation"]);
+
+        drop(active);
+        let held = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the lock is free")
+            .unwrap()
+            .expect("no shutdown");
+
+        assert!(held.contended);
+        assert_eq!(standby.ran(), SLEEP_WAKE);
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_a_sleep_and_wake_pair_stays_awake() {
+        // `sleep` alone is no pair, and pause controls are not standby controls.
+        let standby = standby(&["sleep", "pause_generation", "resume_generation"], None);
+
+        let held = standby
+            .worker
+            .stand_by(&standby.lock, &CancellationToken::new())
+            .await
+            .unwrap()
+            .expect("no shutdown");
+
+        assert!(!held.contended);
+        assert!(standby.ran().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_standby_without_waking_its_engine() {
+        let standby = standby(&["sleep", "wake_up"], None);
+        let _active = standby.peer_lock().acquire().await.unwrap();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let held = standby
+            .worker
+            .stand_by(&standby.lock, &shutdown)
+            .await
+            .unwrap();
+
+        assert!(held.is_none());
+        assert_eq!(standby.ran(), ["sleep"]);
+    }
+
+    #[tokio::test]
+    async fn a_standby_whose_engine_cannot_sleep_or_wake_fails() {
+        for (failing, failed_control, ran) in [
+            ("sleep", "sleep", vec!["sleep"]),
+            ("wake_up", "wake_up", vec!["sleep", "wake_up"]),
+            ("partial wake", "wake_up", vec!["sleep", "wake_up"]),
+        ] {
+            let standby = standby(&["sleep", "wake_up"], Some(failing));
+
+            let error = standby
+                .worker
+                .stand_by(&standby.lock, &CancellationToken::new())
+                .await
+                .unwrap_err();
+
+            assert!(error.to_string().contains(failed_control), "{error}");
+            assert_eq!(standby.ran(), ran);
+        }
     }
 }

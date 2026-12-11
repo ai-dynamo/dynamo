@@ -25,7 +25,9 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::{self, AbortRpc, Client, GRPC_SERVICE, Pool, Retry, WORKER_GROUP_KEY};
+use crate::client::{
+    self, AbortRpc, Client, GRPC_SERVICE, MemoryControl, Pool, Retry, WORKER_GROUP_KEY,
+};
 use crate::discovery::{self, EngineInfo, sglang_eagle_enabled};
 use crate::listeners::{Listener, NodeListeners};
 use crate::native_http::{self, NativeHttp};
@@ -627,6 +629,49 @@ impl LLMEngine for SglangEngine {
         client::engine_shutdown(format!("SGLang engine lost: {reason}"))
     }
 
+    async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
+        Ok(MemoryControl::ALL
+            .iter()
+            .map(|control| control.name().to_string())
+            .collect())
+    }
+
+    fn validate_engine_control(
+        &self,
+        _control: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), DynamoError> {
+        MemoryControl::tags(body).map(|_| ())
+    }
+
+    /// Runs SGLang's memory controls. A wake of the regions it was asked for
+    /// that SGLang acknowledged leaves the engine ready to serve.
+    async fn engine_control(
+        &self,
+        control: String,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoError> {
+        let Some(memory_control) = MemoryControl::from_name(&control) else {
+            return Ok(serde_json::json!({
+                "status": "error",
+                "message": format!("unsupported engine control: {control}"),
+            }));
+        };
+        let state = self
+            .state
+            .get()
+            .ok_or_else(|| client::engine_shutdown("sglang sidecar is not started"))?;
+        // Reclaiming a large KV pool takes as long as a startup phase can.
+        memory_control
+            .run(
+                &mut state.listeners.listeners[0].pool.control_client(),
+                MemoryControl::tags(&body)?,
+                self.transport.startup_deadline,
+            )
+            .await?;
+        Ok(serde_json::json!({"status": "ok"}))
+    }
+
     async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
         let state = self
             .state
@@ -952,7 +997,9 @@ mod tests {
 
     use dynamo_backend_common::structural_tag::StructuralTagFlag;
     use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
-    use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
+    use dynamo_backend_common::{
+        BackendError, DynamoError, ErrorType, LLMEngine, ModelInput, WorkerConfig,
+    };
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
     use serde_json::json;
 
@@ -1464,6 +1511,39 @@ mod tests {
             );
             assert_eq!(llm.bootstrap_port, mode.is_prefill().then_some(8998));
         }
+    }
+
+    #[tokio::test]
+    async fn memory_controls_are_advertised_and_checked_before_they_run() {
+        let (engine, _) = SglangEngine::from_discovered(options(), discovery(|_| {})).unwrap();
+
+        assert_eq!(
+            engine.supported_controls().await.unwrap(),
+            ["release_memory_occupation", "resume_memory_occupation"]
+        );
+        let body = serde_json::json!({"tags": ["kv_cache"]});
+        engine
+            .validate_engine_control("release_memory_occupation", &body)
+            .unwrap();
+        let malformed = serde_json::json!({"tags": "kv_cache"});
+        assert_eq!(
+            engine
+                .validate_engine_control("release_memory_occupation", &malformed)
+                .unwrap_err()
+                .error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+
+        let unknown = engine
+            .engine_control("sleep".into(), serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(unknown["status"], "error");
+        // Before `start` there is no listener to ask.
+        engine
+            .engine_control("release_memory_occupation".into(), body)
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]

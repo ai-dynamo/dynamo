@@ -542,6 +542,61 @@ pub async fn abort(client: &mut Client, rid: &str, timeout: Duration) -> Result<
     .map(|response| response.into_inner().success)
 }
 
+/// SGLang's memory controls, by the names of its HTTP routes: free or reclaim
+/// the GPU memory of the tagged regions (`weights`, `kv_cache`), every region
+/// when no tag is given. The listener that takes the call delivers it to
+/// every DP rank of the deployment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryControl {
+    Release,
+    Resume,
+}
+
+impl MemoryControl {
+    pub(crate) const ALL: [Self; 2] = [Self::Release, Self::Resume];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Release => "release_memory_occupation",
+            Self::Resume => "resume_memory_occupation",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|control| control.name() == name)
+    }
+
+    /// The `tags` field of a control request's body: absent, or a list of strings.
+    pub(crate) fn tags(body: &serde_json::Value) -> Result<Option<Vec<String>>, DynamoError> {
+        match body.get("tags") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(tags) => serde_json::from_value(tags.clone())
+                .map(Some)
+                .map_err(|_| invalid_argument("'tags' must be a list of strings")),
+        }
+    }
+
+    pub(crate) async fn run(
+        self,
+        client: &mut Client,
+        tags: Option<Vec<String>>,
+        timeout: Duration,
+    ) -> Result<(), DynamoError> {
+        let tags = tags.map(|items| pb::StringList { items });
+        let result = match self {
+            Self::Release => {
+                let request = pb::ReleaseMemoryOccupationRequest { tags };
+                tokio::time::timeout(timeout, client.release_memory_occupation(request)).await
+            }
+            Self::Resume => {
+                let request = pb::ResumeMemoryOccupationRequest { tags };
+                tokio::time::timeout(timeout, client.resume_memory_occupation(request)).await
+            }
+        };
+        deadline_result(self.name(), result).map(|_| ())
+    }
+}
+
 /// The Abort RPC on one connection. It also cancels requests opened through
 /// native HTTP `/generate`.
 #[derive(Clone)]
@@ -683,9 +738,34 @@ mod tests {
     use tonic::transport::Endpoint;
 
     use super::{
-        GRPC_SERVICE, LocalKvEventSource, NodeMetadata, client_from_channel, discover,
-        rpc_with_deadline, status_to_dynamo, worker_group_id_from_addresses,
+        GRPC_SERVICE, LocalKvEventSource, MemoryControl, NodeMetadata, client_from_channel,
+        discover, rpc_with_deadline, status_to_dynamo, worker_group_id_from_addresses,
     };
+
+    #[test]
+    fn memory_controls_go_by_sglang_route_names_and_take_optional_tags() {
+        for control in MemoryControl::ALL {
+            assert_eq!(MemoryControl::from_name(control.name()), Some(control));
+        }
+        assert_eq!(MemoryControl::from_name("sleep"), None);
+
+        let tags = |body| MemoryControl::tags(&body);
+        assert_eq!(tags(serde_json::json!({})).unwrap(), None);
+        assert_eq!(tags(serde_json::json!({"tags": null})).unwrap(), None);
+        assert_eq!(
+            tags(serde_json::json!({"tags": ["weights", "kv_cache"]})).unwrap(),
+            Some(vec!["weights".to_string(), "kv_cache".to_string()])
+        );
+        for malformed in [
+            serde_json::json!({"tags": "kv_cache"}),
+            serde_json::json!({"tags": [1]}),
+        ] {
+            assert_eq!(
+                tags(malformed).unwrap_err().error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+        }
+    }
 
     fn source(dp_rank: u32, endpoint: &str) -> LocalKvEventSource {
         LocalKvEventSource {

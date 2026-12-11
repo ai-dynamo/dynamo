@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use clap::Args;
 use dynamo_model_card::local_model::runtime_config::StructuralTagConfig;
 
+use crate::failover::FailoverLock;
 use crate::structural_tag::{StructuralTagFlag, parse_structural_tag, resolve_structural_tag};
 use crate::{DisaggregationMode, RuntimeConfig, WorkerConfig};
 
@@ -114,6 +115,18 @@ pub struct CommonArgs {
     /// Publish this worker's engine control/update routes on the RL request-plane endpoint.
     #[arg(long, default_value_t = false, env = "DYN_ENABLE_RL")]
     pub enable_rl: bool,
+
+    /// Lock file of a shadow-engine failover group: engines that share GPUs
+    /// contend for it, and only the holder serves. When set, the worker
+    /// stands by after its engine starts. It puts the engine to sleep where
+    /// the engine supports that, and registers once it holds the lock.
+    #[arg(long, env = "FAILOVER_LOCK_PATH")]
+    pub failover_lock_path: Option<PathBuf>,
+
+    /// This engine's index in its failover group. The lock's holder writes
+    /// `engine-<id>` into the lock file.
+    #[arg(long, env = "ENGINE_ID", default_value = "0")]
+    pub engine_id: String,
 }
 
 impl CommonArgs {
@@ -137,6 +150,10 @@ impl CommonArgs {
             disaggregation_mode: self.disaggregation_mode,
             route_to_encoder: self.route_to_encoder,
             enable_rl: self.enable_rl,
+            failover_lock: self.failover_lock_path.map(|path| FailoverLock {
+                path,
+                engine_id: format!("engine-{}", self.engine_id),
+            }),
             ..Default::default()
         }
     }
@@ -280,6 +297,38 @@ mod tests {
                 || {
                     let args = CommonTestArgs::try_parse_from(argv).unwrap();
                     assert_eq!(args.common.namespace, expected);
+                },
+            );
+        }
+    }
+
+    /// The operator gives a failover engine the same two variables whether a
+    /// Python backend or a sidecar reads them.
+    #[test]
+    #[serial_test::serial]
+    fn failover_environment_names_the_lock_and_the_engine() {
+        for (path, engine_id, expected) in [
+            (None, Some("1"), None),
+            (
+                Some("/shared/failover.lock"),
+                Some("1"),
+                Some(("/shared/failover.lock", "engine-1")),
+            ),
+            (
+                Some("/shared/failover.lock"),
+                None,
+                Some(("/shared/failover.lock", "engine-0")),
+            ),
+        ] {
+            temp_env::with_vars(
+                [("FAILOVER_LOCK_PATH", path), ("ENGINE_ID", engine_id)],
+                || {
+                    let args = CommonTestArgs::try_parse_from(["test"]).unwrap();
+                    let lock = args.common.worker_config().failover_lock;
+                    let lock = lock
+                        .as_ref()
+                        .map(|lock| (lock.path.to_str().unwrap(), lock.engine_id.as_str()));
+                    assert_eq!(lock, expected);
                 },
             );
         }
