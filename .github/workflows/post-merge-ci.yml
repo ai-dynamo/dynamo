@@ -65,7 +65,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch'
     uses: $/.github/workflows/dynamo-pipeline.yml
     with:
-      gpu_runner_labels: '["gpu-1","amd64","v2","us-west-2"]'
+      gpu_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       # TODO: widen to include `post_merge` — today it picks up tests
       # (e.g. fault_tolerance/deploy/*) that fail in this container-only
@@ -168,9 +168,9 @@ jobs:
             --build-arg DOCKER_PROXY=${ECR_HOSTNAME}/dockerhub/ \
             -f deploy/power-agent/Dockerfile deploy/power-agent
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Lint and test Helm chart
         run: make -C deploy/helm/charts/power-agent lint test
 
@@ -206,7 +206,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -231,7 +231,7 @@ jobs:
     with:
       framework: vllm
       target: dev
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       push_image: true
@@ -250,7 +250,7 @@ jobs:
       framework: vllm
       target: runtime
       platform: 'linux/amd64,linux/arm64'
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       make_efa: true
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -340,7 +340,7 @@ jobs:
     with:
       framework: trtllm
       target: runtime
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -365,7 +365,7 @@ jobs:
     with:
       framework: trtllm
       target: dev
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       push_image: true
@@ -384,7 +384,7 @@ jobs:
       framework: trtllm
       target: runtime
       platform: 'linux/amd64,linux/arm64'
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       make_efa: true
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -428,6 +428,8 @@ jobs:
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
       build_timeout_minutes: 45
+      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      aisim_data_image: true
       # OSRB CSV diff baseline: post-merge context. main -> previous commit;
       # release/* -> prior release tag (see resolve_diff_base.py).
       diff_event_context: push
@@ -483,10 +485,9 @@ jobs:
       test_suite_name: vllm
       framework: vllm
       test_type: ${{ format('vLLM Sidecar {0}-GPU E2E Test', matrix.gpu_count) }}
-      amd_runner: ${{ matrix.gpu_count == 2 && 'prod-tester-amd-gpu-2-v2' || 'prod-tester-amd-gpu-v2' }}
-      amd_runner_labels: ${{ format('["{0}","amd64","v2","us-east-1"]', matrix.gpu_count == 2 && 'gpu-2' || 'gpu-1') }}
+      amd_runner_labels: ${{ format('["gpu-{0}","amd64","runner-version-v1","gpu-generic","us-west-2"]', matrix.gpu_count) }}
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]'
       run_sanity_check: false
       gpu_test_markers: ${{ format('post_merge and sidecar and vllm and gpu_{0}', matrix.gpu_count) }}
@@ -508,8 +509,7 @@ jobs:
       test_suite_name: sglang
       framework: sglang
       test_type: ${{ format('SGLang Sidecar {0}-GPU E2E Test', matrix.gpu_count) }}
-      amd_runner: ${{ matrix.gpu_count == 2 && 'prod-tester-amd-gpu-2-v2' || 'prod-tester-amd-gpu-v2' }}
-      amd_runner_labels: ${{ format('["{0}","amd64","v2","{1}"]', matrix.gpu_count == 2 && 'gpu-2' || 'gpu-1', matrix.gpu_count == 2 && 'us-east-1' || 'us-west-2') }}
+      amd_runner_labels: ${{ format('["gpu-{0}","amd64","runner-version-v1","gpu-generic","us-west-2"]', matrix.gpu_count) }}
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64"]'
@@ -529,10 +529,9 @@ jobs:
       test_suite_name: trtllm
       framework: trtllm
       test_type: TensorRT-LLM Sidecar 1-GPU E2E Test
-      amd_runner: prod-tester-amd-gpu-v2
-      amd_runner_labels: '["gpu-1","amd64","v2","us-east-1"]'
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: '["amd64"]'
       run_sanity_check: false
       gpu_test_markers: 'post_merge and sidecar and trtllm and gpu_1'
@@ -550,10 +549,9 @@ jobs:
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: Test
-      amd_runner: prod-tester-amd-gpu-v2 # This runner is overridden for ARM platform
-      amd_runner_labels: '["gpu-1","amd64","v2","us-east-1"]'
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and vllm and gpu_0'
@@ -576,10 +574,9 @@ jobs:
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: 2-GPU Test
-      amd_runner: prod-tester-amd-gpu-2-v2
-      amd_runner_labels: '["gpu-2","amd64","v2","us-east-1"]'
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and vllm and gpu_2 and not sidecar
@@ -595,10 +592,9 @@ jobs:
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: 4-GPU Test
-      amd_runner: prod-tester-amd-gpu-4-v2
-      amd_runner_labels: '["gpu-4","amd64","v2","us-west-2"]'
+      amd_runner_labels: '["gpu-4","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and vllm and gpu_4
@@ -616,7 +612,7 @@ jobs:
       test_type: CPU Test
       amd_runner: prod-tester-amd-v2 # EFA image validation runs gpu_0 tests only
       target_tag_plain: ${{ needs.vllm-efa-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]'
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and vllm and gpu_0'
@@ -635,8 +631,7 @@ jobs:
       test_suite_name: sglang
       framework: sglang  # matches the framework passed to sglang-build
       test_type: Test
-      amd_runner: prod-tester-amd-gpu-v2 # This runner is overridden for ARM platform
-      amd_runner_labels: '["gpu-1","amd64","v2","us-west-2"]'
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
@@ -646,8 +641,8 @@ jobs:
       gpu_test_markers: '(pre_merge or post_merge) and sglang and gpu_1 and not sidecar'
       gpu_test_timeout_minutes: 120
       # Profiled tests run in the VRAM-aware GPU stage; unprofiled fall through to sequential.
-      # Current single-GPU runners are 24 GiB, so this cap admits the profiled SGLang pool
-      # while yielding one auto slot today. Larger runners will get more slots from the same markers.
+      # Keep the per-test cap compatible with the smallest GPU fallback.
+      # Larger GPUs get more slots from the same markers.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
     secrets: inherit
@@ -661,8 +656,7 @@ jobs:
       test_suite_name: sglang
       framework: sglang  # matches the framework passed to sglang-build
       test_type: 2-GPU Test
-      amd_runner: prod-tester-amd-gpu-2-v2
-      amd_runner_labels: '["gpu-2","amd64","v2","us-west-2"]'
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
       platform: '["amd64"]' # No ARM GPUs available
@@ -680,10 +674,9 @@ jobs:
       test_suite_name: trtllm
       framework: trtllm  # matches the framework passed to trtllm-build
       test_type: Test
-      amd_runner: prod-tester-amd-gpu-v2 # This runner is overridden for ARM platform
-      amd_runner_labels: '["gpu-1","amd64","v2","us-west-2"]'
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and trtllm and gpu_0'
@@ -706,10 +699,9 @@ jobs:
       test_suite_name: trtllm
       framework: trtllm  # matches the framework passed to trtllm-build
       test_type: 2-GPU Test
-      amd_runner: prod-tester-amd-gpu-2-v2
-      amd_runner_labels: '["gpu-2","amd64","v2","us-west-2"]'
+      amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and trtllm and gpu_2
@@ -727,7 +719,7 @@ jobs:
       test_type: CPU Test
       amd_runner: prod-tester-amd-v2 # EFA image validation runs gpu_0 tests only
       target_tag_plain: ${{ needs.trtllm-efa-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       platform: '["amd64", "arm64"]'
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and trtllm and gpu_0'
@@ -763,8 +755,7 @@ jobs:
   #   with:
   #     test_suite_name: triton
   #     test_type: QA Test
-  #     amd_runner: prod-tester-amd-gpu-v2
-  #     amd_runner_labels: '["gpu-1","amd64","v2","us-west-2"]'
+  #     amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
   #     target_tag_plain: ${{ needs.triton-build.outputs.target_tag_plain }}
   #     cuda_version: '[""]'
   #     platform: '["amd64"]' # @whoisj to enable ARM64 support in a future patch.
@@ -848,7 +839,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]' # Deploy tests only use CUDA 13
+      cuda_version: '["13.2"]' # Deploy tests only use CUDA 13
       copy_timeout_minutes: 20
     secrets: inherit
 
@@ -858,7 +849,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-dev-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       override_arch: amd64 # We are using AMD64 images only on the rest of the clusters.
       copy_timeout_minutes: 20
     secrets: inherit
@@ -893,7 +884,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       copy_timeout_minutes: 20
     secrets: inherit
 
@@ -906,7 +897,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.trtllm-dev-build.outputs.target_tag_plain }}
-      cuda_version: '["13.1"]'
+      cuda_version: '["13.4"]'
       override_arch: amd64 # We are using AMD64 images only on the rest of the clusters.
       copy_timeout_minutes: 20
     secrets: inherit
@@ -931,7 +922,9 @@ jobs:
       needs.planner-build.result == 'success'
     uses: $/.github/workflows/shared-copy.yml
     with:
-      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}
+      # Only the DGDR deploy tests use this copy. The CI-only -aisim-data image
+      # holds the AISim tables, so their pods do not download them.
+      target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       target_image: ai-dynamo/dynamo-planner
       cuda_version: '[""]'
       override_arch: amd64 # Deploy tests only use AMD64 images.
@@ -1670,17 +1663,3 @@ jobs:
       shell: bash
       run: |
         docker buildx rm b-${{ github.run_id }}-${{ github.run_attempt }} || true
-
-  ############################## SLACK NOTIFICATION ##############################
-
-  notify-slack:
-    if: always() && github.event_name != 'workflow_dispatch'
-    needs: [deploy-status-check, sidecar-build, sidecar-vllm-test, sidecar-sglang-test, sidecar-trtllm-test]
-    permissions:
-      contents: read
-      actions: read   # grant the reusable notifier read access to list this run's jobs
-    uses: $/.github/workflows/notify-slack.yml
-    with:
-      pipeline_name: Post-Merge
-      runs_on: ubuntu-slim
-    secrets: inherit

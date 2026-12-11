@@ -315,7 +315,14 @@ walk carries. Both sets are therefore `WorkerSet`s, which keep the XOR of a
 64-bit mix of each member, and the walk skips only when the sizes and these
 fingerprints match. The check is probabilistic: unequal sets collide with
 probability about 2^-64 per comparison, and a collision overcounts exactly as
-the size-only check did. That is the one remaining overcount path.
+the size-only check did. That is the tree's one remaining overcount path.
+
+The walk hands the fingerprint of its surviving set to the match observer.
+The checkpoint evaluator for hybrid workers (`forward_prefix.rs`) compares it
+with the fingerprint of a checkpoint record's Device workers, built with the
+same mix, to settle every survivor with one comparison. A collision there
+credits a survivor at a checkpoint it does not hold, never past its attention
+match.
 
 ## Wire Compatibility
 
