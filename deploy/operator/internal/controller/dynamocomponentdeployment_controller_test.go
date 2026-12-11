@@ -4150,11 +4150,12 @@ func TestDCDScaleDownChecksLiveIntent(t *testing.T) {
 
 				t.Log("Supply a different live DCD immediately before the replica patch")
 				liveReads := 0
+				liveReadErr := k8serrors.NewTimeoutError("injected live DCD read timeout", 1)
 				reconciler.APIReader = interceptor.NewClient(kubeClient, interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						liveReads++
 						if change == "read timeout" {
-							return k8serrors.NewTimeoutError("injected live DCD read timeout", 1)
+							return liveReadErr
 						}
 						if err := c.Get(ctx, key, obj, opts...); err != nil {
 							return err
@@ -4181,7 +4182,7 @@ func TestDCDScaleDownChecksLiveIntent(t *testing.T) {
 				require.ErrorContains(t, err, "missing-snapshot")
 				require.Equal(t, 1, liveReads)
 				if change == "read timeout" {
-					require.True(t, k8serrors.IsTimeout(err))
+					require.ErrorIs(t, err, liveReadErr, "the joined error retains the exact failed live read")
 				}
 				require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(workload), workload))
 				switch live := workload.(type) {
