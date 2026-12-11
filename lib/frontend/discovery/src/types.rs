@@ -250,3 +250,15 @@ pub mod experimental {
         };
     }
 }
+
+pub mod decision {
+    use super::Annotated;
+    use dynamo_runtime::pipeline::ServerStreamingEngine;
+
+    pub use dynamo_frontend_protocols::worker::decision::{
+        DecisionWorkerRequest, DecisionWorkerResponse,
+    };
+
+    pub type DecisionWorkerStreamingEngine =
+        ServerStreamingEngine<DecisionWorkerRequest, Annotated<DecisionWorkerResponse>>;
+}
