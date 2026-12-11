@@ -28,6 +28,7 @@ impl<
     pub(super) fn handle_enqueue(
         &mut self,
         mut request: SchedulingRequest,
+        ingress_priority: Option<i32>,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
         block_hashes: Option<Vec<LocalBlockHash>>,
@@ -51,7 +52,7 @@ impl<
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh,
-            gate_backend_priority: None,
+            backend_priority: ingress_priority,
         };
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
@@ -117,6 +118,7 @@ impl<
         } = context;
         let placement = self.eligibility.lane(&request, queue_metadata.lane_key);
         let queued = QueuedRequest {
+            ingress_priority,
             request,
             eligibility_refresh,
             attempt_tx,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead,
+    DispatchDecision, DispatchGate, DispatchHead, LaneKey,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -105,6 +105,17 @@ impl RequestClassifier for ContractClassifier {
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
+            fn prepare(
+                &self,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
+                    if can_dispatch(LaneKey::new(lane), request, None) {
+                        break;
+                    }
+                }
+            }
+
             fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
                 let info: RequestInfo<'_> = head.info();
                 let _: Option<&str> = info.request_id();
@@ -124,6 +135,7 @@ impl RequestClassifier for ContractClassifier {
 fn _assert_request_inputs_reexported(progress: &RequestProgress) {
     let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
     assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
     let _: Vec<u64> = progress.output_sequence_hashes();
 }
 

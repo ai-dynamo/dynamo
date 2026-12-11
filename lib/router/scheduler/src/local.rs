@@ -19,9 +19,9 @@ use super::queue::{
 };
 use super::selector::{WorkerSelector, log_selection};
 use super::types::{
-    AdmissionAttempt, AdmittedSchedulingResponse, AdvisorySchedulingResponse, AttemptId,
-    KvSchedulerError, NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, PotentialLoad,
-    ScheduleRequest, SchedulingRequest, SchedulingResponse, WorkerAvailabilityProvider,
+    AdmittedSchedulingResponse, AdvisorySchedulingResponse, AttemptId, KvSchedulerError,
+    NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, PotentialLoad, ScheduleRequest,
+    SchedulingRequest, SchedulingResponse, WorkerAvailabilityProvider,
 };
 use crate::protocols::WorkerConfigLike;
 use crate::selector::WorkerCapacityExt;
@@ -84,7 +84,9 @@ where
     fn make_scheduling_request(
         &self,
         request: ScheduleRequest,
-        resp_tx: Option<tokio::sync::oneshot::Sender<Result<SchedulingResponse, KvSchedulerError>>>,
+        resp_tx: Option<
+            tokio::sync::oneshot::Sender<Result<AdmittedSchedulingResponse, KvSchedulerError>>,
+        >,
     ) -> (SchedulingRequest, Option<Vec<LocalBlockHash>>) {
         let track_prefill_tokens = request
             .router_config_override
@@ -396,16 +398,11 @@ where
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> Result<(AdmittedSchedulingResponse, Option<BookingHandle>), KvSchedulerError> {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-        let (attempt_tx, attempt_rx) = tokio::sync::oneshot::channel();
         let (mut request, block_hashes) = self.make_scheduling_request(request, Some(resp_tx));
-        let tracked = request.mode.is_tracked();
         let request_id = request.mode.request_id().map(str::to_owned);
         let classified_request = self
             .classify_request(&mut request, ingress_at, eligibility_refresh.as_ref())
             .await?;
-        let backend_priority = classified_request
-            .as_ref()
-            .and_then(ClassifyRequest::backend_priority);
         let lifecycle_lease = self
             .queue
             .new_request_lifecycle_lease(request.mode.lifecycle_request_id());
@@ -416,40 +413,23 @@ where
                 request,
                 block_hashes,
                 lifecycle_lease,
-                tracked.then_some(attempt_tx),
+                None,
                 classified_request,
                 ingress_at,
                 eligibility_refresh,
             )
             .await;
 
-        let response = resp_rx
+        let admitted = resp_rx
             .await
             .map_err(|_| KvSchedulerError::SubscriberShutdown)??;
-        log_selection(request_id.as_deref(), &response);
-        let attempt = if tracked {
-            AdmissionAttempt::Tracked(
-                attempt_rx
-                    .await
-                    .map_err(|_| KvSchedulerError::SubscriberShutdown)?,
-            )
-        } else {
-            AdmissionAttempt::Untracked
-        };
+        log_selection(request_id.as_deref(), &admitted.response);
         // No await between `commit()` and the handle build: the booking is
         // always guarded by exactly one of the lease and the handle.
         let booking = lifecycle_lease
             .and_then(|lease| lease.commit())
             .map(|booking| self.queue.booking_handle(booking));
-        let backend_priority = response.backend_priority.or(backend_priority);
-        Ok((
-            AdmittedSchedulingResponse {
-                response,
-                attempt,
-                backend_priority,
-            },
-            booking,
-        ))
+        Ok((admitted, booking))
     }
 
     async fn classify_request(
@@ -919,7 +899,7 @@ mod tests {
     use crate::overlap::OverlapSignals;
     use crate::selector::DefaultWorkerSelector;
     use crate::test_utils::{NoopSequencePublisher, SimpleWorkerConfig, local_test_scheduler_with};
-    use crate::types::{ScheduleMode, TierOverlapBlocks};
+    use crate::types::{AdmissionAttempt, ScheduleMode, TierOverlapBlocks};
     use dynamo_admission::{
         DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, RequestClassifierError,
     };
@@ -1246,10 +1226,11 @@ mod tests {
         let workers = HashMap::from([(0, SimpleWorkerConfig::default())]);
         let (scheduler, _slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
 
-        scheduler
-            .schedule_request(request(ScheduleMode::QueryOnly { request_id: None }))
+        let admitted = scheduler
+            .schedule_request_admitted(request(ScheduleMode::QueryOnly { request_id: None }))
             .await
             .unwrap();
+        assert_eq!(admitted.attempt, AdmissionAttempt::Untracked);
 
         let loads = scheduler.get_potential_loads(None, 0, Default::default(), false);
         assert_eq!(loads[0].active_requests, 0);
@@ -1615,48 +1596,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_gate_backend_priority_overrides_ingress_priority() {
-        struct PriorityGate(i32);
+    async fn dispatch_gate_backend_priority_override_and_fallback() {
+        #[derive(Clone, Copy)]
+        struct PriorityGate(DispatchDecision);
+
         impl DispatchGate for PriorityGate {
             fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
-                DispatchDecision::Go {
-                    target: None,
-                    backend_priority: Some(self.0),
-                }
+                self.0
             }
         }
 
-        struct IngressPriorityClassifier(i32);
-        impl RequestClassifier for IngressPriorityClassifier {
+        impl RequestClassifier for PriorityGate {
             fn classify(
                 &mut self,
                 mut request: ClassifyRequest,
                 _workers: WorkerCandidates<'_>,
             ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
-                request.set_backend_priority(self.0);
+                request.set_backend_priority(5);
                 Ok(request)
             }
 
             fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
-                Some(Arc::new(PriorityGate(42)))
+                Some(Arc::new(*self))
             }
         }
 
-        let workers = HashMap::from([(0, SimpleWorkerConfig::default())]);
-        let (scheduler, _slots, _cfg_tx, cancel) = make_scheduler(workers, None, true, None);
-        assert!(scheduler.install_request_classifier(
-            Box::new(IngressPriorityClassifier(5)),
-            cancel.clone(),
-        ));
+        for (decision, expected) in [
+            (
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(42),
+                },
+                42,
+            ),
+            (DispatchDecision::go(None), 5),
+        ] {
+            let workers = HashMap::from([(0, SimpleWorkerConfig::default())]);
+            let (scheduler, _slots, _cfg_tx, cancel) = make_scheduler(workers, None, true, None);
+            assert!(
+                scheduler
+                    .install_request_classifier(Box::new(PriorityGate(decision)), cancel.clone())
+            );
 
-        let req = session_request("prio-1", "s1");
-        let _lifecycle = scheduler.begin_request_lifecycle("prio-1");
-        let admitted = scheduler
-            .schedule_request_admitted(req)
-            .await
-            .expect("request should be admitted");
-        assert_eq!(admitted.backend_priority, Some(42));
-        cancel.cancel();
+            let req = session_request("prio-1", "s1");
+            let _lifecycle = scheduler.begin_request_lifecycle("prio-1");
+            let admitted = scheduler.schedule_request_admitted(req).await.unwrap();
+            assert_eq!(admitted.backend_priority, Some(expected));
+            cancel.cancel();
+        }
     }
 
     struct CountingClassifier {

@@ -29,7 +29,6 @@ impl SelectedWorkerForRequest {
             potential_decode_blocks: selection.potential_decode_blocks,
             selection_trace: self.selection_trace,
             log_fields: selection.log_fields,
-            backend_priority: None,
         }
     }
 }
@@ -298,8 +297,7 @@ impl<
         };
 
         let non_max_overlap_selection = selected.non_max_overlap_selection.take();
-        let mut response = selected.into_response(request);
-        response.backend_priority = context.gate_backend_priority;
+        let response = selected.into_response(request);
 
         if !request.mode.is_tracked() {
             if context
@@ -309,7 +307,11 @@ impl<
                 self.reject_due_time_passed(context.class_index, request);
                 return Admission::Refused;
             }
-            return if request.respond(Ok(response)) {
+            return if request.respond(Ok(AdmittedSchedulingResponse {
+                response,
+                attempt: AdmissionAttempt::Untracked,
+                backend_priority: context.backend_priority,
+            })) {
                 Admission::Selected
             } else {
                 Admission::Refused
@@ -365,7 +367,7 @@ impl<
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh: _,
-            gate_backend_priority: _,
+            backend_priority,
         } = context;
         if request.response_is_closed() {
             tracing::debug!(
@@ -403,7 +405,11 @@ impl<
         if let Some(attempt_tx) = attempt_tx {
             let _ = attempt_tx.send(attempt_id);
         }
-        if request.respond(Ok(response)) {
+        if request.respond(Ok(AdmittedSchedulingResponse {
+            response,
+            attempt: AdmissionAttempt::Tracked(attempt_id),
+            backend_priority,
+        })) {
             if let Some(selection) = non_max_overlap_selection
                 && let Some(observer) = self.non_max_overlap_selection_observer.get()
             {

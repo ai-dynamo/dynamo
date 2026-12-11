@@ -525,8 +525,12 @@ impl std::fmt::Debug for DispatchRecheck {
 pub trait DispatchGate: Send + Sync + 'static {
     /// Before a dispatch pass, a gate that ranks keyed lanes can probe candidates in
     /// preference order. The host accepts only the current head with room on its target.
-    /// Stop at the first accepted candidate to wake its lane for the ordinary dispatch checks.
-    fn prepare(&self, _can_dispatch: &mut dyn FnMut(&str, &str, Option<WorkerWithDpRank>) -> bool) {
+    /// Pass the key used to classify the request and stop at the first accepted candidate.
+    /// A readiness probe can run this hook too. Only a dispatch pass wakes the chosen lane.
+    fn prepare(
+        &self,
+        _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+    ) {
     }
 
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
