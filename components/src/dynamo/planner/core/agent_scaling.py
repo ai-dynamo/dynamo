@@ -584,7 +584,6 @@ class AgentAutoscaler:
         stage = "http_or_json"
         try:
             if len(options) == 1:
-                # A fleet with one admissible target has no decision to make.
                 choice = next(iter(options))
                 answer = {
                     "type": "choice",

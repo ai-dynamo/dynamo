@@ -67,6 +67,24 @@ def test_newest_scrape_is_hidden_by_the_lag():
     assert signals.increase("started", 10.0) == 50
 
 
+def test_started_requests_are_counted_from_one_scrape_on():
+    signals = _signals(lag_scrapes=1)
+    _feed_counts(signals, [10, 20, 30])  # scrapes at 5, 10, 15 s
+    # At 15 s the newest readable scrape is the one of 10 s.
+    assert signals.started_over(5.0) == (20, 5.0)
+    assert signals.started_over(10.0) == (30, 10.0)
+    # A window that is not whole scrapes takes the scrapes that cover it.
+    assert signals.started_over(7.0) == (30, 10.0)
+    # Two scrapes are readable, whatever the window asks for.
+    assert signals.started_over(15.0) == (30, 10.0)
+
+
+def test_started_requests_are_unknown_before_a_scrape_is_readable():
+    signals = _signals(lag_scrapes=1)
+    _feed_counts(signals, [10])
+    assert signals.started_over(5.0) is None
+
+
 def test_window_must_be_fully_readable():
     signals = _signals()
     _feed_counts(signals, [10, 20])

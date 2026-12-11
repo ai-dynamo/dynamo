@@ -647,6 +647,8 @@ All options read the frontend's request counters and latency histograms from Pro
 
 Without `scheduling.scale_interval_seconds`, the pipeline ticks at the enabled policy's `adjustment_interval_seconds`. A decision that fails, such as an unreachable decision endpoint or an invalid answer, holds the fleet for that tick and is recorded with it as a rejected proposal. So is a tick without completion feedback.
 
+On a live Planner, the request rate a policy reads is the requests the frontend started over its `adjustment_interval_seconds`, taken from the same Prometheus series as its feedback. The request lengths and the KV hit rate are averages over `throughput_adjustment_interval_seconds`.
+
 <ParamField path="mpc_scaling" type="MpcScalingConfig">
   Model predictive control of the fleet. Requires `ais_perf_model`.
 </ParamField>

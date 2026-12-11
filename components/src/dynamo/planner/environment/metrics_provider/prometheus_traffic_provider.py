@@ -112,14 +112,51 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             accept_length_str,
         )
 
+        window_s: float = duration_s
+        policy = self.config.fleet_policy()
+        if policy is not None and getattr(self.config, policy).feedback == "frontend":
+            started = self._started_in_policy_interval(policy)
+            if started is None:
+                logger.info(
+                    "No scrape of the frontend series is readable; %s has no "
+                    "request count for this tick",
+                    policy,
+                )
+                return None
+            num_req, window_s = started
+            logger.info(
+                "Requests started in the last %.0f s of the frontend series, "
+                "for %s: %.0f",
+                window_s,
+                policy,
+                num_req,
+            )
+
         return TrafficObservation(
-            duration_s=duration_s,
+            duration_s=window_s,
             num_req=num_req,
             isl=isl,
             osl=osl,
             kv_hit_rate=m.kv_hit_rate,
             accept_length=m.accept_length,
         )
+
+    def _started_in_policy_interval(self, policy: str) -> Optional[tuple[float, float]]:
+        """(requests started, seconds) over the interval a whole-fleet policy
+        decides at, read from the frontend series.
+
+        The pull above is PromQL increases over the throughput loop's window,
+        180 s by default: a policy that decides every few seconds would read
+        a burst spread over that window, where replay hands it the requests
+        of its own interval. A PromQL range of that interval holds too few
+        samples to evaluate. The frontend series count the started requests
+        scrape by scrape; they were read at the start of this tick. None
+        while no scrape of them is readable."""
+        feeder = self._signal_feeder
+        if feeder is None:
+            return None
+        interval_s = getattr(self.config, policy).adjustment_interval_seconds
+        return feeder.signals.started_over(interval_s)
 
     async def _collect_metrics(
         self, interval_str: str, *, scope: Literal["traffic", "kv", "accept_length"]

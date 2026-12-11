@@ -476,6 +476,22 @@ class LiveSignals:
         increase = self.increase(name, window_s)
         return None if increase is None else increase / window_s
 
+    def started_over(self, window_s: float) -> Optional[tuple[float, float]]:
+        """(requests started, seconds they started in) over the scrapes that
+        cover the last ``window_s`` up to the newest readable one. The count
+        of a scrape is the difference of two samples, so one scrape is a
+        window here, where ``increase`` stands for a PromQL range and needs
+        two. Fewer scrapes while no more are held; None while none is
+        readable."""
+        n_bins = max(1, math.ceil(window_s / self.scrape_interval_s - EPS))
+        self._keep(n_bins)
+        end = self._visible_bins()
+        first = max(self._first_bin, end - n_bins)
+        if end <= first:
+            return None
+        started = sum(self._started.value(k) for k in range(first, end))
+        return started, (end - first) * self.scrape_interval_s
+
     def rolling_rate_stats(
         self, name: CounterName, window_s: float, history_s: float, q: float = 1.0
     ) -> Optional[RateStats]:
