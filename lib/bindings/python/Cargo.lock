@@ -2290,6 +2290,7 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-robot-policy",
  "dynamo-sglang",
 ]
 
@@ -2337,6 +2338,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-decisions",
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-kv-hashing",
@@ -2793,6 +2795,7 @@ dependencies = [
  "bitflags 2.13.0",
  "blake3",
  "derive_builder",
+ "dynamo-decisions",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
@@ -3070,7 +3073,6 @@ dependencies = [
  "dynamo-parsers",
  "dynamo-pool-relay",
  "dynamo-preprocessor",
- "dynamo-robot-policy",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -3155,6 +3157,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-runtime",
  "futures",
+ "parking_lot",
  "prost 0.13.5",
  "rmp",
  "rmp-serde",
@@ -3298,6 +3301,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rmp-serde",
+ "rustc-hash 2.1.2",
  "rustls",
  "rustls-pemfile",
  "serde",

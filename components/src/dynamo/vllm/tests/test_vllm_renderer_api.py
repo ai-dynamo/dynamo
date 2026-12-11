@@ -13,9 +13,11 @@ If vLLM changes these APIs, these tests should fail early during upgrade.
 """
 
 import importlib
+import importlib.metadata as importlib_metadata
 import inspect
 
 import pytest
+from packaging.version import Version
 
 # Import vllm first to ensure it's properly loaded before accessing submodules.
 _vllm = importlib.import_module("vllm")
@@ -298,7 +300,12 @@ class TestVllmRendererApi:
         """
         init_sig = inspect.signature(OutputProcessor.__init__)
         init_params = list(init_sig.parameters)
-        assert init_params[:3] == ["self", "tokenizer", "log_stats"], (
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) name this parameter log_stats;
+        # remove log_stats once they ship 0.35.
+        assert init_params[:2] == ["self", "tokenizer"] and init_params[2] in (
+            "collect_stats",
+            "log_stats",
+        ), (
             "OutputProcessor.__init__ signature changed; "
             "update construction in components/src/dynamo/frontend/vllm_processor.py"
         )
@@ -408,11 +415,16 @@ class TestVllmRendererApi:
         )
 
         if EngineCoreRequest.__module__ == "vllm_omni.engine":
+            is_omni_035 = Version(importlib_metadata.version("vllm-omni")) >= Version(
+                "0.35.0.dev0"
+            )
             expected_request_fields += (
                 "additional_information",
                 "model_intermediate_buffer",
                 "payload_sender_info",
             )
+            if is_omni_035:
+                expected_request_fields += ("return_hidden_states",)
             expected_output_fields += (
                 "multimodal_output",
                 "pooling_output_payload",
@@ -421,6 +433,13 @@ class TestVllmRendererApi:
                 "num_generation_tokens",
                 "is_coalesced",
                 "stage_payload",
+            )
+            if is_omni_035:
+                expected_output_fields += (
+                    "action_capture_payload",
+                    "action_capture_expected",
+                )
+            expected_output_fields += (
                 "stage_work",
                 "segment_generation",
             )
