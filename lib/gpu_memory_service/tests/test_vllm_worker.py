@@ -30,7 +30,8 @@ pytestmark = [
 ]
 
 
-def test_init_device_forwards_ro_connect_timeout(monkeypatch, tmp_path):
+def _patch_init_device(monkeypatch, tmp_path):
+    """Stub out the device and GMS calls of `GMSWorker.init_device`."""
     manager_factory = Mock()
     monkeypatch.setattr(
         gms_worker, "get_or_create_gms_client_memory_manager", manager_factory
@@ -42,27 +43,51 @@ def test_init_device_forwards_ro_connect_timeout(monkeypatch, tmp_path):
     monkeypatch.setattr(
         gms_worker, "get_socket_path", lambda *_: str(tmp_path / "weights.sock")
     )
+    set_device = Mock()
     monkeypatch.setattr(
-        "vllm.platforms.current_platform",
-        SimpleNamespace(set_device=lambda _: None),
+        "vllm.platforms.current_platform", SimpleNamespace(set_device=set_device)
     )
     monkeypatch.setattr(gms_worker._BaseWorker, "init_device", lambda _: None)
+    return manager_factory, set_device
 
+
+def _gms_worker(enable_eplb=False):
     worker = gms_worker.GMSWorker.__new__(gms_worker.GMSWorker)
     worker.local_rank = 0
     worker.parallel_config = None
     worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_eplb=enable_eplb),
+        speculative_config=None,
         load_config=SimpleNamespace(
             model_loader_extra_config={
                 "gms_read_only": True,
                 "gms_ro_connect_timeout_ms": 4200,
             }
-        )
+        ),
     )
+    return worker
 
-    worker.init_device()
+
+def test_init_device_forwards_ro_connect_timeout(monkeypatch, tmp_path):
+    manager_factory, _ = _patch_init_device(monkeypatch, tmp_path)
+
+    _gms_worker().init_device()
 
     assert manager_factory.call_args.kwargs["timeout_ms"] == 4200
+
+
+def test_init_device_refuses_unsupported_config_before_connecting(
+    monkeypatch, tmp_path
+):
+    # A read-only connect waits for a published layout, so the refusal must
+    # come before it, not only in the loader.
+    manager_factory, set_device = _patch_init_device(monkeypatch, tmp_path)
+
+    with pytest.raises(RuntimeError, match="EPLB"):
+        _gms_worker(enable_eplb=True).init_device()
+
+    manager_factory.assert_not_called()
+    set_device.assert_not_called()
 
 
 def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):
