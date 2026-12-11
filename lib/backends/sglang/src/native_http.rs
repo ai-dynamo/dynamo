@@ -25,7 +25,7 @@ use tokio_util::{
 
 use crate::client::{self, AbortRpc};
 use crate::discovery::EngineInfo;
-use crate::protocol::{self, Target};
+use crate::protocol::{self, SGLANG_DEFAULT_MAX_NEW_TOKENS, Target};
 
 /// SGLang disaggregation waiting timeout.
 const DECODE_DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -41,17 +41,17 @@ pub(crate) struct NativeRequest {
 }
 
 /// Clamp an explicit `sampling_params.max_new_tokens` to `limit`, as the
-/// Python worker's `cap_sglang_output_tokens` does. An omitted budget is left
-/// to SGLang: filling in the ceiling would raise SGLang's own default when the
-/// ceiling is larger. A floor above the effective maximum is rejected either way.
+/// Python worker's `cap_sglang_output_tokens` does. An omitted budget gets the
+/// ceiling only when it is below SGLang's own default, so the ceiling never
+/// raises that default. A floor above the effective maximum is rejected either way.
 fn cap_native_output_tokens(
     body: &mut Map<String, Value>,
     limit: NonZeroU32,
     min_tokens: Option<u32>,
 ) -> Result<(), DynamoError> {
-    let mut empty = Map::new();
-    let sampling = match body.get_mut("sampling_params") {
-        None | Some(Value::Null) => &mut empty,
+    let empty = Map::new();
+    let sampling = match body.get("sampling_params") {
+        None | Some(Value::Null) => &empty,
         Some(Value::Object(sampling)) => sampling,
         Some(_) => {
             return Err(client::invalid_argument(
@@ -76,8 +76,23 @@ fn cap_native_output_tokens(
     };
     let requested = tokens("max_new_tokens")?;
     let capped = cap_output_tokens(requested, Some(limit), floor)?;
-    if requested.is_some() {
-        sampling.insert("max_new_tokens".into(), Value::from(capped));
+    let capped = match requested {
+        Some(_) => capped,
+        None => capped.filter(|limit| *limit < SGLANG_DEFAULT_MAX_NEW_TOKENS),
+    };
+    let Some(capped) = capped else {
+        return Ok(());
+    };
+    match body.get_mut("sampling_params") {
+        Some(Value::Object(sampling)) => {
+            sampling.insert("max_new_tokens".into(), Value::from(capped));
+        }
+        _ => {
+            body.insert(
+                "sampling_params".into(),
+                serde_json::json!({ "max_new_tokens": capped }),
+            );
+        }
     }
     Ok(())
 }
@@ -816,9 +831,10 @@ mod tests {
         );
     }
 
-    /// Explicit native budgets are capped; an omitted one is left to SGLang.
+    /// Explicit native budgets are capped; an omitted one gets the ceiling only
+    /// below SGLang's default.
     #[test]
-    fn output_token_limit_caps_explicit_native_budgets() {
+    fn output_token_limit_caps_native_budgets() {
         let ceiling = NonZeroU32::new(32);
         let build = |sampling_params: serde_json::Value, min_tokens, limit| {
             let mut canonical = canonical_request();
@@ -844,7 +860,12 @@ mod tests {
         let unset = build(json!({"max_new_tokens": 64}), None, None).unwrap();
         assert_eq!(max_new_tokens(unset), Some(json!(64)));
         let omitted = build(json!({"temperature": 0.5}), None, ceiling).unwrap();
-        assert_eq!(max_new_tokens(omitted), None);
+        assert_eq!(max_new_tokens(omitted), Some(json!(32)));
+        let no_sampling = build(json!(null), None, ceiling).unwrap();
+        assert_eq!(max_new_tokens(no_sampling), Some(json!(32)));
+        let above_default =
+            build(json!({"temperature": 0.5}), None, NonZeroU32::new(4096)).unwrap();
+        assert_eq!(max_new_tokens(above_default), None);
         for (sampling_params, min_tokens) in [
             (json!({"min_new_tokens": 33}), None),
             (json!({"max_new_tokens": 64, "min_new_tokens": 33}), None),

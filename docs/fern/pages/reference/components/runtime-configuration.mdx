@@ -419,8 +419,8 @@ For image edits, these limits apply alongside the
   The vLLM, SGLang, and TensorRT-LLM sidecars take the same flag and variable and apply
   the ceiling before they send a request to the engine. A sidecar cannot export
   `SGLANG_MAX_NEW_TOKENS_LIMIT`, so an SGLang native Generate request that omits
-  `max_new_tokens` keeps SGLang's default. So does a request without `max_tokens`
-  when SGLang reports no context length, unless the ceiling is below SGLang's default.
+  `max_new_tokens` keeps SGLang's default unless the ceiling is below that default.
+  So does a request without `max_tokens` when SGLang reports no context length.
   To bound those requests too, set `SGLANG_MAX_NEW_TOKENS_LIMIT` on the SGLang server.
 </ParamField>
 
