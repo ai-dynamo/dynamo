@@ -265,6 +265,56 @@ async fn underserved_root_is_admitted_before_heavy_root() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn final_turn_leaves_freed_room_for_the_higher_scoring_paused_waiter() {
+    // 1,024 tokens of capacity, with a resume ceiling of 800.
+    let (scheduler, cancel) = scheduler_with_duru(
+        16,
+        r#"
+    alpha: null
+    thunderagent:
+      buffer_per_program: 0
+      pause_threshold: 0.9375
+      pause_target: 0.80
+      resume_hysteresis: 0.15625"#,
+    );
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+
+    // Both sessions have one completed turn. The smaller session did 300 decode
+    // steps, so the same subsequent wait gives the larger session a higher U.
+    for (id, session, prompt, end) in [("s1", "small", 100, 400), ("l1", "large", 500, 500)] {
+        let mut seed = harness.submit(turn(id, session, None, prompt, false)).await;
+        assert_eq!(poll_once(&mut seed), Poll::Ready(Some(worker())));
+        harness.finish_with_context(id, end);
+        harness.settle().await;
+    }
+
+    // The blocker's admission pauses the 400-token session. Its growth to 800
+    // pauses the 500-token session too, leaving neither continuation room.
+    let mut blocker = harness
+        .submit(turn("b1", "blocker", None, 100, false))
+        .await;
+    assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(worker())));
+    harness.finish_with_context("b1", 800);
+    harness.settle().await;
+    let mut small = harness.submit(turn("s2", "small", None, 400, false)).await;
+    let mut large = harness.submit(turn("l2", "large", None, 500, false)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(poll_once(&mut small).is_pending());
+    assert!(poll_once(&mut large).is_pending());
+
+    // Dispatching the final turn releases enough room for either waiter.
+    let mut final_turn = harness.submit(turn("b2", "blocker", None, 1, true)).await;
+    assert_eq!(poll_once(&mut final_turn), Poll::Ready(Some(worker())));
+    harness.settle().await;
+    assert_eq!(poll_once(&mut large), Poll::Ready(Some(worker())));
+    assert!(poll_once(&mut small).is_pending());
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn capacity_backfill_admits_smaller_fitting_request() {
     // 10 blocks * 64 tokens = 640 token capacity.
     let (scheduler, cancel) = scheduler_with_duru(
