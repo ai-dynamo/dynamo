@@ -14,6 +14,9 @@ mod nvext;
 
 pub use nvext::NvExt;
 
+/// Worker-boundary entry populated only by the video multipart parser.
+pub const VIDEO_REFERENCE_UPLOADS: &str = "video_reference_uploads";
+
 /// Request for video generation (/v1/videos endpoint)
 #[derive(ToSchema, Serialize, Deserialize, Validate, Debug, Clone)]
 pub struct NvCreateVideoRequest {

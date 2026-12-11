@@ -10,6 +10,8 @@ These tests do NOT require visual_gen, torch, or GPU - they test logic only.
 """
 
 import asyncio
+import base64
+import io
 import threading
 import time
 from dataclasses import dataclass
@@ -19,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from PIL import Image
 
 from dynamo.common.protocols.video_protocol import (
     NvCreateVideoRequest,
@@ -558,6 +561,77 @@ class TestDiffusionEngineGenerate:
         assert kwargs["params"].kwargs["width"] == 64
         assert kwargs["params"].kwargs["num_frames"] == 4
         assert kwargs["params"].kwargs["num_inference_steps"] == 1
+
+    @pytest.mark.asyncio
+    async def test_handler_forwards_uploaded_references_to_visual_gen(self, tmp_path):
+        from dynamo.trtllm.request_handlers.diffusion.video_handler import (
+            VideoGenerationHandler,
+        )
+
+        engine = self._make_engine()
+        handler = VideoGenerationHandler(
+            engine, DiffusionConfig(media_output_fs_url=tmp_path.as_uri())
+        )
+        visual_gen = engine._visual_gen
+        visual_gen.generate_async.return_value.result.return_value = (
+            visual_gen.generate.return_value
+        )
+        with io.BytesIO() as image:
+            Image.new("RGB", (8, 8), color="red").save(image, format="PNG")
+            first = image.getvalue()
+        with io.BytesIO() as image:
+            Image.new("RGB", (8, 8), color="blue").save(image, format="JPEG")
+            last = image.getvalue()
+        audio = b"RIFF\x00\x00\x00\x00WAVEaudio"
+        request = {
+            "model": "test-model",
+            "prompt": "a golden retriever",
+            "response_format": "b64_json",
+            "extra_args": {
+                "video_reference_uploads": [
+                    {"field": field, "data": base64.b64encode(data).decode()}
+                    for field, data in [
+                        ("first_frame", first),
+                        ("audio_reference", audio),
+                        ("last_frame", last),
+                    ]
+                ]
+            },
+        }
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "tensorrt_llm.visual_gen": SimpleNamespace(
+                        VisualGenParams=SimpleNamespace
+                    ),
+                    "tensorrt_llm.visual_gen.params": SimpleNamespace(
+                        MediaRef=SimpleNamespace
+                    ),
+                },
+            ),
+            patch(
+                "dynamo.trtllm.request_handlers.diffusion.video_handler.encode_to_video_bytes",
+                return_value=b"mp4",
+            ),
+        ):
+            chunks = [chunk async for chunk in handler.generate(request, MagicMock())]
+            assert chunks[0]["status"] == "completed"
+            params = visual_gen.generate_async.call_args.kwargs["params"]
+            assert [
+                (ref.role, ref.content, ref.format) for ref in params.image_reference
+            ] == [
+                ("first_frame", first, "bytes"),
+                ("last_frame", last, "bytes"),
+            ]
+            assert params.audio_reference[0].content == audio
+            visual_gen.generate.assert_not_called()
+
+            visual_gen.generate_async.side_effect = ValueError(
+                "reference role is unsupported"
+            )
+            with pytest.raises(InvalidArgument, match="reference role is unsupported"):
+                await anext(handler.generate(request, MagicMock()))
 
 
 # =============================================================================

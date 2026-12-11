@@ -1201,7 +1201,20 @@ impl ModelWatcher {
                     dynamo_router_host::plugins::push_router_options(),
                 )
                 .await?;
-                worker_set.videos_engine = Some(Arc::new(videos_router));
+                let configs = self
+                    .manager
+                    .get_or_create_runtime_config_watcher(&endpoint)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(model = card.name(), %error, "Video upload capabilities are unavailable");
+                        tokio::sync::watch::channel(HashMap::new()).1
+                    });
+                worker_set.set_runtime_config_watcher(configs.clone());
+                worker_set.videos_engine = Some(Arc::new(super::video_references::VideoEngine {
+                    router: videos_router,
+                    configs,
+                    admitted: admitted_ids.clone(),
+                }));
             }
 
             if card.model_type.supports_audios() {
@@ -3345,6 +3358,203 @@ mod tests {
             }
         }
         drop(events);
+        task.await.unwrap();
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn video_uploads_route_to_capable_workers_in_a_mixed_pool() {
+        use crate::video_references::VIDEO_REFERENCE_CAPABILITY;
+        use dynamo_frontend_protocols::openai::videos::VIDEO_REFERENCE_UPLOADS;
+        use dynamo_runtime::{
+            discovery::{DiscoveryQuery, DiscoverySpec, EventTransportKind},
+            distributed::{DiscoveryBackend, RequestPlaneMode},
+            engine::AsyncEngineContextProvider,
+            pipeline::{ResponseStream, network::Ingress},
+            storage::kv,
+        };
+
+        // The TCP server is process-global. Use fresh listeners for this test.
+        let test_name = "video_uploads_route_to_capable_workers_in_a_mixed_pool";
+        if std::env::var("DYNAMO_VIDEO_UPLOAD_TEST").as_deref() != Ok(test_name) {
+            let mut command = crate::test_utils::isolated_command(test_name);
+            command
+                .env("DYNAMO_VIDEO_UPLOAD_TEST", test_name)
+                .env("DYN_TCP_RPC_HOST", "127.0.0.1")
+                .env("DYN_TCP_RPC_PORT", "0")
+                .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
+                .env("DYN_TCP_RESPONSE_STREAM_PORT", "0");
+            let mut command = command.into_tokio();
+            command.kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            crate::test_utils::assert_isolated_success(&output);
+            return;
+        }
+
+        struct Worker(&'static str);
+        #[async_trait]
+        impl
+            AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+            for Worker
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<NvCreateVideoRequest>,
+            ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+                let response = serde_json::from_value(serde_json::json!({
+                    "id": "video", "model": self.0, "created": 0,
+                }))
+                .unwrap();
+                Ok(ResponseStream::new(
+                    Box::pin(futures::stream::iter([Annotated::from_data(response)])),
+                    request.context(),
+                ))
+            }
+        }
+
+        let runtime = Runtime::from_current().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let config = || DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(store.path().into())),
+            nats_config: None,
+            request_plane: RequestPlaneMode::Tcp,
+            response_plane: None,
+            event_transport_kind: EventTransportKind::Zmq,
+        };
+        let frontend = DistributedRuntime::new(runtime.clone(), config())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let cancellation = CancellationToken::new();
+        let stream = frontend
+            .discovery()
+            .list_and_watch(DiscoveryQuery::AllModels, Some(cancellation.clone()))
+            .await
+            .unwrap();
+        let watcher = Arc::new(ModelWatcher::new(
+            frontend,
+            manager.clone(),
+            RouterConfig {
+                router_mode: RouterMode::RoundRobin,
+                ..Default::default()
+            },
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        ));
+        let task = tokio::spawn(watcher.watch(stream, NamespaceFilter::Global));
+        let mut workers = Vec::new();
+        for label in ["legacy", "capable"] {
+            let drt = DistributedRuntime::new(runtime.clone(), config())
+                .await
+                .unwrap();
+            let endpoint = drt
+                .namespace("video-uploads")
+                .unwrap()
+                .component("workers")
+                .unwrap()
+                .endpoint("generate");
+            let serving = endpoint
+                .endpoint_builder()
+                .handler(Ingress::for_engine(Arc::new(Worker(label))).unwrap())
+                .start_with_registration()
+                .await
+                .unwrap();
+            let mut card = ModelDeploymentCard::with_name_only("video-model");
+            card.model_input = ModelInput::Text;
+            card.model_type = ModelType::Videos;
+            card.worker_type = Some(WorkerType::Aggregated);
+            if label == "capable" {
+                card.runtime_config
+                    .set_engine_specific(VIDEO_REFERENCE_CAPABILITY, true)
+                    .unwrap();
+            }
+            let registration = drt
+                .discovery()
+                .register(
+                    DiscoverySpec::from_model(
+                        "video-uploads".into(),
+                        "workers".into(),
+                        "generate".into(),
+                        &card,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            workers.push((drt, serving, registration));
+        }
+        wait_for_model(&manager, "video-model", |model| {
+            model.total_workers() == 2
+                && model.worker_sets().iter().any(|ws| {
+                    ws.runtime_configs()
+                        .is_some_and(|configs| configs.borrow().len() == 2)
+                })
+        })
+        .await;
+
+        let base_request: NvCreateVideoRequest = serde_json::from_value(serde_json::json!({
+            "model": "video-model", "prompt": "cat",
+        }))
+        .unwrap();
+        let mut upload_request = base_request.clone();
+        upload_request.extra_args = Some(serde_json::Map::from_iter([(
+            VIDEO_REFERENCE_UPLOADS.to_string(),
+            serde_json::json!([{"field":"image_reference","data":"YQ=="}]),
+        )]));
+        let request_to = async |request: NvCreateVideoRequest, uploads| {
+            let engine = if uploads {
+                manager.get_videos_engine_for_uploads("video-model")
+            } else {
+                manager.get_videos_engine("video-model")
+            }
+            .unwrap();
+            let mut response = engine.generate(SingleIn::new(request)).await.unwrap();
+            response.next().await.unwrap().data.unwrap().model
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut json_workers = std::collections::HashSet::new();
+            for _ in 0..4 {
+                assert_eq!(request_to(upload_request.clone(), true).await, "capable");
+            }
+            for _ in 0..4 {
+                json_workers.insert(request_to(base_request.clone(), false).await);
+            }
+            assert_eq!(
+                json_workers,
+                ["capable".to_string(), "legacy".to_string()].into()
+            );
+        })
+        .await
+        .unwrap();
+
+        let (drt, serving, registration) = workers.pop().unwrap();
+        drt.discovery().unregister(registration).await.unwrap();
+        serving.shutdown().await.unwrap();
+        wait_for_model(&manager, "video-model", |model| model.total_workers() == 1).await;
+        let result = manager
+            .get_videos_engine_for_uploads("video-model")
+            .unwrap()
+            .generate(SingleIn::new(upload_request))
+            .await;
+        let Err(error) = result else {
+            panic!("a legacy worker must not receive reference uploads");
+        };
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().class(),
+            ErrorType::InvalidRequest
+        );
+
+        for (drt, serving, registration) in workers {
+            drt.discovery().unregister(registration).await.unwrap();
+            serving.shutdown().await.unwrap();
+        }
+        cancellation.cancel();
         task.await.unwrap();
         runtime.shutdown();
     }

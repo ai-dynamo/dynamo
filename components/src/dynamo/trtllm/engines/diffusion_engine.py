@@ -24,9 +24,14 @@ Note on imports:
 
 import logging
 import random
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
+from PIL import Image
+
+from dynamo.common.protocols.video_references import decode_video_reference_uploads
+from dynamo.llm.exceptions import InvalidArgument
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen import VisualGen, VisualGenArgs, VisualGenOutput
@@ -166,6 +171,7 @@ class DiffusionEngine:
         num_inference_steps: int = 50,
         guidance_scale: float = 5.0,
         seed: Optional[int] = None,
+        reference_uploads: object = None,
     ) -> "VisualGenOutput":
         """Generate video/image frames from text prompt.
 
@@ -185,6 +191,7 @@ class DiffusionEngine:
             num_inference_steps: Number of denoising steps.
             guidance_scale: CFG guidance scale.
             seed: Random seed for reproducibility.
+            reference_uploads: Uploaded video conditioning media in request order.
 
         Returns:
             VisualGenOutput with model-specific fields populated:
@@ -221,9 +228,46 @@ class DiffusionEngine:
         if num_images_per_prompt is not None:
             params_kwargs["num_images_per_prompt"] = num_images_per_prompt
 
-        params = VisualGenParams(**params_kwargs)
+        if reference_uploads is not None:
+            from tensorrt_llm.visual_gen.params import MediaRef
 
-        output = self._visual_gen.generate(inputs=prompt, params=params)
+            image_pixels = 0
+            for reference in decode_video_reference_uploads(reference_uploads):
+                if reference.kind == "image":
+                    try:
+                        with Image.open(
+                            BytesIO(reference.data), formats=["PNG", "JPEG"]
+                        ) as image:
+                            pixels = image.width * image.height
+                    except (
+                        Image.UnidentifiedImageError,
+                        Image.DecompressionBombError,
+                    ) as exc:
+                        raise InvalidArgument(
+                            "Invalid uploaded VisualGen reference image"
+                        ) from exc
+                    image_pixels += pixels
+                    if pixels > 16_000_000 or image_pixels > 32_000_000:
+                        raise InvalidArgument(
+                            "Uploaded video reference exceeds the image pixel limit"
+                        )
+                params_kwargs.setdefault(f"{reference.kind}_reference", []).append(
+                    MediaRef(
+                        content=reference.data, format="bytes", role=reference.role
+                    )
+                )
+            try:
+                # Slot validation and media preparation run synchronously before
+                # generate_async submits the request to the VisualGen executor.
+                result = self._visual_gen.generate_async(
+                    inputs=prompt, params=VisualGenParams(**params_kwargs)
+                )
+            except ValueError as exc:
+                raise InvalidArgument(str(exc)) from exc
+            output = result.result(timeout=None)
+        else:
+            params = VisualGenParams(**params_kwargs)
+            output = self._visual_gen.generate(inputs=prompt, params=params)
 
         if output.error:
             raise RuntimeError(output.error)

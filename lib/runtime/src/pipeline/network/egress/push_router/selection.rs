@@ -76,9 +76,29 @@ where
         mode: RouterMode,
         request: Option<&T>,
     ) -> anyhow::Result<SelectedInstance> {
+        self.select_by_within(mode, request, None)
+    }
+
+    pub(super) fn select_by_within(
+        &self,
+        mode: RouterMode,
+        request: Option<&T>,
+        allowed: Option<&HashSet<u64>>,
+    ) -> anyhow::Result<SelectedInstance> {
         let selector = self.selector(mode)?;
         let routing_instances = self.client.routing_instances();
-        let candidates = routing_instances.free_ids();
+        let filtered;
+        let candidates = if let Some(allowed) = allowed {
+            filtered = routing_instances
+                .free_ids()
+                .iter()
+                .copied()
+                .filter(|id| allowed.contains(id))
+                .collect::<Vec<_>>();
+            filtered.as_slice()
+        } else {
+            routing_instances.free_ids()
+        };
         if candidates.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }

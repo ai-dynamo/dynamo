@@ -313,6 +313,19 @@ class ImageLoader:
                 ImageLoader._open_image_sync, image_data, max_pixels, to_rgb
             )
 
+    async def load_image_bytes(self, data: bytes, *, max_pixels: int) -> Image.Image:
+        """Decode an uploaded image with the caller's remaining pixel budget."""
+        if self._max_pixels is not None:
+            max_pixels = min(self._max_pixels, max_pixels)
+        try:
+            return await self._open_image(BytesIO(data), max_pixels, self._to_rgb)
+        except OSError as exc:
+            if _is_host_resource_error(exc):
+                raise
+            raise ValueError("Invalid or truncated image data") from exc
+        except SyntaxError as exc:
+            raise ValueError("Invalid or truncated image data") from exc
+
     def _cached_image(self, key: str, max_pixels: int | None) -> Image.Image | None:
         """Return a cached image under the caller's pixel limit, marking it recently used."""
         image = self._image_cache.get(key)
