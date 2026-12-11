@@ -17,6 +17,7 @@ mod booking;
 mod busy;
 mod cleanup;
 mod compressed_path_arena;
+mod confirmed_progress;
 mod decode_progress;
 pub mod host;
 mod multi_worker;
@@ -45,6 +46,6 @@ pub use single::{PrefillCompletion, RequestId};
 pub use topology::{MAX_DATA_PARALLEL_RANKS_PER_WORKER, WorkerDpRange, WorkerTopologyError};
 pub use wire::{
     ActiveSequenceEvent, ActiveSequenceEventBatch, ActiveSequenceEventData,
-    MAX_REPLICA_BATCH_DURATION, MAX_REPLICA_BATCH_EVENTS, PrefillLoadHint, SchedulerGroup,
-    SchedulerLoad,
+    MAX_REPLICA_BATCH_DURATION, MAX_REPLICA_BATCH_EVENTS, PrefillLoadHint, PrefillProgressSnapshot,
+    SchedulerGroup, SchedulerLoad,
 };

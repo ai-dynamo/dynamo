@@ -28,6 +28,7 @@ pub use crate::single::RequestId;
 pub use crate::topology::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 pub use crate::wire::{
     ActiveSequenceEventBatch, MAX_REPLICA_BATCH_DURATION, MAX_REPLICA_BATCH_EVENTS,
+    PrefillProgressSnapshot,
 };
 
 mod sealed {

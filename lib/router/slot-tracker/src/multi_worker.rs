@@ -4265,6 +4265,8 @@ mod tests {
         sequences.prompt_registry.replace_worker_load_state(
             worker,
             WorkerLoadSnapshot {
+                membership_epoch: 0,
+                remaining_bound: None,
                 active_blocks: 17,
                 active_requests: 23,
                 ..Default::default()
