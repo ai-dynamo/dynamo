@@ -739,13 +739,16 @@ fn randomized_reservation_uses_canonical_complete_block_count() {
     let config = test_config();
     let context = tracking_hash_context(&config).unwrap();
     let cases = [
-        (Vec::new(), false, 0),
-        (vec![1, 2, 3], false, 0),
-        (vec![1, 2, 3, 4], false, 1),
-        (vec![1, 2, 3, 4], true, 0),
-        (vec![1, 2, 3, 4, 5], true, 1),
-        (vec![1, 2, 3, 4, 5, 6, 7, 8], true, 1),
-        (vec![1, 2, 3, 4, 5, 6, 7, 8, 9], true, 2),
+        (Vec::new(), 0, 0),
+        (vec![1, 2, 3], 0, 0),
+        (vec![1, 2, 3, 4], 0, 1),
+        (vec![1, 2, 3, 4], 1, 0),
+        (vec![1, 2, 3, 4, 5], 1, 1),
+        (vec![1, 2, 3, 4, 5, 6, 7, 8], 1, 1),
+        (vec![1, 2, 3, 4, 5, 6, 7, 8, 9], 1, 2),
+        (vec![1, 2, 3, 4, 5], 2, 0),
+        (vec![1, 2, 3, 4, 5, 6], 2, 1),
+        (vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 2, 2),
     ];
 
     for (token_ids, lookahead_tokens, expected_blocks) in cases {
