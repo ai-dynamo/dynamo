@@ -38,6 +38,8 @@ pub mod batching;
 mod event_processor;
 pub mod metrics;
 mod multimodal_embedding_cache;
+#[cfg(test)]
+mod session_alias_tests;
 pub mod sinks;
 #[cfg(test)]
 mod tests;
@@ -56,8 +58,7 @@ pub use multimodal_embedding_cache::MultimodalEmbeddingCachePublisher;
 use sinks::EventPlanePublisher;
 pub use worker_metrics::WorkerMetricsPublisher;
 pub use worker_query_endpoint::{
-    KvStateAgentStatusCell, start_worker_kv_query_endpoint,
-    start_worker_kv_query_endpoint_with_status,
+    KvStateAgentStatusCell, start_worker_kv_query_endpoint_with_status,
 };
 use zmq_listener::start_zmq_listener;
 
@@ -85,17 +86,23 @@ pub enum KvEventSourceConfig {
         /// Expected source rank and negotiated heartbeat timeout.
         /// Cannot be combined with `recovery`.
         liveness: Option<(u32, std::time::Duration)>,
-        /// The source derives multimodal pad values from engine identities
-        /// (SGLang after sgl-project/sglang#43043), so every event token at or
-        /// above `MM_PAD_SHIFT_VALUE` is excluded from the index. Otherwise only
-        /// values that do not fit in `u32` are excluded.
+        /// The source derives multimodal pad values from engine identities.
+        /// Tokens at or above `MM_PAD_SHIFT_VALUE` are excluded unless the
+        /// separately enabled span translation maps them.
         engine_owned_mm_identity: bool,
+        /// Translate SGLang routing-label spans so every block of the source
+        /// gets a Dynamo canonical ID; native aliases remain for transfer hints.
+        mm_request_cache_scope: bool,
         /// The source emits one remove per block however many times it stored
         /// it (SGLang), so the publisher does not count repeated Worker-domain
         /// stores on any tier. Otherwise stores are refcounted, because vLLM
         /// emits a remove per store.
         idempotent_stores: bool,
         recurrent_groups: Option<Vec<u32>>,
+        /// Tokens after each block that the worker's registered block hashes
+        /// cover. Stores whose lookahead differs are dropped with a warning,
+        /// because the router cannot match them. `None` checks nothing.
+        hash_lookahead_tokens: Option<u32>,
         /// Opt-in replay recovery that gates readiness on verified continuity.
         /// Cannot be combined with `liveness`.
         recovery: Option<ZmqRecoveryConfig>,
@@ -160,8 +167,10 @@ impl KvEventSource {
                 expected_rank,
                 liveness,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
                 idempotent_stores,
                 recurrent_groups,
+                hash_lookahead_tokens,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -186,8 +195,10 @@ impl KvEventSource {
                             expected_rank,
                             liveness,
                             engine_owned_mm_identity,
+                            mm_request_cache_scope,
                             idempotent_stores,
                             recurrent_groups,
+                            hash_lookahead_tokens,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
@@ -298,6 +309,7 @@ fn publishes_recurrent_checkpoints(
 ) -> Result<bool> {
     let Some(KvEventSourceConfig::Zmq {
         recurrent_groups: Some(groups),
+        mm_request_cache_scope,
         ..
     }) = source_config
     else {
@@ -311,6 +323,12 @@ fn publishes_recurrent_checkpoints(
         (1..=u32::BITS as usize).contains(&groups.len()),
         "Recurrent KV events need between 1 and 32 recurrent groups; got {}",
         groups.len()
+    );
+    // Checkpoints and attention must name the same positional block. Only
+    // attention events carry the token hashes needed to derive routing IDs.
+    anyhow::ensure!(
+        !*mm_request_cache_scope,
+        "recurrent_groups requires native block IDs and cannot be combined with mm_request_cache_scope"
     );
     Ok(true)
 }
@@ -558,12 +576,13 @@ impl KvEventPublisher {
             let publisher_id = event_publisher.publisher_id();
 
             let recovery_endpoint = if let Some(local_indexer) = local_indexer_clone.as_ref() {
-                match start_worker_kv_query_endpoint(
+                match start_worker_kv_query_endpoint_with_status(
                     component.clone(),
                     publisher_id,
                     worker_id,
                     dp_rank,
                     local_indexer.clone(),
+                    None,
                 )
                 .await
                 {
