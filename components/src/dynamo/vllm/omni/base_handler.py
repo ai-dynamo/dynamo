@@ -32,6 +32,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         config,
         default_sampling_params: Dict[str, Any],
         shutdown_event: asyncio.Event | None = None,
+        engine_class: type[AsyncOmni] | None = None,
     ):
         """Initialize handler with AsyncOmni orchestrator.
 
@@ -40,6 +41,8 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
             config: Parsed Config object from args.py.
             default_sampling_params: Default sampling parameters dict.
             shutdown_event: Optional asyncio event for graceful shutdown.
+            engine_class: Engine to build instead of ``AsyncOmni``; the realtime
+                worker passes ``DuplexOmni``.
         """
         logger.info(
             f"Initializing {self.__class__.__name__} for multi-stage pipelines "
@@ -47,7 +50,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         )
 
         omni_kwargs = self._build_omni_kwargs(config)
-        self.engine_client = AsyncOmni(**omni_kwargs)
+        self.engine_client = (engine_class or AsyncOmni)(**omni_kwargs)
 
         # Initialize attributes needed from BaseWorkerHandler
         # We don't call super().__init__() because VllmEngineMonitor expects AsyncLLM,

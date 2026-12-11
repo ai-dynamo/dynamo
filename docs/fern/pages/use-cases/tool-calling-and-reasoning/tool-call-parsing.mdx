@@ -202,9 +202,9 @@ Use this object as the value of `tool_choice`. Every selected name must occur
 in the declared catalog. Dynamo uses the full catalog for prompt rendering and
 the selected tools for tool-call constraints. If the model returns a call
 outside the subset, Dynamo returns an error before exposing that call to the
-client, including during streaming. Use the standard SSE tool-call deltas
-with this option. Dynamo omits the optional early `tool_call_dispatch` event
-for requests with an allowlist.
+client, including during streaming. With `--enable-streaming-tool-dispatch`,
+Dynamo can also emit `tool_call_dispatch` for complete, allowlisted function
+calls. The standard SSE tool-call deltas still arrive in order.
 
 ## Strict Function Schemas
 
@@ -252,6 +252,8 @@ The **Upstream name** field shows where the vLLM or SGLang parser name differs f
         **Parser:** `kimi_k3` (alias `kimi-k3`)
 
         **Notes:** XTML tools and reasoning. Pair with `--dyn-reasoning-parser kimi_k3`. A named `tool_choice` forces `thinking=false` and `enable_thinking=false` before rendering, overriding an explicit request to enable thinking; `reasoning_effort` is retained. This override is specific to the K3 tool parser. See the [Kimi K3 recipe](../../recipes/model-recipes/kimi-k3.mdx).
+
+        For the streaming opt-in and its tradeoffs, see [frontend feature switches](../../reference/components/frontend-configuration.mdx#frontend-feature-switches).
 
         **Responses tool replay:** Replay each returned function-call item with its
         original `call_id` to preserve a model-emitted bare tool name inside a

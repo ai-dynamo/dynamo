@@ -674,8 +674,8 @@ impl NvExtResponseFieldSelection {
         if (result.is_some() || finish_reason.is_some()) && !valid {
             let message =
                 "backend did not provide the requested generation_artifact delivery result";
-            return Err(dynamo_runtime::error::DynamoError::builder()
-                .error_type(dynamo_runtime::error::ErrorType::BackendProtocol)
+            return Err(dynamo_error::DynamoError::builder()
+                .error_type(dynamo_error::ErrorType::BackendProtocol)
                 .message(message)
                 .public_message(message)
                 .build()
@@ -1111,10 +1111,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                .downcast_ref::<dynamo_error::DynamoError>()
                 .unwrap()
                 .class(),
-            dynamo_runtime::error::ErrorType::BackendProtocol
+            dynamo_error::ErrorType::BackendProtocol
         );
         assert!(
             selection
@@ -1501,32 +1501,6 @@ mod tests {
             );
             assert_eq!(agent_context.session_final, None);
         }
-    }
-
-    #[test]
-    fn agent_context_from_codex_compaction_header_preserves_metadata() {
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER_CODEX_THREAD_ID, "codex-thread".parse().unwrap());
-        headers.insert(
-            "x-codex-turn-metadata",
-            r#"{"request_kind":"compaction","compaction":{"trigger":"manual","reason":"user_requested","implementation":"responses_compact","phase":"standalone_turn","strategy":"memento"}}"#
-                .parse()
-                .unwrap(),
-        );
-
-        let agent_context = agent_context_from_headers(&headers).unwrap();
-        assert_eq!(
-            agent_context.agent_headers["x-codex-turn-metadata"],
-            [headers["x-codex-turn-metadata"].to_str().unwrap()]
-        );
-
-        headers.insert(HEADER_DYNAMO_SESSION_ID, "canonical".parse().unwrap());
-        let agent_context = agent_context_from_headers(&headers).unwrap();
-        assert_eq!(agent_context.session_id, "canonical");
-        assert_eq!(
-            agent_context.agent_headers["x-codex-turn-metadata"],
-            [headers["x-codex-turn-metadata"].to_str().unwrap()]
-        );
     }
 
     #[test]

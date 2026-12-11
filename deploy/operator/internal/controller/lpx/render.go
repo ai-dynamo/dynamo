@@ -17,6 +17,8 @@ import (
 	"math/big"
 	"path"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -98,9 +100,56 @@ func (r *graphReconciler) renderPodCliqueSet(
 		component := dgd.GetComponentByName(workload.ServingComponentName())
 		serves := lpx.ServesEndpoint(component)
 		serving := workload.ServingTemplate()
+
+		placed, err := cyborgPlacementApplies(component, workload)
+		if err != nil {
+			return nil, nil, err
+		}
+		if placed && r.config.Namespace.Restricted != "" {
+			return nil, nil, fmt.Errorf("component %q: annotation %s needs cluster-wide Node access, which namespace-restricted mode does not have",
+				component.ComponentName, cyborgPlacementAnnotation)
+		}
+
+		// Grove refuses replica changes during a Coherent update, but each replaced
+		// replica starts with the template count and needs a Cyborg Pod in every fabric pod.
+		if placed && dynamo.GroveCoherentUpdateSelected(pcs) {
+			return nil, nil, fmt.Errorf("component %q: annotation %s is not supported with the Coherent update strategy, which defers the Cyborg capacity that a replaced replica needs",
+				component.ComponentName, cyborgPlacementAnnotation)
+		}
+
 		for _, clique := range rendered.Cliques {
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {
 				clique.Annotations[consts.RestartAnnotation] = token
+			}
+			// Only this controller sets the placement label, the placement gate and the
+			// labels of a pin. An authored label would make a new Pod look placed, and no
+			// controller removes an authored gate. Kubernetes accepts a gate only at Pod
+			// creation, so the gate of a placed Cyborg is in its template.
+			for _, label := range []string{cyborgPlacementLabel, cyborgFabricPodLabel, cyborgFabricPodRankLabel, cyborgReplicaIndexLabel} {
+				delete(clique.Labels, label)
+			}
+			clique.Spec.PodSpec.SchedulingGates = slices.DeleteFunc(slices.Clone(clique.Spec.PodSpec.SchedulingGates), func(gate corev1.PodSchedulingGate) bool {
+				return gate.Name == cyborgPlacementGate
+			})
+			if placed && clique.Name == workload.ConductorTemplate() {
+				clique.Labels[cyborgPlacementLabel] = cyborgPlacementPerFabricPod
+				clique.Spec.PodSpec.SchedulingGates = append(clique.Spec.PodSpec.SchedulingGates, corev1.PodSchedulingGate{Name: cyborgPlacementGate})
+				// The same holds for the pipeline shape: Grove copies an authored stage to
+				// each Pod, and the placement would read that Pod as one with a stage.
+				for _, annotation := range []string{cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+					delete(clique.Annotations, annotation)
+				}
+				// A placed workload has one model, thus one plan and one layout.
+				cyborgPartitions := workload.ModelProjections()[0].CyborgPartitions()
+				layout := make([]string, 0, len(cyborgPartitions))
+				for _, partitions := range cyborgPartitions {
+					layout = append(layout, strconv.Itoa(partitions))
+				}
+				clique.Annotations[cyborgPartitionsAnnotation] = strings.Join(layout, ",")
+			} else {
+				// An authored layout on a PodClique without a placement is not a layout of
+				// this controller.
+				delete(clique.Annotations, cyborgPartitionsAnnotation)
 			}
 			delete(clique.Labels, dynamo.LPXServingLabel)
 			if serves && clique.Name == serving {
