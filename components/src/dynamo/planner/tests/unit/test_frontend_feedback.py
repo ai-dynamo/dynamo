@@ -126,12 +126,16 @@ def test_samples_carry_the_planners_clock():
     series, translator = signals(), feedback()
     scrape(series, 5, ttfts_s=[0.2])
     epoch = 1_700_000_000.0
+    series.origin_s = epoch
     for now in (0, 5, 10):
         series.advance(now)
         translator.observe_fleet(epoch + now, FLEET)
-        samples = translator.samples(series, epoch + now)
+        # After its start a slow Prometheus query makes the planner read its
+        # clock later: the scrape keeps the time it was taken at.
+        samples = translator.samples(series, epoch + now + (3.0 if now else 0.0))
 
     assert samples[-1]["sampled_at_ms"] == pytest.approx((epoch + 5) * 1000.0)
+    assert samples[-1]["interval_start_ms"] == pytest.approx(epoch * 1000.0)
 
 
 def test_a_planner_that_starts_late_reads_from_its_start():
@@ -165,6 +169,19 @@ def test_the_share_within_a_limit_places_its_bucket_by_the_mean(limit, total, ex
     share, _ = share_within(edges, buckets, limit, total)
 
     assert share == pytest.approx(expected)
+
+
+def test_an_objective_above_the_last_edge_reads_the_overflow_bucket_by_its_sum():
+    # Buckets up to 20 ms and an objective of 50 ms: a 30 ms gap is in +Inf.
+    edges = (0.01, 0.02)
+
+    within, _ = share_within(edges, (0.0, 0.0, 4.0), 0.05, total=4 * 0.03)
+    beyond, _ = share_within(edges, (0.0, 0.0, 4.0), 0.05, total=4 * 0.2)
+
+    assert within == pytest.approx(1.0)
+    assert beyond < 0.1
+    # Without the sum nothing places those observations.
+    assert share_within(edges, (0.0, 0.0, 4.0), 0.05)[0] == 0.0
 
 
 def test_an_empty_histogram_has_no_share():

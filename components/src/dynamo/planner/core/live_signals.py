@@ -222,6 +222,9 @@ class LiveSignals:
         self.scrape_interval_s = float(scrape_interval_s)
         self.lag_scrapes = lag_scrapes
         self.max_staleness_s = max_staleness_s
+        # The planner's time at the series' time zero. Replay counts both
+        # from the start of the trace; a live feeder sets its grid origin.
+        self.origin_s = 0.0
         self._now_s = 0.0
         # Bins [0, _fed_bins) hold everything their scrapes will ever show.
         self._fed_bins = 0
@@ -376,11 +379,6 @@ class LiveSignals:
             return False
         newest_s = self._fed_bins * self.scrape_interval_s
         return self._now_s - newest_s > self.max_staleness_s + EPS
-
-    @property
-    def clock_s(self) -> float:
-        """The feeder's clock at the last ``advance``."""
-        return self._now_s
 
     @property
     def readable_lag_s(self) -> float:

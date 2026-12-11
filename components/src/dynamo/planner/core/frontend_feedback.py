@@ -32,7 +32,8 @@ the mean ITL. What it gives approximately:
   name the model.
 
 Samples carry the time of the scrape they describe, which is one scrape lag
-older than the planner's clock.
+older than the planner's clock. The series keep their own clock; its fixed
+origin (``LiveSignals.origin_s``) places a scrape on the planner's.
 """
 
 from __future__ import annotations
@@ -65,6 +66,8 @@ def share_within(
     as widely as the bucket allows: far from the limit they are all on one
     side of it. Their mean is what ``total`` leaves once every other bucket
     is counted at its middle; without ``total`` it is the bucket's middle.
+    A limit above the last edge is held by the +Inf bucket, which has no
+    middle: its observations then count only with ``total``.
     """
     observed = sum(buckets)
     if observed <= 0:
@@ -81,8 +84,16 @@ def share_within(
             holding = (low, edge, buckets[index])
         else:
             elsewhere += middle
-    if edges:
-        elsewhere += buckets[len(edges)] * edges[-1] * 1.5
+    overflow = buckets[len(edges)]
+    if edges and limit > edges[-1] and overflow > 0:
+        # The +Inf bucket holds the limit. Its observations lie above the
+        # last edge, around the mean the sum leaves them.
+        if total is not None:
+            low = edges[-1]
+            mean = max(low, (total - weighted - elsewhere) / overflow)
+            holding = (low, max(limit, 2.0 * mean - low), overflow)
+    elif edges:
+        elsewhere += overflow * edges[-1] * 1.5
     if holding is not None and holding[2] > 0:
         low, high, count = holding
         mean = (low + high) / 2.0
@@ -243,14 +254,14 @@ class FrontendFeedback:
 
     def samples(self, signals: LiveSignals, now_s: float) -> list[dict[str, Any]]:
         """The samples of the scrapes that became readable since the last
-        call, oldest first. ``now_s`` is the planner's clock; the series keep
-        their own, and the samples are stamped on the planner's."""
-        offset = now_s - signals.clock_s
+        call, oldest first. ``now_s`` is the planner's clock; the samples
+        are stamped on it."""
+        offset = signals.origin_s
         step = signals.scrape_interval_s
         if self._next_bin is None:
             # Start with the first scrape interval that begins from now on:
             # GPUs are charged from now on as well.
-            self._next_bin = math.ceil(signals.clock_s / step - 1e-9)
+            self._next_bin = max(0, math.ceil((now_s - offset) / step - 1e-9))
         out: list[dict[str, Any]] = []
         while self._next_bin < signals.readable_bins():
             scrape = signals.scrape_bin(self._next_bin)

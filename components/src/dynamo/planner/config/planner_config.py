@@ -46,7 +46,8 @@ from pydantic import (
 from dynamo.common.ais_perf_model import config_to_dict, load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
-from dynamo.planner.config.defaults import SLAPlannerDefaults
+from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
+from dynamo.planner.config.defaults import MAX_POLICY_FLEETS, SLAPlannerDefaults
 from dynamo.planner.plugins.registry.config import PluginRegistrationConfig
 from dynamo.planner.plugins.types import HoldPolicy
 
@@ -2080,6 +2081,7 @@ class MpcScalingConfig(BaseModel):
     cold_start_seconds: float = Field(
         default=30.0,
         ge=0.0,
+        allow_inf_nan=False,
         description="Time a new worker takes to serve; the plan covers it.",
     )
     max_replicas: int = Field(
@@ -2088,6 +2090,7 @@ class MpcScalingConfig(BaseModel):
     rho_scale: float = Field(
         default=1.0,
         gt=0.0,
+        allow_inf_nan=False,
         description=(
             "Multiplies the efficiency weight: above one gives up more requests "
             "within the objectives for a GPU-second, below one fewer."
@@ -2096,6 +2099,7 @@ class MpcScalingConfig(BaseModel):
     patience: float = Field(
         default=1.0,
         gt=0.0,
+        allow_inf_nan=False,
         description=(
             "Scales what a removal must have saved before a worker is removed."
         ),
@@ -2103,6 +2107,7 @@ class MpcScalingConfig(BaseModel):
     target_margin: Optional[float] = Field(
         default=None,
         gt=0.0,
+        allow_inf_nan=False,
         description=(
             "When set, take the smallest fleet whose predicted latency stays "
             "within this multiple of the objectives, or the closest one."
@@ -2111,6 +2116,7 @@ class MpcScalingConfig(BaseModel):
     burst_sigma: float = Field(
         default=0.0,
         ge=0.0,
+        allow_inf_nan=False,
         description=(
             "Standard deviations of arrivals in one interval that count as "
             "the start of a burst; 0 leaves early burst detection off."
@@ -2121,10 +2127,25 @@ class MpcScalingConfig(BaseModel):
     short_output_itl: Literal["skip", "fail"] = Field(
         default="skip",
         description=(
-            "Whether a request of one output token, which has no ITL, is "
-            "waived or counted as missing the ITL objective."
+            "With feedback 'telemetry': whether a request of one output "
+            "token, which has no ITL, is waived or counted as missing the ITL "
+            "objective. The frontend's series cannot tell such a request "
+            "apart, so 'fail' is refused with feedback 'frontend'."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_feedback(self) -> "MpcScalingConfig":
+        _refuse_unobservable_short_outputs(self, "mpc_scaling")
+        return self
+
+
+def _refuse_unobservable_short_outputs(block: Any, name: str) -> None:
+    if block.feedback == "frontend" and block.short_output_itl == "fail":
+        raise ValueError(
+            f"{name}.short_output_itl 'fail' needs feedback 'telemetry': the "
+            "frontend's series cannot tell a request of one output token apart"
+        )
 
 
 class AgentScalingConfig(BaseModel):
@@ -2170,6 +2191,7 @@ class AgentScalingConfig(BaseModel):
     cold_start_seconds: float = Field(
         default=30.0,
         ge=0.0,
+        allow_inf_nan=False,
         description="Time a new worker takes to serve; told to the model.",
     )
     max_replicas: int = Field(
@@ -2179,12 +2201,21 @@ class AgentScalingConfig(BaseModel):
         default=1, ge=1, description="Most workers a pool changes by in one decision."
     )
     timeout_seconds: float = Field(
-        default=5.0, gt=0.0, description="Time allowed for one decision."
+        default=4.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Time allowed for one decision. Must be shorter than "
+            "plugin_registration.transport.request_timeout_seconds and "
+            "scheduling.tick_max_duration_seconds, which bound the plugin "
+            "call that makes it."
+        ),
     )
     min_confidence: float = Field(
         default=0.0,
         ge=0.0,
         le=1.0,
+        allow_inf_nan=False,
         description="A choice below this confidence leaves the fleet as it is.",
     )
     history_ticks: int = Field(
@@ -2197,22 +2228,29 @@ class AgentScalingConfig(BaseModel):
     short_output_itl: Literal["skip", "fail"] = Field(
         default="skip",
         description=(
-            "Whether a request of one output token, which has no ITL, is "
-            "waived or counted as missing the ITL objective."
+            "With feedback 'telemetry': whether a request of one output "
+            "token, which has no ITL, is waived or counted as missing the ITL "
+            "objective. The frontend's series cannot tell such a request "
+            "apart, so 'fail' is refused with feedback 'frontend'."
         ),
     )
 
     @model_validator(mode="after")
     def _validate_endpoint(self) -> "AgentScalingConfig":
+        _refuse_unobservable_short_outputs(self, "agent_scaling")
         if not self.enabled:
             return self
-        if not self.base_url or not self.model:
+        if not self.base_url or not self.model or not self.model.strip():
             raise ValueError("agent_scaling.enabled requires base_url and model")
-        # Imported on use: the policy module is not needed to load a config.
-        from dynamo.planner.core.agent_scaling import decision_endpoint_origin
-
         decision_endpoint_origin(self.base_url, self.api_key_env)
         return self
+
+
+def _enabled(value: Any) -> bool:
+    """Whether a raw ``enabled`` value validates to true."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "y", "t")
+    return value is True or value == 1
 
 
 @lru_cache(maxsize=None)
@@ -2926,7 +2964,7 @@ class PlannerConfig(BaseModel):
             policy = data.get(name)
             if isinstance(policy, BaseModel):
                 policy = policy.model_dump()
-            if isinstance(policy, dict) and policy.get("enabled") is True:
+            if isinstance(policy, dict) and _enabled(policy.get("enabled")):
                 updated = dict(data)
                 updated["scheduling"] = {
                     **(scheduling or {}),
@@ -3185,13 +3223,14 @@ class PlannerConfig(BaseModel):
                     f"{policy} cannot be combined with retune or burst_scaling, "
                     "which tune the load and throughput loops"
                 )
-            interval = getattr(self, policy).adjustment_interval_seconds
-            ratio = interval / self.scheduling.scale_interval_seconds
-            if abs(ratio - round(ratio)) > 1e-9:
+            settings = getattr(self, policy)
+            interval = settings.adjustment_interval_seconds
+            tick = self.scheduling.scale_interval_seconds
+            ratio = interval / tick if math.isfinite(tick) and tick > 0 else 0.0
+            if round(ratio) < 1 or abs(ratio - round(ratio)) > 1e-9:
                 raise ValueError(
                     f"{policy}.adjustment_interval_seconds={interval} must be a "
-                    "multiple of scheduling.scale_interval_seconds="
-                    f"{self.scheduling.scale_interval_seconds:g}"
+                    f"multiple of scheduling.scale_interval_seconds={tick:g}"
                 )
             if policy == "mpc_scaling":
                 if self.ais_perf_model is None:
@@ -3204,29 +3243,47 @@ class PlannerConfig(BaseModel):
                         "mpc_scaling reads ais_perf_model as perf model configs, "
                         "not as dataset_profiles"
                     )
-            if policy == "agent_scaling" and self.max_gpu_budget <= 0:
-                raise ValueError("agent_scaling requires max_gpu_budget")
+            if policy == "agent_scaling":
+                if self.max_gpu_budget <= 0:
+                    raise ValueError("agent_scaling requires max_gpu_budget")
+                # The plugin call that makes the decision is bounded twice.
+                call = self.plugin_registration.transport.request_timeout_seconds
+                deadline = min(call, self.scheduling.tick_max_duration_seconds)
+                if settings.timeout_seconds >= deadline:
+                    raise ValueError(
+                        f"agent_scaling.timeout_seconds={settings.timeout_seconds:g} "
+                        "must be shorter than plugin_registration.transport."
+                        "request_timeout_seconds and scheduling."
+                        f"tick_max_duration_seconds ({deadline:g})"
+                    )
+            if settings.feedback == "frontend":
+                signals = self.burst_scaling.signals
+                if signals.scrape_interval_seconds != 5.0:
+                    raise ValueError(
+                        f"{policy} reads one feedback sample per scrape of 5 s; "
+                        "burst_scaling.signals.scrape_interval_seconds must be 5"
+                    )
+                if signals.lag_scrapes != 1:
+                    # A sample is one lag old when it becomes readable and up
+                    # to one scrape older when a tick reads it; the policies
+                    # refuse feedback older than 10 s.
+                    raise ValueError(
+                        f"{policy} refuses feedback older than 10 s; "
+                        "burst_scaling.signals.lag_scrapes must be 1"
+                    )
             if (
-                getattr(self, policy).feedback == "frontend"
-                and self.burst_scaling.signals.scrape_interval_seconds != 5.0
+                self.mode == "disagg"
+                and self.max_gpu_budget <= 0
+                and settings.max_replicas**2 > MAX_POLICY_FLEETS
             ):
                 raise ValueError(
-                    f"{policy} reads one feedback sample per scrape of 5 s; "
-                    "burst_scaling.signals.scrape_interval_seconds must be 5"
+                    f"{policy}.max_replicas={settings.max_replicas} leaves more "
+                    f"than {MAX_POLICY_FLEETS} fleets without a GPU budget; "
+                    "lower it or set max_gpu_budget"
                 )
-            floors = (
-                [self.effective_decode_min_endpoint]
-                if self.mode == "agg"
-                else [
-                    self.effective_prefill_min_endpoint,
-                    self.effective_decode_min_endpoint,
-                ]
-            )
-            if max(floors) > getattr(self, policy).max_replicas:
-                raise ValueError(
-                    f"{policy}.max_replicas is below the minimum endpoints "
-                    f"({max(floors)})"
-                )
+            errors = self.fleet_policy_endpoint_errors(*self.active_min_endpoints())
+            if errors:
+                raise ValueError("; ".join(errors))
 
         # Retune-only mode needs both flags explicitly false, so a config that
         # relies on easy-mode forcing keeps autoscaling when retune is added.
@@ -3852,6 +3909,29 @@ class PlannerConfig(BaseModel):
         if self.agent_scaling.enabled:
             return "agent_scaling"
         return None
+
+    def fleet_policy_endpoint_errors(
+        self,
+        prefill_min_endpoint: Optional[int],
+        decode_min_endpoint: Optional[int],
+    ) -> list[str]:
+        """Why the enabled whole-fleet policy cannot plan these minimum
+        endpoints: it plans at most ``max_replicas`` workers of a pool."""
+        policy = self.fleet_policy()
+        floors = [
+            floor
+            for floor in (prefill_min_endpoint, decode_min_endpoint)
+            if floor is not None
+        ]
+        if policy is None or not floors:
+            return []
+        limit = getattr(self, policy).max_replicas
+        if max(floors) <= limit:
+            return []
+        return [
+            f"{policy}.max_replicas ({limit}) is below the minimum endpoints "
+            f"({max(floors)})"
+        ]
 
     def reads_frontend_series(self) -> bool:
         """Whether something reads the frontend's Prometheus series: a

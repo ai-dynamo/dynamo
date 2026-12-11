@@ -1192,18 +1192,14 @@ class OrchestratorEngineAdapter:
         if self._retune_executor is not None:
             self._retune_executor.shutdown(wait=False, cancel_futures=True)
         policy = self._policy_builtin()
-        if policy is not None:
-            try:
+        try:
+            if policy is not None:
                 # Closes what the policy holds, such as its endpoint client.
                 await policy.shutdown()
-            except Exception as exc:
-                log.warning(
-                    "%s shutdown raised %s: %s — continuing shutdown",
-                    policy.plugin_id,
-                    type(exc).__name__,
-                    exc,
-                )
-        await self._orchestrator.shutdown()
+        finally:
+            # The plugins are shut down also when the policy's cleanup
+            # failed; its error is raised after that.
+            await self._orchestrator.shutdown()
 
     # ------------------------------------------------------------------
     # Internal helpers

@@ -67,8 +67,10 @@ class ReplaySignalFeeder:
         self._last_tick_s = 0.0
         # A whole-fleet policy reads every scrape once, as it becomes
         # readable: an observation back-dated into a scrape it has read would
-        # be lost to it. For such a policy a request's observations are
-        # entered when the request completes.
+        # be lost to it, and a completion counted in another scrape than its
+        # latencies would be judged by those of other requests. For such a
+        # policy a request's completion and its observations are entered
+        # together, at the end of the telemetry interval it completed in.
         self._at_completion = planner_config.fleet_policy() is not None
         # (interval_start_s, sampled_at_s, [(ttft_ms, itl_ms | None)],
         #  completions, mean osl, mean isl) since the last scaling tick.
@@ -108,6 +110,9 @@ class ReplaySignalFeeder:
             started = float(traffic.get("num_req") or 0.0)
             done = float(traffic.get("shape_count") or 0.0)
             osl_sum = done * float(traffic.get("avg_osl") or 0.0)
+            if self._at_completion:
+                # Completions are entered with their latencies below.
+                done = osl_sum = 0.0
             for end_s, share in self._scrapes_of(self._last_tick_s, now_s):
                 if share == 1.0:
                     signals.add_started(end_s, started)
@@ -116,13 +121,15 @@ class ReplaySignalFeeder:
                     signals.add_started(end_s, started * share)
                     signals.add_mean("osl", end_s, done * share, osl_sum * share)
         for start_s, end_s, pairs, population, avg_osl, avg_isl in self._inbox:
-            middle_s = (start_s + end_s) / 2.0
+            completed_s = end_s if self._at_completion else (start_s + end_s) / 2.0
             # The feedback keeps at most 64 pairs per interval (a uniform
             # sample): weight them up to the number of completions.
             weight = population / len(pairs)
             self.telemetry_samples += 1
+            if self._at_completion:
+                signals.add_mean("osl", completed_s, population, population * avg_osl)
             for ttft_ms, itl_ms in pairs:
-                self._book(middle_s, ttft_ms, itl_ms, avg_osl, avg_isl, weight)
+                self._book(completed_s, ttft_ms, itl_ms, avg_osl, avg_isl, weight)
         self._inbox.clear()
         signals.advance(now_s)
         self._last_tick_s = now_s

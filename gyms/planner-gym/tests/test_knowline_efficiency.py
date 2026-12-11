@@ -12,7 +12,13 @@ from feedback_fixtures import knowline_context, sample
 httpx = pytest.importorskip("httpx")
 types = pytest.importorskip("dynamo.planner.core.types")
 from autoscaling_arena.adapters.jev import JevAutoscaler  # noqa: E402
+from autoscaling_arena.policy_contracts import (  # noqa: E402
+    FEEDBACK_TELEMETRY_INTERVAL_S,
+    POLICY_CONTRACTS,
+)
+from autoscaling_arena.worker_limits import WorkerLimits  # noqa: E402
 
+from dynamo.planner.core import agent_scaling, outcome_feedback  # noqa: E402
 from dynamo.planner.core.agent_scaling import FleetChoicePolicy  # noqa: E402
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
@@ -22,14 +28,6 @@ MODEL = "PelaAI/KnowLine-31B-Gen1"
 def test_the_gym_and_the_planner_agree_on_what_they_define_twice():
     # The Gym's config checks run without Dynamo, so it keeps its own copy of
     # the feasible fleets, the policy identity and the feedback interval.
-    from autoscaling_arena.policy_contracts import (
-        FEEDBACK_TELEMETRY_INTERVAL_S,
-        POLICY_CONTRACTS,
-    )
-    from autoscaling_arena.worker_limits import WorkerLimits
-
-    from dynamo.planner.core import agent_scaling, outcome_feedback
-
     assert POLICY_CONTRACTS["knowline"] == agent_scaling.POLICY_CONTRACT
     assert (
         FEEDBACK_TELEMETRY_INTERVAL_S == outcome_feedback.COMPLETION_FEEDBACK_INTERVAL_S

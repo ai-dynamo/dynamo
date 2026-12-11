@@ -123,6 +123,7 @@ class PrometheusSignalFeeder:
         if self._origin is None:
             aligned = math.floor(now_wall_s / step) * step
             self._origin = aligned - (self._backfill_points + self._lag) * step
+            self.signals.origin_s = self._origin
         now_s = now_wall_s - self._origin
         target = math.floor(now_s / step + 1e-9) - self._lag
         if model_name is not None and target > self._fed:

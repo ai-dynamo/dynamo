@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
+from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
 from dynamo.common.forward_pass_metrics import (
@@ -19,13 +21,12 @@ from dynamo.common.forward_pass_metrics import (
     ScheduledRequestMetrics,
 )
 from dynamo.common.forward_pass_metrics import encode as encode_fpm
+from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
+from dynamo.planner.config.defaults import MAX_POLICY_FLEETS
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core import agent_scaling, mpc_scaling
-from dynamo.planner.core.agent_scaling import (
-    AgentAutoscaler,
-    decision_endpoint_origin,
-    feasible_fleets,
-)
+from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
+from dynamo.planner.core.base import NativePlannerBase
 from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.outcome_feedback import resident_workers
 from dynamo.planner.core.types import (
@@ -36,6 +37,7 @@ from dynamo.planner.core.types import (
     WorkerCapabilities,
     WorkerCounts,
 )
+from dynamo.planner.environment.state import DeploymentState
 from dynamo.planner.offline.replay_adapter import ReplayPlannerAdapter
 from dynamo.planner.offline.replay_signals import ReplaySignalFeeder
 from dynamo.planner.plugins.builtins import policy_engines
@@ -66,6 +68,7 @@ AGENT = {
     "model": MODEL,
 }
 MPC = {"enabled": True, "feedback": "telemetry"}
+FRONTEND_AGENT = {"enabled": True, "base_url": ENDPOINT, "model": MODEL}
 PERF_MODEL = {"model": "Qwen/Qwen3-0.6B", "system": "h200_sxm", "backend": "vllm"}
 
 
@@ -188,8 +191,6 @@ def stub_perf_model(monkeypatch, fake_engine_factory):
     )
 
     def role_config(role, written):
-        from aisim_core.sdk import ForwardPassPerfModelConfig
-
         return asdict(ForwardPassPerfModelConfig(**{**written, "worker_type": role}))
 
     def capacity_model(**kwargs):
@@ -253,11 +254,56 @@ def test_a_fleet_policy_runs_in_place_of_the_load_and_throughput_loops():
         ),
         ({"agent_scaling": {**AGENT, "max_replicas": 2}, "min_endpoint": 3}, "minimum"),
         ({"mpc_scaling": {"enabled": True}}, "cannot both be enabled"),
+        ({"agent_scaling": {**AGENT, "model": " "}}, "requires base_url and model"),
+        ({"agent_scaling": {**AGENT, "timeout_seconds": float("inf")}}, "finite"),
+        ({"agent_scaling": {**AGENT, "cold_start_seconds": float("inf")}}, "finite"),
+        # The plugin call that makes the decision is cut off after 5 s.
+        ({"agent_scaling": {**AGENT, "timeout_seconds": 5.0}}, "must be shorter"),
+        # A tick far longer than the policy's interval never runs it.
+        ({"scheduling": {"scale_interval_seconds": 1e12}}, "multiple"),
+        (
+            {
+                "agent_scaling": {
+                    **FRONTEND_AGENT,
+                    "short_output_itl": "fail",
+                }
+            },
+            "needs feedback 'telemetry'",
+        ),
+        (
+            {
+                "agent_scaling": FRONTEND_AGENT,
+                "burst_scaling": {"signals": {"lag_scrapes": 2}},
+            },
+            "lag_scrapes must be 1",
+        ),
+        (
+            {
+                "mode": "disagg",
+                "max_gpu_budget": -1,
+                "agent_scaling": None,
+                "ais_perf_model": PERF_MODEL,
+                "mpc_scaling": {**MPC, "max_replicas": 1000},
+            },
+            "lower it or set max_gpu_budget",
+        ),
     ],
 )
-def test_a_fleet_policy_refuses_a_config_it_cannot_run_under(settings, message):
+def test_a_fleet_policy_refuses_a_config_it_cannot_run_under(
+    settings, message, stub_perf_model
+):
+    values = {"agent_scaling": AGENT, **settings}
     with pytest.raises(ValidationError, match=message):
-        config(**{"agent_scaling": AGENT, **settings})
+        config(**{name: value for name, value in values.items() if value is not None})
+
+
+def test_a_quoted_enabled_sets_the_tick_as_an_unquoted_one_does():
+    quoted = config(
+        agent_scaling={**AGENT, "enabled": "true", "adjustment_interval_seconds": 7}
+    )
+
+    assert quoted.agent_scaling.enabled is True
+    assert quoted.scheduling.scale_interval_seconds == 7.0
 
 
 @pytest.mark.parametrize(
@@ -349,9 +395,13 @@ async def test_a_policy_without_completion_feedback_proposes_no_fleet(agent_clie
         config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
     )
 
-    decisions, _ = await run_ticks(engine, 3, feedback=False)
+    decisions, diagnostics = await run_ticks(engine, 3, feedback=False)
 
     assert decisions == {} and agent_client == []
+    # The tick records why the fleet was held.
+    assert all(
+        "agent_scale_no_feedback" in tick.short_circuit_reason for tick in diagnostics
+    )
 
 
 async def test_a_failed_decision_holds_the_fleet_and_is_recorded_with_the_tick(
@@ -384,15 +434,109 @@ async def test_a_failed_decision_holds_the_fleet_and_is_recorded_with_the_tick(
         assert "agent_scale_failed" in tick.short_circuit_reason
 
 
-def test_telemetry_sampled_at_another_interval_is_refused(agent_client):
+def test_telemetry_sampled_more_often_is_joined_into_the_policys_interval(
+    agent_client,
+):
+    # A replay that captures telemetry every second hands the policy those
+    # samples: it still reads one per 5 s.
     engine = OrchestratorEngineAdapter(
         config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
     )
     callback, _ = engine.completion_feedback_request()
-    one_second = {**sample(1), "interval_start_ms": 0}
+    feedback = engine._builtins["agent_propose"]._policy()._policy.feedback
+    callback(sample(0))
+    for second in range(1, 6):
+        callback(
+            {
+                **sample(
+                    second, completed=2 * second, good=second, pairs=[(90.0, 12.0)]
+                ),
+                "interval_start_ms": (second - 1) * 1000,
+            }
+        )
+        assert (feedback.latest["sampled_at_ms"] == 5000) is (second == 5)
 
-    with pytest.raises(ValueError, match="sampled every 1 s"):
-        callback(one_second)
+    interval = feedback.latest_interval
+    assert (interval.start_s, interval.end_s) == (0.0, 5.0)
+    assert (interval.completed, interval.good) == (10, 5)
+    assert len(feedback.latest["completion_feedback"]["latency_samples"]) == 5
+
+
+def test_telemetry_sampled_less_often_is_refused(agent_client):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
+    )
+    callback, _ = engine.completion_feedback_request()
+    callback(sample(0))
+
+    with pytest.raises(ValueError, match="add up to 10 s"):
+        callback({**sample(10), "interval_start_ms": 0})
+
+
+async def test_an_unexpected_error_in_a_policy_is_a_failed_plugin_call(
+    agent_client, monkeypatch
+):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
+    )
+
+    async def defect(*_):
+        raise KeyError("a defect, not a decision that failed")
+
+    monkeypatch.setattr(agent_scaling.AgentAutoscaler, "tick", defect)
+
+    _, diagnostics = await run_ticks(engine, 1)
+
+    # Not a rejected proposal: the pipeline counts a failed call.
+    assert diagnostics[0].short_circuit_reason == ""
+
+
+async def test_a_runtime_change_of_the_budget_rebuilds_the_policy(agent_client):
+    planner = config(agent_scaling=AGENT, max_gpu_budget=16)
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+    callback, _ = engine.completion_feedback_request()
+    plugin = engine._builtins["agent_propose"]
+    tick = engine.initial_tick(0.0)
+    for at in (0, 5, 10, 15):
+        callback(sample(at, d=2))
+    effects = await engine.tick(tick, tick_input(15.0, workers=2))
+    first = plugin._policy()
+    # 16 GPUs hold two 8-GPU workers: a third is not among the options.
+    assert "p=0,d=3" not in agent_client[-1]["questions"]["fleet"]["criteria"]
+
+    planner.max_gpu_budget = 32
+    for at in (20, 25, 30):
+        callback(sample(at, d=2))
+    effects = await engine.tick(effects.next_tick, tick_input(30.0, workers=2))
+    await engine.shutdown()
+
+    assert plugin._policy() is not first
+    assert effects.scale_to.num_decode == 3
+    assert "p=0,d=3" in agent_client[-1]["questions"]["fleet"]["criteria"]
+
+
+async def test_a_policys_shutdown_error_is_raised_after_the_plugins_shut_down(
+    agent_client, monkeypatch
+):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
+    )
+    stopped = []
+
+    async def failing_shutdown(_):
+        raise OSError("endpoint client did not close")
+
+    async def orchestrator_shutdown():
+        stopped.append("plugins")
+
+    monkeypatch.setattr(
+        policy_engines.BuiltinAgentPropose, "shutdown", failing_shutdown
+    )
+    monkeypatch.setattr(engine._orchestrator, "shutdown", orchestrator_shutdown)
+
+    with pytest.raises(OSError, match="did not close"):
+        await engine.shutdown()
+    assert stopped == ["plugins"]
 
 
 async def test_the_mpc_policy_plans_with_the_deployments_limits(stub_perf_model):
@@ -615,6 +759,40 @@ async def test_an_answer_the_decision_log_cannot_hold_is_not_applied(tmp_path):
     assert row["status"] == "error" and row["error_stage"] == "strict_json"
 
 
+async def test_a_fleet_below_its_minimum_is_brought_up_to_it_without_a_decision(
+    tmp_path,
+):
+    def unreachable(request):
+        raise AssertionError("no decision to make")
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(unreachable), base_url=ENDPOINT
+    )
+    log = tmp_path / "decisions.jsonl"
+    policy = agent(client, min_decode=2, decision_log=log)
+    # One worker is running and telemetry says so: below the minimum of two.
+    policy.on_telemetry(sample(5, d=1))
+
+    effects = await policy.tick(ScheduledTick(at_s=5.0), tick_input(5.0, workers=1))
+    await policy.shutdown()
+
+    assert effects.scale_to.num_decode == 2
+    assert json.loads(log.read_text())["response_source"] == "bounds_repair"
+
+
+def test_fleets_are_not_enumerated_beyond_the_limit():
+    with pytest.raises(ValueError, match=f"more than {MAX_POLICY_FLEETS} fleets"):
+        feasible_fleets(
+            topology="disagg",
+            gpu_budget=10**9,
+            prefill_gpus=1,
+            decode_gpus=1,
+            max_prefill=1000,
+            max_decode=1000,
+            max_total=10**6,
+        )
+
+
 async def test_an_answer_outside_the_options_is_not_applied():
     policy = agent(answering(choice="p=0,d=4"))
 
@@ -657,8 +835,6 @@ def test_a_key_may_go_to_https_or_to_loopback():
 
 
 # ---- feedback from the frontend's series ----------------------------------- #
-
-FRONTEND_AGENT = {"enabled": True, "base_url": ENDPOINT, "model": MODEL}
 
 
 def frontend_series(until_s, *, ttft_s=0.05, itl_s=0.01):
@@ -737,7 +913,11 @@ async def test_the_mpc_policy_decides_on_the_frontend_series(stub_perf_model):
 
     _, diagnostics = await frontend_ticks(engine, frontend_series(60), 6)
 
-    assert all(tick.short_circuit_reason == "" for tick in diagnostics)
+    # The first scrape that began after the planner started is readable at
+    # 15 s; until then the ticks record that there is no feedback.
+    reasons = [tick.short_circuit_reason for tick in diagnostics]
+    assert all("mpc_scale_no_feedback" in reason for reason in reasons[:2])
+    assert reasons[2:] == [""] * 4
     controller = engine._builtins["mpc_propose"]._policy()
     assert controller._observed_outcomes["completed_requests"] == 40
     assert controller._observed_outcomes["good_rate"] == 1.0
@@ -781,3 +961,49 @@ def test_replay_enters_a_requests_latencies_when_it_completes_for_a_policy():
     assert sum(completion.ttft_buckets) == 1 and sum(earlier.ttft_buckets) == 0
     assert completion.ttft_sum_s == pytest.approx(0.2)
     assert sum(completion.itl_buckets) == pytest.approx(999)
+    # The completion is counted in the scrape that holds its latencies, not
+    # spread over the ticks.
+    assert completion.completed == 1
+
+
+# ---- the live host --------------------------------------------------------- #
+
+
+class _LiveEnvironment:
+    def __init__(self):
+        self.state = DeploymentState()
+        self.state.decode.num_gpus = 8
+
+    def deployment_state(self):
+        return self.state
+
+
+def live_planner(**settings):
+    values = {
+        "namespace": "test-ns",
+        "environment": "virtual",
+        "metric_reporting_prometheus_port": 0,
+        "live_dashboard_port": 0,
+        "control_api_port": 0,
+        **settings,
+    }
+    with patch("dynamo.planner.core.base.PlannerPrometheusMetrics"):
+        return NativePlannerBase(None, config(**values), _LiveEnvironment())
+
+
+def test_a_live_planner_refuses_feedback_only_replay_delivers():
+    with pytest.raises(ValueError, match="'telemetry' is replay-only"):
+        live_planner(agent_scaling=AGENT)
+
+    assert live_planner(agent_scaling=FRONTEND_AGENT).config.reads_frontend_series()
+
+
+async def test_a_runtime_minimum_above_the_policys_replicas_is_refused():
+    planner = live_planner(
+        agent_scaling={**FRONTEND_AGENT, "max_replicas": 2}, min_endpoint=1
+    )
+
+    with pytest.raises(Exception, match="max_replicas .2. is below"):
+        await planner.patch_min_endpoints({"min_endpoint": 3})
+    assert planner.config.min_endpoint == 1
+    assert (await planner.patch_min_endpoints({"min_endpoint": 2}))["min_endpoint"] == 2

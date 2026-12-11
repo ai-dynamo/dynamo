@@ -18,19 +18,18 @@ model. See gyms/planner-gym/docs/dynamo-agent.md for the decision contract.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import math
 import os
-import re
 import ssl
 import time
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
+from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
+from dynamo.planner.config.defaults import MAX_POLICY_FLEETS
 from dynamo.planner.core.fleet_signals import (
     Role,
     aggregate_kv_util,
@@ -59,6 +58,12 @@ except ImportError:  # the client is needed only when the policy runs
 # Identity of the decision request: what the model is told and asked.
 POLICY_CONTRACT = "joint-fleet-measured-efficiency-v2"
 DECISION_PATH = "/v1/systemone"
+# What a failed call or an invalid answer raises: the fleet is then held.
+_DECISION_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError,
+    TypeError,
+    asyncio.TimeoutError,
+) + ((httpx.HTTPError,) if httpx is not None else ())
 
 
 def feasible_fleets(
@@ -89,6 +94,11 @@ def feasible_fleets(
     if topology == "disagg":
         p_max = min(max_total, max_prefill or max_total, gpu_budget // prefill_gpus)
         prefills = range(min_prefill, p_max + 1)
+    if len(prefills) * max(0, d_max - min_decode + 1) > MAX_POLICY_FLEETS:
+        raise ValueError(
+            "the replica bounds and the GPU budget leave more than "
+            f"{MAX_POLICY_FLEETS} fleets; lower max_replicas or set max_gpu_budget"
+        )
     return tuple(
         (p, d)
         for p in prefills
@@ -234,17 +244,27 @@ def fleet_snapshot(
 ) -> dict[str, Any]:
     """What one tick observed of each pool and of the traffic."""
     pools = {}
+    wc, fpm = tick_input.worker_counts, tick_input.fpm_observations
     for role in ("prefill", "decode") if mode == "disagg" else ("decode",):
-        wc = tick_input.worker_counts
+        prefill = role == "prefill"
         observed_pool: Any = "all" if mode == "agg" else role
-        fpm = tick_input.fpm_observations
-        observations = getattr(fpm, role, None) if fpm else None
-        ready = getattr(wc, f"ready_num_{role}", None)
+        observations = None
+        if fpm is not None:
+            observations = fpm.prefill if prefill else fpm.decode
+        ready = expected = scaling = None
+        if wc is not None:
+            ready = wc.ready_num_prefill if prefill else wc.ready_num_decode
+            expected = wc.expected_num_prefill if prefill else wc.expected_num_decode
+            scaling = (
+                wc.prefill_scaling_in_progress
+                if prefill
+                else wc.decode_scaling_in_progress
+            )
         queue = aggregate_queue_depth(fpm, pool=observed_pool) if observations else None
         pools[role] = {
             "ready": ready,
-            "expected": getattr(wc, f"expected_num_{role}", None),
-            "scaling_in_progress": getattr(wc, f"{role}_scaling_in_progress", None),
+            "expected": expected,
+            "scaling_in_progress": scaling,
             "waiting_requests": queue,
             "waiting_requests_per_ready_worker": (
                 queue / ready if queue is not None and ready else None
@@ -308,56 +328,6 @@ def validate_answer(answer: Any, options: dict[str, Any]) -> None:
         raise ValueError("Choice probability mass exceeds rounding tolerance")
     if probabilities[answer["choice"]] < max(probabilities.values()):
         raise ValueError("Choice selection is not a highest-probability option")
-
-
-def _is_loopback(hostname: str) -> bool:
-    host = hostname.rstrip(".").lower()
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def decision_endpoint_origin(base_url: Any, api_key_env: Any = None) -> str:
-    """Validate the decision endpoint before a client is created for it."""
-    if not isinstance(base_url, str) or not base_url or base_url != base_url.strip():
-        raise ValueError("agent scaling requires an explicit base_url")
-    try:
-        url = urlsplit(base_url)
-        port = url.port
-    except ValueError as exc:
-        raise ValueError("invalid decision endpoint URL") from exc
-    if (
-        url.scheme not in {"http", "https"}
-        or not url.hostname
-        or url.username is not None
-        or url.password is not None
-        or url.path not in {"", "/"}
-        or url.query
-        or url.fragment
-        or port == 0
-        or any(char.isspace() for char in base_url)
-    ):
-        raise ValueError(
-            "base_url must be an HTTP(S) origin without credentials or a path"
-        )
-    if api_key_env is not None and (
-        not isinstance(api_key_env, str)
-        or re.fullmatch(r"[A-Z_][A-Z0-9_]*", api_key_env) is None
-    ):
-        raise ValueError("api_key_env must name an environment variable")
-    # The bearer token must not cross a network in clear text.
-    if (
-        api_key_env is not None
-        and url.scheme != "https"
-        and not _is_loopback(url.hostname)
-    ):
-        raise ValueError(
-            "api_key_env requires an https base_url unless the endpoint is on loopback"
-        )
-    return base_url.rstrip("/")
 
 
 def decision_http_client(
@@ -473,7 +443,7 @@ class AgentAutoscaler:
         self._failure_mode = failure_mode
         self._context = context
         self._policy = FleetChoicePolicy(mode, context, self._bounds, step)
-        self._log = decision_log.open("a", encoding="utf-8") if decision_log else None
+        self._log_path = decision_log
 
     def on_telemetry(self, sample) -> None:
         self._policy.feedback.observe(sample)
@@ -493,6 +463,35 @@ class AgentAutoscaler:
         response.raise_for_status()
         return response.json()
 
+    def _effects(
+        self, scheduled_tick: ScheduledTick, target: dict[Role, int]
+    ) -> PlannerEffects:
+        return PlannerEffects(
+            scale_to=ScalingDecision(
+                num_prefill=target.get("prefill"), num_decode=target["decode"]
+            ),
+            next_tick=self.initial_tick(scheduled_tick.at_s + self._interval),
+        )
+
+    def _record(self, record: dict[str, Any]) -> None:
+        if self._log_path is not None:
+            with self._log_path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(record, allow_nan=False) + "\n")
+
+    def _observed_fleet(self, tick_input: TickInput) -> dict[str, int | None]:
+        """Workers of each pool as observed: expected, else ready."""
+        wc = tick_input.worker_counts
+        if wc is None:
+            return {role: None for role in self._roles}
+        counts = {
+            "prefill": (wc.expected_num_prefill, wc.ready_num_prefill),
+            "decode": (wc.expected_num_decode, wc.ready_num_decode),
+        }
+        return {
+            role: counts[role][0] if counts[role][0] is not None else counts[role][1]
+            for role in self._roles
+        }
+
     async def tick(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
     ) -> PlannerEffects:
@@ -503,10 +502,31 @@ class AgentAutoscaler:
             )
             for role in self._roles
         }
-        for role in self._roles:
-            lo, hi = self._bounds[role]
-            if not lo <= current[role] <= hi:
-                raise ValueError("observed fleet is outside configured replica bounds")
+        bounded = {
+            role: min(current[role], self._bounds[role][1]) for role in self._roles
+        }
+        observed = self._observed_fleet(tick_input)
+        if any(
+            observed[role] is not None and observed[role] != bounded[role]
+            for role in self._roles
+        ):
+            # A fleet outside the replica bounds is brought back inside them:
+            # there is no decision to make, and its telemetry would not match
+            # a fleet within the bounds.
+            self._record(
+                {
+                    "schema_version": 1,
+                    "base_url": self._base_url,
+                    "tick_s": scheduled_tick.at_s,
+                    "status": "ok",
+                    "response_source": "bounds_repair",
+                    "targets": bounded,
+                }
+            )
+            self._history.append(
+                {**snapshot, "targets": bounded, "decision_status": "ok"}
+            )
+            return self._effects(scheduled_tick, bounded)
         questions = self._policy.decision_inputs(snapshot, current, self._history)
         options = questions["fleet"]["criteria"]
         payload = {
@@ -573,46 +593,35 @@ class AgentAutoscaler:
                 target = {role: fleet[role + "_workers"] for role in self._roles}
             else:
                 record["gated"] = True
-        except BaseException as exc:
+        except _DECISION_ERRORS as exc:
             # A failed call or an invalid answer leaves the fleet as it is.
-            # Anything else, cancellation included, interrupted the decision.
-            expected = isinstance(
-                exc, (ValueError, TypeError, asyncio.TimeoutError)
-            ) or (httpx is not None and isinstance(exc, httpx.HTTPError))
-            # A category, never exception text or an HTTP body that could
-            # include credentials.
-            record.update(
-                status="error" if expected else "interrupted",
-                error_type=type(exc).__name__,
-                error_stage=stage,
-            )
-            record.pop("answer", None)
-            if not expected:
-                raise
+            # The record keeps a category, never exception text or an HTTP
+            # body that could include credentials.
             failure = type(exc).__name__
+            record.update(status="error", error_type=failure, error_stage=stage)
+            record.pop("answer", None)
+        except asyncio.CancelledError:
+            record.update(
+                status="interrupted", error_type="CancelledError", error_stage=stage
+            )
+            raise
+        except Exception as exc:
+            record.update(
+                status="interrupted", error_type=type(exc).__name__, error_stage=stage
+            )
+            raise
         finally:
             record.update(wall_latency_s=time.perf_counter() - started, targets=target)
-            if self._log:
-                self._log.write(json.dumps(record, allow_nan=False) + "\n")
-                self._log.flush()
+            self._record(record)
         self._history.append(
             {**snapshot, "targets": target, "decision_status": record["status"]}
         )
         if failure and self._failure_mode == "raise":
             raise RuntimeError(f"agent decision failed ({failure})") from None
-        return PlannerEffects(
-            scale_to=ScalingDecision(
-                num_prefill=target.get("prefill"), num_decode=target["decode"]
-            ),
-            next_tick=self.initial_tick(scheduled_tick.at_s + self._interval),
-        )
+        return self._effects(scheduled_tick, target)
 
     async def shutdown(self) -> None:
-        try:
-            await self._client.aclose()
-        finally:
-            if self._log:
-                self._log.close()
+        await self._client.aclose()
 
 
 __all__ = [

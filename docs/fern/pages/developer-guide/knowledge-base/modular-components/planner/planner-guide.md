@@ -247,8 +247,8 @@ which compares them with the Planner's loops on 60 traces.
 
 | Policy | How it decides | Needs |
 |---|---|---|
-| `mpc_scaling` | Forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with the performance model over a horizon that covers the cold-start delay, and takes the fleet with the most good requests per GPU-second | `ais_perf_model` |
-| `agent_scaling` | Sends the admissible fleets and the measured outcomes to a decision model, and applies its choice at or above `min_confidence` | A decision endpoint and `max_gpu_budget` |
+| `mpc_scaling` | Forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with the performance model over a horizon that covers the cold-start delay, and takes the fleet with the most good requests per GPU-second | `ais_perf_model`, written as perf model configs and not as `dataset_profiles` |
+| `agent_scaling` | Sends the admissible fleets and the measured outcomes to a decision model, and applies its choice at or above `min_confidence` | A decision endpoint and a positive `max_gpu_budget` |
 
 ```yaml
 mode: agg
@@ -273,9 +273,13 @@ itl_ms: 50
 max_gpu_budget: 40
 agent_scaling:
   enabled: true
-  base_url: http://127.0.0.1:8000
+  base_url: http://127.0.0.1:18080
   model: PelaAI/KnowLine-31B-Gen1
 ```
+
+`base_url` is the address at which the Planner reaches the decision server. `127.0.0.1:18080` is
+the server of the [Dynamo-Agent guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/dynamo-agent.md)
+on the Planner's own host; a Planner in a pod needs the server's Service address.
 
 Each policy is a builtin plugin of the [runtime pipeline](planner-design.md#runtime-pipeline):
 it proposes absolute replica targets, and the minimum endpoints, the GPU budget, and the later
@@ -287,21 +291,27 @@ Requirements and limits:
   the load and throughput loops off, and cannot enable the other policy, `retune`, or
   `burst_scaling`.
 - Both learn from the outcomes of completed requests, and neither substitutes a guess for a
-  missing measurement: without feedback a policy proposes no fleet.
+  missing measurement: without feedback a policy holds the fleet, and the tick records a
+  rejected proposal (`mpc_scale_no_feedback` or `agent_scale_no_feedback`).
 - `feedback: frontend`, the default, reads the outcomes from the frontend's Prometheus series,
   one 5-second scrape at a time: the completed requests and the TTFT and ITL histograms. A live
   Planner reads them from Prometheus, and replay emulates them. The share of requests within an
   objective is read from the histogram bucket that holds it, so its resolution is the bucket
   width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
   gaps, not requests. Prometheus must scrape the frontend every 5 seconds
-  (`burst_scaling.signals.scrape_interval_seconds`). While it returns nothing newer than 10
-  seconds, the policy holds the fleet.
+  (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
+  (`lag_scrapes: 1`). While the newest sample is older than 10 seconds, the policy holds the
+  fleet; `burst_scaling.signals.max_staleness_seconds` does not change that limit.
 - `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
-  only. It is scored against the SLA of the replay, so set that to the Planner's `ttft_ms` and
-  `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or `evaluation.sla`).
+  only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
+  that to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or
+  `evaluation.sla`).
+- A fleet outside the minimum endpoints or `max_replicas` is first brought back inside them.
+  `agent_scaling` does that without asking the model.
 - On 24 short traces of the Autoscaling Gym, `mpc_scaling` on the emulated frontend series
   reached 97% of the goodput per GPU it reaches on telemetry feedback (77% on the worst trace).
-- The sections are fixed at startup.
+- The sections are fixed at startup. A runtime change of the GPU budget or of the minimum
+  endpoints applies from the next decision; a minimum above `max_replicas` is rejected.
 
 | Next | Guide |
 |---|---|

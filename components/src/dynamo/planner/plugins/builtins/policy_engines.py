@@ -26,6 +26,7 @@ import logging
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
+from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import ForwardPassMetrics
 from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.planner.config.planner_config import (
@@ -34,7 +35,7 @@ from dynamo.planner.config.planner_config import (
     ais_perf_model_role_config,
 )
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
-from dynamo.planner.core.frontend_feedback import FrontendFeedback
+from dynamo.planner.core.frontend_feedback import MAX_PAIRS, FrontendFeedback
 from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.mpc_scaling import AISCapacityModel, MPCAutoscaler
 from dynamo.planner.core.outcome_feedback import COMPLETION_FEEDBACK_INTERVAL_S
@@ -61,6 +62,50 @@ from dynamo.planner.plugins.types import (
 
 log = logging.getLogger(__name__)
 
+# What a policy raises for a decision it cannot make: feedback that is stale
+# or does not match the fleet, a failed call of the decision model. The fleet
+# is then held and the tick records it. Any other exception is a defect and
+# reaches the pipeline as a failed plugin call.
+_DECISION_FAILURES = (ValueError, RuntimeError)
+
+
+def _joined(samples: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """One feedback sample over the interval that ``samples`` cover together."""
+    last = samples[-1]
+    pairs = [
+        pair
+        for sample in samples
+        for pair in sample["completion_feedback"]["latency_samples"]
+    ]
+    population = sum(
+        sample["completion_feedback"]["latency_population"] for sample in samples
+    )
+    if len(pairs) > MAX_PAIRS:
+        step = len(pairs) / MAX_PAIRS
+        pairs = [pairs[int(index * step)] for index in range(MAX_PAIRS)]
+    traffic = dict(last["traffic"])
+    for mean, count in (("avg_ttft_ms", "ttft_count"), ("avg_itl_ms", "itl_count")):
+        observed = sum(sample["traffic"][count] for sample in samples)
+        traffic[count] = observed
+        traffic[mean] = (
+            sum(
+                sample["traffic"][mean] * sample["traffic"][count] for sample in samples
+            )
+            / observed
+            if observed
+            else 0.0
+        )
+    return {
+        **last,
+        "interval_start_ms": samples[0]["interval_start_ms"],
+        "traffic": traffic,
+        "completion_feedback": {
+            **last["completion_feedback"],
+            "latency_samples": pairs,
+            "latency_population": population,
+        },
+    }
+
 
 def _gpus_per_worker(capabilities: Optional[EngineCapabilities], pool: str) -> int:
     gpus = capabilities.resolved_gpu_cost_per_replica if capabilities else None
@@ -83,8 +128,6 @@ def _role_perf_config(
         if role not in spec.roles:
             raise ValueError(f"mpc_scaling needs ais_perf_model.roles.{role}")
         return dict(spec.roles[role])
-    from dynamo.common.ais_perf_model import engine_perf_config
-
     return ais_perf_model_role_config(role, engine_perf_config(spec, role))
 
 
@@ -105,8 +148,14 @@ class _PolicyEnginePropose:
         self._capabilities = capabilities
         self._clock = clock
         self._engine: Any = None
+        # The limits the policy was built with; a runtime update changes them.
+        self._built_for: Optional[tuple[int, int, int]] = None
         self._feedback_seen = False
         self._warned = False
+        # Telemetry samples finer than the policy's interval, until they
+        # make up one interval; and the last sample handed to the policy.
+        self._partial: list[Mapping[str, Any]] = []
+        self._last_sample: Optional[Mapping[str, Any]] = None
         # The frontend's series and what turns them into feedback samples.
         self._series: Optional[LiveSignals] = None
         self._frontend_feedback: Optional[FrontendFeedback] = None
@@ -122,12 +171,43 @@ class _PolicyEnginePropose:
     def _build(self) -> Any:
         raise NotImplementedError
 
+    def _limits_key(self) -> tuple[int, int, int]:
+        config = self._config
+        return (
+            config.max_gpu_budget,
+            config.effective_prefill_min_endpoint,
+            config.effective_decode_min_endpoint,
+        )
+
     def _policy(self) -> Any:
         # Built on first use: the workers' capabilities can arrive after the
         # planner's engine is constructed.
         if self._engine is None:
+            self._built_for = self._limits_key()
             self._engine = self._build()
         return self._engine
+
+    async def _rebuild_for_new_limits(self) -> None:
+        """Build the policy again when the GPU budget or the minimum
+        endpoints were changed at runtime: the fleets it may choose are
+        fixed when it is built. It starts again from the feedback at hand."""
+        if self._engine is None or self._built_for == self._limits_key():
+            return
+        log.info("%s: the fleet limits changed; rebuilding the policy", self.plugin_id)
+        retired, self._engine = self._engine, None
+        self._frontend_feedback = None
+        self._feedback_seen = False
+        await retired.shutdown()
+        if self.reads_telemetry and self._last_sample is not None:
+            # The counters go on from the last sample, as from a baseline.
+            last = self._last_sample
+            self._deliver(
+                {
+                    **last,
+                    "kind": "baseline",
+                    "interval_start_ms": last["sampled_at_ms"],
+                }
+            )
 
     def _limits(self) -> dict[str, int]:
         """Replica bounds and GPU costs of the deployment's pools."""
@@ -178,16 +258,34 @@ class _PolicyEnginePropose:
         return COMPLETION_FEEDBACK_INTERVAL_S
 
     def on_completion_feedback(self, sample: Mapping[str, Any]) -> None:
-        """Take one telemetry sample that carries ``completion_feedback``."""
-        if sample.get("kind") == "periodic":
-            sampled_s = (sample["sampled_at_ms"] - sample["interval_start_ms"]) / 1000.0
-            if abs(sampled_s - COMPLETION_FEEDBACK_INTERVAL_S) > 1e-3:
-                raise ValueError(
-                    f"{self.plugin_id} reads completion feedback sampled every "
-                    f"{COMPLETION_FEEDBACK_INTERVAL_S:g} s; this telemetry is "
-                    f"sampled every {sampled_s:g} s"
-                )
+        """Take one telemetry sample that carries ``completion_feedback``.
+
+        The policies read one sample per ``COMPLETION_FEEDBACK_INTERVAL_S``.
+        Samples of a finer telemetry are joined into one per interval, so a
+        replay that also captures telemetry at its own rate runs the same.
+        """
+        if sample.get("kind") == "baseline":
+            self._deliver(sample)
+            return
+        interval_ms = COMPLETION_FEEDBACK_INTERVAL_S * 1000.0
+        self._partial.append(sample)
+        covered_ms = sample["sampled_at_ms"] - self._partial[0]["interval_start_ms"]
+        if covered_ms > interval_ms + 1.0:
+            self._partial.clear()
+            raise ValueError(
+                f"{self.plugin_id} reads one completion feedback sample per "
+                f"{COMPLETION_FEEDBACK_INTERVAL_S:g} s; the samples of this "
+                f"telemetry add up to {covered_ms / 1000.0:g} s instead"
+            )
+        # The last sample of a replay can end before a whole interval.
+        if covered_ms >= interval_ms - 1.0 or sample.get("kind") == "final":
+            joined = sample if len(self._partial) == 1 else _joined(self._partial)
+            self._partial.clear()
+            self._deliver(joined)
+
+    def _deliver(self, sample: Mapping[str, Any]) -> None:
         self._feedback_seen = True
+        self._last_sample = sample
         self._policy().on_telemetry(sample)
 
     def _decode_frames(
@@ -250,11 +348,13 @@ class _PolicyEnginePropose:
     async def Propose(self, req: ProposeStageRequest) -> ProposeStageResponse:
         now_s = self._clock.now()
         try:
+            await self._rebuild_for_new_limits()
             tick_input = self._tick_input(req, now_s)
             if not self.reads_telemetry:
                 self._read_frontend_series(tick_input)
             if not self._feedback_seen:
-                # Neither policy substitutes a guess for a missing measurement.
+                # Neither policy substitutes a guess for a missing
+                # measurement: the fleet is held, and the tick records why.
                 if not self._warned:
                     log.warning(
                         "%s has received no completion feedback yet; it "
@@ -265,9 +365,11 @@ class _PolicyEnginePropose:
                         else "frontend's Prometheus series",
                     )
                     self._warned = True
-                return ProposeStageResponse(accept=AcceptResult())
+                return ProposeStageResponse(
+                    reject=RejectResult(reason=f"{self.reason}_no_feedback")
+                )
             effects = await self._policy().tick(ScheduledTick(at_s=now_s), tick_input)
-        except Exception as exc:
+        except _DECISION_FAILURES as exc:
             # A decision that failed holds the fleet for this tick, and says
             # so: a reject is recorded with the tick, where an exception would
             # only trip the plugin's circuit breaker.
