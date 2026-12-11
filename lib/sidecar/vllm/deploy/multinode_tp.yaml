@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode vLLM tensor parallelism (TP) with explicit leader and worker templates.
+# Multinode vLLM tensor parallelism (TP) with explicit leader and worker templates.
 # Each engine group spans two Pods with the multiprocessing executor. Only the
 # leader runs the Dynamo sidecar. The worker runs a headless engine that holds
 # the remaining TP ranks.

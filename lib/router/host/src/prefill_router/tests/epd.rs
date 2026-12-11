@@ -252,7 +252,7 @@ impl ConditionalFixture {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             None,
         )

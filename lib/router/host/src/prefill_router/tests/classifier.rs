@@ -362,7 +362,7 @@ impl DisaggFixture {
                 None,
                 "prefill",
                 None,
-                false,
+                0,
                 None,
                 None,
             )
@@ -456,7 +456,7 @@ impl DisaggFixture {
                 None,
                 "decode",
                 None,
-                false,
+                0,
                 None,
                 None,
             )
