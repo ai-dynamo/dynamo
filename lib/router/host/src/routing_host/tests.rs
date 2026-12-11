@@ -193,7 +193,7 @@ async fn builtin_host_constructs_only_declared_capabilities() {
     let mut guard: RequestGuard = RequestGuard::new_builtin(
         Arc::clone(&host.request_metrics),
         selection.worker_id,
-        Some(selection.reservation),
+        selection.reservation,
         None,
         &request(),
     );
@@ -5202,6 +5202,303 @@ async fn exhausted_migration_aborts_parked_lifecycle_with_worker_failure() {
     harness.runtime.shutdown();
 }
 
+/// Decode workers. Each attempt streams one token, `[attempt]`. The first
+/// `held` attempts then stay open until the router stops them, as decode does
+/// while prefill is still finishing; later attempts finish.
+struct DecodeDispatch {
+    held: usize,
+    attempts: AtomicUsize,
+}
+
+impl DecodeDispatch {
+    fn holding(held: usize) -> Self {
+        Self {
+            held,
+            attempts: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for DecodeDispatch {
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (_, context) = request.transfer(());
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let held = attempt <= self.held;
+        let token = Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![u32::try_from(attempt).unwrap()],
+            finish_reason: (!held).then_some(FinishReason::Stop),
+            ..Default::default()
+        });
+        let token = stream::once(async move { token });
+        let stream: ManyOut<Annotated<LLMEngineOutput>> = if held {
+            ResponseStream::new(Box::pin(token.chain(stream::pending())), context.context())
+        } else {
+            ResponseStream::new(Box::pin(token), context.context())
+        };
+        Ok(stream)
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _instance: Instance,
+        _address: String,
+        _input: ManyIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        unreachable!("the KV router dispatches unary requests")
+    }
+}
+
+/// Stands in for the bootstrap prefill hop in front of decode. On each of its
+/// first `failing` attempts, decode streams its first item, then a migratable
+/// prefill failure stops decode, marking the stop as one for a retry when
+/// `mark` is set, and surfaces once decode has ended.
+struct PrefillFailsWhileDecodeStreams {
+    decode: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    mark: bool,
+    failing: usize,
+    attempts: AtomicUsize,
+}
+
+impl PrefillFailsWhileDecodeStreams {
+    fn new(
+        decode: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        mark: bool,
+        failing: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            decode,
+            mark,
+            failing,
+            attempts: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+    for PrefillFailsWhileDecodeStreams
+{
+    async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let state = request.migration_state.clone().filter(|_| self.mark);
+        let mut decode = self.decode.generate(request).await?;
+        if self.attempts.fetch_add(1, Ordering::SeqCst) >= self.failing {
+            return Ok(decode);
+        }
+        let context = decode.context();
+        let stream = async_stream::stream! {
+            if let Some(item) = decode.next().await {
+                yield item;
+            }
+            if let Some(state) = state.as_ref() {
+                state.mark_stop_for_retry();
+            }
+            decode.context().stop_generating();
+            while decode.next().await.is_some() {}
+            if let Some(state) = state.as_ref() {
+                state.take_stop_for_retry();
+            }
+            yield Annotated {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: None,
+                error: Some(
+                    DynamoError::builder()
+                        .error_type(ErrorType::Backend(BackendError::Disconnected))
+                        .message("prefill worker disconnected")
+                        .build(),
+                ),
+            };
+        };
+        Ok(ResponseStream::new(Box::pin(stream), context))
+    }
+}
+
+/// Generated tokens across `responses`, which must carry no error.
+fn tokens_without_errors(responses: &[Annotated<LLMEngineOutput>]) -> Vec<u32> {
+    responses
+        .iter()
+        .flat_map(|response| {
+            assert!(response.error.is_none(), "{:?}", response.error);
+            response
+                .data
+                .as_ref()
+                .map(|data| data.token_ids.clone())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+async fn assert_bookings_released(harness: &MigrationHarness) {
+    let loads = harness
+        .chooser
+        .get_potential_loads(&[], None, None, None, None)
+        .await
+        .unwrap();
+    assert!(
+        loads.iter().all(|load| load.active_requests == 0),
+        "every attempt's decode booking must be released: {loads:?}"
+    );
+}
+
+/// A prefill failure stops decode for Migration's retry. Decode parks its
+/// classifier lifecycle and the retry continues it, as after a decode failure:
+/// one classification and one terminal event for the logical request.
+#[tokio::test]
+#[serial_test::serial]
+async fn prefill_failure_stop_for_retry_continues_one_classifier_lifecycle() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
+    let harness = two_worker_migration_harness(
+        "prefill-failure-stop-for-retry",
+        Arc::new(DecodeDispatch::holding(1)),
+        Some(RecordingClassifier {
+            calls: Arc::clone(&calls),
+            observations: observations_tx,
+        }),
+    )
+    .await;
+    let engine = PrefillFailsWhileDecodeStreams::new(harness.engine.clone(), true, 1);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let responses: Vec<_> = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    assert_eq!(tokens_without_errors(&responses), [1, 2]);
+    let observation = tokio::time::timeout(Duration::from_secs(1), observations_rx.recv())
+        .await
+        .expect("classifier terminal event timed out")
+        .expect("classifier event channel closed");
+    assert!(
+        matches!(observation, ClassifierObservation::Completed(_)),
+        "the stopped decode must not abort the lifecycle Migration retries: {observation:?}"
+    );
+    assert!(
+        observations_rx.try_recv().is_err(),
+        "the logical request must emit exactly one terminal lifecycle event"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "the retry must reuse the cached classification"
+    );
+    assert_bookings_released(&harness).await;
+    harness.runtime.shutdown();
+}
+
+/// Without the mark a stop is a client cancel: decode aborts its classifier
+/// lifecycle with no cause, and a retry starts and classifies a new one.
+#[tokio::test]
+#[serial_test::serial]
+async fn unmarked_stop_aborts_decode_classifier_lifecycle() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
+    let harness = two_worker_migration_harness(
+        "unmarked-decode-stop",
+        Arc::new(DecodeDispatch::holding(1)),
+        Some(RecordingClassifier {
+            calls: Arc::clone(&calls),
+            observations: observations_tx,
+        }),
+    )
+    .await;
+    let engine = PrefillFailsWhileDecodeStreams::new(harness.engine.clone(), false, 1);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let responses: Vec<_> = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    assert_eq!(tokens_without_errors(&responses), [1, 2]);
+    let mut observations = Vec::new();
+    for _ in 0..2 {
+        observations.push(
+            tokio::time::timeout(Duration::from_secs(1), observations_rx.recv())
+                .await
+                .expect("classifier event timed out")
+                .expect("classifier event channel closed"),
+        );
+    }
+    assert!(
+        matches!(
+            observations.as_slice(),
+            [
+                ClassifierObservation::Aborted { cause: None },
+                ClassifierObservation::Completed(_)
+            ]
+        ),
+        "{observations:?}"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_bookings_released(&harness).await;
+    harness.runtime.shutdown();
+}
+
+/// With no retry left, Migration aborts the lifecycle decode parked, with the
+/// prefill failure the client also receives as the cause.
+#[tokio::test]
+#[serial_test::serial]
+async fn prefill_failure_without_a_retry_aborts_parked_lifecycle_with_cause() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
+    let harness = two_worker_migration_harness(
+        "prefill-failure-retries-exhausted",
+        Arc::new(DecodeDispatch::holding(2)),
+        Some(RecordingClassifier {
+            calls: Arc::clone(&calls),
+            observations: observations_tx,
+        }),
+    )
+    .await;
+    let engine = PrefillFailsWhileDecodeStreams::new(harness.engine.clone(), true, 2);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let responses: Vec<_> = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+
+    let (failure, tokens) = responses.split_last().expect("the client gets a response");
+    assert_eq!(tokens_without_errors(tokens), [1, 2]);
+    let disconnected = ErrorType::Backend(BackendError::Disconnected);
+    assert!(match_error_chain(
+        failure
+            .error
+            .as_ref()
+            .expect("the prefill failure reaches the client"),
+        &[disconnected],
+        &[]
+    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), observations_rx.recv())
+            .await
+            .expect("classifier abort event timed out"),
+        Some(ClassifierObservation::Aborted {
+            cause: Some(disconnected),
+        })
+    );
+    assert!(observations_rx.try_recv().is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_bookings_released(&harness).await;
+    harness.runtime.shutdown();
+}
+
 /// A gracefully shutting-down worker: `Cancelled` data frame, then the reason.
 #[derive(Default)]
 struct ShutdownAfterCancelDispatch {
@@ -6490,12 +6787,18 @@ worker_selection:
         RouterMode::DeviceAwareWeighted,
     ] {
         let error = check_hint_policies_route_on_kv_path(mode, &config, &[WorkerType::Aggregated])
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("the hints in worker_selection.aggregated run only on the KV path"),
+            error.contains("the hints in worker_selection.aggregated run only on the KV path"),
             "{mode:?}: {error}"
+        );
+        // Device-aware-weighted cannot run on the KV path, so its error does not point there.
+        let points_to_kv = mode != RouterMode::DeviceAwareWeighted;
+        assert_eq!(
+            error.contains("run --router-mode kv"),
+            points_to_kv,
+            "{error}"
         );
     }
     check_hint_policies_route_on_kv_path(RouterMode::KV, &config, &[WorkerType::Aggregated])

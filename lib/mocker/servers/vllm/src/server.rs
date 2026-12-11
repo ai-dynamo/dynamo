@@ -49,7 +49,7 @@ impl fmt::Display for ServerMode {
 }
 
 /// vLLM release this mocker matches, checked by `tests/sidecar.rs::parity_with_live_engine`.
-pub const ENGINE_VERSION: &str = "0.34.0";
+pub const ENGINE_VERSION: &str = "0.35.0";
 
 #[derive(Clone, Debug)]
 pub struct MockerServerConfig {
