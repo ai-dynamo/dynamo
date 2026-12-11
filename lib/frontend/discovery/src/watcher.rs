@@ -528,6 +528,17 @@ impl ModelWatcher {
             return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
         }
 
+        // A card with the `ModelType::Prefill` bit but no `worker_type` has no
+        // role to serve. Register it for serving readiness only, so the gate
+        // reports its namespace not ready; build no prefill router or engine.
+        if card.worker_type.is_none() && card.model_type.supports_prefill() {
+            tracing::warn!(
+                model_name = card.name(),
+                "Card has ModelType::Prefill but no worker_type, registering for serving readiness only"
+            );
+            return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
+        }
+
         // worker_type-driven short circuit for Prefill.
         //
         // A prefill worker carries no OpenAI-style engine — it is reached only
@@ -1604,6 +1615,10 @@ fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
         card.name(),
         card.model_input.as_str(),
     );
+    if card.worker_type.is_none() && card.model_type.supports_prefill() {
+        // Registered for serving readiness only; see `prepare_worker_set`.
+        return Ok(());
+    }
     let worker_type = card.effective_worker_type();
     if worker_type == WorkerType::Prefill {
         anyhow::ensure!(
@@ -3533,6 +3548,91 @@ request_classifier:
                 "{router_mode:?}: transcription engine not registered"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn untyped_prefill_card_registers_for_readiness_only() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let watcher = Arc::new(ModelWatcher::new(
+            drt,
+            manager.clone(),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new_with_prefix(Some(
+                "watcher_untyped_prefill_test".to_string(),
+            ))),
+        ));
+        let mcid = ModelCardInstanceId {
+            namespace: "untyped-prefill-ns".to_string(),
+            component: "prefill".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: 1,
+            model_suffix: None,
+        };
+        let mut card = ModelDeploymentCard::with_name_only("untyped-prefill-model");
+        card.model_input = ModelInput::Tokens;
+        card.model_type = ModelType::Prefill;
+
+        let endpoint_id = model_card_endpoint_id(&mcid);
+        let key = GroupKey {
+            model_name: card.name().to_string(),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
+        };
+        let desired = DesiredInstance {
+            key: mcid.to_path(),
+            mcid,
+            endpoint_id,
+            mdc_checksum: card.mdcsum().to_string(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
+            video_contract: qwen_video_contract_digest(&card),
+            excludes_images: super::super::worker_set::card_excludes_images(&card),
+            card,
+            group_key: key.clone(),
+        };
+        let spec = GroupSpec {
+            key,
+            mdc_checksum: desired.mdc_checksum.clone(),
+            fingerprint: desired.mdc_checksum.clone(),
+            generation: 1,
+            representative: desired.clone(),
+            video_contract: desired.video_contract.clone(),
+            encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
+            excludes_images: desired.excludes_images,
+        };
+        let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
+        let prepared = watcher
+            .prepare_worker_set(&spec, admission_rx, CancellationToken::new())
+            .await
+            .unwrap();
+        watcher
+            .commit_group(&spec, prepared, &[desired], &[])
+            .unwrap();
+
+        let model = manager.get_model("untyped-prefill-model").unwrap();
+        assert!(!model.has_chat_engine());
+        assert!(!model.is_workers_ready("untyped-prefill-ns"));
+    }
+
+    #[test]
+    fn untyped_prefill_card_passes_shape_validation_only_without_worker_type() {
+        let mut card = ModelDeploymentCard::with_name_only("llama");
+        card.model_input = ModelInput::Tokens;
+        card.model_type = ModelType::Prefill;
+        validate_card_shape(&card).unwrap();
+
+        card.worker_type = Some(WorkerType::Aggregated);
+        assert!(validate_card_shape(&card).is_err());
     }
 
     #[test]
