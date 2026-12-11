@@ -16,15 +16,22 @@ const fn default_track_prefill_tokens() -> bool {
     true
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActiveSequenceEventOrigin {
+    #[default]
+    Router,
+    Worker,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ActiveSequenceEvent {
     pub request_id: String,
     pub worker: WorkerWithDpRank,
     pub data: ActiveSequenceEventData,
-    /// Source DRT identity, used to suppress a publisher's own echo. Router events use the router
-    /// ID; worker-origin completion marks use the worker ID.
+    /// Router identity for echo suppression; unused for worker events.
     pub router_id: u64,
-    pub lora_name: Option<String>,
+    #[serde(default)]
+    pub origin: ActiveSequenceEventOrigin,
 }
 
 /// Active-sequence lifecycle events carried in publisher-queue arrival order.
@@ -33,7 +40,7 @@ pub struct ActiveSequenceEventBatch {
     pub events: Vec<ActiveSequenceEvent>,
 }
 
-/// Shared cooperative batch limits for active-sequence replica sync.
+/// Shared batch limits for active-sequence replica sync.
 pub const MAX_REPLICA_BATCH_EVENTS: usize = 256;
 pub const MAX_REPLICA_BATCH_DURATION: Duration = Duration::from_millis(1);
 
@@ -91,6 +98,43 @@ pub enum SchedulerGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct LegacyEventWithDemandLabel {
+        request_id: String,
+        worker: WorkerWithDpRank,
+        data: ActiveSequenceEventData,
+        router_id: u64,
+        lora_name: Option<String>,
+        #[serde(default)]
+        origin: ActiveSequenceEventOrigin,
+    }
+
+    #[test]
+    fn named_event_wire_accepts_removed_optional_demand_label_both_directions() {
+        let legacy = LegacyEventWithDemandLabel {
+            request_id: "request".to_string(),
+            worker: WorkerWithDpRank::new(7, 2),
+            data: ActiveSequenceEventData::Free,
+            router_id: 42,
+            lora_name: Some("adapter".to_string()),
+            origin: ActiveSequenceEventOrigin::Router,
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let unlabeled: ActiveSequenceEvent = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(unlabeled.request_id, legacy.request_id);
+        assert_eq!(unlabeled.worker, legacy.worker);
+        assert_eq!(unlabeled.router_id, legacy.router_id);
+        assert_eq!(unlabeled.origin, legacy.origin);
+        assert!(matches!(unlabeled.data, ActiveSequenceEventData::Free));
+
+        let bytes = rmp_serde::to_vec_named(&unlabeled).unwrap();
+        let decoded: LegacyEventWithDemandLabel = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.request_id, legacy.request_id);
+        assert_eq!(decoded.worker, legacy.worker);
+        assert_eq!(decoded.router_id, legacy.router_id);
+        assert!(decoded.lora_name.is_none());
+    }
 
     #[test]
     fn scheduler_load_accepts_unknown_fields_but_requires_identity_and_measurements() {

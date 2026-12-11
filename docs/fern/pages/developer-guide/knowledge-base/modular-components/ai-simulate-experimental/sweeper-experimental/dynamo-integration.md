@@ -66,6 +66,11 @@ The `ai-dynamo` distribution registers:
 | `aisim.config_adapters` | `dynamo.planner` | Validate and materialize the public `planner` section |
 | `aisim.sweep_config_providers` | `dynamo.router`, `dynamo.planner` | Preserve the legacy Sweeper Python API |
 
+To export selected recommendations as Kubernetes manifests or Kustomize bundles, follow
+[Generate a DGD with AISim](../../../../../kubernetes/auto-deployment/aisimulate-dgd.mdx).
+The `dgd` adapter is registered separately in `aisim.output_adapters` and enabled with
+`--output dgd`.
+
 ## Use the Python SDK
 
 Call the retained Sweeper Python API only when an application needs the legacy `SmartSearchConfig`
@@ -108,11 +113,6 @@ planner:
 ```
 
 The legacy `SmartSearchConfig.adapters` mapping remains available only through the Python SDK.
-
-> [!WARNING]
-> The legacy flat Planner preset lists remain accepted for backward compatibility but emit a
-> `FutureWarning`. They will be removed after the 1.5 release. Nest each list under its sub-item's
-> `preset` field.
 
 Each Planner preset sub-item owns a complete knob set:
 

@@ -874,25 +874,31 @@ class Publisher:
             return False
 
         def handle_stat(stat):
-            kv_active_blocks = stat["kvCacheStats"]["usedNumBlocks"]
-            kv_total_blocks = stat["kvCacheStats"]["maxNumBlocks"]
             dp_rank = int(stat.get("attentionDpRank", 0))
-            logging.debug(f"Publishing stats: kv_active_blocks: {kv_active_blocks}")
-            assert self.metrics_publisher is not None
-            self.metrics_publisher.publish(dp_rank, kv_used_blocks=kv_active_blocks)
+            # Under attention DP the row of a rank that took no KV snapshot
+            # for the iteration has null here; the rank keeps its last sample.
+            kv_stats = stat.get("kvCacheStats")
+            if kv_stats is not None:
+                kv_active_blocks = kv_stats["usedNumBlocks"]
+                kv_total_blocks = kv_stats["maxNumBlocks"]
+                logging.debug(f"Publishing stats: kv_active_blocks: {kv_active_blocks}")
+                assert self.metrics_publisher is not None
+                self.metrics_publisher.publish(dp_rank, kv_used_blocks=kv_active_blocks)
 
-            # Publish Prometheus metrics
-            dp_rank_label = str(dp_rank)
-            self.component_gauges.set_total_blocks(dp_rank_label, kv_total_blocks)
+                # Publish Prometheus metrics
+                dp_rank_label = str(dp_rank)
+                self.component_gauges.set_total_blocks(dp_rank_label, kv_total_blocks)
 
-            # Calculate and publish GPU cache usage percentage
-            gpu_cache_usage = (
-                kv_active_blocks / kv_total_blocks if kv_total_blocks > 0 else 0.0
-            )
-            self.component_gauges.set_gpu_cache_usage(dp_rank_label, gpu_cache_usage)
+                # Calculate and publish GPU cache usage percentage
+                gpu_cache_usage = (
+                    kv_active_blocks / kv_total_blocks if kv_total_blocks > 0 else 0.0
+                )
+                self.component_gauges.set_gpu_cache_usage(
+                    dp_rank_label, gpu_cache_usage
+                )
 
             # Only rank 0 feeds the unlabelled trtllm_* collector: other DP rows copy
-            # rank 0's stats, report 0 queued and would double-count spec-decode.
+            # rank 0's stats and would double-count spec-decode.
             if (
                 dp_rank == 0
                 and self.metrics_collector
@@ -906,8 +912,9 @@ class Publisher:
             # Publish ForwardPassMetrics. TRT-LLM tags each stat dict with
             # top-level attentionDpRank inside BaseWorker._stats_serializer.
             # Under attention-DP, TRT-LLM emits one row per rank. Scheduled
-            # fields are rank-local, while engine-global queued fields are
-            # naturally nonzero only on rank 0. The FPM source fields live
+            # and queued fields are rank-local; rank 0's queued fields also
+            # count the requests that no rank owns yet (before 1.4.0rc5 only
+            # rank 0's row had queued counts). The FPM source fields live
             # nested under stat["inflightBatchingStats"] (camelCase from
             # NLOHMANN serialization). Variance fields are not yet computed in
             # TRT-LLM's PyExecutor and default to 0.0 on the Rust side.
@@ -955,6 +962,13 @@ class Publisher:
                     dp_rank = (
                         int(attention_dp_rank) if attention_dp_rank is not None else 0
                     )
+                    # TRT-LLM marks the records it takes without a forward
+                    # pass, which include one idle heartbeat per second
+                    # (NVIDIA/TensorRT-LLM#22031). An engine that sends them
+                    # needs no heartbeat from Dynamo, whose timer also fires
+                    # during a forward pass that takes longer than a second.
+                    if stat.get("isQueueSnapshot"):
+                        self.fpm_publisher.disable_idle_heartbeat()
                     self.fpm_publisher.publish(
                         dp_rank=dp_rank,
                         scheduled_num_prefill_requests=sched_num_prefill,
@@ -967,6 +981,11 @@ class Publisher:
                         queued_num_decode_requests=queued_num_decode,
                         queued_sum_decode_kv_tokens=queued_sum_decode_kv_tokens,
                         wall_time_secs=wall_time_secs,
+                        # The rows of one iteration share `iter` across the
+                        # attention-DP ranks. A record without a forward pass
+                        # has the `iter` of a measured one too (the pass that
+                        # follows it), so it gets no id.
+                        iteration_id=stat.get("iter") if wall_time_secs > 0 else None,
                     )
                 except Exception as e:
                     # Defensive (broad on purpose): the FPM publish path is

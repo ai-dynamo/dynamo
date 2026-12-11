@@ -44,6 +44,9 @@ const (
 	KubeAnnotationEnableGrove            = "nvidia.com/enable-grove"
 	KubeAnnotationEnableDisaggregatedSet = "nvidia.com/enable-disaggregatedset"
 
+	// KubeAnnotationEnableBackendFrameworkChange opts a DGD in to changing spec.backendFramework after creation.
+	KubeAnnotationEnableBackendFrameworkChange = "nvidia.com/enable-backend-framework-change"
+
 	// KubeAnnotationWorkloadProvider records the controller-owned immutable graph-level workload provider.
 	KubeAnnotationWorkloadProvider   = "nvidia.com/workload-provider"
 	WorkloadProviderComponent        = "component"
@@ -54,6 +57,10 @@ const (
 	// PodCliqueSet update strategy while the long-term DGD API is settled.
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.
 	KubeAnnotationGroveUpdateStrategy = "nvidia.com/grove-update-strategy"
+
+	// KubeAnnotationGroveRecreateGroupOnPodRestart opts a DGD into recreating a multi-node
+	// Grove replica when any of its containers restarts.
+	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"
 
 	// KubeAnnotationIstioSidecarInject is the standard Istio annotation that
 	// controls whether the mutating webhook injects an istio-proxy sidecar into
@@ -244,7 +251,6 @@ const (
 	// Kai-scheduler related constants
 	KubeAnnotationKaiSchedulerQueue = "nvidia.com/kai-scheduler-queue" // User-provided annotation to specify queue name
 	KubeLabelKaiSchedulerQueue      = "kai.scheduler/queue"            // Label injected into pods for kai-scheduler
-	KaiSchedulerName                = "kai-scheduler"                  // Scheduler name for kai-scheduler
 	DefaultKaiSchedulerQueue        = "dynamo"                         // Default queue name when none specified
 
 	// Volcano scheduler related constants

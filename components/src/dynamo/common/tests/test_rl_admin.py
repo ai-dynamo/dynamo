@@ -9,6 +9,7 @@ import pytest
 
 from dynamo.common.lora.manager import runtime_lora_enabled
 from dynamo.common.rl import (
+    LoRALoadRequest,
     RLAdminValidationError,
     RLRouteRegistry,
     first_endpoint_response,
@@ -125,7 +126,14 @@ def test_first_endpoint_response_returns_first_chunk() -> None:
 def test_lora_load_request_validation() -> None:
     assert require_lora_load_request(
         {"lora_name": "adapter", "source": {"uri": "file:///tmp/adapter"}}
-    ) == ("adapter", "file:///tmp/adapter")
+    ) == LoRALoadRequest("adapter", "file:///tmp/adapter")
+    assert require_lora_load_request(
+        {
+            "lora_name": "adapter",
+            "source": {"uri": "file:///tmp/adapter"},
+            "load_inplace": True,
+        }
+    ) == LoRALoadRequest("adapter", "file:///tmp/adapter", load_inplace=True)
 
     try:
         require_lora_load_request({"lora_name": "adapter"})
@@ -173,6 +181,7 @@ def test_lora_load_request_rejects_non_string_fields() -> None:
         {"lora_name": ["a"], "source": {"uri": "file:///x"}},
         {"lora_name": "a", "source": {"uri": {}}},
         {"lora_name": "a", "source": {"uri": ["file:///x"]}},
+        {"lora_name": "a", "source": {"uri": "file:///x"}, "load_inplace": "true"},
     ):
         try:
             require_lora_load_request(req)
@@ -189,9 +198,8 @@ def test_lora_load_request_rejects_runtime_delimiter_when_enabled(monkeypatch) -
     }
 
     monkeypatch.delenv("DYN_LORA_RUNTIME_LOAD_ENABLED", raising=False)
-    assert require_lora_load_request(request) == (
-        "base|adapter",
-        "file:///tmp/adapter",
+    assert require_lora_load_request(request) == LoRALoadRequest(
+        "base|adapter", "file:///tmp/adapter"
     )
 
     monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
@@ -207,4 +215,6 @@ def test_lora_name_restriction_uses_runtime_enablement_parser(monkeypatch, value
         with pytest.raises(RLAdminValidationError, match="reserved"):
             require_lora_load_request(request)
     else:
-        assert require_lora_load_request(request) == ("base|adapter", "file:///adapter")
+        assert require_lora_load_request(request) == LoRALoadRequest(
+            "base|adapter", "file:///adapter"
+        )
