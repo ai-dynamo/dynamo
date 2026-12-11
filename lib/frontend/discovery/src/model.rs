@@ -42,21 +42,6 @@ use crate::types::{
     },
 };
 
-/// Emit a one-time deprecation warning when serving-readiness falls back to
-/// the legacy path because a namespace still contains a legacy card (a
-/// worker with no declared `worker_type`). Logged once per process to avoid
-/// spamming the per-request readiness hot path. Remove with the compat shim.
-fn warn_legacy_readiness_once(model: &str, namespace: &str) {
-    static LEGACY_READINESS_WARNED: std::sync::Once = std::sync::Once::new();
-    LEGACY_READINESS_WARNED.call_once(|| {
-        tracing::warn!(
-            model = model,
-            namespace = namespace,
-            "Serving-readiness in compatibility mode, please upgrade the workers to latest version. This compatibility shim will be removed in a future release."
-        );
-    });
-}
-
 /// Per-worker-type detail within a namespace: how many workers of this type are
 /// live and what peer types it depends on (DNF — a list of alternative AND-sets).
 #[derive(Debug, Clone, Serialize)]
@@ -185,8 +170,8 @@ pub enum SystemOneSelectionError {
 /// Shared by the serving gate and the `/ready` endpoint so they can't diverge.
 struct NamespaceReadinessEval {
     ready: bool,
-    has_legacy: bool,
-    legacy_live_workers: usize,
+    has_untyped: bool,
+    untyped_live_workers: usize,
     present: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
     missing: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
     ambiguous: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
@@ -529,10 +514,8 @@ impl Model {
     }
 
     /// Return `(worker_type, needs)` for this WorkerSet, or `None` if the
-    /// card has no declared `worker_type` (a legacy card from an old,
-    /// pre-`worker_type` worker). The readiness path treats `None` as the
-    /// signal to fall back to the cross-version compat path — see
-    /// `is_workers_ready`.
+    /// card has no declared `worker_type`. The readiness path keeps such a
+    /// namespace not ready.
     fn ws_type_and_needs(
         ws: &WorkerSet,
     ) -> Option<(
@@ -549,17 +532,6 @@ impl Model {
     /// WorkerSet's `needs` (DNF) has at least one alternative fully covered
     /// by the present worker types. Returns false for an unknown namespace or
     /// one with no WorkerSets.
-    ///
-    /// **Cross-version compat:** if the namespace still contains a legacy card
-    /// (a worker with no declared `worker_type`, i.e. an old pre-`worker_type`
-    /// binary), its disaggregated worker types cannot be reconstructed — old decode
-    /// and old aggregated workers are indistinguishable on the wire. Rather than
-    /// hide the model, we fall back to legacy behavior and report ready as long
-    /// as some worker is live. Strict worker-type readiness gating resumes automatically once
-    /// every worker in the namespace carries a `worker_type`.
-    ///
-    /// TODO(v1.5): Remove this branch with the legacy MDC topology shims after
-    /// the v1.2 compatibility window expires.
     pub fn is_workers_ready(&self, namespace: &str) -> bool {
         self.namespace_ready(&self.worker_sets.load(), namespace)
     }
@@ -572,12 +544,11 @@ impl Model {
     /// Evaluate readiness for one namespace's WorkerSets — the shared check
     /// behind both the serving gate and the `/ready` endpoint.
     ///
-    /// Strict (non-legacy) semantics: ready when a worker is live, every
-    /// registered worker type has a live worker, and every *live* WorkerSet's
-    /// `needs` DNF is satisfied; anything absent goes in `missing`. A dead
-    /// WorkerSet's needs are ignored (a live sibling of the same type carries
-    /// the same `needs`). A legacy card (no `worker_type`) bypasses the strict
-    /// check: ready iff any worker is live. Empty `wsets` is not ready.
+    /// Ready when a worker is live, every registered worker type has a live
+    /// worker, and every *live* WorkerSet's `needs` DNF is satisfied; anything
+    /// absent goes in `missing`. A dead WorkerSet's needs are ignored (a live
+    /// sibling of the same type carries the same `needs`). A card without a
+    /// `worker_type` keeps the namespace not ready. Empty `wsets` is not ready.
     fn evaluate_namespace(&self, wsets: &[&WorkerSet]) -> NamespaceReadinessEval {
         let units = wsets
             .iter()
@@ -595,13 +566,10 @@ impl Model {
             })
             .collect::<Vec<_>>();
         let eval = dynamo_model_card::readiness::evaluate_readiness(&units);
-        if eval.has_legacy {
-            warn_legacy_readiness_once(&self.name, wsets[0].namespace());
-        }
         NamespaceReadinessEval {
             ready: eval.ready,
-            has_legacy: eval.has_legacy,
-            legacy_live_workers: eval.legacy_live_workers,
+            has_untyped: eval.has_untyped,
+            untyped_live_workers: eval.untyped_live_workers,
             present: eval.present,
             missing: eval.missing,
             ambiguous: eval.ambiguous,
@@ -674,17 +642,13 @@ impl Model {
             missing_vec.sort();
 
             let reason = if eval.ready {
-                if eval.has_legacy {
-                    let legacy_live_workers = eval.legacy_live_workers;
-                    Some(format!(
-                        "legacy worker(s) present (no worker_type); readiness gating bypassed \
-                         (ready while {legacy_live_workers} worker(s) live) — compat window only"
-                    ))
-                } else {
-                    None
-                }
-            } else if eval.has_legacy {
-                Some("legacy worker(s) present but no live worker".to_string())
+                None
+            } else if eval.has_untyped {
+                let untyped_live_workers = eval.untyped_live_workers;
+                Some(format!(
+                    "worker(s) registered without worker_type ({untyped_live_workers} live); \
+                     upgrade them or register with an explicit worker_type"
+                ))
             } else if !eval.ambiguous.is_empty() {
                 let mut roles = eval
                     .ambiguous
@@ -1300,21 +1264,15 @@ mod tests {
         let model = Model::new("served-alias".into());
         let legacy_engine: OpenAIImagesStreamingEngine = Arc::new(StubImageEngine);
         let upgraded_engine: OpenAIImagesStreamingEngine = Arc::new(StubImageEngine);
-        let mut legacy = WorkerSet::new(
-            "legacy".into(),
-            "same".into(),
-            ModelDeploymentCard::default(),
-        );
+        let mut card = ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut legacy = WorkerSet::new("legacy".into(), "same".into(), card.clone());
         legacy.images_engine = Some(legacy_engine);
         model.add_worker_set("legacy".into(), Arc::new(legacy));
         let (tx, rx) = watch::channel(vec![1, 2]);
         let admission = Arc::new(ImageEditAdmission::new(rx.clone()));
         admission.replace([(1, 4), (2, 4), (99, 0)].into_iter());
-        let mut upgraded = WorkerSet::new(
-            "upgraded".into(),
-            "same".into(),
-            ModelDeploymentCard::default(),
-        );
+        let mut upgraded = WorkerSet::new("upgraded".into(), "same".into(), card);
         upgraded.images_engine = Some(upgraded_engine.clone());
         upgraded.image_edit_admission = Some(admission.clone());
         upgraded.set_instance_watcher(rx);
@@ -1384,10 +1342,12 @@ mod tests {
     }
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> Arc<WorkerSet> {
+        let mut card = ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         Arc::new(WorkerSet::new(
             namespace.to_string(),
             mdcsum.to_string(),
-            ModelDeploymentCard::default(),
+            card,
         ))
     }
 
@@ -2158,11 +2118,9 @@ mod tests {
     }
 
     fn make_realtime_worker_set(namespace: &str) -> Arc<WorkerSet> {
-        let mut ws = WorkerSet::new(
-            namespace.to_string(),
-            "abc".to_string(),
-            ModelDeploymentCard::default(),
-        );
+        let mut card = ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut ws = WorkerSet::new(namespace.to_string(), "abc".to_string(), card);
         ws.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
         Arc::new(ws)
     }
@@ -2519,83 +2477,21 @@ mod tests {
         assert!(model.is_workers_ready("dynamo"));
     }
 
-    // -- Cross-version compat: legacy cards (no worker_type) --
-    //
-    // A new frontend may see cards from old (pre-`worker_type`) workers that
-    // carry no `worker_type`. Their disaggregated worker types can't be
-    // reconstructed (old decode and old aggregated workers are
-    // wire-indistinguishable), so a namespace containing any legacy card falls
-    // back to legacy behavior: ready iff some worker is live. Strict worker-type
-    // readiness gating resumes once every worker carries a worker_type.
+    // -- Cards without a worker_type --
 
     #[test]
-    fn readiness_legacy_card_with_live_worker_is_ready() {
-        // COMPAT: old aggregated worker (no worker_type) upgraded-frontend case.
+    fn readiness_untyped_card_is_not_ready() {
         let model = Model::new("llama".to_string());
-        let (ws, _tx) = make_worker_set_with_count("dynamo", "mdc-default", vec![1]);
-        model.add_worker_set("dynamo".to_string(), ws);
+        let (untyped, _tu) = make_worker_set_with_count("dynamo", "mdc-untyped", vec![3]);
+        model.add_worker_set("dynamo:untyped".to_string(), untyped);
+        assert!(!model.is_workers_ready("dynamo"));
 
-        assert!(
-            model.is_workers_ready("dynamo"),
-            "a legacy card with a live worker must be ready under the compat shim"
-        );
-    }
+        let (agg, _ta) = ws_with_type("dynamo", "mdc-a", WorkerType::Aggregated, vec![], vec![1]);
+        model.add_worker_set("dynamo".to_string(), agg);
+        assert!(!model.is_workers_ready("dynamo"));
 
-    #[test]
-    fn readiness_legacy_card_with_no_live_worker_is_not_ready() {
-        // Even under compat, an empty namespace can't serve.
-        let model = Model::new("llama".to_string());
-        let (ws, _tx) = make_worker_set_with_count("dynamo", "mdc-default", vec![]);
-        model.add_worker_set("dynamo".to_string(), ws);
-
-        assert!(
-            !model.is_workers_ready("dynamo"),
-            "a legacy card with no live worker must not be ready"
-        );
-    }
-
-    #[test]
-    fn readiness_legacy_disagg_pd_is_ready() {
-        // COMPAT: old disaggregated deployment (prefill + decode, both legacy
-        // and cardless of worker_type) seen by a new frontend. The worker types
-        // can't be reconstructed, so the namespace is ready as long as workers
-        // are live — matching legacy behavior.
-        let model = Model::new("llama".to_string());
-        let (p, _tp) = make_worker_set_with_count("dynamo", "mdc-p", vec![1]);
-        let (d, _td) = make_worker_set_with_count("dynamo", "mdc-d", vec![2]);
-        model.add_worker_set("dynamo:prefill".to_string(), p);
-        model.add_worker_set("dynamo".to_string(), d);
-
-        assert!(
-            model.is_workers_ready("dynamo"),
-            "a legacy disagg namespace with live workers must be ready under compat"
-        );
-    }
-
-    #[test]
-    fn readiness_mixed_legacy_and_typed_uses_legacy_path() {
-        // A namespace containing even one legacy card drops to the compat path
-        // (ready iff live), rather than strict-gating on the typed cards.
-        let model = Model::new("llama".to_string());
-        // Typed decode that, under strict rules, needs a Prefill peer (absent).
-        let (decode, _td) = ws_with_type(
-            "dynamo",
-            "mdc-d",
-            WorkerType::Decode,
-            vec![vec![WorkerType::Prefill]],
-            vec![2],
-        );
-        // Legacy card alongside it.
-        let (legacy, _tl) = make_worker_set_with_count("dynamo", "mdc-legacy", vec![3]);
-        model.add_worker_set("dynamo".to_string(), decode);
-        model.add_worker_set("dynamo:legacy".to_string(), legacy);
-
-        // Strict rules would say not-ready (decode's Prefill need unmet), but
-        // the legacy card forces the compat path → ready because workers live.
-        assert!(
-            model.is_workers_ready("dynamo"),
-            "a namespace with a legacy card must use the compat (live) path"
-        );
+        model.remove_worker_set("dynamo:untyped");
+        assert!(model.is_workers_ready("dynamo"));
     }
 
     // -- namespace_readiness() (GET /v1/models/{model}/ready) --
@@ -2764,25 +2660,23 @@ mod tests {
     }
 
     #[test]
-    fn readiness_detail_legacy_namespace_notes_bypass() {
+    fn readiness_detail_untyped_namespace_explains_not_ready() {
         let model = Model::new("llama".to_string());
-        let (legacy, _tl) = make_worker_set_with_count("ns1", "mdc-legacy", vec![1]);
-        model.add_worker_set("ns1".to_string(), legacy);
+        let (untyped, _tu) = make_worker_set_with_count("ns1", "mdc-untyped", vec![1]);
+        model.add_worker_set("ns1".to_string(), untyped);
 
         let topo = model.namespace_readiness();
-        assert!(topo.ready);
+        assert!(!topo.ready);
         let ns = &topo.namespaces["ns1"];
-        assert!(ns.ready);
-        // Legacy card has no worker_type → not keyed under worker_types; reason flags
-        // the compat bypass.
+        assert!(!ns.ready);
         assert!(ns.worker_types.is_empty());
         assert!(ns.missing_worker_types.is_empty());
         assert!(
             ns.reason
                 .as_deref()
                 .unwrap_or("")
-                .contains("readiness gating bypassed"),
-            "legacy namespace reason should note the bypass, got {:?}",
+                .contains("registered without worker_type"),
+            "untyped namespace reason should name the missing worker_type, got {:?}",
             ns.reason
         );
     }
@@ -2867,11 +2761,9 @@ mod tests {
         // In-process WorkerSet (no instance_count_rx → worker_count==1) with a
         // chat engine attached is ready to serve.
         let model = Model::new("llama".to_string());
-        let mut ws = WorkerSet::new(
-            "ns1".to_string(),
-            "abc".to_string(),
-            dynamo_model_card::model_card::ModelDeploymentCard::default(),
-        );
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut ws = WorkerSet::new("ns1".to_string(), "abc".to_string(), card);
         ws.chat_engine = Some(make_test_chat_engine());
         model.add_worker_set("ns1".to_string(), Arc::new(ws));
 

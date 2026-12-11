@@ -140,7 +140,7 @@ def _normalize_trace_files(trace_files):
 
 def _has_ais_load_model(router_config: KvRouterConfig) -> bool:
     """Return whether the router config selects the AIS prefill load model."""
-    # The object has no attribute for it; its JSON form spells ais as "aic".
+    # The object has no attribute for it, so read its JSON form.
     load_model = json.loads(router_config.to_json())["router_prefill_load_model"]
     return load_model in ("ais", "aic")
 

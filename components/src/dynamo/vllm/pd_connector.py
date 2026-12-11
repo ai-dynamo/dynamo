@@ -153,13 +153,20 @@ class PdConnector(MultiConnector):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         Get the number of matched tokens for the request using the KV offloading connector.
+
+        Records the offloading connector as the request's owner on a hit, as
+        MultiConnector does: the scheduler's later get_loaded_kv_cache_group_ids
+        call looks the request up in _requests_to_connector.
         """
-        return self._connectors[0].get_num_new_matched_tokens(
+        toks, load_async = self._connectors[0].get_num_new_matched_tokens(
             request, num_computed_tokens
         )
+        if toks:
+            self._requests_to_connector[request.request_id] = 0
+        return toks, load_async
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
