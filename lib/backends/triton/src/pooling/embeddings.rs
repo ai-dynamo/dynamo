@@ -15,9 +15,7 @@ use dynamo_protocols::types::{
 };
 use serde_json::Value;
 
-use super::{
-    PromptInput, Rows, TextModel, TextTask, reject_controls, response_model, text_prompts,
-};
+use super::{ControlInputs, PromptInput, Rows, TextModel, TextTask, response_model, text_prompts};
 
 pub(crate) struct Embeddings;
 
@@ -28,6 +26,14 @@ impl TextTask for Embeddings {
     const FLAG: &'static str = "--embeddings";
 
     type Request = NvCreateEmbeddingRequest;
+    const FIELDS: &'static [&'static str] = &[
+        "model",
+        "input",
+        "user",
+        "nvext",
+        "encoding_format",
+        "messages",
+    ];
 
     fn parse(
         &self,
@@ -55,20 +61,14 @@ impl TextTask for Embeddings {
                 PromptInput::Tokens
             }
         };
+        if request.messages.is_some() {
+            return Err(invalid_argument(
+                "the Triton embedding worker does not accept 'messages' input (only text 'input' strings); \
+                 send the text as 'input', or run the model behind a backend that renders chat messages",
+            ));
+        }
         let prompts = text_prompts::<Self>(input)?;
         model.check_batch::<Self>(&prompts)?;
-        // The output dimension and tokenization are fixed by the Triton model.
-        reject_controls::<Self>(
-            &[
-                ("dimensions", request.inner.dimensions.is_some()),
-                ("add_special_tokens", request.add_special_tokens.is_some()),
-                (
-                    "truncate_prompt_tokens",
-                    request.truncate_prompt_tokens.is_some(),
-                ),
-            ],
-            0,
-        )?;
         Ok((request, prompts))
     }
 
@@ -78,6 +78,7 @@ impl TextTask for Embeddings {
         request: Self::Request,
         _prompts: &[String],
         rows: Rows,
+        _controls: &ControlInputs,
         _context_id: &str,
     ) -> Result<Value, DynamoError> {
         // Always base64 on the worker wire; the frontend decodes to floats unless the client asked for base64.
@@ -168,16 +169,8 @@ mod tests {
             (json!({"model": "m", "input": [1, 2]}), "token-ID input"),
             (json!({"model": "m", "input": ""}), "empty string"),
             (
-                json!({"model": "m", "input": "a", "dimensions": 8}),
-                "'dimensions'",
-            ),
-            (
-                json!({"model": "m", "input": "a", "add_special_tokens": true}),
-                "'add_special_tokens'",
-            ),
-            (
-                json!({"model": "m", "input": "a", "truncate_prompt_tokens": 5}),
-                "'truncate_prompt_tokens'",
+                json!({"model": "m", "messages": [{"role": "user", "content": "a"}]}),
+                "'messages' input",
             ),
         ] {
             let error = parse(request.clone()).unwrap_err();
@@ -198,7 +191,7 @@ mod tests {
             .unwrap();
         let rows = Rows::new(vec![1.0, -2.0, 0.5, 0.25], &[2, 2], true).unwrap();
         let response = Embeddings
-            .respond(&model, request, &prompts, rows, "ctx")
+            .respond(&model, request, &prompts, rows, &Default::default(), "ctx")
             .await
             .unwrap();
         assert_eq!(response["object"], "list");
