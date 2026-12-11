@@ -1623,6 +1623,8 @@ struct GlmUnfinishedCall {
     start: usize,
     /// Events the held input produces before the call.
     events: Vec<UnifiedParserEvent>,
+    /// Whether the parser is inside an open reasoning span when `start` begins.
+    in_reasoning: bool,
 }
 
 /// Whether `text` opens a tool call that GLM's grammar owns: a tool name before
@@ -1689,9 +1691,10 @@ fn resolve_glm_pending(
             start += end;
             continue;
         }
+        let rest_init = prose.resume_state(initial);
         parser.reset();
         parser.initialize_request(UnifiedParserInit {
-            starting_state: prose.resume_state(initial),
+            starting_state: rest_init,
             ..UnifiedParserInit::default()
         })?;
         let mut output = UnifiedParserOutput::default();
@@ -1726,7 +1729,13 @@ fn resolve_glm_pending(
         }
         start = pending.len() - held.len();
         if open {
-            return Ok(Some(GlmUnfinishedCall { start, events }));
+            let consumed = &rest[..rest.len().saturating_sub(held.len())];
+            let in_reasoning = glm_in_reasoning_at(rest_init, None, consumed)?;
+            return Ok(Some(GlmUnfinishedCall {
+                start,
+                events,
+                in_reasoning,
+            }));
         }
     }
     Ok(None)
@@ -1876,13 +1885,14 @@ fn finish_glm_batch(
             output.events.extend(call.events);
             if recover_stop {
                 let tail = &pending[call.start.min(pending.len())..];
-                let committed = &input[..input.len().saturating_sub(tail.len())];
-                let in_reasoning = match GlmProse::of(&output.events).reasoning {
-                    Some(reasoning) if !committed.ends_with("</think>") => reasoning,
-                    _ => glm_in_reasoning_at(init.starting_state, None, committed)?,
-                };
                 let calls = GlmEmitted::of(&output.events).calls;
-                recover_glm_stop_pending(parser, tail, in_reasoning, calls, &mut output.events)?;
+                recover_glm_stop_pending(
+                    parser,
+                    tail,
+                    call.in_reasoning,
+                    calls,
+                    &mut output.events,
+                )?;
                 return Ok(false);
             }
             return Ok(true);
@@ -3130,7 +3140,6 @@ impl ChoiceState {
             Ok(Some(call)) => {
                 if recover_stop {
                     let tail = &pending[call.start.min(pending.len())..];
-                    let committed = &glm.source[..glm.source.len().saturating_sub(tail.len())];
                     let mut events = call.events;
                     let tail_calls = events
                         .iter()
@@ -3140,17 +3149,14 @@ impl ChoiceState {
                         })
                         .max()
                         .unwrap_or(calls);
-                    glm_in_reasoning_at(glm.starting_state, glm.prefix.as_deref(), committed)
-                        .and_then(|in_reasoning| {
-                            recover_glm_stop_pending(
-                                self.parser.as_mut(),
-                                tail,
-                                in_reasoning,
-                                tail_calls,
-                                &mut events,
-                            )
-                        })
-                        .map(|()| events)
+                    recover_glm_stop_pending(
+                        self.parser.as_mut(),
+                        tail,
+                        call.in_reasoning,
+                        tail_calls,
+                        &mut events,
+                    )
+                    .map(|()| events)
                 } else {
                     self.suppress_unfinished_call(pending.len() - call.start);
                     Ok(call.events)
@@ -17689,8 +17695,11 @@ pub(crate) mod tests {
                 .map(|(at, _)| at)
                 .chain(std::iter::once(input.len()))
             {
+                let mut end = chunk(&input[split..], true);
+                end.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                    Some(FinishReason::Length);
                 let output = apply_stream(
-                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    stream::iter([chunk(&input[..split], false), end]),
                     Some(tools.clone()),
                     None,
                     false,
@@ -17805,8 +17814,12 @@ pub(crate) mod tests {
                 .map(|(at, _)| at)
                 .chain(std::iter::once(input.len()))
             {
+                let context = format!("split={split} input={input}");
+                let mut end = chunk(&input[split..], true);
+                end.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                    Some(FinishReason::Length);
                 let output = apply_stream(
-                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    stream::iter([chunk(&input[..split], false), end]),
                     Some(tools.clone()),
                     None,
                     false,
@@ -17815,7 +17828,6 @@ pub(crate) mod tests {
                 )
                 .collect::<Vec<_>>()
                 .await;
-                let context = format!("split={split} input={input}");
                 let choices = collect_choices(&output);
                 assert_eq!(streamed_calls(&choices), streamed, "{context}");
                 assert_eq!(
@@ -18239,6 +18251,97 @@ pub(crate) mod tests {
             choices.last().and_then(|c| c.finish_reason),
             Some(FinishReason::Length)
         );
+
+        // Held </think> followed by a completed call and an unclosed sibling must recover the
+        // sibling as visible text (never reasoning), in both batch and streaming paths.
+        let held_boundary_tools = vec![
+            ToolDefinition {
+                name: "get_time".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"tz": {"type": "string"}},
+                })),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "get_weather".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                })),
+                strict: None,
+            },
+        ];
+        for (input, tail_text, expected_tz) in [
+            (
+                r#"<think>Check "quote</think><tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value></tool_call><tool_call>get_weather"#,
+                "<tool_call>get_weather",
+                r#"{"tz":"UTC"}"#,
+            ),
+            (
+                r#"<think>Check "quote</think><tool_call>get_time<arg_key>tz</arg_key><arg_value>"UTC"</arg_value></tool_call><tool_call>shell"#,
+                "<tool_call>shell",
+                r#"{"tz":"\"UTC\""}"#,
+            ),
+        ] {
+            let batch = parse_complete_for_terminal(
+                GLM47_UNIFIED_FAMILY,
+                input,
+                &GuidedToolConstraint::None,
+                &held_boundary_tools,
+                UnifiedRequestPolicy::default(),
+                true,
+                Some(FinishReason::Stop),
+            )
+            .unwrap();
+            assert!(!batch.incomplete_native_call, "batch: {input}");
+            assert_eq!(batch.reasoning, r#"Check "quote"#, "batch: {input}");
+            assert_eq!(batch.text, tail_text, "batch: {input}");
+            assert_eq!(batch.tool_calls.len(), 1, "batch: {input}");
+            assert_eq!(batch.tool_calls[0].function.name, "get_time");
+            assert_eq!(batch.tool_calls[0].function.arguments, expected_tz);
+
+            for split in input
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(input.len()))
+            {
+                let output = apply_stream(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    Some(held_boundary_tools.clone()),
+                    None,
+                    false,
+                    UnifiedParserStartingState::None,
+                    GLM47_UNIFIED_FAMILY,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&output);
+                let reasoning: String = choices
+                    .iter()
+                    .filter_map(|c| c.delta.reasoning_content.as_deref())
+                    .collect();
+                let text: String = choices
+                    .iter()
+                    .filter_map(|c| match c.delta.content.as_ref() {
+                        Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reasoning, r#"Check "quote"#, "split={split} input={input}");
+                assert_eq!(text, tail_text, "split={split} input={input}");
+                assert_eq!(
+                    streamed_calls(&choices),
+                    vec![("get_time".to_string(), expected_tz.to_string())],
+                    "split={split} input={input}"
+                );
+                assert_eq!(
+                    choices.last().and_then(|c| c.finish_reason),
+                    Some(FinishReason::ToolCalls),
+                    "split={split} input={input}"
+                );
+            }
+        }
     }
 }
 
