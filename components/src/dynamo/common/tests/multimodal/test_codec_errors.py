@@ -179,6 +179,7 @@ def test_every_referenced_package_has_a_validated_spec():
         (b"ID3\x04\x00", True),
         (b"\xff\xfb\x90\x00", True),  # MPEG-1 Layer III frame
         (b"\xff\xf1\x50\x80", True),  # ADTS AAC frame
+        (b"\x56\xe0\x00\x20" + b"\x00" * 40, True),  # AAC LOAS/LATM
         (b"\x00\x00\x00\x20ftypM4A ", True),
         (b"\x1a\x45\xdf\xa3\x01\x00", True),
         (codec_errors._ASF_HEADER, True),

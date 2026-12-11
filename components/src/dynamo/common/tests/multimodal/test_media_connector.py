@@ -326,7 +326,12 @@ async def test_real_audio_decoder_rejects_invalid_content(
         with pytest.raises(vllm_audio_module.soundfile.LibsndfileError):
             media_io.load_bytes(content)
 
-    with pytest.raises(ValueError, match="Invalid or unsupported audio file"):
+    with pytest.raises(
+        ValueError,
+        match="Invalid or unsupported audio file"
+        if loader_kind == "frontend"
+        else None,
+    ):
         await _load_test_audio(
             connector_class, scheme, loader_kind, content, media_io, monkeypatch
         )

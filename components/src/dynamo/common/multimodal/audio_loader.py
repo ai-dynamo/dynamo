@@ -28,7 +28,6 @@ from dynamo.common.multimodal.codec_errors import (
     SOUNDFILE_HOST_ERROR_CODES,
     MissingMediaDecoderError,
     audio_decoder_missing,
-    raise_if_invalid_audio,
     raise_if_not_media,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri_head
@@ -155,9 +154,6 @@ class AudioLoader:
             )
             try:
                 return await asyncio.to_thread(media_io.load_bytes, content)
-            except SOUNDFILE_ERRORS as exc:
-                raise_if_invalid_audio(exc)
-                raise
             except ImportError as exc:
                 # No decoder: a client error only if the bytes are not media;
                 # load_audio turns other ImportErrors into MissingMediaDecoderError.
@@ -169,10 +165,6 @@ class AudioLoader:
             return await connector.load_from_url_async(
                 normalized_url, media_io, fetch_timeout=self._http_timeout
             )
-        except SOUNDFILE_ERRORS as exc:
-            if normalized_url[:5].lower() == "data:":
-                raise_if_invalid_audio(exc)
-            raise
         except ImportError as exc:
             # Local files are operator-controlled and keep the server error.
             if normalized_url[:5].lower() == "data:":

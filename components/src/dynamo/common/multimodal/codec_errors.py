@@ -189,8 +189,8 @@ def audio_decoder_missing(
     )
 
 
-# vLLM raises this for input PyAV cannot read. A missing-decoder error on
-# non-audio input reuses it, so the 400 is the same with or without PyAV.
+# A missing decoder on non-audio input keeps the ValueError (400) status
+# that vLLM returns when PyAV is installed.
 INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file."
 
 # libsndfile's SF_ERR_SYSTEM and SFE_MALLOC_FAILED are host faults.
@@ -214,6 +214,30 @@ _MPEG_TS_PACKET = 188
 MEDIA_SIGNATURE_BYTES = _MPEG_TS_PACKET * 2 + 1
 
 
+def has_video_container(data: bytes) -> bool:
+    """A container signature, including codecs the probe does not name."""
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return True
+    if data.startswith(b"\x1a\x45\xdf\xa3"):  # EBML: Matroska, WebM
+        return True
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"AVI ":
+        return True
+    if data.startswith(b"OggS"):
+        return True
+    if data.startswith(b"\x00\x00\x01\xba"):  # MPEG program stream
+        return True
+    if data.startswith(b"FLV\x01"):  # FLV version 1, including flv1
+        return True
+    if data.startswith(_ASF_HEADER):
+        return True
+    return (
+        len(data) >= _MPEG_TS_PACKET * 2 + 1
+        and data[0] == 0x47
+        and data[_MPEG_TS_PACKET] == 0x47
+        and data[_MPEG_TS_PACKET * 2] == 0x47
+    )
+
+
 def has_media_signature(data: bytes) -> bool:
     """Whether ``data`` starts like an audio stream or a container that can
     carry one.
@@ -223,40 +247,28 @@ def has_media_signature(data: bytes) -> bool:
     at all end in the same ``ImportError``. Only the leading bytes tell the
     deployment gap from the bad request. Video containers count, because
     ``use_audio_in_video`` sends a video's bytes through the audio decode.
-    The video set matches ``video_loader._has_video_container``.
     """
+    if has_video_container(data):
+        return True
     riff_type = data[8:12]
     if data[:4] in (b"RIFF", b"RF64", b"BW64") and riff_type == b"WAVE":
         return True
-    if data[:4] == b"RIFF" and riff_type == b"AVI ":
-        return True
     if data[:4] == b"FORM" and riff_type in (b"AIFF", b"AIFC"):
         return True
-    # ISO BMFF (MP4, M4A) starts with ftyp; older QuickTime files may start
-    # with another top-level atom.
-    if data[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"):
+    # Older QuickTime files may start with another top-level atom.
+    if data[4:8] in (b"moov", b"mdat", b"wide", b"free", b"skip"):
         return True
     if len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0:
         return True  # MPEG audio or ADTS frame sync
-    if (
-        len(data) >= MEDIA_SIGNATURE_BYTES
-        and data[0] == 0x47
-        and data[_MPEG_TS_PACKET] == 0x47
-        and data[_MPEG_TS_PACKET * 2] == 0x47
-    ):
-        return True
+    if len(data) >= 2 and data[0] == 0x56 and data[1] & 0xE0 == 0xE0:
+        return True  # AAC LOAS/LATM sync
     return data.startswith(
         (
             b"fLaC",
-            b"OggS",
             b"ID3",
-            b"\x1a\x45\xdf\xa3",  # EBML: WebM, Matroska
-            _ASF_HEADER,
             b"caff",
             b".snd",
             b"#!AMR",
-            b"\x00\x00\x01\xba",  # MPEG program stream
-            b"FLV\x01",
             b"\x0b\x77",  # AC-3, E-AC-3 sync word
             b"\x7f\xfe\x80\x01",  # DTS, 16-bit big-endian
             b"\xfe\x7f\x01\x80",  # DTS, 16-bit little-endian
