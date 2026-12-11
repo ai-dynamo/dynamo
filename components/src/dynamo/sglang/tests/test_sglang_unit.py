@@ -3243,6 +3243,8 @@ def _decode_warmup_server_args(**overrides):
         language_only=False,
         language_model_only=False,
         enable_encoder_swa_bounded_replay=False,
+        warmups=None,
+        disaggregation_mode="null",
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -3291,6 +3293,57 @@ async def test_decode_warmup_skips_generation_on_scale_joiner(record_text_warmup
     await init_llm_mod._warmup_decode_engine(
         _decode_warmup_engine(events, image=True),
         _decode_warmup_server_args(ep_join_mode="scale"),
+    )
+
+    assert [name for name, _ in events] == ["freeze_gc"]
+
+
+@pytest.fixture
+def record_custom_warmups(monkeypatch, record_text_warmup):
+    events = record_text_warmup
+
+    async def execute_warmups(disaggregation_mode, warmup_names, tokenizer_manager):
+        events.append(("custom", {"mode": disaggregation_mode, "names": warmup_names}))
+
+    monkeypatch.setattr(init_llm_mod, "execute_warmups", execute_warmups)
+    return events
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_decode_warmup_runs_custom_warmups_first(record_custom_warmups):
+    events = record_custom_warmups
+    await init_llm_mod._warmup_decode_engine(
+        _decode_warmup_engine(events), _decode_warmup_server_args(warmups="a,b")
+    )
+
+    assert [name for name, _ in events] == ["custom", "warmup", "freeze_gc", "generate"]
+    assert events[0][1] == {"mode": "null", "names": ["a", "b"]}
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_decode_warmup_runs_custom_warmups_with_skip_server_warmup(
+    record_custom_warmups,
+):
+    events = record_custom_warmups
+    await init_llm_mod._warmup_decode_engine(
+        _decode_warmup_engine(events),
+        _decode_warmup_server_args(warmups="a", skip_server_warmup=True),
+    )
+
+    assert [name for name, _ in events] == ["custom", "freeze_gc"]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_decode_warmup_skips_custom_warmups_on_scale_joiner(
+    record_custom_warmups,
+):
+    events = record_custom_warmups
+    await init_llm_mod._warmup_decode_engine(
+        _decode_warmup_engine(events),
+        _decode_warmup_server_args(warmups="a", ep_join_mode="scale"),
     )
 
     assert [name for name, _ in events] == ["freeze_gc"]

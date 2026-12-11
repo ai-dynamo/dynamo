@@ -12,6 +12,7 @@ import sglang as sgl
 from sglang.srt.entrypoints.http_server import _get_vlm_warmup_image_base64
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.observability.trace import set_global_trace_level
 from sglang.srt.utils import is_mps
@@ -134,7 +135,8 @@ async def _image_warmup(engine: sgl.Engine) -> None:
 
 async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     """Prepare the engine as sglang.launch_server does before it serves: its
-    warmup request, POST /freeze_gc, then the 1-token /health generation.
+    custom --warmups, its warmup request, POST /freeze_gc, then the 1-token
+    /health generation.
 
     Without an eager forward first, CUDA-graph decode stays slower for the life
     of the process. Without the freeze, full collections walk ~1M startup
@@ -144,9 +146,19 @@ async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     still runs. Raises if the warmup fails, as launch_server exits then.
     """
     started = time.time()
-    generate = not server_args.skip_server_warmup and (
-        getattr(server_args, "ep_join_mode", None) != "scale"
-    )
+    joiner = getattr(server_args, "ep_join_mode", None) == "scale"
+    if server_args.warmups is not None and not joiner:
+        # Custom --warmups run before the server warmup and regardless of
+        # --skip-server-warmup, as in launch_server's lifespan.
+        await asyncio.wait_for(
+            execute_warmups(
+                server_args.disaggregation_mode,
+                server_args.warmups.split(","),
+                engine.tokenizer_manager,
+            ),
+            timeout=_warmup_timeout(),
+        )
+    generate = not server_args.skip_server_warmup and not joiner
     if generate:
         if _uses_image_warmup(engine, server_args):
             await _image_warmup(engine)
