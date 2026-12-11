@@ -87,12 +87,19 @@ pub struct PruneManager<K: Clone + Hash + Eq + Ord> {
 impl<K: Clone + Hash + Eq + Ord> PruneManager<K> {
     /// Creates a new, empty PruneManager.
     pub fn new(prune_config: PruneConfig) -> Self {
-        let ttl = prune_config.ttl;
+        Self::with_bucket_origin(prune_config, Instant::now())
+    }
+
+    /// Creates a new, empty PruneManager whose expiry buckets start at
+    /// `bucket_origin`. A caller that drives its own clock, such as offline
+    /// replay's virtual time, passes the current time on that clock, as
+    /// [`PruneManager::new`] does with the wall clock.
+    pub fn with_bucket_origin(prune_config: PruneConfig, bucket_origin: Instant) -> Self {
         PruneManager {
             timers: FxHashMap::default(),
             expirations: BTreeMap::new(),
-            ttl,
-            bucket_origin: Instant::now(),
+            ttl: prune_config.ttl,
+            bucket_origin,
         }
     }
 
@@ -270,6 +277,11 @@ impl Drop for WorkerPruneManagerInner {
 }
 
 impl WorkerPruneManager {
+    /// How long an entry lives before it is pruned.
+    pub fn ttl(&self) -> Duration {
+        self.inner.config.ttl
+    }
+
     pub fn new(config: PruneConfig) -> Self {
         let (ready_tx, _) = watch::channel(0);
         let (schedule_tx, schedule_rx) = watch::channel(0);
@@ -761,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_expiry_heap_rebuilds_under_churn() {
+    fn repeated_inserts_for_one_rank_keep_one_heap_entry() {
         let manager = WorkerPruneManager::new(PruneConfig {
             ttl: Duration::from_secs(60),
         });

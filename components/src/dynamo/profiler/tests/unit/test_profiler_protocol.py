@@ -125,6 +125,48 @@ def test_build_dgd_config_preserves_type_meta(backend: str, mode: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--http-port", "9000"],
+        ["--http-port=9000"],
+        ["--http-port", "8000", "--http-port=9000"],
+        ["--http-port=8000", "--http-port", "9000"],
+        ["--http-port", "8000", "--http-port", "9000"],
+    ],
+)
+def test_get_port_preserves_frontend_cli_port(backend: str, args: list[str]) -> None:
+    config = {
+        "metadata": {"name": "test"},
+        "spec": {"components": [_make_component("Frontend", "frontend", args=args)]},
+    }
+
+    assert CONFIG_MODIFIERS[backend].get_port(config) == 9000
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--http-port"],
+        ["--http-port", "9000", "--http-port"],
+        ["--http-port=invalid"],
+        ["--http-port", "invalid"],
+    ],
+)
+def test_get_port_defaults_when_port_is_unavailable(
+    backend: str, args: list[str]
+) -> None:
+    config = {
+        "metadata": {"name": "test"},
+        "spec": {"components": [_make_component("Frontend", "frontend", args=args)]},
+    }
+
+    assert CONFIG_MODIFIERS[backend].get_port(config) == DYNAMO_RUN_DEFAULT_PORT
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
 def test_get_port_defaults_when_frontend_has_no_main_container(backend: str) -> None:
     config = {
         "metadata": {"name": "test"},
@@ -578,11 +620,129 @@ def test_build_dgd_config_shapes_multinode_worker_resources() -> None:
     )
 
     decode_component = _component_by_type(dgd_config, "decode")
+    decode_args = _main_container(decode_component)["args"]
+    assert decode_args[decode_args.index("--data-parallel-size") + 1] == "16"
+    assert "--attn-dp-size" not in decode_args
     assert (
         _main_container(decode_component)["resources"]["limits"]["nvidia.com/gpu"]
         == "8"
     )
     assert decode_component.get("multinode") is None
+
+
+def test_build_dgd_config_vllm_dep_keeps_multinode_worker_resources() -> None:
+    """vLLM engine-managed DP ranks remain one multinode worker."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.1.1",
+        prefill_cli_args=[
+            "--tensor-parallel-size",
+            "1",
+            "--pipeline-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "16",
+            "--enable-expert-parallel",
+        ],
+        prefill_replicas=1,
+        prefill_gpus=16,
+        decode_cli_args=["--tensor-parallel-size", "8"],
+        decode_replicas=1,
+        decode_gpus=8,
+        num_gpus_per_node=8,
+    )
+
+    prefill_component = _component_by_type(dgd_config, "prefill")
+    prefill_container = _main_container(prefill_component)
+    prefill_args = prefill_container["args"]
+
+    assert prefill_args[prefill_args.index("--tensor-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--pipeline-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--data-parallel-size") + 1] == "16"
+    assert prefill_container["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert prefill_component["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """vLLM setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_preserve_pipeline_parallel_placement(
+    setter_name: str,
+) -> None:
+    """DP=1 must not hide pipeline-parallel ranks from placement sizing."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "8",
+        "--pipeline-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        8,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "8"
+    assert args[args.index("--pipeline-parallel-size") + 1] == "2"
+    assert args[args.index("--data-parallel-size") + 1] == "1"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize(
+    "setter_name",
+    ["set_config_tp_size", "set_config_tep_size", "set_config_dep_size"],
+)
+def test_sglang_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """SGLang setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = ["--tp", "1"]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tp") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
 
 
 def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() -> None:
@@ -743,6 +903,300 @@ def test_build_dgd_config_sglang_renames_removed_cuda_graph_args(
     start = args.index("--cuda-graph-bs-decode") + 1
     assert args[start : start + 7] == ["1", "2", "16", "16", "96", "88", "104"]
     assert "--cuda-graph-max-bs-decode=128" in args
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize("runtime_version", ["1.6.2", "1.8.0-rc.1"])
+def test_build_dgd_config_sglang_translates_removed_dp_attention_args(
+    mode: str, role: str, runtime_version: str
+) -> None:
+    """Generated attention DP must use the target worker image's CLI."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = [
+        "--tensor-parallel-size",
+        "4",
+        "--data-parallel-size",
+        "4",
+        "--enable-dp-attention",
+        "--max-running-requests",
+        "512",
+    ]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-30B-A3B",
+        image=f"nvcr.io/nvidia/ai-dynamo/sglang-runtime:{runtime_version}",
+        agg_cli_args=list(worker_args),
+        agg_gpus=4,
+        prefill_cli_args=list(worker_args),
+        prefill_gpus=4,
+        decode_cli_args=list(worker_args),
+        decode_gpus=4,
+        num_gpus_per_node=8,
+    )
+
+    container = _main_container(_component_by_type(dgd_config, role))
+    args = container["args"]
+
+    assert container["image"].endswith(f":{runtime_version}")
+    if runtime_version == "1.6.2":
+        assert "--enable-dp-attention" in args
+        assert args[args.index("--data-parallel-size") + 1] == "4"
+        assert "--attn-dp-size" not in args
+        return
+
+    assert "--enable-dp-attention" not in args
+    assert not any(
+        arg == key or arg.startswith(f"{key}=")
+        for arg in args
+        for key in ("--data-parallel-size", "--dp-size", "--dp")
+    )
+    assert args.count("--attn-dp-size") == 1
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--tensor-parallel-size") + 1] == "4"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize(
+    "dp_args",
+    [
+        ["--dp-size="],
+        ["--dp-size"],
+        ["--dp-size", "bad"],
+        ["--dp-size", "0"],
+        ["--dp-size", "-1"],
+    ],
+)
+def test_build_dgd_config_sglang_rejects_empty_dp_size_with_dp_attention(
+    mode: str,
+    role: str,
+    dp_args: list[str],
+) -> None:
+    """Every worker role must reject a missing or invalid legacy DP width."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = ["--enable-dp-attention", *dp_args]
+    with pytest.raises(ValueError, match="SGLang data parallel size must"):
+        modifier.build_dgd_config(
+            mode=mode,
+            model_name="Qwen/Qwen3-30B-A3B",
+            image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-rc.1",
+            agg_cli_args=worker_args if role == "worker" else [],
+            prefill_cli_args=worker_args if role == "prefill" else [],
+            decode_cli_args=worker_args if role == "decode" else [],
+        )
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize(
+    "attn_args", [["--attn-dp-size", "1"], ["--attention-data-parallel-size=1"]]
+)
+def test_build_dgd_config_sglang_migrates_default_attention_dp(
+    mode: str, role: str, attn_args: list[str]
+) -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = [
+        "--tp-size",
+        "4",
+        "--dp-size",
+        "4",
+        "--enable-dp-attention",
+        *attn_args,
+    ]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-rc.1",
+        agg_cli_args=list(worker_args),
+        agg_gpus=4,
+        prefill_cli_args=list(worker_args),
+        prefill_gpus=4,
+        decode_cli_args=list(worker_args),
+        decode_gpus=4,
+    )
+    container = _main_container(_component_by_type(dgd_config, role))
+    args = container["args"]
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert "--dp-size" not in args
+    assert "--enable-dp-attention" not in args
+    assert args[args.index("--tp-size") + 1] == "4"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+
+
+def test_build_dgd_config_sglang_legacy_default_attention_dp_prefill_limits() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1",
+        prefill_cli_args=[
+            "--tp-size",
+            "4",
+            "--dp-size",
+            "4",
+            "--enable-dp-attention",
+            "--attn-dp-size",
+            "1",
+            "--max-running-requests",
+            "1",
+        ],
+        prefill_gpus=4,
+    )
+    args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    assert "--enable-dp-attention" in args
+    assert args[args.index("--dp-size") + 1] == "4"
+    assert args[args.index("--attn-dp-size") + 1] == "1"
+    assert args[args.index("--max-running-requests") + 1] == "4"
+    assert args[args.index("--cuda-graph-bs-decode") + 1] == "4"
+
+
+def test_build_dgd_config_sglang_preserves_explicit_attention_dp_replicas() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="agg",
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-rc.1",
+        agg_cli_args=[
+            "--tp-size",
+            "4",
+            "--dp-size",
+            "2",
+            "--enable-dp-attention",
+            "--attn-dp-size",
+            "4",
+        ],
+        agg_gpus=8,
+    )
+    args = _main_container(_component_by_type(dgd_config, "worker"))["args"]
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--dp-size") + 1] == "2"
+    assert "--enable-dp-attention" not in args
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize("runtime_version", ["1.6.2", "1.8.0-rc.1"])
+def test_build_dgd_config_sglang_splits_removed_disable_cuda_graph(
+    mode: str, role: str, runtime_version: str
+) -> None:
+    """SGLang 1.0.0 removed --disable-cuda-graph; emit both per-phase flags."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = ["--max-running-requests", "1", "--disable-cuda-graph"]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-0.6B",
+        image=f"nvcr.io/nvidia/ai-dynamo/sglang-runtime:{runtime_version}",
+        agg_cli_args=list(worker_args),
+        prefill_cli_args=list(worker_args),
+        decode_cli_args=list(worker_args),
+    )
+
+    args = _main_container(_component_by_type(dgd_config, role))["args"]
+
+    if runtime_version == "1.6.2":
+        assert "--disable-cuda-graph" in args
+        assert "--disable-decode-cuda-graph" not in args
+        assert "--disable-prefill-cuda-graph" not in args
+        return
+
+    assert "--disable-cuda-graph" not in args
+    assert args.count("--disable-decode-cuda-graph") == 1
+    assert args.count("--disable-prefill-cuda-graph") == 1
+    # With CUDA graphs off, prefill needs no safe capture batch size.
+    assert "--cuda-graph-bs-decode" not in args
+
+
+@pytest.mark.parametrize(
+    "attention_args",
+    [
+        ["--attn-dp-size", "4", "--attention-data-parallel-size", "4"],
+        ["--attn-dp-size=4", "--attention-data-parallel-size=4"],
+        [
+            "--attn-dp-size",
+            "2",
+            "--attn-dp-size",
+            "4",
+            "--attention-data-parallel-size",
+            "2",
+            "--attention-data-parallel-size",
+            "4",
+            "--enable-dp-attention",
+            "--enable-dp-attention",
+        ],
+    ],
+)
+@pytest.mark.parametrize("setter", ["set_config_tp_size", "set_config_tep_size"])
+def test_sglang_tp_setter_clears_attention_dp(
+    attention_args: list[str], setter: str
+) -> None:
+    """Pure TP must not keep attention DP from a translated config."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="disagg")
+    component = _component_by_type(config, "decode")
+    _main_container(component)["args"] = [
+        "--tp",
+        "4",
+        *attention_args,
+    ]
+
+    if setter == "set_config_tp_size":
+        result = modifier.set_config_tp_size(config, tp_size=2, num_gpus_per_node=8)
+    else:
+        result = modifier.set_config_tep_size(config, tep_size=2, num_gpus_per_node=8)
+    args = _main_container(_component_by_type(result, "decode"))["args"]
+
+    assert args[args.index("--tp") + 1] == "2"
+    assert not any(
+        arg == key or arg.startswith(f"{key}=")
+        for arg in args
+        for key in (
+            "--attn-dp-size",
+            "--attention-data-parallel-size",
+            "--enable-dp-attention",
+        )
+    )
+    assert (
+        _main_container(_component_by_type(result, "decode"))["resources"]["limits"][
+            "nvidia.com/gpu"
+        ]
+        == "2"
+    )
+
+
+def test_sglang_prefill_dp_limits_use_attn_dp_size() -> None:
+    normalized = _normalize_prefill_dp_limits(
+        ["--attn-dp-size", "2", "--max-running-requests", "1"]
+    )
+
+    assert normalized[normalized.index("--max-running-requests") + 1] == "2"
+    assert normalized[normalized.index("--cuda-graph-bs-decode") + 1] == "2"
+
+
+def test_sglang_dep_uses_attn_dp_size() -> None:
+    """SGLang 1.0.0 rejects --enable-dp-attention; DEP sizes attention DP directly."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="disagg")
+    component = _component_by_type(config, "decode")
+    _main_container(component)["args"] = [
+        "--dp",
+        "2",
+        "--enable-dp-attention",
+    ]
+
+    result = modifier.set_config_dep_size(config, dep_size=4, num_gpus_per_node=8)
+    args = _main_container(_component_by_type(result, "decode"))["args"]
+
+    assert args[args.index("--tp") + 1] == "4"
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--ep") + 1] == "4"
+    assert "--dp" not in args
+    assert "--enable-dp-attention" not in args
 
 
 def test_sglang_set_prefill_config_uses_effective_mrr_override() -> None:
