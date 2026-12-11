@@ -7,6 +7,7 @@ import os
 import sys
 
 import uvloop
+from sglang.srt.plugins import load_plugins
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.constants import DisaggregationMode
@@ -49,6 +50,8 @@ logger = logging.getLogger(__name__)
 
 
 async def worker(argv: list[str] | None = None):
+    if is_gateway_child():
+        load_plugins()
     if argv is None:
         argv = sys.argv[1:]
     config = await parse_args(argv)

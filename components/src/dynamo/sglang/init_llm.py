@@ -6,6 +6,7 @@ import gc
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import sglang as sgl
@@ -27,9 +28,11 @@ from dynamo.sglang.drain_controls import (
     unregister_worker_drain_controls,
 )
 from dynamo.sglang.gateway import (
+    ENV_WARMUP_DIR,
     attached_engine_load_time,
     gateway_child_index,
     gateway_worker_count,
+    is_gateway_child,
     serve_via_gateway_children,
 )
 from dynamo.sglang.health_check import (
@@ -59,7 +62,6 @@ async def _warmup_prefill_engine(
     from dynamo.sglang._disagg import warmup_prefill_engine
 
     try:
-        await _run_custom_warmups(engine, server_args)
         await warmup_prefill_engine(engine, server_args.disaggregation_bootstrap_port)
     except asyncio.CancelledError:
         await finish_worker_teardown(metrics_task, lambda: None, body_failed=True)
@@ -103,17 +105,34 @@ async def _run_custom_warmups(engine, server_args) -> None:
     if (
         server_args.warmups is None
         or getattr(server_args, "ep_join_mode", None) == "scale"
-        or gateway_child_index() != 0
     ):
         return
-    await asyncio.wait_for(
-        execute_warmups(
-            server_args.disaggregation_mode,
-            server_args.warmups.split(","),
-            engine.tokenizer_manager,
-        ),
-        timeout=_warmup_timeout(),
-    )
+    warmup_dir = Path(os.environ[ENV_WARMUP_DIR]) if is_gateway_child() else None
+    if warmup_dir is not None and gateway_child_index() != 0:
+
+        async def wait_for_warmup():
+            while not (warmup_dir / "ready").exists():
+                if (warmup_dir / "failed").exists():
+                    raise RuntimeError("Gateway child 0 custom warmup failed")
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(wait_for_warmup(), timeout=_warmup_timeout())
+        return
+
+    succeeded = False
+    try:
+        await asyncio.wait_for(
+            execute_warmups(
+                server_args.disaggregation_mode,
+                server_args.warmups.split(","),
+                engine.tokenizer_manager,
+            ),
+            timeout=_warmup_timeout(),
+        )
+        succeeded = True
+    finally:
+        if warmup_dir is not None:
+            (warmup_dir / ("ready" if succeeded else "failed")).touch()
 
 
 async def _image_warmup(engine: sgl.Engine) -> None:
@@ -288,12 +307,10 @@ async def init_decode(
 
     shutdown_endpoints[:] = [generate_endpoint]
 
-    if server_args.disaggregation_mode == "null" and server_args.node_rank == 0:
-        if attached_engine is None:
+    if server_args.node_rank == 0:
+        if server_args.disaggregation_mode == "null" and attached_engine is None:
             await _warmup_decode_engine(engine, server_args)
         else:
-            # Gateway children share the leader's engine; child 0 runs its
-            # custom --warmups before registering.
             await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
@@ -508,6 +525,9 @@ async def init_prefill(
     )
 
     shutdown_endpoints[:] = [generate_endpoint]
+
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint
