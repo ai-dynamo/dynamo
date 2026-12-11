@@ -1,11 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::marker::PhantomData;
-
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use dynamo_kv_hashing::compute_hash_v2;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
@@ -270,102 +268,11 @@ pub enum ExtraKeyItem {
     Unsigned(u64),
     Float(f64),
     Bool(bool),
-    /// vLLM's tagged form of a key. Events publish the untagged forms above until
-    /// consumers decode these.
-    Tagged(TaggedExtraKey),
-    /// Any other shape, such as `nil`, a map or a tagged tuple vLLM adds later. It
+    /// Any other shape, such as `nil`, a map, or a tagged tuple such as
+    /// `("lora", name, path)`, which vLLM hashes but does not publish yet. It
     /// decodes so that one such key does not drop the whole batch, and the block
     /// that carries it is folded.
     Opaque(OpaqueExtraKey),
-}
-
-/// The keys vLLM hashes into a block (`generate_block_hash_extra_keys`), as tagged
-/// tuples. Each is checked for its exact arity and types; anything else is
-/// [`ExtraKeyItem::Opaque`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaggedExtraKey {
-    /// `("cache_salt", salt)`
-    CacheSalt(String),
-    /// `("mm", identifier, offset)`, with the offset relative to the block start.
-    Mm(String, i64),
-    /// `("lora", name, path)`
-    Lora { name: String, path: String },
-    /// `("prompt_embeds", digest)`
-    PromptEmbeds(Vec<u8>),
-}
-
-impl<'de> Deserialize<'de> for TaggedExtraKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct TaggedVisitor;
-
-        impl<'de> Visitor<'de> for TaggedVisitor {
-            type Value = TaggedExtraKey;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a tagged vLLM extra key")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let tag = next_field(&mut seq, 0, Text)?;
-                let (key, arity) = match tag.as_str() {
-                    "cache_salt" => (TaggedExtraKey::CacheSalt(next_field(&mut seq, 1, Text)?), 2),
-                    "mm" => (
-                        TaggedExtraKey::Mm(
-                            next_field(&mut seq, 1, Text)?,
-                            next_field(&mut seq, 2, PhantomData)?,
-                        ),
-                        3,
-                    ),
-                    "lora" => (
-                        TaggedExtraKey::Lora {
-                            name: next_field(&mut seq, 1, Text)?,
-                            path: next_field(&mut seq, 2, Text)?,
-                        },
-                        3,
-                    ),
-                    "prompt_embeds" => {
-                        let digest: serde_bytes::ByteBuf = next_field(&mut seq, 1, PhantomData)?;
-                        (TaggedExtraKey::PromptEmbeds(digest.into_vec()), 2)
-                    }
-                    other => {
-                        return Err(de::Error::unknown_variant(
-                            other,
-                            &["cache_salt", "mm", "lora", "prompt_embeds"],
-                        ));
-                    }
-                };
-                if seq.next_element::<IgnoredAny>()?.is_some() {
-                    return Err(de::Error::invalid_length(arity + 1, &self));
-                }
-                Ok(key)
-            }
-        }
-
-        deserializer.deserialize_seq(TaggedVisitor)
-    }
-}
-
-fn next_field<'de, A, S>(seq: &mut A, index: usize, seed: S) -> Result<S::Value, A::Error>
-where
-    A: SeqAccess<'de>,
-    S: DeserializeSeed<'de>,
-{
-    seq.next_element_seed(seed)?
-        .ok_or_else(|| de::Error::invalid_length(index, &"a tagged vLLM extra key"))
-}
-
-/// A string field that must be a msgpack `str`, like [`ExtraKeyItem::Hash`].
-struct Text;
-
-impl<'de> DeserializeSeed<'de> for Text {
-    type Value = String;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
-        deserialize_text(deserializer)
-    }
 }
 
 /// An extra key of a shape no other variant decodes, kept as a digest of its

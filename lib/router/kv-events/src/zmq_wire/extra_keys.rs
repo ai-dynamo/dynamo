@@ -8,7 +8,7 @@ use dynamo_kv_hashing::multimodal::{
     BlockExtraInfo, BlockMmObjectInfo, parse_mm_hash_from_extra_key,
 };
 
-use super::types::{ExtraKeyItem, OpaqueExtraKey, TaggedExtraKey};
+use super::types::{ExtraKeyItem, OpaqueExtraKey};
 
 // Must match _DYNAMO_CACHE_SALT_PREFIX in components/src/dynamo/vllm/handlers.py.
 pub const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
@@ -27,8 +27,6 @@ enum FoldKey {
     Float = 4,
     Bool = 5,
     Opaque = 6,
-    TaggedSalt = 7,
-    TaggedLoraName = 8,
     Misaligned = 9,
 }
 
@@ -45,18 +43,15 @@ pub fn extra_keys_to_cache_namespace(
     let first_block = extra_keys?.first()?.as_ref()?;
     let mut unmatched_lora = lora_name.filter(|name| !name.is_empty());
     first_block.iter().find_map(|key| {
-        let salt = match key {
-            ExtraKeyItem::Hash(value) => {
-                if unmatched_lora.is_some_and(|name| name == value) {
-                    unmatched_lora = None;
-                    return None;
-                }
-                value
-            }
-            ExtraKeyItem::Tagged(TaggedExtraKey::CacheSalt(value)) => value,
-            _ => return None,
+        let ExtraKeyItem::Hash(value) = key else {
+            return None;
         };
-        salt.strip_prefix(DYNAMO_CACHE_SALT_PREFIX)
+        if unmatched_lora.is_some_and(|name| name == value) {
+            unmatched_lora = None;
+            return None;
+        }
+        value
+            .strip_prefix(DYNAMO_CACHE_SALT_PREFIX)
             .filter(|namespace| !namespace.is_empty())
             .map(str::to_owned)
     })
@@ -68,9 +63,8 @@ pub fn extra_keys_to_cache_namespace(
 /// requests compute, so the blocks before the first such key stay reachable.
 ///
 /// Mapped, and not folded: the first occurrence of the event's LoRA name in each
-/// block, and in the first block the first Dynamo salt tag naming the event's
-/// namespace, both bare or tagged; bare marked multimodal hashes. A tagged LoRA
-/// key maps by its name alone. Left as before, bare or tagged: multimodal
+/// block, in the first block the first Dynamo salt tag naming the event's
+/// namespace, and marked multimodal hashes. Left as before: multimodal
 /// `(identifier, offset)` keys, so token-only multimodal requests still match
 /// native identifiers, and raw binary keys, which `mark_first_raw_key_block`
 /// excludes. Every other key is folded in producer order, and an `extra_keys`
@@ -132,19 +126,6 @@ fn encode_unmapped_keys(
                     write_text(out, FoldKey::Str, value);
                 }
             }
-            ExtraKeyItem::Tagged(TaggedExtraKey::CacheSalt(salt)) => {
-                if !is_namespace_tag(salt) {
-                    write_text(out, FoldKey::TaggedSalt, salt);
-                }
-            }
-            // The path is ignored: requests do not carry it, and untagged events drop it.
-            ExtraKeyItem::Tagged(TaggedExtraKey::Lora { name, .. }) => {
-                if unmatched_lora == Some(name.as_str()) {
-                    unmatched_lora = None;
-                } else {
-                    write_text(out, FoldKey::TaggedLoraName, name);
-                }
-            }
             ExtraKeyItem::Signed(value) => write_fixed(out, FoldKey::Signed, value.to_le_bytes()),
             ExtraKeyItem::Unsigned(value) => {
                 write_fixed(out, FoldKey::Unsigned, value.to_le_bytes())
@@ -159,9 +140,7 @@ fn encode_unmapped_keys(
             }
             ExtraKeyItem::HashWithSignedOffset(_)
             | ExtraKeyItem::HashWithUnsignedOffset(_)
-            | ExtraKeyItem::Tagged(TaggedExtraKey::Mm(..))
-            | ExtraKeyItem::Bytes(_)
-            | ExtraKeyItem::Tagged(TaggedExtraKey::PromptEmbeds(_)) => {}
+            | ExtraKeyItem::Bytes(_) => {}
         }
     }
 }
@@ -226,8 +205,7 @@ pub fn extra_keys_to_block_mm_infos(
                 .filter_map(|key| match key {
                     ExtraKeyItem::Hash(hash)
                     | ExtraKeyItem::HashWithSignedOffset((hash, _))
-                    | ExtraKeyItem::HashWithUnsignedOffset((hash, _))
-                    | ExtraKeyItem::Tagged(TaggedExtraKey::Mm(hash, _)) => {
+                    | ExtraKeyItem::HashWithUnsignedOffset((hash, _)) => {
                         parse_mm_hash_from_extra_key(hash)
                     }
                     ExtraKeyItem::Bytes(_)
@@ -235,7 +213,6 @@ pub fn extra_keys_to_block_mm_infos(
                     | ExtraKeyItem::Unsigned(_)
                     | ExtraKeyItem::Float(_)
                     | ExtraKeyItem::Bool(_)
-                    | ExtraKeyItem::Tagged(_)
                     | ExtraKeyItem::Opaque(_) => None,
                 })
                 .map(|mm_hash| BlockMmObjectInfo {
@@ -301,28 +278,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tagged_cache_salt_is_a_cache_namespace() {
-        let tagged = |salt: &str| {
-            [Some(vec![
-                ExtraKeyItem::Tagged(TaggedExtraKey::Lora {
-                    name: "dynamo-cache-salt:adapter-a".to_string(),
-                    path: "/a".to_string(),
-                }),
-                ExtraKeyItem::Tagged(TaggedExtraKey::CacheSalt(salt.to_string())),
-            ])]
-        };
-        assert_eq!(
-            extra_keys_to_cache_namespace(Some(&tagged("dynamo-cache-salt:tenant-a")), None)
-                .as_deref(),
-            Some("tenant-a")
-        );
-        assert_eq!(
-            extra_keys_to_cache_namespace(Some(&tagged("tenant-a")), None),
-            None
-        );
-    }
-
     fn hash(value: &str) -> ExtraKeyItem {
         ExtraKeyItem::Hash(value.to_string())
     }
@@ -340,15 +295,6 @@ mod tests {
             block_fold(vec![ExtraKeyItem::Signed(7)]),
             0xce6e_1f35_2c95_603c
         );
-        for path in ["/a", "/b"] {
-            assert_eq!(
-                block_fold(vec![ExtraKeyItem::Tagged(TaggedExtraKey::Lora {
-                    name: "adapter-a".to_string(),
-                    path: path.to_string(),
-                })]),
-                0x7b59_6b8f_a860_373a
-            );
-        }
         assert_eq!(
             unmapped_extra_key_folds(Some(&[None]), 2, None, None),
             Some(vec![0x5b14_25ed_c4bb_1160; 2])
@@ -372,11 +318,6 @@ mod tests {
             ExtraKeyItem::Unsigned(7),
             ExtraKeyItem::Float(7.0),
             ExtraKeyItem::Bool(true),
-            ExtraKeyItem::Tagged(TaggedExtraKey::CacheSalt("7".to_string())),
-            ExtraKeyItem::Tagged(TaggedExtraKey::Lora {
-                name: "7".to_string(),
-                path: String::new(),
-            }),
             ExtraKeyItem::Opaque(OpaqueExtraKey {
                 digest: 7,
                 tag: "fold-unit-tests".to_string(),
@@ -386,7 +327,7 @@ mod tests {
             .into_iter()
             .map(|key| block_fold(vec![key]))
             .collect();
-        assert_eq!(digests.len(), 8);
+        assert_eq!(digests.len(), 6);
         assert!(!digests.contains(&0));
 
         // Misalignment folds every block, and the counts separate the digests.

@@ -85,10 +85,7 @@ from 0 to 255, or an empty list, decodes as a raw key.
 Any other key folds into its block's hash seed, so no request reproduces that
 block's local hash: an untagged salt, an unmatched string, a number or boolean,
 or a key of any other shape, which no longer fails the batch. A list whose
-length differs from the block count folds every block. vLLM's tagged keys
-(`("cache_salt", salt)`, `("mm", identifier, offset)`, `("lora", name, path)`,
-`("prompt_embeds", digest)`) map like their untagged forms. A tagged LoRA key
-maps by its name: requests do not carry the path, and untagged events drop it.
+length differs from the block count folds every block.
 
 The fold sees only an event's own `extra_keys`: vLLM's OffloadingConnector
 republishes CPU copies of device blocks without them, so those copies keep plain

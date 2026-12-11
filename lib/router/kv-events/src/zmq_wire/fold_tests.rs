@@ -41,8 +41,6 @@ fn worker() -> WorkerWithDpRank {
 enum Key {
     Value(Value),
     Bin(ByteBuf),
-    /// A tagged key with a `bin` payload, such as `("prompt_embeds", digest)`.
-    TaggedBin(&'static str, ByteBuf),
 }
 
 type BlockKeys = Option<Vec<Key>>;
@@ -329,37 +327,6 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
                 None,
             ]),
         ),
-        (
-            "tagged Dynamo salt",
-            keys(vec![
-                block([json!(["cache_salt", salt_tag("tenant-a")])]),
-                None,
-                None,
-            ]),
-        ),
-        (
-            "tagged LoRA",
-            keys(every_block(block([json!(["lora", "adapter-a", "/a"])]))).lora("adapter-a"),
-        ),
-        (
-            "tagged multimodal keys",
-            keys(vec![
-                None,
-                block([json!(["mm", marker(), 1]), json!(["mm", NATIVE_MM_ID, 0])]),
-                None,
-            ]),
-        ),
-        (
-            "tagged prompt-embeds digest",
-            keys(vec![
-                None,
-                Some(vec![Key::TaggedBin(
-                    "prompt_embeds",
-                    prompt_embeds_digest(),
-                )]),
-                None,
-            ]),
-        ),
         ("lookahead tokens", Store::root().lookahead()),
     ];
     let folded: Vec<(&str, Store, [bool; 3])> = vec![
@@ -449,16 +416,6 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
             [true, false, false],
         ),
         (
-            "tagged non-Dynamo salt",
-            keys(vec![block([json!(["cache_salt", "tenant-a"])]), None, None]),
-            [true, false, false],
-        ),
-        (
-            "tagged LoRA without the event's LoRA name",
-            keys(every_block(block([json!(["lora", "adapter-a", "/a"])]))),
-            [true, true, true],
-        ),
-        (
             "fewer key lists than blocks",
             keys(vec![None, None]),
             [true, true, true],
@@ -524,99 +481,6 @@ fn mapped_keys_hash_as_requests_do() {
     }
 }
 
-/// vLLM will publish its tagged keys once consumers decode them. They map as
-/// their untagged forms do today.
-#[test]
-fn tagged_keys_hash_like_their_untagged_forms() {
-    let same_blocks_both_ways = |tagged: Vec<BlockKeys>, untagged: Vec<BlockKeys>| {
-        for form in FORMS {
-            let tagged = Store::root().keys(tagged.clone());
-            let untagged = Store::root().keys(untagged.clone());
-            assert_eq!(folded_blocks(&tagged, form), folded_blocks(&untagged, form));
-            assert_eq!(
-                index_one(&tagged, form),
-                index_one(&untagged, form),
-                "{form:?}"
-            );
-        }
-    };
-    same_blocks_both_ways(
-        vec![
-            block([json!(["cache_salt", salt_tag("tenant-a")])]),
-            None,
-            None,
-        ],
-        vec![block([salt_tag("tenant-a")]), None, None],
-    );
-    let marker = marker();
-    for id in [marker.as_str(), NATIVE_MM_ID] {
-        same_blocks_both_ways(
-            vec![
-                None,
-                block([json!(["mm", id, 2])]),
-                block([json!(["mm", id, -2])]),
-            ],
-            vec![None, block([json!([id, 2])]), block([json!([id, -2])])],
-        );
-    }
-    same_blocks_both_ways(
-        vec![
-            None,
-            Some(vec![Key::TaggedBin(
-                "prompt_embeds",
-                prompt_embeds_digest(),
-            )]),
-            None,
-        ],
-        vec![None, Some(vec![Key::Bin(prompt_embeds_digest())]), None],
-    );
-
-    let tagged_salt = Store::root().keys(vec![
-        block([json!(["cache_salt", salt_tag("tenant-a")])]),
-        None,
-        None,
-    ]);
-    for form in FORMS {
-        let RawKvEvent::BlockStored {
-            cache_namespace, ..
-        } = decode(&tagged_salt.encode(form))
-        else {
-            unreachable!()
-        };
-        assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
-    }
-}
-
-/// vLLM hashes a LoRA adapter's path, which requests do not carry and untagged
-/// events drop. A tagged LoRA key maps by its name, as the untagged key does.
-#[test]
-fn tagged_lora_keys_map_by_name() {
-    let tagged = |name: &str, path: &str| {
-        Store::root()
-            .lora("adapter-a")
-            .keys(vec![block([json!(["lora", name, path])]); 3])
-    };
-    let untagged = Store::root()
-        .lora("adapter-a")
-        .keys(vec![block([json!("adapter-a")]); 3]);
-    let tokens = Store::root().tokens;
-    let expected = request(&tokens, Some("adapter-a"), None);
-    for form in FORMS {
-        assert_eq!(index_one(&untagged, form), expected, "{form:?}");
-        for path in ["/adapters/a/v1", "/adapters/a/v2"] {
-            let indexed = index_one(&tagged("adapter-a", path), form);
-            assert_eq!(indexed, expected, "{path} ({form:?})");
-        }
-        let other_name = index_one(&tagged("adapter-b", "/adapters/a/v1"), form);
-        for (lora_name, namespace) in request_variants() {
-            let hashes = request(&tokens, lora_name, namespace);
-            for (indexed, requested) in other_name.iter().zip(&hashes) {
-                assert_ne!(indexed, requested, "{lora_name:?} {namespace:?} ({form:?})");
-            }
-        }
-    }
-}
-
 /// A `[ts, events, dp_rank]` batch of already-encoded events.
 fn batch(events: &[Vec<u8>]) -> Vec<u8> {
     assert!(events.len() < 16);
@@ -638,9 +502,7 @@ fn unknown_key_shapes_decode_and_keep_the_batch() {
         json!({"k": "v"}),
         json!([["nested"], 1]),
         json!(["future_key", "x"]),
-        json!(["mm", "id", "not-an-offset"]),
-        json!(["lora", "adapter-a"]),
-        json!(["cache_salt", "tenant-a", "extra"]),
+        json!(["lora", "adapter-a", "/adapters/a"]),
     ] {
         for form in FORMS {
             let store = Store::root().keys(vec![None, block([shape.clone()]), None]);

@@ -16,7 +16,7 @@ use super::filter::{KvCacheEventMetadata, KvCacheEventTrailingField, KvCacheSpec
 use super::trtllm::{self, MapTokenIds};
 use super::types::{
     BlockHashValue, ExtraKeyItem, KvTokenIds, Locality, MmRoutingSpanWire, RawKvEvent,
-    TaggedExtraKey, WIDE_TOKEN_SENTINEL,
+    WIDE_TOKEN_SENTINEL,
 };
 
 /// Our producers use msgspec with `tag=True` and `array_like=True`, which
@@ -515,12 +515,9 @@ fn mark_first_raw_key_block(
 ) {
     let first_block = extra_keys.and_then(|blocks| {
         blocks.iter().position(|keys| {
-            keys.iter().flatten().any(|key| {
-                matches!(
-                    key,
-                    ExtraKeyItem::Bytes(_) | ExtraKeyItem::Tagged(TaggedExtraKey::PromptEmbeds(_))
-                )
-            })
+            keys.iter()
+                .flatten()
+                .any(|key| matches!(key, ExtraKeyItem::Bytes(_)))
         })
     });
     if let Some(token) = first_block

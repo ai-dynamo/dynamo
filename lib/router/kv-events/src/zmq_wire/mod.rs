@@ -49,7 +49,7 @@ pub use snapshot::ZmqNormalizerSnapshot;
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
     BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality,
-    OpaqueExtraKey, RawKvEvent, TaggedExtraKey, WIDE_TOKEN_SENTINEL,
+    OpaqueExtraKey, RawKvEvent, WIDE_TOKEN_SENTINEL,
 };
 
 use filter::KvCacheEventMetadata;
