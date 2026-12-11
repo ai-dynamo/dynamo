@@ -396,6 +396,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: None,
             group_idx: None,
@@ -432,6 +433,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: None,
             group_idx: None,
@@ -449,6 +451,7 @@ mod test_event_processing {
             medium: None,
             lora_name: Some("my-lora".to_string()),
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: None,
             group_idx: None,
@@ -509,6 +512,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: None,
             group_idx: None,
@@ -526,6 +530,7 @@ mod test_event_processing {
             medium: None,
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: None,
             group_idx: None,
@@ -1010,20 +1015,22 @@ mod tests_startup_helpers {
     /// The guards on a source that publishes recurrent checkpoints.
     #[test]
     fn recurrent_source_needs_the_local_indexer_and_a_joinable_group_list() {
-        let source = |recurrent_groups: Option<Vec<u32>>| KvEventSourceConfig::Zmq {
-            endpoint: "ipc://events".to_string(),
-            topic: String::new(),
-            image_token_id: None,
-            video_token_id: None,
-            expected_rank: None,
-            liveness: None,
-            engine_owned_mm_identity: false,
-            idempotent_stores: false,
-            recurrent_groups,
-            recovery: None,
-        };
+        let source =
+            |recurrent_groups: Option<Vec<u32>>, mm_request_cache_scope| KvEventSourceConfig::Zmq {
+                endpoint: "ipc://events".to_string(),
+                topic: String::new(),
+                image_token_id: None,
+                video_token_id: None,
+                expected_rank: None,
+                liveness: None,
+                engine_owned_mm_identity: false,
+                mm_request_cache_scope,
+                idempotent_stores: false,
+                recurrent_groups,
+                recovery: None,
+            };
         let check = |groups: Option<Vec<u32>>, local_indexer: bool| {
-            publishes_recurrent_checkpoints(Some(&source(groups)), local_indexer)
+            publishes_recurrent_checkpoints(Some(&source(groups, false)), local_indexer)
         };
         assert!(!publishes_recurrent_checkpoints(None, false).unwrap());
         assert!(!check(None, false).unwrap());
@@ -1034,6 +1041,13 @@ mod tests_startup_helpers {
         // The normalizer joins between 1 and 32 groups.
         assert!(check(Some(Vec::new()), true).is_err());
         assert!(check(Some((0..33).collect()), true).is_err());
+        assert!(!publishes_recurrent_checkpoints(Some(&source(None, true)), false).unwrap());
+        let incompatible = source(Some(vec![0, 1]), true);
+        let err = publishes_recurrent_checkpoints(Some(&incompatible), true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot be combined with mm_request_cache_scope")
+        );
     }
 
     #[tokio::test]
@@ -1530,6 +1544,7 @@ mod tests_startup_helpers {
                 heartbeat_source.then_some((0, std::time::Duration::from_millis(500))),
                 false,
                 false,
+                false,
                 None,
                 None,
             )
@@ -1734,6 +1749,7 @@ mod tests_startup_helpers {
             None,
             false,
             false,
+            false,
             Some(vec![0, 1, 2]),
             None,
         ));
@@ -1841,6 +1857,7 @@ mod tests_startup_helpers {
                 None,
                 false,
                 false,
+                false,
                 None,
                 None,
             )
@@ -1946,6 +1963,7 @@ mod tests_startup_helpers {
                 None,
                 false,
                 false,
+                false,
                 None,
                 None,
             )
@@ -2044,6 +2062,7 @@ mod tests_startup_helpers {
                 None,
                 false,
                 false,
+                false,
                 None,
                 None,
             )
@@ -2061,6 +2080,7 @@ mod tests_startup_helpers {
                 medium: None,
                 lora_name: None,
                 cache_namespace: None,
+                request_cache_salt: None,
                 block_mm_infos: None,
                 is_eagle: None,
                 group_idx: None,
@@ -4350,6 +4370,54 @@ mod event_plane_batch_tests {
                         && encoded_wire_size(batch) < NATS_DEFAULT_MAX_PAYLOAD_BYTES
                 }),
                 "sparse multimodal={with_mm} batch exceeded an event or NATS payload cap"
+            );
+        }
+    }
+
+    #[test]
+    fn translated_event_plane_batches_fit_default_nats_payload() {
+        use dynamo_kv_events::event::{BlockIdMapping, BlockIdMappingUpdate};
+
+        const NATS_DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+        let mut events = production_stored_batch(true);
+        for event in &mut events {
+            let KvCacheEventData::Stored(data) = &mut event.event.data else {
+                unreachable!();
+            };
+            let mut stored = Vec::new();
+            for block in &mut data.blocks {
+                // Canonical hashes, engine IDs, and media labels are full-width
+                // u64 values, unlike the small IDs in the generic fixture.
+                block.block_hash.0 |= 1 << 63;
+                block.tokens_hash.0 |= 1 << 63;
+                block.mm_extra_info.as_mut().unwrap().mm_objects[0].mm_hash |= 1 << 63;
+                stored.push(BlockIdMapping {
+                    native: ExternalSequenceBlockHash(block.block_hash.0 ^ (1 << 62)),
+                    routing: block.block_hash,
+                });
+            }
+            event.block_id_mapping = Some(Box::new(BlockIdMappingUpdate {
+                stored,
+                removed: Vec::new(),
+            }));
+        }
+        assert!(encoded_wire_size(&events) > NATS_DEFAULT_MAX_PAYLOAD_BYTES);
+        let batches = event_plane_event_batches(
+            &events,
+            MAX_EVENT_PLANE_KV_EVENTS_PER_BATCH,
+            MAX_EVENT_PLANE_KV_EVENT_BATCH_BLOCKS,
+        )
+        .collect::<Vec<_>>();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(
+            batches.iter().map(|batch| batch.len()).sum::<usize>(),
+            events.len()
+        );
+        for batch in batches {
+            let size = encoded_wire_size(batch);
+            assert!(
+                size < NATS_DEFAULT_MAX_PAYLOAD_BYTES,
+                "translated batch encoded to {size} bytes"
             );
         }
     }
