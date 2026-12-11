@@ -33,7 +33,8 @@ use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::model_card_instance;
 use dynamo_model_card::local_model::runtime_config::{
-    DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
+    DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY,
+    DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
 };
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -750,9 +751,9 @@ fn is_configuration_error(error: &DynamoError) -> bool {
 /// Name the engine's ZMQ KV-event publishers in its runtime data, by rank, so
 /// the frontend subscribes to them itself.
 ///
-/// The endpoint, the rank and `idempotent_stores` reach the router's ZMQ
-/// ingress; stores are idempotent there only when every publisher of the
-/// engine says so. Unlike the sidecar's subscriber, that ingress:
+/// The endpoint, the rank, `idempotent_stores` and `engine_owned_mm_identity`
+/// reach the router's ZMQ ingress; each flag holds there only when every
+/// publisher of the engine sets it. Unlike the sidecar's subscriber, that ingress:
 /// - subscribes to every topic on the socket, not only `topic`;
 /// - does not rewrite multimodal events with `image_token_id`, so KV routing
 ///   of requests with images is not exact, as when the engine sets none;
@@ -767,13 +768,14 @@ fn record_kv_event_sources(
     engine_url: &str,
 ) -> Result<(), DynamoError> {
     let mut endpoints = serde_json::Map::new();
-    let mut idempotent_stores = true;
+    let (mut idempotent_stores, mut engine_owned_mm_identity) = (true, true);
     for source in sources {
         match source {
             KvEventSource::Zmq {
                 endpoint,
                 dp_rank,
                 idempotent_stores: idempotent,
+                engine_owned_mm_identity: engine_owned,
                 topic: _,
                 image_token_id: _,
                 heartbeat_timeout: _,
@@ -783,6 +785,7 @@ fn record_kv_event_sources(
                     kv_events_endpoint(endpoint, engine_url).into(),
                 );
                 idempotent_stores &= idempotent;
+                engine_owned_mm_identity &= engine_owned;
             }
             KvEventSource::Push { dp_rank, .. } => {
                 return Err(error(
@@ -801,11 +804,19 @@ fn record_kv_event_sources(
         DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY.to_string(),
         endpoints.into(),
     );
-    if idempotent_stores {
-        runtime_data.insert(
-            DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY.to_string(),
-            true.into(),
-        );
+    for (key, enabled) in [
+        (
+            DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
+            idempotent_stores,
+        ),
+        (
+            DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY,
+            engine_owned_mm_identity,
+        ),
+    ] {
+        if enabled {
+            runtime_data.insert(key.to_string(), true.into());
+        }
     }
     Ok(())
 }
@@ -1067,6 +1078,7 @@ mod tests {
                     image_token_id: None,
                     heartbeat_timeout: None,
                     idempotent_stores: false,
+                    engine_owned_mm_identity: false,
                 })
                 .collect())
         }
@@ -1453,7 +1465,7 @@ mod tests {
     fn kv_event_publishers_are_recorded_by_rank() {
         // `idempotent` is whether each rank's publisher sends one remove per
         // block however many times it stored it.
-        let recorded = |idempotent: [bool; 2]| {
+        let recorded_with = |idempotent: [bool; 2], engine_owned: [bool; 2]| {
             let mut runtime_data = HashMap::new();
             record_kv_event_sources(
                 &mut runtime_data,
@@ -1465,6 +1477,7 @@ mod tests {
                         image_token_id: None,
                         heartbeat_timeout: None,
                         idempotent_stores: idempotent[dp_rank as usize],
+                        engine_owned_mm_identity: engine_owned[dp_rank as usize],
                     })
                     .collect(),
                 A,
@@ -1472,6 +1485,7 @@ mod tests {
             .unwrap();
             runtime_data
         };
+        let recorded = |idempotent: [bool; 2]| recorded_with(idempotent, [false, false]);
         let runtime_data = recorded([false, false]);
         assert_eq!(
             runtime_data[DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY],
@@ -1486,6 +1500,21 @@ mod tests {
         assert_eq!(idempotent(&runtime_data), None);
         assert_eq!(idempotent(&recorded([true, false])), None);
         assert_eq!(idempotent(&recorded([true, true])), Some(true.into()));
+        // So is SGLang's multimodal identity.
+        let engine_owned = |runtime_data: &HashMap<String, serde_json::Value>| {
+            runtime_data
+                .get(DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY)
+                .cloned()
+        };
+        assert_eq!(engine_owned(&runtime_data), None);
+        assert_eq!(
+            engine_owned(&recorded_with([true, true], [true, false])),
+            None
+        );
+        assert_eq!(
+            engine_owned(&recorded_with([true, true], [true, true])),
+            Some(true.into())
+        );
 
         let push = KvEventSource::Push {
             on_ready: Box::new(|_| Ok(())),

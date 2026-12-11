@@ -1642,6 +1642,7 @@ fn depythonize_kv_source(item: &Bound<'_, PyAny>) -> PyResult<RsKvEventSource> {
             dp_rank,
             image_token_id: None,
             idempotent_stores: false,
+            engine_owned_mm_identity: false,
         }),
         "PushSource" => {
             // Capture the Python callable as a `Py<PyAny>` and wrap in a

@@ -60,6 +60,12 @@ pub const DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY: &str = "direct_kv_events_endpo
 pub const DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY: &str =
     "direct_kv_events_idempotent_stores";
 
+/// `runtime_data` key set to `true` when every one of those publishers sets
+/// `engine_owned_mm_identity` (see `KvEventSourceConfig::Zmq`). Absent, the
+/// frontend leaves it off.
+pub const DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY: &str =
+    "direct_kv_events_engine_owned_mm_identity";
+
 /// Runtime-data key under which a worker advertises engine facts its
 /// `/generate` format needs, such as engine-side defaults. Absent on older
 /// workers.

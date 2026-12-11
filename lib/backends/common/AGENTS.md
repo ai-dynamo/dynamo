@@ -416,10 +416,14 @@ producer threads in `cleanup()`.
 
 Pick based on how the engine's KV event API is shaped:
 
-- `Zmq { endpoint, topic, dp_rank, image_token_id }` — engine already
+- `Zmq { endpoint, topic, dp_rank, image_token_id, heartbeat_timeout,
+  idempotent_stores, engine_owned_mm_identity }` — engine already
   publishes to a ZMQ PUB socket. `Worker` subscribes directly. Set
   `image_token_id` to the model's image placeholder token to enable exact
   multimodal KV routing; `None` keeps text-prefix routing for images.
+  Set `idempotent_stores` when the engine sends one remove per block however
+  often it stored it (SGLang), and `engine_owned_mm_identity` when its
+  multimodal pad values come from engine identities (wide-pad SGLang).
 - `Push { on_ready, dp_rank }` — engine has a programmatic event
   surface. `Worker` constructs the publisher, then calls
   `on_ready(publisher)` once during setup. The engine stashes the

@@ -786,6 +786,24 @@ impl PreprocessedRequest {
         PreprocessedRequestBuilder::default()
     }
 
+    /// The cache salt the router and the worker share: the router's namespace, else
+    /// `extra_args.nvext.cache_salt`. Empty values count as absent, as in
+    /// [`crate::nvext::request_cache_salt`].
+    pub fn cache_salt(&self) -> Option<&str> {
+        self.routing
+            .as_ref()
+            .and_then(|routing| routing.cache_namespace.as_deref())
+            .filter(|salt| !salt.is_empty())
+            .or_else(|| {
+                self.extra_args
+                    .as_ref()?
+                    .get("nvext")?
+                    .get("cache_salt")?
+                    .as_str()
+                    .filter(|salt| !salt.is_empty())
+            })
+    }
+
     /// A release control carries a handoff and no inference input.
     pub fn is_encoder_result_release(&self) -> bool {
         self.extra_args
@@ -1452,6 +1470,35 @@ mod tests {
             !json.as_object().unwrap().contains_key("encoder_result"),
             "encoder_result must be absent from wire when None; got {json}"
         );
+    }
+
+    #[test]
+    fn cache_salt_prefers_the_router_namespace_and_skips_empty_values() {
+        let request = |namespace: Option<&str>, nvext_salt: Option<&str>| {
+            PreprocessedRequest::builder()
+                .model("m".to_string())
+                .token_ids(vec![1])
+                .stop_conditions(StopConditions::default())
+                .sampling_options(SamplingOptions::default())
+                .output_options(OutputOptions::default())
+                .routing(namespace.map(|namespace| RoutingHints {
+                    cache_namespace: Some(namespace.to_string()),
+                    ..Default::default()
+                }))
+                .extra_args(
+                    nvext_salt.map(|salt| serde_json::json!({"nvext": {"cache_salt": salt}})),
+                )
+                .build()
+                .unwrap()
+        };
+        assert_eq!(request(None, None).cache_salt(), None);
+        assert_eq!(request(None, Some("nvext")).cache_salt(), Some("nvext"));
+        assert_eq!(
+            request(Some("router"), Some("nvext")).cache_salt(),
+            Some("router")
+        );
+        assert_eq!(request(Some(""), Some("nvext")).cache_salt(), Some("nvext"));
+        assert_eq!(request(Some(""), Some("")).cache_salt(), None);
     }
 
     #[test]
