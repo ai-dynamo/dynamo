@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -24,6 +25,7 @@ use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, RoutingRequest, SelectionCoreSelector,
 };
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
+use dynamo_runtime::logging::make_inference_request_span;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
 use futures::StreamExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -35,6 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 use url::Url;
 
 use crate::PoolSnapshot;
@@ -180,7 +183,10 @@ fn build_router(proxy: Proxy) -> Router {
     let proxy = Arc::new(proxy);
     Router::new()
         .route("/v1/models", get(models))
-        .route("/v1/{*route}", post(forward))
+        .route(
+            "/v1/{*route}",
+            post(forward).layer(middleware::from_fn(trace_forwarded_request)),
+        )
         .route("/metrics", get(scrape))
         .route("/health", get(health))
         .route("/live", get(|| async { Json(json!({"status": "live"})) }))
@@ -272,6 +278,11 @@ fn body_limit() -> usize {
 #[derive(Deserialize)]
 struct Model {
     model: String,
+}
+
+async fn trace_forwarded_request(request: Request, next: Next) -> Response {
+    let span = make_inference_request_span(&request);
+    next.run(request).instrument(span).await
 }
 
 async fn forward(
