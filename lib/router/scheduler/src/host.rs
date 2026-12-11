@@ -68,5 +68,6 @@ pub use crate::queue::{BookingHandle, SchedulerBookingCleanup};
 pub use crate::types::WorkerIdSet;
 pub use crate::types::{
     AdvisoryWorkerLoad, NonMaxOverlapSelectionObserver, OverloadedRankProvider, OverloadedRankSet,
-    OverloadedWorkerProvider, RequestEligibilityRefresh, WorkerAvailabilityProvider,
+    OverloadedRankSnapshot, OverloadedWorkerProvider, RequestEligibilityRefresh,
+    WorkerAvailabilityProvider,
 };

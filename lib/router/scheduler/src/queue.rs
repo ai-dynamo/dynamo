@@ -42,8 +42,8 @@ use super::selector::{
 use super::types::{
     AdvisorySchedulingResponse, AdvisoryWorkerLoad, AttemptId, AvailableWorkerIds,
     KvSchedulerError, NonMaxOverlapSelection, NonMaxOverlapSelectionObserver,
-    OverloadedRankProvider, OverloadedWorkerProvider, SchedulingContext, SchedulingRequest,
-    SchedulingResponse, WorkerAvailabilityProvider, WorkerIdSet,
+    OverloadedRankProvider, OverloadedRankSnapshot, OverloadedWorkerProvider, SchedulingContext,
+    SchedulingRequest, SchedulingResponse, WorkerAvailabilityProvider, WorkerIdSet,
 };
 use crate::protocols::{WorkerConfigLike, WorkerSelectionResult};
 use crate::selector::WorkerCapacityExt;
@@ -265,7 +265,7 @@ impl QueueEligibility {
             RoutingEligibility<'_>,
             Option<&Arc<WorkerIdSet>>,
             Option<&Arc<HashSet<WorkerId>>>,
-            Option<&Arc<FxHashSet<WorkerWithDpRank>>>,
+            Option<&OverloadedRankSnapshot>,
         ) -> R,
     ) -> R {
         let available = match (refresh, self.available.as_ref()) {
@@ -289,7 +289,11 @@ impl QueueEligibility {
             .with_available_workers(available.as_deref());
         let mut eligibility = request
             .eligibility_with_overloaded(overloaded.as_deref())
-            .with_overloaded_ranks(overloaded_ranks.as_deref())
+            .with_overloaded_ranks(
+                overloaded_ranks
+                    .as_ref()
+                    .map(|snapshot| snapshot.ranks.as_ref()),
+            )
             .with_available_workers(available.as_deref());
         if selection || exclusive {
             eligibility = eligibility.with_full_worker_ranks(full_ranks);
@@ -548,6 +552,8 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     dispatch_gate: Arc<OnceLock<Arc<dyn DispatchGate>>>,
     /// Earliest recheck a held head asked for; cleared when its timer fires.
     gate_recheck_at: Option<Instant>,
+    /// Earliest rank-overload lease expiry seen by a capacity-blocked head.
+    rank_recheck_at: Option<Instant>,
 }
 
 /// Queue that gates scheduling requests behind a capacity check.
@@ -797,6 +803,7 @@ impl<
             reject_thresholds: reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&dispatch_gate),
             gate_recheck_at: None,
+            rank_recheck_at: None,
         };
         tokio::spawn(actor.run());
         Self {
@@ -1407,6 +1414,13 @@ mod tests {
         Instant::now()
     }
 
+    fn rank_snapshot(ranks: impl IntoIterator<Item = WorkerWithDpRank>) -> OverloadedRankSnapshot {
+        OverloadedRankSnapshot {
+            ranks: Arc::new(FxHashSet::from_iter(ranks)),
+            next_expiry: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
     /// A configured class as the router's policy file resolves it: EDF order, no budget, no
     /// limits. Tests set the fields the file would.
     fn class(name: &str, quantum: usize) -> PolicyClassConfig {
@@ -1890,6 +1904,7 @@ mod tests {
         num_workers: usize,
         block_size: u32,
         isl: usize,
+        threshold_frac: Option<f64>,
         overloaded_worker_provider: Option<OverloadedWorkerProvider>,
         overloaded_rank_provider: Option<OverloadedRankProvider>,
         available_worker_provider: Option<WorkerAvailabilityProvider>,
@@ -1924,7 +1939,7 @@ mod tests {
         let queue = Arc::new(SchedulerQueue::new(
             Arc::clone(&slots),
             cfg_rx,
-            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            PolicyProfile::synthetic(threshold_frac, RouterQueuePolicy::Fcfs),
             block_size,
             selector,
             None,
@@ -2393,6 +2408,7 @@ mod tests {
         cfg_tx: watch::Sender<HashMap<u64, SimpleWorkerConfig>>,
         available: Arc<StdMutex<Option<Arc<HashSet<WorkerId>>>>>,
         overloaded: Arc<StdMutex<Option<Arc<HashSet<WorkerId>>>>>,
+        overloaded_ranks: Arc<StdMutex<Option<OverloadedRankSnapshot>>>,
         reject: Arc<StdMutex<BusyThresholds>>,
         prepared_selections: Arc<AtomicUsize>,
     }
@@ -2444,6 +2460,11 @@ mod tests {
             let overloaded = Arc::clone(&overloaded);
             Arc::new(move || overloaded.lock().unwrap().clone())
         };
+        let overloaded_ranks = Arc::new(StdMutex::new(None));
+        let overloaded_rank_provider: OverloadedRankProvider = {
+            let overloaded_ranks = Arc::clone(&overloaded_ranks);
+            Arc::new(move || overloaded_ranks.lock().unwrap().clone())
+        };
         let reject = Arc::new(StdMutex::new(BusyThresholds::default()));
         let reject_provider: RejectThresholdsProvider = {
             let reject = Arc::clone(&reject);
@@ -2459,7 +2480,7 @@ mod tests {
             None,
             None,
             Some(overloaded_provider),
-            None,
+            Some(overloaded_rank_provider),
             Some(available_provider),
             Some(reject_provider),
         ));
@@ -2469,6 +2490,7 @@ mod tests {
             cfg_tx,
             available,
             overloaded,
+            overloaded_ranks,
             reject,
             prepared_selections,
         }
@@ -2685,7 +2707,8 @@ mod tests {
         let overload: OverloadedWorkerProvider = Arc::new(|| Some(HashSet::from([1]).into()));
         let available: WorkerAvailabilityProvider = Arc::new(|| Some(HashSet::from([0]).into()));
         for (overload, available) in [(Some(overload), None), (None, Some(available))] {
-            let (queue, slots) = make_queue_with_providers(2, 16, 64, overload, None, available);
+            let (queue, slots) =
+                make_queue_with_providers(2, 16, 64, None, overload, None, available);
             let (mut request, _rx) = make_request("excluded-affinity", 48);
             request.affinity_target = Some(b.into());
             request.overlap.effective_cached_tokens.insert(a, 32);
@@ -3552,6 +3575,7 @@ mod tests {
             reject_thresholds: queue.reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&queue.dispatch_gate),
             gate_recheck_at: None,
+            rank_recheck_at: None,
         }
     }
 
@@ -4000,6 +4024,60 @@ mod tests {
             selected, target,
             "the full target rank must not restrict selection"
         );
+    }
+
+    #[tokio::test]
+    async fn exclusive_affinity_target_rank_falls_back_when_rank_is_leased() {
+        let prepared_queue = make_prepared_queue_with(2, 2, true, Box::new(LeastLoaded));
+        let target = WorkerWithDpRank::new(0, 0);
+        *prepared_queue.overloaded_ranks.lock().unwrap() = Some(rank_snapshot([target]));
+
+        let (mut request, rx) = make_request("leased-rank-affinity", 16);
+        request.affinity_target = Some(target.into());
+        prepared_queue.queue.enqueue(request).await;
+
+        assert_ne!(rx.await.unwrap().unwrap().best_worker, target);
+    }
+
+    #[tokio::test]
+    async fn worker_affinity_uses_a_healthy_sibling_then_falls_back_when_all_are_leased() {
+        let prepared_queue = make_prepared_queue_with(2, 2, true, Box::new(LeastLoaded));
+        let rank0 = WorkerWithDpRank::new(0, 0);
+        let rank1 = WorkerWithDpRank::new(0, 1);
+        *prepared_queue.overloaded_ranks.lock().unwrap() = Some(rank_snapshot([rank0]));
+
+        let (mut first, first_rx) = make_request("healthy-sibling", 16);
+        first.affinity_target = Some(WorkerAffinityTarget::new(0, None));
+        prepared_queue.queue.enqueue(first).await;
+        assert_eq!(first_rx.await.unwrap().unwrap().best_worker, rank1);
+        prepared_queue
+            .slots
+            .free(&"healthy-sibling".to_string(), decay_now())
+            .unwrap();
+
+        *prepared_queue.overloaded_ranks.lock().unwrap() = Some(rank_snapshot([rank0, rank1]));
+        let (mut second, second_rx) = make_request("all-siblings-leased", 16);
+        second.affinity_target = Some(WorkerAffinityTarget::new(0, None));
+        prepared_queue.queue.enqueue(second).await;
+        assert_eq!(second_rx.await.unwrap().unwrap().best_worker.worker_id, 1);
+    }
+
+    #[tokio::test]
+    async fn prepared_rows_are_rebuilt_when_the_rank_lease_snapshot_changes() {
+        let prepared_queue = make_prepared_queue_with(2, 1, false, Box::new(LeastLoaded));
+        let (request, rx) = make_request("rank-snapshot-changed", 16);
+        let prepared = prepared_queue.queue.prepare_candidates(&request, None);
+        assert!(prepared.is_some());
+
+        *prepared_queue.overloaded_ranks.lock().unwrap() =
+            Some(rank_snapshot([WorkerWithDpRank::new(0, 0)]));
+        enqueue_prepared(&prepared_queue.queue, request, prepared).await;
+
+        assert_eq!(
+            rx.await.unwrap().unwrap().best_worker,
+            WorkerWithDpRank::new(1, 0)
+        );
+        assert_eq!(prepared_queue.prepared_selections(), 0);
     }
 
     #[tokio::test]
@@ -4525,9 +4603,9 @@ mod tests {
         assert_eq!(response.max_raw_cached_tokens, Some(16));
 
         let overloaded_rank_provider: OverloadedRankProvider =
-            Arc::new(move || Some(Arc::new(FxHashSet::from_iter([worker0]))));
+            Arc::new(move || Some(rank_snapshot([worker0])));
         let (queue, _slots) =
-            make_queue_with_providers(2, 16, 64, None, Some(overloaded_rank_provider), None);
+            make_queue_with_providers(2, 16, 64, None, None, Some(overloaded_rank_provider), None);
         let (mut request, response_rx) = make_request("affinity-pin-overloaded-best", 64);
         request
             .overlap
@@ -5855,8 +5933,15 @@ mod tests {
     async fn test_overloaded_provider_filters_at_admission() {
         let overloaded_worker_provider: OverloadedWorkerProvider =
             Arc::new(|| Some(Arc::new(HashSet::from([0]))));
-        let (queue, _slots) =
-            make_queue_with_providers(1, 16, 256, Some(overloaded_worker_provider), None, None);
+        let (queue, _slots) = make_queue_with_providers(
+            1,
+            16,
+            256,
+            None,
+            Some(overloaded_worker_provider),
+            None,
+            None,
+        );
 
         let (req, rx) = make_request("overloaded", 256);
         queue.enqueue(req).await;
@@ -5870,13 +5955,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn overloaded_rank_provider_filters_unpinned_and_exact_selection() {
-        let overloaded_rank_provider: OverloadedRankProvider = Arc::new(|| {
-            Some(Arc::new(FxHashSet::from_iter([
-                WorkerWithDpRank::from_worker_id(0),
-            ])))
-        });
+        let overloaded_rank_provider: OverloadedRankProvider =
+            Arc::new(|| Some(rank_snapshot([WorkerWithDpRank::from_worker_id(0)])));
         let (queue, slots) =
-            make_queue_with_providers(2, 16, 256, None, Some(overloaded_rank_provider), None);
+            make_queue_with_providers(2, 16, 256, None, None, Some(overloaded_rank_provider), None);
 
         let (request, response_rx) = make_request("unbound-rank-overload", 256);
         queue.enqueue(request).await;
@@ -5900,9 +5982,7 @@ mod tests {
         let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
         let mut actor = actor_for_test(&queue, &slots);
         actor.eligibility.overloaded_ranks = Some(Arc::new(|| {
-            Some(Arc::new(FxHashSet::from_iter([
-                WorkerWithDpRank::from_worker_id(0),
-            ])))
+            Some(rank_snapshot([WorkerWithDpRank::from_worker_id(0)]))
         }));
 
         let busy = WorkerWithDpRank::from_worker_id(1);
@@ -5934,12 +6014,62 @@ mod tests {
         slots.assert_completely_drained(decay_now());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn queued_request_rechecks_at_rank_lease_expiry() {
+        let leased = WorkerWithDpRank::new(0, 0);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let overloaded_rank_provider: OverloadedRankProvider = Arc::new(move || {
+            (Instant::now() < deadline).then(|| OverloadedRankSnapshot {
+                ranks: Arc::new(FxHashSet::from_iter([leased])),
+                next_expiry: deadline,
+            })
+        });
+        let (queue, slots) = make_queue_with_providers(
+            2,
+            16,
+            64,
+            Some(0.5),
+            None,
+            Some(overloaded_rank_provider),
+            None,
+        );
+
+        let busy = WorkerWithDpRank::new(1, 0);
+        let (mut active, active_rx) = make_request("busy-alternative", 64);
+        active.pinned_worker = Some(busy);
+        queue.enqueue(active).await;
+        assert_eq!(active_rx.await.unwrap().unwrap().best_worker, busy);
+
+        let (request, response_rx) = make_request("lease-waiter", 64);
+        queue.enqueue(request).await;
+        assert_eq!(queue.pending_count(), 1);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let response = response_rx.await.unwrap().unwrap();
+        assert_eq!(response.best_worker, leased);
+        assert_eq!(queue.pending_count(), 0);
+
+        slots
+            .free(&"busy-alternative".to_string(), decay_now())
+            .unwrap();
+        slots
+            .free(&"lease-waiter".to_string(), decay_now())
+            .unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn hard_availability_provider_filters_unpinned_and_pinned_selection() {
         let available_worker_provider: WorkerAvailabilityProvider =
             Arc::new(|| Some(Arc::new(HashSet::from([1]))));
-        let (queue, slots) =
-            make_queue_with_providers(2, 16, 256, None, None, Some(available_worker_provider));
+        let (queue, slots) = make_queue_with_providers(
+            2,
+            16,
+            256,
+            None,
+            None,
+            None,
+            Some(available_worker_provider),
+        );
 
         let request_id = "available".to_string();
         let (request, response_rx) = make_request(&request_id, 256);
@@ -5965,7 +6095,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), async {
             let provider: WorkerAvailabilityProvider =
                 Arc::new(|| Some(Arc::new(HashSet::from([1]))));
-            let (queue, slots) = make_queue_with_providers(2, 16, 256, None, None, Some(provider));
+            let (queue, slots) =
+                make_queue_with_providers(2, 16, 256, None, None, None, Some(provider));
             for (allowed, pinned, empty, succeeds) in [
                 (None, None, false, true),
                 (Some(HashSet::from([0])), None, false, false),
@@ -6244,7 +6375,7 @@ mod tests {
     async fn queue_snapshot_uses_request_eligibility_refresh() {
         let refresh: crate::types::RequestEligibilityRefresh =
             Arc::new(|_| Some(Arc::new(HashSet::from([1]))));
-        let (queue, _slots) = make_queue_with_providers(2, 16, 256, None, None, None);
+        let (queue, _slots) = make_queue_with_providers(2, 16, 256, None, None, None, None);
         let (mut request, _response) = make_request("adapter-request", 256);
         request.overlap.effective_cached_tokens = FxHashMap::from_iter([
             (WorkerWithDpRank::from_worker_id(0), 224),

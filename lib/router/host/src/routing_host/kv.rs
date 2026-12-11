@@ -623,7 +623,7 @@ impl RoutingHost {
                             "marking worker rank overloaded with a bounded backpressure lease"
                         );
                     } else {
-                        tracing::warn!(
+                        tracing::debug!(
                             worker_id = worker.worker_id,
                             selected_dp_rank = worker.dp_rank,
                             rejected_dp_rank = dp_rank,

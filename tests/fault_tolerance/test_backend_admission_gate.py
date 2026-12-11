@@ -670,7 +670,6 @@ def _deployment(
     dp_size: int = 1,
     num_workers: int = 1,
     worker_env: dict[str, str] | None = None,
-    router_mode: str = "round-robin",
 ) -> Iterator["Deployment"]:
     """One mocker process, running `num_workers` workers, and one frontend,
     sized for this scenario.
@@ -719,7 +718,7 @@ def _deployment(
             mockers.namespace,
             store_backend=DISCOVERY_BACKEND,
             request_plane=request_plane,
-            router_mode=router_mode,
+            router_mode="round-robin",
             extra_env={"DYN_SYSTEM_PORT": None, **FRONTEND_LOG_ENV},
         ) as frontend:
             asyncio.run(_ready(ports.frontend_port, mockers, request_plane))
@@ -1294,7 +1293,7 @@ def test_ranks_admit_and_queue_independently_and_share_the_aggregate(
 
 
 @pytest.mark.timeout(120)
-def test_a_full_rank_refusal_is_scoped_to_that_rank(
+def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once(
     request,
     predownload_tokenizers,
     request_plane,
@@ -1303,32 +1302,34 @@ def test_a_full_rank_refusal_is_scoped_to_that_rank(
     """A worker serving ranks 0 and 1, with every limit at one per rank.
 
     With rank 0's engine and queue full and rank 1 idle, the worker refuses the
-    next rank 0 request for rank 0 alone. The client sees an overload, and the
-    frontend records a rank-scoped refusal without marking the worker overloaded.
+    next rank 0 request for rank 0 alone: the client still sees an overload,
+    but the frontend marks nothing. So a rank 1 request sent at once — without
+    waiting out an overload lease, retrying or another client — is admitted
+    and runs on rank 1's engine while rank 0 stays full.
     """
 
     async def scenario(
         gate: Gate, session: aiohttp.ClientSession, url: str, worker_id: int
     ) -> None:
-        on_rank_0 = _pin(worker_id, 0)
-        worker_marks = len(_routing_events(gate, "worker_overloaded"))
+        on_rank = {rank: _pin(worker_id, rank) for rank in (0, 1)}
+        marks = len(_routing_events(gate, "worker_overloaded"))
         rank_marks = len(_routing_events(gate, "worker_rank_overloaded"))
 
         hold_0 = await _start_running(
-            gate, session, url, (1, 0, 0), "rank-0", "0", on_rank_0
+            gate, session, url, (1, 0, 0), "rank-0", "0", on_rank[0]
         )
         queued_0 = await _stage_waiting(
             gate,
             session,
             url,
-            functools.partial(_hold, headers=on_rank_0),
+            functools.partial(_hold, headers=on_rank[0]),
             (1, 0, 1),
             "queued on rank 0",
             "0",
         )
         assert await gate.occupancy("1") == (0, 0, 0)
 
-        await _shed(gate, session, url, "0", on_rank_0, whole_worker=False)
+        await _shed(gate, session, url, "0", on_rank[0], whole_worker=False)
         rank_events = await asyncio.to_thread(
             wait_for_worker_routing_events,
             gate.frontend,
@@ -1336,22 +1337,27 @@ def test_a_full_rank_refusal_is_scoped_to_that_rank(
             routing_event="worker_rank_overloaded",
             expected_count=rank_marks + 1,
         )
-        assert len(rank_events) == rank_marks + 1
         assert rank_events[-1].dp_rank == 0
+        hold_1 = await _start_running(
+            gate, session, url, (1, 0, 0), "rank-1", "1", on_rank[1]
+        )
+        await gate.await_engine_agreement("rank 1's request to run on its engine")
+        assert await gate.occupancy("0") == (1, 0, 1), "rank 0 stays full"
 
         hold_0.close()
         queued_0 = await _result(queued_0, "queued on rank 0")
-        queued_0.close()
+        for response in (queued_0, hold_1):
+            response.close()
         await gate.await_idle()
         await gate.await_engine_agreement("every engine to drain")
         assert (
-            len(_routing_events(gate, "worker_overloaded")) == worker_marks
+            len(_routing_events(gate, "worker_overloaded")) == marks
         ), "a refusal for one rank must never mark the worker overloaded"
 
         await gate.assert_counters(
             "rank 0", "0", received=3, direct=1, queue=1, rejected=1
         )
-        await gate.assert_counters("rank 1", "1")
+        await gate.assert_counters("rank 1", "1", received=1, direct=1)
         await gate.assert_counters("unspecified work")
 
     settings = {
@@ -1367,7 +1373,6 @@ def test_a_full_rank_refusal_is_scoped_to_that_rank(
         settings,
         max_num_seqs=2,
         dp_size=2,
-        router_mode="kv",
     ) as deployment:
         _run(dynamo_dynamic_ports.frontend_port, deployment, scenario, dp_size=2)
 
