@@ -49,6 +49,9 @@ pub(crate) struct Target<'a> {
     pub global_dp_size: u32,
 }
 
+/// The budget SGLang's gRPC bridge applies when `max_new_tokens` is unset.
+pub(crate) const SGLANG_DEFAULT_MAX_NEW_TOKENS: u32 = 128;
+
 /// Lower one request to api.v1's single-item Generate form. Also returns the
 /// prefill/decode rendezvous the request carries, in the handoff's JSON form.
 pub(crate) fn build_generate_request(
@@ -68,10 +71,14 @@ pub(crate) fn build_generate_request(
         (Some(1), None)
     } else {
         let stop = &request.stop_conditions;
-        (
-            cap_output_tokens(stop.max_tokens, max_output_tokens, stop.min_tokens)?.map(i64::from),
-            stop.min_tokens.map(i64::from),
-        )
+        let capped = cap_output_tokens(stop.max_tokens, max_output_tokens, stop.min_tokens)?;
+        // A budget still omitted here is one the engine could not size against
+        // the context, so a ceiling may only lower SGLang's own default.
+        let capped = match stop.max_tokens {
+            Some(_) => capped,
+            None => capped.filter(|limit| *limit < SGLANG_DEFAULT_MAX_NEW_TOKENS),
+        };
+        (capped.map(i64::from), stop.min_tokens.map(i64::from))
     };
 
     // SGLang keeps a matched stop token in `output_ids` and trims only text,

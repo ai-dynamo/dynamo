@@ -31,7 +31,9 @@ use crate::listeners::{Listener, NodeListeners};
 use crate::native_http::{self, NativeHttp};
 use crate::node::{self, NodeInfo, NodeTable};
 use crate::proto as pb;
-use crate::protocol::{FrameOutput, ResponseConverter, Target, build_generate_request};
+use crate::protocol::{
+    FrameOutput, ResponseConverter, SGLANG_DEFAULT_MAX_NEW_TOKENS, Target, build_generate_request,
+};
 
 pub struct SglangEngine {
     endpoint: GrpcEndpoint,
@@ -411,7 +413,10 @@ impl LLMEngine for SglangEngine {
             );
         }
         if combined_token_limit.is_none() {
-            tracing::warn!("requests without max_tokens keep SGLang's 128-token default");
+            tracing::warn!(
+                "requests without max_tokens keep SGLang's {SGLANG_DEFAULT_MAX_NEW_TOKENS}-token \
+                 default, or the --max-output-tokens ceiling when it is lower"
+            );
         }
         self.state
             .set(StartedState {

@@ -189,6 +189,8 @@ fn output_token_limit_caps_the_decode_budget() {
     assert_eq!(build(Some(8), None, ceiling).unwrap(), Some(8));
     assert_eq!(build(Some(64), None, ceiling).unwrap(), Some(32));
     assert_eq!(build(None, None, ceiling).unwrap(), Some(32));
+    // A ceiling above SGLang's 128-token default must not raise it.
+    assert_eq!(build(None, None, NonZeroU32::new(8192)).unwrap(), None);
     assert_eq!(build(Some(64), None, None).unwrap(), Some(64));
     assert_eq!(build(None, Some(32), ceiling).unwrap(), Some(32));
     assert_invalid(

@@ -75,7 +75,7 @@ pub(crate) fn build_generate_request_with_routing(
     let max_tokens = match mode {
         DisaggregationMode::Prefill => Some(1),
         _ => cap_output_tokens(
-            max_tokens(&request, limits, request_has_media)?,
+            max_tokens(&request, limits, request_has_media, max_output_tokens)?,
             max_output_tokens,
             request.stop_conditions.min_tokens,
         )?,
@@ -229,6 +229,7 @@ fn max_tokens(
     request: &PreprocessedRequest,
     limits: Option<ModelLimits>,
     has_media: bool,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<Option<u32>, DynamoError> {
     if let Some(max_tokens) = request.stop_conditions.max_tokens {
         return Ok(Some(max_tokens));
@@ -236,15 +237,18 @@ fn max_tokens(
     if has_media {
         return Ok(None);
     }
-    let context_length = limits
-        .and_then(|limits| limits.context_length)
-        .ok_or_else(|| {
-            client::invalid_argument(
-                "TensorRT-LLM requires max_tokens, and no model context length is known to \
-             derive a default from; specify max_tokens explicitly or start the sidecar \
-             with --context-length",
-            )
-        })?;
+    let Some(context_length) = limits.and_then(|limits| limits.context_length) else {
+        // With no window to derive from, the worker's ceiling is the budget.
+        return max_output_tokens
+            .map(|limit| Some(limit.get()))
+            .ok_or_else(|| {
+                client::invalid_argument(
+                    "TensorRT-LLM requires max_tokens, and no model context length is known to \
+                 derive a default from; specify max_tokens explicitly or start the sidecar \
+                 with --context-length or --max-output-tokens",
+                )
+            });
+    };
     let limits = limits.unwrap_or_default();
     let prompt_len = request.token_ids.len() as u32;
     let remaining = context_length.saturating_sub(prompt_len).max(1);

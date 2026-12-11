@@ -767,6 +767,12 @@ fn output_token_limit_caps_the_decode_budget() {
     assert_eq!(build(None, None, ceiling).unwrap(), Some(32));
     assert_eq!(build(Some(64), None, None).unwrap(), Some(64));
     assert_eq!(build(None, Some(32), ceiling).unwrap(), Some(32));
+    // With no context length to derive from, the ceiling is the budget.
+    let mut req = request();
+    req.stop_conditions.max_tokens = None;
+    let proto = build_generate_request_with_routing(req, "req", "model", None, AGG, false, ceiling)
+        .unwrap();
+    assert_eq!(proto.stopping.unwrap().max_tokens, Some(32));
     let error = build(None, Some(33), ceiling).unwrap_err();
     assert!(
         error
