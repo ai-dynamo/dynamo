@@ -119,9 +119,9 @@ is processed:
 ### Image Requirements
 
 The Dynamo vLLM runtime images do not include **PyAV**, which `agg_asr.yaml`
-needs to decode compressed audio codecs or resample audio via PyAV. The
-frontend runs the Python chat processor and resamples audio too, so run both
-components from the same image.
+needs to accept audio at a rate other than the model's 16 kHz. The frontend
+runs the Python chat processor and resamples audio too, so run both components
+from the image below.
 
 A `pip install` in a running pod does not survive a restart, so bake PyAV into
 an image and set it as each component's `image`:
