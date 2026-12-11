@@ -6,20 +6,22 @@
 //! [`recover_from_peers`] consumes the single-JSON-object format served by the
 //! standalone indexer / selection / python P2P recovery and by the EPP's peer
 //! `/dump`. The EPP reuses this shared path rather than introducing a second
-//! wire contract: the receiver buffers the body with a bounded read
-//! ([`read_dump_body`]) and applies each event idempotently (the radix index
-//! keys blocks by `tokens_hash`).
+//! wire contract: the receiver bounds the body read before replaying the
+//! snapshot and restoring any listener normalization state it carries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use dynamo_kv_events::event::RouterEvent;
+use dynamo_kv_events::residency::ResidencyOwner;
 use dynamo_router_protocol::identity::RoutingPartitionId;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use super::registry::{IndexRegistry, WorkerRegistry};
+use super::snapshot::ListenerSnapshot;
 
 /// Timeout for one peer `/dump` fetch (HTTP request + body transfer). A full
 /// KV-index snapshot can be tens of MB on a busy deployment; 10s only fits
@@ -30,11 +32,15 @@ const RECOVERY_HTTP_TIMEOUT_ENV: &str = "DYN_KV_RECOVERY_HTTP_TIMEOUT_MS";
 // Client-side cap on the accepted dump response. 0 = unlimited.
 const DEFAULT_MAX_DUMP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DUMP_BYTES_ENV: &str = "DYN_KV_RECOVERY_MAX_DUMP_BYTES";
+/// Optional receiver budget for peers that support rejecting oversized dumps.
+pub const DUMP_MAX_BYTES_HEADER: &str = "x-dynamo-kv-dump-max-bytes";
 
 #[derive(Deserialize)]
 struct DumpEntry {
     block_size: u32,
     events: Vec<RouterEvent>,
+    #[serde(default)]
+    normalization_state: Vec<ListenerSnapshot>,
 }
 
 fn parse_u64(value: Option<String>, default: u64) -> u64 {
@@ -49,17 +55,17 @@ fn env_u64(key: &str, default: u64) -> u64 {
 }
 
 pub async fn recover_from_peers(peers: &[String], registry: &IndexRegistry) -> Result<bool> {
-    recover_from_peers_inner(peers, registry, None).await
+    recover_with_listeners(peers, registry, None).await
 }
 
-pub async fn recover_from_peers_with_listeners(
+pub(crate) async fn recover_raw_from_peers(
     peers: &[String],
-    listeners: &WorkerRegistry,
+    registry: &WorkerRegistry,
 ) -> Result<bool> {
-    recover_from_peers_inner(peers, listeners.index(), Some(listeners)).await
+    recover_with_listeners(peers, registry.index(), Some(registry)).await
 }
 
-async fn recover_from_peers_inner(
+async fn recover_with_listeners(
     peers: &[String],
     registry: &IndexRegistry,
     listeners: Option<&WorkerRegistry>,
@@ -74,17 +80,8 @@ async fn recover_from_peers_inner(
         .context("failed to build HTTP client")?;
 
     for peer_url in peers {
-        // Freeze the exact connected listener attempts covered by this dump
-        // request. Topology reconciliation may add or restart listeners while
-        // the HTTP response is in flight; those attempts must retain normal
-        // first-batch gap detection because the snapshot cannot prove that it
-        // contains their history.
-        let listener_snapshot = listeners.map(WorkerRegistry::snapshot_buffering_listeners);
-        match try_recover_from_peer(&client, peer_url, registry).await {
+        match try_recover_from_peer(&client, peer_url, registry, listeners).await {
             Ok(()) => {
-                if let Some(snapshot) = listener_snapshot {
-                    snapshot.mark_snapshot_bootstrapped();
-                }
                 tracing::info!(peer = %peer_url, "recovery from peer succeeded");
                 return Ok(true);
             }
@@ -97,20 +94,23 @@ async fn recover_from_peers_inner(
     Ok(false)
 }
 
-async fn try_recover_from_peer(
+pub(super) async fn try_recover_from_peer(
     client: &reqwest::Client,
     peer_url: &str,
     registry: &IndexRegistry,
+    listeners: Option<&WorkerRegistry>,
 ) -> Result<()> {
     let max_dump_bytes = env_u64(MAX_DUMP_BYTES_ENV, DEFAULT_MAX_DUMP_BYTES);
     let dump_url = format!("{peer_url}/dump");
     tracing::info!(url = %dump_url, "fetching dump from peer");
 
-    let mut resp = client
-        .get(&dump_url)
-        .send()
-        .await
-        .context("HTTP request failed")?;
+    // Later listener attempts may have started after the peer took the dump.
+    let listener_snapshot = listeners.map(WorkerRegistry::snapshot_buffering_listeners);
+    let mut request = client.get(&dump_url);
+    if max_dump_bytes != 0 {
+        request = request.header(DUMP_MAX_BYTES_HEADER, max_dump_bytes);
+    }
+    let mut resp = request.send().await.context("HTTP request failed")?;
 
     if !resp.status().is_success() {
         anyhow::bail!("peer returned status {}", resp.status());
@@ -134,36 +134,177 @@ async fn try_recover_from_peer(
 
     let dump: HashMap<String, DumpEntry> =
         serde_json::from_slice(&body).context("failed to parse dump response")?;
+    let covered = apply_dump(dump, registry, listeners).await?;
+    if let Some(snapshot) = listener_snapshot {
+        snapshot.mark_snapshot_bootstrapped(|partition, worker| {
+            covered
+                .get(partition)
+                .is_some_and(|ranks| ranks.contains(&worker))
+        });
+    }
+    Ok(())
+}
+
+/// Applies a `/dump` body to `listeners` without the HTTP round-trip.
+#[cfg(all(test, feature = "http"))]
+pub(super) async fn apply_dump_json(
+    dump: serde_json::Value,
+    listeners: &WorkerRegistry,
+) -> Result<()> {
+    let dump = serde_json::from_value(dump).context("failed to parse dump response")?;
+    apply_dump(dump, listeners.index(), Some(listeners))
+        .await
+        .map(|_| ())
+}
+
+type CoveredListeners = HashMap<RoutingPartitionId, HashSet<WorkerWithDpRank>>;
+
+async fn apply_dump(
+    dump: HashMap<String, DumpEntry>,
+    registry: &IndexRegistry,
+    listeners: Option<&WorkerRegistry>,
+) -> Result<CoveredListeners> {
+    apply_dump_inner(
+        dump,
+        registry,
+        listeners,
+        #[cfg(test)]
+        || {},
+    )
+    .await
+}
+
+async fn apply_dump_inner(
+    dump: HashMap<String, DumpEntry>,
+    registry: &IndexRegistry,
+    listeners: Option<&WorkerRegistry>,
+    #[cfg(test)] before_claim: impl FnOnce(),
+) -> Result<CoveredListeners> {
+    if listeners.is_some() {
+        for entry in dump.values() {
+            let mut seen = std::collections::HashSet::new();
+            for snapshot in &entry.normalization_state {
+                snapshot.validate(entry.block_size)?;
+                if !seen.insert((snapshot.worker_id, snapshot.dp_rank)) {
+                    anyhow::bail!("peer returned duplicate listener snapshots");
+                }
+            }
+        }
+    }
+    let registration = registry.lock_lifecycle().await;
+    // Parse every partition before creating indexers or importing any peer state.
+    let dump = dump
+        .into_iter()
+        .map(|(map_key, entry)| {
+            let (model_name, routing_group) = map_key
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
+            let key = RoutingPartitionId::new(model_name, routing_group);
+            Ok((key, entry))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(listeners) = listeners {
+        let translated: HashSet<_> = dump
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.normalization_state.is_empty()
+                    || entry
+                        .events
+                        .iter()
+                        .any(|event| event.block_id_mapping.is_some())
+            })
+            .map(|(key, _)| key)
+            .collect();
+        listeners.ensure_recovery_can_start(|key| translated.contains(key))?;
+    }
+    #[cfg(test)]
+    before_claim();
+    let partitions: Vec<_> = dump
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.block_size))
+        .collect();
+    let indexers = registry
+        .claim_all(&registration, &partitions)
+        .map_err(|error| anyhow::anyhow!("peer block size mismatch: {error}"))?;
     let mut total_events = 0usize;
-    for (map_key, entry) in dump {
-        let (model_name, routing_group) = map_key
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
-
-        let key = RoutingPartitionId::new(model_name, routing_group);
-
-        let indexer = registry.get_or_create_indexer(key, entry.block_size);
-
-        for event in entry.events {
-            // Use the tier-aware dispatcher so HostPinned/Disk events from the
-            // peer's dump land in the matching lower-tier slot rather than the
-            // device primary. The peer side retags lower-tier events in
-            // `Indexer::dump_events`, so the `storage_tier` here is correct.
-            indexer
-                .apply_event_routed(event)
-                .await
-                .context("peer recovery event was rejected by the local indexer")?;
-            total_events += 1;
+    let mut covered = CoveredListeners::new();
+    for ((key, mut entry), indexer) in dump.into_iter().zip(indexers) {
+        if let Some(listeners) = listeners {
+            let recovered: HashSet<_> = entry
+                .normalization_state
+                .iter()
+                .map(|snapshot| {
+                    ResidencyOwner::Worker(WorkerWithDpRank::new(
+                        snapshot.worker_id,
+                        snapshot.dp_rank,
+                    ))
+                })
+                .collect();
+            let mut legacy = HashMap::new();
+            for event in &entry.events {
+                if let Ok(owner) = event.residency_owner()
+                    && !recovered.contains(&owner)
+                {
+                    *legacy.entry(owner).or_insert(false) |= event.block_id_mapping.is_some();
+                }
+            }
+            if !recovered.is_empty() || legacy.values().any(|&translated| translated) {
+                indexer.mark_routing_block_ids();
+            }
+            if indexer.has_routing_block_ids() {
+                // A native-only peer cannot supply the aliases for these rows.
+                // The listener rebuilds them from native stores once it registers.
+                entry.events.retain(|event| {
+                    !event
+                        .residency_owner()
+                        .is_ok_and(|owner| legacy.get(&owner) == Some(&false))
+                });
+            } else {
+                for &owner in legacy.keys() {
+                    if let ResidencyOwner::Worker(worker) = owner {
+                        covered.entry(key.clone()).or_default().insert(worker);
+                    }
+                }
+            }
+            listeners.legacy_recovered.lock().extend(
+                legacy
+                    .into_iter()
+                    .map(|(owner, translated)| ((key.clone(), owner), translated)),
+            );
+            listeners.retain_recovery_snapshots(&key, entry.normalization_state);
         }
 
+        if entry.events.is_empty() {
+            continue;
+        }
+        // List hybrid ranks before attention blocks, with one barrier per lane.
+        // The replay also dispatches each event to its original storage tier.
+        total_events += entry.events.len();
         indexer
-            .flush_pending()
+            .replay_dump(entry.events)
             .await
-            .context("failed to flush peer recovery events")?;
+            .context("peer recovery dump was rejected by the local indexer")?;
+        indexer
+            .flush_residency_events()
+            .await
+            .context("failed to finish applying peer recovery events")?;
+    }
+
+    if let Some(listeners) = listeners {
+        listeners.restore_registered_listeners().await?;
+        // Translated partitions restore the watermark from the checkpoint. A
+        // rank whose native rows were discarded must still replay from zero.
+        let legacy = listeners.legacy_recovered.lock();
+        covered.retain(|partition, ranks| {
+            ranks.retain(|&worker| {
+                legacy.get(&(partition.clone(), ResidencyOwner::Worker(worker))) == Some(&false)
+            });
+            !ranks.is_empty()
+        });
     }
 
     tracing::info!(total_events, "applied dump events from peer");
-    Ok(())
+    Ok(covered)
 }
 
 /// Read the `/dump` response body as a bounded stream, failing as soon as the
@@ -191,7 +332,7 @@ async fn read_dump_body(resp: &mut reqwest::Response, max_dump_bytes: u64) -> Re
 }
 
 #[cfg(test)]
-mod tests {
+mod http_body_tests {
     use super::*;
 
     #[test]
@@ -295,5 +436,283 @@ mod tests {
             .await
             .expect("zero disables the cap");
         assert_eq!(body.len(), 512);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::backend::Indexer;
+    use super::super::registry::TestSource;
+    use super::*;
+    use dynamo_kv_events::event::KvCacheEventData;
+    use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
+    use dynamo_kv_indexer::KvIndexerMetrics;
+    use dynamo_kv_indexer::testing::store_event;
+
+    /// A dump of `names` partitions, each holding `events` at `block_size`.
+    fn dump_of(
+        names: &[&str],
+        block_size: u32,
+        events: Vec<RouterEvent>,
+    ) -> HashMap<String, DumpEntry> {
+        let entry = |events| DumpEntry {
+            block_size,
+            events,
+            normalization_state: vec![],
+        };
+        names
+            .iter()
+            .map(|name| (name.to_string(), entry(events.clone())))
+            .collect()
+    }
+
+    /// The partitions `dump` names, in its iteration order.
+    fn partitions(dump: &HashMap<String, DumpEntry>) -> Vec<RoutingPartitionId> {
+        dump.keys()
+            .map(|name| {
+                let (model, group) = name.split_once(':').unwrap();
+                RoutingPartitionId::new(model, group)
+            })
+            .collect()
+    }
+
+    /// The recurrent checkpoints a dump lists, as (worker, block hash).
+    fn checkpoints(events: &[RouterEvent]) -> Vec<(u64, u64)> {
+        let mut listed = Vec::new();
+        for event in events {
+            if event.kv_cache_group.is_none() {
+                continue;
+            }
+            if let KvCacheEventData::Stored(store) = &event.event.data {
+                let hashes = store.blocks.iter().map(|block| block.block_hash.0);
+                listed.extend(hashes.map(|hash| (event.worker_id, hash)));
+            }
+        }
+        listed.sort_unstable();
+        listed
+    }
+
+    /// A peer's dump brings back a fleet's hybrid ranks with their recurrent
+    /// checkpoints, and its dense ranks as dense. This indexer declares no
+    /// layout, so the dump's checkpoint stores are all that lists a rank.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_peer_s_dump_restores_hybrid_ranks(#[values(1, 2)] threads: usize) {
+        const BLOCK_SIZE: u32 = 4;
+        const HYBRID: [u64; 3] = [1, 2, 3];
+        const DENSE: u64 = 9;
+        let registry =
+            || IndexRegistry::new(threads, Arc::new(KvIndexerMetrics::new_unregistered()));
+        let key = RoutingPartitionId::new("test-model", "default");
+
+        // Each worker holds two blocks, and a hybrid one a recurrent
+        // checkpoint at each of them.
+        let peer = registry();
+        let source = peer.get_or_create_indexer(key.clone(), BLOCK_SIZE);
+        for worker_id in HYBRID.into_iter().chain([DENSE]) {
+            let blocks = store_event(worker_id, 0, 1, &[], &[11, 12], StorageTier::Device);
+            source.apply_event_routed(blocks.clone()).await.unwrap();
+            if worker_id != DENSE {
+                let checkpoints = blocks.with_kv_cache_group(KvCacheGroupTag {
+                    kind: KvCacheGroupKind::RecurrentCheckpoint,
+                });
+                source.apply_event_routed(checkpoints).await.unwrap();
+            }
+        }
+        let events = source.dump_events().await.unwrap();
+        let event_count = events.len();
+        let peer_checkpoints = checkpoints(&events);
+        assert_eq!(peer_checkpoints.len(), 2 * HYBRID.len());
+        // What the peer's `/dump` serves.
+        let served = serde_json::json!({
+            "test-model:default": { "block_size": BLOCK_SIZE, "events": events },
+        });
+        let dump: HashMap<String, DumpEntry> = serde_json::from_value(served).unwrap();
+
+        let local = registry();
+        apply_dump(dump, &local, None).await.unwrap();
+        let recovered = local.get_or_create_indexer(key, BLOCK_SIZE);
+        let lower_tier = match &recovered {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier
+            }
+            _ => panic!("expected a local indexer"),
+        };
+        let checkpoint_table = lower_tier.group_residency();
+        for worker_id in HYBRID {
+            let worker = WorkerWithDpRank::new(worker_id, 0);
+            assert!(checkpoint_table.is_hybrid(worker), "{worker_id}");
+        }
+        assert!(!checkpoint_table.is_hybrid(WorkerWithDpRank::new(DENSE, 0)));
+        // This indexer dumps the events it was given, with every checkpoint.
+        let recovered_events = recovered.dump_events().await.unwrap();
+        assert_eq!(recovered_events.len(), event_count);
+        assert_eq!(checkpoints(&recovered_events), peer_checkpoints);
+    }
+
+    #[rstest::rstest]
+    #[case::native_peer_for_scoped_partition(true)]
+    #[case::scoped_peer_for_active_native_partition(false)]
+    #[tokio::test]
+    async fn raw_recovery_keeps_incompatible_block_ids_out_of_the_index(
+        #[case] local_scoped: bool,
+    ) {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let local = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        local
+            .register_test_source("tcp://127.0.0.1:15570", TestSource::new(1, local_scoped))
+            .await
+            .unwrap();
+        let mut event = store_event(2, 0, 0, &[], &[11], StorageTier::Device);
+        if !local_scoped {
+            local.signal_ready();
+            event.block_id_mapping = Some(Default::default());
+        }
+        let mut dump = dump_of(&["model:default"], 4, vec![event]);
+        dump.extend(dump_of(&["other:default"], 4, vec![]));
+        let recovered = apply_dump(dump, local.index(), Some(&local)).await;
+        if local_scoped {
+            recovered.unwrap();
+        } else {
+            assert!(
+                recovered
+                    .unwrap_err()
+                    .to_string()
+                    .contains("before registered listeners start")
+            );
+            assert!(
+                !local
+                    .index()
+                    .contains(&RoutingPartitionId::new("other", "default"))
+            );
+        }
+        assert!(
+            local
+                .index()
+                .indexer(&RoutingPartitionId::new("model", "default"))
+                .unwrap()
+                .dump_events()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn recovered_cache_owner_is_independent_of_worker_zero() {
+        let owner = dynamo_kv_indexer::testing::cache_owner();
+        let native = store_event(0, 0, 0, &[], &[11], StorageTier::Device);
+        let shared =
+            RouterEvent::with_cache_owner(0, native.event.clone(), StorageTier::HostPinned, owner);
+        let dump = dump_of(&["model:default"], 4, vec![native, shared]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let local = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        apply_dump(dump, local.index(), Some(&local)).await.unwrap();
+        let context = zmq::Context::new();
+        let publisher = context.socket(zmq::PUB).unwrap();
+        publisher.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+        let register =
+            |worker, scoped| local.register_test_source(&endpoint, TestSource::new(worker, scoped));
+        register(0, false).await.unwrap();
+        local.deregister(0, "model", "default").await.unwrap();
+        assert!(register(1, true).await.is_err());
+        let index = local
+            .index()
+            .indexer(&RoutingPartitionId::new("model", "default"))
+            .unwrap();
+        let remaining = index.dump_events().await.unwrap();
+        assert!(!index.has_routing_block_ids());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0].residency_owner().unwrap(),
+            ResidencyOwner::CacheOwner(owner)
+        );
+        cancel.cancel();
+    }
+
+    #[rstest::rstest]
+    #[case::raw(true, false)]
+    #[case::index_only(false, false)]
+    #[case::adopt(true, true)]
+    #[tokio::test]
+    async fn racing_creator_does_not_poison_peer_fallback(#[case] raw: bool, #[case] adopt: bool) {
+        let dump = |size| dump_of(&["one:default", "two:default"], size, vec![]);
+        let first = dump(4);
+        let keys = partitions(&first);
+        let local = WorkerRegistry::new(1);
+        let handle = tokio::runtime::Handle::current();
+        let result = apply_dump_inner(first, local.index(), raw.then_some(&local), || {
+            // Simulate selection ingress publishing B after recovery's preflight.
+            // It does not acquire the worker lifecycle lock held by recovery.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _runtime = handle.enter();
+                        if adopt {
+                            local.index().adopt_indexer(
+                                keys[1].clone(),
+                                8,
+                                dynamo_kv_indexer::create_indexer(8, 1),
+                            );
+                        } else {
+                            local.get_or_create_indexer(keys[1].clone(), 8);
+                        }
+                    })
+                    .join()
+                    .unwrap();
+            });
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!local.index().contains(&keys[0]), "rejected peer claimed A");
+        assert_eq!(local.index().block_size(&keys[1]), Some(8));
+        assert!(local.recovered.lock().is_empty());
+        assert!(local.legacy_recovered.lock().is_empty());
+        apply_dump(dump(8), local.index(), raw.then_some(&local))
+            .await
+            .unwrap();
+        assert_eq!(local.index().block_size(&keys[0]), Some(8));
+    }
+
+    #[rstest::rstest]
+    #[case::raw(true)]
+    #[case::index_only(false)]
+    #[tokio::test]
+    async fn peer_block_size_preflight_checks_all_partitions(#[case] raw: bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let dump = dump_of(
+                &["one:default", "two:default", "three:default"],
+                4,
+                vec![store_event(1, 0, 0, &[], &[11], StorageTier::Device)],
+            );
+            // Put the mismatch last in this map's iteration order to catch partial imports.
+            let keys = partitions(&dump);
+            let local = WorkerRegistry::new(1);
+            let existing = local.get_or_create_indexer(keys[0].clone(), 4);
+            existing
+                .apply_event_routed(store_event(2, 0, 0, &[], &[22], StorageTier::Device))
+                .await
+                .unwrap();
+            let before = serde_json::to_value(existing.dump_events().await.unwrap()).unwrap();
+            local.get_or_create_indexer(keys[2].clone(), 8);
+            let error = apply_dump(dump, local.index(), raw.then_some(&local))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("block size mismatch"), "{error}");
+            assert_eq!(local.index().len(), 2);
+            assert!(!local.index().contains(&keys[1]));
+            assert_eq!(
+                serde_json::to_value(existing.dump_events().await.unwrap()).unwrap(),
+                before
+            );
+            assert!(local.recovered.lock().is_empty());
+            assert!(local.legacy_recovered.lock().is_empty());
+        })
+        .await
+        .expect("partition validation completes without partial recovery");
     }
 }

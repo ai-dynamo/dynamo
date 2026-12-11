@@ -28,6 +28,7 @@ pub struct IndexerConfig {
     pub routing_group: String,
     /// Initial `workers` derive multimodal pad values from engine identities.
     pub engine_owned_mm_identity: bool,
+    pub mm_request_cache_scope: bool,
     /// Initial `workers` send one remove per block however many times they stored it.
     pub idempotent_stores: bool,
     pub peers: Option<String>,
@@ -167,6 +168,7 @@ async fn run_common(
                     block_size,
                     None,
                     config.engine_owned_mm_identity,
+                    config.mm_request_cache_scope,
                     config.idempotent_stores,
                 )
                 .await?;
@@ -189,7 +191,7 @@ async fn run_common(
         // co-launches. EPP recovery has its own readiness and retry protocol and
         // must not inherit this unconditional delay.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        match recovery::recover_from_peers_with_listeners(&peers, registry).await {
+        match recovery::recover_raw_from_peers(&peers, registry).await {
             Ok(true) => tracing::info!("P2P recovery completed"),
             Ok(false) => tracing::warn!("no reachable peers, starting with empty state"),
             Err(e) => tracing::warn!(error = %e, "P2P recovery failed, starting with empty state"),

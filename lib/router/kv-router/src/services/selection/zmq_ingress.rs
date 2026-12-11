@@ -33,6 +33,7 @@ impl std::fmt::Debug for ZmqDirectIngress {
 
 impl ZmqDirectIngress {
     /// The listener registry; `None` until the core attaches this ingress.
+    #[cfg(any(test, feature = "http", feature = "peer-recovery"))]
     pub(crate) fn listeners(&self) -> Option<&Arc<WorkerRegistry>> {
         self.listeners.get()
     }
@@ -72,10 +73,6 @@ impl KvEventIngress for ZmqDirectIngress {
 
     fn open(&self, index: &IndexRegistry, key: &RoutingPartitionId, block_size: u32) -> Indexer {
         index.get_or_create_indexer(key.clone(), block_size)
-    }
-
-    fn signal_ready(&self) {
-        self.start_listeners();
     }
 
     fn missing_metadata(&self, record: &WorkerCatalogRecord) -> Vec<String> {
@@ -136,6 +133,8 @@ impl KvEventIngress for ZmqDirectIngress {
                     && previous.replay_endpoint == record.replay_endpoint
                     && previous.engine_owned_mm_identity.unwrap_or(false)
                         == record.engine_owned_mm_identity.unwrap_or(false)
+                    && previous.mm_request_cache_scope.unwrap_or(false)
+                        == record.mm_request_cache_scope.unwrap_or(false)
                     && previous.idempotent_stores.unwrap_or(false)
                         == record.idempotent_stores.unwrap_or(false)
                 {
@@ -173,6 +172,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     block_size,
                     record.replay_endpoint.clone(),
                     record.engine_owned_mm_identity.unwrap_or(false),
+                    record.mm_request_cache_scope.unwrap_or(false),
                     record.idempotent_stores.unwrap_or(false),
                 )
                 .await
