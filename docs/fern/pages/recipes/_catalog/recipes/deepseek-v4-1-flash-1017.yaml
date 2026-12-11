@@ -198,6 +198,7 @@ targets:
   - session-affinity
   - kv-events
   - fp8-kv-cache
+  - host-kv-cache
   - 1m-context
   workload:
     type: trace-replay
@@ -210,6 +211,6 @@ targets:
     asset: recipes/deepseek-v4.1-flash-1017/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 'C=1350: 5,345.9 system tok/s/GPU @ decode p50 81.9 tok/s/user, TTFT p50 1,708 ms (mean of two runs; synthetic DSpark acceptance 3.4).'
+    summary: 'C=1450: 5,783.3 system tok/s/GPU @ decode p50 78.9 tok/s/user, TTFT p50 1,532 ms (one run; synthetic DSpark acceptance 3.4).'
 related_benchmarks: []
 maintainer: null
