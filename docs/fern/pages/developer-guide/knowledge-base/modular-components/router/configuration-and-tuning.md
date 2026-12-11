@@ -19,7 +19,7 @@ Every replica admitted to a worker set must have the same model deployment card 
 
 When a worker set advertises `--router-mode kv`, restate every non-default setting that it needs. An omitted worker flag selects the shared default, not the Frontend's tuned value. This distinction matters most when the Frontend and workers receive different environment variables, such as separate Kubernetes services.
 
-For example, if the Frontend sets `--router-kv-overlap-score-credit 2.5` but a worker set advertises only `--router-mode kv`, the worker set uses the default overlap credit of `1.0`. If both processes inherit the same environment variable, they resolve to the same value. Check the `Activating prefill router` log line to confirm the resolved configuration for each hop.
+For example, if the Frontend sets `--router-kv-overlap-score-credit 2.5` but a worker set advertises only `--router-mode kv`, the worker set uses the default overlap credit of `1.0`. If both processes inherit the same environment variable, they resolve to the same value. The Frontend logs the resolved configuration of each worker role when it activates the role's router: check the `Activating router` line for an aggregated or decode worker set and the `Activating prefill router` line for the prefill hop.
 
 ### Worker-Set Admission and Succession
 
@@ -114,10 +114,14 @@ link no catalog and reject a configured policy type at startup.
 | Policy type | Behavior |
 |---|---|
 | `default` | Dynamo's built-in selector and cost model. Reserved; always available. |
+| `round-robin` | One shared rotation over the eligible workers. |
+| `random` | A uniform random eligible worker. |
+| `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
+| `device-aware-weighted` | The least-loaded CPU worker while the CPU workers' total load stays under their weighted share, otherwise the least-loaded non-CPU worker. Select it with `--router-mode device-aware-weighted`. The KV path supplies no worker devices, so naming it under `worker_selection` fails at startup. See [Device-Aware Weighted Routing](routing-concepts.md#device-aware-weighted-routing). |
 | `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
-| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then device-KV prefix overlap. Prefers the worker holding the largest prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce it exactly. |
+| `dynamo-two-tier-cost-fn` | Ranks on two tiers instead of one additive cost: active-request load first, then prefix overlap on device and in host-pinned (CPU offload) memory. Prefers the worker holding the largest weighted prefix overlap unless load is badly imbalanced. Thresholds and selection order ported from the experimental SGLang router's `cache_aware_zmq` policy. Thresholds are tunable; the defaults reproduce its thresholds exactly. Host-pinned blocks count at the router-wide host cache weight (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `host_cache_hit_weight` under the `router` section; default `0.75`). Set it to `0.0` for device-only ranking. Unlike the default policy, this policy doesn't accept `host_cache_hit_weight` in its own `parameters`; setting it there fails at startup. |
 | `dynamo-sticky-min-load` | Session-sticky least-loaded placement. A session's first request goes to the eligible worker with the fewest active requests; later requests carrying the same `X-Dynamo-Session-ID` return to that worker until it leaves the candidate set. Ignores cache overlap and load once a session is bound. Requests without a session ID go to the least-loaded worker. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
 Name the policy type under each worker role in the same YAML file that `--router-policy-config`
@@ -143,8 +147,12 @@ default parameters. To tune a policy, write a mapping with `type` and `parameter
 > selected it.
 
 ```bash
-python3 -m dynamo.frontend --router-mode kv --router-policy-config worker-selection.yaml
+python3 -m dynamo.frontend --router-policy-config worker-selection.yaml
 ```
+
+The file selects each role's policy, so the frontend takes no `--router-mode`. The frontend
+rejects a policy file passed with any `--router-mode` other than `kv`; `--router-mode kv` may
+still accompany one.
 
 #### Configure the Default Policy
 
@@ -217,8 +225,7 @@ Start with `--router-mode kv --router-policy-config worker-selection.yaml`. The 
 #### Tune a Policy
 
 A role's policy may carry a `parameters` mapping that the policy itself validates at startup.
-Omitting it keeps every default, so a bare `dynamo-two-tier-cost-fn` reproduces the experimental
-router exactly. Add any subset to tune it:
+Omitting it keeps every default. Add any subset to tune it:
 
 ```yaml
 worker_selection:
@@ -232,7 +239,7 @@ worker_selection:
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `cache_threshold` | `0.5` | Fraction of the request's blocks that must be device-resident on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
+| `cache_threshold` | `0.5` | Fraction of the request's blocks that must be cached, as weighted overlap, on the best worker before the cache tier applies. Compared strictly. Must be in `[0.0, 1.0]`. |
 | `balance_abs_threshold` | `32` | Minimum active-request spread before the load tier applies. |
 | `balance_rel_threshold` | `1.1` | Minimum ratio of largest to smallest active-request count before the load tier applies. Must be at least `1.0`. |
 
@@ -240,7 +247,7 @@ Both load gates must hold before the load tier displaces the cache tier. Paramet
 startup, so an out-of-range value or an unknown key fails the process immediately, naming the key,
 rather than being silently ignored. It selects the least-loaded worker once the active-request spread is greater than 32 and the
 largest count is more than 1.1 times the smallest; otherwise it prefers the worker holding the
-largest device-KV overlap when that overlap covers more than 50% of the request's blocks.
+largest weighted overlap when that overlap covers more than 50% of the request's blocks.
 
 `dynamo-sticky-min-load` accepts two parameters:
 
@@ -257,7 +264,7 @@ largest device-KV overlap when that overlap covers more than 50% of the request'
 | `max_idle_secs` | `14400` | Seconds a session binding may go unused before it is dropped. Must be greater than `0`. |
 | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
 
-Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 65,536 bindings and ignores session IDs longer than 256 bytes; requests that cannot be bound go to the least-loaded worker.
+Each worker pool keeps its own bindings, so prefill and decode stages bind sessions independently. The table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes. Requests that cannot be bound go to the least-loaded worker.
 
 #### Override the Selection
 
@@ -388,9 +395,9 @@ the router's queue-deadline error, spends none of its class's
 scheduling credit, and is counted in
 `dynamo_frontend_router_admission_rejected_total` with
 `reason="due_time_passed"`. A request whose client has already disconnected
-when the router checks it is dropped uncounted. Each class queue keeps its own
-expiry timer, so a request expires on time even when no request arrives and no
-capacity frees. Without `controlled_delay`, the budget only orders the class.
+when the router checks it is dropped uncounted. The router wakes at the earliest
+due time across the class queues, so a request expires on time even when no
+request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
 `fcfs` and `wspt` classes neither order by the budget nor expire on it. In
 every class, a classifier's explicit deadline expires a waiting request,
 including one waiting behind an `edf` head whose class due time only orders
@@ -480,7 +487,7 @@ bucketing: to keep separate queues for cached and uncached traffic, give each
 queue its own class and select it upstream or with a
 [custom request classifier](custom-admission-control.md).
 
-For `--router-mode device-aware-weighted`, set `DYN_ENCODER_CUDA_TO_CPU_RATIO` to the approximate throughput ratio of one non-CPU worker relative to one CPU worker. The default is `8`.
+For `--router-mode device-aware-weighted`, set `DYN_ENCODER_CUDA_TO_CPU_RATIO` to the approximate throughput ratio of one non-CPU worker relative to one CPU worker, as a positive integer. The default is `8`; an unset, non-integer, or zero value also uses `8`. The router reads it when it starts.
 
 ## Session Affinity
 
@@ -498,7 +505,7 @@ without the TTL option provides session identity but does not enable router affi
 
 Each session holds one entry in an affinity table until it has been idle for the TTL. A
 frontend keeps one table per worker set it routes to, including the prefill set in
-disaggregated serving, and each table holds at most `65536` entries by default. A request that
+disaggregated serving, and each table holds at most 131,072 entries by default. A request that
 would start a new session past that limit fails as resource exhausted (HTTP 529 by default)
 until an idle session expires. To admit more concurrent sessions, such as one per
 reinforcement-learning rollout, set `--router-session-affinity-max-entries` or
@@ -589,55 +596,88 @@ Enable it on the frontend like this:
 python -m dynamo.frontend \
     --router-mode kv \
     --router-prefill-load-model ais \
-    --ais-backend vllm \
-    --ais-system h200_sxm \
-    --ais-model-path nvidia/Llama-3.1-8B-Instruct-FP8
+    --ais-perf-model perf-model.yaml
 ```
 
 Required when `--router-prefill-load-model=ais` is enabled:
 
 - `--router-mode kv` on the frontend
 - `--router-track-prefill-tokens`
-- `--ais-backend`
-- `--ais-system`
-- `--ais-model-path`
+- `--ais-perf-model`
 
-For full estimator settings, use `--ais-perf-config` with a JSON object or a JSON/YAML
-file. It accepts the AISimulate `ForwardPassPerfModelConfig` unchanged, including
-`worker_type`, ordered `systems_paths`, `estimation_mode`, `fallback_policy`, and
-nested `estimator_config`. The default selection is `auto` with `deny`; auto tries
+`--ais-perf-model` names the AIS perf model that Router predicts prefill durations with.
+Available since v1.8. The value is one perf model config, or a list of configs with one
+`worker_type` each. Write it as a path to a YAML or JSON file, or as inline JSON (text
+that starts with `{` or `[`):
+
+```bash
+--ais-perf-model perf-model.yaml
+--ais-perf-model '{"model": "Qwen/Qwen3-32B", "system": "h200_sxm", "backend": "vllm", "worker_type": "aggregated"}'
+```
+
+A file with one config looks like this:
+
+```yaml
+model: Qwen/Qwen3-32B
+system: h200_sxm
+backend: vllm
+backend_version: current
+worker_type: aggregated
+estimation_mode: auto
+fallback_policy: deny
+```
+
+A config holds AISimulate `ForwardPassPerfModelConfig` keys, including `worker_type`,
+ordered `systems_paths`, `estimation_mode`, `fallback_policy`, and nested
+`estimator_config`, or `from` to take them from a template file, a dataset, or a state
+snapshot. See
+[Unified perf-model input](https://github.com/ai-dynamo/aisimulate/blob/main/docs/perf-model/configuration.md#unified-perf-model-input)
+in the AISimulate documentation. The default selection is `auto` with `deny`; auto tries
 op-level data, FPM interpolation, then FPM regression. Router requires a ready
 model and rejects cold regression because it has no training observations.
 
-```json
-{
-  "model": "Qwen/Qwen3-32B",
-  "system": "h200_sxm",
-  "backend": "vllm",
-  "backend_version": "current",
-  "worker_type": "aggregated",
-  "estimation_mode": "auto",
-  "fallback_policy": "deny"
-}
-```
-
 Set `worker_type` to the modeled deployment's role, even when Router only queries
-prefill work. Do not combine the full config with flat identity flags. The Python
-SDK accepts the same mapping as `dynamo.llm.AisPerfConfig(config=payload)`.
+prefill work. Router takes the `prefill` config or the `aggregated` config of the value.
+When the value is one config without `worker_type`, or a list with both a `prefill` and
+an `aggregated` config, set `--router-prefill-load-worker-type` to `prefill` or
+`aggregated`. A relative file path starts at the working directory. Relative paths inside
+a file start at the folder of that file.
 
-Deprecated `--aic-*` flags remain accepted by the CLI parser. Use `DYN_AIS_*`
-environment variables and `AisPerfConfig` in the SDK. Supplying both CLI spellings
-of the same input is an error; configuration output uses `ais`.
+`DYN_AIS_PERF_MODEL` and `DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE` set the two values from the
+environment; a flag wins over its variable. A flag without
+`--router-prefill-load-model ais` is an error, for example
+`--ais-perf-model requires --router-prefill-load-model=ais`. A variable alone is ignored
+when the load model is not `ais`.
 
-Optional AIS knobs:
+The Python SDK accepts one config without `from` as
+`dynamo.llm.AisPerfConfig(config=payload)`.
 
+> [!WARNING]
+> **Deprecated.** Use `--ais-perf-model`. Removed in v1.9. This applies to
+> `--ais-perf-config`, the flat flags below, `--ais-nextn`, their `DYN_AIS_*` environment
+> variables, and the `--aic-*` spellings of the flat flags. They still work and print one
+> warning that names the inputs in use, for example
+> `--ais-backend, --ais-system and --ais-model-path are deprecated and will be removed in v1.9; use --ais-perf-model.`
+> A flat flag is named with the spelling that was typed, `--ais-` or `--aic-`, and a value
+> from the environment is named by its variable.
+> A deprecated input together with `--ais-perf-model` or `DYN_AIS_PERF_MODEL` is an error,
+> for example `--ais-perf-model cannot be combined with --ais-backend`.
+
+`--ais-perf-config` takes one complete config as a JSON object or a JSON/YAML file. Do not
+combine it with the flat flags. Supplying both CLI spellings of the same flat flag is an
+error. In place of `--ais-nextn`, write `nextn` in the config. `--ais-nextn-accept-rates`
+and `--ais-mtp-seed` are not deprecated and can be combined with `--ais-perf-model`.
+
+Deprecated flat flags:
+
+- `--ais-backend`, `--ais-system`, `--ais-model-path`: backend family, hardware system, and model to look up; all three are required when the flat flags are used
 - `--ais-backend-version`: pinned AIS database version; if omitted, Dynamo uses a backend-specific default
 - `--ais-tp-size`: tensor-parallel size for the modeled backend; defaults to `1`
 - `--ais-moe-tp-size`: MoE tensor-parallel size for models that require AIS MoE parallelism
 - `--ais-moe-ep-size`: MoE expert-parallel size for models that require AIS MoE parallelism
 - `--ais-attention-dp-size`: attention data-parallel size for models that require AIS MoE parallelism
 
-For MoE models, these values must satisfy AIS's parallelism constraint:
+For MoE models, the flat flag values must satisfy AIS's parallelism constraint:
 `ais_tp_size * ais_attention_dp_size == ais_moe_tp_size * ais_moe_ep_size`.
 For Kimi-style TP-only MoE runs, use `--ais-moe-tp-size` equal to `--ais-tp-size`,
 `--ais-moe-ep-size 1`, and `--ais-attention-dp-size 1`.
@@ -711,6 +751,8 @@ Without this setting, an event-driven router depends entirely on engine KV event
 
 Setting `--router-predicted-ttl-secs 5` makes the router record each routing decision into a secondary, short-TTL approximate indexer. When the next sibling is scored, the router queries both indexers and takes the per-worker max overlap, so siblings see the first sibling's prefix immediately and pin to the same worker. The primary event-driven indexer is untouched — engines compute their sequence hashes with salts and cryptographic digests the router cannot reproduce, so inserting router-computed hashes into the primary would key the same physical block under two different hashes and pollute the tree. Running the two trees in parallel sidesteps that entirely; the side tree has a short TTL and its entries simply expire once the primary takes over.
 
+For a hybrid model (attention plus recurrent state), the router credits a worker only up to a recurrent-state checkpoint that the worker holds. With `--router-predicted-ttl-secs` set, a routing decision also predicts a checkpoint at the last full block of the routed prompt on the chosen worker, for the same TTL. A continuation of that prompt is credited up to that block before the worker's checkpoint event arrives. So is a repeat of it, unless the prompt ends exactly at a block boundary: the engine's prefix lookup leaves out the final prompt token, so that repeat can reuse one block less, and it gets no predicted credit. A sibling that shares only a shorter prefix, such as a system prompt, gets no predicted credit on a hybrid worker: it is credited up to the worker's confirmed checkpoint. The same holds for a query that a remote indexer answers.
+
 Do not combine this setting with `--no-router-kv-events`, including when the approximate primary is remote: approximate mode already inserts on routing decisions by construction, and running a second approximate side indexer is redundant. With `--use-remote-indexer` and KV events enabled, the side indexer remains local to the consumer router while the remote indexer remains the shared primary view. If a router also serves an indexer for other routers, the side indexer is still local only; it is never served or consumed as the remote primary.
 
 To implement KV event publishing for custom inference engines, see [KV Event Publishing for Custom Engines](../../../advanced-customizations/writing-custom-backends/publish-kv-events.md).
@@ -746,7 +788,7 @@ Use `--router-track-output-blocks` when your workload is output-heavy and you wa
 
 This threshold delays dispatch. It does not remove workers from the candidate set; for that distinction, see [Router Filtering](worker-filtering.md).
 
-Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long enough for worker cache state to materially change before dispatch. The default is `10` seconds; set it to `0` to disable dequeue-time overlap refresh. Arriving requests, capacity changes, and other requests' queue deadlines are handled while the refresh runs, and the request then dispatches with the refreshed scores. A refresh that takes longer than 250 ms is abandoned, and the request dispatches with its queued scores. If the request's own due time passes first, the router rejects it, and if its client disconnects, the router drops it, without waiting for the refresh.
+Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long enough for worker cache state to materially change before dispatch. The default is `10` seconds; set it to `0` to disable the refresh. The request stays in its queue while the refresh runs: arriving requests, capacity changes, and queue deadlines are handled, but no other queued request dispatches until the refresh ends. The request then dispatches with the refreshed scores if a worker it can run on still has room; if not, it waits, and refreshes again once the result is itself older than the threshold. A refresh that takes longer than 250 ms is abandoned, and the request keeps the scores it has. If the request's own due time passes first, the router rejects it without waiting for the refresh. If its client disconnects, the router drops it.
 
 **Note for the SGLang backend.** In Dynamo v1.1.0 and later, the value the SGLang worker publishes for `max_num_batched_tokens` in its Model Deployment Card depends on the server args:
 
@@ -755,7 +797,7 @@ Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long e
 
 The threshold is applied as `active_tokens > threshold * max_num_batched_tokens`, so this fallback inflates the effective denominator and a threshold like `1.0` may effectively never queue. To get the originally intended "fraction of the per-step prefill window" semantics on SGLang, either set `--max-prefill-tokens` explicitly on the SGLang backend so the MDC value matches the prefill window, or use a much smaller `--router-queue-threshold` (for example `0.1`) to compensate for the inflated denominator.
 
-Use `--router-prefill-load-model ais` when you want prompt-side load tracking to decay the oldest active prefill request using an AIS-predicted duration instead of keeping prompt load static until first token. This requires `--router-track-prefill-tokens` and the shared `--ais-*` config; see [AIS Prefill Load Model](#ais-prefill-load-model) for the full flag set and [Prefill Load Modeling](routing-concepts.md#prefill-load-modeling) for the cost-model details.
+Use `--router-prefill-load-model ais` when you want prompt-side load tracking to decay the oldest active prefill request using an AIS-predicted duration instead of keeping prompt load static until first token. This requires `--router-track-prefill-tokens` and `--ais-perf-model`; see [AIS Prefill Load Model](#ais-prefill-load-model) for the full flag set and [Prefill Load Modeling](routing-concepts.md#prefill-load-modeling) for the cost-model details.
 
 Use `--router-queue-policy wspt` when your workload has a mix of short and long requests and you want to minimize average TTFT. Use the default `fcfs` when you want to minimize tail TTFT.
 

@@ -4,6 +4,7 @@
 import dataclasses
 import logging
 import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,10 +17,14 @@ from tests.utils.vllm_omni import vllm_omni_skip_reason
 if _omni_skip_reason := vllm_omni_skip_reason():
     pytest.skip(_omni_skip_reason, allow_module_level=True)
 
-try:
-    from dynamo.vllm.omni.args import OmniConfig  # noqa: F401
-except (ImportError, OSError, NotImplementedError):
-    pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore", message="'audioop' is deprecated", category=DeprecationWarning
+    )
+    try:
+        from dynamo.vllm.omni.args import OmniConfig  # noqa: F401
+    except (ImportError, OSError, NotImplementedError):
+        pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
 import vllm_omni
 
@@ -245,7 +250,8 @@ vllm_omni_configs = {
             ),
         ],
     ),
-    # vLLM defaults to FlashInfer only on B200/GB200, which CI does not have.
+    # vLLM defaults to FlashInfer only on SM100 (B200/GB200). CI's Blackwell
+    # runners are SM120 and default to FlashAttention, so force it here.
     "omni_audio_flashinfer": VLLMOmniConfig(
         name="omni_audio_flashinfer",
         directory=vllm_dir,
@@ -267,6 +273,8 @@ vllm_omni_configs = {
                 repeat_count=1,
                 expected_response=[],
                 expected_log=[r"Warming up FlashInfer attention"],
+                min_duration_s=1.0,
+                min_rms=0.01,
             ),
         ],
     ),
