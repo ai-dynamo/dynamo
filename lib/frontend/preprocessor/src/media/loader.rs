@@ -132,7 +132,7 @@ static BLOCKED_HOSTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 });
 
 /// Return `true` if `ip` falls inside any of the blocked ranges.
-pub fn is_blocked_ip(ip: &IpAddr) -> bool {
+pub(super) fn is_blocked_ip(ip: &IpAddr) -> bool {
     BLOCKED_IP_NETWORKS.iter().any(|net| net.contains(ip))
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
-pub trait MediaFetcherPolicy {
+pub(crate) trait MediaFetcherPolicy {
     fn check_if_url_allowed(&self, url: &url::Url) -> Result<()>;
 
     /// Full policy check: runs `check_if_url_allowed` and, for hostname
@@ -443,6 +443,7 @@ impl LoaderCache {
         }
     }
 
+    #[cfg(all(test, feature = "testing-nixl"))]
     fn len(&self) -> usize {
         self.lru.len()
     }
@@ -463,12 +464,9 @@ fn descriptor_bytes(d: &RdmaMediaDataDescriptor) -> u64 {
         .saturating_mul(elem)
 }
 
-pub struct MediaLoader {
-    #[allow(dead_code)]
+pub(crate) struct MediaLoader {
     media_decoder: MediaDecoder,
-    #[allow(dead_code)]
     http_client: reqwest::Client,
-    #[allow(dead_code)]
     media_fetcher: MediaFetcher,
     nixl_agent: NixlAgent,
     /// Optional byte-budgeted LRU cache of decoded + NIXL-registered media,
@@ -503,7 +501,7 @@ impl MediaLoader {
         h.finish()
     }
 
-    pub fn new(
+    pub(crate) fn new(
         mut media_decoder: MediaDecoder,
         media_fetcher: Option<MediaFetcher>,
     ) -> Result<Self> {
@@ -545,8 +543,8 @@ impl MediaLoader {
     /// Test-only constructor that lets a unit test build a `MediaLoader` with
     /// an explicit byte budget (bypassing the env-var read in `new`).
     /// Pass 0 to disable.
-    #[cfg(test)]
-    pub fn with_cache_budget_bytes(
+    #[cfg(all(test, feature = "testing-nixl"))]
+    fn with_cache_budget_bytes(
         media_decoder: MediaDecoder,
         media_fetcher: Option<MediaFetcher>,
         budget_bytes: u64,
@@ -561,11 +559,13 @@ impl MediaLoader {
     }
 
     /// Number of entries currently held in the cache (test/observability helper).
-    pub fn cache_len(&self) -> usize {
+    #[cfg(all(test, feature = "testing-nixl"))]
+    fn cache_len(&self) -> usize {
         self.cache.as_ref().map(|c| c.lock().len()).unwrap_or(0)
     }
 
-    pub async fn fetch_and_decode_media_part(
+    #[cfg(test)]
+    async fn fetch_and_decode_media_part(
         &self,
         oai_content_part: &ChatCompletionRequestUserMessageContentPart,
         media_io_kwargs: Option<&MediaDecoder>,

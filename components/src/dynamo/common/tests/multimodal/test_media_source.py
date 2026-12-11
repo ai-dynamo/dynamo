@@ -23,6 +23,7 @@ from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPo
 from dynamo.common.multimodal import media_source as media_source_module
 from dynamo.common.multimodal.media_source import (
     decode_data_uri,
+    decode_data_uri_head,
     describe_media_source,
     is_local_media_url,
     off_loop_if_large,
@@ -124,6 +125,16 @@ def test_decode_data_uri_size_bound_is_exact(size, escaped):
     assert decode_data_uri(url, max_bytes=size) == b"x" * size
     with pytest.raises(UrlValidationError, match="maximum allowed size"):
         decode_data_uri(url, max_bytes=size - 1)
+
+
+@pytest.mark.parametrize("size", [1, 3, 4, 377, 1000])
+def test_decode_data_uri_head(size):
+    data = bytes(range(256)) * 4
+    url = "data:audio/wav;base64," + base64.b64encode(data[:size]).decode()
+    head = decode_data_uri_head(url, 377)
+    assert data[:size].startswith(head) and len(head) >= min(size, 377)
+    # Base64 rounding adds at most two bytes; a full decode would add more.
+    assert len(head) <= 377 + 2
 
 
 def test_extra_padding_does_not_lower_decoded_size():

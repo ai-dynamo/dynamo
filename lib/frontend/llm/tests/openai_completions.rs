@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_frontend_protocols::openai::{completions::NvCreateCompletionRequest, validate};
+use dynamo_frontend_protocols::{
+    ValidateRequest,
+    openai::{completions::NvCreateCompletionRequest, validate},
+};
 use dynamo_protocols::types::CreateCompletionRequestArgs;
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +65,7 @@ fn valid_samples() {
 
     // iteration on all sample and call validate and expect it to be ok
     for sample in &samples {
+        ValidateRequest::validate(&sample.request).expect(&sample.description);
         insta::with_settings!({
             description => &sample.description,
         }, {
@@ -183,22 +187,25 @@ fn test_batch_prompt_utilities() {
         extract_single_prompt(&int_array, 2),
         Prompt::IntegerArray(vec![6, 7, 8, 9])
     );
+
+    let single = Prompt::StringArray(vec!["Single".into()]);
+    assert_eq!(get_prompt_batch_size(&single), 1);
+    assert_eq!(
+        extract_single_prompt(&single, 0),
+        Prompt::String("Single".into())
+    );
 }
 
 #[test]
 fn test_total_choices_validation() {
     use dynamo_frontend_protocols::openai::validate::validate_total_choices;
 
-    // Valid cases
+    // Valid cases (including exact limit boundaries)
     assert!(validate_total_choices(1, 1).is_ok());
     assert!(validate_total_choices(10, 10).is_ok());
     assert!(validate_total_choices(64, 2).is_ok());
     assert!(validate_total_choices(128, 1).is_ok());
     assert!(validate_total_choices(1, 128).is_ok());
-
-    // Edge case: exactly at the limit
-    assert!(validate_total_choices(128, 1).is_ok());
-    assert!(validate_total_choices(64, 2).is_ok());
 
     // Invalid cases: exceeds limit
     assert!(validate_total_choices(129, 1).is_err());
@@ -213,51 +220,5 @@ fn test_total_choices_validation() {
     assert!(
         err.to_string()
             .contains("Total choices (batch_size × n = 100 × 2 = 200) exceeds maximum of 128")
-    );
-}
-
-#[test]
-fn test_batch_prompt_with_n_parameter() {
-    use dynamo_frontend_protocols::openai::completions::get_prompt_batch_size;
-    use dynamo_protocols::types::Prompt;
-
-    // Test batch size calculation
-    let prompt = Prompt::StringArray(vec!["p1".to_string(), "p2".to_string(), "p3".to_string()]);
-    let batch_size = get_prompt_batch_size(&prompt);
-    let n = 2_u8;
-
-    // Total choices = batch_size × n = 3 × 2 = 6
-    let total_choices = batch_size * (n as usize);
-    assert_eq!(total_choices, 6);
-
-    // Choice indices should be:
-    // prompt 0: indices 0, 1
-    // prompt 1: indices 2, 3
-    // prompt 2: indices 4, 5
-    for prompt_idx in 0..batch_size {
-        for choice_idx in 0..n {
-            let expected_index = (prompt_idx as u32) * (n as u32) + (choice_idx as u32);
-            // Verify index calculation matches vLLM logic
-            assert_eq!(
-                expected_index,
-                prompt_idx as u32 * n as u32 + choice_idx as u32
-            );
-        }
-    }
-}
-
-#[test]
-fn test_single_prompt_in_array() {
-    use dynamo_frontend_protocols::openai::completions::{
-        extract_single_prompt, get_prompt_batch_size,
-    };
-    use dynamo_protocols::types::Prompt;
-
-    // Single element array should work like regular prompt
-    let single_in_array = Prompt::StringArray(vec!["Single prompt".to_string()]);
-    assert_eq!(get_prompt_batch_size(&single_in_array), 1);
-    assert_eq!(
-        extract_single_prompt(&single_in_array, 0),
-        Prompt::String("Single prompt".to_string())
     );
 }

@@ -6902,10 +6902,38 @@ fn kimi_native_calls(
 // parser-only conformance cannot express an open downstream stream or OpenAI IDs.
 #[tokio::test]
 async fn kimi_native_adapter_releases_open_strings_and_keeps_completed_siblings() {
-    // dynamo-parsers-v2 0.8.9 (frontend-crates #384) streams count-before-string
-    // native calls before closure, so every route the v2 crate serves (explicit
-    // v2 and auto) releases them early; only an explicit v1 selection still
-    // buffers them until completion.
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_native_adapter_releases_open_strings_and_keeps_completed_siblings"
+        ),
+        &[(env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false")],
+    ) {
+        return;
+    }
+    kimi_native_adapter_streaming_policy(false).await;
+}
+
+#[tokio::test]
+async fn kimi_native_adapter_k3_streaming_opt_in_releases_open_strings() {
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_native_adapter_k3_streaming_opt_in_releases_open_strings"
+        ),
+        &[
+            (env_llm::DYN_PARSER_VERSION, "2"),
+            (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "true"),
+        ],
+    ) {
+        return;
+    }
+    kimi_native_adapter_streaming_policy(true).await;
+}
+
+async fn kimi_native_adapter_streaming_policy(kimi_k3_streaming: bool) {
+    // Kimi K2 streams count-before-string calls by default. Kimi K3 waits for
+    // parser completion unless DYN_KIMI_K3_TOOL_CALL_STREAMING opts in.
     let uses_unified = dynamo_frontend_protocols::parser_version::selected_parser_version()
         .unwrap()
         != dynamo_frontend_protocols::parser_version::ParserVersion::V1;
@@ -6999,7 +7027,9 @@ async fn kimi_native_adapter_releases_open_strings_and_keeps_completed_siblings(
                             chunks.push(item.expect("source remains open"));
                         }
                         let early = kimi_native_calls(&chunks);
-                        let first_id = if uses_unified {
+                        let release_early =
+                            uses_unified && (tool == "kimi_k2" || kimi_k3_streaming);
+                        let first_id = if release_early {
                             assert_eq!(early.len(), 1, "{tool}/{size}/{thinking}");
                             let call = early.get(&0).unwrap();
                             let id = call.id.as_deref().expect("first chunk carries an ID");
@@ -7070,7 +7100,22 @@ async fn kimi_native_adapter_releases_open_strings_and_keeps_completed_siblings(
                             .collect();
                         let calls = kimi_native_calls(&chunks);
                         if uses_unified && tail != "truncated" {
-                            assert_eq!(calls[&0].id.as_deref(), first_id.as_deref());
+                            let call_id = calls[&0]
+                                .id
+                                .as_deref()
+                                .expect("completed call carries an ID");
+                            if release_early {
+                                assert_eq!(Some(call_id), first_id.as_deref());
+                            } else {
+                                let uuid =
+                                    uuid::Uuid::parse_str(call_id.strip_prefix("call-").unwrap())
+                                        .unwrap();
+                                assert_eq!(uuid.get_version_num(), 4);
+                                assert!(
+                                    k3_ids.insert(call_id.to_owned()),
+                                    "K3 ID reused: {call_id}"
+                                );
+                            }
                             assert_eq!(
                                 serde_json::from_str::<Value>(&calls[&0].arguments).unwrap(),
                                 serde_json::json!({"count":7,"content":q})
@@ -7104,7 +7149,17 @@ async fn kimi_native_adapter_releases_open_strings_and_keeps_completed_siblings(
                                 serde_json::json!({"count":7,"content":q})
                             );
                             if uses_unified {
-                                assert_eq!(Some(final_calls[0].id.as_str()), first_id.as_deref());
+                                if release_early {
+                                    assert_eq!(
+                                        Some(final_calls[0].id.as_str()),
+                                        first_id.as_deref()
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        Some(final_calls[0].id.as_str()),
+                                        calls[&0].id.as_deref()
+                                    );
+                                }
                             }
                         }
                         assert_eq!(

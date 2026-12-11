@@ -20,6 +20,7 @@ existing media connectors already allow under the same policy.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -49,6 +50,7 @@ __all__ = [
     "LOCAL_MEDIA_SCHEMES",
     "SOURCE_LABEL_LIMIT",
     "decode_data_uri",
+    "decode_data_uri_head",
     "describe_media_source",
     "is_local_media_url",
     "off_loop_if_large",
@@ -141,6 +143,18 @@ async def off_loop_if_large(func: Callable[..., _T], url: str, **kwargs: Any) ->
     return await asyncio.get_running_loop().run_in_executor(
         _DATA_URL_EXECUTOR, partial(func, url, **kwargs)
     )
+
+
+def decode_data_uri_head(url: str, num_bytes: int) -> bytes:
+    """Decode about the first ``num_bytes`` of a base64 ``data:`` URI body.
+
+    Reads only a prefix of ``url``, so the cost does not grow with the
+    payload. For a payload vLLM has already base64-decoded, which is
+    unescaped base64.
+    """
+    start = url.index(",") + 1
+    num_chars = 4 * -(-num_bytes // 3)
+    return base64.b64decode(url[start : start + num_chars])
 
 
 async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes:
