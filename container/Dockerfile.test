@@ -37,6 +37,7 @@ COPY --from=helm_binary --chmod=755 /out/helm /usr/local/bin/helm
 # of the layer rather than trading that for the version hazard.
 USER root
 RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/requirements.test.txt \
+    --mount=type=tmpfs,target=/tmp/image-constraints \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=secret,id=pip-index-url,env=PIP_INDEX_URL \
     --mount=type=secret,id=uv-default-index,env=UV_DEFAULT_INDEX \
@@ -44,11 +45,15 @@ RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/
     export NETRC=/run/secrets/pypi-netrc \
         UV_NO_CACHE=1 UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     export PIP_CACHE_DIR=/root/.cache/pip && \
+    # Keep the Hub version that the runtime's Transformers uses.
+    test_python=python3 && \
+    if [ -n "$VIRTUAL_ENV" ]; then test_python="$VIRTUAL_ENV/bin/python"; fi && \
+    "$test_python" -c 'import importlib.metadata as m; hub = next(m.distributions(name="huggingface-hub"), None); print("huggingface-hub==" + hub.version if hub else "")' > /tmp/image-constraints/constraints.txt && \
     if [ -n "$VIRTUAL_ENV" ]; then \
-        uv pip install \
+        uv pip install --constraint /tmp/image-constraints/constraints.txt \
             --requirement /tmp/requirements.test.txt; \
     else \
-        pip install --break-system-packages \
+        pip install --break-system-packages --constraint /tmp/image-constraints/constraints.txt \
             --requirement /tmp/requirements.test.txt; \
     fi
 
