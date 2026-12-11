@@ -96,7 +96,7 @@ galil-seiferas = { version = "0.1" }
 # alphabetically, diverging from Python frontends (vLLM/SGLang) which preserve
 # dict insertion order. serde_json already has its preserve_order enabled by
 # dynamo-renderer; minijinja's map is the remaining sort point.
-minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"] }
+minijinja = { version = "2.21.0", features = ["preserve_order"] }
 
 # media loading in the preprocessor
 base64 = { version = "0.22" }
@@ -121,6 +121,8 @@ dynamo-multimodal = { version = "=0.2.36", default-features = false, optional = 
 dynamo-admission = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
+dynamo-kv-indexer = { workspace = true }
+dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 axum = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }

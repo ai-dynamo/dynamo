@@ -169,8 +169,11 @@ impl RoutingHost {
         {
             let chooser = self.kv_router();
             let (tokens, mm_infos) = request.block_mm_routing_info();
-            let options =
-                super::request_guard::output_hash_options(request, mm_infos, chooser.is_eagle());
+            let options = super::request_guard::output_hash_options(
+                request,
+                mm_infos,
+                chooser.lookahead_tokens(),
+            );
             let track = chooser.kv_router_config.router_track_active_blocks;
             let reuse = chooser
                 .kv_router_config
@@ -190,7 +193,7 @@ impl RoutingHost {
             let blocks = dynamo_kv_hashing::routing::complete_block_count(
                 logical_len,
                 chooser.block_size(),
-                chooser.is_eagle(),
+                options.lookahead(),
             );
             let hashes = if track && reuse {
                 normalized.sequence_hashes[..blocks].to_vec()
@@ -512,7 +515,7 @@ impl RoutingHost {
                         routing_parts.token_ids.to_vec(),
                         chooser.block_size(),
                     )
-                    .with_is_eagle(chooser.is_eagle());
+                    .with_lookahead_tokens(chooser.lookahead_tokens());
                     if let Some(infos) = routing_parts.block_mm_infos {
                         tokens_with_hashes = tokens_with_hashes.with_mm_infos(infos.to_vec());
                     }

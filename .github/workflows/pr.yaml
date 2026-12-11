@@ -297,13 +297,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Set up Go for Helm upgrade-action tests
-        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          go-version-file: deploy/operator/go.mod
+          # The only Go code in this job is the upgrade-preflight test module.
+          go-version-file: deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade/go.mod
           cache: false
       - name: Lint and test
         run: make -C deploy/helm/charts/platform lint test
@@ -356,9 +357,9 @@ jobs:
             --build-arg DOCKER_PROXY=${ECR_HOSTNAME}/dockerhub/ \
             -f deploy/power-agent/Dockerfile deploy/power-agent
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310  # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
         with:
-          version: 'v3.17.3'  # match deploy/operator/Makefile HELM_VERSION
+          version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
       - name: Lint and test Helm chart
         run: make -C deploy/helm/charts/power-agent lint test
 
@@ -430,7 +431,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       inline_compliance: true
@@ -459,7 +460,7 @@ jobs:
     with:
       framework: vllm
       target: dev
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       push_image: false
@@ -474,7 +475,7 @@ jobs:
     with:
       framework: vllm
       target: local-dev
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
       push_image: false
@@ -649,7 +650,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       make_efa: true
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
@@ -746,7 +747,7 @@ jobs:
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
-      # The DGDR deploy tests run the -aisim-data image; see planner-copy-to-acr.
+      # The DGDR deploy tests (see planner-copy-to-acr) and operator-integration run the -aisim-data image.
       aisim_data_image: ${{ needs.changed-files.outputs.operator == 'true' || needs.changed-files.outputs.dgdr == 'true' }}
       # OSRB CSV diff baseline: the target branch selects the rule, while the
       # merge-base pins PR->main diffs to the PR's fork point.
@@ -774,7 +775,8 @@ jobs:
     permissions:
       contents: read
     env:
-      DYNAMO_CLUSTERTEST_PROFILER_IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}-${{ needs.planner-build.outputs.target_tag_plain }}
+      # The -aisim-data image adds the AISim op-latency tables, so the DGDR Jobs in these tests do not download them from Hugging Face.
+      DYNAMO_CLUSTERTEST_PROFILER_IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}-${{ needs.planner-build.outputs.target_tag_plain }}-aisim-data
       DYNAMO_CLUSTERTEST_OPERATOR_IMAGE: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ needs.operator.outputs.operator_default_tag }}
     steps:
       - name: Checkout code
@@ -782,7 +784,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Set up Go
-        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: deploy/operator/go.mod
           cache-dependency-path: deploy/operator/go.sum
@@ -853,7 +855,7 @@ jobs:
       test_type: Test
       amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
       # Keep the fast CPU pool parallel and isolate deployment-level tests so a
@@ -888,7 +890,7 @@ jobs:
       test_type: 2-GPU Test
       amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: pre_merge and vllm and gpu_2 and not sidecar
@@ -1168,7 +1170,7 @@ jobs:
     with:
       framework: vllm
       target: runtime
-      cuda_version: '13.0'
+      cuda_version: '13.2'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
       baseline_sbom_file: ${{ needs.vllm-build.outputs.baseline_sbom_file }}
     # No secrets: the audit scans the container's own filesystem (no registry
@@ -1255,7 +1257,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
-      cuda_version: '["13.0"]' # Deploy tests only use CUDA 13
+      cuda_version: '["13.2"]' # Deploy tests only use CUDA 13
       copy_timeout_minutes: 20
     secrets: inherit
 
@@ -1430,7 +1432,7 @@ jobs:
           vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
           vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
       - name: Set up Go for CPU power-cap smoke
-        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: deploy/operator/go.mod
           cache-dependency-path: deploy/operator/go.sum

@@ -330,6 +330,15 @@ class PyAsyncRequestStream:
     def __aiter__(self) -> "PyAsyncRequestStream": ...
     async def __anext__(self) -> JsonLike: ...
 
+class RuntimeConfigWatch:
+    """
+    The async iterator ``Client.watch_runtime_configs()`` returns. Each item
+    maps instance ID to ``ModelRuntimeConfig``; see that method.
+    """
+
+    def __aiter__(self) -> "RuntimeConfigWatch": ...
+    async def __anext__(self) -> Dict[int, "ModelRuntimeConfig"]: ...
+
 class TransportType:
     """
     A read-only view of an instance's transport, wrapping the runtime
@@ -428,6 +437,32 @@ class Client:
         """
         ...
 
+    def watch_runtime_configs(self) -> RuntimeConfigWatch:
+        """
+        Watch the runtime config of each instance of this endpoint.
+
+        Returns an async iterator. Each item is a dict from instance ID to the
+        ``ModelRuntimeConfig`` that instance registered with its model. It
+        holds every instance that is available on the endpoint and has
+        registered a base model; LoRA adapter registrations are left out. This
+        is the same set the router reads. A new item comes after the dict
+        changes: an instance joins or leaves, or its config changes, for
+        example its taints. Changes close together can arrive as one item.
+
+        Instances that are already running arrive in the first items, possibly
+        over several of them. While no instance has registered, no item comes.
+        Each config is a copy: changing it does not change what the instance
+        published.
+
+        The watch stops when the runtime shuts down, or once the iterator is
+        deleted and no ``anext`` call on it is pending::
+
+            async for configs in client.watch_runtime_configs():
+                for instance_id, config in configs.items():
+                    address = config.get_engine_specific("side_channel")
+        """
+        ...
+
     async def random(
             self,
             request: JsonLike,
@@ -493,6 +528,7 @@ def compute_block_hash_for_seq(
     lora_name: Optional[str] = None,
     is_eagle: Optional[bool] = None,
     cache_namespace: Optional[str] = None,
+    lookahead_tokens: Optional[int] = None,
 ) -> List[int]:
     """
     Compute block hashes for a sequence of tokens, optionally including multimodal metadata.
@@ -516,6 +552,11 @@ def compute_block_hash_for_seq(
         lora_name: Optional LoRA adapter name for adapter-aware block hashing.
         is_eagle: Optional Eagle mode flag. When true, hashes use overlapping
                   `kv_block_size + 1` token windows with `kv_block_size` stride.
+                  Equivalent to `lookahead_tokens=1`.
+        lookahead_tokens: Optional number of tokens after each block that its hash
+                  also covers, using overlapping `kv_block_size + lookahead_tokens`
+                  token windows with `kv_block_size` stride. Takes precedence over
+                  `is_eagle`.
 
     Returns:
         List of block hashes (one per block)
@@ -1078,6 +1119,7 @@ class ModelRuntimeConfig:
     kv_event_source_mode: str | None
     kv_state_endpoint: str | None
     enable_eagle: bool
+    hash_lookahead_tokens: int
     taints: Set[str]
     stable_routing_id: str | None
     runtime_data: dict[str, Any]
@@ -1095,7 +1137,11 @@ class ModelRuntimeConfig:
         ...
 
     def get_engine_specific(self, key: str) -> Any | None:
-        """Get an engine-specific runtime configuration value"""
+        """
+        Get an engine-specific runtime configuration value: the JSON value
+        stored under ``key`` as a Python object (str, int, float, bool, list,
+        dict or None), or None when the key is not set.
+        """
         ...
 
     def set_structural_tag(self, structural_tag: dict[str, Any] | None) -> None:
@@ -1345,6 +1391,7 @@ class KvStoredEventInput(TypedDict):
     lora_name: NotRequired[Optional[str]]
     is_eagle: NotRequired[Optional[bool]]
     cache_salt: NotRequired[Optional[str]]
+    lookahead_tokens: NotRequired[Optional[int]]
 
 
 class KvRemovedEventInput(TypedDict):
@@ -1375,6 +1422,8 @@ class KvEventPublisher:
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
         recurrent_groups: Optional[List[int]] = None,
+        mm_request_cache_scope: bool = False,
+        hash_lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1407,6 +1456,14 @@ class KvEventPublisher:
                 When set, the publisher joins the events of these groups into one
                 tagged event per complete checkpoint. When None, events of recurrent
                 groups are filtered.
+            mm_request_cache_scope: Translate SGLang routing-label spans so
+                every block of the source gets a Dynamo canonical ID.
+                A ZMQ source rejects this option together with recurrent groups
+                because recurrent checkpoints require native block IDs.
+            hash_lookahead_tokens: Tokens after each block that the worker's
+                registered block hashes cover. KV events whose lookahead differs are
+                dropped with a warning, because the router cannot match them. When
+                None, nothing is checked.
         """
 
     def publish_stored(
@@ -1419,6 +1476,7 @@ class KvEventPublisher:
         lora_name: Optional[str] = None,
         is_eagle: Optional[bool] = None,
         cache_salt: Optional[str] = None,
+        lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Publish a KV stored event.
@@ -1436,6 +1494,10 @@ class KvEventPublisher:
             lora_name: Optional LoRA adapter name for adapter-aware block hashing.
             is_eagle: Optional Eagle mode flag. When true, stored blocks are
                 reconstructed using overlapping `kv_block_size + 1` token windows.
+            lookahead_tokens: Optional number of tokens after each block that its
+                hash also covers; stored blocks are reconstructed using overlapping
+                `kv_block_size + lookahead_tokens` token windows. Takes precedence
+                over `is_eagle`.
         """
         ...
 
@@ -2331,6 +2393,7 @@ async def register_model(
     max_gpu_lora_count: Optional[int] = None,
     model_aliases: Optional[List[str]] = None,
     skip_model_assets: bool = False,
+    indexer_identity: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> None:
     """
     Attach the model at path to the given endpoint, and advertise it as model_type.
@@ -2350,6 +2413,15 @@ async def register_model(
     or tokenizer files. Audio models retain their metadata by default; external
     audio adapters must explicitly opt in. Audio aliases are preserved in both paths,
     and so are the aliases of an Actions model.
+
+    `indexer_identity` optionally supplies `semantics` and/or `routing_scope`
+    dictionaries of non-empty strings. Each present dictionary replaces that
+    identity dimension's derived defaults; absent dimensions keep their defaults.
+    In particular, custom semantics must retain a model identity, and custom
+    routing scope must retain any required deployment isolation. KV block size
+    and query-hash format always remain part of cache semantics. Invalid maps
+    raise ValueError before registration. The default None preserves existing
+    cohort and indexer identities.
 
     Model serving readiness:
         `worker_type` and `needs` describe the worker's processing stage and
@@ -3316,9 +3388,11 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
-            direct_backend: Engine family the frontend dials directly ("sglang" or "policy-scheduler"); set
-                only in --direct mode, where the dynamic engine serves the external
-                engines listed in engine_urls instead of discovered workers
+            direct_backend: Engine type the frontend dials directly: a linked engine
+                plugin, such as "sglang" or "policy-scheduler"; set only in --direct
+                mode, where the dynamic engine serves the external engines listed in
+                engine_urls instead of discovered workers. An unknown type, or one
+                that does not support direct mode, raises ValueError
             engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
                 where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor

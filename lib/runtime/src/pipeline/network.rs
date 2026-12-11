@@ -17,7 +17,6 @@ pub mod tcp;
 mod tombstones;
 pub mod velo_response;
 
-use crate::SystemHealth;
 use crate::error::{DynamoError, ErrorType};
 use crate::traits::DistributedRuntimeProvider;
 use std::sync::{Arc, OnceLock};
@@ -29,19 +28,17 @@ use codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType};
 use derive_builder::Builder;
 use futures::StreamExt;
 // io::Cursor, TryStreamExt
-use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider, ResponseStream};
+use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    AsyncTransportEngine, Context, Data, Error, ManyIn, ManyOut, PipelineError, PipelineIO,
-    SegmentSource, ServiceBackend, ServiceEngine, SingleIn, Source, context,
+    AsyncTransportEngine, Context, Data, Error, ManyOut, PipelineError, PipelineIO, SegmentSource,
+    ServiceEngine, SingleIn, context,
 };
 use crate::metrics::MetricsHierarchy;
-use crate::metrics::prometheus_names::work_handler;
 use crate::protocols::maybe_error::MaybeError;
 use crate::telemetry::LifecycleOperationRole;
 use ingress::push_handler::WorkHandlerMetrics;
-use prometheus::{CounterVec, Histogram, IntCounter, IntCounterVec, IntGauge};
 
 /// Shared default maximum TCP message size across request-plane components.
 pub(crate) const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
@@ -663,14 +660,6 @@ mod registered_stream_tests {
             "closed provider must run cleanup"
         );
     }
-
-    /// `RegisteredStream` with no cleanup configured must drop cleanly.
-    #[test]
-    fn drop_without_cleanup_is_a_noop() {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream: RegisteredStream<()> = RegisteredStream::new(dummy_conn_info(), rx);
-        drop(stream); // must not panic; nothing observable to assert beyond that
-    }
 }
 
 // #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -862,14 +851,11 @@ pub struct Egress<Req: PipelineIO, Resp: PipelineIO> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SEND_BUFFER_COUNT, Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper,
-        RequestControlMessage, RequestPlanePayloadCodec, RequestType, ResponsePlaneMode,
-        ResponseStreamPrologue, ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamOptions,
-        StreamPrologueError,
+        Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper, RequestControlMessage,
+        RequestPlanePayloadCodec, RequestType, ResponsePlaneMode, ResponseStreamPrologue,
+        ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamPrologueError,
     };
-    use crate::engine::AsyncEngineContextProvider;
     use crate::error::{BackendError, DynamoError, ErrorType};
-    use crate::pipeline::Context;
     use crate::protocols::annotated::Annotated;
     use crate::telemetry::LifecycleOperationRole;
     use serde::{Deserialize, Serialize};
@@ -1054,34 +1040,6 @@ mod tests {
                 .expect("encode_into");
             assert_eq!(expected, actual, "codec={}", codec.name());
         }
-    }
-
-    #[test]
-    fn stream_options_send_buffer_count_defaults_to_64() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(DEFAULT_SEND_BUFFER_COUNT, 64);
-        assert_eq!(options.send_buffer_count, DEFAULT_SEND_BUFFER_COUNT);
-    }
-
-    #[test]
-    fn stream_options_send_buffer_count_overrides_default() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .send_buffer_count(128)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(options.send_buffer_count, 128);
     }
 
     #[test]
@@ -1547,6 +1505,7 @@ where
             .map_err(|_| anyhow::anyhow!("Ingress engine already set"))
     }
 
+    #[cfg(all(test, feature = "integration"))]
     pub(crate) fn set_quic_response_client_pool(
         &self,
         pool: Arc<quic_response::QuicResponseClientPool>,
