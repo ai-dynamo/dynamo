@@ -752,6 +752,31 @@ fn omitted_max_tokens_default_is_floored_at_one() {
 }
 
 #[test]
+fn output_token_limit_caps_the_decode_budget() {
+    let ceiling = NonZeroU32::new(32);
+    let build = |max_tokens, min_tokens, limit| {
+        let mut req = request();
+        req.stop_conditions.max_tokens = max_tokens;
+        req.stop_conditions.min_tokens = min_tokens;
+        // A 100-token window derives 97 for an omitted budget.
+        build_generate_request_with_routing(req, "req", "model", limits(100), AGG, false, limit)
+            .map(|proto| proto.stopping.unwrap().max_tokens)
+    };
+    assert_eq!(build(Some(8), None, ceiling).unwrap(), Some(8));
+    assert_eq!(build(Some(64), None, ceiling).unwrap(), Some(32));
+    assert_eq!(build(None, None, ceiling).unwrap(), Some(32));
+    assert_eq!(build(Some(64), None, None).unwrap(), Some(64));
+    assert_eq!(build(None, Some(32), ceiling).unwrap(), Some(32));
+    let error = build(None, Some(33), ceiling).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("effective maximum output tokens"),
+        "{error}"
+    );
+}
+
+#[test]
 fn top_k_all_tokens_is_left_unset() {
     let mut req = request();
     req.sampling_options.top_k = Some(-1);
@@ -950,9 +975,16 @@ fn conversation_identity_follows_session_or_transmitted_rank_hint() {
             req.agent_context = session_id.map(|session_id| {
                 serde_json::from_value(json!({"session_id": session_id})).unwrap()
             });
-            let proto =
-                build_generate_request_with_routing(req, "req", "model", None, mode, allow_dp_rank)
-                    .expect("build request");
+            let proto = build_generate_request_with_routing(
+                req,
+                "req",
+                "model",
+                None,
+                mode,
+                allow_dp_rank,
+                None,
+            )
+            .expect("build request");
             let expected = if session_id == Some(" session ") {
                 Some("session")
             } else {
@@ -993,6 +1025,7 @@ fn image_requests_preserve_rank_hint_conversation_identity() {
             image_limits(4096),
             mode,
             true,
+            None,
         )
         .expect("image request with rank targeting");
         assert_eq!(proto.media.len(), 1);

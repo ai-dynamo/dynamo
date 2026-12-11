@@ -3,9 +3,10 @@
 
 //! Opaque transport for SGLang's native streaming `/generate` API.
 
-use std::{io, time::Duration};
+use std::{io, num::NonZeroU32, time::Duration};
 
 use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
+use dynamo_backend_common::output_token_limit::cap_output_tokens;
 use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
@@ -39,6 +40,48 @@ pub(crate) struct NativeRequest {
     keep_prefill_output: bool,
 }
 
+/// Clamp an explicit `sampling_params.max_new_tokens` to `limit`, as the
+/// Python worker's `cap_sglang_output_tokens` does. An omitted budget is left
+/// to SGLang: filling in the ceiling would raise SGLang's own default when the
+/// ceiling is larger. A floor above the effective maximum is rejected either way.
+fn cap_native_output_tokens(
+    body: &mut Map<String, Value>,
+    limit: NonZeroU32,
+    min_tokens: Option<u32>,
+) -> Result<(), DynamoError> {
+    let mut empty = Map::new();
+    let sampling = match body.get_mut("sampling_params") {
+        None | Some(Value::Null) => &mut empty,
+        Some(Value::Object(sampling)) => sampling,
+        Some(_) => {
+            return Err(client::invalid_argument(
+                "sampling_params must be an object",
+            ));
+        }
+    };
+    let tokens = |key: &str| match sampling.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(|tokens| Some(u32::try_from(tokens).unwrap_or(u32::MAX)))
+            .ok_or_else(|| {
+                client::invalid_argument(format!(
+                    "sampling_params.{key} must be a non-negative integer"
+                ))
+            }),
+    };
+    let floor = match min_tokens {
+        Some(min_tokens) => Some(min_tokens),
+        None => tokens("min_new_tokens")?,
+    };
+    let requested = tokens("max_new_tokens")?;
+    let capped = cap_output_tokens(requested, Some(limit), floor)?;
+    if requested.is_some() {
+        sampling.insert("max_new_tokens".into(), Value::from(capped));
+    }
+    Ok(())
+}
+
 /// Rebuild the installed SGLang version's request from the opaque frontend
 /// envelope, replacing only fields owned by Dynamo routing.
 pub(crate) fn request(
@@ -46,6 +89,7 @@ pub(crate) fn request(
     rid: &str,
     mode: DisaggregationMode,
     target: Target<'_>,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<Option<NativeRequest>, DynamoError> {
     let Some(payload) = request
         .extra_args
@@ -90,6 +134,8 @@ pub(crate) fn request(
         sampling.insert("n".into(), Value::from(1));
         sampling.insert("max_new_tokens".into(), Value::from(1));
         sampling.remove("min_new_tokens");
+    } else if let Some(limit) = max_output_tokens {
+        cap_native_output_tokens(&mut body, limit, request.stop_conditions.min_tokens)?;
     }
 
     let disaggregated = protocol::resolve_disaggregated_params(request, mode, target)?;
@@ -629,6 +675,7 @@ fn status_error(status: StatusCode, detail: String) -> DynamoError {
 mod tests {
     use tonic_v14 as tonic;
 
+    use std::num::NonZeroU32;
     use std::time::Duration;
 
     use dynamo_backend_common::engine::RoutingHints;
@@ -756,6 +803,7 @@ mod tests {
             "request-id",
             DisaggregationMode::Prefill,
             target(Some("prefill"), Some(5000)),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -766,6 +814,54 @@ mod tests {
                 .get("min_new_tokens")
                 .is_none()
         );
+    }
+
+    /// Explicit native budgets are capped; an omitted one is left to SGLang.
+    #[test]
+    fn output_token_limit_caps_explicit_native_budgets() {
+        let ceiling = NonZeroU32::new(32);
+        let build = |sampling_params: serde_json::Value, min_tokens, limit| {
+            let mut canonical = canonical_request();
+            canonical.stop_conditions.min_tokens = min_tokens;
+            canonical.extra_args = Some(json!({
+                "sglang_tito": {"sampling_params": sampling_params}
+            }));
+            request(
+                &canonical,
+                "rid",
+                DisaggregationMode::Aggregated,
+                target(None, None),
+                limit,
+            )
+            .map(|native| native.unwrap().body["sampling_params"].clone())
+        };
+        let max_new_tokens =
+            |sampling_params: serde_json::Value| sampling_params.get("max_new_tokens").cloned();
+        for (requested, expected) in [(8, 8), (64, 32)] {
+            let sampling = build(json!({"max_new_tokens": requested}), None, ceiling).unwrap();
+            assert_eq!(max_new_tokens(sampling), Some(json!(expected)));
+        }
+        let unset = build(json!({"max_new_tokens": 64}), None, None).unwrap();
+        assert_eq!(max_new_tokens(unset), Some(json!(64)));
+        let omitted = build(json!({"temperature": 0.5}), None, ceiling).unwrap();
+        assert_eq!(max_new_tokens(omitted), None);
+        for (sampling_params, min_tokens) in [
+            (json!({"min_new_tokens": 33}), None),
+            (json!({"max_new_tokens": 64, "min_new_tokens": 33}), None),
+            (json!(null), Some(33)),
+        ] {
+            let error = build(sampling_params, min_tokens, ceiling).unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("effective maximum output tokens"),
+                "{error}"
+            );
+        }
     }
 
     /// The native body carries the rendezvous exactly as the gRPC path does:
@@ -785,7 +881,7 @@ mod tests {
             prefill_rank: Some(3),
             global_dp_size: 4,
         };
-        let native = request(&canonical, "rid", DisaggregationMode::Prefill, ranked)
+        let native = request(&canonical, "rid", DisaggregationMode::Prefill, ranked, None)
             .unwrap()
             .unwrap();
         assert_eq!(native.body["disagg_prefill_dp_rank"], 3);
@@ -794,7 +890,7 @@ mod tests {
         assert_eq!(native.prefill_handoff.unwrap()["disagg_prefill_dp_rank"], 3);
 
         canonical.routing = None;
-        let native = request(&canonical, "rid", DisaggregationMode::Prefill, ranked)
+        let native = request(&canonical, "rid", DisaggregationMode::Prefill, ranked, None)
             .unwrap()
             .unwrap();
         assert!(native.body.get("disagg_prefill_dp_rank").is_none());
@@ -808,9 +904,15 @@ mod tests {
                 .is_none()
         );
 
-        let native = request(&canonical, "rid", DisaggregationMode::Aggregated, ranked)
-            .unwrap()
-            .unwrap();
+        let native = request(
+            &canonical,
+            "rid",
+            DisaggregationMode::Aggregated,
+            ranked,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert!(native.body.get("disagg_prefill_dp_rank").is_none());
     }
 
@@ -837,6 +939,7 @@ mod tests {
             "actual-rid",
             DisaggregationMode::Aggregated,
             target(None, None),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -864,6 +967,7 @@ mod tests {
             "rid",
             DisaggregationMode::Aggregated,
             target(None, None),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -881,6 +985,7 @@ mod tests {
                 "rid",
                 DisaggregationMode::Aggregated,
                 target(None, None),
+                None,
             )
             .unwrap()
             .is_none()
@@ -892,6 +997,7 @@ mod tests {
                 "rid",
                 DisaggregationMode::Aggregated,
                 target(None, None),
+                None,
             )
             .err()
             .unwrap();
@@ -907,6 +1013,7 @@ mod tests {
             "rid",
             DisaggregationMode::Aggregated,
             target(None, None),
+            None,
         )
         .err()
         .unwrap();
@@ -926,6 +1033,7 @@ mod tests {
                 "rid",
                 DisaggregationMode::Prefill,
                 target(Some("prefill"), Some(5000)),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -948,6 +1056,7 @@ mod tests {
             "rid",
             DisaggregationMode::Prefill,
             target(Some("prefill"), Some(5000)),
+            None,
         )
         .err()
         .unwrap();
@@ -1349,7 +1458,13 @@ mod tests {
         canonical.extra_args = Some(json!({"sglang_tito": {}}));
         canonical.annotations = vec![super::PREFILL_OUTPUT_ANNOTATION.to_string()];
         let mode = DisaggregationMode::Prefill;
-        let native = request(&canonical, "rid", mode, target(Some("prefill"), Some(5000)));
+        let native = request(
+            &canonical,
+            "rid",
+            mode,
+            target(Some("prefill"), Some(5000)),
+            None,
+        );
         let native = native.unwrap().unwrap();
         let response =
             json!({"output_ids": [101], "meta_info": {"finish_reason": {"type": "length"}}});

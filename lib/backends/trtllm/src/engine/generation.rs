@@ -239,6 +239,7 @@ impl TrtllmEngine {
                     Some(info.limits),
                     self.mode,
                     use_dp_targeting,
+                    self.max_output_tokens,
                 )?;
                 client.generate(
                     proto_request,

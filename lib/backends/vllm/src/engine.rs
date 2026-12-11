@@ -50,6 +50,7 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    max_output_tokens: Option<NonZeroU32>,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -72,6 +73,9 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// The worker output-token ceiling. A request's `max_tokens` is capped to
+    /// it, and an omitted one is set to it. Unset means no ceiling.
+    pub max_output_tokens: Option<NonZeroU32>,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
@@ -92,6 +96,7 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            max_output_tokens: None,
             worker: WorkerConfig::default(),
         }
     }
@@ -142,6 +147,7 @@ impl VllmEngine {
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
             engine_gates_reasoning: false,
+            max_output_tokens: None,
         }
     }
 
@@ -170,6 +176,7 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            max_output_tokens,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -225,6 +232,7 @@ impl VllmEngine {
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.max_output_tokens = max_output_tokens;
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
@@ -855,7 +863,8 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        let mut proto_request = build_generate_request(request, request_id, self.mode)?;
+        let mut proto_request =
+            build_generate_request(request, request_id, self.mode, self.max_output_tokens)?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }

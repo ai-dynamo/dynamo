@@ -14,8 +14,10 @@
 //! See [`crate::disagg`] for the codec.
 
 use std::collections::{BTreeSet, HashSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use dynamo_backend_common::output_token_limit::cap_output_tokens;
 use dynamo_backend_common::{
     CompletionUsage, DisaggregationMode, DynamoError, FinishReason, LLMEngineOutput,
     MultimodalData, PreprocessedRequest, PromptTokensDetails, StopReason, TopLogprob, usage,
@@ -42,7 +44,7 @@ pub(crate) fn build_generate_request(
     limits: Option<ModelLimits>,
     mode: DisaggregationMode,
 ) -> Result<pb::GenerateRequest, DynamoError> {
-    build_generate_request_with_routing(request, request_id, model, limits, mode, false)
+    build_generate_request_with_routing(request, request_id, model, limits, mode, false, None)
 }
 
 pub(crate) fn build_generate_request_with_routing(
@@ -52,6 +54,7 @@ pub(crate) fn build_generate_request_with_routing(
     limits: Option<ModelLimits>,
     mode: DisaggregationMode,
     allow_dp_rank: bool,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     if mode.is_encode() {
         return Err(client::invalid_argument("encode workers must use Encode"));
@@ -71,7 +74,11 @@ pub(crate) fn build_generate_request_with_routing(
     // when decode does reject is the sound fix and belongs on that side.
     let max_tokens = match mode {
         DisaggregationMode::Prefill => Some(1),
-        _ => max_tokens(&request, limits, request_has_media)?,
+        _ => cap_output_tokens(
+            max_tokens(&request, limits, request_has_media)?,
+            max_output_tokens,
+            request.stop_conditions.min_tokens,
+        )?,
     };
     // The decode worker replays the prefill worker's session; the prefill worker
     // marks its request `context_only` through `extra`.

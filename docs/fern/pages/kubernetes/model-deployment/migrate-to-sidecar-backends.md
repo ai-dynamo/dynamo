@@ -60,6 +60,7 @@ In-process workers take engine and Dynamo flags on one command line. With a side
 | Engine endpoint and gRPC transport | Sidecar (`runtime`) | `--grpc-endpoint`, `--grpc-connections` |
 | Disaggregation role | Sidecar, for vLLM and TensorRT-LLM; SGLang reads it from the engine | `--disaggregation-mode prefill` or `decode` |
 | Tool-call and reasoning parsers, namespace, endpoint types | Sidecar, as flags or `DYN_*` variables | `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--endpoint-types` |
+| Worker output-token ceiling | Sidecar, for vLLM, SGLang and TensorRT-LLM | `--max-output-tokens` or `DYN_OUTPUT_TOKEN_LIMIT` |
 | Routing and request migration | Frontend | `DYN_ROUTER_MODE=kv`, `--migration-limit` |
 
 Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the engine's parser off (`--reasoning-parser none`) and set the Dynamo parser on the sidecar.

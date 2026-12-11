@@ -413,8 +413,14 @@ For image edits, these limits apply alongside the
   Environment variable: `DYN_OUTPUT_TOKEN_LIMIT`. Disabled when unset. Frontend-only
   `DYN_MAX_OUTPUT_TOKENS` model metadata does not enforce this worker limit. For
   vLLM, an explicit generation-config ceiling also applies; the smaller ceiling wins.
-  SGLang workers also export the ceiling as `SGLANG_MAX_NEW_TOKENS_LIMIT`, so SGLang's
-  scheduler bounds omitted budgets after tokenization; an existing smaller value wins.
+  In-process SGLang workers also export the ceiling as `SGLANG_MAX_NEW_TOKENS_LIMIT`, so
+  SGLang's scheduler bounds omitted budgets after tokenization; an existing smaller value wins.
+
+  The vLLM, SGLang, and TensorRT-LLM sidecars take the same flag and variable and apply
+  the ceiling before they send a request to the engine. A sidecar cannot export
+  `SGLANG_MAX_NEW_TOKENS_LIMIT`, so an SGLang native Generate request that omits
+  `max_new_tokens` keeps SGLang's default. To bound those requests too, set
+  `SGLANG_MAX_NEW_TOKENS_LIMIT` on the SGLang server.
 </ParamField>
 
 <ParamField path="DYN_SYSTEM_HOST" type="string" default="0.0.0.0">

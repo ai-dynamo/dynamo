@@ -5,7 +5,7 @@
 //! by name and dials SGLang directly; the SGLang sidecar calls [`engine_factory`] itself with its
 //! command line as [`SglangParameters`], so both build the engine the same way.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use dynamo_backend_common::plugins::*;
@@ -31,6 +31,7 @@ pub struct SglangParameters {
     pub bootstrap_host: Option<String>,
     pub native_http_max_event_bytes: Option<NonZeroUsize>,
     pub structural_tag: Option<StructuralTagFlag>,
+    pub max_output_tokens: Option<NonZeroU32>,
 }
 
 impl SglangParameters {
@@ -46,6 +47,7 @@ impl SglangParameters {
             bootstrap_host_fallback: _,
             native_http_max_event_bytes,
             structural_tag,
+            max_output_tokens,
             worker: _,
         } = options;
         Self {
@@ -53,6 +55,7 @@ impl SglangParameters {
             bootstrap_host: bootstrap_host.clone(),
             native_http_max_event_bytes: Some(*native_http_max_event_bytes),
             structural_tag: structural_tag.clone(),
+            max_output_tokens: *max_output_tokens,
         }
     }
 
@@ -63,6 +66,7 @@ impl SglangParameters {
             bootstrap_host,
             native_http_max_event_bytes,
             structural_tag,
+            max_output_tokens,
         } = self;
         options.transport = transport;
         options.bootstrap_host = bootstrap_host;
@@ -70,6 +74,7 @@ impl SglangParameters {
             options.native_http_max_event_bytes = bytes;
         }
         options.structural_tag = structural_tag;
+        options.max_output_tokens = max_output_tokens;
     }
 
     /// What [`SglangEngineOptions::validate`] refuses, checked when the registry resolves the
@@ -146,6 +151,7 @@ mod tests {
         options.bootstrap_host = Some("prefill.example".to_string());
         options.native_http_max_event_bytes = NonZeroUsize::new(4096).unwrap();
         options.structural_tag = Some(StructuralTagFlag(None));
+        options.max_output_tokens = NonZeroU32::new(32);
         options
     }
 
@@ -161,6 +167,7 @@ mod tests {
             expected.native_http_max_event_bytes
         );
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert_eq!(rebuilt.max_output_tokens, expected.max_output_tokens);
     }
 
     #[test]
@@ -178,6 +185,7 @@ mod tests {
         );
         assert_eq!(rebuilt.bootstrap_host, None);
         assert_eq!(rebuilt.structural_tag, None);
+        assert_eq!(rebuilt.max_output_tokens, None);
     }
 
     #[test]

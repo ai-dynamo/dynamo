@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use dynamo_backend_common::output_token_limit::cap_output_tokens;
 use dynamo_backend_common::{
     CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, KvHint, KvHintAction,
     LLMEngineOutput, MultimodalData, PrefillResult, PreprocessedRequest, PromptTokensDetails,
@@ -79,6 +80,7 @@ pub(crate) fn build_generate_request(
     mut request: PreprocessedRequest,
     request_id: String,
     mode: DisaggregationMode,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     validate_request(&request, mode)?;
     validate_multimodal_cache_uuids(&request)?;
@@ -172,7 +174,13 @@ pub(crate) fn build_generate_request(
     let max_new_tokens = if mode.is_prefill() || mode.is_encode() {
         1
     } else {
-        request.stop_conditions.max_tokens.unwrap_or(0)
+        // 0 asks vLLM for its default budget.
+        cap_output_tokens(
+            request.stop_conditions.max_tokens,
+            max_output_tokens,
+            request.stop_conditions.min_tokens,
+        )?
+        .unwrap_or(0)
     };
     let min_new_tokens = if mode.is_prefill() || mode.is_encode() {
         1

@@ -4,6 +4,9 @@
 //! Pure request lowering and response conversion for SGLang's native
 //! `sglang.api.v1` gRPC contract.
 
+use std::num::NonZeroU32;
+
+use dynamo_backend_common::output_token_limit::cap_output_tokens;
 use dynamo_backend_common::{
     BackendError, CompletionUsage, DisaggregationMode, DynamoError, ErrorType,
     GuidedDecodingOptions, KvHint, LLMEngineOutput, LLMEngineOutputExt, MultimodalData,
@@ -53,6 +56,7 @@ pub(crate) fn build_generate_request(
     rid: &str,
     mode: DisaggregationMode,
     target: Target<'_>,
+    max_output_tokens: Option<NonZeroU32>,
 ) -> Result<(pb::GenerateRequest, Option<Value>), DynamoError> {
     validate_request(request)?;
     let input_ids = request
@@ -63,9 +67,10 @@ pub(crate) fn build_generate_request(
     let (max_new_tokens, min_new_tokens) = if mode.is_prefill() {
         (Some(1), None)
     } else {
+        let stop = &request.stop_conditions;
         (
-            request.stop_conditions.max_tokens.map(i64::from),
-            request.stop_conditions.min_tokens.map(i64::from),
+            cap_output_tokens(stop.max_tokens, max_output_tokens, stop.min_tokens)?.map(i64::from),
+            stop.min_tokens.map(i64::from),
         )
     };
 
