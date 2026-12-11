@@ -5,11 +5,9 @@
 
 import logging
 import re
-from pathlib import Path
 
 import pandas as pd
 import pytest
-import yaml
 
 from dynamo.common.ais_perf_model import AIS_PERF_MODEL_ENV
 from dynamo.mocker.args import parse_args
@@ -25,10 +23,8 @@ from dynamo.profiler.utils.dgd_generation import (
     _inject_mocker_ais_args,
     build_aic_interpolation_spec,
     build_ais_perf_model_spec,
-    enable_vllm_benchmark_mode,
     generate_mocker_config,
 )
-from dynamo.profiler.utils.dgd_template import load_dgd_template
 from dynamo.profiler.utils.dgdr_v1beta1_types import (
     DynamoGraphDeploymentRequestSpec,
     FeaturesSpec,
@@ -607,132 +603,6 @@ def _component_map(config: dict) -> dict[str, dict]:
 
 def _main_container(component: dict) -> dict:
     return component["podTemplate"]["spec"]["containers"][0]
-
-
-def _benchmark_mode(component: dict) -> str | None:
-    env = _main_container(component).get("env", [])
-    for e in env:
-        if isinstance(e, dict) and e.get("name") == "DYN_BENCHMARK_MODE":
-            return e.get("value")
-    return None
-
-
-class TestEnableVllmBenchmarkMode:
-    def test_disagg_sets_prefill_and_decode(self):
-        cfg = {
-            "spec": {
-                "components": [
-                    _component("Frontend", "frontend"),
-                    _component("custom-prefill", "prefill"),
-                    _component("custom-decode", "decode"),
-                ]
-            }
-        }
-        enable_vllm_benchmark_mode(cfg)
-        components = _component_map(cfg)
-        assert _benchmark_mode(components["custom-prefill"]) == "prefill"
-        assert _benchmark_mode(components["custom-decode"]) == "decode"
-        assert "env" not in _main_container(components["Frontend"])
-
-    @pytest.mark.parametrize(
-        "worker_name", ["worker", "VllmDecodeWorker", "VllmWorker", "custom-worker"]
-    )
-    def test_agg_resolves_worker_by_type(self, worker_name: str):
-        cfg = {
-            "spec": {
-                "components": [
-                    _component("Frontend", "frontend"),
-                    _component(worker_name, "worker"),
-                ]
-            }
-        }
-        enable_vllm_benchmark_mode(cfg)
-        assert _benchmark_mode(_component_map(cfg)[worker_name]) == "agg"
-
-    def test_agg_template_sets_single_generic_worker(self):
-        cfg = load_dgd_template("vllm", "agg")
-
-        enable_vllm_benchmark_mode(cfg)
-
-        worker = next(
-            component
-            for component in cfg["spec"]["components"]
-            if component["type"] == "worker"
-        )
-        assert worker["name"] == "worker"
-        assert _benchmark_mode(worker) == "agg"
-
-    def test_real_agg_template_sets_single_worker(self):
-        repository_root = Path(__file__).resolve().parents[6]
-        template_path = repository_root / "examples/backends/vllm/deploy/agg.yaml"
-        cfg = yaml.safe_load(template_path.read_text(encoding="utf-8"))
-
-        components = _component_map(cfg)
-        assert "worker" in components
-        assert "decode" not in components
-
-        enable_vllm_benchmark_mode(cfg)
-        assert _benchmark_mode(components["worker"]) == "agg"
-
-    def test_idempotent_replaces_existing_value(self):
-        # Simulates a user override that sets DYN_BENCHMARK_MODE to an
-        # incorrect role; the helper must overwrite with the canonical value.
-        cfg = {
-            "spec": {
-                "components": [
-                    _component(
-                        "decode",
-                        "decode",
-                        env=[
-                            {"name": "SOMETHING_ELSE", "value": "keep"},
-                            {"name": "DYN_BENCHMARK_MODE", "value": "wrong"},
-                        ],
-                    )
-                ]
-            }
-        }
-        enable_vllm_benchmark_mode(cfg)
-        component = _component_map(cfg)["decode"]
-        env = _main_container(component)["env"]
-        names = [e["name"] for e in env]
-        assert names.count("DYN_BENCHMARK_MODE") == 1
-        assert _benchmark_mode(component) == "decode"
-        # Unrelated env vars are preserved.
-        assert {"name": "SOMETHING_ELSE", "value": "keep"} in env
-
-    def test_non_worker_components_unchanged(self):
-        cfg = {
-            "spec": {
-                "components": [
-                    _component("Frontend", "frontend"),
-                    _component("Planner", "planner"),
-                    _component("Gateway", "epp"),
-                ]
-            }
-        }
-        enable_vllm_benchmark_mode(cfg)
-        for component in cfg["spec"]["components"]:
-            assert _benchmark_mode(component) is None
-
-    def test_preserves_unrelated_component_keys(self):
-        cfg = {
-            "spec": {
-                "components": [
-                    _component(
-                        "prefill",
-                        "prefill",
-                        image="nvcr.io/foo:1.0",
-                        args=["--model-path", "x"],
-                    )
-                ]
-            }
-        }
-        enable_vllm_benchmark_mode(cfg)
-        component = _component_map(cfg)["prefill"]
-        mc = _main_container(component)
-        assert mc["image"] == "nvcr.io/foo:1.0"
-        assert mc["args"] == ["--model-path", "x"]
-        assert _benchmark_mode(component) == "prefill"
 
 
 def test_profiler_preserves_explicit_estimator_config(tmp_path):

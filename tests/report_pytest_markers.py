@@ -74,8 +74,8 @@ STUB_MODULES = [
     "google",
     "google.protobuf",
     "google.protobuf.message",
-    # msgspec — used by FPM encoding in engine_adapter and by perf metric
-    # ingestion in monitoring/perf_metrics; not in the pre-commit env.
+    # msgspec — used by FPM encoding in engine_adapter; not in the
+    # pre-commit env.
     "msgspec",
     "msgspec.msgpack",
     "msgspec.json",

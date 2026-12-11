@@ -1141,24 +1141,17 @@ def test_should_register_model_fetch_weights_for_default_load_format():
 
 
 @pytest.mark.parametrize(
-    "shared_embedding, qualification, benchmark_enabled, dp_size, is_moe, rejects_benchmark",
+    "shared_embedding, qualification, dp_size",
     [
-        (False, "disabled", False, 1, False, False),
-        (True, "disabled", False, 1, False, False),
-        (False, "qualified", False, 1, False, False),
-        (True, "qualified", False, 1, False, False),
-        (False, "architecture", False, 1, False, False),
-        (True, "architecture", False, 1, False, False),
-        (False, "scheduler", False, 1, False, False),
-        (True, "scheduler", False, 1, False, False),
-        pytest.param(
-            False, "disabled", True, 2, False, True, id="dense-dp-benchmark-rejected"
-        ),
-        pytest.param(False, "disabled", True, 2, True, False, id="moe-dp-benchmark"),
-        pytest.param(
-            False, "disabled", True, 1, False, False, id="dense-single-rank-benchmark"
-        ),
-        pytest.param(False, "disabled", False, 2, False, False, id="dense-dp-serving"),
+        (False, "disabled", 1),
+        (True, "disabled", 1),
+        (False, "qualified", 1),
+        (True, "qualified", 1),
+        (False, "architecture", 1),
+        (True, "architecture", 1),
+        (False, "scheduler", 1),
+        (True, "scheduler", 1),
+        pytest.param(False, "disabled", 2, id="dense-dp-serving"),
     ],
 )
 def test_setup_vllm_engine_validates_resolved_config_before_factory(
@@ -1166,10 +1159,7 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     tmp_path,
     shared_embedding,
     qualification,
-    benchmark_enabled,
     dp_size,
-    is_moe,
-    rejects_benchmark,
 ):
     from dynamo.vllm import main as vllm_main
 
@@ -1215,7 +1205,6 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
         kv_transfer_config=None,
         ec_transfer_config=None,
     )
-    vllm_config.model_config.is_moe = is_moe
 
     class FakeEngineArgs:
         enable_log_requests = False
@@ -1289,16 +1278,6 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
         route_to_encoder=False,
         served_model_name="Qwen/Qwen3-0.6B",
     )
-    if benchmark_enabled:
-        config._benchmark_additional_config = {"mode": "agg"}
-
-    if rejects_benchmark:
-        with pytest.raises(ValueError) as exc_info:
-            vllm_main.setup_vllm_engine(config)
-        assert "--benchmark-mode" in str(exc_info.value)
-        assert "--data-parallel-size" in str(exc_info.value)
-        assert order == ["create_engine_config"]
-        return
 
     errors = {
         "architecture": "unsupported model architecture",
@@ -1313,7 +1292,7 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     else:
         _, _, default_sampling_params, _, _ = vllm_main.setup_vllm_engine(config)
 
-        assert ("benchmark" in vllm_config.additional_config) is benchmark_enabled
+        assert vllm_config.additional_config == {}
         assert default_sampling_params == {"temperature": 0.7}
         factory_name = "shared_engine_factory" if shared_embedding else "engine_factory"
         assert order == (
@@ -1521,473 +1500,60 @@ class TestVllmOmniOptionalDependency:
             sys.modules.update(saved)
 
 
-# ---------------------------------------------------------------------------
-# Benchmark mode unit tests
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("trace", "worker_cls"),
+    [(False, "auto"), (True, "auto"), (False, "example.ServingWorker")],
+)
+def test_parse_args_preserves_worker_settings(
+    monkeypatch, mock_vllm_cli, trace, worker_cls
+):
+    """The worker class, worker extension and additional config pass through."""
+    for name in (
+        "DYN_FORWARDPASS_METRIC_PORT",
+        "DYN_FPM_TRACE",
+        "DYN_GMS_USE_V1",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    flags = [
+        "--model",
+        "Qwen/Qwen3-0.6B",
+        "--worker-cls",
+        worker_cls,
+        "--worker-extension-cls",
+        "example.ServingExtension",
+        "--additional-config",
+        '{"application_setting": "preserved"}',
+    ]
+    if trace:
+        flags.append("--fpm-trace")
+    mock_vllm_cli(*flags)
 
+    config = parse_args()
 
-class TestBenchmarkConfig:
-    """Tests for BenchmarkConfig dataclass and grid generation."""
-
-    @pytest.mark.parametrize(
-        ("trace", "worker_cls"),
-        [(False, "auto"), (True, "auto"), (False, "example.ServingWorker")],
+    assert config.engine_args.additional_config == {"application_setting": "preserved"}
+    assert config.engine_args.worker_cls == worker_cls
+    assert config.engine_args.worker_extension_cls == "example.ServingExtension"
+    expected_scheduler = (
+        "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler" if trace else None
     )
-    def test_disabled_benchmark_preserves_serving_worker(
-        self, monkeypatch, mock_vllm_cli, trace, worker_cls
-    ):
-        for name in (
-            "DYN_BENCHMARK_MODE",
-            "DYN_BENCHMARK_RANDOMIZE_KDA_STATE",
-            "DYN_FORWARDPASS_METRIC_PORT",
-            "DYN_FPM_TRACE",
-            "DYN_GMS_USE_V1",
-        ):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv("DYN_FPM_GC_POLICY", "freeze")
-        flags = [
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--worker-cls",
-            worker_cls,
-            "--worker-extension-cls",
-            "example.ServingExtension",
-            "--additional-config",
-            '{"application_setting": "preserved"}',
-        ]
-        if trace:
-            flags.append("--fpm-trace")
-        mock_vllm_cli(*flags)
-
-        config = parse_args()
-
-        assert config.benchmark_mode is None
-        assert config.benchmark_randomize_kda_state is False
-        assert getattr(config, "_benchmark_additional_config", None) is None
-        assert config.engine_args.additional_config == {
-            "application_setting": "preserved"
-        }
-        assert config.engine_args.worker_cls == worker_cls
-        assert config.engine_args.worker_extension_cls == "example.ServingExtension"
-        expected_scheduler = (
-            "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
-            if trace
-            else None
-        )
-        assert config.engine_args.scheduler_cls == expected_scheduler
-
-    def test_benchmark_operational_controls_reach_scheduler_config(
-        self, mock_vllm_cli, tmp_path
-    ):
-        output = tmp_path / "benchmark.json"
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "prefill",
-            "--benchmark-warmup-iterations",
-            "2",
-            "--benchmark-output-path",
-            str(output),
-        )
-
-        config = parse_args()
-
-        assert config._benchmark_additional_config == {
-            "mode": "prefill",
-            "randomize_kda_state": False,
-            "hybrid_live_state": False,
-            "warmup_iterations": 2,
-            "output_path": str(output),
-            "timeout": 900,
-            "max_batch_size": None,
-            "prefill_max_new_token_samples": 64,
-            "prefill_max_kv_read_token_samples": 16,
-            "decode_max_kv_read_token_samples": 128,
-            "decode_max_batch_size_samples": 128,
-            "prefix_max_batch_size_samples": 3,
-            "collect_imbalanced": False,
-            "power_window_s": 0.0,
-            "worker_extension_installed": True,
-            "cudagraph_metrics_auto_enabled": True,
-        }
-
-    def test_benchmark_power_window_reaches_scheduler_config(self, mock_vllm_cli):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "agg",
-            "--benchmark-power-window-s",
-            "2.5",
-        )
-        config = parse_args()
-        assert config._benchmark_additional_config["power_window_s"] == 2.5
-
-    @pytest.mark.parametrize("value", ["0.5", "1.5", "-1", "inf"])
-    def test_benchmark_power_window_rejects_a_window_below_the_minimum(
-        self, mock_vllm_cli, value
-    ):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "agg",
-            "--benchmark-power-window-s",
-            value,
-        )
-        with pytest.raises(ValueError, match="--benchmark-power-window-s"):
-            parse_args()
-
-    def test_random_kda_config_selects_worker_and_reaches_scheduler(
-        self, mock_vllm_cli
-    ):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "decode",
-            "--benchmark-randomize-kda-state",
-        )
-        config = parse_args()
-        assert (
-            config.engine_args.worker_cls
-            == "dynamo.vllm.benchmark_worker.BenchmarkWorker"
-        )
-        assert config._benchmark_additional_config["randomize_kda_state"] is True
-
-    @pytest.mark.parametrize("mode", [None, "prefill"])
-    def test_random_kda_requires_decode_benchmark(self, mock_vllm_cli, mode):
-        flags = ["--model", "Qwen/Qwen3-0.6B", "--benchmark-randomize-kda-state"]
-        if mode:
-            flags.extend(["--benchmark-mode", mode])
-        mock_vllm_cli(*flags)
-        with pytest.raises(ValueError, match="requires --benchmark-mode"):
-            parse_args()
-
-    def test_random_kda_rejects_custom_worker(self, mock_vllm_cli):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "decode",
-            "--benchmark-randomize-kda-state",
-            "--worker-cls",
-            "custom.Worker",
-        )
-        with pytest.raises(ValueError, match="standard --worker-cls"):
-            parse_args()
-
-    def test_benchmark_points_file_is_embedded_in_benchmark_config(
-        self, mock_vllm_cli, tmp_path
-    ):
-        points_path = tmp_path / "points.json"
-        points = {
-            "schema_version": 1,
-            "prefill": [
-                {
-                    "total_prefill_tokens": 8,
-                    "total_kv_read_tokens": 0,
-                    "batch_size": 1,
-                }
-            ],
-            "decode": [{"total_kv_read_tokens": 32, "batch_size": 2}],
-        }
-        points_path.write_text(json.dumps(points))
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "agg",
-            "--benchmark-points-file",
-            str(points_path),
-        )
-
-        config = parse_args()
-
-        bench = config._benchmark_additional_config
-        assert bench["points"] == points
-        assert "benchmark_points_file" not in bench
-        assert not any(key.endswith("_samples") for key in bench)
-
-    def test_benchmark_sampling_controls_reach_scheduler_config(self, mock_vllm_cli):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "agg",
-            "--prefill-max-new-token-samples",
-            "12",
-            "--prefill-max-kv-read-token-samples",
-            "6",
-            "--decode-max-kv-read-token-samples",
-            "24",
-            "--decode-max-batch-size-samples",
-            "20",
-            "--prefix-max-batch-size-samples",
-            "2",
-        )
-
-        config = parse_args()
-
-        assert (
-            config._benchmark_additional_config["prefill_max_new_token_samples"] == 12
-        )
-        assert (
-            config._benchmark_additional_config["prefill_max_kv_read_token_samples"]
-            == 6
-        )
-        assert (
-            config._benchmark_additional_config["decode_max_kv_read_token_samples"]
-            == 24
-        )
-        assert (
-            config._benchmark_additional_config["decode_max_batch_size_samples"] == 20
-        )
-        assert config._benchmark_additional_config["prefix_max_batch_size_samples"] == 2
-
-    @pytest.mark.parametrize(
-        ("legacy_flag", "replacement_name", "legacy_value", "expected"),
-        [
-            ("--benchmark-prefill-granularity", "prefill_max_new_token_samples", 1, 2),
-            (
-                "--benchmark-prefill-kv-read-granularity",
-                "prefill_max_kv_read_token_samples",
-                6,
-                6,
-            ),
-            (
-                "--benchmark-prefill-batch-granularity",
-                "prefix_max_batch_size_samples",
-                1,
-                1,
-            ),
-            (
-                "--benchmark-decode-length-granularity",
-                "decode_max_kv_read_token_samples",
-                1,
-                2,
-            ),
-            (
-                "--benchmark-decode-batch-granularity",
-                "decode_max_batch_size_samples",
-                7,
-                7,
-            ),
-        ],
-    )
-    def test_legacy_benchmark_sampling_flags_are_mapped(
-        self,
-        mock_vllm_cli,
-        legacy_flag,
-        replacement_name,
-        legacy_value,
-        expected,
-    ):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "agg",
-            legacy_flag,
-            str(legacy_value),
-        )
-
-        with pytest.warns(DeprecationWarning):
-            config = parse_args()
-
-        assert getattr(config, replacement_name) == expected
-        assert config._benchmark_additional_config[replacement_name] == expected
-
-    @pytest.mark.parametrize(
-        ("legacy_env", "replacement_name", "expected"),
-        [
-            ("DYN_BENCHMARK_PREFILL_GRANULARITY", "prefill_max_new_token_samples", 2),
-            (
-                "DYN_BENCHMARK_PREFILL_KV_READ_GRANULARITY",
-                "prefill_max_kv_read_token_samples",
-                5,
-            ),
-            (
-                "DYN_BENCHMARK_PREFILL_BATCH_GRANULARITY",
-                "prefix_max_batch_size_samples",
-                1,
-            ),
-            (
-                "DYN_BENCHMARK_DECODE_LENGTH_GRANULARITY",
-                "decode_max_kv_read_token_samples",
-                2,
-            ),
-            (
-                "DYN_BENCHMARK_DECODE_BATCH_GRANULARITY",
-                "decode_max_batch_size_samples",
-                9,
-            ),
-        ],
-    )
-    def test_legacy_benchmark_sampling_env_vars_are_mapped(
-        self,
-        mock_vllm_cli,
-        monkeypatch,
-        legacy_env,
-        replacement_name,
-        expected,
-    ):
-        monkeypatch.setenv(legacy_env, str(expected))
-        mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", "--benchmark-mode", "agg")
-
-        with pytest.warns(DeprecationWarning):
-            config = parse_args()
-
-        assert getattr(config, replacement_name) == expected
-        assert isinstance(getattr(config, replacement_name), int)
-
-    def test_legacy_and_new_benchmark_sampling_conflict(self, mock_vllm_cli):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "prefill",
-            "--benchmark-prefill-granularity",
-            "12",
-            "--prefill-max-new-token-samples",
-            "20",
-        )
-
-        with pytest.raises(ValueError, match="cannot combine"):
-            parse_args()
-
-    def test_legacy_conflicts_with_explicit_new_default(self, mock_vllm_cli):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "prefill",
-            "--benchmark-prefill-granularity",
-            "12",
-            "--prefill-max-new-token-samples",
-            "64",
-        )
-
-        with pytest.raises(ValueError, match="cannot combine"):
-            parse_args()
-
-    def test_legacy_env_conflicts_with_explicit_new_default_env(
-        self, mock_vllm_cli, monkeypatch
-    ):
-        monkeypatch.setenv("DYN_BENCHMARK_PREFILL_GRANULARITY", "12")
-        monkeypatch.setenv("DYN_PREFILL_MAX_NEW_TOKEN_SAMPLES", "64")
-        mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", "--benchmark-mode", "prefill")
-
-        with pytest.raises(ValueError, match="cannot combine"):
-            parse_args()
-
-    @pytest.mark.parametrize("value", [0, 1025])
-    def test_legacy_benchmark_sampling_range_is_validated(self, mock_vllm_cli, value):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "prefill",
-            "--benchmark-prefill-granularity",
-            str(value),
-        )
-
-        with pytest.raises(ValueError, match="must be between 1 and 1024"):
-            parse_args()
-
-    def test_prefill_without_prefix_caching_is_allowed(self, mock_vllm_cli):
-        mock_vllm_cli(
-            "--model",
-            "Qwen/Qwen3-0.6B",
-            "--benchmark-mode",
-            "prefill",
-            "--no-enable-prefix-caching",
-        )
-
-        assert parse_args().benchmark_mode == "prefill"
+    assert config.engine_args.scheduler_cls == expected_scheduler
 
 
-class TestBenchmarkGrid:
-    """Tests for benchmark grid generation logic (no GPU required)."""
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--benchmark-mode", "agg"],
+        ["--benchmark-points-file", "points.json"],
+        ["--benchmark-timeout", "300"],
+        ["--decode-max-batch-size-samples", "8"],
+        ["--benchmark-decode-batch-granularity", "8"],
+    ],
+)
+def test_removed_self_benchmark_flags_are_unknown_arguments(mock_vllm_cli, flags):
+    mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", *flags)
 
-    def _make_grid_helper(self):
-        """Return (prefill_grid_fn, decode_grid_fn) that operate on plain params."""
-        import numpy as np
-
-        def generate_prefill_grid(max_num_scheduled_tokens, granularity):
-            isls = np.unique(
-                np.linspace(10, max_num_scheduled_tokens, granularity, dtype=int)
-            )
-            return [int(x) for x in isls]
-
-        def generate_decode_grid(
-            block_size,
-            max_model_len,
-            max_num_running_reqs,
-            num_gpu_blocks,
-            length_granularity,
-            batch_granularity,
-        ):
-            total_kv_tokens = num_gpu_blocks * block_size
-            ctx_lens = np.unique(
-                np.linspace(block_size, max_model_len, length_granularity, dtype=int)
-            )
-            points = []
-            for ctx_len in ctx_lens:
-                ctx_len = int(ctx_len)
-                max_batch = min(max_num_running_reqs, total_kv_tokens // ctx_len)
-                if max_batch < 1:
-                    continue
-                batch_sizes = np.unique(
-                    np.linspace(1, max_batch, batch_granularity, dtype=int)
-                )
-                for bs in batch_sizes:
-                    points.append((ctx_len, int(bs)))
-            return points
-
-        return generate_prefill_grid, generate_decode_grid
-
-    def test_prefill_grid_count(self):
-        gen_prefill, _ = self._make_grid_helper()
-        isls = gen_prefill(max_num_scheduled_tokens=8192, granularity=10)
-        assert len(isls) == 10
-        assert isls[0] == 10
-        assert isls[-1] == 8192
-
-    def test_prefill_grid_dedup(self):
-        gen_prefill, _ = self._make_grid_helper()
-        isls = gen_prefill(max_num_scheduled_tokens=20, granularity=100)
-        assert len(isls) == len(set(isls))
-
-    def test_decode_grid_batch_capped(self):
-        _, gen_decode = self._make_grid_helper()
-        points = gen_decode(
-            block_size=16,
-            max_model_len=4096,
-            max_num_running_reqs=64,
-            num_gpu_blocks=256,
-            length_granularity=3,
-            batch_granularity=3,
-        )
-        total_kv = 256 * 16
-        for ctx_len, bs in points:
-            assert bs <= min(64, total_kv // ctx_len)
-            assert bs >= 1
-
-    def test_decode_grid_skips_large_ctx(self):
-        _, gen_decode = self._make_grid_helper()
-        points = gen_decode(
-            block_size=16,
-            max_model_len=100000,
-            max_num_running_reqs=64,
-            num_gpu_blocks=100,
-            length_granularity=5,
-            batch_granularity=3,
-        )
-        total_kv = 100 * 16
-        for ctx_len, bs in points:
-            assert ctx_len <= total_kv
+    with pytest.raises(SystemExit):
+        parse_args()
 
 
 def test_build_vllm_kv_hints_constructs_envelope():
@@ -2527,21 +2093,6 @@ def _make_dynamo_config(**overrides):
         "headless": False,
         "enable_multimodal": False,
         "fpm_trace": False,
-        "benchmark_mode": None,
-        "benchmark_randomize_kda_state": False,
-        "benchmark_hybrid_live_state": False,
-        "benchmark_max_batch_size": None,
-        "benchmark_power_window_s": 0.0,
-        "benchmark_warmup_iterations": 5,
-        "benchmark_output_path": "/tmp/benchmark_results.json",
-        "benchmark_timeout": 900,
-        "prefill_max_new_token_samples": 64,
-        "prefill_max_kv_read_token_samples": 16,
-        "decode_max_kv_read_token_samples": 128,
-        "decode_max_batch_size_samples": 128,
-        "prefix_max_batch_size_samples": 3,
-        "benchmark_collect_imbalanced": False,
-        "_benchmark_points": None,
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -2776,181 +2327,17 @@ class TestForwardPassMetricsActivation:
             == "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
         )
 
-    def test_benchmark_does_not_reapply_trace_scheduler(
-        self, monkeypatch, caplog, tmp_path
-    ):
-        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
-        dynamo_cfg = _make_dynamo_config(
-            fpm_trace=True,
-            benchmark_mode="agg",
-            benchmark_warmup_iterations=5,
-            benchmark_output_path=str(tmp_path / "benchmark_results.json"),
-            benchmark_timeout=300,
-        )
-        engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
 
-        with caplog.at_level(logging.INFO, logger="dynamo.vllm.args"):
-            update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert (
-            engine_cfg.scheduler_cls
-            == "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
-        )
-        assert "Forward pass metrics enabled" in caplog.text
-        assert "Benchmark mode: auto-enabling InstrumentedScheduler" not in caplog.text
-
-
-@pytest.mark.parametrize("benchmark_mode", [None, "prefill", "decode", "agg"])
 @pytest.mark.parametrize("initial_metrics", [False, True])
-def test_cuda_graph_dispatch_metrics_enabled_only_for_benchmark(
-    benchmark_mode, initial_metrics
-):
-    dynamo_cfg = _make_dynamo_config(benchmark_mode=benchmark_mode)
+def test_cuda_graph_dispatch_metrics_follow_the_engine_setting(initial_metrics):
+    dynamo_cfg = _make_dynamo_config()
     engine_cfg = _make_engine_config_with_runner(
         scheduler_cls=None, cudagraph_metrics=initial_metrics
     )
 
     update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
 
-    assert engine_cfg.cudagraph_metrics is (
-        True if benchmark_mode is not None else initial_metrics
-    )
-
-
-def test_benchmark_cudagraph_metrics_auto_enabled_is_recorded_for_restore():
-    dynamo_cfg = _make_dynamo_config(benchmark_mode="agg")
-    engine_cfg = _make_engine_config_with_runner(
-        scheduler_cls=None, cudagraph_metrics=False
-    )
-
-    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-    assert engine_cfg.cudagraph_metrics is True
-    bench = dynamo_cfg._benchmark_additional_config
-    assert bench["cudagraph_metrics_auto_enabled"] is True
-
-
-def test_benchmark_cudagraph_metrics_user_enabled_is_left_alone_and_not_recorded():
-    dynamo_cfg = _make_dynamo_config(benchmark_mode="agg")
-    engine_cfg = _make_engine_config_with_runner(
-        scheduler_cls=None, cudagraph_metrics=True
-    )
-
-    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-    assert engine_cfg.cudagraph_metrics is True
-    bench = dynamo_cfg._benchmark_additional_config
-    assert "cudagraph_metrics_auto_enabled" not in bench
-
-
-@pytest.mark.parametrize(
-    "gc_policy, configured, expected",
-    [
-        (
-            None,
-            "",
-            "dynamo.vllm.benchmark_worker_extension.FpmBenchmarkWorkerExtension",
-        ),
-        ("freeze", "", "dynamo.vllm.gc_policy.FpmGcWorkerExtension"),
-        (None, "user.Extension", "user.Extension"),
-    ],
-)
-def test_benchmark_cudagraph_metrics_restore_reaches_workers_by_extension(
-    monkeypatch, gc_policy, configured, expected
-):
-    if gc_policy is None:
-        monkeypatch.delenv("DYN_FPM_GC_POLICY", raising=False)
-    else:
-        monkeypatch.setenv("DYN_FPM_GC_POLICY", gc_policy)
-    dynamo_cfg = _make_dynamo_config(benchmark_mode="agg")
-    engine_cfg = _make_engine_config_with_runner(
-        scheduler_cls=None, cudagraph_metrics=False, worker_extension_cls=configured
-    )
-
-    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-    # Both Dynamo classes provide the restore method; a user's class is kept.
-    assert engine_cfg.worker_extension_cls == expected
-    bench = dynamo_cfg._benchmark_additional_config
-    assert bench["cudagraph_metrics_auto_enabled"] is True
-
-
-@pytest.mark.parametrize(
-    "gc_policy, configured, installed, user_class",
-    [
-        pytest.param(None, "", True, None, id="benchmark-extension-injected"),
-        pytest.param("freeze", "", True, None, id="gc-extension-injected"),
-        pytest.param(
-            None, "user.Extension", False, "user.Extension", id="users-own-class"
-        ),
-        pytest.param(
-            None,
-            "dynamo.vllm.benchmark_worker_extension.FpmBenchmarkWorkerExtension",
-            True,
-            None,
-            id="benchmark-extension-named-by-the-user",
-        ),
-        pytest.param(
-            "freeze",
-            "dynamo.vllm.gc_policy.FpmGcWorkerExtension",
-            True,
-            None,
-            id="gc-extension-named-by-the-user",
-        ),
-    ],
-)
-def test_benchmark_cudagraph_metrics_worker_extension_installed_is_recorded(
-    monkeypatch, gc_policy, configured, installed, user_class
-):
-    """The launcher calls the model workers by name only when the class they
-    load is one of Dynamo's; for a user's own class it records which one."""
-    if gc_policy is None:
-        monkeypatch.delenv("DYN_FPM_GC_POLICY", raising=False)
-    else:
-        monkeypatch.setenv("DYN_FPM_GC_POLICY", gc_policy)
-    dynamo_cfg = _make_dynamo_config(benchmark_mode="agg")
-    engine_cfg = _make_engine_config_with_runner(
-        scheduler_cls=None, cudagraph_metrics=False, worker_extension_cls=configured
-    )
-
-    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-    bench = dynamo_cfg._benchmark_additional_config
-    assert bench["worker_extension_installed"] is installed
-    assert bench.get("user_worker_extension_cls") == user_class
-
-
-def test_benchmark_cudagraph_metrics_user_enabled_still_gets_the_worker_extension(
-    monkeypatch,
-):
-    """The engine probe needs the extension in every benchmark run, not only
-    when Dynamo turned cudagraph_metrics on."""
-    monkeypatch.delenv("DYN_FPM_GC_POLICY", raising=False)
-    dynamo_cfg = _make_dynamo_config(benchmark_mode="agg")
-    engine_cfg = _make_engine_config_with_runner(
-        scheduler_cls=None, cudagraph_metrics=True, worker_extension_cls=""
-    )
-
-    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-    assert engine_cfg.worker_extension_cls == (
-        "dynamo.vllm.benchmark_worker_extension.FpmBenchmarkWorkerExtension"
-    )
-    bench = dynamo_cfg._benchmark_additional_config
-    assert "cudagraph_metrics_auto_enabled" not in bench
-    assert bench["worker_extension_installed"] is True
-
-
-def test_benchmark_cudagraph_metrics_absent_option_is_not_recorded():
-    """A vLLM without the option: nothing is enabled, so nothing is restored."""
-    dynamo_cfg = _make_dynamo_config(benchmark_mode="agg")
-    engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
-
-    update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-    assert not hasattr(engine_cfg, "cudagraph_metrics")
-    bench = dynamo_cfg._benchmark_additional_config
-    assert "cudagraph_metrics_auto_enabled" not in bench
+    assert engine_cfg.cudagraph_metrics is initial_metrics
 
 
 class TestEmbeddingWorkerFlag:

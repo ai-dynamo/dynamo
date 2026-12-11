@@ -105,7 +105,7 @@ from .engine_generate import (
 )
 from .handlers import apply_data_parallel_runtime_config
 from .headless import run_dynamo_headless
-from .instrumented_scheduler import ENV_FPM_BENCHMARK_OUTPUT_PATH, ENV_FPM_WORKER_ID
+from .instrumented_scheduler import ENV_FPM_WORKER_ID
 from .kv_connector_protocols import (
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector,
 )
@@ -904,30 +904,6 @@ def setup_vllm_engine(
     # environment so it does not perturb vLLM's config hash.
     if fpm_worker_id is not None:
         os.environ[ENV_FPM_WORKER_ID] = fpm_worker_id
-
-    # Pass benchmark config to InstrumentedScheduler via additional_config.
-    if hasattr(config, "_benchmark_additional_config"):
-        # Dense DP ranks are independent vLLM engines and cannot synchronize a
-        # multi-rank self-benchmark. Reject before AsyncLLM starts those engines.
-        if (
-            vllm_config.parallel_config.data_parallel_size > 1
-            and not vllm_config.model_config.is_moe
-        ):
-            raise ValueError(
-                "--benchmark-mode cannot be combined with --data-parallel-size "
-                f"{vllm_config.parallel_config.data_parallel_size} on a dense "
-                "(non-MoE) model. The attention-DP self-benchmark requires an MoE "
-                "model because vLLM runs dense data-parallel ranks as independent "
-                "engines. Use --data-parallel-size 1 or benchmark an MoE model."
-            )
-        bench = config._benchmark_additional_config
-        if fpm_worker_id and bench["output_path"] == "/tmp/benchmark_results.json":
-            short_id = fpm_worker_id[-8:]
-            os.environ[
-                ENV_FPM_BENCHMARK_OUTPUT_PATH
-            ] = f"/tmp/benchmark_results_{short_id}.json"
-        vllm_config.additional_config["benchmark"] = bench
-        logger.info("Benchmark config injected into additional_config")
 
     factory = []
     if stat_logger:

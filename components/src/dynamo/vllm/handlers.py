@@ -1123,7 +1123,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     The concrete decode, prefill, and Omni handlers provide examples.
     """
 
-    _benchmark_results: Optional[dict] = None
     max_output_tokens: int | None = None
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
@@ -2340,14 +2339,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             yield {"status": "success", "message": "KV cache cleared"}
         except Exception as e:
             yield {"status": "error", "message": str(e)}
-
-    async def get_perf_metrics(self, request=None):
-        """Return self-benchmark FPM results, or an error dict if none."""
-        result = getattr(self, "_benchmark_results", None)
-        if result is None:
-            yield {"status": "error", "message": "no benchmark data"}
-        else:
-            yield result
 
     def add_temp_dir(self, temp_dir: tempfile.TemporaryDirectory) -> None:
         """Add a temporary directory to be cleaned up later."""
