@@ -17,6 +17,15 @@ on:
       - 'container/compliance/**'
       - '.github/workflows/build-inkling-2-mini-rt-image.yml'
   workflow_dispatch:
+    inputs:
+      push:
+        description: 'Push the built multi-arch image to the registry (default: build-only, push nothing).'
+        type: boolean
+        default: false
+      image_ref:
+        description: 'Full image ref to push when push=true, e.g. nvcr.io/0886876425485018/granitehollow-dev/sglang-inkling-2-mini-rt:dev-<sha>'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -51,19 +60,35 @@ jobs:
       - name: Set up QEMU (arm64 layers on the amd64 builder)
         run: docker run --privileged --rm tonistiigi/binfmt --install arm64
 
+      # Push runs only: authenticate to NGC. $oauthtoken + an NGC API key pushes to the
+      # private granitehollow-dev catalog. Requires the repo secret NGC_CI_API_KEY to exist.
+      - name: Registry login (push runs only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.push }}
+        run: echo "${{ secrets.NGC_CI_API_KEY }}" | docker login nvcr.io -u '$oauthtoken' --password-stdin
+
       - name: Build both platforms and export compliance artifacts
         env:
           BUILDER: inkling-2-mini-${{ github.run_id }}-${{ github.run_attempt }}
+          PUSH: ${{ github.event_name == 'workflow_dispatch' && inputs.push || false }}
+          IMAGE_REF: ${{ inputs.image_ref }}
         run: |
           set -euo pipefail
           docker buildx create --use --name "${BUILDER}" >/dev/null
           trap 'docker buildx rm "${BUILDER}" >/dev/null' EXIT
           mkdir -p artifacts/legal
-          # Full runtime image for both platforms; nothing is exported (cache only).
+          # Build-only (PR check) exports nothing (cache only). A dispatched push=true run instead
+          # publishes the multi-arch index to IMAGE_REF. The compliance/license/codec gates run
+          # inside the build either way, so a pushed image has passed them.
+          if [ "${PUSH}" = "true" ]; then
+            [ -n "${IMAGE_REF}" ] || { echo "push=true requires image_ref"; exit 1; }
+            BUILD_OUTPUT="type=image,name=${IMAGE_REF},push=true"
+          else
+            BUILD_OUTPUT="type=cacheonly"
+          fi
           docker buildx build --builder "${BUILDER}" \
             --file container/inkling-2-mini-rt/Dockerfile --target final \
             --platform linux/amd64,linux/arm64 \
-            --output type=cacheonly .
+            --output "${BUILD_OUTPUT}" .
           # Regenerated /legal tree per platform (reuses the layers cached above).
           for ARCH in amd64 arm64; do
             docker buildx build --builder "${BUILDER}" \
