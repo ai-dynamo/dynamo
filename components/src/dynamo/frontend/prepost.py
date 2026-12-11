@@ -2001,6 +2001,11 @@ class StreamingPostProcessor:
             delta = {}
         return self._build_choice(output, delta)
 
+    @property
+    def suppress_reasoning_output(self) -> bool:
+        """Whether this choice hides its reasoning, and with it its logprobs."""
+        return self._suppress_reasoning_output
+
     def process_output(self, output: Any) -> dict[str, Any] | None:
         # BEFORE any branch below: every path must feed the ledger, including
         # the ones that emit nothing for this chunk.
