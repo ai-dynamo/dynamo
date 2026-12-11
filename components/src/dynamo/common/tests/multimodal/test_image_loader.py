@@ -21,7 +21,7 @@ import errno
 import logging
 import struct
 from io import BytesIO
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
 
 import numpy as np
@@ -82,6 +82,77 @@ _SIGNED_URL = (
     "&X-Amz-Credential=AKIAEXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request"
     f"&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature={_SIGNATURE}"
 )
+
+
+async def test_hard_pixel_limit_rejects_before_decode(monkeypatch) -> None:
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
+    load = Mock(side_effect=AssertionError("pixel loading must not run"))
+    monkeypatch.setattr(Image.Image, "load", load)
+    with pytest.raises(HttpStatusError) as caught:
+        await ImageLoader._open_image(BytesIO(PNG_BYTES))
+    assert caught.value.status == 413
+    assert caught.value.message == "Image exceeds the decoded pixel limit"
+    assert isinstance(caught.value.__cause__, Image.DecompressionBombError)
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["inline", "fetched", "shared"])
+async def test_hard_pixel_limit_across_sources(monkeypatch, loader, source) -> None:
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
+    url = "https://example.com/image.png"
+    fetch = _mock_fetch_bytes()
+    if source == "inline":
+        url = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
+    elif source == "shared":
+        loader._shared_image_cache = AsyncMock()
+        loader._shared_image_cache.get.return_value = PNG_BYTES
+    with patch(_FETCH_BYTES_PATH, fetch), pytest.raises(HttpStatusError) as caught:
+        await loader.load_image(url)
+    assert caught.value.status == 413
+    assert caught.value.message == "Image exceeds the decoded pixel limit"
+    if source == "fetched":
+        fetch.assert_awaited_once()
+    else:
+        fetch.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "order", [(False,), (False, False), (True, False), (False, True)]
+)
+async def test_hard_pixel_limit_batches(monkeypatch, loader, order) -> None:
+    small = BytesIO()
+    Image.new("RGB", (1, 1)).save(small, format="PNG")
+    urls = [
+        {
+            URL_VARIANT_KEY: "data:image/png;base64,"
+            + base64.b64encode(small.getvalue() if valid else PNG_BYTES).decode()
+        }
+        for valid in order
+    ]
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
+    with pytest.raises(HttpStatusError) as caught:
+        await loader.load_image_batch(urls)
+    assert caught.value.status == 413
+    assert caught.value.message == "Image exceeds the decoded pixel limit"
+
+
+async def test_pillow_soft_pixel_warning_keeps_decoding(monkeypatch) -> None:
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 3)
+    with pytest.warns(Image.DecompressionBombWarning):
+        image = await ImageLoader._open_image(BytesIO(PNG_BYTES))
+    assert image.size == (2, 2)
+    assert image.mode == "RGB"
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("decoder fault"), MemoryError("host exhaustion")]
+)
+async def test_image_open_preserves_unexpected_faults(monkeypatch, error) -> None:
+    with patch.object(Image, "open", side_effect=error), pytest.raises(
+        type(error)
+    ) as caught:
+        await ImageLoader._open_image(BytesIO(PNG_BYTES))
+    assert caught.value is error
 
 
 def _permissive_policy(
@@ -322,15 +393,25 @@ async def test_http_connection_error_raises_400(loader: ImageLoader) -> None:
         assert "https://example.com/img.png" in exc_info.value.url
 
 
-async def test_http_status_error_propagated(loader: ImageLoader) -> None:
-    """HTTP 4xx/5xx should propagate as HttpStatusError."""
-    error = HttpStatusError(404, "Not Found", "https://example.com/img.png")
+@pytest.mark.parametrize("status", [403, 404, 503])
+async def test_http_status_error_propagated(loader: ImageLoader, status: int) -> None:
+    url = "https://example.com/img.png?signature=SECRET"
+    error = HttpStatusError(status, "private origin details: SECRET", url)
     mock_fetch = _mock_fetch_bytes(side_effect=error)
     with patch(_FETCH_BYTES_PATH, mock_fetch):
         with pytest.raises(HttpStatusError) as exc_info:
-            await loader.load_image("https://example.com/img.png")
-        assert exc_info.value.status == 404
-        assert exc_info.value is error
+            await loader.load_image(url)
+    raised = exc_info.value
+    if status == 503:
+        assert raised.status == status
+        assert raised is error
+    else:
+        assert raised.status == 400
+        assert raised.__cause__ is error
+        assert raised.url == url
+        assert raised.message.startswith(f"Image download returned HTTP {status}.")
+        assert "resend the image data before retrying" in raised.message
+        assert "SECRET" not in raised.message
 
 
 @pytest.mark.parametrize(
@@ -810,6 +891,39 @@ async def test_to_rgb_receives_alpha_on_every_path(source: str) -> None:
     assert image.getpixel((1, 0)) == (1, 2, 3)
 
 
+async def test_per_call_to_rgb_bypasses_the_in_process_cache(
+    loader: ImageLoader,
+) -> None:
+    """A request-specific conversion neither reads nor fills the converted-image cache."""
+    url = "https://example.com/transparent.png"
+    custom = Image.new("RGB", (2, 1), (255, 0, 0))
+    mock_fetch = _mock_fetch_bytes(content=_rgba_png_bytes())
+    with patch(_FETCH_BYTES_PATH, mock_fetch):
+        default = await loader.load_image(url)
+        converted = await loader.load_image(url, to_rgb=lambda image: custom)
+        cached = await loader.load_image(url)
+
+    assert converted is custom
+    assert cached is default
+    assert mock_fetch.call_count == 2
+
+
+async def test_per_call_to_rgb_bypasses_the_data_url_cache() -> None:
+    """A request-specific conversion neither reads nor fills the inline-image cache."""
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    reference = f"data:image/png;base64,{base64.b64encode(_rgba_png_bytes()).decode()}"
+    custom = Image.new("RGB", (2, 1), (255, 0, 0))
+
+    before = await loader.load_image(reference, to_rgb=lambda image: custom)
+    default = await loader.load_image(reference)
+    after = await loader.load_image(reference, to_rgb=lambda image: custom)
+
+    assert before is custom
+    assert default is not custom
+    assert after is custom
+    assert await loader.load_image(reference) is default
+
+
 async def test_to_rgb_runs_on_shared_cache_hit(monkeypatch) -> None:
     """The shared cache holds encoded bytes, so a hit still goes through the conversion."""
     _enable_shared_image_cache(monkeypatch)
@@ -827,6 +941,28 @@ async def test_to_rgb_runs_on_shared_cache_hit(monkeypatch) -> None:
     ):
         loader = ImageLoader(url_policy=_permissive_policy(), to_rgb=to_rgb)
         await loader.load_image("https://example.com/logo.png")
+
+    origin_fetch.assert_not_called()
+    assert seen == ["RGBA"]
+
+
+async def test_per_call_to_rgb_runs_on_shared_cache_hit(monkeypatch) -> None:
+    """A request-specific conversion still reads the shared cache of encoded bytes."""
+    _enable_shared_image_cache(monkeypatch)
+    client = AsyncMock()
+    client.get.return_value = _rgba_png_bytes()
+    seen: list[str] = []
+
+    def to_rgb(image: Image.Image) -> Image.Image:
+        seen.append(image.mode)
+        return image.convert("RGB")
+
+    with (
+        patch(_REDIS_CLUSTER_FACTORY_PATH, return_value=client),
+        patch(_FETCH_BYTES_PATH, _mock_fetch_bytes()) as origin_fetch,
+    ):
+        loader = ImageLoader(url_policy=_permissive_policy())
+        await loader.load_image("https://example.com/logo.png", to_rgb=to_rgb)
 
     origin_fetch.assert_not_called()
     assert seen == ["RGBA"]
@@ -1557,3 +1693,15 @@ async def test_load_image_failure_keeps_signed_url_out(
     assert _SIGNATURE not in str(exc_info.value)
     assert _SIGNATURE not in caplog.text
     assert "bucket.s3.amazonaws.com/img.png" in str(exc_info.value)
+
+
+# --- Inline data URL cache ---
+
+
+async def test_repeated_data_url_is_decoded_once() -> None:
+    """Screenshots resent on every turn reuse the first decode."""
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    reference = f"data:image/png;base64,{base64.b64encode(PNG_BYTES).decode()}"
+
+    first = await loader.load_image(reference)
+    assert await loader.load_image(reference) is first

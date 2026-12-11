@@ -153,6 +153,7 @@ def test_shared_prefix_accounting_and_unregister(slot_tracker_url: str) -> None:
             "dp_rank": 0,
             "active_prefill_tokens": 0,
             "active_decode_blocks": 0,
+            "expired_requests": 0,
         }
     }
     stale_add = _post_json(
@@ -202,13 +203,17 @@ def test_prefill_lifecycle_updates_both_load_dimensions(slot_tracker_url: str) -
             201,
         )
 
-    assert _loads_by_rank(base_url, "llama-3-8b")[(4, 0)] == {
+    load = _loads_by_rank(base_url, "llama-3-8b")[(4, 0)]
+    age = load.pop("oldest_request_age_secs")
+    assert isinstance(age, int) and age >= 0
+    assert load == {
         "model_name": "llama-3-8b",
         "routing_group": "default",
         "worker_id": 4,
         "dp_rank": 0,
         "active_prefill_tokens": 64,
         "active_decode_blocks": 3,
+        "expired_requests": 0,
     }
 
     for _ in range(2):
@@ -239,7 +244,9 @@ def test_prefill_lifecycle_updates_both_load_dimensions(slot_tracker_url: str) -
             {"model_name": "llama-3-8b", "request_id": "req-a"},
             200,
         )
-    assert _loads_by_rank(base_url, "llama-3-8b")[(4, 0)]["active_decode_blocks"] == 0
+    load = _loads_by_rank(base_url, "llama-3-8b")[(4, 0)]
+    assert load["active_decode_blocks"] == 0
+    assert "oldest_request_age_secs" not in load
 
 
 def test_unregister_then_register_starts_fresh(slot_tracker_url: str) -> None:

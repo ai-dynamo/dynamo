@@ -39,8 +39,8 @@ Each offloading backend uses the same `--kv-transfer-config` hook with a differe
 
 | Backend | `kv_connector` | Sizing | Best for |
 |---|---|---|---|
-| **LMCache** | `LMCacheConnectorV1` | `lmcache.max_local_cpu_size` in `kv_connector_extra_config` | vLLM host-memory offloading |
-| **[LMCache MP](./lmcache.mdx)** | `LMCacheMPConnector` | LMCache server config | Prefill-once / reuse-everywhere across a fleet |
+| **[LMCache MP](./lmcache.mdx)** | `LMCacheMPConnector` | LMCache server config (`LMCacheEngine` CR) | Prefill-once / reuse-everywhere across a fleet |
+| **vLLM Native Offloading** | `OffloadingConnector` | `cpu_bytes_to_use` in `kv_connector_extra_config` | Single-worker local CPU offloading with no extra server |
 | **FlexKV** | `FlexKVConnectorV1` | `DYNAMO_USE_FLEXKV=1`, `FLEXKV_CPU_CACHE_GB` (env) | Distributed KV offloading runtime |
 | **SGLang HiCache** | n/a — use `--enable-hierarchical-cache` and `DYN_SHARED_CACHE_TYPE` instead | `DYN_SHARED_CACHE_MULTIPLIER` | SGLang hierarchical cache with a tier-aware router |
 
@@ -49,8 +49,10 @@ SGLang HiCache does not use the `--kv-transfer-config` connector mechanism. On a
 </Note>
 
 </Step>
-<Step title="Configure LMCache on a vLLM worker" id="configure-lmcache-on-a-vllm-worker">
-This aggregated vLLM worker uses LMCache to offload KV blocks to 20 GB of host memory:
+<Step title="Configure offloading on a vLLM worker" id="configure-lmcache-on-a-vllm-worker">
+For multi-worker or multi-tier LMCache offloading, deploy the per-node `LMCacheEngine` DaemonSet and connect workers with `LMCacheMPConnector` as shown in [Deploy LMCache MP](./lmcache.mdx).
+
+For single-worker local CPU offloading with no separate server, configure vLLM's built-in `OffloadingConnector`:
 
 ```yaml
 spec:
@@ -62,7 +64,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.3.0
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
           command:
           - python3
           - -m
@@ -71,7 +73,7 @@ spec:
           - --model
           - Qwen/Qwen3-0.6B
           - --kv-transfer-config
-          - '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.local_cpu":true,"lmcache.max_local_cpu_size":20}}'
+          - '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":21474836480}}'
           envFrom:
           - secretRef:
               name: hf-token-secret
@@ -86,14 +88,14 @@ spec:
 
 Two things to size together:
 
-- `lmcache.max_local_cpu_size` sets the host-memory cache size in GB for each worker.
-- `resources.limits.memory` must hold the LMCache tier and the engine's normal host-memory footprint.
+- `cpu_bytes_to_use` sets the host-memory cache size in bytes for each worker (`21474836480` = 20 GiB).
+- `resources.limits.memory` must hold the offloaded KV tier and the engine's normal host-memory footprint.
 
-Use LMCache's persistent L2 adapters when the deployment needs a storage tier beyond host memory.
+Use [LMCache MP](./lmcache.mdx) when the deployment needs shared cross-worker caching or persistent L2 storage tiers beyond host memory.
 
 </Step>
 <Step title="Verify" id="verify">
-After the worker is `Running`, send repeated requests that share a long prefix. Compare Time To First Token (TTFT) and LMCache hit metrics across the requests.
+After the worker is `Running`, send repeated requests that share a long prefix and compare Time To First Token (TTFT) across them. For LMCache MP, also check the `lmcache_mp_` metrics as described in [Deploy LMCache MP](./lmcache.mdx).
 
 </Step>
 </Steps>

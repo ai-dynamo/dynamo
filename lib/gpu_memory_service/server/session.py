@@ -18,8 +18,6 @@ from gpu_memory_service.common.protocol.messages import (
     ExportAllocationRequest,
     FreeAllocationRequest,
     GetAllocationRequest,
-    GetAllocationStateRequest,
-    GetLockStateRequest,
     GetStateHashRequest,
     ListAllocationsRequest,
     MetadataDeleteRequest,
@@ -57,8 +55,6 @@ RO_ALLOWED: frozenset[type] = frozenset(
         MetadataGetRequest,
         MetadataListRequest,
         MetadataGetAllRequest,
-        GetLockStateRequest,
-        GetAllocationStateRequest,
         GetStateHashRequest,
     }
 )

@@ -96,6 +96,8 @@ Each replay still gets a new artifact session directory.
   beside `step-and-recovery.jsonl` and match `block_size` to the manifest.
 - Use the [endpoint guide](usage.md#user-guide-benchmark-live-endpoints) to
   compare live deployments.
+- Run the [Autoscaling Gym](../README.md#run-the-benchmark): six planners on
+  the 60 traces of the benchmark.
 
 ## Troubleshooting
 

@@ -4,22 +4,22 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint as RsDisaggregatedEndpoint;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig as RsModelRuntimeConfig;
+use dynamo_model_card::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
+use dynamo_model_card::local_model::runtime_config::TokenizerBackend as RsTokenizerBackend;
+use dynamo_model_card::tensor_model::TensorModelConfig;
 use dynamo_runtime::protocols::EndpointId;
 use dynamo_scheduler::host::{
     KvTransferEnforcement as RsKvTransferEnforcement, RoutingConstraints as RsRoutingConstraints,
 };
-use llm_rs::local_model::runtime_config::DisaggregatedEndpoint as RsDisaggregatedEndpoint;
-use llm_rs::local_model::runtime_config::ModelRuntimeConfig as RsModelRuntimeConfig;
-use llm_rs::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
-use llm_rs::local_model::runtime_config::TokenizerBackend as RsTokenizerBackend;
-use llm_rs::protocols::tensor::TensorModelConfig;
 use pyo3::exceptions::PyValueError;
 
 fn validate_model_runtime_config(config: &RsModelRuntimeConfig) -> PyResult<()> {
     config.validate_config().map_err(PyValueError::new_err)
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug, Default)]
 pub struct RoutingConstraints {
     #[pyo3(get, set)]
@@ -61,7 +61,7 @@ impl From<RsRoutingConstraints> for RoutingConstraints {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug, Default)]
 pub struct ModelRuntimeConfig {
     pub(crate) inner: RsModelRuntimeConfig,
@@ -106,6 +106,11 @@ impl ModelRuntimeConfig {
     #[setter]
     fn set_context_length(&mut self, context_length: Option<u32>) {
         self.inner.context_length = context_length;
+    }
+
+    #[setter]
+    fn set_cache_owner_capacity_blocks(&mut self, blocks: Option<u64>) {
+        self.inner.cache_owner_capacity_blocks = blocks;
     }
 
     #[setter]
@@ -184,6 +189,11 @@ impl ModelRuntimeConfig {
     }
 
     #[setter]
+    fn set_hash_lookahead_tokens(&mut self, lookahead_tokens: u32) {
+        self.inner.set_hash_lookahead_tokens(lookahead_tokens);
+    }
+
+    #[setter]
     fn set_taints(&mut self, taints: HashSet<String>) {
         self.inner.taints = taints;
     }
@@ -209,6 +219,11 @@ impl ModelRuntimeConfig {
     #[getter]
     fn total_kv_blocks(&self) -> Option<u64> {
         self.inner.total_kv_blocks
+    }
+
+    #[getter]
+    fn cache_owner_capacity_blocks(&self) -> Option<u64> {
+        self.inner.cache_owner_capacity_blocks
     }
 
     #[getter]
@@ -282,7 +297,7 @@ impl ModelRuntimeConfig {
     }
 
     #[getter]
-    fn structural_tag(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+    fn structural_tag(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.inner
             .structural_tag
             .as_ref()
@@ -295,7 +310,7 @@ impl ModelRuntimeConfig {
     }
 
     #[getter]
-    fn runtime_data(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn runtime_data(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
         for (key, value) in self.inner.runtime_data.clone() {
             dict.set_item(key, value.to_string())?;
@@ -303,8 +318,18 @@ impl ModelRuntimeConfig {
         Ok(dict.into())
     }
 
-    fn get_engine_specific(&self, key: &str) -> PyResult<Option<String>> {
-        self.inner.get_engine_specific(key).map_err(to_pyerr)
+    /// The value stored under `key` as a Python object, or `None` when the key
+    /// is not set.
+    fn get_engine_specific(&self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
+        self.inner
+            .runtime_data
+            .get(key)
+            .map(|value| {
+                pythonize::pythonize(py, value)
+                    .map(Bound::unbind)
+                    .map_err(to_pyerr)
+            })
+            .transpose()
     }
 
     #[pyo3(signature = (structural_tag=None))]
@@ -356,12 +381,17 @@ impl ModelRuntimeConfig {
     }
 
     #[getter]
+    fn hash_lookahead_tokens(&self) -> u32 {
+        self.inner.hash_lookahead_tokens()
+    }
+
+    #[getter]
     fn taints(&self) -> HashSet<String> {
         self.inner.taints.clone()
     }
 
     #[getter]
-    fn topology_domains(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn topology_domains(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
         for (key, value) in &self.inner.topology_domains {
             dict.set_item(key, value)?;

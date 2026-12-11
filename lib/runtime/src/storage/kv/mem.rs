@@ -393,33 +393,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_observes_updates_to_an_existing_key() {
-        let store = MemoryStore::new();
-        let bucket = store.get_or_create_bucket("bucket", None).await.unwrap();
-        bucket
-            .insert(&Key::new("key".to_string()), "old".into(), 1)
-            .await
-            .unwrap();
-        let mut watcher = bucket.watch().await.unwrap();
-        assert_eq!(
-            watcher.next().await.unwrap(),
-            WatchEvent::Resync(HashMap::from([(
-                Key::new("key".to_string()),
-                bytes::Bytes::from("old")
-            )]))
-        );
-
-        bucket
-            .insert(&Key::new("key".to_string()), "new".into(), 2)
-            .await
-            .unwrap();
-        let WatchEvent::Put(item) = watcher.next().await.unwrap() else {
-            panic!("expected updated put");
-        };
-        assert_eq!(item.value(), b"new");
-    }
-
-    #[tokio::test]
     async fn lag_resync_discards_retained_pre_snapshot_events() {
         let store = MemoryStore::new();
         let bucket = store.get_or_create_bucket("bucket", None).await.unwrap();

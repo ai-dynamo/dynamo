@@ -27,14 +27,14 @@ CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 def workspace_cargo(version, comment=""):
     return f"""[workspace]
-members = ["lib/llm"]
+members = ["lib/frontend/llm"]
 
 [workspace.package]
 version = "{version}"{comment}
 edition = "2021"
 
 [workspace.dependencies]
-dynamo-llm = {{ path = "lib/llm", version = "{version}" }}
+dynamo-llm = {{ path = "lib/frontend/llm", version = "{version}" }}
 backon = {{ version = "1.6.0" }}
 timerfd = "1.6.0"
 """
@@ -108,7 +108,7 @@ class Repo:
         files = {
             "Cargo.toml": workspace_cargo(version),
             "Cargo.lock": lock(version),
-            "lib/llm/Cargo.toml": '[package]\nname = "dynamo-llm"\n'
+            "lib/frontend/llm/Cargo.toml": '[package]\nname = "dynamo-llm"\n'
             "version.workspace = true\n",
             "pyproject.toml": f'[project]\nname = "ai-dynamo"\nversion = "{version}"\n'
             f'dependencies = ["ai-dynamo-runtime=={version}", "somepkg==1.6.0",'
@@ -265,7 +265,9 @@ class ApplyTest(unittest.TestCase):
     def test_workspace_and_path_dependency_move(self):
         text = self.repo.read("Cargo.toml")
         self.assertIn('[workspace.package]\nversion = "1.7.0"', text)
-        self.assertIn('dynamo-llm = { path = "lib/llm", version = "1.7.0" }', text)
+        self.assertIn(
+            'dynamo-llm = { path = "lib/frontend/llm", version = "1.7.0" }', text
+        )
 
     def test_registry_dependencies_at_the_same_version_stay(self):
         text = self.repo.read("Cargo.toml")
