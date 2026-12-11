@@ -2417,6 +2417,16 @@ def test_use_modelexpress_remote_instance_rejects_other_load_paths(
     ("overrides", "input_name", "worker_name", "expected"),
     [
         ({}, "Tokens", "Aggregated", True),
+        ({"device": "cpu"}, "Tokens", "Aggregated", False),
+        ({"device": "xpu"}, "Tokens", "Aggregated", False),
+        ({"device": None}, "Tokens", "Aggregated", False),
+        ({"tp_size": 2}, "Tokens", "Aggregated", False),
+        ({"dcp_size": 2}, "Tokens", "Aggregated", False),
+        ({"attn_cp_size": 2}, "Tokens", "Aggregated", False),
+        ({"ep_size": 2}, "Tokens", "Aggregated", False),
+        ({"nnodes": 2}, "Tokens", "Aggregated", False),
+        ({"tp_size": True}, "Tokens", "Aggregated", False),
+        ({"enable_lora": True}, "Tokens", "Aggregated", False),
         ({"max_running_requests": None}, "Tokens", "Aggregated", False),
         ({"max_running_requests": 2}, "Tokens", "Aggregated", False),
         ({"disable_overlap_schedule": False}, "Tokens", "Aggregated", False),
@@ -2455,9 +2465,11 @@ def test_systemone_serial_capability_registration_gate(
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(sglang_register, "version", lambda package: "0.5.19")
     server_args = SimpleNamespace(
         **{
+            "device": "cuda",
             "max_running_requests": 1,
             "disable_overlap_schedule": True,
             "pp_size": 1,
@@ -2502,9 +2514,10 @@ def test_systemone_serial_capability_registration_gate(
 def test_systemone_serial_capability_version_gate(monkeypatch, installed, expected):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(sglang_register, "version", lambda package: installed)
     server_args = SimpleNamespace(
-        max_running_requests=1, disable_overlap_schedule=True, pp_size=1
+        device="cuda", max_running_requests=1, disable_overlap_schedule=True, pp_size=1
     )
     assert (
         sglang_register._supports_systemone_serial(
@@ -2519,9 +2532,10 @@ def test_systemone_serial_capability_version_gate(monkeypatch, installed, expect
 
 def test_systemone_unqualified_serial_version_warns(monkeypatch, caplog):
     assert sglang_register is not None
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(sglang_register, "version", lambda package: "0.5.20")
     server_args = SimpleNamespace(
-        max_running_requests=1, disable_overlap_schedule=True, pp_size=1
+        device="cuda", max_running_requests=1, disable_overlap_schedule=True, pp_size=1
     )
     with caplog.at_level(logging.WARNING):
         assert not sglang_register._supports_systemone_serial(
@@ -2545,10 +2559,14 @@ def test_systemone_serial_profile_covers_pinned_sglang_version(monkeypatch):
     )
     pins = list(dependency.specifier)
     assert len(pins) == 1 and pins[0].operator == "=="
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(sglang_register, "version", lambda package: pins[0].version)
     assert sglang_register._supports_systemone_serial(
         SimpleNamespace(
-            max_running_requests=1, disable_overlap_schedule=True, pp_size=1
+            device="cuda",
+            max_running_requests=1,
+            disable_overlap_schedule=True,
+            pp_size=1,
         ),
         sglang_register.ModelInput.Tokens,
         sglang_register.ModelType.Chat,
@@ -2558,16 +2576,20 @@ def test_systemone_serial_profile_covers_pinned_sglang_version(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("serial", "installed"),
+    ("serial", "installed", "device", "gateway_workers", "needs_peer", "reason"),
     [
-        (False, "0.5.19"),
-        (True, "0.5.19"),
-        (True, "0.5.22+cu130"),
-        (True, "0.5.23"),
+        (False, "0.5.19", "cuda", 1, False, None),
+        (True, "0.5.19", "cuda", 1, False, None),
+        (True, "0.5.22+cu130", "cuda", 1, False, None),
+        (True, "0.5.23", "cuda", 1, False, None),
+        (True, "1.0.0", "cuda", 1, False, None),
+        (True, "1.0.0", "cuda", 2, False, "requires one gateway worker"),
+        (True, "1.0.0", "xpu", 1, False, "requires an NVIDIA CUDA device"),
+        (True, "1.0.0", "cuda", 1, True, "no downstream workers"),
     ],
 )
 async def test_systemone_serial_capability_published_only_when_isolated(
-    monkeypatch, caplog, serial, installed
+    monkeypatch, caplog, serial, installed, device, gateway_workers, needs_peer, reason
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2585,11 +2607,13 @@ async def test_systemone_serial_capability_published_only_when_isolated(
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(sglang_register, "version", lambda package: installed)
     server_args = SimpleNamespace(
         model_path="Qwen/Qwen3-0.6B",
         served_model_name="model",
         page_size=16,
+        device=device,
         max_running_requests=1,
         disable_overlap_schedule=serial,
         pp_size=1,
@@ -2597,6 +2621,7 @@ async def test_systemone_serial_capability_published_only_when_isolated(
     )
     dynamo_args = SimpleNamespace(
         use_sglang_tokenizer=False,
+        gateway_workers=gateway_workers,
         custom_jinja_template=None,
         model_source_uri=None,
         use_kv_events=False,
@@ -2608,13 +2633,34 @@ async def test_systemone_serial_capability_published_only_when_isolated(
             server_args=server_args,
             dynamo_args=dynamo_args,
             worker_type=sglang_register.WorkerType.Aggregated,
+            needs=[[sglang_register.WorkerType.Encode]] if needs_peer else None,
         )
+    expected = serial and reason is None
+    if reason:
+        assert reason in caplog.text
     assert published["sglang_generate"] == "true"
-    assert published.get("sglang_systemone_serial_v1") == ("true" if serial else None)
-    assert ("including chat and completions" in caplog.text) is serial
-    if serial:
+    assert published.get("sglang_systemone_serial_v1") == ("true" if expected else None)
+    assert ("including chat and completions" in caplog.text) is expected
+    if expected:
         assert f"Published SGLang {installed} System One capability" in caplog.text
         assert "separate served-model name or namespace-scoped frontend" in caplog.text
+
+
+def test_systemone_serial_rejects_rocm_using_cuda_device_name(monkeypatch, caplog):
+    assert sglang_register is not None
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    monkeypatch.setattr(sglang_register, "version", lambda package: "1.0.0")
+    args = SimpleNamespace(
+        device="cuda", max_running_requests=1, disable_overlap_schedule=True
+    )
+    assert not sglang_register._supports_systemone_serial(
+        args,
+        sglang_register.ModelInput.Tokens,
+        sglang_register.ModelType.Chat,
+        sglang_register.WorkerType.Aggregated,
+    )
+    assert "CUDA" in caplog.text
 
 
 def test_should_fetch_model_skips_sglang_modelexpress_remote_instance():

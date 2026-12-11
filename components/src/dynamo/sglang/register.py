@@ -11,6 +11,7 @@ from importlib.metadata import version
 from typing import Any, List, Optional
 
 import sglang as sgl
+import torch
 import yaml
 from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -57,7 +58,6 @@ from dynamo.sglang.capacity import (
     get_spec_decode_runtime_data,
     kv_event_block_size,
     model_card_dp_rank_bounds,
-    per_rank_max_running_requests,
     runtime_capacity,
     sglang_attention_tp_size,
     sglang_dp_layout,
@@ -140,33 +140,74 @@ def _supports_systemone_serial(
     input_type: ModelInput,
     output_type: ModelType,
     worker_type: WorkerType,
+    *,
+    needs: Optional[List[List[WorkerType]]] = None,
+    gateway_workers: int = 1,
 ) -> bool:
-    """Gate the serialized SGLang 0.5.19/0.5.22/0.5.23/1.0.0 execution profile.
+    """Gate the single-GPU, aggregated CUDA candidate-scoring path."""
+    capacity = getattr(server_args, "max_running_requests", None)
+    if (
+        type(capacity) is not int
+        or capacity != 1
+        or getattr(server_args, "disable_overlap_schedule", False) is not True
+    ):
+        return False
 
-    CUDA is the qualified deployment; device support is not validated here,
-    and XPU remains unqualified.
-
-    Serialization and disabled overlap apply to the entire worker, including
-    chat and completions. Isolate decision workers with a separate served-model
-    name or namespace-scoped frontend; other versions require qualification.
-    """
-    # Relax the validated pin only after mixed scoring/decode GPU validation.
     priority_preemption = getattr(
         server_args, "enable_priority_scheduling", False
     ) and not getattr(server_args, "disable_priority_preemption", False)
-    eligible = (
-        worker_type == WorkerType.Aggregated
-        and _supports_engine_generate(input_type, output_type, worker_type)
-        and sglang_dp_layout(server_args) == (1, False)
-        and per_rank_max_running_requests(server_args) == 1
-        and getattr(server_args, "disable_overlap_schedule", False) is True
-        and getattr(server_args, "pp_size", 1) == 1
-        and not getattr(server_args, "speculative_algorithm", None)
-        and not getattr(server_args, "dllm_algorithm", None)
-        and not priority_preemption
+    checks = (
+        (
+            worker_type == WorkerType.Aggregated
+            and _supports_engine_generate(input_type, output_type, worker_type)
+            and not any(needs or ()),
+            "requires an aggregated token-input worker with no downstream workers",
+        ),
+        (
+            getattr(server_args, "device", None) == "cuda"
+            and torch.version.cuda is not None,
+            "requires an NVIDIA CUDA device",
+        ),
+        (gateway_workers == 1, "requires one gateway worker"),
+        (
+            sglang_dp_layout(server_args) == (1, False),
+            "requires one data-parallel rank with attention DP and elastic EP disabled",
+        ),
+        (
+            not getattr(server_args, "speculative_algorithm", None),
+            "requires no speculative decoding",
+        ),
+        (
+            not getattr(server_args, "dllm_algorithm", None),
+            "requires no diffusion execution",
+        ),
+        (not priority_preemption, "requires no priority preemption"),
+        (
+            not (
+                getattr(server_args, "enable_lora", False)
+                or getattr(server_args, "lora_paths", None)
+            ),
+            "requires no LoRA adapters",
+        ),
     )
-    if not eligible:
-        return False
+    for valid, reason in checks:
+        if not valid:
+            logging.warning("Decision scoring is disabled: %s", reason)
+            return False
+
+    for field in (
+        "nnodes",
+        "tp_size",
+        "pp_size",
+        "ep_size",
+        "dcp_size",
+        "attn_cp_size",
+    ):
+        size = getattr(server_args, field, 1)
+        if type(size) is not int or size != 1:
+            logging.warning("Decision scoring is disabled: requires %s=1", field)
+            return False
+
     installed = version("sglang")
     if (
         re.fullmatch(r"(?:0\.5\.(?:19|22|23)|1\.0\.0)(?:\+cu[0-9]+)?", installed)
@@ -174,7 +215,7 @@ def _supports_systemone_serial(
     ):
         logging.warning(
             "Decision scoring is disabled: the serial worker uses SGLang %s; "
-            "the qualified CUDA profiles require SGLang 0.5.19, 0.5.22, 0.5.23, or 1.0.0",
+            "the CUDA profile requires SGLang 0.5.19, 0.5.22, 0.5.23, or 1.0.0",
             installed,
         )
         return False
@@ -302,19 +343,26 @@ async def _register_model_with_runtime_config(
             json.dumps(True),
         )
         logging.info("Published SGLang engine-native generate capability")
-        if _supports_systemone_serial(
-            server_args, input_type, output_type, worker_type
-        ):
-            runtime_config.set_engine_specific(
-                SGLANG_SYSTEMONE_SERIAL_V1, json.dumps(True)
-            )
-            logging.info(
-                "Published SGLang %s System One capability: the entire worker, "
-                "including chat and completions, is serialized with overlap disabled; "
-                "isolate decision workers with a separate served-model name or "
-                "namespace-scoped frontend for this low-throughput profile",
-                version("sglang"),
-            )
+    if (
+        runtime_config is not None
+        and engine is not None
+        and _supports_systemone_serial(
+            server_args,
+            input_type,
+            output_type,
+            worker_type,
+            needs=needs,
+            gateway_workers=effective_gateway_workers(server_args, dynamo_args),
+        )
+    ):
+        runtime_config.set_engine_specific(SGLANG_SYSTEMONE_SERIAL_V1, json.dumps(True))
+        logging.info(
+            "Published SGLang %s System One capability: the entire worker, "
+            "including chat and completions, is serialized with overlap disabled; "
+            "isolate decision workers with a separate served-model name or "
+            "namespace-scoped frontend for this low-throughput profile",
+            version("sglang"),
+        )
     # Configure the Rust frontend's media decoder so it ships pre-decoded
     # media via NIXL RDMA instead of forwarding raw URLs / base64 to us.
     media_decoder = None
