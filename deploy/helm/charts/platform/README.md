@@ -19,7 +19,7 @@ limitations under the License.
 
 A Helm chart for NVIDIA Dynamo Platform.
 
-![Version: 1.8.0](https://img.shields.io/badge/Version-1.8.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
+![Version: 1.9.0](https://img.shields.io/badge/Version-1.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
 
 ## 🚀 Overview
 
@@ -103,6 +103,416 @@ Releases are listed newest first. Read bottom-up through releases newer than you
 up to your target version. Each entry describes changes introduced in that release. Releases and
 categories without migration notes recorded here are omitted. For supported Grove and KAI Scheduler
 versions, see the [compatibility matrix](#kai-scheduler-and-grove-configuration).
+
+### Unreleased
+
+#### API Availability
+
+##### DGDR v1beta2 Available by Default
+
+**Change:** The operator installs and serves the DGDR v1beta2 Request, Run, and Candidate APIs
+and starts their controllers without a feature gate. The API is available but not feature complete.
+Existing v1beta1 Requests retain their API and behavior; the Request storage version and conversion
+contract are unchanged.
+
+**Affected:** All operator installations, including those that previously left
+`dynamo-operator.dgdrV1Beta2.enabled` unset or set it to `false`. Installations with
+`dynamo-operator.upgradeCRD=false`, including namespace-restricted operators, require the matching
+CRDs to be installed before upgrading the operator.
+
+**Action:** Remove `--dgdr-v1beta2-enabled` from custom operator and CRD-installer commands.
+Ordinary Helm upgrades remove the flag automatically. Remove `dynamo-operator.dgdrV1Beta2.enabled`
+and `dynamo-operator.dgdrV1Beta2.plannerLiveRetune` from your Helm overrides. On install or
+upgrade, every Planner ServiceAccount can create DGDR Requests, read Runs and Candidates, and
+get, create, update, or delete any Lease in its namespace, even when the old values are `false`.
+Enable experimental live retune per deployment with `retune.executor: dgdr` in the Planner config.
+
+#### CRD and admission breaking changes
+
+##### DynamoPoolRelay cluster IDs are DNS-1123 subdomains
+
+**Change:** A `DynamoPoolRelay`'s `spec.clusterId` must be a DNS-1123 subdomain of at most 128
+characters: lowercase letters, digits, `-` and `.`, starting and ending with a letter or digit.
+This is the format of a cluster's ID in its ClusterSet, which the operator compares `clusterId`
+with. Earlier operators accepted any value of 1 to 128 characters without surrounding white space.
+
+**Affected:** Relays whose `clusterId` has another character, such as an uppercase letter, `_`,
+`/`, or a space.
+
+**Action:** Give such a relay a `clusterId` in the format before you create it again or set
+`globalDiscovery` on it. Changing `clusterId` restarts the relay's Pods.
+
+**Existing deployments:** Installing the CRDs does not rewrite stored relays, and the operator
+keeps running such a relay. The API server accepts other updates to it while `clusterId` is
+unchanged, through CRD validation ratcheting: the `CRDValidationRatcheting` feature gate, on by
+default from Kubernetes 1.30 and always on from 1.33. The platform's CRDs need that feature;
+without it, the API server rejects the `DynamoGraphDeployment` CRD. The API server still rejects
+`globalDiscovery` on such a relay until its `clusterId` has the format.
+
+##### Reserved DGDR null-deletion directives
+
+**Affected:** Existing DGDR v1beta2 Requests and Runs whose
+`spec.aisim.inputOverrides` contains a `$null` key.
+
+**Change:** `$null` is reserved for the exact deletion marker `{$null: true}` as an
+object-field value outside arrays. Other values, additional keys in the marker
+object, a marker at the document root, and markers anywhere below an array are
+rejected. This syntax validation also applies to updates with unchanged specs,
+including metadata-only updates. Native JSON nulls retain their existing behavior.
+
+**Action:** Before upgrading, remove invalid `$null` uses from Requests or replace
+field deletions with native nulls submitted through `kubectl create` or
+`kubectl apply --server-side`. Finish or cancel active affected Runs, then delete
+every Run containing invalid directives while the old operator is installed,
+because Run specs are immutable. Adopt `{$null: true}` only after upgrading;
+operators predating this support do not interpret the alias.
+Valid stored override documents are not rewritten and serving workloads are not
+rolled by this change.
+
+#### Operator behavior breaking changes
+
+##### PoolRelay Deployments drop fields that their spec no longer sets
+
+**Change:** The operator now removes a field from a `DynamoPoolRelay`'s Deployment once the
+relay's spec stops setting it. Earlier operators kept every field that the Deployment was created
+with.
+
+**Affected:** A relay whose spec changed since its Deployment was created, so that the Deployment
+kept a field the spec no longer sets: for example, an env entry removed from `podTemplate`,
+narrowed resources, or an image moved off `:latest`, which kept `imagePullPolicy: Always`. The
+first reconcile after the upgrade removes that field, and the relay's Pods restart once. Relays
+whose Deployments match their spec do not restart.
+
+**Action:** None. To see beforehand which relays restart, compare each relay's `podTemplate` with
+its `<name>-pool-relay` Deployment.
+
+##### LPX units-only deployment contract
+
+**Change:** LPX reconciliation reads `deployment.v1.capnp.bin` with explicit `lpuUnits`.
+The operator no longer reads `manifest.v2.capnp.bin` or legacy placement fields,
+and it no longer generates placement ConfigMaps under `/configs`. Only a hybrid LPX build has a
+conductor role: an LPU-only build serves from a `runtime` init container in its agent template.
+
+**Affected:** Every existing LPX deployment must be deployed again. Bundles that have no
+`deployment.v1.capnp.bin` or no `lpuUnits`, including bundles that have only
+`manifest.v2.capnp.bin`, must also be recompiled. Bundles that already contain
+`lpuUnits` can be used as they are.
+
+**Action:**
+
+1. Recompile the affected models with a compiler that writes `lpuUnits`, and record the new
+   build IDs.
+2. With the old operator and the old LPU scheduler still installed, delete each DGD that has an
+   LPX component. Wait until its `LpuPipelineRequest` objects and Pods are gone. Rolling overlap
+   across this upgrade is not supported.
+3. Upgrade the operator and the LPU scheduler together. Install a compatible scheduler version with an
+   `LpuPipelineRequest` CRD that has no `allocationMetadata` and `compilerPartitionId`
+   fields. This command prints `0` for a compatible CRD:
+
+   ```bash
+   kubectl get crd lpupipelinerequests.scheduling.lpu.nvidia.com -o json | grep -c -e allocationMetadata -e compilerPartitionId
+   ```
+
+4. Update each DGD manifest: set the new `buildId`, use runtime images that read placement from
+   `lpuUnits`, and remove each `/configs` mount and its volume. For an LPU-only build, also
+   move serving from the conductor to the agent:
+   - For an LPU-only component that serves its own endpoint, remove its conductor role and add
+     the `runtime` init container to its agent template.
+   - When two LPU-only components share one speculative engine, remove the target's conductor
+     role and add `runtime` only to the target's agent template, with
+     `--model-path $(LPX_TARGET_MODEL_PATH)/tokenizer`. Leave the draft's agent template without
+     `runtime`: a draft that has the sidecar becomes a second, independent engine.
+   - Add `--node-rank $(GROVE_PCLQ_POD_INDEX)` to the arguments of the `runtime` init container:
+     each Agent Pod of a serving component runs the sidecar, and without a rank every sidecar
+     serves as rank 0.
+   - When `--model-path` points into the compiled model directory, mount the `model-storage`
+     volume of `main` read-only in `runtime`, at the same `mountPath` and `subPath`, in addition
+     to the volume that the two containers share to reach the engine.
+   - When the agent template sets `hostNetwork: true`, declare a `readinessProbe` on `runtime`
+     itself: an HTTP GET on the sidecar's system health path (`/health` by default), on the fixed
+     port in `DYN_SYSTEM_PORT`. The operator injects no probe into a host-network Pod, so without
+     this probe the Pod is ready before the sidecar serves.
+5. Apply the DGD manifests.
+
+A bundle that has no `lpuUnits` fails reconciliation with a message that contains
+`config.lpuUnits is empty; recompile the model with LPU units`. The operator creates no
+workload for that bundle.
+
+A manifest that keeps a conductor role on an LPU-only build, alone or in a speculative pair, passes
+admission and fails reconciliation with a message that contains
+`conductor requires a hybrid build`.
+
+> [!WARNING]
+> Remove `/configs` mounts and their volumes before you create the workloads again. The operator
+> no longer rejects them. A `main` container mount named `config` that has no volume is treated
+> as any other mount without a volume: the operator adds a PersistentVolumeClaim volume with the
+> claim name `config`, and the Pods stay Pending unless that claim exists.
+
+**Existing deployments:** An LPX workload that the old operator created does not continue across
+this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
+
+#### Dependency compatibility
+
+##### AISimulate 0.15.0.dev202612010000000115
+
+**Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
+`0.15.0.dev202611130000000104`. Planner, the DGDR profiler, and mocker workers run the AISimulate
+that their image installs. On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sxm`, `h200_sxm`,
+`l40s`, and `rtx_pro_6000_server`, the new release accepts these backend versions:
+
+| Backend | Accepted versions | No longer accepted |
+|---|---|---|
+| vLLM | 0.30.0, 0.32.0 (current) | 0.24.0, 0.31.0 |
+| SGLang | 0.5.21, 0.5.23 (current) | 0.5.14 |
+| TensorRT-LLM | 1.3.0rc29, 1.4.0rc2 (current) | 1.3.0rc20 |
+
+`a100_sxm` and `b60` keep their versions. The profiler writes the current version into
+`--ais-perf-model`, so newly generated deployments move to the versions marked current. An
+execution profile loads only when the pinned release compiles the same engine as the one recorded in
+the profile, so profiles generated with the old pin can fail to load, although both releases use
+engine spec schema version 30.
+
+The new release no longer packages its operation-latency tables. The first process in a container
+that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
+revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim/data`), and verifies their
+hashes. The download is about 250 MiB, and the tables that the process then writes next to it take
+about 250 MiB more. Later processes that share the cache make no network call. Without the tables,
+a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=1`, fails with
+`MissingDataError`.
+
+**Affected:**
+
+- Planner configurations whose `ais_perf_model` entries set a `backend_version` that the new
+  release no longer accepts. They fail with `UnlistedQueryVersionError`.
+- Planner configurations that load an execution-profile dataset generated with the old pin. Loading
+  can fail with `compiled baseline differs from the profile basis`.
+- Mocker workers whose `--ais-perf-model` sets a version that the new release no longer accepts.
+- Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model, and frontend
+  and standalone router Pods that run with `--router-prefill-load-model ais`, when they cannot
+  reach `huggingface.co` or set `HF_HUB_OFFLINE=1`. Every `deploy-v1beta1*.template.yaml` under
+  `recipes/templates/` sets `HF_HUB_OFFLINE=1` on every component.
+
+**Action:**
+
+1. Download or generate each execution-profile dataset again with the new pin. Then restart
+   Planner, which prepares a dataset only when its configured source changes.
+2. Set each explicit `backend_version` to a version that the new release accepts and that matches
+   your workers. If your workers run the current version, you can use `current`:
+
+   ```diff
+    ais_perf_model:
+      - worker_type: prefill
+        model: Qwen/Qwen3-0.6B
+        system: b200_sxm
+        backend: vllm
+   -    backend_version: 0.24.0
+   +    backend_version: current
+   ```
+
+   This field selects AISimulate performance data. It does not upgrade the inference engine. The
+   new release has no data for the versions that it no longer accepts. If your workers keep such a
+   version, select the accepted version that is closest to it.
+3. Where those Pods cannot reach `huggingface.co` or set `HF_HUB_OFFLINE=1`, download the dataset
+   revision that the release pins on a host that can, mount it into the Pods, and set
+   `AISIM_OP_LATENCY_LOCAL` to that directory. `aisim data fetch --category op-latency` downloads
+   that revision into `AISIM_DATA_CACHE`, under `ai-dynamo__aisim-data/<commit>`, and
+   `aisim_core.data.default_systems.op_latency_pin()` returns the repository and the commit.
+   `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts elsewhere,
+   point `AISIM_DATA_CACHE` at a persistent volume.
+
+**Existing deployments:** A running DGD keeps the AISimulate version of the images that it names
+until you change those images. An operator upgrade alone moves new profiling work to the new pin:
+v1beta2 Runs, and v1beta1 Requests created without `spec.image`, use
+`dynamo-operator.controllerManager.manager.dgdrDefaultImage`, or `dynamo-planner:<chart appVersion>`
+when that value is empty. v1beta1 Requests that set `spec.image` keep that image.
+
+##### Grove prerequisite for upgrades from 1.8.x
+
+The external Grove upgrade preflight requires Grove `v0.2.1-beta1` or later. If
+your 1.8.x installation uses an older external Grove version, upgrade Grove and
+its CRDs before upgrading Dynamo. See the [Grove and KAI Scheduler upgrade notes](#grove-and-kai-scheduler).
+
+### v1.8.0
+
+#### CRD and admission breaking changes
+
+##### Backend framework resolution failures rejected on admission
+
+**Change:** Admission resolves `spec.backendFramework` the same way rendering does and rejects a
+DGD or DCD that rendering cannot resolve. Previously, admission accepted the resource and the
+failure appeared later as a failed status. The error is reported on `spec.backendFramework`.
+
+**Affected:** DGDs and standalone DCDs in one of these states:
+
+- `spec.backendFramework` names a different framework than the Dynamo launcher
+  (`python -m dynamo.<backend>`) in a worker's `main` container.
+- `spec.backendFramework` is omitted and one worker command contains more than one Dynamo launcher.
+- The Pod templates of one component detect different frameworks.
+- `spec.backendFramework` is omitted and the workers of one DGD detect different frameworks.
+
+**Action:** Make `spec.backendFramework` and the worker commands name one framework. A DGD has one
+backend framework; deploy workers of different frameworks as separate DGDs.
+
+**Existing deployments:** A stored resource in one of these states already fails to render. After
+the upgrade, admission also rejects updates to it until the update corrects the field or the
+command. Deletion is not affected.
+
+#### Operator behavior breaking changes
+
+##### Live Retune uses explicit component wiring
+
+**Change:** Live Retune consumes a versioned semantic launch contract instead of recognizing manually
+authored trace environment variables, PVC mounts, router arguments, and admin-port declarations. The
+deployment setting belongs to a `planner` component, not the DGD root or `experimental`:
+
+```yaml
+spec:
+  components:
+    - name: optimizer
+      type: planner
+      retune:
+        enabled: true
+        traceStorage:
+          claimName: request-traces
+        router: # Optional startup values, not Planner search domains.
+          overlapScoreCredit: 1.0
+          prefillLoadScale: 1.0
+          temperature: 0.0
+```
+
+**Required action for Live Retune users:** First finish router rollback and Retune cleanup with
+the old Planner, including removal of its Retune Leases. Old deployed state does not record its
+historical frontend binding; the new Planner retains that state rather than guessing from the
+current target. After upgrading the operator, enable the setting before starting the new Planner
+and reference an existing writable ReadWriteMany trace PVC in the DGD namespace.
+The graph must contain exactly one component of type `frontend` and exactly one Planner component
+while Retune is enabled. The operator mounts the claim at `/trace` in both components, owns the trace bindings and
+frontend admin listener, sets existing frontend router environment variables, and supplies the
+semantic contract to the Planner. Status publishes only the acknowledged target `configHash`;
+role-PodSpec status is not needed. The frontend uses its existing configuration API. Other router
+settings must remain at ordinary SDK defaults; contradictory command-line or policy-file overrides
+are not validated by this wiring. Existing explicit Planner trace-storage settings must agree
+with the launch binding. Restrict access to frontend admin
+port `8002`; the current listener is unauthenticated and no NetworkPolicy is created automatically.
+
+Retune state now checkpoints the previous wiring and router process identities in Lease format v2.
+The new Planner reads v1 state, but older Planners cannot read v2 state. Before downgrading,
+use the new Planner to finish rollback and cleanup, then remove its Retune Leases.
+
+**Existing deployments:** An absent or disabled component setting leaves workload templates
+unchanged. Ordinary replica autoscaling needs no Retune setting. A new Planner image cannot activate
+Live Retune from a manual trace recipe alone. Enabling, disabling, or changing the setting updates
+the affected frontend and Planner templates and follows their normal rollout behavior. The operator
+does not change search domains, scaling flags, or optimization strategy in the Planner configuration.
+Replica-only scaling leaves the semantic binding unchanged. A configuration change fences old
+Planner processes from launching new windows; cleanup retains the prior binding and process IDs.
+
+##### Environment variable order in newly created DGDs
+
+**Change:** For DGDs whose `nvidia.com/dynamo-operator-origin-version` annotation is 1.8.0 or later,
+the operator preserves source-list order and topologically orders references between environment
+layers. Precedence is operator defaults, DGD-level `spec.env`, then the selected component or role
+PodTemplate's container `env`. A specific definition replaces the entire general definition,
+including `valueFrom`, without emitting duplicate names for a cross-layer override. Existing
+operator-owned topology, GMS, and per-engine failover bindings remain authoritative.
+
+Layers may be interleaved: a general variable referencing a component override follows that
+override. Independent entries use their original input order, not alphabetical name order.
+Cycles and conflicts with local list order fail rendering with a source-path diagnostic.
+Generated DCDs now retain graph defaults in a separate `spec.env`, supported natively in both
+served DCD API versions. Previously these defaults were flattened into each PodTemplate.
+
+**Affected:** Newly created DGDs whose environment lists depend on alphabetical sorting or contain
+cross-layer overrides or references. Within one input list, Kubernetes still leaves a forward
+reference literal unless an external value is available; those entries are not reordered.
+The operator does not fetch ConfigMaps or Secrets for sorting.
+
+Order-only environment edits propagate to workloads for these origins. The NIXL exporter-port lookup
+replays known references without rewriting the manifest or requiring runtime inputs to be
+resolvable. SGLang keeps existing port declarations when the NIXL exporter base port is unknown;
+automatic scrape-port alignment is not guaranteed in that case. Known invalid ports still fail.
+
+**Action:** Review `spec.env` and each `podTemplate.spec.containers[*].env` list. Declare a source
+variable before dependent variables within the same list. Use component entries to override graph
+defaults; dependent entries in other layers will reference the effective override. Do not depend
+on retaining a lower-layer definition to expand a same-named self-reference. For example:
+
+```yaml
+spec:
+  env:
+    - name: MODEL_ROOT
+      value: /models
+    - name: MODEL_PATH
+      value: "$(MODEL_ROOT)/model"
+  components:
+    - name: worker
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              env:
+                - name: MODEL_ROOT
+                  value: /fast/models
+```
+
+The effective `MODEL_ROOT` precedes `MODEL_PATH`, which expands to `/fast/models/model`.
+
+**Root-list validation:** DGD `spec.env` (`spec.envs` in `v1alpha1`) requires unique names on
+create and whenever that list changes, regardless of origin. DCD root `spec.env` applies this
+rule only when its effective operator origin is 1.8.0 or later. **For origins 1.8.0 and later,
+both resources reject duplicates even on updates that leave the list unchanged.** Repair stored
+duplicates before unrelated updates; the operator does not silently de-duplicate them. Earlier
+or missing DGD origins retain a pre-existing duplicate list only when the complete ordered list
+is unchanged; changing a value, source, order, or member requires unique names throughout.
+Overrides between layers remain allowed. The root OpenAPI list schema is unchanged so it does
+not reject unchanged legacy-origin duplicates before webhook ratcheting runs.
+
+New or changed root entries must not combine a non-empty `value` with `valueFrom`. Alpha
+component `envs` lists also require unique names and valid value/source combinations on create
+or list changes. Only earlier or missing origins can retain an unchanged existing list with
+duplicates; origins 1.8.0 and later reject it. Cross-layer overrides remain valid.
+
+**Existing deployments:** DGDs created by an operator older than 1.8.0, or without the origin
+annotation, retain the legacy sorted and de-duplicated output. An operator-only upgrade does not
+reorder their rendered environment lists or roll their workloads for this change. Deleting and
+recreating a DGD under 1.8.0 or later opts it into the new behavior and causes workload downtime.
+To preserve availability, create a new DGD under a different name and migrate traffic before
+deleting the old DGD.
+
+**Before downgrading to 1.7:** Standalone DCD root `spec.env` is new in 1.8 in both served API
+versions; 1.7 cannot retain this field. While 1.8 is still running, move required defaults into
+each consuming `main` and `runtime` container's `env`, including role templates, preserving
+container-specific overrides. Remove root `spec.env` and verify the resulting workloads before
+downgrading. Also remove dependencies on the new ordering contract: 1.7 sorts and de-duplicates
+environment lists. Do not edit graph-generated child DCDs; configure their parent DGD instead.
+
+#### New behavior
+
+##### Opt-in backend framework change
+
+**Change:** A DGD can change `spec.backendFramework` after creation when it carries the annotation
+`nvidia.com/enable-backend-framework-change: "true"`. A change that selects a different backend
+framework rolls the workers out as a new worker generation. This is experimental.
+
+**Affected:** DGDs that set the annotation. Without it, `spec.backendFramework` stays immutable.
+Admission rejects the change for a DGD with a Planner component, a multinode component, a worker
+with `experimental.checkpoint` enabled, or a worker with `experimental.failover` or
+`experimental.gpuMemoryService`.
+
+**Action:** None. To change the backend framework of a DGD, set the annotation and change
+`spec.backendFramework` together with the worker launcher command.
+
+#### Dependency compatibility
+
+##### Grove and KAI Scheduler
+
+Dynamo 1.8.0 bundles Grove `v0.2.1-beta1` and KAI Scheduler `v0.19.1`.
+The external Grove upgrade preflight requires `v0.2.1-beta1` or later. Upgrade
+externally managed Grove and its CRDs before upgrading Dynamo. For separately
+managed KAI Scheduler, use the bundled version as the reference and retain the
+[KAI staleness setting](#v150) when using Grove's KAI backend.
+If the KAI CRD upgrade hook reports stale stored versions, finish migrating the
+affected resources to the current storage version before retrying the Helm upgrade.
 
 ### v1.7.0
 
@@ -708,12 +1118,12 @@ Kubernetes: `>=1.30.0-0`
 
 | Repository | Name | Version |
 |------------|------|---------|
-| file://components/operator | dynamo-operator | 1.8.0 |
+| file://components/operator | dynamo-operator | 1.9.0 |
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
-| oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.0-beta1 |
+| oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.1-beta1 |
 | oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.2.0 |
-| oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | v0.17.0 |
+| oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | 0.19.1 |
 
 ## Values
 
@@ -723,10 +1133,12 @@ Kubernetes: `>=1.30.0-0`
 | global.nats.install | bool | `false` | Whether this chart should install the bundled NATS subchart. When true, deploys NATS and auto-configures the operator with its address. When false, NATS is not deployed. Use dynamo-operator.natsAddr to point at an external instance if you are bringing your own NATS. NATS is optional because the default request and event planes use TCP and ZMQ, respectively. |
 | global.kai-scheduler.install | bool | `false` | Whether this chart should install the bundled kai-scheduler subchart. When true, deploys kai-scheduler and its CRDs. Integration is automatically enabled. NOTE: For production environments, it is recommended to install kai-scheduler separately. |
 | global.kai-scheduler.enabled | bool | `false` | Whether to enable Kai Scheduler integration (queue creation, schedulerName injection). Set to true when kai-scheduler is available in the cluster (installed externally). Automatically enabled when install=true. The operator uses this to decide whether to inject schedulerName and queue labels into pod templates. |
+| global.kai-scheduler.schedulerName | string | `"kai-scheduler"` | Scheduler name the operator sets on Grove pods when KAI integration is enabled. A custom name requires install=false and a Grove version that maps the name to its KAI backend; this setting does not reconfigure Grove or KAI. |
 | global.volcano-scheduler.enabled | bool | `false` | EXPERIMENTAL: Whether to enable Volcano scheduler integration for Grove PodCliqueSets. Set to true when Volcano is available in the cluster and Grove is configured with Volcano scheduler support. The operator uses this to inject schedulerName and map nvidia.com/volcano-queue to Grove's Volcano queue annotation. |
 | global.grove.install | bool | `false` | Whether this chart should install the bundled Grove subchart. When true, deploys the Grove operator cluster-wide. Integration is automatically enabled. NOTE: For production environments, it is recommended to install Grove separately. |
 | global.grove.enabled | bool | `false` | Whether to enable Grove integration (multinode orchestration via PodCliqueSets). Set to true when Grove is available in the cluster (installed externally). Automatically true when install=true. The operator uses this to decide whether to create PodCliqueSets for multinode deployments. |
 | global.snapshot.install | bool | `false` | Whether this chart should install the bundled Snapshot subchart (github.com/ai-dynamo/snapshot): its operator, node agent, and CRDs. NOTE: For production environments, it is recommended to install Snapshot separately. |
+| dynamo-operator.dgdr.outputCopierImage | string | `""` | Complete output-copier image reference for v1beta1 DGDR profiling Jobs. Empty uses the operator default; per-DGDR image overrides take precedence. See "DGDR Output-Copier Image" in the platform chart README for image requirements. |
 | dynamo-operator.grovePreflight.enabled | bool | `true` | Validate externally managed Grove before installing/upgrading the operator. Disable only with a separate compatibility gate. |
 | dynamo-operator.grovePreflight.image | string | `"docker.io/library/python:3.12-slim"` | Image containing Python 3 (standard library only). Override for an internal registry. |
 | dynamo-operator.grovePreflight.imagePullSecrets | list | `[]` | Existing pull secrets for the Grove preflight image. |
@@ -745,8 +1157,6 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.upgradePreflight.checks.upgradePath.job | object | `{}` | Per-check overrides of upgradePreflight.job. Unspecified fields inherit the shared defaults; affinity, podSecurityContext, and imagePullSecrets replace them as whole values. |
 | dynamo-operator.upgradePreflight.checks.upgradePath.unsupportedUpgradeOverride | string | `""` | Target minor (N.M) allowed for an otherwise unsupported forward upgrade. The value is ignored for other target minors and never bypasses other checks. |
 | dynamo-operator.upgradePreflight.checks.upgradePath.unsupportedDowngradeOverride | string | `""` | Target minor (N.M) allowed for an otherwise unsupported downgrade. The value is ignored for other target minors and never bypasses other checks. |
-| dynamo-operator.dgdrV1Beta2.enabled | bool | `false` | EXPERIMENTAL, DEVELOPMENT CLUSTERS ONLY: Serve the unfinished DGDR v1beta2 Request API with conversion and install the Run and Candidate APIs. Run and Candidate objects are persisted in etcd; incompatible schema changes may make them unreadable or block future CRD upgrades. When true, the operator reconciles v1beta2 Requests into Runs and executes each Run as an AISimulate planner Job with a publisher sidecar that persists deployment Candidates. |
-| dynamo-operator.dgdrV1Beta2.plannerLiveRetune | bool | `false` | EXPERIMENTAL, DEVELOPMENT CLUSTERS ONLY: With dgdrV1Beta2.enabled, grant every Planner ServiceAccount what Planner live retune (retune.executor: dgdr) needs: create, read and delete DGDR v1beta2 Requests, read their Runs and Candidates, and read, create, update and delete any Lease in the namespace. |
 | dynamo-operator.natsAddr | string | `""` | NATS server address for operator communication. When empty, the operator uses bundled NATS only if global.nats.install=true; otherwise NATS is not configured. Format: `nats://hostname:4222` |
 | dynamo-operator.etcdAddr | string | `""` | etcd server address for an external etcd instance. Only needed when using external etcd without the bundled subchart. Format: `http://hostname:2379` or `https://hostname:2379` |
 | dynamo-operator.modelExpressURL | string | `""` | URL for the Model Express server if not deployed by this helm chart. This is ignored if Model Express server is installed by this helm chart (global.model-express.enabled is true). |
@@ -792,6 +1202,7 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.dynamo.serviceMesh.istio.clientCertificate | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS certificate used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.privateKey | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS private key used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.caCertificates | string | `""` | Optional path (in the istio-proxy sidecar's filesystem) to CA certificates used to verify the EPP server certificate. Used only when tlsMode is "MUTUAL". |
+| dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | MCS implementation that imports the exports: "mcs" for the SIG Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of the same name, the operator then creates a ServiceExport for `<DGD name>-pool-relay` and for each frontend component's Service. Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this cluster. Empty exports nothing; clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted. |
 | dynamo-operator.dynamo.metrics.prometheusEndpoint | string | `""` | Endpoint that services can use to retrieve metrics. If set, dynamo operator will automatically inject the PROMETHEUS_ENDPOINT environment variable into services it manages. Users can override the value of the PROMETHEUS_ENDPOINT environment variable by modifying the corresponding deployment's environment variables |
 | dynamo-operator.dynamo.mpiRun.secretName | string | `"mpi-run-ssh-secret"` | Name of the secret containing the SSH key for MPI Run |
 | dynamo-operator.webhook.certificateSecret.name | string | `"webhook-server-cert"` | Name of the Kubernetes secret containing webhook TLS certificates. The secret must contain three keys: tls.crt (server certificate), tls.key (server private key), and ca.crt (Certificate Authority certificate). |
@@ -820,6 +1231,42 @@ Kubernetes: `>=1.30.0-0`
 | kaiQueueWait.affinity | object | `{}` | Affinity for the wait Job. Tolerations are inherited from kai-scheduler.global.tolerations. |
 | kaiQueueWait.podSecurityContext | object | `nil` | Full replacement of the wait pod security context. Null defaults to runAsNonRoot=true, runAsUser=65532 and seccompProfile.type=RuntimeDefault. On OpenShift, supply a context without runAsUser for admission to assign it. |
 | etcd.image.repository | string | `"bitnamilegacy/etcd"` | following bitnami announcement for brownout - https://github.com/bitnami/charts/tree/main/bitnami/etcd#%EF%B8%8F-important-notice-upcoming-changes-to-the-bitnami-catalog, we need to use the legacy repository until we migrate to the new "secure" repository |
+
+### DGDR Output-Copier Image
+
+The v1beta1 DGDR profiling Job's `output-copier` sidecar relays profiler status and writes
+results to a ConfigMap. Configure it with `dynamo-operator.dgdr.outputCopierImage`.
+Omitting the value or setting it to `""` keeps the default `bitnami/kubectl:latest`.
+To use a private registry or another kubectl image, set a complete image reference:
+
+```yaml
+dynamo-operator:
+  dgdr:
+    outputCopierImage: registry.example.com/tools/kubectl:approved
+```
+
+Replace the example reference with your image's repository and tag or digest. If you pin by digest
+and mirror the image, copy the full manifest list so the multi-architecture digest stays the same;
+otherwise use the digest your registry reports for the copy. With the [standalone operator chart](components/operator/README.md#installation),
+use `dgdr.outputCopierImage`. Both set `OperatorConfiguration.dgdr.outputCopierImage`.
+
+Custom images must provide `/bin/sh` with `set -o pipefail` support (for example bash),
+`kubectl`, and `date`, `grep`, `awk`, `tr`, `sed`, `cat`, and `sleep`, all usable by the
+non-root UID/GID 1000 the container runs as. Choose a kubectl version compatible with your
+Kubernetes API server.
+
+For authenticated registries, create pull Secrets in the DGDR namespace and reference them through
+`spec.overrides.profilingJob.template.spec.imagePullSecrets`. The chart's `imagePullSecrets` apply
+only to the operator Pod. See the [profiler guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md).
+
+A per-request `spec.overrides.profilingJob.template.spec.containers` entry named `output-copier`
+takes precedence. Only `image` and `resources` are merged for that container; other fields remain
+controller-owned.
+
+The profiling Job is created when profiling starts, and an existing Job keeps its image. To use a
+new image after profiling has started, create a new DGDR or delete and recreate the existing DGDR.
+This setting applies to v1beta1 profiling Jobs only. DGDR v1beta2 Runs use the operator image for
+their publisher, so they need no separate image.
 
 ### LPX Integration
 
@@ -890,6 +1337,8 @@ For **production environments**, Kai Scheduler and Grove should be installed sep
 | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 | 1.7.x           | >= v0.17.0    | >= v0.2.0-beta1 |
+| 1.8.x           | v0.19.1       | >= v0.2.1-beta1 |
+| 1.9.x           | v0.19.1       | >= v0.2.1-beta1 |
 
 Upgrade Grove in lockstep with Dynamo while Grove APIs are not stable. See the
 [v1.4.0 upgrade notes](#v140) for the topology API transition and the
@@ -907,6 +1356,48 @@ global:
   grove:
     enabled: true   # Enables multinode orchestration via PodCliqueSets
 ```
+
+To use a KAI-compatible scheduler under a different name (for example, Run:ai),
+install it separately and set its name:
+
+```yaml
+global:
+  kai-scheduler:
+    install: false        # A custom name requires an externally managed scheduler
+    enabled: true
+    schedulerName: runai-scheduler
+  grove:
+    enabled: true
+```
+
+> [!WARNING]
+> This setting changes only the scheduler name in Dynamo's pod templates. It does not
+> rename or reconfigure KAI or Grove. Before using a custom name, confirm that your Grove
+> version maps that name to its KAI backend and that the scheduler reads Grove's PodGroups
+> and queue metadata. The bundled Grove KAI profile is named `kai-scheduler`
+> and does not support a custom name. Changing this value alone does not enable Run:ai.
+> Custom KAI scheduler identity support is tracked in
+> [Grove PR #962](https://github.com/ai-dynamo/grove/pull/962); verify release availability
+> before choosing an external Grove version.
+
+The default is `kai-scheduler`. An empty value also uses that default. For a directly
+managed `OperatorConfiguration`, set `orchestrators.kaiScheduler.schedulerName` instead.
+Names must be DNS subdomains, like `PodSpec.schedulerName`: lowercase letters, digits,
+`-` and `.`, at most 253 characters, with each dot-separated part starting and ending
+in a letter or digit. An invalid name such as `Runai_Scheduler` stops the operator at
+startup with an error on `orchestrators.kaiScheduler.schedulerName`.
+
+The operator sets `schedulerName` and the `kai.scheduler/queue` label when a component
+omits `schedulerName` or sets it to the configured name. A component that sets a
+different scheduler name is left unchanged, without injecting a KAI queue label.
+The queue comes from the DGD's `nvidia.com/kai-scheduler-queue` annotation (default
+`dynamo`), and the operator checks that the KAI Queue exists.
+
+> [!NOTE]
+> Changing the configured scheduler name can change the pod templates and roll Grove
+> workloads using the KAI integration. Explicit component overrides selecting another
+> scheduler stay unchanged. Coordinate the change with your scheduler and Grove
+> configuration. Leaving the value unset keeps current templates.
 
 Volcano:
 

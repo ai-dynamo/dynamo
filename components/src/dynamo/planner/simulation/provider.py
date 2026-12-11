@@ -8,19 +8,15 @@ from __future__ import annotations
 import itertools
 import math
 import os
-import warnings
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
 from typing import Any, cast
 
-from aisimulate.config.common import Choices, IntegerRange, NumericRange
-from aisimulate.config_adapter import (
-    PredictionAdapterContext,
-    RecommendationAdapterContext,
-)
-from aisimulate.sweeper.provider import (
+from aisim.config.common import Choices, IntegerRange, NumericRange
+from aisim.config_adapter import PredictionAdapterContext, RecommendationAdapterContext
+from aisim.sweeper.provider import (
     AdapterReplaySpec,
     AdapterSearchPlan,
     CandidateContext,
@@ -572,12 +568,6 @@ def _retune_sweep_replay(
     )
 
 
-_LEGACY_PRESET_REMOVAL_NOTE = (
-    "Legacy flat Dynamo Planner Sweeper preset fields are deprecated and will be "
-    "removed after the 1.5 release. Nest choices under each sub-item's 'preset' field."
-)
-
-
 class PlannerSearchSpace(BaseModel):
     """Validated Planner-owned search space."""
 
@@ -608,8 +598,9 @@ class PlannerSearchSpace(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _upgrade_legacy_flat_presets(cls, data: Any) -> Any:
-        # Backward compatibility: remove this conversion after the 1.5 release.
+    def _normalize_search_space(cls, data: Any) -> Any:
+        # Map the public schema onto the internal fields and expand nested
+        # ``preset`` controls.
         if not isinstance(data, Mapping):
             return data
 
@@ -687,30 +678,6 @@ class PlannerSearchSpace(BaseModel):
             | (_PREDICTOR_KEYS - {"load_predictor"})
         ):
             upgraded.pop(public_knob, None)
-        legacy_fields: list[str] = []
-        for name in ("scaling_policy", "fpm_sampling", "load_sensitivity"):
-            value = upgraded.get(name)
-            if value is not None and not isinstance(value, (Mapping, BaseModel)):
-                upgraded[name] = {"preset": value}
-                legacy_fields.append(name)
-
-        if "load_predictor_candidates" in upgraded:
-            if "load_predictor" in upgraded:
-                raise ValueError(
-                    "load_predictor_candidates cannot be combined with load_predictor"
-                )
-            upgraded["load_predictor"] = {
-                "preset": upgraded.pop("load_predictor_candidates")
-            }
-            legacy_fields.append("load_predictor_candidates")
-
-        if legacy_fields:
-            warnings.warn(
-                f"{_LEGACY_PRESET_REMOVAL_NOTE} Legacy fields: "
-                f"{', '.join(legacy_fields)}.",
-                FutureWarning,
-                stacklevel=4,
-            )
         return upgraded
 
     @model_validator(mode="after")

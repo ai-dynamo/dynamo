@@ -23,7 +23,7 @@ impl HintPolicyEntry {
         &self.name
     }
 
-    /// The policy type registered by Dynamo or a linked plugin crate.
+    /// The policy type, one Dynamo ships.
     pub fn policy_type(&self) -> &str {
         &self.policy_type
     }

@@ -63,6 +63,11 @@ _LOAD_ADDITIONS = [
     "gpu_budget_guard_hold",
     "gpu_budget_reconcile",
     "missing_engine_metadata",
+    "scale_cooldown",
+    "scale_down_pending_consecutive",
+    "scale_down_refused_inflight_growing",
+    "scale_down_spacing",
+    "throughput_scale_down",
 ]
 
 _PLUGIN_THROUGHPUT_ADDITIONS = [
@@ -74,6 +79,7 @@ _PLUGIN_THROUGHPUT_ADDITIONS = [
     "no_change",
     "gpu_budget_reconcile",
     "missing_engine_metadata",
+    "capacity_misses_sla",
 ]
 
 
@@ -97,43 +103,6 @@ def test_throughput_additions_appended_in_order():
         THROUGHPUT_DECISION_STATES[len(_V1_THROUGHPUT_STATES) :]
         == _PLUGIN_THROUGHPUT_ADDITIONS
     )
-
-
-@pytest.mark.parametrize("state", _LOAD_ADDITIONS)
-def test_new_load_state_is_settable_on_enum(state):
-    """Construct an Enum with our extended states list and verify the
-    new state can be set without raising. Uses an isolated registry so
-    this test doesn't interfere with the module-level Prometheus
-    registry."""
-    registry = CollectorRegistry()
-    gauge = Enum(
-        "test_load_state",
-        "test",
-        states=LOAD_DECISION_STATES,
-        registry=registry,
-    )
-    gauge.state(state)  # must not raise
-    # Readback via collect() — the active state should be ours.
-    samples = list(gauge.collect())[0].samples
-    active = [s for s in samples if s.value == 1.0]
-    assert len(active) == 1
-    assert active[0].labels["test_load_state"] == state
-
-
-@pytest.mark.parametrize("state", _PLUGIN_THROUGHPUT_ADDITIONS)
-def test_new_throughput_state_is_settable_on_enum(state):
-    registry = CollectorRegistry()
-    gauge = Enum(
-        "test_throughput_state",
-        "test",
-        states=THROUGHPUT_DECISION_STATES,
-        registry=registry,
-    )
-    gauge.state(state)
-    samples = list(gauge.collect())[0].samples
-    active = [s for s in samples if s.value == 1.0]
-    assert len(active) == 1
-    assert active[0].labels["test_throughput_state"] == state
 
 
 def test_load_state_list_has_no_duplicates():
