@@ -1071,7 +1071,15 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
         scheduler_config=SimpleNamespace(
             max_num_seqs=1, scheduler_cls=None, async_scheduling=False
         ),
-        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        device_config=SimpleNamespace(device_type="cuda"),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp_size,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            nnodes=1,
+        ),
         lora_config=None,
         speculative_config=None,
         kv_transfer_config=None,
@@ -1104,6 +1112,9 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
         order.append("shared_engine_factory")
         return engine_client, vllm_config, None
 
+    monkeypatch.setattr(
+        decisions, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
     runtime_condition = decisions._unqualified_runtime_condition
 
     def unqualified_runtime_condition(runtime):
