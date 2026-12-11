@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Deprecations
 subtitle: Breaking changes, deprecations, and removals across Dynamo releases
@@ -16,6 +16,14 @@ This page is the ledger of breaking changes, behavioral changes, and deprecation
 Upgrading? Pick the version you run today to see the dependency migration and the exact reading list.
 
 <UpgradeSelector />
+
+<a id="v190"></a>
+
+## v1.9.0 - Upcoming
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the internal `nvext.frontend_accepts_audio_chunks` signal for `/v1/audio/speech`** ([#20557](https://github.com/ai-dynamo/dynamo/pull/20557)). The frontend no longer sends it, and vLLM-Omni speech workers ignore it. A worker now streams audio chunks for every base64 request at speed 1.0 whose `response_format` is `pcm`, `wav`, or unset (which defaults to `wav`), whichever frontend sent it. The format match is case-sensitive, so `WAV` still returns one complete response. URL delivery, other formats, a speed other than 1.0, and Audex still return one complete response. A frontend older than v1.4 behind a current worker may decode only the first chunk. A client that still sends the key gets it ignored, where a non-boolean value used to return a 400.
+
+  > **Migrate:** Upgrade frontends before workers, or keep frontends within two releases of the workers. Frontends from v1.4 through v1.8 concatenate the chunks and keep working with a current worker.
 
 <a id="v180"></a>
 
@@ -380,10 +388,6 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the C bindings crate `libdynamo_llm` (`lib/bindings/c`)**, which built `libdynamo_llm_capi` and the `llm_engine.h` header. Its only consumer was the Go endpoint picker, which the Rust endpoint picker replaced. The crate was never published to a registry, and no current image ships the library.
 
   > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
-
-<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the internal `nvext.frontend_accepts_audio_chunks` signal for `/v1/audio/speech`** ([#20557](https://github.com/ai-dynamo/dynamo/pull/20557)). The frontend no longer sends it, and vLLM-Omni speech workers ignore it. A worker now streams audio chunks for every base64 request at speed 1.0 whose `response_format` is `pcm`, `wav`, or unset (which defaults to `wav`), whichever frontend sent it. The format match is case-sensitive, so `WAV` still returns one complete response. URL delivery, other formats, a speed other than 1.0, and Audex still return one complete response. A frontend older than v1.4 behind a current worker may decode only the first chunk. A client that still sends the key gets it ignored, where a non-boolean value used to return a 400.
-
-  > **Migrate:** Upgrade frontends before workers, or keep frontends within two releases of the workers. Frontends from v1.4 through v1.8 concatenate the chunks and keep working with a current worker.
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the flat Planner Sweeper preset fields**, deprecated since v1.5.0. The Dynamo Planner search space of the AISimulate Sweeper no longer accepts a bare list for `scaling_policy`, `fpm_sampling`, or `load_sensitivity`, or the `load_predictor_candidates` field. A sweep config that uses them now fails validation instead of being upgraded with a `FutureWarning`. A Sweeper plan whose state was written before v1.5.0 stores the flat fields, so it no longer materializes; generate the search space again.
 
