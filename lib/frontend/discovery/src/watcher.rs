@@ -679,7 +679,7 @@ impl ModelWatcher {
             .await?;
             worker_set.canonical_decision_engine = Some(Arc::new(CanonicalDecisionRouter {
                 router,
-                admitted_ids,
+                admitted_ids: admitted_ids.clone(),
                 generation: cancellation.clone(),
             }));
         }
