@@ -33,11 +33,21 @@ Positive values above a default log a warning. Values above the maximum are clam
 
 Decision capacity rejections carry `Retry-After: 1` and the `rate_limit_exceeded` error code regardless of the configured HTTP status. OpenAI responses expose this code at `error.code`; Jev responses expose it at `code`. An unavailable worker returns `server_error`, not a capacity rejection. A native worker-abort HTTP 503 can also carry `Retry-After`, so the status and header alone do not identify capacity exhaustion.
 
-Raising the input-token limit does not raise every execution limit. Model context capacity, input bytes, tokenization work, and the fixed **16 MiB cumulative encoded-text budget** remain independent. Each question charges its rendered prompt bytes once for initial encoding, once for round-trip validation, and once per candidate label. For 26 labels, this budget permits approximately `16 MiB / 28` rendered bytes summed across questions, regardless of the configured token limit. Higher-byte-per-token text reaches this budget sooner. Rejections identify the encoded-text budget; they use HTTP 422 for Jev and HTTP 400 for OpenAI.
+For causal scoring in the frontend, raising the input-token limit keeps the other execution limits in place. Model context capacity, input bytes, tokenization work, and the fixed **16 MiB cumulative encoded-text budget** remain independent. Each question charges its rendered prompt bytes once for initial encoding, once for round-trip validation, and once per candidate label. For 26 labels, this budget permits approximately `16 MiB / 28` rendered bytes summed across questions, regardless of the configured token limit. Higher-byte-per-token text reaches this budget sooner. Rejections identify the encoded-text budget; they use HTTP 422 for Jev and HTTP 400 for OpenAI.
 
 The protocol ceiling of 255 candidates is not a guarantee that every backend or tokenizer supports that many choices. The vLLM causal profile is limited to 26 candidates using single-letter A–Z labels. Scoring requires distinct single-token labels at the answer position; the effective limit also depends on the tokenizer and rendered prompt. Reduce the candidate count or select another model if label validation fails. Request shape and context checks run before scoring inference.
 
 Question branches in one request share a cache namespace and are pinned to the first branch's worker. Separate API calls receive different random cache namespaces, so repeated inputs do not reuse another request's cached prefixes. Trusted tenant-scoped cross-request reuse is not supported by this profile.
+
+### Canonical decision workers
+
+After initializing its executor, an aggregated worker without required peers can advertise canonical decision support by setting the `worker_canonical_decision_v1` entry in its model runtime configuration. In a Python adapter, import `DECISION_WORKER_V1` and `DecisionWorkerCapabilities` from `dynamo.common.decision`, then call `runtime_config.set_engine_specific(DECISION_WORKER_V1, json.dumps(capabilities))` before registering the model. The capabilities object requires positive integers for `max_questions` and `max_candidates`, a nonempty list of supported `question_types` (`Predicate`, `Choice`, or `Score`) without duplicates, a boolean `measured_cache_reads`, and `prompt_format_version` set to `1`. A worker that supports `Predicate` must allow at least two candidates. When decision APIs are enabled, the frontend rejects a model card with an invalid capability entry.
+
+Dynamo sends the complete validated request with the resolved model name and the input-token budget. The adapter must enforce that limit and the model context limit before starting inference, bound its own preparation work, and cancel and settle engine requests before releasing worker capacity. Use a fresh worker-controlled cache scope per request or disable caching. Caller metadata cannot establish a cache scope. Report measured usage for the complete request.
+
+Canonical decision routing uses round robin when the worker set is configured for KV routing, because the worker, not the frontend, tokenizes the prompt. Other router modes keep their configured policy. In Direct mode, canonical decisions are unavailable, but the model's other serving surfaces still work.
+
+The advertised decision profile participates in the discovery checksum for the entire worker set, including other serving surfaces. To introduce canonical decisions or change a profile while serving traffic, register the new replicas under a different endpoint or namespace, verify readiness, then drain the old replicas. Replicas that advertise different profiles on the same endpoint and serving group cannot join the incumbent group, even with the decision API disabled.
 
 ## HTTP and networking
 
@@ -907,13 +917,13 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: `sglang`, an engine type that a custom image adds through the
-  engine catalog, or the experimental `policy-scheduler` described below. The default `sglang`
-  connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with
-  `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the
-  frontend does not serve an engine that reports it. Direct mode does not accept the other engines
-  that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An unknown type fails startup with the
-  list of accepted ones.
+  Engine type behind `--engine-url`: `sglang` or the experimental `policy-scheduler` described
+  below, which Dynamo ships, or an engine type that a custom image adds through the engine
+  catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
+  or later) started with `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to
+  cumulative output, and the frontend does not serve an engine that reports it. Direct mode does
+  not accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An
+  unknown type fails startup with the list of accepted ones.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
@@ -921,28 +931,33 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
   ```
 
-  The experimental `policy-scheduler` backend serves OpenPI clients at
-  `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
-  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Set `--model-name` to the model
-  name each replica returns from its `Describe` RPC (default `robot-policy`). New WebSocket sessions
-  select the matching replica with the shortest estimated finish time among those that
-  answer `Describe` within 50 ms of the first.
-  Keep a stateful episode on one connection. Each connection allows four outstanding
-  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend supports only
-  `--router-mode round-robin` (the default) or `random`; any other router mode fails at startup.
+  The experimental `policy-scheduler` plugin serves OpenPI clients at
+  `/v1/realtime/robot/openpi?model=<name>`. Each `--engine-url` is one replica implementing
+  `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC and registers under the model name
+  it returns from its `Describe` RPC. Replicas that report the same name serve one policy.
+  Replicas that report different names are separate policies, and a client must then name one
+  with `?model=<name>`. `--model-name` (or `DYN_MODEL_NAME`) does not apply to this backend and
+  fails at startup. Keep a stateful episode on one connection. Each connection allows four
+  outstanding scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend
+  supports `--router-mode round-robin` (the default), `random`, or `least-loaded`; any other
+  router mode fails at startup.
 
   ```bash
   python -m dynamo.frontend --direct --direct-backend policy-scheduler \
-    --engine-url grpc://127.0.0.1:50051 --model-name robot-policy
+    --engine-url grpc://127.0.0.1:50051 --router-mode least-loaded
   ```
 
   The server sends MessagePack metadata first. A stock client can send an observation map
   and receive the policy's packed action. To supply scheduling fields, send a MessagePack
-  array containing `["predict/1", request_id, robot, episode, tick, remaining_ms, observation]`.
+  array containing
+  `["predict/1", request_id, robot, episode, tick, remaining_ms, observation, client_rtt_ms, replan_interval_ms]`.
   Use strings for the IDs, an increasing unsigned integer for the tick, a remaining handoff
   budget in milliseconds (or nil for the scheduler default), and a binary MessagePack
-  observation. A request with no budget, which includes every stock request, fails with
-  `deadline_exceeded` when the scheduler has not replied within 30 seconds.
+  observation. The last two elements are optional: the round-trip latency the client measured
+  and the robot's replan period, each an unsigned integer of milliseconds or nil. Omit both, or
+  only the last. The frontend forwards them to the scheduler as it received them. A request
+  with no budget, which includes every stock request, fails with `deadline_exceeded` when the
+  scheduler has not replied within 30 seconds.
   The reply is `["result/1", request_id, status, action]`. Status is `ok`,
   `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
   error reply has an empty action. A stock client instead receives a text frame naming the
@@ -954,10 +969,15 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   scheduler as the client sent them, and it does not authenticate clients. One client can
   therefore use another robot's IDs, so serve this route only to clients you trust.
 
-  The frontend checks the replicas about once a second; a check waits up to 2 seconds for a
-  replica that does not answer. When none answers three checks in a row (3 to 9 seconds), it
-  stops serving the policy and closes every open session with WebSocket code 1012. It then
-  probes again after a delay of 1 to 30 seconds and serves the policy once a replica answers.
+  The frontend checks each replica about once a second; a check waits up to 2 seconds for a
+  replica that does not answer. A replica that fails a check refuses new sessions until it passes
+  one. A connection routed to it is closed with WebSocket code 1011, and the client should open
+  a new one. After a refusal the router sends that replica no new session for up to
+  `DYN_RUNTIME_INHIBITED_DURATION_SECS` (5 seconds by default; see
+  [Runtime Configuration](runtime-configuration.mdx)). When a replica fails three checks in a
+  row (3 to 9 seconds), the frontend withdraws that replica and closes its open sessions with
+  WebSocket code 1012. It then probes that replica again after a delay of 1 to 30 seconds and
+  serves it again once it answers.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
@@ -967,7 +987,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
   gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
   parsers, so aggregated and disaggregated deployments are listed the same way. For
-  `policy-scheduler`, list one URL per scheduler replica; together they serve one policy.
+  `policy-scheduler`, list one URL per scheduler replica; each replica registers its own endpoint
+  under the model name it reports from `Describe`.
   Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
@@ -1114,9 +1135,13 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/responses/input_tokens` | Estimated input token count for the Responses API |
 | `POST` | `/v1/images/generations` | Image generation; the response carries [image accounting](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md#image-accounting) |
 | `POST` | `/v1/images/edits` | Image editing; see [Image API Compatibility](#image-api-compatibility) |
-| `POST` | `/v1/videos/generations` | Video generation |
-| `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
+| `POST` | `/v1/videos` | Alias for `/v1/videos/sync` |
+| `POST` | `/v1/videos/sync` | Synchronous video generation with a single JSON response by default |
+| `POST` | `/v1/videos/stream` | Experimental Motion JPEG (MJPEG) streaming for workers that emit JPEG frames |
 | `GET` | `/v1/models` | List available models |
+
+Set `"stream": true` in a request to `/v1/videos` or `/v1/videos/sync` to receive
+worker responses as Server-Sent Events (SSE).
 
 `POST /v1/responses` rejects duplicate JSON object fields in the request body
 with HTTP 400 before dispatching generation. Send each field once, including
@@ -1313,6 +1338,10 @@ or `on`, case-insensitive.
   templates, such as the gpt-oss template, always apply their control-token protection. An unset
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
   builds its first prompt formatter. Restart the process after changing the setting.
+</ParamField>
+
+<ParamField path="DYN_KIMI_K3_TOOL_CALL_STREAMING" type="boolean" default="false">
+  Streams native Kimi K3 tool-call fragments as they arrive, before the parser confirms the call is complete. This can expose a partial call that is later abandoned. Because emitted fragments cannot be retracted, a retry may appear beside the abandoned call and the final `finish_reason` can vary with chunk boundaries. With `parallel_tool_calls: false`, the retry can be dropped; requests using `allowed_tools` can reject the provisional call. Leave unset for the default behavior: with parser v2, each call is buffered until it's complete and abandoned calls are dropped. While this option is off, Kimi K3 streams get a 15-second SSE heartbeat even when `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` is unset, so a long buffered call doesn't hit a proxy idle timeout. Accepts `1`, `true`, `on`, or `yes` to enable; values are trimmed and case-insensitive.
 </ParamField>
 
 ### NUL characters in tool output

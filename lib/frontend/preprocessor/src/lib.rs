@@ -22,11 +22,10 @@ pub mod request_envelope;
 pub mod request_metrics;
 #[cfg(all(test, feature = "mm-routing"))]
 mod sglang_mm_prefix_tests;
-pub mod speculative_prefill;
+mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
-pub mod tools;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]
@@ -43,7 +42,7 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::{OAIPromptFormatter, PromptRenderError, RenderedPrompt};
 use dynamo_runtime::config::{
-    env_is_falsey, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
+    env_is_falsey, env_is_truthy, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
 use dynamo_runtime::telemetry::{LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTrace};
@@ -702,8 +701,8 @@ mod embedding_base64_transport_tests {
     }
 }
 
-pub const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
-pub const ANNOTATION_TOKEN_IDS: &str = "token_ids";
+const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
+const ANNOTATION_TOKEN_IDS: &str = "token_ids";
 pub const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mode";
 
 /// Drain a standalone router's forwarded `routing_data` onto this request's tracker so the
@@ -3378,7 +3377,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Builds a preprocessor with an optional speculative-prefill shutdown token.
-    pub fn new_with_parts_and_cancel(
+    fn new_with_parts_and_cancel(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -3392,25 +3391,6 @@ impl OpenAIPreprocessor {
             speculative_prefill_cancel,
             true,
             None,
-        )
-    }
-
-    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
-    pub fn new_with_parts_and_runtime_configs(
-        mdc: ModelDeploymentCard,
-        formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: dynamo_tokenizers::Tokenizer,
-        speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: RuntimeConfigWatch,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_parts_inner(
-            mdc,
-            (formatter, PromptToolHistory::AsProvided),
-            tokenizer,
-            None,
-            speculative_prefill_cancel,
-            true,
-            Some(runtime_configs),
         )
     }
 
@@ -5372,30 +5352,6 @@ impl OpenAIPreprocessor {
         Ok((Vec::new(), None))
     }
 
-    /// Build image-only exact routing info without changing the worker-bound
-    /// token IDs. Kept as the public compatibility surface; request
-    /// preprocessing uses the mixed-media builder internally.
-    #[cfg(feature = "mm-routing")]
-    pub fn gather_mm_exact_routing_info(
-        &self,
-        builder: &mut PreprocessedRequestBuilder,
-        image_entries: &[MmImageEntry],
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-    ) -> Result<()> {
-        let entries: Vec<_> = image_entries
-            .iter()
-            .map(|entry| MmRoutingEntry::Image {
-                mm_hash: entry.mm_hash,
-                width: entry.width,
-                height: entry.height,
-            })
-            .collect();
-        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids, None) {
-            builder.mm_routing_info(Some(info));
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "mm-routing")]
     fn build_mm_exact_routing_info(
         &self,
@@ -7298,7 +7254,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Transform engine embedding output stream to OpenAI embedding response stream
-    pub fn transform_embedding_postprocessor_stream<S>(
+    fn transform_embedding_postprocessor_stream<S>(
         stream: S,
         original_request: NvCreateEmbeddingRequest,
     ) -> impl Stream<Item = Annotated<NvCreateEmbeddingResponse>> + Send
@@ -7355,7 +7311,7 @@ impl OpenAIPreprocessor {
 
     /// Determine if we should apply the tool calling jail based on configuration
     /// Returns Ok(true) if jail should be applied, Ok(false) if not, or Err if invalid config
-    pub fn should_apply_tool_jail(
+    fn should_apply_tool_jail(
         tool_call_parser: Option<&String>,
         tool_choice: Option<&ChatCompletionToolChoiceOption>,
         has_tools: bool,
@@ -7446,7 +7402,6 @@ impl OpenAIPreprocessor {
             Annotated as JailAnnotated, apply_tool_calling_jail,
             apply_tool_calling_jail_with_guided_streaming,
         };
-        use std::sync::{Arc, Mutex};
 
         // The jail operates on the shared `Create` payload and never touches the
         // dynamo-only typed `llm_metrics`, which `transform_postprocessor_stream`
@@ -8071,10 +8026,17 @@ impl OpenAIPreprocessor {
         let reasoning_disabled_by_request =
             !Self::unified_keeps_gemma4_reasoning(tool_call_parser, reasoning_parser)
                 && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args);
-        has_reasoning_decoder
-            && Self::wants_reasoning_as_content_when_empty(chat_template_args)
-            && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
-                || !reasoning_disabled_by_request)
+        let complete_only_kimi_parser = [tool_call_parser, reasoning_parser]
+            .into_iter()
+            .flatten()
+            .filter_map(dynamo_model_card::parser_family::canonical_family)
+            .any(|family| family == dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && !env_is_truthy(env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING);
+        complete_only_kimi_parser
+            || (has_reasoning_decoder
+                && Self::wants_reasoning_as_content_when_empty(chat_template_args)
+                && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
+                    || !reasoning_disabled_by_request))
     }
 
     /// Parsers that begin streaming in reasoning mode (force_reasoning=true).
@@ -11020,6 +10982,9 @@ pub mod test_fixtures {
         pub native: String,
         pub arguments: String,
         pub release: Option<Arc<tokio::sync::Semaphore>>,
+        pub split_at: Option<usize>,
+        pub pause_reached: Option<Arc<tokio::sync::Semaphore>>,
+        pub chunk_sizes: Option<Vec<usize>>,
     }
 
     #[async_trait]
@@ -11063,10 +11028,29 @@ pub mod test_fixtures {
                 }
                 _ => self.native.clone(),
             };
+            let parts: Vec<String> = if let Some(chunk_sizes) = &self.chunk_sizes {
+                assert!(self.split_at.is_none());
+                let characters: Vec<char> = raw.chars().collect();
+                assert_eq!(chunk_sizes.iter().sum::<usize>(), characters.len());
+                let mut offset = 0;
+                chunk_sizes
+                    .iter()
+                    .map(|size| {
+                        let end = offset + size;
+                        let part = characters[offset..end].iter().collect();
+                        offset = end;
+                        part
+                    })
+                    .collect()
+            } else if let Some(split_at) = self.split_at {
+                vec![raw[..split_at].to_string(), raw[split_at..].to_string()]
+            } else {
+                raw.chars().map(|character| character.to_string()).collect()
+            };
             let mut chunks = Vec::new();
-            for (index, character) in raw.chars().enumerate() {
+            for (index, part) in parts.into_iter().enumerate() {
                 let response = serde_json::from_value(
-                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":character.to_string()},"finish_reason":null}]}),
+                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":part},"finish_reason":null}]}),
                 )?;
                 chunks.push(Annotated::from_data(response));
             }
@@ -11075,9 +11059,19 @@ pub mod test_fixtures {
                 .into_iter()
                 .filter_map(|marker| raw.find(marker).map(|at| raw[..at].chars().count()))
                 .collect();
+            let split_at = self.split_at;
+            let pause_reached = self.pause_reached.clone();
             let release = self.release.clone();
             let source = async_stream::stream! {
                 for (index, chunk) in chunks.into_iter().enumerate() {
+                    if split_at.is_some() && index == 1 {
+                        if let Some(reached) = &pause_reached {
+                            reached.add_permits(1);
+                        }
+                        if let Some(release) = &release {
+                            release.acquire().await.expect("replay barrier closed").forget();
+                        }
+                    }
                     if pauses.contains(&index) && let Some(release) = &release {
                         release.acquire().await.expect("replay barrier closed").forget();
                     }
@@ -21849,6 +21843,74 @@ mod tests {
                 force.clone(),
                 ("enable_thinking", serde_json::Value::Bool(false)),
             ])),
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_complete_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_complete_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
+        ));
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi-k3"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_reasoning_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_reasoning_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            None,
+            Some("kimi_k3"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_streaming_opt_in_does_not_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_streaming_opt_in_does_not_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "true"),
+            ],
+        ) {
+            return;
+        }
+        assert!(!OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
         ));
     }
 

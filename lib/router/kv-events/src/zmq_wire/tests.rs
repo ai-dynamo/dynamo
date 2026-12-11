@@ -267,16 +267,209 @@ fn test_deserialize_bigram_block_stored() {
             RawKvEvent::BlockStored {
                 token_ids,
                 block_size,
-                is_eagle,
+                lookahead_tokens,
                 ..
             } => {
                 assert_eq!(token_ids, vec![10, 11, 12, 13, 14]);
                 assert_eq!(block_size, 2);
-                assert_eq!(is_eagle, Some(true));
+                assert_eq!(lookahead_tokens, Some(1));
             }
             other => panic!("expected BlockStored, got {other:?}"),
         }
     }
+}
+
+/// A vLLM store of blocks [10,11] and [12,13], as vLLM's named map encodes it,
+/// with `fields` added or replaced.
+fn vllm_store(fields: serde_json::Value) -> RawKvEvent {
+    let mut event = serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": [11, 12],
+        "parent_block_hash": null,
+        "token_ids": [10, 11, 12, 13],
+        "block_size": 2,
+    });
+    let serde_json::Value::Object(fields) = fields else {
+        panic!("fields must be a map");
+    };
+    event.as_object_mut().unwrap().extend(fields);
+    serde_json::from_value(event).unwrap()
+}
+
+fn stored_window(fields: serde_json::Value) -> (Vec<u32>, Option<u32>) {
+    match vllm_store(fields) {
+        RawKvEvent::BlockStored {
+            token_ids,
+            lookahead_tokens,
+            ..
+        } => (token_ids, lookahead_tokens),
+        other => panic!("expected BlockStored, got {other:?}"),
+    }
+}
+
+fn decode_lookahead(lookahead: serde_json::Value) -> (Vec<u32>, Option<u32>) {
+    stored_window(serde_json::json!({ "lookahead_token_ids": lookahead }))
+}
+
+#[test]
+fn lookahead_one_maps_to_eagle_window() {
+    // Blocks [10,11] and [12,13]; vLLM hashes them with lookahead 12 and 14.
+    let (token_ids, lookahead_tokens) = decode_lookahead(serde_json::json!([[12], [14]]));
+    assert_eq!(token_ids, vec![10, 11, 12, 13, 14]);
+    assert_eq!(lookahead_tokens, Some(1));
+}
+
+#[test]
+fn lookahead_of_any_width_extends_the_window() {
+    // Block size 2, two blocks. L = 2: block 0 covers [10,11]+[12,13] and block 1
+    // covers [12,13]+[14,15].
+    let (token_ids, lookahead_tokens) = decode_lookahead(serde_json::json!([[12, 13], [14, 15]]));
+    assert_eq!(token_ids, vec![10, 11, 12, 13, 14, 15]);
+    assert_eq!(lookahead_tokens, Some(2));
+
+    // L = 3 is wider than a block: block 0's lookahead reaches into the tail.
+    let (token_ids, lookahead_tokens) =
+        decode_lookahead(serde_json::json!([[12, 13, 14], [14, 15, 16]]));
+    assert_eq!(token_ids, vec![10, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(lookahead_tokens, Some(3));
+}
+
+#[test]
+fn lookahead_unsupported_layouts_fall_back_to_plain_hashing() {
+    for lookahead in [
+        serde_json::json!([[99], [14]]), // not contiguous with the next block
+        serde_json::json!([[12]]),       // does not match the block count
+        serde_json::json!([[12], [14, 15]]), // widths differ between blocks
+        serde_json::json!([[12, 99], [14, 15]]), // wider lookahead disagrees with the next block
+        serde_json::json!([[], []]),     // empty lookahead
+    ] {
+        let (token_ids, lookahead_tokens) = decode_lookahead(lookahead);
+        assert_eq!(token_ids, vec![10, 11, 12, 13]);
+        assert_eq!(lookahead_tokens, Some(0));
+    }
+}
+
+#[test]
+fn missing_or_null_lookahead_is_unchanged() {
+    let (token_ids, lookahead_tokens) = decode_lookahead(serde_json::Value::Null);
+    assert_eq!(token_ids, vec![10, 11, 12, 13]);
+    assert_eq!(lookahead_tokens, Some(0));
+}
+
+/// vLLM 0.35 names each store's spec kind. A sliding-window or Mamba group
+/// lists lookahead tokens only for the blocks it keeps (here only the last),
+/// while `token_ids` covers every block. Their lookahead is not read; a
+/// full-attention store's is.
+#[test]
+fn only_main_attention_stores_read_their_lookahead() {
+    let decode = |kind: &str, block_hashes: serde_json::Value, lookahead: serde_json::Value| {
+        stored_window(serde_json::json!({
+            "kv_cache_spec_kind": kind,
+            "block_hashes": block_hashes,
+            "lookahead_token_ids": lookahead,
+        }))
+    };
+    let kept_last = || (serde_json::json!([12]), serde_json::json!([[14]]));
+    let kept_both = || (serde_json::json!([11, 12]), serde_json::json!([[12], [14]]));
+    for kind in ["sliding_window", "mamba"] {
+        for (block_hashes, lookahead) in [kept_last(), kept_both()] {
+            assert_eq!(
+                decode(kind, block_hashes, lookahead),
+                (vec![10, 11, 12, 13], Some(0)),
+                "{kind}"
+            );
+        }
+    }
+    let (block_hashes, lookahead) = kept_both();
+    assert_eq!(
+        decode("full_attention", block_hashes, lookahead),
+        (vec![10, 11, 12, 13, 14], Some(1))
+    );
+}
+
+/// The router hashes requests with the lookahead the worker registered, so a
+/// store with another lookahead names no block a request can match. It is
+/// filtered; a store with the registered lookahead passes.
+#[test]
+fn store_with_a_different_lookahead_than_registered_is_filtered() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let wide = || vllm_store(serde_json::json!({"lookahead_token_ids": [[12, 13], [14, 15]]})); // L = 2
+    let plain = || vllm_store(serde_json::json!({})); // L = 0
+    let mismatch = Some(ZmqEventFilterReason::LookaheadMismatch);
+
+    let mut registered_two = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
+    assert!(
+        registered_two
+            .preprocess_with_reason(wide(), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        registered_two.preprocess_with_reason(plain(), worker).err(),
+        mismatch
+    );
+    // Every later mismatched store is filtered too, not only the first.
+    assert_eq!(
+        registered_two.preprocess_with_reason(plain(), worker).err(),
+        mismatch
+    );
+    assert!(
+        registered_two
+            .preprocess_with_reason(wide(), worker)
+            .is_ok()
+    );
+
+    let mut registered_plain = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(0));
+    assert!(
+        registered_plain
+            .preprocess_with_reason(plain(), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        registered_plain
+            .preprocess_with_reason(wide(), worker)
+            .err(),
+        mismatch
+    );
+
+    // A source that declares no lookahead checks nothing.
+    let mut undeclared = ZmqEventNormalizer::new(2);
+    assert!(undeclared.preprocess_with_reason(wide(), worker).is_ok());
+    assert!(undeclared.preprocess_with_reason(plain(), worker).is_ok());
+
+    assert_eq!(
+        ZmqEventFilterReason::LookaheadMismatch.as_label(),
+        "lookahead_mismatch"
+    );
+}
+
+/// vLLM's CPU offload tier stores come in two shapes. Its placeholder
+/// names a hash with no tokens, so it has no lookahead to compare and
+/// passes. A copy with tokens but no lookahead (LMCache, the simple CPU
+/// offload) has plain token hashes the router cannot match, so it is filtered.
+#[test]
+fn cpu_offload_store_is_checked_only_when_it_carries_tokens() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_hash_lookahead_tokens(Some(2));
+    let cpu_store = |token_ids: &[u32], block_size: usize| {
+        vllm_store(serde_json::json!({
+            "block_hashes": [11],
+            "token_ids": token_ids,
+            "block_size": block_size,
+            "medium": "CPU",
+        }))
+    };
+
+    assert!(
+        normalizer
+            .preprocess_with_reason(cpu_store(&[], 0), worker)
+            .is_ok()
+    );
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(cpu_store(&[10, 11], 2), worker)
+            .err(),
+        Some(ZmqEventFilterReason::LookaheadMismatch)
+    );
 }
 
 #[test]
@@ -1056,7 +1249,7 @@ fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawK
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: Some(group_idx),
         kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
         kv_cache_spec_sliding_window: None,
@@ -1546,7 +1739,7 @@ fn test_normalizer_propagates_cache_namespace_from_parent() {
         cache_namespace: Some("tenant-a".to_string()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -1564,7 +1757,7 @@ fn test_normalizer_propagates_cache_namespace_from_parent() {
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -1611,7 +1804,7 @@ fn test_normalizer_shares_cache_namespace_across_blocks() {
         cache_namespace: Some("tenant-a".to_string()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -1646,7 +1839,7 @@ fn test_normalizer_rejects_ambiguous_parent_cache_namespace() {
             cache_namespace: cache_namespace.map(str::to_owned),
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: Some(false),
+            lookahead_tokens: Some(0),
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -1687,7 +1880,7 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
         cache_namespace: Some("tenant-a".to_string()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -1705,7 +1898,7 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
         cache_namespace: Some(String::new()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -1741,7 +1934,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         cache_namespace: Some("tenant-a".to_string()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: Some(0),
         kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
         kv_cache_spec_sliding_window: None,
@@ -1762,7 +1955,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         cache_namespace: Some(String::new()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: Some(1),
         kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
         kv_cache_spec_sliding_window: None,
@@ -1872,7 +2065,7 @@ fn test_convert_event_bigram_emits_eagle_windows() {
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(true),
+        lookahead_tokens: Some(1),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -1907,7 +2100,7 @@ fn test_convert_event_bigram_emits_eagle_windows() {
                 &[10, 11, 12],
                 2,
                 BlockHashOptions {
-                    is_eagle: Some(true),
+                    lookahead_tokens: Some(1),
                     ..Default::default()
                 },
             );
@@ -1915,7 +2108,7 @@ fn test_convert_event_bigram_emits_eagle_windows() {
                 &[12, 13, 14],
                 2,
                 BlockHashOptions {
-                    is_eagle: Some(true),
+                    lookahead_tokens: Some(1),
                     ..Default::default()
                 },
             );
@@ -1950,7 +2143,7 @@ fn cpu_block_stored(fixture: CpuBlockStoredFixture<'_>) -> RawKvEvent {
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -2047,7 +2240,7 @@ fn gpu_block_stored(block_hashes: &[u64], token_ids: &[u32], block_size: usize) 
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -2284,7 +2477,7 @@ fn raw_placement_event(
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: Some(false),
+            lookahead_tokens: Some(0),
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
@@ -2478,7 +2671,7 @@ fn test_storage_placeholder_store_is_indexed_as_disk_noop() {
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
@@ -2526,7 +2719,7 @@ fn namespaced_block_stored(
         cache_namespace: cache_namespace.map(str::to_owned),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: None,
         kv_cache_spec_kind: None,
         kv_cache_spec_sliding_window: None,
