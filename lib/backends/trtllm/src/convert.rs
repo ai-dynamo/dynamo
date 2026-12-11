@@ -238,7 +238,6 @@ fn max_tokens(
         return Ok(None);
     }
     let Some(context_length) = limits.and_then(|limits| limits.context_length) else {
-        // With no window to derive from, the worker's ceiling is the budget.
         return max_output_tokens
             .map(|limit| Some(limit.get()))
             .ok_or_else(|| {
