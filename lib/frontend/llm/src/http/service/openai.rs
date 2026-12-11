@@ -7108,24 +7108,28 @@ async fn video_stream(
 /// Create an Axum [`Router`] for the OpenAI API Videos endpoint
 /// If no path is provided, the default path is `/v1/videos`
 ///
-/// Two routes are registered:
-/// - `POST /v1/videos`        — non-streaming, returns a single JSON response
+/// - `POST /v1/videos`        — Identical to `/v1/videos/sync` currently, may move to async behavior in the future.
+/// - `POST /v1/videos/sync`   — Generates video in the same request. Returns a single JSON
+///   response by default, or streams Server-Sent Events (SSE) with `"stream": true`.
 /// - `POST /v1/videos/stream` — MJPEG streaming via `multipart/x-mixed-replace`
 pub fn videos_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let path = path.unwrap_or("/v1/videos".to_string());
+    let sync_path = format!("{path}/sync");
     let stream_path = format!("{}/stream", path);
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
+    let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
     let router = Router::new()
         .route(&path, post(videos))
+        .route(&sync_path, post(videos))
         .route(&stream_path, post(video_stream))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
-    (vec![doc, stream_doc], router)
+    (vec![doc, sync_doc, stream_doc], router)
 }
 
 fn audio_content_type(format: &str) -> &'static str {
@@ -12543,6 +12547,30 @@ mod tests {
             Ok(stream) => Some(stream.collect().await),
             Err(_) => None,
         }
+    }
+
+    #[tokio::test]
+    async fn chat_precommit_returns_bad_gateway_for_malformed_worker_payload() {
+        let mut event = Annotated::<NvCreateChatCompletionStreamResponse>::from_error(
+            "invalid worker response payload",
+        );
+        event.error = Some(
+            DynamoError::builder()
+                .class(ErrorClass::BackendProtocol)
+                .message("invalid worker response payload")
+                .build(),
+        );
+        let Err(error) = check_chat_stream_for_backend_error_info(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        else {
+            panic!("a malformed worker frame must fail before HTTP headers are sent");
+        };
+        let (status, body) = backend_error_response(error, false);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body.message, "Bad gateway");
     }
 
     /// A chat response can open with a role alone and with tokens a parser withholds. An

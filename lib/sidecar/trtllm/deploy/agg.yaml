@@ -48,7 +48,7 @@ spec:
           # Readiness via the OpenEngine Control.Health RPC, which reports the
           # engine's own state (grpc + model, plus kv_connector when configured)
           # rather than just a connectable socket.
-          # The pinned engine ships OpenEngine bindings under tensorrt_llm,
+          # The engine ships OpenEngine bindings under tensorrt_llm,
           # but importing them loads TensorRT-LLM for every exec probe.
           # HealthResponse.state is protobuf field 1 (varint); READY is 2.
           # Int32Value decodes that field and skips any other fields.
@@ -141,14 +141,11 @@ spec:
             mountPath: /config
         initContainers:
         # Dynamo runtime starts first and receives discovery env and probes.
-        # Replace this nightly image with a matching release when available.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<tag>
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
-          - python3
-          - -m
-          - dynamo.trtllm.sidecar
+          - dynamo-trtllm-sidecar
           args:
           - --grpc-endpoint
           - 127.0.0.1:30001

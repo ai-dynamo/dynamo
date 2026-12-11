@@ -312,8 +312,6 @@ jobs:
           curl -sSf --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
             -d "$(jq -n --arg t "$MSG" '{text: $t}')" "${SLACK_WEBHOOK_URL}"
 
-  # The shared notify-slack.yml mentions a fixed person, so this tags
-  # ops_support itself.
   notify-slack:
     name: Notify Slack
     needs: [start-on-main, authorize, bump]
