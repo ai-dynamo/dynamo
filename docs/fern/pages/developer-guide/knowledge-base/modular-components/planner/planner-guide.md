@@ -60,6 +60,7 @@ a separate profile-data ConfigMap; see the [Profiler Guide](../profiler/profiler
 | Metrics, diagnostics reports, missing inputs, or runtime floor and budget changes | [Planner Operations](planner-operations.md) |
 | Backend requirements and scale-down limitations | [Current Limitations](planner-operations.md#current-limitations) |
 | Scaling for bursts, rate steps, and mixed prompt lengths | [Burst Scaling](#burst-scaling-experimental) on this page |
+| One policy that decides both pools together, by a model of the engines or by a decision model | [MPC and Agent Scaling](#mpc-and-agent-scaling-experimental) on this page |
 | Router and Planner parameters, retuned from served traffic | [Periodic Retune](#periodic-retune-experimental) on this page |
 | Several DGDs, a shared GPU budget, or one endpoint over multiple pools | [Global Planner Guide](global-planner-guide.md) |
 
@@ -229,6 +230,73 @@ Requirements and limits:
 | Understand the series, the windows, and each rule | [Planner Design](planner-design.md#burst-scaling-experimental) |
 | Look up every field and default | [`burst_scaling` reference](../../../../reference/components/planner-configuration.mdx#burst-scaling-experimental) |
 | Compare the options on a recorded trace | [Replay Burst Scaling](aisimulate-planner-replay.mdx#replay-burst-scaling) |
+
+## MPC and Agent Scaling (Experimental)
+
+> [!WARNING]
+> **Experimental.** Both policies run in planner-in-the-loop replay, where the simulator reports
+> the outcome of every completed request. A live Planner does not yet supply that feedback: with
+> one of them enabled it logs a warning and proposes no fleet.
+
+The throughput and load loops size each pool on its own. `mpc_scaling` and `agent_scaling` each
+replace both loops with one policy that chooses the prefill and decode replicas together, toward
+the most requests within `ttft_ms` and `itl_ms` per GPU-second. They are the Dynamo-MPC and
+Dynamo-Agent entries of the [Autoscaling Gym](https://github.com/ai-dynamo/dynamo/tree/main/gyms/planner-gym),
+which compares them with the Planner's loops on 60 traces.
+
+| Policy | How it decides | Needs |
+|---|---|---|
+| `mpc_scaling` | Forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with the performance model over a horizon that covers the cold-start delay, and takes the fleet with the most good requests per GPU-second | `ais_perf_model` |
+| `agent_scaling` | Sends the admissible fleets and the measured outcomes to a decision model, and applies its choice at or above `min_confidence` | A decision endpoint and `max_gpu_budget` |
+
+```yaml
+mode: agg
+optimization_target: sla
+ttft_ms: 2000
+itl_ms: 50
+max_gpu_budget: 40
+ais_perf_model:
+  model: Qwen/Qwen3-32B
+  system: h200_sxm
+  backend: vllm
+mpc_scaling:
+  enabled: true
+  cold_start_seconds: 30
+```
+
+```yaml
+mode: disagg
+optimization_target: sla
+ttft_ms: 2000
+itl_ms: 50
+max_gpu_budget: 40
+agent_scaling:
+  enabled: true
+  base_url: http://127.0.0.1:8000
+  model: PelaAI/KnowLine-31B-Gen1
+```
+
+Each policy is a builtin plugin of the [runtime pipeline](planner-design.md#runtime-pipeline):
+it proposes absolute replica targets, and the minimum endpoints, the GPU budget, and the later
+stages apply to them as to any proposal.
+
+Requirements and limits:
+
+- `optimization_target: sla` and `mode` `agg` or `disagg`. A config that enables one policy has
+  the load and throughput loops off, and cannot enable the other policy, `retune`, or
+  `burst_scaling`.
+- Both learn from the completion feedback of the replay telemetry, sampled every 5 seconds: the
+  counts of completed and SLO-satisfying requests, the GPU-seconds, and a sample of TTFT and ITL
+  pairs. Neither substitutes a guess for a missing measurement. The feedback is scored against
+  the SLA of the replay, so set it to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and
+  `sla_itl_ms`, or `evaluation.sla`).
+- The sections are fixed at startup.
+
+| Next | Guide |
+|---|---|
+| Look up every field and default | [`mpc_scaling` and `agent_scaling` reference](../../../../reference/components/planner-configuration.mdx#mpc-and-agent-scaling-experimental) |
+| The MPC's model and its settings | [Dynamo-MPC guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/mpc.md) |
+| The decision request and the model | [Dynamo-Agent guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/dynamo-agent.md) |
 
 ## Periodic Retune (Experimental)
 

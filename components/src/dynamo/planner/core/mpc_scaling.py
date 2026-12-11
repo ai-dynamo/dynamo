@@ -24,8 +24,8 @@ a saving, under an 80th-percentile forecast, that has paid for the GPU time a
 removed worker holds while its requests finish.
 
 Disaggregated serving searches feasible prefill/decode pairs, accounts for
-KV transfer, and uses the slower pool as the throughput limit. See docs/mpc.md
-for the model equations and configuration.
+KV transfer, and uses the slower pool as the throughput limit. See
+gyms/planner-gym/docs/mpc.md for the model equations and configuration.
 """
 
 from __future__ import annotations
@@ -37,21 +37,16 @@ from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
-from autoscaling_arena.adapters._regression_bootstrap import _NoopRegressionBootstrap
-from autoscaling_arena.adapters.aggregation import (
+from dynamo.planner.core.fleet_signals import (
     aggregate_queue_depth,
     current_replica_target,
 )
-from autoscaling_arena.adapters.outcome_feedback import (
+from dynamo.planner.core.outcome_feedback import (
+    COMPLETION_FEEDBACK_INTERVAL_S,
     FadingShare,
     GoodnessCurve,
     OutcomeFeedback,
 )
-from autoscaling_arena.policy_contracts import (
-    FEEDBACK_TELEMETRY_INTERVAL_S,
-    POLICY_CONTRACTS,
-)
-
 from dynamo.planner.core.types import (
     PlannerEffects,
     ScalingDecision,
@@ -549,7 +544,7 @@ class AISCapacityModel(CapacityModel):
     """Capacity model over Dynamo's AIS (AISimulate) prefill and decode estimators.
 
     ``config`` is the canonical AIS performance-model identity of the engine
-    whose TTFT the plan predicts (the same mapping Match Config renders into
+    whose TTFT the plan predicts (the same mapping the Planner Gym renders into
     the engine's ``ais_perf_config``: model, system, backend, backend_version,
     tp, moe sizes, attention_dp, worker_type, estimation_mode, fallback_policy).
     ``decode_config`` supplies the deployed decode identity in disaggregated
@@ -582,8 +577,8 @@ class AISCapacityModel(CapacityModel):
             prefill_max_batched_tokens=prefill_max_batched_tokens,
         )
         self.fallbacks = 0  # AIS points the roofline model had to cover
-        self._session = None
-        self._decode_session = None
+        self._session: Any = None
+        self._decode_session: Any = None
         self._prefill_cache: dict[int, float] = {}
         self._decode_cache: dict[tuple[int, int, int], float] = {}
 
@@ -790,12 +785,11 @@ class _PoolBook:
         return out
 
 
-class MPCAutoscaler(_NoopRegressionBootstrap):
+class MPCAutoscaler:
     """MPC over a capacity model with pending replicas and guarded scale-down."""
 
     consumes_replay_telemetry = True
-    telemetry_interval_s = FEEDBACK_TELEMETRY_INTERVAL_S
-    policy_contract = POLICY_CONTRACTS["mpc"]
+    telemetry_interval_s = COMPLETION_FEEDBACK_INTERVAL_S
 
     def __init__(
         self,
@@ -830,7 +824,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             short_output_itl=short_output_itl,
             window_s=max(poll_interval_s, _RHO_WINDOW_S),
         )
-        self._latency_prediction = None
+        self._latency_prediction: Any = None
         self._short_output_itl = short_output_itl
         # Share of requests within each objective against the mean latency. A
         # request's ITL is a mean over its own tokens and stays near the mean
@@ -859,7 +853,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         # Constrained form: the cheapest fleet whose predicted latency stays
         # within this multiple of the objectives over the horizon. Unset, the
         # fleet is chosen by good completions against GPU time.
-        self._target_margin = target_margin
+        self._target_margin: Any = target_margin
         # A smaller fleet must hold the target with this much room.
         self._down_room = 0.85
         # Measured over modelled latency (log), TTFT and ITL, of the fleet in
@@ -877,7 +871,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._warm_up_requests = 30
         # The load the requests that complete now were served under.
         self._load_ema: float | None = None
-        self._observed_outcomes = None
+        self._observed_outcomes: dict[str, Any] | None = None
         # Telemetry delivered since the last decision: a poll interval longer
         # than the telemetry interval spans several samples.
         self._unread_samples: list = []
@@ -953,7 +947,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._prefill_gpus = prefill_gpus_per_worker or gpus_per_worker
         self._kv_transfer_gbps = kv_transfer_gbps
         self._kv_bytes_per_token = kv_bytes_per_token
-        book_kwargs = {
+        book_kwargs: dict[str, Any] = {
             "cold_start_s": self._cold_start_s,
             "dt": poll_interval_s,
             "plan_steps": self._plan_steps,
@@ -2147,7 +2141,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
         # Every plan serves the measured queues; the requests that wait for
         # the pass in flight owe no queue wait.
-        queues = (float(q_p), float(q_d), self._pass_waiting(q_p, self._load_ema))
+        queues = (float(q_p), float(q_d), self._pass_waiting(q_p, self._load_ema))  # type: ignore[assignment, arg-type]
 
         def gpu_cost(n_p: int, n_d: int) -> int:
             return n_p * self._prefill_gpus + n_d * self._gpus_per_worker

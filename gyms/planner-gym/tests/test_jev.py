@@ -19,8 +19,8 @@ TickInput = planner_types.TickInput
 WorkerCounts = planner_types.WorkerCounts
 JevAutoscaler = importlib.import_module("autoscaling_arena.adapters.jev").JevAutoscaler
 validate_answer = importlib.import_module(
-    "autoscaling_arena.adapters.jev"
-)._validate_answer
+    "dynamo.planner.core.agent_scaling"
+).validate_answer
 engine_protocol = importlib.import_module("dynamo.planner.core.engine_protocol")
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]

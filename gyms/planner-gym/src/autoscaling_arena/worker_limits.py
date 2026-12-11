@@ -82,14 +82,3 @@ def project_target(
             pair,
         ),
     )
-
-
-def resident_workers(snapshot, pool):
-    """Count every allocated worker, including starts and drains."""
-    states = [
-        set(snapshot[state + "_" + pool + "_ids"])
-        for state in ("active", "starting", "draining")
-    ]
-    if any(a & b for i, a in enumerate(states) for b in states[i + 1 :]):
-        raise ValueError("Overlapping worker lifecycle states")
-    return len(set().union(*states))

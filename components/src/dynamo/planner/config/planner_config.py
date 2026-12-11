@@ -2048,6 +2048,155 @@ class BurstScalingConfig(BaseModel):
         return self
 
 
+class MpcScalingConfig(BaseModel):
+    """Opt-in model predictive control of the fleet (Dynamo-MPC). Off by
+    default.
+
+    One policy decides both pools: at every step it forecasts the arrival
+    rate, predicts TTFT and ITL of the candidate fleets with a performance
+    model of the engines (``ais_perf_model``) over a horizon that covers the
+    cold-start delay, and takes the fleet with the most requests within
+    ``ttft_ms`` and ``itl_ms`` per GPU-second. It replaces the load and
+    throughput loops and learns from the outcomes of completed requests.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    adjustment_interval_seconds: int = Field(
+        default=5,
+        gt=0,
+        description="Seconds between decisions; a multiple of scale_interval_seconds.",
+    )
+    cold_start_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        description="Time a new worker takes to serve; the plan covers it.",
+    )
+    max_replicas: int = Field(
+        default=16, ge=1, description="Most workers of one pool the policy plans."
+    )
+    rho_scale: float = Field(
+        default=1.0,
+        gt=0.0,
+        description=(
+            "Multiplies the efficiency weight: above one gives up more requests "
+            "within the objectives for a GPU-second, below one fewer."
+        ),
+    )
+    patience: float = Field(
+        default=1.0,
+        gt=0.0,
+        description=(
+            "Scales what a removal must have saved before a worker is removed."
+        ),
+    )
+    target_margin: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "When set, take the smallest fleet whose predicted latency stays "
+            "within this multiple of the objectives, or the closest one."
+        ),
+    )
+    burst_sigma: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Standard deviations of arrivals in one interval that count as "
+            "the start of a burst; 0 leaves early burst detection off."
+        ),
+    )
+    scale_up: bool = Field(default=True, description="Allow the fleet to grow.")
+    scale_down: bool = Field(default=True, description="Allow the fleet to shrink.")
+    short_output_itl: Literal["skip", "fail"] = Field(
+        default="skip",
+        description=(
+            "Whether a request of one output token, which has no ITL, is "
+            "waived or counted as missing the ITL objective."
+        ),
+    )
+
+
+class AgentScalingConfig(BaseModel):
+    """Opt-in scaling by a decision model (Dynamo-Agent). Off by default.
+
+    At every step the admissible fleets and the measured outcomes go to a
+    decision model behind ``base_url``; its choice is validated and applied
+    only at or above ``min_confidence``. It replaces the load and throughput
+    loops. The model sees no forecast and no other policy's recommendation.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    base_url: Optional[str] = Field(
+        default=None,
+        description="Origin of the decision endpoint, e.g. http://127.0.0.1:8000.",
+    )
+    model: Optional[str] = Field(
+        default=None, description="Name of the decision model the endpoint serves."
+    )
+    api_key_env: Optional[str] = Field(
+        default=None,
+        description=(
+            "Environment variable that holds the endpoint's bearer token; "
+            "only sent over https or to loopback."
+        ),
+    )
+    adjustment_interval_seconds: int = Field(
+        default=15,
+        gt=0,
+        description="Seconds between decisions; a multiple of scale_interval_seconds.",
+    )
+    cold_start_seconds: float = Field(
+        default=30.0,
+        ge=0.0,
+        description="Time a new worker takes to serve; told to the model.",
+    )
+    max_replicas: int = Field(
+        default=16, ge=1, description="Most workers of one pool the model may choose."
+    )
+    step: int = Field(
+        default=1, ge=1, description="Most workers a pool changes by in one decision."
+    )
+    timeout_seconds: float = Field(
+        default=5.0, gt=0.0, description="Time allowed for one decision."
+    )
+    min_confidence: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="A choice below this confidence leaves the fleet as it is.",
+    )
+    history_ticks: int = Field(
+        default=4, ge=1, description="Earlier decisions the model is shown."
+    )
+    decision_log: Optional[str] = Field(
+        default=None,
+        description="File that receives one JSON row per decision.",
+    )
+    short_output_itl: Literal["skip", "fail"] = Field(
+        default="skip",
+        description=(
+            "Whether a request of one output token, which has no ITL, is "
+            "waived or counted as missing the ITL objective."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_endpoint(self) -> "AgentScalingConfig":
+        if not self.enabled:
+            return self
+        if not self.base_url or not self.model:
+            raise ValueError("agent_scaling.enabled requires base_url and model")
+        # Imported on use: the policy module is not needed to load a config.
+        from dynamo.planner.core.agent_scaling import decision_endpoint_origin
+
+        decision_endpoint_origin(self.base_url, self.api_key_env)
+        return self
+
+
 @lru_cache(maxsize=None)
 def _strict_field_adapter(name: str) -> TypeAdapter[Any]:
     """Validate one value exactly as strict runtime reconfiguration would."""
@@ -2697,6 +2846,23 @@ class PlannerConfig(BaseModel):
         ),
     )
 
+    mpc_scaling: MpcScalingConfig = Field(
+        default_factory=MpcScalingConfig,
+        description=(
+            "Opt-in model predictive control of the fleet in place of the "
+            "load and throughput loops. Off by default — see "
+            "``MpcScalingConfig``."
+        ),
+    )
+
+    agent_scaling: AgentScalingConfig = Field(
+        default_factory=AgentScalingConfig,
+        description=(
+            "Opt-in scaling by a decision model in place of the load and "
+            "throughput loops. Off by default — see ``AgentScalingConfig``."
+        ),
+    )
+
     retune: RetuneConfig | None = Field(
         default=None,
         description=(
@@ -2721,6 +2887,9 @@ class PlannerConfig(BaseModel):
         # Same for burst_scaling while it is left at its all-off default.
         if not self.burst_scaling.model_fields_set:
             data.pop("burst_scaling", None)
+        for name in ("mpc_scaling", "agent_scaling"):
+            if not getattr(self, name).model_fields_set:
+                data.pop(name, None)
         return data
 
     @model_validator(mode="before")
@@ -2733,6 +2902,21 @@ class PlannerConfig(BaseModel):
             return data
         if scheduling is not None and not isinstance(scheduling, dict):
             return data
+
+        # A whole-fleet policy runs alone: its interval is the pipeline's.
+        for name, default in (("mpc_scaling", 5), ("agent_scaling", 15)):
+            policy = data.get(name)
+            if isinstance(policy, BaseModel):
+                policy = policy.model_dump()
+            if isinstance(policy, dict) and policy.get("enabled") is True:
+                updated = dict(data)
+                updated["scheduling"] = {
+                    **(scheduling or {}),
+                    "scale_interval_seconds": policy.get(
+                        "adjustment_interval_seconds", default
+                    ),
+                }
+                return updated
 
         load_interval = data.get(
             "load_adjustment_interval_seconds",
@@ -2956,6 +3140,68 @@ class PlannerConfig(BaseModel):
                 "global_planner_managed_allocation requires environment='global-planner'"
             )
 
+        # A whole-fleet policy takes the place of the load and throughput
+        # loops: they are off with it unless the config turns one on, which
+        # is refused.
+        policy = self.fleet_policy()
+        if policy is not None:
+            if self.mpc_scaling.enabled and self.agent_scaling.enabled:
+                raise ValueError("mpc_scaling and agent_scaling cannot both be enabled")
+            if self.mode not in ("agg", "disagg"):
+                raise ValueError(f"{policy} requires mode 'agg' or 'disagg'")
+            if self.optimization_target != "sla":
+                raise ValueError(
+                    f"{policy} scales to ttft_ms and itl_ms; set "
+                    "optimization_target='sla'"
+                )
+            for name in ("enable_load_scaling", "enable_throughput_scaling"):
+                if name in self.model_fields_set and getattr(self, name):
+                    raise ValueError(
+                        f"{policy} replaces load and throughput scaling; "
+                        f"{name} must be false"
+                    )
+            self.enable_load_scaling = False
+            self.enable_throughput_scaling = False
+            if self.retune is not None or self.burst_scaling.enabled:
+                raise ValueError(
+                    f"{policy} cannot be combined with retune or burst_scaling, "
+                    "which tune the load and throughput loops"
+                )
+            interval = getattr(self, policy).adjustment_interval_seconds
+            ratio = interval / self.scheduling.scale_interval_seconds
+            if abs(ratio - round(ratio)) > 1e-9:
+                raise ValueError(
+                    f"{policy}.adjustment_interval_seconds={interval} must be a "
+                    "multiple of scheduling.scale_interval_seconds="
+                    f"{self.scheduling.scale_interval_seconds:g}"
+                )
+            if policy == "mpc_scaling":
+                if self.ais_perf_model is None:
+                    raise ValueError("mpc_scaling requires ais_perf_model")
+                if (
+                    isinstance(self.ais_perf_model, AISPerfModelSpec)
+                    and self.ais_perf_model.dataset_profiles
+                ):
+                    raise ValueError(
+                        "mpc_scaling reads ais_perf_model as perf model configs, "
+                        "not as dataset_profiles"
+                    )
+            if policy == "agent_scaling" and self.max_gpu_budget <= 0:
+                raise ValueError("agent_scaling requires max_gpu_budget")
+            floors = (
+                [self.effective_decode_min_endpoint]
+                if self.mode == "agg"
+                else [
+                    self.effective_prefill_min_endpoint,
+                    self.effective_decode_min_endpoint,
+                ]
+            )
+            if max(floors) > getattr(self, policy).max_replicas:
+                raise ValueError(
+                    f"{policy}.max_replicas is below the minimum endpoints "
+                    f"({max(floors)})"
+                )
+
         # Retune-only mode needs both flags explicitly false, so a config that
         # relies on easy-mode forcing keeps autoscaling when retune is added.
         retune_only = (
@@ -3027,6 +3273,7 @@ class PlannerConfig(BaseModel):
             not self.enable_throughput_scaling
             and not self.enable_load_scaling
             and not retune_only
+            and policy is None
         ):
             message = (
                 "At least one scaling mode must be enabled "
@@ -3116,7 +3363,11 @@ class PlannerConfig(BaseModel):
                             f"ais_perf_model entry for {role}: {error}"
                         ) from error
 
-        intervals = [float(self.load_adjustment_interval_seconds)]
+        # With a whole-fleet policy the loops are off and their intervals
+        # unused; the policy's own interval was checked with it.
+        intervals = (
+            [] if policy is not None else [float(self.load_adjustment_interval_seconds)]
+        )
         if self.enable_throughput_scaling:
             if self.throughput_adjustment_interval_seconds <= 0:
                 raise ValueError(
@@ -3568,8 +3819,20 @@ class PlannerConfig(BaseModel):
 
         return cls.model_validate(data)
 
+    def fleet_policy(self) -> Optional[Literal["mpc_scaling", "agent_scaling"]]:
+        """The whole-fleet scaling policy that is on, if one is."""
+        if self.mpc_scaling.enabled:
+            return "mpc_scaling"
+        if self.agent_scaling.enabled:
+            return "agent_scaling"
+        return None
+
     def scaling_enabled(self) -> bool:
-        return self.enable_throughput_scaling or self.enable_load_scaling
+        return (
+            self.enable_throughput_scaling
+            or self.enable_load_scaling
+            or self.fleet_policy() is not None
+        )
 
     @property
     def effective_prefill_min_endpoint(self) -> int:

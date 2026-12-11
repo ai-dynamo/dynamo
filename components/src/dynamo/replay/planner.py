@@ -279,8 +279,13 @@ def prepare_planner_replay(
         retune_inputs=retune_inputs,
     )
     adapter.set_bootstrap_metadata({"status": "not_required"})
-    # A retune-only planner (no scaling) never uses the throughput regression.
-    if adapter._is_easy_mode() or not planner_config.scaling_enabled():
+    # A retune-only planner (no scaling) never uses the throughput regression,
+    # and neither does a whole-fleet policy.
+    if (
+        adapter._is_easy_mode()
+        or not planner_config.scaling_enabled()
+        or planner_config.fleet_policy() is not None
+    ):
         return adapter
 
     perf_configs = _ais_performance_model_configs(

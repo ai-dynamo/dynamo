@@ -1386,6 +1386,7 @@ class NativePlannerBase:
         return (
             tick.run_load_scaling
             or tick.run_throughput_scaling
+            or tick.run_fleet_policy
             or effects.scale_to is not None
             or bool(effects.batch_drain_limits)
             or bool(diag.audit_events)

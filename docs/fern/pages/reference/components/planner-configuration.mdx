@@ -637,6 +637,102 @@ All options read the frontend's request counters and latency histograms from Pro
   </ParamField>
 </Indent>
 
+## MPC and agent scaling (Experimental)
+
+`mpc_scaling` and `agent_scaling` each replace the load and throughput loops with one policy that decides both pools together. Both are off by default; a config without them scales exactly as before. See [MPC and Agent Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#mpc-and-agent-scaling-experimental).
+
+<Warning>
+**Experimental.** Both policies learn from the completion feedback of the replay telemetry. A live Planner does not yet supply it: with one of them enabled it logs a warning and proposes no fleet.
+</Warning>
+
+Without `scheduling.scale_interval_seconds`, the pipeline ticks at the enabled policy's `adjustment_interval_seconds`. A decision that fails, such as an unreachable decision endpoint or an invalid answer, holds the fleet for that tick and is recorded with it as a rejected proposal.
+
+<ParamField path="mpc_scaling" type="MpcScalingConfig">
+  Model predictive control of the fleet. Requires `ais_perf_model`.
+</ParamField>
+
+<Indent>
+  <ParamField path="enabled" type="boolean" default="false">
+    Run the policy in place of the load and throughput loops.
+  </ParamField>
+  <ParamField path="adjustment_interval_seconds" type="integer" default="5">
+    Seconds between decisions. Must be a multiple of `scheduling.scale_interval_seconds`.
+  </ParamField>
+  <ParamField path="cold_start_seconds" type="number" default="30.0">
+    Time a new worker takes to serve. The plan covers it.
+  </ParamField>
+  <ParamField path="max_replicas" type="integer" default="16">
+    Most workers of one pool the policy plans. `max_gpu_budget` limits the fleet as well.
+  </ParamField>
+  <ParamField path="rho_scale" type="number" default="1.0">
+    Multiplies the efficiency weight: above `1` the policy gives up more requests within the objectives for a GPU-second, below `1` fewer.
+  </ParamField>
+  <ParamField path="patience" type="number" default="1.0">
+    Scales what a removal must have saved before a worker is removed.
+  </ParamField>
+  <ParamField path="target_margin" type="number">
+    When set, take the smallest fleet whose predicted latency stays within this multiple of the objectives, or the closest one when none does.
+  </ParamField>
+  <ParamField path="burst_sigma" type="number" default="0.0">
+    Standard deviations of arrivals in one interval that count as the start of a burst. `0` leaves early burst detection off.
+  </ParamField>
+  <ParamField path="scale_up" type="boolean" default="true">
+    Allow the fleet to grow.
+  </ParamField>
+  <ParamField path="scale_down" type="boolean" default="true">
+    Allow the fleet to shrink.
+  </ParamField>
+  <ParamField path="short_output_itl" type="string" default="skip">
+    Whether a request of one output token, which has no ITL, is waived (`skip`) or counted as missing the ITL objective (`fail`).
+  </ParamField>
+</Indent>
+
+<ParamField path="agent_scaling" type="AgentScalingConfig">
+  Scaling by a decision model. Requires `max_gpu_budget`.
+</ParamField>
+
+<Indent>
+  <ParamField path="enabled" type="boolean" default="false">
+    Run the policy in place of the load and throughput loops. Requires `base_url` and `model`.
+  </ParamField>
+  <ParamField path="base_url" type="string">
+    Origin of the decision endpoint, without credentials or a path. The Planner posts each decision request to `/v1/systemone`.
+  </ParamField>
+  <ParamField path="model" type="string">
+    Name of the decision model the endpoint serves. An answer from another model is refused.
+  </ParamField>
+  <ParamField path="api_key_env" type="string">
+    Environment variable that holds the endpoint's bearer token. Accepted only with an `https` endpoint or one on loopback.
+  </ParamField>
+  <ParamField path="adjustment_interval_seconds" type="integer" default="15">
+    Seconds between decisions. Must be a multiple of `scheduling.scale_interval_seconds`.
+  </ParamField>
+  <ParamField path="cold_start_seconds" type="number" default="30.0">
+    Time a new worker takes to serve. The model is told it.
+  </ParamField>
+  <ParamField path="max_replicas" type="integer" default="16">
+    Most workers of one pool the model may choose.
+  </ParamField>
+  <ParamField path="step" type="integer" default="1">
+    Most workers a pool changes by in one decision.
+  </ParamField>
+  <ParamField path="timeout_seconds" type="number" default="5.0">
+    Time allowed for one decision.
+  </ParamField>
+  <ParamField path="min_confidence" type="number" default="0.0">
+    A choice below this confidence leaves the fleet as it is.
+  </ParamField>
+  <ParamField path="history_ticks" type="integer" default="4">
+    Earlier decisions the model is shown.
+  </ParamField>
+  <ParamField path="decision_log" type="string">
+    File that receives one JSON row per decision: the request, the answer, and the targets.
+  </ParamField>
+  <ParamField path="short_output_itl" type="string" default="skip">
+    As `mpc_scaling.short_output_itl`.
+  </ParamField>
+</Indent>
+
 ## Load prediction
 
 <ParamField path="load_predictor" type="string" default="arima">
@@ -1413,6 +1509,7 @@ The Planner enforces these cross-field rules at startup and rejects a config tha
 - `throughput_mode: feedforward` requires `optimization_target: sla`, `enable_throughput_scaling` and `enable_load_scaling` both `true`, and `mode` `disagg` or `agg`.
 - The four load-scaling gates, `load_agg_itl_estimate`, `throughput_target_utilization`, `throughput_require_eligible_capacity`, and `throughput_mode` are fixed at startup: the [system-port reconfiguration API](#system-port-reconfiguration-api) rejects them, and retune does not search them. A retune sweep scores its candidates on a planner that runs with the configured values of these fields. A live retune sweep sends a field to its Runs only when the field is set to a non-default value, and a Run whose Planner image does not know the field rejects that sweep.
 - `burst_scaling` is fixed at startup, as the fields above are. An enabled option requires `optimization_target: sla` and `throughput_metrics_source: frontend`, and is rejected together with `retune`. With `throughput.sla_feedback`, `sla_feedback_min_utilization` must not be above `throughput_target_utilization` unless `sla_feedback_max_utilization` is set. Each window of an enabled option must be a whole multiple of `burst_scaling.signals.scrape_interval_seconds`: at least two scrapes for a request-rate window, at least three for a latency or length window. See [Burst scaling](#burst-scaling-experimental).
+- `mpc_scaling` and `agent_scaling` are fixed at startup. An enabled one requires `optimization_target: sla` and `mode` `agg` or `disagg`, turns `enable_load_scaling` and `enable_throughput_scaling` off unless the config sets one to `true`, which is rejected, and is rejected together with the other one, `retune`, or an enabled `burst_scaling` option. `mpc_scaling` requires `ais_perf_model`; `agent_scaling` requires `base_url`, `model`, and `max_gpu_budget`. `max_replicas` must not be below the minimum endpoints, and `adjustment_interval_seconds` must be a multiple of `scheduling.scale_interval_seconds`.
 - `retune` has its own cross-field rules, listed with its fields in [Retune](#retune-experimental). A live Planner rejects a `retune` with executor `local`; executor `dgdr` adds the [configuration rules](../../kubernetes/auto-deployment/planner-live-retune.md#deployment-rules) of live retune.
 
 ## Related pages
