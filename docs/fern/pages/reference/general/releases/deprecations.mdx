@@ -21,7 +21,7 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 ## v1.9.0 - Upcoming
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Worker model cards write the AIS prefill load model as `"ais"`.** A worker that enables the AIS prefill load model now writes `router_prefill_load_model` as `"ais"` in its model card's router config; v1.8.0 and earlier wrote `"aic"`. Frontends from v1.6 on read both spellings, and v1.9 still reads `"aic"` from older workers. A v1.5 or older frontend does not recognize a v1.9 worker's card that sets this value. The `--router-prefill-load-model` flag and `DYN_ROUTER_PREFILL_LOAD_MODEL` keep their spellings and still accept `aic`, so a worker started with `aic` also writes `"ais"`.
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Worker model cards write the AIS prefill load model as `"ais"`** ([#20621](https://github.com/ai-dynamo/dynamo/pull/20621)). A worker that enables the AIS prefill load model now writes `router_prefill_load_model` as `"ais"` in its model card's router config; v1.8.0 and earlier wrote `"aic"`. Frontends from v1.6 on read both spellings, and v1.9 still reads `"aic"` from older workers. A v1.5 or older frontend does not recognize a v1.9 worker's card that sets this value. The `--router-prefill-load-model` flag and `DYN_ROUTER_PREFILL_LOAD_MODEL` keep their spellings and still accept `aic`, so a worker started with `aic` also writes `"ais"`.
 
   > **Migrate:** Upgrade frontends to v1.6 or later before running v1.9 workers that enable the AIS prefill load model, whether through `--router-prefill-load-model` or `DYN_ROUTER_PREFILL_LOAD_MODEL`, and with either `ais` or `aic`.
 
