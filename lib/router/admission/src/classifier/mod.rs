@@ -410,14 +410,28 @@ impl<'a> DispatchHead<'a> {
 pub enum DispatchDecision {
     /// Dispatch now. `target` replaces the request's soft affinity target unless the request
     /// carries a hard pin; a custom selector may still pick another eligible worker, and
-    /// `Sent` reports the result.
-    Go { target: Option<WorkerWithDpRank> },
+    /// `Sent` reports the result. `backend_priority`, when `Some`, overrides the request's
+    /// engine-facing priority at dispatch time (after queue wait).
+    Go {
+        target: Option<WorkerWithDpRank>,
+        backend_priority: Option<i32>,
+    },
     /// Keep the head queued. The host asks again when [`DispatchRecheck::notify`] is called,
     /// when the worker set changes, and no later than `until` when it is set. A worker freeing
     /// capacity does not re-ask a held head: the gate knows what it waits for and must `notify`
     /// when that happens. An `until` that is not in the future arms no timer: the head waits for
     /// a `notify`.
     Hold { until: Option<Instant> },
+}
+
+impl DispatchDecision {
+    /// Convenience constructor for a `Go` decision without a dispatch-time backend priority.
+    pub const fn go(target: Option<WorkerWithDpRank>) -> Self {
+        Self::Go {
+            target,
+            backend_priority: None,
+        }
+    }
 }
 
 /// Wakes the router queue to ask the gate about its held heads again. Cheap to clone and to

@@ -107,7 +107,10 @@ impl RequestClassifier for ContractClassifier {
                 let _: Option<u32> = info.expected_output_tokens();
                 let _: f64 = info.priority_jump();
                 let _: u32 = info.strict_priority();
-                DispatchDecision::Go { target: None }
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(10),
+                }
             }
         }
         Some(Arc::new(Open))
