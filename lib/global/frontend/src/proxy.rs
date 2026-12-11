@@ -52,7 +52,7 @@ struct Proxy {
     in_flight: Arc<InFlightTracker>,
     http: reqwest::Client,
     metrics: Metrics,
-    failover: Failover,
+    upstream: UpstreamConfig,
 }
 
 /// How many other pools a request may try, and which status besides 503
@@ -76,6 +76,24 @@ impl Default for Failover {
     }
 }
 
+/// Settings for forwarding requests to pool frontends.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UpstreamConfig {
+    pub failover: Failover,
+    /// Time from sending a request to receiving its response headers, per attempt.
+    /// `None` leaves the wait unbounded by Global Frontend.
+    pub response_header_timeout: Option<Duration>,
+}
+
+impl From<Failover> for UpstreamConfig {
+    fn from(failover: Failover) -> Self {
+        Self {
+            failover,
+            ..Self::default()
+        }
+    }
+}
+
 /// A pool selector, or the router core.
 enum Selector {
     Pool(Arc<dyn PoolSelector>),
@@ -85,11 +103,9 @@ enum Selector {
 /// The Global Frontend's routes over the pools `pools` publishes.
 ///
 /// Each request counts in `in_flight` from its pool choice until its
-/// response ends; selectors and signals that weigh this process's own
-/// requests must read the same tracker. `http` must not set a total request
-/// timeout, because a response streams for as long as the pool generates.
-/// `/metrics` serves `metrics`. A request whose pool cannot take it goes to
-/// other pools as `failover` says, as long as nothing has reached the client.
+/// response ends. Selectors and signals that weigh this process's own
+/// requests must read the same tracker. The `http` client must allow the
+/// response body to stream for as long as the pool generates.
 pub fn app(
     pools: watch::Receiver<Arc<PoolSnapshot>>,
     selector: Arc<dyn PoolSelector>,
@@ -98,14 +114,7 @@ pub fn app(
     metrics: Metrics,
     failover: Failover,
 ) -> Router {
-    build_router(Proxy {
-        pools,
-        selector: Selector::Pool(selector),
-        in_flight,
-        http,
-        metrics,
-        failover,
-    })
+    UpstreamConfig::from(failover).app(pools, selector, in_flight, http, metrics)
 }
 
 /// [`app`], selecting through `selection_core`, which must count in `in_flight`.
@@ -118,14 +127,53 @@ pub fn app_with_selection_core(
     metrics: Metrics,
     failover: Failover,
 ) -> Router {
-    build_router(Proxy {
+    UpstreamConfig::from(failover).app_with_selection_core(
         pools,
-        selector: Selector::SelectionCore(selection_core),
+        selection_core,
         in_flight,
         http,
         metrics,
-        failover,
-    })
+    )
+}
+
+impl UpstreamConfig {
+    /// [`app`] with explicit upstream settings.
+    pub fn app(
+        self,
+        pools: watch::Receiver<Arc<PoolSnapshot>>,
+        selector: Arc<dyn PoolSelector>,
+        in_flight: Arc<InFlightTracker>,
+        http: reqwest::Client,
+        metrics: Metrics,
+    ) -> Router {
+        build_router(Proxy {
+            pools,
+            selector: Selector::Pool(selector),
+            in_flight,
+            http,
+            metrics,
+            upstream: self,
+        })
+    }
+
+    /// [`app_with_selection_core`] with explicit upstream settings.
+    pub fn app_with_selection_core(
+        self,
+        pools: watch::Receiver<Arc<PoolSnapshot>>,
+        selection_core: Arc<SelectionCoreSelector>,
+        in_flight: Arc<InFlightTracker>,
+        http: reqwest::Client,
+        metrics: Metrics,
+    ) -> Router {
+        build_router(Proxy {
+            pools,
+            selector: Selector::SelectionCore(selection_core),
+            in_flight,
+            http,
+            metrics,
+            upstream: self,
+        })
+    }
 }
 
 fn build_router(proxy: Proxy) -> Router {
@@ -314,7 +362,7 @@ async fn forward(
             metrics.rejected(error_type::VALIDATION);
             return error(StatusCode::BAD_REQUEST, "invalid route".to_owned());
         };
-        let last = failovers == proxy.failover.max
+        let last = failovers == proxy.upstream.failover.max
             || !candidates
                 .iter()
                 .any(|other| other.id != pool.id && !other.frontends.is_empty());
@@ -338,18 +386,33 @@ async fn forward(
         // is dropped, which drops the send and closes the pool connection,
         // cancelling the request there, and counts it as cancelled.
         let sending = metrics.sending(pool);
-        match proxy
+        let send = proxy
             .http
             .request(method.clone(), url.clone())
             .headers(headers)
             .body(upload)
-            .send()
-            .await
-        {
+            .send();
+        let response = if let Some(timeout) = proxy.upstream.response_header_timeout {
+            match tokio::time::timeout(timeout, send).await {
+                Ok(response) => response,
+                Err(_) => {
+                    // The pool may already be running the request. End this attempt without replay.
+                    sending.answered(None);
+                    tracing::warn!(pool = %pool.id, ?timeout, "pool frontend response headers timed out");
+                    return error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "timed out waiting for pool frontend response headers".to_owned(),
+                    );
+                }
+            }
+        } else {
+            send.await
+        };
+        match response {
             Ok(upstream) => {
                 let status = upstream.status();
                 sending.answered(Some(status));
-                match failover_reason(status, proxy.failover.overload) {
+                match failover_reason(status, proxy.upstream.failover.overload) {
                     Some(reason) if !last => {
                         tracing::debug!(
                             pool = %pool.id,
