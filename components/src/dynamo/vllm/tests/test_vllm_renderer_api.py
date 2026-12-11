@@ -16,6 +16,7 @@ import importlib
 import inspect
 
 import pytest
+from packaging.version import Version
 
 # Import vllm first to ensure it's properly loaded before accessing submodules.
 _vllm = importlib.import_module("vllm")
@@ -405,6 +406,10 @@ class TestVllmRendererApi:
             "error",
         )
 
+        if Version(_vllm.__version__).release >= (0, 34):
+            expected_request_fields += ("block_hashes",)
+            expected_output_fields += ("watermarking",)
+
         if EngineCoreRequest.__module__ == "vllm_omni.engine":
             expected_request_fields += (
                 "additional_information",
@@ -445,6 +450,8 @@ class TestVllmRendererApi:
             )
         )
         assert request_defaults["session_id"] is None
+        if Version(_vllm.__version__).release >= (0, 34):
+            assert request_defaults["block_hashes"] is None
         if "payload_sender_info" in actual_request_fields:
             assert request_defaults["payload_sender_info"] is None
 

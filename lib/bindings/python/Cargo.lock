@@ -2086,7 +2086,7 @@ dependencies = [
  "async-trait",
  "clap",
  "dynamo-llm",
- "dynamo-protocols",
+ "dynamo-protocols 8.4.0",
  "dynamo-rl",
  "dynamo-runtime",
  "futures",
@@ -2103,11 +2103,11 @@ dependencies = [
 
 [[package]]
 name = "dynamo-decisions"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45fccc7c4e78332eca3b9d1580bed699db2dea71d0b67a6ae1232472dd6b71f"
+checksum = "ab35380d796b86efaff685d6a7622c81ec92dff683b651be13d113dff47f71d4"
 dependencies = [
- "dynamo-protocols",
+ "dynamo-protocols 10.3.0",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2238,7 +2238,7 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols",
+ "dynamo-protocols 8.4.0",
  "dynamo-renderer",
  "dynamo-rl",
  "dynamo-router-policies",
@@ -2377,7 +2377,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "async-stream",
- "dynamo-protocols",
+ "dynamo-protocols 8.4.0",
  "dynamo-structural-tag",
  "futures",
  "num-traits",
@@ -2417,6 +2417,25 @@ name = "dynamo-protocols"
 version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3105191d378178513e101572dedf09b5e171eec0371861ca8b303d9cb224aed"
+dependencies = [
+ "async-openai",
+ "derive_builder",
+ "futures",
+ "indexmap 2.14.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tracing",
+ "url",
+ "utoipa 5.5.0",
+ "uuid",
+]
+
+[[package]]
+name = "dynamo-protocols"
+version = "10.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "903ecbfc471696cd5fc56ff7f9844131b0fcc8667336182d68ab3f835292b6ce"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -2487,7 +2506,7 @@ checksum = "a9e6a7ebe51c63049c4088131c3e8bfe5687fafb699e659fda20728b34e4dc31"
 dependencies = [
  "anyhow",
  "chrono",
- "dynamo-protocols",
+ "dynamo-protocols 8.4.0",
  "dynamo-tokenizers",
  "either",
  "minijinja",
@@ -2615,7 +2634,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dynamo-llm",
- "dynamo-protocols",
+ "dynamo-protocols 8.4.0",
  "dynamo-runtime",
  "serde",
  "serde_json",
@@ -2766,7 +2785,7 @@ dependencies = [
  "base64 0.22.1",
  "dynamo-kv-router",
  "dynamo-llm",
- "dynamo-protocols",
+ "dynamo-protocols 8.4.0",
  "dynamo-runtime",
  "serde",
  "serde_json",

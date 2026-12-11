@@ -1,0 +1,2226 @@
+# Nemotron Decision backport for the official vllm/vllm-openai:v0.34.0 image.
+# Upstream PRs: https://github.com/vllm-project/vllm/pull/67798
+# https://github.com/vllm-project/vllm/pull/68037
+# https://github.com/vllm-project/vllm/pull/70020
+# https://github.com/vllm-project/vllm/pull/69723
+# https://github.com/vllm-project/vllm/pull/70847
+# https://github.com/vllm-project/vllm/pull/61733
+# Shared question preservation and 256-code reads from
+# https://github.com/vllm-project/vllm/pull/63114
+# Predicate normalization from https://github.com/vllm-project/vllm/pull/68917
+# Conflicts retain v0.34 interfaces and omit unrelated newer model additions.
+--- a/vllm/config/scheduler.py
++++ b/vllm/config/scheduler.py
+@@ -12,6 +12,7 @@
+ from vllm.utils.import_utils import resolve_obj_by_qualname
+
+ if TYPE_CHECKING:
++    from vllm.config.speculative import SpeculativeConfig
+     from vllm.v1.core.sched.interface import SchedulerInterface
+
+ logger = init_logger(__name__)
+@@ -358,6 +359,33 @@
+
+         self.verify_max_model_len(max_model_len)
+
++    def max_unchunked_prompt_len(
++        self,
++        speculative_config: "SpeculativeConfig | None" = None,
++        is_mm_encoder_only: bool = False,
++    ) -> int | None:
++        """Longest prompt that fits in one scheduling step, or None when
++        prompts may be split across steps.
++
++        The step also reserves the draft slots of speculative decoding.
++        `long_prefill_token_threshold` does not lower this limit: the scheduler
++        applies it only with chunked prefill. The scheduler does not hold back
++        multimodal encoder-only requests, so they have no limit.
++        """
++        if self.enable_chunked_prefill or is_mm_encoder_only:
++            return None
++        num_draft_slots = (
++            speculative_config.max_num_new_slots_for_drafting
++            if speculative_config is not None
++            else 0
++        )
++        budget = (
++            self.max_num_scheduled_tokens
++            if self.max_num_scheduled_tokens is not None
++            else self.max_num_batched_tokens
++        )
++        return min(budget, self.max_num_batched_tokens - num_draft_slots)
++
+     def verify_max_model_len(self, max_model_len: int) -> Self:
+         if (
+             self.max_num_batched_tokens < max_model_len
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1978,6 +1978,10 @@
+             )
+         current_platform.check_and_update_config(self)
+
++        # Model and platform hooks can disable chunked prefill or change its budget.
++        if self.model_config is not None:
++            self.resolve_unchunked_prefill()
++
+         # After the platform hook, which has the last word on async scheduling.
+         if (
+             self.diffusion_config is not None
+@@ -3468,6 +3472,47 @@
+                     f"{', '.join(unsupported)}"
+                 )
+
++    def resolve_unchunked_prefill(self, *, no_kv_cache: bool = False) -> None:
++        """Validate the step budget, or fit the context after KV cache discovery."""
++        scheduler = self.scheduler_config
++        if no_kv_cache:
++            if scheduler.enable_chunked_prefill:
++                logger.warning("Disabling chunked prefill for model without KV cache")
++                scheduler.enable_chunked_prefill = False
++            if self.cache_config.enable_prefix_caching:
++                logger.warning(
++                    "Disabling prefix caching for model without KV cache: "
++                    "there are no blocks to share (see vllm-project/vllm#55049)."
++                )
++                self.cache_config.enable_prefix_caching = False
++
++        limit = scheduler.max_unchunked_prompt_len(
++            self.speculative_config, self.is_mm_encoder_only
++        )
++        if limit is None:
++            return
++        # Generation admits at most max_model_len - 1 input tokens.
++        model = self.model_config
++        output_slots = 1 if model.runner_type == "generate" else 0
++        if limit >= model.max_model_len - output_slots:
++            return
++        if not no_kv_cache or limit <= 0:
++            raise ValueError(
++                f"Chunked prefill is disabled, but one step fits only {limit} "
++                "prompt tokens with the configured budget and draft slots. "
++                "Increase max_num_batched_tokens (and max_num_scheduled_tokens, "
++                f"if set), or decrease max_model_len ({model.max_model_len})."
++            )
++        # Workers are already sized, so fit the context to the step budget.
++        logger.warning(
++            "Lowering max_model_len from %d to %d for a model without KV "
++            "cache. Increase --max-num-batched-tokens (and "
++            "--max-num-scheduled-tokens, if set) to accept longer prompts.",
++            model.max_model_len,
++            limit + output_slots,
++        )
++        model.max_model_len = limit + output_slots
++
+     def adjust_dcp_kv_cache_interleave_size(
+         self, kv_cache_groups: list["KVCacheGroupSpec"]
+     ) -> None:
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -188,21 +188,6 @@
+     ) -> str:
+         """Convert GenerationError to streaming error response."""
+         return self.create_streaming_error_response(e)
+-
+-    @staticmethod
+-    def _get_data_parallel_rank(raw_request: Request | None) -> int | None:
+-        """Pulls the data parallel rank from a header, if provided."""
+-        if raw_request is None:
+-            return None
+-
+-        rank_str = raw_request.headers.get("X-data-parallel-rank")
+-        if rank_str is None:
+-            return None
+-
+-        try:
+-            return int(rank_str)
+-        except ValueError:
+-            return None
+
+     @staticmethod
+     def _get_session_id_from_headers(raw_request: Request | None) -> str | None:
+--- a/vllm/entrypoints/generate/generative_scoring/serving.py
++++ b/vllm/entrypoints/generate/generative_scoring/serving.py
+@@ -302,6 +302,7 @@
+                 lora_request=lora_request,
+                 trace_headers=trace_headers,
+                 priority=request.priority,
++                data_parallel_rank=self._get_data_parallel_rank(raw_request),
+             )
+         except asyncio.CancelledError:
+             return self.create_error_response("Client disconnected")
+--- a/vllm/entrypoints/generate/label_reads.py
++++ b/vllm/entrypoints/generate/label_reads.py
+@@ -31,6 +31,7 @@
+     lora_request: LoRARequest | None = None,
+     trace_headers: Mapping[str, str] | None = None,
+     priority: int = 0,
++    data_parallel_rank: int | None = None,
+     slots: Sequence[Sequence[tuple[int, Sequence[int]]]] | None = None,
+ ) -> list[LabelRead]:
+     """Runs one read per input at once, as request ``{request_id}-{i}``. Each
+@@ -46,6 +47,7 @@
+             lora_request=lora_request,
+             trace_headers=trace_headers,
+             priority=priority,
++            data_parallel_rank=data_parallel_rank,
+         )
+         for i, (engine_input, params) in enumerate(zip(engine_inputs, sampling_params))
+     ]
+--- a/vllm/entrypoints/generate/structured_decisions/protocol.py
++++ b/vllm/entrypoints/generate/structured_decisions/protocol.py
+@@ -39,6 +39,9 @@
+         default=None, description="Video URLs or data URLs, for models that see."
+     )
+     chat_template_kwargs: dict[str, Any] | None = None
++    read_kwargs: dict[str, Any] | None = Field(
++        default=None, description="Options of the model's read strategy."
++    )
+     joint: StrictBool = Field(
+         default=False,
+         description="Answer the questions jointly; diffusion models only.",
+--- a/vllm/entrypoints/generate/structured_decisions/serving.py
++++ b/vllm/entrypoints/generate/structured_decisions/serving.py
+@@ -90,6 +90,7 @@
+         request_id = f"decision-{base_id}"
+         try:
+             questions = parse_questions(request, self.limits)
++            read_kwargs = self._read_kwargs(request.read_kwargs)
+             media = self._media(request)
+             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
+             joint = self._admit(questions, request.joint)
+@@ -110,6 +111,8 @@
+                 cache_salt=request.cache_salt,
+                 trace_headers=trace_headers,
+                 media=media,
++                data_parallel_rank=self._get_data_parallel_rank(raw_request),
++                **read_kwargs,
+             )
+         except StructuredDecisionError as e:
+             return self.create_error_response(e)
+--- a/vllm/entrypoints/openai/decisions/adapters.py
++++ b/vllm/entrypoints/openai/decisions/adapters.py
+@@ -20,35 +20,42 @@
+     Question,
+     StructuredDecisionError,
+     argmax,
+-)
+-from .question_types import (
+-    ChoiceQuestion as LabelQuestion,
++    build_question,
++    get_question_type,
+ )
+
+
+ def make_read_question(
+-    index: int, question: DecisionQuestion, max_options: int = len(LABELS)
++    index: int,
++    question: DecisionQuestion,
++    max_options: int = len(LABELS),
++    labeled: bool = True,
+ ) -> Question:
+     if isinstance(question, PredicateQuestion):
+-        options = [Option("false"), Option("true")]
+-    elif isinstance(question, ChoiceQuestion):
++        # The same read as a /v1/systemone noul question: yes, then no.
++        return build_question(
++            str(index), "noul", question.instructions, None, max_options
++        )
++    if isinstance(question, ChoiceQuestion):
+         options = [
+             Option(json.dumps(c.value, ensure_ascii=False), c.description)
+             for c in question.choices
+         ]
+     else:
+         options = [Option(level.label, level.description) for level in question.levels]
+-    limit = min(max_options, len(LABELS))
++    qtype = get_question_type(question.type)
++    limit = min(max_options, len(qtype.label_set)) if labeled else max_options
+     if len(options) > limit:
++        kind = "choices" if isinstance(question, ChoiceQuestion) else "score levels"
+         raise StructuredDecisionError(
+-            f"This model supports at most {limit} choices per question"
++            f"This model supports at most {limit} {kind} per question"
+         )
+     return Question(
+         id=str(index),
+-        type=LabelQuestion(),
++        type=qtype,
+         instructions=question.instructions,
+         options=tuple(options),
+-        labels=LABELS[: len(options)],
++        labels=qtype.label_set[: len(options)],
+     )
+
+
+@@ -56,7 +63,7 @@
+     question: DecisionQuestion, probs: list[float], label_mass: float
+ ) -> DecisionAnswer:
+     if isinstance(question, PredicateQuestion):
+-        return PredicateAnswer(name=question.name, probability=probs[1])
++        return PredicateAnswer(name=question.name, probability=probs[0])
+     top = argmax(probs)
+     confidence = probs[top] * label_mass
+     if isinstance(question, ChoiceQuestion):
+--- a/vllm/entrypoints/openai/decisions/protocol.py
++++ b/vllm/entrypoints/openai/decisions/protocol.py
+@@ -100,6 +100,10 @@
+     joint: StrictBool = Field(
+         default=False, description="vLLM extension: joint reads, diffusion models only."
+     )
++    read_kwargs: dict[str, Any] | None = Field(
++        default=None,
++        description="vLLM extension: options of the model's read strategy.",
++    )
+     cache_salt: str | None = Field(
+         default=None,
+         min_length=1,
+--- a/vllm/entrypoints/openai/decisions/question_types.py
++++ b/vllm/entrypoints/openai/decisions/question_types.py
+@@ -10,7 +10,7 @@
+ import math
+ import string
+ from abc import ABC, abstractmethod
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import Any, ClassVar
+
+
+@@ -27,6 +27,10 @@
+ class Option:
+     name: str
+     description: str | None = None
++
++    @property
++    def text(self) -> str:
++        return f"{self.name} - {self.description}" if self.description else self.name
+
+
+ @dataclass(frozen=True)
+@@ -36,6 +40,9 @@
+     instructions: str
+     options: tuple[Option, ...]
+     labels: tuple[str, ...]
++    #: The request's instructions and criteria as sent. Holds dicts, so it is
++    #: left out of equality and hashing.
++    raw: tuple[Any, Any] | None = field(default=None, compare=False, repr=False)
+
+
+ class QuestionType(ABC):
+@@ -56,11 +63,7 @@
+         ``label_mass`` is the labels' total probability over the vocabulary."""
+
+     def reply_line(self, label: str, option: Option) -> str:
+-        return (
+-            f"{label}: {option.name} - {option.description}"
+-            if option.description
+-            else f"{label}: {option.name}"
+-        )
++        return f"{label}: {option.text}"
+
+     def body(self, question: Question) -> str:
+         """The options and the reply instruction, after the question's heading."""
+@@ -120,6 +123,7 @@
+         raise StructuredDecisionError(
+             f"question {qid!r}: at most {limit} options for this model"
+         )
++    raw_instructions = instructions
+     if not isinstance(instructions, str):
+         instructions = "" if instructions is None else str(instructions)
+     return Question(
+@@ -128,6 +132,7 @@
+         instructions=instructions,
+         options=tuple(options),
+         labels=qtype.label_set[: len(options)],
++        raw=(raw_instructions, criteria),
+     )
+
+
+--- a/vllm/entrypoints/openai/decisions/serving.py
++++ b/vllm/entrypoints/openai/decisions/serving.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import asyncio
++from typing import Any
+
+ from fastapi import Request
+
+@@ -51,6 +52,14 @@
+         )
+         return joint
+
++    def _read_kwargs(self, read_kwargs: dict[str, Any] | None) -> dict[str, Any]:
++        """The request's `read_kwargs` as an argument of the strategy's read,
++        once the strategy has checked them."""
++        if not read_kwargs:
++            return {}
++        self.strategy.check_read_kwargs(read_kwargs)
++        return {"read_kwargs": read_kwargs}
++
+
+ class OpenAIServingDecisions(BaseServingDecisions):
+     async def create_decisions(
+@@ -68,9 +77,12 @@
+                     f"questions: at most {self.limits.max_questions} for this model"
+                 )
+             questions = [
+-                make_read_question(i, question, self.limits.max_options)
++                make_read_question(
++                    i, question, self.limits.max_options, self.limits.labeled
++                )
+                 for i, question in enumerate(request.questions)
+             ]
++            read_kwargs = self._read_kwargs(request.read_kwargs)
+             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
+             joint = self._admit(questions, request.joint)
+             trace_headers = (
+@@ -91,6 +103,8 @@
+                 priority=0,
+                 cache_salt=request.cache_salt,
+                 trace_headers=trace_headers,
++                data_parallel_rank=self._get_data_parallel_rank(raw_request),
++                **read_kwargs,
+             )
+         except StructuredDecisionError as exc:
+             return self.create_error_response(exc)
+--- a/vllm/entrypoints/openai/decisions/strategies.py
++++ b/vllm/entrypoints/openai/decisions/strategies.py
+@@ -7,27 +7,46 @@
+
+ import asyncio
+ import hashlib
++import itertools
+ import json
+ import math
+ import random
+ import time
+ from abc import ABC, abstractmethod
+-from collections.abc import Mapping, Sequence
++from collections.abc import Iterator, Mapping, Sequence
+ from dataclasses import dataclass
+ from functools import cached_property, partial
+-from typing import Any, ClassVar, TypeVar
++from pathlib import Path
++from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+
+ import numpy as np
++import regex as re
++import torch
+ from PIL import Image
++from transformers import TokenizersBackend
++from transformers.utils import cached_file
+
+ import vllm.envs as envs
+ from vllm.config import ModelConfig
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.label_reads import next_token_label_reads
+ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
++from vllm.exceptions import GenerationError
+ from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
+ from vllm.logger import init_logger
+ from vllm.lora.request import LoRARequest
++from vllm.model_executor.models.nemotron_packed_layout import (
++    ATTENTION_LAYOUT,
++    MAX_KEY_ROWS,
++    NO_QUESTIONS,
++    OWN_QUESTION,
++    SEGMENT_LENGTHS,
++    STATE_END_TOKEN_ID,
++    attention_layout,
++    cannot_pack,
++    key_rows,
++    state_end_token_id,
++)
+ from vllm.multimodal.media import (
+     MEDIA_CONNECTOR_REGISTRY,
+     ImageMediaIO,
+@@ -44,6 +63,7 @@
+ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
+ from vllm.tasks import SupportedTask
+ from vllm.tokenizers import TokenizerLike
++from vllm.utils.async_utils import make_async
+ from vllm.utils.math_utils import round_up
+
+ from .question_types import (
+@@ -55,6 +75,9 @@
+ )
+
+ _M = TypeVar("_M")
++
++if TYPE_CHECKING:
++    from transformers.decision import Question as CheckpointQuestion
+
+ logger = init_logger(__name__)
+
+@@ -173,6 +196,13 @@
+     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+         """The engine requests a decision takes."""
+         return len(questions)
++
++    def check_read_kwargs(self, read_kwargs: dict[str, Any]) -> None:
++        """Refuse a request's `read_kwargs`. A strategy that takes some
++        overrides this, and its `read` takes them as `read_kwargs`."""
++        raise StructuredDecisionError(
++            f"read_kwargs: this model takes none, got {sorted(read_kwargs)}"
++        )
+
+     async def read_joint(
+         self,
+@@ -187,6 +217,7 @@
+         cache_salt: str | None = None,
+         trace_headers: Mapping[str, str] | None = None,
+         media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
+     ) -> list[QuestionRead]:
+         """Like read, with questions sharing canvases. Only if joint_reads."""
+         raise NotImplementedError
+@@ -205,6 +236,7 @@
+         cache_salt: str | None = None,
+         trace_headers: Mapping[str, str] | None = None,
+         media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
+     ) -> list[QuestionRead]:
+         """One read per question, in order."""
+
+@@ -377,6 +409,7 @@
+         priority: int,
+         cache_salt: str | None,
+         trace_headers: Mapping[str, str] | None,
++        data_parallel_rank: int | None,
+     ) -> None:
+         """Prefill the tokens every question starts with, before the reads.
+
+@@ -402,6 +435,7 @@
+             lora_request=lora_request,
+             trace_headers=trace_headers,
+             priority=priority,
++            data_parallel_rank=data_parallel_rank,
+         )
+         async for _ in generator:
+             pass
+@@ -468,6 +502,7 @@
+         cache_salt: str | None = None,
+         trace_headers: Mapping[str, str] | None = None,
+         media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
+     ) -> list[QuestionRead]:
+         ctx = self.context
+         read_request = self._read_request(chat_template_kwargs, cache_salt)
+@@ -493,6 +528,7 @@
+             priority=priority,
+             cache_salt=cache_salt,
+             trace_headers=trace_headers,
++            data_parallel_rank=data_parallel_rank,
+         )
+         label_reads = await next_token_label_reads(
+             ctx.engine_client,
+@@ -502,6 +538,7 @@
+             lora_request=lora_request,
+             trace_headers=trace_headers,
+             priority=priority,
++            data_parallel_rank=data_parallel_rank,
+         )
+
+         return [
+@@ -668,6 +705,7 @@
+         cache_salt: str | None = None,
+         trace_headers: Mapping[str, str] | None = None,
+         media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
+     ) -> list[QuestionRead]:
+         read_request = self._read_request(chat_template_kwargs, cache_salt)
+         image_parts = await self._image_parts((media or {}).get("image", ()))
+@@ -696,6 +734,7 @@
+             lora_request=lora_request,
+             trace_headers=trace_headers,
+             priority=priority,
++            data_parallel_rank=data_parallel_rank,
+             slots=slots,
+         )
+
+@@ -823,7 +862,7 @@
+             ask = f"{q.instructions}{sides}\n\nReply with yes or no only."
+         elif q.type.name == "score":
+             legend = "\n".join(
+-                f"{label} {o.name}" for label, o in zip(q.labels, q.options)
++                f"{label} {o.text}" for label, o in zip(q.labels, q.options)
+             )
+             ask = (
+                 f"{q.instructions}\n\n{legend}\n\n"
+@@ -1080,6 +1119,7 @@
+         cache_salt: str | None = None,
+         trace_headers: Mapping[str, str] | None = None,
+         media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
+     ) -> list[QuestionRead]:
+         if instructions:
+             raise StructuredDecisionError(
+@@ -1364,6 +1404,7 @@
+         cache_salt: str | None = None,
+         trace_headers: Mapping[str, str] | None = None,
+         media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
+     ) -> list[QuestionRead]:
+         if instructions:
+             raise StructuredDecisionError(
+@@ -1444,6 +1485,587 @@
+         return reads
+
+
++def _nemotron_dumps(value: Any) -> str:
++    return json.dumps(value, ensure_ascii=False, allow_nan=False)
++
++
++class NemotronDecisionPrompt:
++    """The checkpoint's prompt of each question, which ends in the mask token.
++    With a state-end token, the prompts of a request are equal through it."""
++
++    NOUL_OPTIONS = ["false", "true"]
++    NOUL_MEANINGS = {
++        "false": "No, the condition does not hold.",
++        "true": "Yes, the condition holds.",
++    }
++    _STATE_END_ERROR = (
++        "The state-end token has to close the state once in every prompt, "
++        "so decision_template.jinja must not write it"
++    )
++    #: The text one tokenizer call encodes, or one prompt.
++    BATCH_CHARS = 1 << 20
++    #: A JSON string, and an escape inside one.
++    _STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
++    _ESCAPE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|.)", re.S)
++
++    def __init__(self, model_config: ModelConfig, tokenizer: TokenizerLike):
++        hf_config = model_config.hf_config
++        location = {
++            "revision": getattr(hf_config, "_commit_hash", None)
++            or model_config.revision,
++            "token": model_config.hf_token,
++        }
++
++        def read(name: str) -> str:
++            path = cached_file(model_config.model, name, **location)
++            return Path(path).read_text()
++
++        # Transformers has these from 5.23.0.
++        from transformers.decision import Question as CheckpointQuestion
++        from transformers.decision import label_token_ids
++
++        self._checkpoint_question = CheckpointQuestion
++        config = json.loads(read("decision.json"))
++        if config["noul_options"] != self.NOUL_OPTIONS:
++            raise ValueError("NemotronForDecision codes false before true")
++        self.template = read("decision_template.jinja")
++        self.tokenizer = tokenizer
++        self.mask_token_id: int = hf_config.mask_token_id
++        #: The token that closes the state, and its id; None without one.
++        self.state_end = self._state_end_token(hf_config)
++        self.max_questions: int = config["max_questions"]
++        self.max_input_tokens: int = config["max_input_tokens"]
++        self.temperature: dict[str, float] = config.get("temperature", {})
++        # A read returns the logprobs of at most MAX_LOGPROB_TOKEN_IDS codes.
++        self.labels: dict[str, list[str]] = {
++            kind: labels[:MAX_LOGPROB_TOKEN_IDS]
++            for kind, labels in config["labels"].items()
++        }
++        self.codes = {
++            kind: label_token_ids(tokenizer, tuple(labels))
++            for kind, labels in self.labels.items()
++        }
++        # The added tokens and private-use markers `sanitize_control_tokens`
++        # takes out of the user's text.
++        added = sorted(tokenizer.get_added_vocab(), key=len, reverse=True)
++        self.controls = re.compile("|".join(map(re.escape, added)) or "(?!)")
++        self.markers = re.compile("[\U000f0000-\U000ffffd]")
++        # As much of a text as an added token that ends in the next text takes.
++        self.overlap = max(map(len, added), default=1) - 1
++        self.split_state = False
++        if self.state_end:
++            token, token_id = self.state_end
++            reason = None
++            if not isinstance(tokenizer, TokenizersBackend):
++                reason = "the tokenizer does not expose added-token matching rules"
++            else:
++                separator = tokenizer.added_tokens_decoder[token_id]
++                if (
++                    separator.normalized
++                    or separator.single_word
++                    or separator.lstrip
++                    or separator.rstrip
++                ):
++                    reason = "the separator uses normalization or contextual matching"
++                elif any(token in t and t != token for t in added):
++                    reason = "another added token contains the separator"
++            self.split_state = reason is None
++            if reason:
++                logger.debug("Decision state tokenization reuse disabled: %s", reason)
++            # Refuse a template that writes the state-end token itself.
++            probe = self._checkpoint_question(
++                "",
++                "noul",
++                "",
++                self.NOUL_OPTIONS,
++                self.labels["noul"][:2],
++                list(self.NOUL_MEANINGS.values()),
++            )
++            self._closed_state_token_ids("null", [probe])
++
++    def _state_end_token(self, hf_config: Any) -> tuple[str, int] | None:
++        """The token the prompt writes right after the state value, and its id."""
++        token_id = state_end_token_id(hf_config)
++        if token_id is None:
++            return None
++        tokens = {i: token for token, i in self.tokenizer.get_added_vocab().items()}
++        if token_id not in tokens or token_id == self.mask_token_id:
++            raise ValueError(
++                f"{STATE_END_TOKEN_ID} {token_id} has to be an added token of the "
++                "checkpoint's tokenizer, and not its mask token"
++            )
++        return tokens[token_id], token_id
++
++    def _plain(self, text: str) -> str:
++        """JSON text of the same value in which no string holds an added
++        token: each one's first character is written as a \\uXXXX escape."""
++        if self.controls.search(text) is None:
++            return text
++        return self._STRING.sub(lambda m: f'"{self._plain_string(m.group(1))}"', text)
++
++    def _plain_string(self, text: str) -> str:
++        while True:
++            # An added token that starts inside an escape stays as it is.
++            escapes = self._ESCAPE.finditer(text)
++            escape = next(escapes, None)
++            out: list[str] = []
++            last = pos = 0
++            while (m := self.controls.search(text, pos)) is not None:
++                start = m.start()
++                while escape is not None and escape.end() <= start:
++                    escape = next(escapes, None)
++                if escape is not None and escape.start() <= start:
++                    pos = start + 1
++                    continue
++                out += [
++                    text[last:start],
++                    f"\\u{ord(text[start]):04x}",
++                    text[start + 1 : m.end()],
++                ]
++                last = pos = m.end()
++            if not out:
++                return text
++            text = "".join(out) + text[last:]
++
++    @staticmethod
++    def from_decisions(question: Question) -> tuple[str, Any]:
++        """The /v1/systemone type and criteria of a /v1/decisions choice or
++        score. A choice arrives with JSON-encoded values."""
++        options = question.options
++        if question.type.name == "score":
++            return "score", [
++                f"{o.name}: {o.description}" if o.description else o.name
++                for o in options
++            ]
++        encoded = [o.name for o in options]
++        names = [
++            value if isinstance(value := json.loads(name), str) else name
++            for name in encoded
++        ]
++        if len(set(names)) != len(names):
++            # Keep true and "true" apart.
++            names = encoded
++        return "choice", {
++            name: o.description or None for name, o in zip(names, options)
++        }
++
++    def checkpoint_question(self, question: Question) -> "CheckpointQuestion":
++        """The question with the options, codes and meanings the model reads."""
++        if question.raw is None:
++            instructions = question.instructions
++            kind, criteria = self.from_decisions(question)
++        else:
++            kind = question.type.name
++            instructions, criteria = question.raw
++        if kind == "noul":
++            options = self.NOUL_OPTIONS
++            meanings = [
++                (criteria or {}).get(option, self.NOUL_MEANINGS[option])
++                for option in options
++            ]
++        elif kind == "choice":
++            options, meanings = list(criteria), list(criteria.values())
++        else:
++            options, meanings = [str(i) for i in range(len(criteria))], list(criteria)
++        labels = self.labels[kind]
++        if len(options) > len(labels):
++            raise StructuredDecisionError(
++                f"question {question.id!r}: at most {len(labels)} options for "
++                "this model"
++            )
++        return self._checkpoint_question(
++            question.id, kind, instructions, options, labels[: len(options)], meanings
++        )
++
++    @staticmethod
++    def _contents(state: str, questions: list["CheckpointQuestion"]) -> list[str]:
++        """What every question's content starts with, then the rest of each."""
++        rests = []
++        for question in questions:
++            options = [
++                {"code": code, "label": option, "meaning": meaning}
++                for code, option, meaning in zip(
++                    question.labels, question.options, question.descriptions
++                )
++            ]
++            rests.append(
++                f', "question": {_nemotron_dumps(question.instructions)}, '
++                f'"options": {_nemotron_dumps(options)}}}'
++            )
++        return [f'{{"state": {state}', *rests]
++
++    def _has_control(self, text: str) -> bool:
++        return bool(self.controls.search(text) or self.markers.search(text))
++
++    def _checked(self, ids: list[int]) -> list[int]:
++        if ids[-1:] != [self.mask_token_id] or ids.count(self.mask_token_id) != 1:
++            raise ValueError("decision_template.jinja must end in its only mask token")
++        return ids
++
++    def _render(self, content: str) -> str:
++        text = self.tokenizer.apply_chat_template(
++            [{"role": "user", "content": ""}],
++            chat_template=self.template,
++            decision_content=content,
++            tokenize=False,
++            add_generation_prompt=False,
++        )
++        assert isinstance(text, str)
++        return text
++
++    def token_ids(self, state: str, question: "CheckpointQuestion") -> list[int]:
++        """The prompt of one question, without a state-end token."""
++        ids = self.tokenizer.apply_chat_template(
++            [{"role": "user", "content": ""}],
++            chat_template=self.template,
++            decision_content="".join(self._contents(state, [question])),
++            sanitize_control_tokens=True,
++            tokenize=True,
++            return_dict=False,
++            add_generation_prompt=False,
++        )
++        assert isinstance(ids, list)
++        return self._checked(ids)
++
++    def batch_token_ids(
++        self, state: str, questions: list["CheckpointQuestion"]
++    ) -> tuple[list[list[int]], int]:
++        """The prompt of each question, and the number of tokens through the
++        state-end token, which a packed read shares: 0 without one."""
++        if self.state_end:
++            return self._closed_state_token_ids(state, questions)
++        shared, *rests = self._contents(state, questions)
++        # The state is searched once, and each question with the end of the
++        # state, where a token it ends could start.
++        seam = shared[len(shared) - self.overlap :]
++        if (
++            len(rests) < 2
++            or self._has_control(shared)
++            or any(self._has_control(seam + rest) for rest in rests)
++        ):
++            return [self.token_ids(state, q) for q in questions], 0
++        texts = [self._render(shared + rest) for rest in rests]
++        prompts: list[list[int]] = []
++        for batch in self._batches(texts):
++            prompts += [self._checked(list(ids)) for ids in batch["input_ids"]]
++        return prompts, 0
++
++    def _batches(self, texts: list[str]) -> Iterator[Any]:
++        """The tokenizer's encodings of `texts`, `BATCH_CHARS` or one text a call."""
++        start = size = 0
++        for end, text in enumerate(texts, 1):
++            size += len(text)
++            if size >= self.BATCH_CHARS or end == len(texts):
++                yield self.tokenizer(texts[start:end], add_special_tokens=False)
++                start, size = end, 0
++
++    def _closed_state_token_ids(
++        self, state: str, questions: list["CheckpointQuestion"]
++    ) -> tuple[list[list[int]], int]:
++        assert self.state_end is not None
++        token, token_id = self.state_end
++        shared, *rests = self._contents(state, questions)
++        # The user's text holds no added token, so the only state-end token of
++        # a prompt is the one written here.
++        shared = self._plain(shared) + token
++        rendered = (self._render(shared + self._plain(rest)) for rest in rests)
++        first_text = next(rendered)
++        first = self._checked(
++            self.tokenizer.encode(first_text, add_special_tokens=False)
++        )
++        if first.count(token_id) != 1:
++            raise ValueError(self._STATE_END_ERROR)
++        cut = first.index(token_id) + 1
++        prompts = [first]
++        if len(rests) > 1:
++            prompts.extend(
++                self._remaining_prompt_ids(first_text, first[:cut], rendered)
++            )
++        return prompts, cut
++
++    def _remaining_prompt_ids(
++        self, first_text: str, state_ids: list[int], rendered: Iterator[str]
++    ) -> Iterator[list[int]]:
++        """The other prompts: the state's tokens are reused or compared."""
++        assert self.state_end is not None
++        token, token_id = self.state_end
++        start = first_text.find(token)
++        # Another textual occurrence could be partly consumed by an added token.
++        # Only reuse a boundary that identifies the unique separator ID.
++        can_reuse = (
++            self.split_state and start >= 0 and first_text.find(token, start + 1) == -1
++        )
++        prefix = first_text[: start + len(token)]
++        texts = []
++        reuse_prefix = []
++        for text in rendered:
++            # The first full encoding recognized the separator at this boundary.
++            # A match crossing its left edge sees the same prefix. Keeping the
++            # separator on the suffix preserves its precedence at the right edge.
++            reuse = can_reuse and text.startswith(prefix)
++            texts.append(text[start:] if reuse else text)
++            reuse_prefix.append(reuse)
++        encoded = itertools.chain.from_iterable(
++            batch["input_ids"] for batch in self._batches(texts)
++        )
++        for ids, reuse in zip(encoded, reuse_prefix, strict=True):
++            self._checked(ids)
++            if reuse and ids[0] != token_id:
++                raise ValueError(
++                    "The tokenizer did not encode the state-end separator as "
++                    "the first token of the question suffix"
++                )
++            if ids.count(token_id) != 1:
++                raise ValueError(self._STATE_END_ERROR)
++            if reuse:
++                yield state_ids + ids[1:]
++            else:
++                if ids[: len(state_ids)] != state_ids:
++                    raise ValueError(self._STATE_END_ERROR)
++                yield ids
++
++
++class _SerializedState(str):
++    """A state `NemotronDecisionStrategy.render_state` has serialized."""
++
++    __slots__ = ()
++
++
++class NemotronDecisionStrategy(ReadStrategy):
++    """NemotronForDecision: one read per question, or packed reads of the tokens
++    through the state-end token and then the rest of each question's prompt."""
++
++    def __init__(self, context: ReadContext):
++        super().__init__(context)
++        engine_client = context.engine_client
++        model_config = engine_client.model_config
++        if getattr(model_config.hf_config, "is_causal", True):
++            raise ValueError("NemotronForDecision requires bidirectional reads")
++        renderer = context.online_renderer.renderer
++        self.prompt = NemotronDecisionPrompt(model_config, renderer.get_tokenizer())
++        #: The layout of a request that names none.
++        self.layout = attention_layout(model_config.hf_config)
++        #: Why this server cannot run packed reads; None when it can.
++        self.cannot_pack = cannot_pack(engine_client.vllm_config)
++        # The renderer's pool has a tokenizer copy for each of its threads.
++        self._token_ids = make_async(
++            self.prompt.batch_token_ids, executor=renderer._executor
++        )
++        # A prompt runs in one step, so a longer one is never scheduled, and
++        # the engine takes prompts shorter than the context.
++        scheduler = engine_client.vllm_config.scheduler_config
++        limits = [
++            (self.prompt.max_input_tokens, "the checkpoint's max_input_tokens"),
++            (scheduler.max_num_batched_tokens, "max_num_batched_tokens"),
++            (model_config.max_model_len - 1, "max_model_len - 1"),
++        ]
++        if scheduler.max_num_scheduled_tokens is not None:
++            limits.append(
++                (scheduler.max_num_scheduled_tokens, "max_num_scheduled_tokens")
++            )
++        self.max_prompt_tokens, self.max_prompt_tokens_name = min(limits)
++        # A packed read scores the codes of all but its last question at
++        # prompt rows, which take at most max_logprobs token ids.
++        self.max_row_codes = (
++            model_config.get_vocab_size()
++            if model_config.max_logprobs == -1
++            else model_config.max_logprobs
++        )
++
++    def limits(self) -> DecisionLimits:
++        return DecisionLimits(
++            max_questions=self.prompt.max_questions,
++            max_options=max(map(len, self.prompt.labels.values())),
++            labeled=False,
++        )
++
++    def render_state(self, state: Any) -> str:
++        try:
++            return _SerializedState(_nemotron_dumps(state))
++        except ValueError as e:
++            raise StructuredDecisionError(f"state: {e}") from e
++
++    def check_read_kwargs(self, read_kwargs: dict[str, Any]) -> None:
++        if unknown := read_kwargs.keys() - {ATTENTION_LAYOUT}:
++            raise StructuredDecisionError(
++                f"read_kwargs: this model takes {ATTENTION_LAYOUT}, not "
++                f"{sorted(unknown)}"
++            )
++        layout = read_kwargs[ATTENTION_LAYOUT]
++        if layout not in (OWN_QUESTION, NO_QUESTIONS):
++            raise StructuredDecisionError(
++                f"read_kwargs: {ATTENTION_LAYOUT} is {OWN_QUESTION} or "
++                f"{NO_QUESTIONS}, not {layout!r}"
++            )
++        if layout == NO_QUESTIONS and self.cannot_pack:
++            raise StructuredDecisionError(
++                f"read_kwargs: this server does not run packed reads: "
++                f"{self.cannot_pack}"
++            )
++
++    def _packs(
++        self, prompts: list[list[int]], codes: Sequence[Sequence[int]], shared: int
++    ) -> list[list[int]]:
++        """The questions of each engine request: as many as fit a step and
++        `MAX_KEY_ROWS`, or one each when nothing is `shared`. Only a read's
++        last question can have more than `max_row_codes` options."""
++        if not shared:
++            return [[i] for i in range(len(prompts))]
++        packs: list[list[int]] = []
++        lengths: list[int] = []
++        for i, ids in enumerate(prompts):
++            rest = len(ids) - shared
++            if (
++                not packs
++                or sum(lengths) + rest > self.max_prompt_tokens
++                or key_rows([*lengths, rest]) > MAX_KEY_ROWS
++                or len(codes[packs[-1][-1]]) > self.max_row_codes
++            ):
++                packs.append([])
++                lengths = [shared]
++            packs[-1].append(i)
++            lengths.append(rest)
++        return packs
++
++    def _packed_read(
++        self,
++        pack: list[int],
++        prompts: list[list[int]],
++        codes: Sequence[Sequence[int]],
++        shared: int,
++    ) -> tuple[list[int], SamplingParams, list[int]]:
++        """The token ids and params of one read of `pack`, and the mask
++        position of every question but the last: its codes are scored at that
++        prompt row, the last question's as the next token."""
++        rests = [prompts[i][shared:] for i in pack]
++        ids = prompts[pack[0]][:shared] + list(itertools.chain.from_iterable(rests))
++        masks = list(itertools.accumulate(map(len, rests), initial=shared - 1))[1:]
++        start = masks[0]
++        scored = np.full(
++            (masks[-1] - start, max(len(codes[i]) for i in pack[:-1])),
++            -1,
++            dtype=np.int64,
++        )
++        for mask, i in zip(masks, pack[:-1]):
++            scored[mask - start, : len(codes[i])] = codes[i]
++        params = SamplingParams(
++            max_tokens=1,
++            temperature=0.0,
++            logprob_token_ids=list(codes[pack[-1]]),
++            prompt_logprob_token_ids=scored,
++            prompt_logprob_start=start,
++            extra_args={SEGMENT_LENGTHS: [shared, *map(len, rests)]},
++        )
++        return ids, params, masks[:-1]
++
++    async def read(
++        self,
++        questions: list[Question],
++        instructions: str | None,
++        state: str,
++        *,
++        request_id: str,
++        chat_template_kwargs: dict[str, Any] | None,
++        lora_request: LoRARequest | None,
++        priority: int,
++        cache_salt: str | None = None,
++        trace_headers: Mapping[str, str] | None = None,
++        media: Mapping[str, Sequence[str]] | None = None,
++        data_parallel_rank: int | None = None,
++        read_kwargs: dict[str, Any] | None = None,
++    ) -> list[QuestionRead]:
++        if instructions or chat_template_kwargs:
++            raise StructuredDecisionError(
++                "this model reads the checkpoint's own prompt, so it takes no "
++                "instructions or chat_template_kwargs"
++            )
++        # /v1/decisions passes its input text, which is not rendered yet.
++        if not isinstance(state, _SerializedState):
++            state = self.render_state(state)
++        asked = [self.prompt.checkpoint_question(q) for q in questions]
++        try:
++            prompts, shared = await self._token_ids(state, asked)
++        except ValueError as e:
++            raise StructuredDecisionError(str(e)) from e
++        # Only a packed read shares the tokens through the state-end token.
++        if (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout) != NO_QUESTIONS:
++            shared = 0
++        for q, ids in zip(asked, prompts):
++            if len(ids) > self.max_prompt_tokens:
++                raise StructuredDecisionError(
++                    f"question {q.name!r}: {len(ids)} prompt tokens exceed "
++                    f"{self.max_prompt_tokens_name}={self.max_prompt_tokens}; "
++                    "a prompt is read in one step and is not truncated"
++                )
++        codes = [self.prompt.codes[q.type][: len(q.options)] for q in asked]
++        packs = self._packs(prompts, codes, shared)
++        inputs: list[list[int]] = []
++        params: list[SamplingParams] = []
++        row_masks: list[list[int]] = []
++        for pack in packs:
++            if len(pack) > 1:
++                ids, sampling, masks = self._packed_read(pack, prompts, codes, shared)
++            else:
++                # A question alone in a packed read keeps the layout.
++                ids, masks = prompts[pack[0]], []
++                sampling = SamplingParams(
++                    max_tokens=1,
++                    temperature=0.0,
++                    logprob_token_ids=list(codes[pack[0]]),
++                    extra_args=(
++                        {SEGMENT_LENGTHS: [shared, len(ids) - shared]}
++                        if shared
++                        else None
++                    ),
++                )
++            inputs.append(ids)
++            params.append(sampling)
++            row_masks.append(masks)
++        label_reads = await next_token_label_reads(
++            self.context.engine_client,
++            [tokens_input(ids) for ids in inputs],
++            params,
++            request_id,
++            lora_request=lora_request,
++            trace_headers=trace_headers,
++            priority=priority,
++            data_parallel_rank=data_parallel_rank,
++        )
++        reads = []
++        for pack, ids, sampling, masks, read in zip(
++            packs, inputs, params, row_masks, label_reads
++        ):
++            output_tokens = len(read.result.outputs[0].token_ids)
++            scores = read.result.prompt_token_id_logprobs
++            if masks and scores is None:
++                raise GenerationError("A packed read returned no prompt row scores")
++            for k, i in enumerate(pack):
++                if k < len(masks):
++                    assert scores is not None and sampling.prompt_logprob_start
++                    row = masks[k] - sampling.prompt_logprob_start
++                    logprobs = scores[row, : len(codes[i])].tolist()
++                else:
++                    logprobs = read.logprobs
++                temperature = self.prompt.temperature.get(asked[i].type, 1.0)
++                probs = label_softmax([lp / temperature for lp in logprobs])
++                if questions[i].type.name == "noul":
++                    # The prompt lists false before true; a noul answers yes, no.
++                    probs.reverse()
++                reads.append(
++                    QuestionRead(
++                        probs=probs,
++                        # The codes are the question's whole answer space, as for
++                        # D3, so confidence is the chosen option's probability.
++                        label_mass=1.0,
++                        argmax_is_label=True,
++                        # Usage sits on the first question of a read.
++                        input_tokens=len(ids) if k == 0 else 0,
++                        output_tokens=output_tokens if k == 0 else 0,
++                    )
++                )
++        return reads
++
++
+ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+     "ClefFlashForJointSchema": ClefFlashStrategy,
+     "ClefOmniForJointSchema": JointSchemaStrategy,
+@@ -1456,6 +2078,7 @@
+     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
+     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
+     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
++    "NemotronForDecision": NemotronDecisionStrategy,
+ }
+
+
+--- a/vllm/entrypoints/serve/engine/serving.py
++++ b/vllm/entrypoints/serve/engine/serving.py
+@@ -141,6 +141,21 @@
+
+         return random_uuid() if default is None else default
+
++    @staticmethod
++    def _get_data_parallel_rank(raw_request: Request | None) -> int | None:
++        """Pulls the data parallel rank from a header, if provided."""
++        if raw_request is None:
++            return None
++
++        rank_str = raw_request.headers.get("X-data-parallel-rank")
++        if rank_str is None:
++            return None
++
++        try:
++            return int(rank_str)
++        except ValueError:
++            return None
++
+     def _get_message_types(self, request: AnyRequest | AnyPoolingRequest) -> set[str]:
+         """Retrieve the set of types from message content dicts up
+         until `_`; we use this to match potential multimodal data
+--- a/vllm/model_executor/layers/attention/encoder_only_attention.py
++++ b/vllm/model_executor/layers/attention/encoder_only_attention.py
+@@ -6,7 +6,8 @@
+ import torch
+
+ from vllm.config import CacheConfig
+-from vllm.config.vllm import VllmConfig
++from vllm.config.vllm import VllmConfig, get_current_vllm_config_or_none
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -17,6 +18,8 @@
+ )
+ from vllm.v1.attention.selector import get_attn_backend
+ from vllm.v1.kv_cache_interface import KVCacheSpec
++
++logger = init_logger(__name__)
+
+
+ @functools.lru_cache
+@@ -48,6 +51,26 @@
+     return attn_backend
+
+
++def _warn_given_attn_backend(attn_backend: type[AttentionBackend]) -> None:
++    vllm_config = get_current_vllm_config_or_none()
++    requested = "auto"
++    if vllm_config is not None:
++        attention_config = vllm_config.attention_config
++        if attention_config.backend is not None:
++            requested = attention_config.backend.name
++        if attention_config.backend_per_kind:
++            requested += f" (per kind: {attention_config.backend_per_kind})"
++    module, qualname = attn_backend.full_cls_name()
++    logger.warning_once(
++        "EncoderOnlyAttention uses the model's attention backend %s.%s instead "
++        "of the selected one (--attention-backend: %s); the selector's "
++        "validation is skipped for it.",
++        module,
++        qualname,
++        requested,
++    )
++
++
+ class EncoderOnlyAttention(Attention):
+     """Encoder attention is a special case that doesn't need a KV Cache."""
+
+@@ -58,8 +81,20 @@
+         scale: float,
+         cache_config: CacheConfig | None = None,
+         attn_type: str | None = None,
++        attn_backend: type[AttentionBackend] | None = None,
+         **kwargs,
+     ):
++        """`attn_backend` replaces the selected backend (e.g. a model's own
++        subclass); it is wrapped for non-causal metadata like the default.
++        A given backend skips the backend selector and its validation, and
++        overrides `--attention-backend`: checking that it supports the head
++        size, dtype, KV cache dtype and platform is the caller's
++        responsibility. A warning names the backend that is used. Its
++        `get_name()` must be the name of a registered `AttentionBackendEnum`
++        member.
++
++        Of the in-tree models, only the BERT classes (`BertModel`,
++        `BertPoolingModel` and their layers) pass `attn_backend` through."""
+         dtype = torch.get_default_dtype()
+
+         if cache_config is not None:
+@@ -67,14 +102,15 @@
+         else:
+             kv_cache_dtype = "auto"
+
+-        underlying_attn_backend = get_attn_backend(
+-            head_size,
+-            dtype,
+-            kv_cache_dtype,
+-            attn_type=AttentionType.ENCODER_ONLY,
+-        )
+-
+-        attn_backend = create_encoder_only_attention_backend(underlying_attn_backend)
++        if attn_backend is None:
++            attn_backend = get_attn_backend(
++                head_size,
++                dtype,
++                kv_cache_dtype,
++                attn_type=AttentionType.ENCODER_ONLY,
++            )
++        else:
++            _warn_given_attn_backend(attn_backend)
+
+         if attn_type is not None:
+             assert attn_type == AttentionType.ENCODER_ONLY, (
+@@ -86,7 +122,7 @@
+             head_size=head_size,
+             scale=scale,
+             cache_config=cache_config,
+-            attn_backend=attn_backend,
++            attn_backend=create_encoder_only_attention_backend(attn_backend),
+             attn_type=AttentionType.ENCODER_ONLY,
+             **kwargs,
+         )
+--- a/vllm/model_executor/models/__init__.py
++++ b/vllm/model_executor/models/__init__.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
++from .config import register_model_config
+ from .interfaces import (
+     HasInnerState,
+     SupportsHCSP,
+@@ -29,6 +30,7 @@
+
+ __all__ = [
+     "ModelRegistry",
++    "register_model_config",
+     "VllmModelForPooling",
+     "is_pooling_model",
+     "VllmModelForTextGeneration",
+--- a/vllm/model_executor/models/bert.py
++++ b/vllm/model_executor/models/bert.py
+@@ -40,6 +40,7 @@
+ from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+ from vllm.sequence import IntermediateTensors
+ from vllm.tasks import PoolingTask
++from vllm.v1.attention.backend import AttentionBackend
+ from vllm.v1.pool.metadata import PoolingMetadata
+
+ from .interfaces import SupportsCrossEncoding, SupportsLoRA, SupportsQuant
+@@ -125,7 +126,12 @@
+
+
+ class BertEncoder(nn.Module):
+-    def __init__(self, vllm_config: VllmConfig, prefix: str = ""):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        prefix: str = "",
++        attn_backend: type[AttentionBackend] | None = None,
++    ):
+         super().__init__()
+         config = vllm_config.model_config.hf_config
+         cache_config = vllm_config.cache_config
+@@ -137,6 +143,7 @@
+                     cache_config=cache_config,
+                     quant_config=quant_config,
+                     prefix=f"{prefix}.layer.{layer_idx}",
++                    attn_backend=attn_backend,
+                 )
+                 for layer_idx in range(config.num_hidden_layers)
+             ]
+@@ -158,6 +165,7 @@
+         cache_config: CacheConfig | None = None,
+         quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
++        attn_backend: type[AttentionBackend] | None = None,
+     ):
+         super().__init__()
+
+@@ -168,6 +176,7 @@
+             cache_config=cache_config,
+             quant_config=quant_config,
+             prefix=f"{prefix}.attention",
++            attn_backend=attn_backend,
+         )
+
+         self.intermediate = BertIntermediate(
+@@ -202,6 +211,7 @@
+         cache_config: CacheConfig | None = None,
+         quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
++        attn_backend: type[AttentionBackend] | None = None,
+     ):
+         super().__init__()
+
+@@ -211,6 +221,7 @@
+             cache_config=cache_config,
+             quant_config=quant_config,
+             prefix=f"{prefix}.output",
++            attn_backend=attn_backend,
+         )
+
+         self.output = BertSelfOutput(
+@@ -236,6 +247,7 @@
+         cache_config: CacheConfig | None = None,
+         quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
++        attn_backend: type[AttentionBackend] | None = None,
+     ):
+         super().__init__()
+         self.hidden_size = hidden_size
+@@ -272,6 +284,7 @@
+             cache_config=cache_config,
+             quant_config=quant_config,
+             prefix=f"{prefix}.attn",
++            attn_backend=attn_backend,
+         )
+
+     def forward(
+@@ -392,12 +405,17 @@
+         vllm_config: VllmConfig,
+         prefix: str = "",
+         embedding_class: type[nn.Module] = BertEmbedding,
++        attn_backend: type[AttentionBackend] | None = None,
+     ) -> None:
+         super().__init__()
+
+         self.config = vllm_config.model_config.hf_config
+         self.embeddings = embedding_class(self.config)
+-        self.encoder = BertEncoder(vllm_config=vllm_config, prefix=f"{prefix}.encoder")
++        self.encoder = BertEncoder(
++            vllm_config=vllm_config,
++            prefix=f"{prefix}.encoder",
++            attn_backend=attn_backend,
++        )
+
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embeddings.word_embeddings(input_ids)
+@@ -434,11 +452,13 @@
+         vllm_config: VllmConfig,
+         prefix: str = "",
+         embedding_class: type[nn.Module] = BertEmbedding,
++        attn_backend: type[AttentionBackend] | None = None,
+     ) -> None:
+         super().__init__(
+             vllm_config=vllm_config,
+             prefix=prefix,
+             embedding_class=embedding_class,
++            attn_backend=attn_backend,
+         )
+
+         self.pooler = BertPooler(vllm_config.model_config)
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1140,6 +1140,70 @@
+             )
+
+
++class NemotronDecisionConfig(VerifyAndUpdateConfig):
++    @staticmethod
++    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
++        from .nemotron_packed_layout import check_read_keys
++
++        config = model_config.hf_config
++        config.is_causal = False
++        # A read key with a wrong value or spelling stops the server.
++        check_read_keys(config)
++        # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
++        rope = config.rope_parameters
++        if (beta := rope.get("llama_4_scaling_beta")) is not None:
++            config.llama_4_scaling = {
++                "beta": beta,
++                "original_max_position_embeddings": rope[
++                    "original_max_position_embeddings"
++                ],
++            }
++
++    @staticmethod
++    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
++        from .nemotron_packed_layout import (
++            ATTENTION_LAYOUT,
++            NO_QUESTIONS,
++            OWN_QUESTION,
++            NemotronPackedReadValidator,
++            NemotronPlainReadValidator,
++            attention_layout,
++            cannot_pack,
++        )
++
++        model_config = vllm_config.model_config
++        # Every prompt token can attend to the final question and mask.
++        vllm_config.cache_config.enable_prefix_caching = False
++        vllm_config.scheduler_config.enable_chunked_prefill = False
++        layout = attention_layout(model_config.hf_config)
++        reason = cannot_pack(vllm_config)
++        if reason is None:
++            logger.info(
++                "NemotronForDecision runs packed reads and reads a request "
++                "without a layout as %s %s.",
++                ATTENTION_LAYOUT,
++                layout,
++            )
++        elif layout == NO_QUESTIONS:
++            raise ValueError(
++                f"NemotronForDecision cannot run packed reads: {reason}. "
++                f"--hf-overrides.{ATTENTION_LAYOUT} {OWN_QUESTION} serves "
++                "without them."
++            )
++        else:
++            logger.info("NemotronForDecision does not run packed reads: %s.", reason)
++        # A request's segment lengths are checked when it is admitted.
++        validator = (
++            NemotronPackedReadValidator
++            if reason is None
++            else NemotronPlainReadValidator
++        )
++        name = f"{validator.__module__}:{validator.__name__}"
++        processors = list(model_config.logits_processors or ())
++        if name not in processors:
++            model_config.logits_processors = [*processors, name]
++
++
+ class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
+     DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
+     """Only `float32` is known to have no accuracy issues by default."""
+@@ -1585,6 +1649,7 @@
+     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
+     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
++    "NemotronForDecision": NemotronDecisionConfig,
+     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
+     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
+     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
+@@ -1611,3 +1676,22 @@
+     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
+     "XLMRobertaModel": JinaRobertaModelConfig,
+ }
++
++
++def register_model_config(
++    architecture: str, config_cls: type[VerifyAndUpdateConfig]
++) -> None:
++    """Register the config hook of an architecture (e.g. from a plugin), as
++    `MODELS_CONFIG_MAP` does for in-tree models. Like
++    `ModelRegistry.register_model`, a later registration overwrites an earlier
++    one; replacing a different hook logs a warning."""
++    existing = MODELS_CONFIG_MAP.get(architecture)
++    if existing is not None and existing is not config_cls:
++        logger.warning(
++            "Architecture %s already has the config hook %s, and it will be "
++            "overwritten by %s.",
++            architecture,
++            existing.__name__,
++            config_cls.__name__,
++        )
++    MODELS_CONFIG_MAP[architecture] = config_cls
+--- a/vllm/model_executor/models/llama.py
++++ b/vllm/model_executor/models/llama.py
+@@ -55,7 +55,7 @@
+     VocabParallelEmbedding,
+ )
+ from vllm.sequence import IntermediateTensors
+-from vllm.v1.attention.backend import AttentionType
++from vllm.v1.attention.backend import AttentionBackend, AttentionType
+
+ from .adapters import as_embedding_model, as_seq_cls_model
+ from .interfaces import (
+@@ -136,6 +136,7 @@
+         cache_config: CacheConfig | None = None,
+         prefix: str = "",
+         attn_type: str = AttentionType.DECODER,
++        attn_backend: type[AttentionBackend] | None = None,
+     ) -> None:
+         super().__init__()
+         layer_idx = extract_layer_index(prefix)
+@@ -219,6 +220,7 @@
+             per_layer_sliding_window=sliding_window,
+             attn_type=attn_type,
+             prefix=f"{prefix}.attn",
++            attn_backend=attn_backend,
+         )
+
+     def forward(
+--- a/vllm/model_executor/models/mistral.py
++++ b/vllm/model_executor/models/mistral.py
+@@ -24,7 +24,7 @@
+     LlamaModel,
+ )
+ from vllm.sequence import IntermediateTensors
+-from vllm.v1.attention.backend import AttentionType
++from vllm.v1.attention.backend import AttentionBackend, AttentionType
+
+ from .utils import AutoWeightsLoader
+
+@@ -88,6 +88,7 @@
+         cache_config: CacheConfig | None = None,
+         prefix: str = "",
+         attn_type: str = AttentionType.DECODER,
++        attn_backend: type[AttentionBackend] | None = None,
+     ) -> None:
+         super().__init__(
+             config=config,
+@@ -101,6 +102,7 @@
+             cache_config=cache_config,
+             prefix=prefix,
+             attn_type=attn_type,
++            attn_backend=attn_backend,
+         )
+
+         llama_4_scaling_config: dict[str, int | float | str] | None = getattr(
+--- /dev/null
++++ b/vllm/model_executor/models/nemotron_decision.py
+@@ -0,0 +1,275 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Bidirectional Ministral backbone for NemotronForDecision checkpoints, and
++its packed read: FlashAttention over the sequences of `nemotron_packed_layout`
++and the model state that feeds it."""
++
++from collections.abc import Iterable
++from dataclasses import dataclass
++from typing import Any
++
++import numpy as np
++import torch
++
++from vllm.config import VllmConfig
++from vllm.config.compilation import CUDAGraphMode
++from vllm.model_executor.models.llama import (
++    LlamaDecoderLayer,
++    LlamaForCausalLM,
++    LlamaModel,
++)
++from vllm.model_executor.models.mistral import MistralAttention
++from vllm.model_executor.models.nemotron_packed_layout import (
++    MAX_KEY_ROWS,
++    cannot_pack,
++    packed_sequences,
++    segment_lengths,
++    segment_positions,
++    sequence_groups,
++)
++from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
++from vllm.utils.torch_utils import async_tensor_h2d
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
++from vllm.v1.attention.backends import flash_attn
++from vllm.v1.attention.backends.flash_attn import (
++    FlashAttentionBackend,
++    FlashAttentionImpl,
++    FlashAttentionMetadata,
++)
++from vllm.v1.core.sched.output import NewRequestData
++from vllm.v1.worker.gpu.input_batch import InputBatch
++from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
++from vllm.v1.worker.gpu.model_states.interface import ModelState
++from vllm.v1.worker.gpu.states import RequestState
++
++
++@dataclass(slots=True)
++class PackedAttention:
++    """One attention call of a step that holds packed reads: consecutive
++    sequences, each with its own keys."""
++
++    rows: slice
++    """The call's query rows."""
++    cu_seqlens_q: torch.Tensor
++    cu_seqlens_k: torch.Tensor
++    kv_rows: torch.Tensor
++    """The key and value rows of every sequence, one sequence after another."""
++    max_seqlen_q: int
++    max_seqlen_k: int
++
++
++def packed_attention(
++    query_start_loc: list[int],
++    layouts: list[list[int] | None],
++    device: torch.device,
++    max_key_rows: int = MAX_KEY_ROWS,
++) -> list[PackedAttention]:
++    """The attention calls of a step: all its sequences, in as many calls as
++    `max_key_rows` asks for."""
++    q_lens, k_lens, kv_rows = packed_sequences(query_start_loc, layouts)
++    q_ends = np.cumsum([0, *q_lens])
++    k_ends = np.cumsum([0, *k_lens])
++    calls = []
++    for first, last in sequence_groups(k_lens, max_key_rows):
++        calls.append(
++            PackedAttention(
++                rows=slice(int(q_ends[first]), int(q_ends[last])),
++                cu_seqlens_q=_cu_seqlens(q_lens[first:last], device),
++                cu_seqlens_k=_cu_seqlens(k_lens[first:last], device),
++                kv_rows=async_tensor_h2d(kv_rows[k_ends[first] : k_ends[last]], device),
++                max_seqlen_q=max(q_lens[first:last]),
++                max_seqlen_k=max(k_lens[first:last]),
++            )
++        )
++    return calls
++
++
++def _cu_seqlens(lens: list[int], device: torch.device) -> torch.Tensor:
++    return async_tensor_h2d(np.cumsum([0, *lens], dtype=np.int32), device)
++
++
++class NemotronPackedReadImpl(FlashAttentionImpl):
++    def _forward_encoder_attention(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        output: torch.Tensor,
++        attn_metadata: FlashAttentionMetadata,
++        layer: torch.nn.Module,
++    ) -> torch.Tensor:
++        packed: list[PackedAttention] | None = getattr(attn_metadata, "packed", None)
++        if packed is None:
++            return super()._forward_encoder_attention(
++                query, key, value, output, attn_metadata, layer
++            )
++        assert self.vllm_flash_attn_version is not None
++        # The call of the base class, with each sequence's own keys.
++        for call in packed:
++            descale_shape = (call.cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
++            flash_attn.flash_attn_varlen_func(
++                q=query[call.rows],
++                k=key.index_select(0, call.kv_rows),
++                v=value.index_select(0, call.kv_rows),
++                out=output[call.rows],
++                cu_seqlens_q=call.cu_seqlens_q,
++                cu_seqlens_k=call.cu_seqlens_k,
++                max_seqlen_q=call.max_seqlen_q,
++                max_seqlen_k=call.max_seqlen_k,
++                softmax_scale=self.scale,
++                causal=False,
++                alibi_slopes=self.alibi_slopes,
++                window_size=None,
++                softcap=self.logits_soft_cap,
++                fa_version=self.vllm_flash_attn_version,
++                q_descale=layer._q_scale.expand(descale_shape)  # type: ignore[operator]
++                if self.supports_quant_query_input
++                else None,
++                k_descale=layer._k_scale.expand(descale_shape),  # type: ignore[operator]
++                v_descale=layer._v_scale.expand(descale_shape),  # type: ignore[operator]
++                num_splits=1 if self.batch_invariant_enabled else 0,
++                s_aux=self.sinks,
++            )
++        return output
++
++
++class NemotronPackedReadBackend(FlashAttentionBackend):
++    """FlashAttention whose encoder attention also runs packed reads."""
++
++    @staticmethod
++    def get_impl_cls() -> type[FlashAttentionImpl]:
++        return NemotronPackedReadImpl
++
++
++class NemotronPackedReadModelState(EncoderOnlyModelState):
++    """Encoder-only state that also runs packed reads: restarts each
++    question's positions and gives the attention its sequences."""
++
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        # req_id -> segment lengths and the position of every prompt token
++        self.layouts: dict[str, tuple[list[int], torch.Tensor]] = {}
++
++    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
++        super().add_request(req_index, new_req_data)
++        lengths = segment_lengths(
++            new_req_data.sampling_params, new_req_data.prompt_token_ids
++        )
++        if lengths is not None:
++            self.layouts[new_req_data.req_id] = (lengths, segment_positions(lengths))
++
++    def remove_request(self, req_id: str) -> None:
++        super().remove_request(req_id)
++        self.layouts.pop(req_id, None)
++
++    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
++        support, backend = super().get_additional_cg_support()
++        if support == AttentionCGSupport.ALWAYS:
++            # A full graph replays the sequences of its capture.
++            return AttentionCGSupport.UNIFORM_BATCH, NemotronPackedReadBackend.__name__
++        return support, backend
++
++    def _scheduled_layouts(
++        self, input_batch: InputBatch
++    ) -> list[tuple[list[int], torch.Tensor] | None] | None:
++        """The layout of each request of the step that runs a whole packed
++        prompt; None when the step has no such request."""
++        if not self.layouts:
++            return None
++        layouts = [
++            layout
++            if (layout := self.layouts.get(req_id)) is not None
++            and input_batch.num_computed_tokens_np[i] == 0
++            and input_batch.num_scheduled_tokens[i] == len(layout[1])
++            else None
++            for i, req_id in enumerate(input_batch.req_ids)
++        ]
++        return layouts if any(layout is not None for layout in layouts) else None
++
++    def prepare_inputs(
++        self, input_batch: InputBatch, req_states: RequestState
++    ) -> dict[str, torch.Tensor | None]:
++        model_inputs = super().prepare_inputs(input_batch, req_states)
++        layouts = self._scheduled_layouts(input_batch)
++        if layouts is not None:
++            # In place: CUDA graphs replay the address of the runner's buffer.
++            for start, layout in zip(input_batch.query_start_loc_np, layouts):
++                if layout is not None:
++                    positions = layout[1]
++                    async_tensor_h2d(
++                        positions,
++                        out=input_batch.positions[start : start + len(positions)],
++                    )
++        return model_inputs
++
++    def _build_encoder_attn_metadata(
++        self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
++    ) -> dict[str, Any]:
++        attn_metadata = super()._build_encoder_attn_metadata(
++            input_batch, cudagraph_mode, for_capture
++        )
++        layouts = None if for_capture else self._scheduled_layouts(input_batch)
++        if layouts is None:
++            return attn_metadata
++        assert cudagraph_mode != CUDAGraphMode.FULL, "a packed read in a full graph"
++        packed = packed_attention(
++            input_batch.query_start_loc_np[: input_batch.num_reqs + 1].tolist(),
++            [None if layout is None else layout[0] for layout in layouts],
++            self.device,
++        )
++        for metadata in attn_metadata.values():
++            metadata.packed = packed
++        return attn_metadata
++
++
++class NemotronDecisionAttention(MistralAttention):
++    def _get_llama_4_attn_scale(self, positions: torch.Tensor) -> torch.Tensor:
++        # Ministral3 rounds the scale to the query dtype before multiplying.
++        return super()._get_llama_4_attn_scale(positions).to(self.rotary_emb.dtype)
++
++
++class NemotronPackedReadAttention(NemotronDecisionAttention):
++    def __init__(self, **kwargs: Any) -> None:
++        if kwargs.get("attn_type") == AttentionType.ENCODER_ONLY:
++            kwargs["attn_backend"] = NemotronPackedReadBackend
++        super().__init__(**kwargs)
++
++
++class NemotronDecisionDecoderLayer(LlamaDecoderLayer):
++    def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
++        # Without packed reads the layer has the backend the selector chooses.
++        packs = cannot_pack(vllm_config) is None
++        super().__init__(
++            vllm_config,
++            prefix=prefix,
++            attn_layer_type=(
++                NemotronPackedReadAttention if packs else NemotronDecisionAttention
++            ),
++        )
++
++
++class NemotronForDecision(LlamaForCausalLM):
++    """Score the final prompt position with the checkpoint's vocabulary head."""
++
++    hf_to_vllm_mapper = LlamaModel.hf_to_vllm_mapper | WeightsMapper(
++        orig_to_new_prefix={"encoder.": "model.", "diffusion_head.": "lm_head."}
++    )
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__(
++            vllm_config=vllm_config,
++            prefix=prefix,
++            layer_type=NemotronDecisionDecoderLayer,
++        )
++        if cannot_pack(vllm_config) is None:
++            # Otherwise the model runner resolves the stock encoder-only state.
++            self.get_model_state_cls = self._packed_read_model_state_cls
++
++    @staticmethod
++    def _packed_read_model_state_cls() -> type[ModelState]:
++        return NemotronPackedReadModelState
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        return AutoWeightsLoader(self).load_weights(
++            weights, mapper=self.hf_to_vllm_mapper
++        )
+--- /dev/null
++++ b/vllm/model_executor/models/nemotron_packed_layout.py
+@@ -0,0 +1,250 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Layout of a NemotronForDecision packed read: a request's questions in one forward."""
++
++from collections.abc import Sequence
++from typing import TYPE_CHECKING
++
++import numpy as np
++import torch
++
++from vllm.sampling_params import SamplingParams
++from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
++
++if TYPE_CHECKING:
++    from vllm.config import VllmConfig
++    from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
++
++#: `extra_args` key of a packed read: the shared token count, then each question's.
++SEGMENT_LENGTHS = "segment_lengths"
++#: Most key rows one attention call gathers, and one packed read in all.
++MAX_KEY_ROWS = 1 << 20
++#: `read_kwargs` and HF config key of the layout: `OWN_QUESTION` when absent.
++ATTENTION_LAYOUT = "decision_attention_layout"
++#: One read per question: the state and the question attend to each other.
++OWN_QUESTION = "state_sees_own_question"
++#: A packed read: the state attends to itself, each question to the state and itself.
++NO_QUESTIONS = "state_sees_no_questions"
++#: Named by the checkpoint format and not served yet.
++ALL_QUESTIONS = "state_sees_all_questions"
++#: HF config key: the id of the token that ends the shared tokens of a packed read.
++STATE_END_TOKEN_ID = "state_end_token_id"
++
++
++def attention_layout(hf_config: object) -> str:
++    """The layout of a request that names none."""
++    value = getattr(hf_config, ATTENTION_LAYOUT, OWN_QUESTION)
++    if value == ALL_QUESTIONS:
++        raise ValueError(
++            f"NemotronForDecision does not serve {ATTENTION_LAYOUT} {ALL_QUESTIONS} "
++            f"yet. Use {OWN_QUESTION} or {NO_QUESTIONS}."
++        )
++    if value not in (OWN_QUESTION, NO_QUESTIONS):
++        raise ValueError(
++            f"NemotronForDecision takes {ATTENTION_LAYOUT} {OWN_QUESTION} or "
++            f"{NO_QUESTIONS}, not {value!r}."
++        )
++    return value
++
++
++def packed_read(hf_config: object) -> bool:
++    """Whether a request that names no layout is read packed."""
++    return attention_layout(hf_config) == NO_QUESTIONS
++
++
++def state_end_token_id(hf_config: object) -> int | None:
++    """The id of the token that closes the state in the prompt, if it has one."""
++    value = getattr(hf_config, STATE_END_TOKEN_ID, None)
++    if value is None:
++        return None
++    if type(value) is not int or value < 0:
++        raise ValueError(
++            f"NemotronForDecision takes {STATE_END_TOKEN_ID} as a token id, not "
++            f"{value!r} ({type(value).__name__})."
++        )
++    return value
++
++
++def check_read_keys(hf_config: object) -> None:
++    """Refuse a misspelled read key, and a packed layout without a state-end token."""
++    for name in sorted(vars(hf_config)):
++        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID):
++            if name != key and name.lower().replace("-", "_") == key:
++                raise ValueError(
++                    f"NemotronForDecision reads {key}, so {name!r} would be ignored. "
++                    f"Spell the key {key} in --hf-overrides and in the "
++                    "checkpoint's config.json."
++                )
++    state_end = state_end_token_id(hf_config)
++    if packed_read(hf_config) and state_end is None:
++        raise ValueError(
++            f"NemotronForDecision reads {ATTENTION_LAYOUT} {NO_QUESTIONS} only from "
++            f"a checkpoint whose prompt closes the state with a token: its "
++            f"config.json has no {STATE_END_TOKEN_ID}."
++        )
++
++
++def key_rows(lengths: Sequence[int]) -> int:
++    """Key rows of a packed read: the shared tokens per sequence, and each question."""
++    return lengths[0] * len(lengths) + sum(lengths[1:])
++
++
++def cannot_pack(vllm_config: "VllmConfig") -> str | None:
++    """Why this server cannot run packed reads, or None when it can."""
++    from vllm.config import set_current_vllm_config
++    from vllm.v1.attention.backends.fa_utils import (
++        get_flash_attn_version,
++        is_flash_attn_varlen_func_available,
++    )
++    from vllm.v1.attention.backends.registry import AttentionBackendEnum
++    from vllm.v1.kv_cache_interface import KVCacheSpecKind
++
++    model_config = vllm_config.model_config
++    hf_config = model_config.hf_config
++    if state_end_token_id(hf_config) is None:
++        return (
++            "they split the prompt at a state-end token, and the checkpoint's "
++            f"config.json has no {STATE_END_TOKEN_ID}"
++        )
++    # With packed reads the model's backend runs every read, and applies no window.
++    if getattr(hf_config, "sliding_window", None) is not None:
++        return (
++            "they attend without a sliding window, and the checkpoint sets "
++            "sliding_window"
++        )
++    # The backend the selector resolves for the layers: their kind's first.
++    attention_config = vllm_config.attention_config
++    backend = attention_config.backend_per_kind.get(
++        KVCacheSpecKind.ENCODER_ONLY_ATTENTION.value, attention_config.backend
++    )
++    if backend is not None and backend != AttentionBackendEnum.FLASH_ATTN:
++        return (
++            "they run on FLASH_ATTN, and the attention backend of the "
++            f"encoder-only layers is set to {backend.name}"
++        )
++    if model_config.dtype not in (torch.float16, torch.bfloat16):
++        return (
++            "they run on FLASH_ATTN, which takes float16 and bfloat16, not "
++            f"{model_config.dtype}"
++        )
++    if not is_flash_attn_varlen_func_available():
++        return "they need FlashAttention, which is not available on this platform"
++    # The attention calls assert a version, which the config can choose.
++    with set_current_vllm_config(vllm_config):
++        version = get_flash_attn_version()
++    if version is None:
++        return "they need a FlashAttention version that this platform runs"
++    return None
++
++
++def check_segment_lengths(lengths: object) -> list[int]:
++    """The segment lengths of a packed read; ValueError for anything else."""
++    if not (
++        isinstance(lengths, list)
++        and len(lengths) >= 2
++        and all(type(n) is int and n > 0 for n in lengths)
++    ):
++        raise ValueError(
++            f"{SEGMENT_LENGTHS} takes two or more positive integers: the number "
++            "of shared tokens, then of each question's tokens."
++        )
++    if (rows := key_rows(lengths)) > MAX_KEY_ROWS:
++        raise ValueError(
++            f"{SEGMENT_LENGTHS} asks for {rows} key rows, and a packed read "
++            f"gathers at most {MAX_KEY_ROWS}."
++        )
++    return lengths
++
++
++def segment_lengths(
++    params: SamplingParams | None, prompt_token_ids: Sequence[int] | None
++) -> list[int] | None:
++    """The lengths of a request the engine reads packed, else None: a plain read."""
++    extra_args = params.extra_args if params is not None else None
++    if not extra_args or SEGMENT_LENGTHS not in extra_args:
++        return None
++    try:
++        lengths = check_segment_lengths(extra_args[SEGMENT_LENGTHS])
++    except ValueError:
++        return None
++    if prompt_token_ids is None or sum(lengths) != len(prompt_token_ids):
++        return None
++    return lengths
++
++
++class NemotronPackedReadValidator(LogitsProcessor):
++    """Refuses, at admission, `SEGMENT_LENGTHS` that are not those of a packed read."""
++
++    @classmethod
++    def validate_params(cls, sampling_params: SamplingParams) -> None:
++        extra_args = sampling_params.extra_args
++        if extra_args and SEGMENT_LENGTHS in extra_args:
++            check_segment_lengths(extra_args[SEGMENT_LENGTHS])
++
++    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
++        return False
++
++    def apply(self, logits: torch.Tensor, ctx: "LogitsContext") -> torch.Tensor:
++        return logits
++
++
++class NemotronPlainReadValidator(NemotronPackedReadValidator):
++    """Refuses `SEGMENT_LENGTHS` on a server that cannot run packed reads."""
++
++    @classmethod
++    def validate_params(cls, sampling_params: SamplingParams) -> None:
++        if SEGMENT_LENGTHS in (sampling_params.extra_args or {}):
++            raise ValueError(
++                f"{SEGMENT_LENGTHS}: this server does not run packed reads; its "
++                "startup log says why."
++            )
++
++
++def segment_positions(lengths: Sequence[int]) -> torch.Tensor:
++    """Token positions: each question restarts after the shared tokens."""
++    shared = lengths[0]
++    return torch.cat(
++        [torch.arange(shared)] + [torch.arange(shared, shared + n) for n in lengths[1:]]
++    )
++
++
++def packed_sequences(
++    query_start_loc: Sequence[int], layouts: Sequence[Sequence[int] | None]
++) -> tuple[list[int], list[int], np.ndarray]:
++    """Query length, key length and key rows of each attention sequence: one per
++    plain request, and for a packed read one for the shared tokens and one per
++    question, whose keys are the shared rows followed by its own."""
++    q_lens: list[int] = []
++    k_lens: list[int] = []
++    kv_rows: list[np.ndarray] = []
++    for start, end, lengths in zip(query_start_loc, query_start_loc[1:], layouts):
++        if lengths is None:
++            q_lens.append(end - start)
++            k_lens.append(end - start)
++            kv_rows.append(np.arange(start, end))
++            continue
++        shared = np.arange(start, start + lengths[0])
++        q_lens.append(lengths[0])
++        k_lens.append(lengths[0])
++        kv_rows.append(shared)
++        start += lengths[0]
++        for n in lengths[1:]:
++            q_lens.append(n)
++            k_lens.append(lengths[0] + n)
++            kv_rows += [shared, np.arange(start, start + n)]
++            start += n
++    return q_lens, k_lens, np.concatenate(kv_rows)
++
++
++def sequence_groups(k_lens: Sequence[int], max_key_rows: int) -> list[tuple[int, int]]:
++    """Consecutive sequences `[first, last)` per attention call: at most
++    `max_key_rows` key rows, or one sequence."""
++    groups: list[tuple[int, int]] = []
++    first = rows = 0
++    for i, k_len in enumerate(k_lens):
++        if i > first and rows + k_len > max_key_rows:
++            groups.append((first, i))
++            first, rows = i, 0
++        rows += k_len
++    groups.append((first, len(k_lens)))
++    return groups
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -187,6 +187,7 @@
+     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
+     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
+     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
++    "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
+     "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
+     "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
+     "MuseGlimmerForCausalLM": ("muse_glimmer", "MuseGlimmerForCausalLM"),
+--- a/vllm/v1/attention/backend.py
++++ b/vllm/v1/attention/backend.py
+@@ -1116,10 +1116,8 @@
+     builder_cls: type[AttentionMetadataBuilder[M]],
+ ) -> type[AttentionBackend]:
+     """Return a new subclass where `get_builder_cls` returns `builder_cls`."""
+-    name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+-
+-    return type(
+-        name, (attention_backend_cls,), {"get_builder_cls": lambda: builder_cls}
++    return subclass_attention_backend_with_overrides(
++        name_prefix, attention_backend_cls, {"get_builder_cls": lambda: builder_cls}
+     )
+
+
+@@ -1129,4 +1127,11 @@
+     overrides: dict[str, Any],
+ ) -> type[AttentionBackend]:
+     name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+-    return type(name, (attention_backend_cls,), overrides)
++    # Keep the identity of the underlying class: attention groups are keyed by
++    # `full_cls_name()`, so two backends of the same name from different
++    # modules must not share one group.
++    identity = {
++        "__module__": attention_backend_cls.__module__,
++        "__qualname__": name_prefix + attention_backend_cls.__qualname__,
++    }
++    return type(name, (attention_backend_cls,), {**identity, **overrides})
+--- a/vllm/v1/attention/backends/flex_attention.py
++++ b/vllm/v1/attention/backends/flex_attention.py
+@@ -6,7 +6,7 @@
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from functools import cached_property
+-from typing import ClassVar, NamedTuple
++from typing import Any, ClassVar, NamedTuple
+
+ import torch
+ import torch._dynamo.decorators
+@@ -996,6 +996,12 @@
+         mode = self.vllm_config.compilation_config.cudagraph_mode
+         return mode is not None and mode.has_full_cudagraphs()
+
++    def _make_metadata(self, **kwargs: Any) -> FlexAttentionMetadata:
++        """Create the metadata `build` returns and builds the block mask of. A
++        subclass may return its own subclass, e.g. with another `get_mask_mod`
++        and extra fields filled from this builder."""
++        return FlexAttentionMetadata(**kwargs)
++
+     def build(
+         self,
+         common_prefix_len: int,
+@@ -1089,7 +1095,7 @@
+                 logical_mask_mod = self.custom_logical_mask_mod
+             sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
+
+-        out = FlexAttentionMetadata(
++        out = self._make_metadata(
+             causal=common_attn_metadata.causal,
+             logical_mask_mod=logical_mask_mod,
+             sliding_window=sliding_window,
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -180,13 +180,6 @@
+         # Setup scheduler.
+         Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
+
+-        if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
+-            # Encoder models without KV cache don't support
+-            # chunked prefill. But do SSM models?
+-            if vllm_config.scheduler_config.enable_chunked_prefill:
+-                logger.warning("Disabling chunked prefill for model without KVCache")
+-                vllm_config.scheduler_config.enable_chunked_prefill = False
+-
+         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+             kv_cache_config, vllm_config
+         )
+@@ -352,14 +345,15 @@
+         for kv_cache_config in kv_cache_configs:
+             kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+
+-        # If auto-fit reduced max_model_len, sync the new value to workers.
+-        # This is needed because workers were spawned before memory profiling
+-        # and have the original (larger) max_model_len cached.
++        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
++        if not scheduler_kv_cache_config.kv_cache_groups:
++            vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
++
++        # Workers were started before memory profiling and cache discovery.
+         max_model_len_after = vllm_config.model_config.max_model_len
+         if max_model_len_after != max_model_len_before:
+             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
+
+-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
+         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
+         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
+         if kv_cache_groups:
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -32,8 +32,8 @@
+ _SAMPLING_EPS = 1e-5
+ _MAX_TEMP = 1e-2
+
+-MAX_LOGPROB_TOKEN_IDS = 128
++MAX_LOGPROB_TOKEN_IDS = 256
+ """Upper bound on `SamplingParams.logprob_token_ids` list length. Must match
+ the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
+
+ MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
