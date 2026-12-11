@@ -991,26 +991,35 @@ impl PyEngineCore {
     }
 
     async fn is_quiescent(&self) -> Result<Option<bool>, DynamoError> {
-        let py_obj = self
-            .call_method0_async("is_quiescent")
-            .await
-            .map_err(py_err_to_dynamo)?;
-        Python::attach(|py| -> PyResult<Option<bool>> {
-            let bound = py_obj.bind(py);
-            // Python `None` maps to `Ok(None)`; a bool to `Some(bool)`.
-            if bound.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(bound.extract::<bool>()?))
+        let py_obj = match self.call_method0_async("is_quiescent").await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> PyResult<Option<bool>> {
+                let bound = py_obj.bind(py);
+                // Python `None` maps to `Ok(None)`; a bool to `Some(bool)`.
+                if bound.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(bound.extract::<bool>()?))
+            })
+            .map_err(py_err_to_dynamo)
         })
-        .map_err(py_err_to_dynamo)
+        .await
+        .map_err(|e| {
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Unknown))
+                .message(format!("is_quiescent response offload error: {e}"))
+                .build()
+        })?
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
-        self.call_method0_async("cleanup")
-            .await
-            .map_err(py_err_to_dynamo)?;
-        Ok(())
+        match self.call_method0_async("cleanup").await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(py_err_to_dynamo_off_runtime(e, None).await),
+        }
     }
 
     async fn health_check_payload(&self) -> Result<Option<serde_json::Value>, DynamoError> {
