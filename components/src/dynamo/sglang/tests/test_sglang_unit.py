@@ -3175,7 +3175,7 @@ async def test_prefill_warmup_failure_cancels_metrics(
     with pytest.raises(RuntimeError, match=message) as raised:
         await init_llm_mod._warmup_prefill_engine(
             object(),
-            SimpleNamespace(disaggregation_bootstrap_port=1234),
+            SimpleNamespace(disaggregation_bootstrap_port=1234, warmups=None),
             metrics_task,
         )
 
@@ -3199,7 +3199,7 @@ async def test_prefill_warmup_cancellation_cancels_metrics(monkeypatch):
     warmup_task = asyncio.create_task(
         init_llm_mod._warmup_prefill_engine(
             object(),
-            SimpleNamespace(disaggregation_bootstrap_port=1234),
+            SimpleNamespace(disaggregation_bootstrap_port=1234, warmups=None),
             metrics_task,
         )
     )
@@ -3217,6 +3217,40 @@ async def test_prefill_warmup_cancellation_cancels_metrics(monkeypatch):
             metrics_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await metrics_task
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_prefill_warmup_runs_custom_warmups_first(monkeypatch):
+    events = []
+
+    async def execute_warmups(disaggregation_mode, warmup_names, tokenizer_manager):
+        events.append(("custom", disaggregation_mode, warmup_names, tokenizer_manager))
+
+    async def prefill_warmup(engine, port):
+        events.append(("prefill", port))
+
+    monkeypatch.setattr(init_llm_mod, "execute_warmups", execute_warmups)
+    monkeypatch.setattr(disagg_mod, "warmup_prefill_engine", prefill_warmup)
+    engine = SimpleNamespace(tokenizer_manager=object())
+    metrics_task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        await init_llm_mod._warmup_prefill_engine(
+            engine,
+            SimpleNamespace(
+                disaggregation_bootstrap_port=1234,
+                disaggregation_mode="prefill",
+                warmups="prefill_shapes",
+            ),
+            metrics_task,
+        )
+    finally:
+        metrics_task.cancel()
+
+    assert events == [
+        ("custom", "prefill", ["prefill_shapes"], engine.tokenizer_manager),
+        ("prefill", 1234),
+    ]
 
 
 def _decode_warmup_engine(events, image=False):
@@ -3347,6 +3381,23 @@ async def test_decode_warmup_skips_custom_warmups_on_scale_joiner(
     )
 
     assert [name for name, _ in events] == ["freeze_gc"]
+
+
+@pytest.mark.parametrize("child_index, expected", [("0", ["custom"]), ("1", [])])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_custom_warmups_run_once_per_gateway_engine(
+    monkeypatch, record_custom_warmups, child_index, expected
+):
+    import dynamo.sglang.gateway as gateway
+
+    events = record_custom_warmups
+    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, child_index)
+    await init_llm_mod._run_custom_warmups(
+        _decode_warmup_engine(events), _decode_warmup_server_args(warmups="a")
+    )
+
+    assert [name for name, _ in events] == expected
 
 
 @pytest.mark.timeout(5)

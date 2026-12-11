@@ -59,13 +59,14 @@ async def _warmup_prefill_engine(
     from dynamo.sglang._disagg import warmup_prefill_engine
 
     try:
+        await _run_custom_warmups(engine, server_args)
         await warmup_prefill_engine(engine, server_args.disaggregation_bootstrap_port)
     except asyncio.CancelledError:
         await finish_worker_teardown(metrics_task, lambda: None, body_failed=True)
         raise
     except asyncio.TimeoutError as exc:
         await finish_worker_teardown(metrics_task, lambda: None, body_failed=True)
-        logging.error("Prefill warmup timed out after 1800s — aborting worker startup")
+        logging.error("Prefill warmup timed out — aborting worker startup")
         raise RuntimeError(
             "Prefill warmup timed out; worker cannot serve requests"
         ) from exc
@@ -93,6 +94,26 @@ def _warmup_timeout() -> float:
     """SGLANG_WARMUP_TIMEOUT in seconds, 600 when unset, as launch_server uses."""
     timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     return timeout if timeout > 0 else 600
+
+
+async def _run_custom_warmups(engine, server_args) -> None:
+    """Run SGLang's custom --warmups once per engine, as launch_server's lifespan
+    does: not on elastic EP scale joiners, and only in gateway child 0 when
+    several gateway children share the engine."""
+    if (
+        server_args.warmups is None
+        or getattr(server_args, "ep_join_mode", None) == "scale"
+        or gateway_child_index() != 0
+    ):
+        return
+    await asyncio.wait_for(
+        execute_warmups(
+            server_args.disaggregation_mode,
+            server_args.warmups.split(","),
+            engine.tokenizer_manager,
+        ),
+        timeout=_warmup_timeout(),
+    )
 
 
 async def _image_warmup(engine: sgl.Engine) -> None:
@@ -147,17 +168,9 @@ async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     """
     started = time.time()
     joiner = getattr(server_args, "ep_join_mode", None) == "scale"
-    if server_args.warmups is not None and not joiner:
-        # Custom --warmups run before the server warmup and regardless of
-        # --skip-server-warmup, as in launch_server's lifespan.
-        await asyncio.wait_for(
-            execute_warmups(
-                server_args.disaggregation_mode,
-                server_args.warmups.split(","),
-                engine.tokenizer_manager,
-            ),
-            timeout=_warmup_timeout(),
-        )
+    # Custom --warmups run before the server warmup and regardless of
+    # --skip-server-warmup, as in launch_server's lifespan.
+    await _run_custom_warmups(engine, server_args)
     generate = not server_args.skip_server_warmup and not joiner
     if generate:
         if _uses_image_warmup(engine, server_args):
@@ -275,12 +288,13 @@ async def init_decode(
 
     shutdown_endpoints[:] = [generate_endpoint]
 
-    if (
-        attached_engine is None
-        and server_args.disaggregation_mode == "null"
-        and server_args.node_rank == 0
-    ):
-        await _warmup_decode_engine(engine, server_args)
+    if server_args.disaggregation_mode == "null" and server_args.node_rank == 0:
+        if attached_engine is None:
+            await _warmup_decode_engine(engine, server_args)
+        else:
+            # Gateway children share the leader's engine; child 0 runs its
+            # custom --warmups before registering.
+            await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint
