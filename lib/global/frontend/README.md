@@ -35,7 +35,9 @@ pool tried fails to send response headers, the Global Frontend returns 503.
 See [Failover](#failover) for retry conditions and limits.
 
 An unknown model gets 404. A discovered model with no routable pool that has
-a frontend URL gets 503 with `Retry-After: 1`.
+a frontend URL gets 503 with `Retry-After: 1`. If the model has a routable
+pool with a frontend URL and initial pool selection still fails, the Global
+Frontend returns 503 without `Retry-After`.
 
 `/v1/models` lists the models in the routing catalog. `/health` is healthy
 while some routing candidate has a frontend, and `/live` always answers.
