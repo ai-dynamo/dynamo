@@ -20,16 +20,17 @@ use std::sync::{Arc, RwLock};
 use crate::checkpoint_lanes::CheckpointLanes;
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
-    LocalBlockHash, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier,
-    WorkerWithDpRank,
+    KvCacheEvent, KvCacheEventData, KvCacheEventError, LocalBlockHash, ResidencyProjection,
+    ResidencyRoutingSnapshot, RouterEvent, StorageTier, WorkerId, WorkerWithDpRank,
 };
 use crate::{
-    CacheOwnerBlockCounts, KvCacheGroupResidency, KvIndexerMetrics, KvRouterError,
-    LowerTierContinuation, LowerTierIndexer, LowerTierMatchDetails, MatchDetails,
+    CacheOwnerBlockCounts, InlineLowerTierIndexer, KvCacheGroupResidency, KvIndexerMetrics,
+    KvRouterError, LowerTierContinuation, LowerTierIndexer, LowerTierMatchDetails, MatchDetails,
     ThreadPoolIndexer, WireTieredMatchDetails, record_unsupported_residency_event,
 };
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use dynamo_router_protocol::identity::CacheOwnerId;
 use rustc_hash::FxHashMap;
 
 /// Holds one per-tier [`ThreadPoolIndexer<LowerTierIndexer>`] for every
@@ -187,6 +188,111 @@ impl LowerTierIndexers {
         Some(
             host.backend()
                 .cache_owner_block_counts(Arc::clone(&routing)),
+        )
+    }
+
+    fn allocated_in_query_order(&self) -> [Option<AllocatedTier>; 3] {
+        let indexers = self.indexers.read().unwrap();
+        lower_tier_query_order().map(|tier| Some((tier, indexers.get(&tier)?.clone())))
+    }
+}
+
+type AllocatedTier = (StorageTier, Arc<ThreadPoolIndexer<LowerTierIndexer>>);
+
+fn tier_backends(
+    allocated: &[Option<AllocatedTier>],
+) -> impl Iterator<Item = (StorageTier, &LowerTierIndexer)> {
+    allocated
+        .iter()
+        .flatten()
+        .map(|(tier, indexer)| (*tier, indexer.backend()))
+}
+
+/// One inline [`LowerTierIndexer`] for every non-device [`StorageTier`] that has received an
+/// event: [`LowerTierIndexers`] for a single-threaded caller, such as an offline replay.
+///
+/// It has no worker threads and nothing to await. An event or a worker removal is applied by
+/// the time the call returns, and [`query`](Self::query) walks the tiers exactly as
+/// [`query_lower_tiers_with_options`] does. It keeps no recurrent checkpoint table and reports
+/// no metrics.
+#[derive(Default)]
+pub struct InlineLowerTierIndexers {
+    routing_snapshot: Arc<ResidencyRoutingSnapshot>,
+    indexers: HashMap<StorageTier, InlineLowerTierIndexer>,
+}
+
+impl InlineLowerTierIndexers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the snapshot that later lookups project cache owners through.
+    pub fn set_residency_routing_snapshot(&mut self, snapshot: ResidencyRoutingSnapshot) {
+        self.routing_snapshot = Arc::new(snapshot);
+    }
+
+    /// Whether no tier has received an event yet.
+    pub fn is_empty(&self) -> bool {
+        self.indexers.is_empty()
+    }
+
+    /// Apply `event` to its tier, allocating that tier's index on its first event.
+    pub fn apply_event(&mut self, event: RouterEvent) -> Result<(), KvCacheEventError> {
+        debug_assert!(!event.storage_tier.is_gpu());
+        self.indexers
+            .entry(event.storage_tier)
+            .or_default()
+            .apply_event(event)
+    }
+
+    /// Drop the residency `worker_id` owns in every tier.
+    pub fn remove_worker(&mut self, worker_id: WorkerId) {
+        for indexer in self.indexers.values_mut() {
+            indexer.remove_worker(worker_id);
+        }
+    }
+
+    /// Drop `cache_owner`'s residency in every tier, as a `Cleared` event from `worker` for that
+    /// owner does on the threaded index. [`remove_worker`](Self::remove_worker) leaves it.
+    pub fn clear_cache_owner(
+        &mut self,
+        worker: WorkerWithDpRank,
+        cache_owner: CacheOwnerId,
+    ) -> Result<(), KvCacheEventError> {
+        for (&storage_tier, indexer) in &mut self.indexers {
+            indexer.apply_event(RouterEvent::with_cache_owner(
+                worker.worker_id,
+                KvCacheEvent {
+                    event_id: 0,
+                    data: KvCacheEventData::Cleared,
+                    dp_rank: worker.dp_rank,
+                },
+                storage_tier,
+                cache_owner,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// The per-tier matches that extend `device_matches`.
+    pub fn query(
+        &self,
+        sequence: &[LocalBlockHash],
+        device_matches: &MatchDetails,
+        options: LowerTierQueryOptions,
+    ) -> HashMap<StorageTier, LowerTierMatchDetails> {
+        if self.indexers.is_empty() {
+            return HashMap::new();
+        }
+        let tiers = lower_tier_query_order()
+            .into_iter()
+            .filter_map(|tier| Some((tier, self.indexers.get(&tier)?.backend())));
+        query_lower_tiers_from_device(
+            tiers,
+            sequence,
+            device_matches,
+            options,
+            self.routing_snapshot.clone(),
         )
     }
 }
@@ -403,6 +509,38 @@ pub fn query_lower_tiers_with_options_and_snapshot(
     options: LowerTierQueryOptions,
     snapshot: Arc<ResidencyRoutingSnapshot>,
 ) -> HashMap<StorageTier, LowerTierMatchDetails> {
+    query_lower_tiers_from_device(
+        tier_backends(&indexers.allocated_in_query_order()),
+        sequence,
+        device_matches,
+        options,
+        snapshot,
+    )
+}
+
+/// The tier walk for a lookup whose lower-tier match extends `device_matches`.
+fn query_lower_tiers_from_device<'a>(
+    tiers: impl IntoIterator<Item = (StorageTier, &'a LowerTierIndexer)>,
+    sequence: &[LocalBlockHash],
+    device_matches: &MatchDetails,
+    options: LowerTierQueryOptions,
+    snapshot: Arc<ResidencyRoutingSnapshot>,
+) -> HashMap<StorageTier, LowerTierMatchDetails> {
+    query_lower_tiers_inner(
+        tiers,
+        sequence,
+        device_continuations(device_matches),
+        device_matches.kv_transfer_candidates.as_ref(),
+        options,
+        snapshot,
+        None,
+    )
+}
+
+/// Where each worker's lower-tier walk starts: after its device match.
+fn device_continuations(
+    device_matches: &MatchDetails,
+) -> FxHashMap<WorkerWithDpRank, LowerTierContinuation> {
     let mut continuations = FxHashMap::default();
     continuations.reserve(device_matches.overlap_scores.scores.len());
     for (worker, matched_blocks) in &device_matches.overlap_scores.scores {
@@ -419,15 +557,7 @@ pub fn query_lower_tiers_with_options_and_snapshot(
             LowerTierContinuation::new(*matched_blocks as usize, last_hash),
         );
     }
-    query_lower_tiers_inner(
-        indexers,
-        sequence,
-        continuations,
-        device_matches.kv_transfer_candidates.as_ref(),
-        options,
-        snapshot,
-        None,
-    )
+    continuations
 }
 
 /// The lower-tier walk for a lookup with hybrid workers. `continuations` is
@@ -446,7 +576,7 @@ pub(crate) fn query_lower_tiers_with_hybrid(
     evaluator: &mut super::hybrid_prefix::HybridPrefixEvaluator,
 ) -> HashMap<StorageTier, LowerTierMatchDetails> {
     query_lower_tiers_inner(
-        indexers,
+        tier_backends(&indexers.allocated_in_query_order()),
         sequence,
         continuations,
         device_candidates,
@@ -456,8 +586,10 @@ pub(crate) fn query_lower_tiers_with_hybrid(
     )
 }
 
-fn query_lower_tiers_inner(
-    indexers: &LowerTierIndexers,
+/// The tier walk behind the threaded and the inline registries. `tiers` holds the allocated
+/// tiers in [`lower_tier_query_order`].
+fn query_lower_tiers_inner<'a>(
+    tiers: impl IntoIterator<Item = (StorageTier, &'a LowerTierIndexer)>,
     sequence: &[LocalBlockHash],
     mut continuations: FxHashMap<WorkerWithDpRank, LowerTierContinuation>,
     device_candidates: Option<&KvTransferCandidates>,
@@ -468,13 +600,9 @@ fn query_lower_tiers_inner(
     let projection = snapshot.projection();
     let mut lower_tier_matches = HashMap::new();
 
-    for storage_tier in lower_tier_query_order() {
-        let Some(indexer) = indexers.get(storage_tier) else {
-            continue;
-        };
-
+    for (storage_tier, indexer) in tiers {
         if let Some(&first_hash) = sequence.first() {
-            let root_workers: Vec<_> = indexer.backend().root_workers(first_hash, projection);
+            let root_workers: Vec<_> = indexer.root_workers(first_hash, projection);
             for worker in root_workers.iter() {
                 continuations
                     .entry(*worker)
@@ -487,7 +615,7 @@ fn query_lower_tiers_inner(
         if let Some(evaluator) = evaluator.as_mut() {
             evaluator.on_tier(storage_tier);
         }
-        let mut tier_matches = indexer.backend().query_match_details_observed(
+        let mut tier_matches = indexer.query_match_details_observed(
             sequence,
             &continuations,
             merge_hint_chain,
@@ -524,7 +652,7 @@ mod tests {
         ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheStoreData,
         LocalBlockHash, OverlapScores, RouterEvent, WorkerWithDpRank,
     };
-    use crate::testing::{router_event, stored_blocks_with_sequence_hashes};
+    use crate::testing::{remove_event, router_event, stored_blocks_with_sequence_hashes};
     use dynamo_router_protocol::identity::{
         CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
         RoutingScopeId, StableDpSlotId,
@@ -692,6 +820,258 @@ mod tests {
             LowerTierQueryOptions::default(),
         );
         assert!(result.is_empty());
+    }
+
+    fn store_event_on_tier(
+        storage_tier: StorageTier,
+        worker_id: u64,
+        event_id: u64,
+        parent_hash: Option<u64>,
+        local_values: &[u64],
+        external_hashes: &[u64],
+    ) -> RouterEvent {
+        let mut event = store_event(
+            worker_id,
+            0,
+            event_id,
+            parent_hash,
+            local_values,
+            external_hashes,
+        );
+        event.storage_tier = storage_tier;
+        event
+    }
+
+    type TierHits = HashMap<StorageTier, Vec<(WorkerWithDpRank, usize)>>;
+
+    fn tier_hits(matches: &HashMap<StorageTier, LowerTierMatchDetails>) -> TierHits {
+        matches
+            .iter()
+            .map(|(tier, details)| {
+                let mut hits: Vec<_> = details
+                    .hits
+                    .iter()
+                    .filter(|(_, hits)| **hits > 0)
+                    .map(|(worker, hits)| (*worker, *hits))
+                    .collect();
+                hits.sort_unstable();
+                (*tier, hits)
+            })
+            .collect()
+    }
+
+    fn tier_candidates(
+        matches: &HashMap<StorageTier, LowerTierMatchDetails>,
+    ) -> HashMap<StorageTier, Option<KvTransferCandidates>> {
+        matches
+            .iter()
+            .map(|(tier, details)| (*tier, details.kv_transfer_candidates.clone()))
+            .collect()
+    }
+
+    /// Asserts that `inline` answers `sequence` as `threaded` does, with and without the KV
+    /// transfer chain, and returns the inline hits.
+    fn assert_inline_answers_like_threaded(
+        inline: &InlineLowerTierIndexers,
+        threaded: &LowerTierIndexers,
+        sequence: &[LocalBlockHash],
+        device_matches: &MatchDetails,
+    ) -> TierHits {
+        let [plain, _chained] = [false, true].map(|retain_kv_transfer_chain| {
+            let options = LowerTierQueryOptions {
+                retain_kv_transfer_chain,
+            };
+            let inline_matches = inline.query(sequence, device_matches, options);
+            let threaded_matches =
+                query_lower_tiers_with_options(threaded, sequence, device_matches, options);
+            assert_eq!(
+                tier_hits(&inline_matches),
+                tier_hits(&threaded_matches),
+                "retain_kv_transfer_chain: {retain_kv_transfer_chain}"
+            );
+            assert_eq!(
+                tier_candidates(&inline_matches),
+                tier_candidates(&threaded_matches),
+                "retain_kv_transfer_chain: {retain_kv_transfer_chain}"
+            );
+            inline_matches
+        });
+        tier_hits(&plain)
+    }
+
+    #[tokio::test]
+    async fn inline_indexers_answer_like_the_threaded_ones() {
+        let device_worker = WorkerWithDpRank::new(7, 0);
+        let host_worker = WorkerWithDpRank::new(8, 0);
+        // Worker 7 holds block 11 on device, 12 and 13 on host, and 14 on disk. Worker 8 holds
+        // 11 and 12 on host only.
+        let events = [
+            store_event_on_tier(
+                StorageTier::HostPinned,
+                7,
+                1,
+                Some(101),
+                &[12, 13],
+                &[102, 103],
+            ),
+            store_event_on_tier(StorageTier::Disk, 7, 2, Some(103), &[14], &[104]),
+            store_event_on_tier(StorageTier::HostPinned, 8, 3, None, &[11, 12], &[101, 102]),
+        ];
+        let sequence = local_hashes(&[11, 12, 13, 14]);
+        let mut overlap_scores = OverlapScores::new();
+        overlap_scores.scores.insert(device_worker, 1);
+        let mut last_matched_hashes = FxHashMap::default();
+        last_matched_hashes.insert(device_worker, ExternalSequenceBlockHash(101));
+        let device_matches = MatchDetails {
+            overlap_scores,
+            last_matched_hashes,
+            kv_transfer_candidates: Some(KvTransferCandidates {
+                block_hashes: vec![ExternalSequenceBlockHash(101)],
+                owner_prefix_blocks: vec![(device_worker.into(), 1)],
+                source_intervals: Vec::new(),
+                routing_snapshot: None,
+            }),
+        };
+
+        let threaded = LowerTierIndexers::new(1, 4);
+        let mut inline = InlineLowerTierIndexers::new();
+        assert!(inline.is_empty());
+        assert!(
+            inline
+                .query(&sequence, &device_matches, LowerTierQueryOptions::default())
+                .is_empty()
+        );
+        for event in events {
+            threaded
+                .get_or_create(event.storage_tier)
+                .apply_event_and_wait(event.clone())
+                .await
+                .unwrap();
+            inline.apply_event(event).unwrap();
+        }
+        assert_eq!(
+            assert_inline_answers_like_threaded(&inline, &threaded, &sequence, &device_matches),
+            HashMap::from([
+                (
+                    StorageTier::HostPinned,
+                    vec![(device_worker, 2), (host_worker, 2)]
+                ),
+                (StorageTier::Disk, vec![(device_worker, 1)]),
+            ])
+        );
+        // The KV transfer chain compared above is not empty.
+        let chained = inline.query(
+            &sequence,
+            &device_matches,
+            LowerTierQueryOptions {
+                retain_kv_transfer_chain: true,
+            },
+        );
+        assert!(
+            chained[&StorageTier::HostPinned]
+                .kv_transfer_candidates
+                .is_some()
+        );
+
+        // Worker 8 evicts block 12 from host.
+        let mut removed = remove_event(8, 4, 0, vec![ExternalSequenceBlockHash(102)]);
+        removed.storage_tier = StorageTier::HostPinned;
+        threaded
+            .get_or_create(StorageTier::HostPinned)
+            .apply_event_and_wait(removed.clone())
+            .await
+            .unwrap();
+        inline.apply_event(removed).unwrap();
+        assert_eq!(
+            assert_inline_answers_like_threaded(&inline, &threaded, &sequence, &device_matches),
+            HashMap::from([
+                (
+                    StorageTier::HostPinned,
+                    vec![(device_worker, 2), (host_worker, 1)]
+                ),
+                (StorageTier::Disk, vec![(device_worker, 1)]),
+            ])
+        );
+
+        for indexer in threaded.all() {
+            indexer.remove_worker(7).await;
+        }
+        inline.remove_worker(7);
+        assert_eq!(
+            assert_inline_answers_like_threaded(&inline, &threaded, &sequence, &device_matches),
+            HashMap::from([
+                (StorageTier::HostPinned, vec![(host_worker, 1)]),
+                (StorageTier::Disk, Vec::new()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_indexers_credit_and_clear_a_cache_owner_like_the_threaded_ones() {
+        let owner = cache_owner_id(4);
+        let worker = WorkerWithDpRank::new(29, 3);
+        let stored = RouterEvent::with_cache_owner(
+            17,
+            KvCacheEvent {
+                event_id: 1,
+                dp_rank: 3,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: stored_blocks_with_sequence_hashes(&[LocalBlockHash(11)], &[101]),
+                }),
+            },
+            StorageTier::HostPinned,
+            owner,
+        );
+        let threaded = LowerTierIndexers::new(1, 4);
+        let mut inline = InlineLowerTierIndexers::new();
+        threaded
+            .get_or_create(StorageTier::HostPinned)
+            .apply_event_and_wait(stored.clone())
+            .await
+            .unwrap();
+        inline.apply_event(stored).unwrap();
+        let sequence = local_hashes(&[11]);
+        let device_matches = MatchDetails::default();
+        let host_hits = |inline: &InlineLowerTierIndexers, threaded: &LowerTierIndexers| {
+            assert_inline_answers_like_threaded(inline, threaded, &sequence, &device_matches)
+                .remove(&StorageTier::HostPinned)
+        };
+
+        // No worker is credited until the snapshot projects the owner onto one.
+        assert_eq!(host_hits(&inline, &threaded), Some(Vec::new()));
+
+        let snapshot = ResidencyRoutingSnapshot::from_projection(
+            ResidencyProjection::new([(owner, worker)]).unwrap(),
+        );
+        threaded.set_residency_routing_snapshot(snapshot.clone());
+        inline.set_residency_routing_snapshot(snapshot);
+        assert_eq!(host_hits(&inline, &threaded), Some(vec![(worker, 1)]));
+
+        // Removing the worker leaves the owner's blocks; clearing the owner drops them.
+        for indexer in threaded.all() {
+            indexer.remove_worker(worker.worker_id).await;
+        }
+        inline.remove_worker(worker.worker_id);
+        assert_eq!(host_hits(&inline, &threaded), Some(vec![(worker, 1)]));
+
+        threaded
+            .get_or_create(StorageTier::HostPinned)
+            .apply_event_and_wait(RouterEvent::with_cache_owner(
+                worker.worker_id,
+                KvCacheEvent {
+                    event_id: 0,
+                    dp_rank: worker.dp_rank,
+                    data: KvCacheEventData::Cleared,
+                },
+                StorageTier::HostPinned,
+                owner,
+            ))
+            .await
+            .unwrap();
+        inline.clear_cache_owner(worker, owner).unwrap();
+        assert_eq!(host_hits(&inline, &threaded), Some(Vec::new()));
     }
 
     #[tokio::test]
