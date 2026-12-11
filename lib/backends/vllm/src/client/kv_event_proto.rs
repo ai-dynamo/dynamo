@@ -72,8 +72,9 @@ fn block_stored(stored: pb::BlockStored) -> Result<RawKvEvent> {
         medium: normalize_medium(stored.medium),
         lora_name: stored.lora_name,
         cache_namespace,
+        request_cache_salt: None,
         block_mm_infos: extra_keys_to_block_mm_infos(Some(extra_keys)),
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: stored.group_idx,
         kv_cache_spec_kind: stored
             .kv_cache_spec_kind

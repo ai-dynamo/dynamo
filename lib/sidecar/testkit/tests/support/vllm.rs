@@ -449,6 +449,9 @@ delegate_control! {
     finish_weight_update(pb::FinishWeightUpdateRequest) -> pb::FinishWeightUpdateResponse;
     update_weight_version(pb::UpdateWeightVersionRequest) -> pb::UpdateWeightVersionResponse;
     get_weight_version(pb::GetWeightVersionRequest) -> pb::GetWeightVersionResponse;
+    reset_prefix_cache(pb::ResetPrefixCacheRequest) -> pb::ResetPrefixCacheResponse;
+    start_profile(pb::StartProfileRequest) -> pb::StartProfileResponse;
+    stop_profile(pb::StopProfileRequest) -> pb::StopProfileResponse;
 }
 
 struct ControlledHealth {

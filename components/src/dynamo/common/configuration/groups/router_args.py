@@ -46,7 +46,7 @@ _ROUTER_FIELDS: tuple[str, ...] = (
 )
 
 # Matches MAX_SESSION_AFFINITY_ENTRIES in lib/router/session-affinity.
-DEFAULT_SESSION_AFFINITY_MAX_ENTRIES = 65_536
+DEFAULT_SESSION_AFFINITY_MAX_ENTRIES = 131_072
 
 # TODO(v1.7): Remove --active-prefill-tokens-threshold.
 _ABSOLUTE_PREFILL_THRESHOLD_DEPRECATION = (

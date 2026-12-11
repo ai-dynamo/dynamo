@@ -61,6 +61,7 @@ fn plugin_request(body: serde_json::Value) -> PreprocessedRequest {
         lora_name: None,
         tower_connector_lora_enabled: false,
         supports_content_parts: false,
+        image_routing: None,
     })
     .unwrap()
     .request
@@ -259,7 +260,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
             Some(pb::DecodingParameters {
                 presence_penalty: explicit.then_some(0.0),
                 frequency_penalty: explicit.then_some(0.0),
-                repetition_penalty: 0.0,
+                repetition_penalty: explicit.then_some(0.0),
                 ..Default::default()
             })
         );
@@ -807,7 +808,7 @@ fn canonical_sampling_and_stopping_fields_are_preserved() {
             decoding.frequency_penalty,
             decoding.repetition_penalty
         ),
-        (Some(0.3), Some(0.4), 1.1),
+        (Some(0.3), Some(0.4), Some(1.1)),
     );
     let stopping = wire.stopping.unwrap();
     assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
@@ -929,7 +930,7 @@ fn plugin_sampling_reaches_proto() {
         let decoding = wire.decoding.expect("decoding");
         assert_eq!(decoding.presence_penalty, Some(0.3));
         assert_eq!(decoding.frequency_penalty, Some(0.4));
-        assert_eq!(decoding.repetition_penalty, 1.1);
+        assert_eq!(decoding.repetition_penalty, Some(1.1));
         assert_eq!(wire.stopping.expect("stopping").stop_token_ids, vec![2]);
     }
 }

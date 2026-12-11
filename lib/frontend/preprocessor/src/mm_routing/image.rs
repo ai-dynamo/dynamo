@@ -16,10 +16,10 @@ use anyhow::{Result, anyhow};
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
 
-use super::{dmm, nemotron};
+use super::{dmm, inkling2, nemotron};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImagePromptKind {
+pub(crate) enum ImagePromptKind {
     /// The rendered prompt already contains any model-specific wrapper; only
     /// the single image pad is replaced by the per-image feature-token run.
     RepeatedPad,
@@ -122,6 +122,12 @@ impl ImageRoutingProcessor {
                 model_id: model_id.to_string(),
             });
         }
+        if inkling2::supports_model_type(model_type) {
+            return Ok(Self {
+                processor: Box::new(inkling2::Inkling2ImageRoutingBackend::try_new(model_dir)?),
+                model_id: model_id.to_string(),
+            });
+        }
         anyhow::ensure!(
             nemotron::supports_model_type(model_type),
             "mm-routing: no image processor for model_id={model_id:?} model_type={model_type:?}"
@@ -175,7 +181,7 @@ impl ImageRoutingProcessor {
     }
 
     /// Return the backend-exact prompt shape selected by the processor.
-    pub fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
+    pub(crate) fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
         self.processor.routing_prompt_kind()
     }
 
@@ -261,13 +267,6 @@ fn resolve_model_token_with_config(
             return None;
         }
     };
-    tracing::debug!(
-        target: "mm_routing",
-        model_id = %model_id,
-        image_token_id = token_id,
-        spec = "nemotron-nano-omni",
-        "resolved image-placeholder token id"
-    );
     Some(token_id)
 }
 
@@ -277,26 +276,26 @@ fn resolve_model_token_with_config(
 ///
 /// Built by [`resolve_routing_tokens`]; reads `config.json` and
 /// `tokenizer_config.json` at most once each.
-pub struct RoutingTokens {
+pub(crate) struct RoutingTokens {
     /// Image-placeholder token id the chat template emits per image: from the
     /// counter's planner, else Nemotron's `img_context_token_id` from
     /// `config.json`. `None` disables MM-aware routing.
-    pub image_token_id: Option<TokenIdType>,
+    pub(crate) image_token_id: Option<TokenIdType>,
     /// Model-specific shape of the routing-side image prompt, derived from
     /// the same selected vision processor used for image-token counting.
-    pub image_prompt_kind: Option<ImagePromptKind>,
+    pub(crate) image_prompt_kind: Option<ImagePromptKind>,
     /// `bos_token` string from `tokenizer_config.json` when
     /// `add_bos_token: true`. Caller encodes via its model tokenizer to
     /// produce the routing-side prepend id. `None` for models that don't
     /// prepend BOS.
-    pub bos_token_string: Option<String>,
+    pub(crate) bos_token_string: Option<String>,
 }
 
 impl RoutingTokens {
     /// Return the placeholder id when the static model prerequisites for exact
     /// MM routing are available. The frontend applies runtime tokenizer and
     /// prompt-validation gates separately.
-    pub fn exact_routing_image_token_id(
+    pub(crate) fn exact_routing_image_token_id(
         &self,
         image_token_counter_available: bool,
     ) -> Option<TokenIdType> {
@@ -313,19 +312,30 @@ impl RoutingTokens {
 /// the rest of the MM-routing token resolution. `counter` is the processor
 /// already selected for image-token counting, so counting and layout
 /// classification share one model-family selection.
-pub fn resolve_routing_tokens(
+pub(crate) fn resolve_routing_tokens(
     model_id: &str,
     model_dir: &Path,
     counter: Option<&ImageRoutingProcessor>,
 ) -> RoutingTokens {
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
-    let image_token_id = counter
-        .and_then(ImageRoutingProcessor::placeholder_token_id)
-        .or_else(|| {
-            let config = read_json(model_dir, "config.json")?;
-            resolve_model_token_with_config(model_id, &config)
-        });
+    let resolved = match counter.and_then(ImageRoutingProcessor::placeholder_token_id) {
+        Some(token_id) => Some((token_id, "image routing processor")),
+        None => read_json(model_dir, "config.json")
+            .and_then(|config| resolve_model_token_with_config(model_id, &config))
+            .map(|token_id| (token_id, "nemotron config.json")),
+    };
+    // The MM router e2e test checks for this line at startup.
+    if let Some((token_id, source)) = resolved {
+        tracing::debug!(
+            target: "mm_routing",
+            model_id = %model_id,
+            image_token_id = token_id,
+            source,
+            "resolved image-placeholder token id"
+        );
+    }
+    let image_token_id = resolved.map(|(token_id, _)| token_id);
     let image_prompt_kind =
         image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
     let bos_token_string = tokenizer_config

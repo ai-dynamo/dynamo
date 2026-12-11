@@ -1,6 +1,6 @@
 # lib/frontend/llm
 
-`dynamo-llm` is the Dynamo frontend crate: it owns the OpenAI, Anthropic, System One, and `/generate` HTTP routes (`http`), the KServe gRPC service (`grpc`), the engine/input entrypoints (`entrypoint`), and the frontend serving-load publisher (`frontend_load`).
+`dynamo-llm` is the Dynamo frontend crate: it owns the OpenAI, Anthropic, System One, and `/generate` HTTP routes (`http`), the KServe gRPC service (`grpc`), the frontend host that owns the model catalog, the system routes, and the shutdown drain for the HTTP, KServe gRPC, and text inputs (`frontend_input`), the engine/input entrypoints (`entrypoint`), and the frontend serving-load publisher (`frontend_input::frontend_load`).
 
 # Protocol Field Handling
 
@@ -53,6 +53,13 @@ a compatibility window for direct worker-to-worker protocols or a general
 stability promise for in-process Rust APIs; those are internal unless explicitly
 documented otherwise.
 
+Experimental APIs are outside the N-2 window. A type under
+`dynamo_frontend_protocols::experimental`, and what a worker of an experimental
+model type (`ModelType::Actions`) serves, can change in any release, so a
+frontend and a worker must run the same version to use one. A peer older than
+the API rejects a model card or a message that carries it. A deployment that
+does not use the API must not be affected.
+
 ## Compatibility Shims
 
 Keep version-specific compatibility code narrow, close to the wire boundary,
@@ -76,7 +83,7 @@ do not carry compatibility branches forward indefinitely.
 
 # Frontend Serving-Load Metrics
 
-The frontend's request metrics live in `dynamo-metrics`; their rules are in [`../../metrics/AGENTS.md`](../../metrics/AGENTS.md). This crate adapts model cards and discovery into those metrics (`http/service/metrics.rs`) and publishes the frame they build for the Pool Relay's `SubscribeServingLoad` (`frontend_load.rs`).
+The frontend's request metrics live in `dynamo-metrics`; their rules are in [`../../metrics/AGENTS.md`](../../metrics/AGENTS.md). This crate adapts model cards and discovery into those metrics (`frontend_input/metrics_reg.rs`) and publishes the frame they build for the Pool Relay's `SubscribeServingLoad` (`frontend_input/frontend_load.rs`).
 
 ## Decision Cleanup Diagnostics
 

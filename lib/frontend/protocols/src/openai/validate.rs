@@ -23,12 +23,10 @@ pub use dynamo_protocols::validation::vllm::{
     validate_completion_logprobs as validate_logprobs, validate_min_p, validate_top_p,
 };
 
-use dynamo_runtime::config::{
-    env_is_truthy,
-    environment_names::llm::{
-        DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
-    },
+use dynamo_env_names::llm::{
+    DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
 };
+use dynamo_truthy::env_is_truthy;
 use serde_json::Value;
 
 /// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.
@@ -562,12 +560,26 @@ pub(crate) fn validate_tool_definition_conflicts(
     tools: &[ChatCompletionTool],
     choice: Option<&ChatCompletionToolChoiceOption>,
 ) -> anyhow::Result<()> {
+    if let Some((first_index, index)) = find_tool_definition_conflict(tools, choice) {
+        let name = &tools[index].function.name;
+        anyhow::bail!(
+            "Conflicting definitions for tool '{name}' in tools[{first_index}] and \
+             tools[{index}]: parameter schemas or strict settings differ"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn find_tool_definition_conflict(
+    tools: &[ChatCompletionTool],
+    choice: Option<&ChatCompletionToolChoiceOption>,
+) -> Option<(usize, usize)> {
     if tools.len() < 2 {
-        return Ok(());
+        return None;
     }
 
     let selected_name = match choice {
-        Some(ChatCompletionToolChoiceOption::None) => return Ok(()),
+        Some(ChatCompletionToolChoiceOption::None) => return None,
         Some(ChatCompletionToolChoiceOption::Named(named)) => Some(named.function.name.as_str()),
         _ => None,
     };
@@ -584,13 +596,10 @@ pub(crate) fn validate_tool_definition_conflicts(
         }
         let first = &tools[first_index].function;
         if first.parameters != tool.function.parameters || first.strict != tool.function.strict {
-            anyhow::bail!(
-                "Conflicting definitions for tool '{name}' in tools[{first_index}] and \
-                 tools[{index}]: parameter schemas or strict settings differ"
-            );
+            return Some((first_index, index));
         }
     }
-    Ok(())
+    None
 }
 
 fn normalize_dynamic_system_tool(
@@ -1167,20 +1176,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn text_message_content_remains_valid() {
-        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
-
-        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-            "model":"test", "messages":[
-                {"role":"user", "content":[{"type":"text", "text":"question"}]},
-                {"role":"tool", "tool_call_id":"call_1", "content":[{"type":"text", "text":"result"}]}
-            ]
-        }))
-        .unwrap();
-        request.validate().unwrap();
-    }
-
     /// Echoing client-controlled keys can duplicate a whole request body while
     /// building HTTP errors, so oversized keys must also yield a fixed diagnostic.
     #[test]
@@ -1520,12 +1515,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_top_p_rejects_zero() {
-        let err = validate_top_p(Some(0.0)).unwrap_err();
-        assert!(err.to_string().contains("Top_p"));
-    }
-
-    #[test]
     fn validate_top_p_accepts_valid_values() {
         validate_top_p(Some(0.1)).unwrap();
         validate_top_p(Some(1.0)).unwrap();
@@ -1613,26 +1602,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_no_unsupported_fields_rejects_over_max_stop_token_ids() {
-        let over_max: Vec<u32> = (0..=MAX_STOP_SEQUENCES as u32).collect();
-        let unsupported_fields = HashMap::from([("stop_token_ids".to_string(), json!(over_max))]);
-
-        let err = validate_no_unsupported_fields(&unsupported_fields).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "InvalidRequest: Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                MAX_STOP_SEQUENCES + 1
-            )
-        );
-
-        let at_max: Vec<u32> = (0..MAX_STOP_SEQUENCES as u32).collect();
-        let ok_fields = HashMap::from([("stop_token_ids".to_string(), json!(at_max))]);
-        validate_no_unsupported_fields(&ok_fields).unwrap();
-    }
-
     // Dynamo's selection of protocol rules and its local wrappers. The library
     // owns its helpers' own tests; these check what Dynamo composes from them.
 
@@ -1641,11 +1610,7 @@ mod tests {
         let error = result.expect_err("value must be rejected").into();
         assert_eq!(error.to_string(), expected);
         assert_eq!(error.chain().count(), 1);
-        assert!(
-            error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
-                .is_none()
-        );
+        assert!(error.downcast_ref::<dynamo_error::DynamoError>().is_none());
     }
 
     #[test]

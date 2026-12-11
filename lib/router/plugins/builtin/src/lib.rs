@@ -264,6 +264,7 @@ worker_selection:
             router_modes::RANDOM,
             router_modes::ROUND_ROBIN,
             router_modes::LEAST_LOADED,
+            router_modes::DEVICE_AWARE_WEIGHTED,
         ] {
             let (_config, resolved) = resolve(&format!(
                 r#"
