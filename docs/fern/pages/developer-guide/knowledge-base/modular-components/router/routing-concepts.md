@@ -33,7 +33,7 @@ active_request_blocks = decode_active_request_weight * active_requests
 cost = prefill_load_scale * adjusted_prefill_blocks + potential_decode_blocks + active_request_blocks
 ```
 
-`overlap_credit_blocks` combines the configured device, host, disk, and shared-cache credits. `overlap_score_credit_decay` can reduce the device-local portion when a cache-rich worker has excess active prefill load. The adjusted prefill term is clamped at zero, so overlap credits never make it negative. `decode_active_request_weight` defaults to `0`, so the active-request term is opt-in, except on disaggregated decode workers, where an unset weight defaults to `200`. The router selects the lowest-cost eligible worker. For exact tuning behavior, see [Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
+`overlap_credit_blocks` combines the configured device, host, disk, and shared-cache credits. `overlap_score_credit_decay` can reduce the device-local portion when a cache-rich worker has excess active prefill load. The adjusted prefill term is clamped at zero, so overlap credits never make it negative. `decode_active_request_weight` defaults to `0`, so the active-request term is opt-in, except on disaggregated decode workers without conditional disaggregation, where an unset weight defaults to `200`. The router selects the lowest-cost eligible worker. For exact tuning behavior, see [Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
 
 The experimental conditional-disaggregation path uses a decode-worker exception when prefill tracking is disabled and overlap credit remains positive: `cost = max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`. This lets a cache-hot decode worker bypass the ordinary prefill path.
 
@@ -57,7 +57,7 @@ For decode load, the router tracks active KV blocks and active-request count for
 
 When `--router-track-output-blocks` is enabled, the router also adds placeholder output blocks as generation crosses block boundaries. If the request includes `nvext.agent_hints.osl`, those output blocks and the structurally exclusive prompt suffix receive a fractional weight based on progress toward the expected output length. Shared prompt blocks retain full weight. This expected OSL proxy lets requests near completion contribute less future decode load. Without an expected OSL, tracked output blocks count at full weight until the request finishes.
 
-When `--router-decode-active-request-weight` is positive, every active request also adds the configured block-equivalent cost. This can improve data-parallel batch balance when decode latency is sensitive to request count, but it can reduce cache locality or over-penalize batches when KV-memory traffic remains the dominant cost. The default is `0`.
+When `--router-decode-active-request-weight` is positive, every active request also adds the configured block-equivalent cost. This can improve data-parallel batch balance when decode latency is sensitive to request count, but it can reduce cache locality or over-penalize batches when KV-memory traffic remains the dominant cost. An unset weight defaults to `200` on disaggregated decode workers without conditional disaggregation, and to `0` otherwise.
 
 For the flags that enable these models, see [Configuration and Tuning](configuration-and-tuning.md).
 
