@@ -17986,7 +17986,7 @@ mod tests {
         let (mdc, _model_dir) = token_data_tests::tinyllama_card_with_template(
             r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
                 "model":{"type":"WordLevel","unk_token":"[UNK]",
-                         "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4,"tail":5}}}"#,
+                         "vocab":{"[UNK]":0,"instructions":1,"latest":2,"old":3,"answer":4,"tail":5,"hello":6}}}"#,
             "{% for m in messages %}{{ m.content }} {% endfor %}",
         );
         let response_request = |input| {
@@ -18010,6 +18010,12 @@ mod tests {
         let mut phased_input = input.clone();
         phased_input[1]["phase"] = serde_json::json!("commentary");
         let phased_request = response_request(phased_input);
+        let mut assistant_greeting_input = input.clone();
+        assistant_greeting_input.as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+        );
+        let assistant_greeting_request = response_request(assistant_greeting_input);
         let mut assistant_tail_input = input;
         assistant_tail_input
             .as_array_mut()
@@ -18018,6 +18024,7 @@ mod tests {
         let assistant_tail_request = response_request(assistant_tail_input);
         let full_prompt: &[u32] = &[1, 3, 4, 3, 4, 2];
         let retained_prompt: &[u32] = &[1, 2];
+        let retained_with_greeting: &[u32] = &[1, 6, 2];
         let retained_with_assistant: &[u32] = &[1, 2, 5];
         for (request, prompt_overflow, total_overflow, auto, max_output, expected_prompt) in [
             (&request, true, true, false, 8, None),
@@ -18027,6 +18034,14 @@ mod tests {
             (&request, true, false, true, 9, None),
             (&request, false, false, true, 8, Some(full_prompt)),
             (&phased_request, true, true, true, 8, None),
+            (
+                &assistant_greeting_request,
+                true,
+                true,
+                true,
+                7,
+                Some(retained_with_greeting),
+            ),
             (
                 &assistant_tail_request,
                 true,

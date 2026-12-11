@@ -5613,6 +5613,11 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    // Image omission and conversion can turn multimodal input into text.
+    let auto_truncate = matches!(
+        request.inner.truncation,
+        Some(dynamo_protocols::types::responses::Truncation::Auto)
+    ) && responses_media_content_type(&request).is_none();
     let engine_selection = state.manager().get_chat_completions_selection(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
@@ -5754,10 +5759,7 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
-    if matches!(
-        response_params.truncation,
-        Some(dynamo_protocols::types::responses::Truncation::Auto)
-    ) {
+    if auto_truncate {
         request.insert(
             dynamo_preprocessor::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
             true,

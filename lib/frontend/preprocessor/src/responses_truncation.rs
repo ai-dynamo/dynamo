@@ -57,8 +57,7 @@ pub(super) fn older_text_turns(
                 starts.push(index)
             }
             Message::Assistant(assistant)
-                if !starts.is_empty()
-                    && matches!(assistant.content, Some(AssistantContent::Text(_)))
+                if matches!(assistant.content, Some(AssistantContent::Text(_)))
                     && assistant.tool_calls.is_none()
                     && assistant.function_call.is_none()
                     && assistant.reasoning_content.is_none()
