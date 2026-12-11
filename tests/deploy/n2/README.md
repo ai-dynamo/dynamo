@@ -61,9 +61,12 @@ they are functional prerequisites rather than a strict experimental control.
 
 The default compatibility baseline is `DEFAULT_RELEASE_LINE` in
 `tests/deploy/n2_utils.py`, independently of the development version in
-`Cargo.toml`. It is currently `1.6`, which tests candidate images against the
-published 1.5 and 1.4 lines. `N2_RELEASE_LINE` overrides this default for one
-run. When the candidate moves to a new minor, first add the preceding published
+`Cargo.toml`. The default `1.8` window tests candidate images against published
+1.7.1 and 1.6.2 components. The CI log records the effective window and each
+frontend and worker image pair. Nightly uses development images from `main`.
+To qualify a release, pass images built from that release branch. Set
+`N2_RELEASE_LINE`, or the workflow's `release_line` input, to select a different
+window for one run. To advance the window, first add the preceding published
 release images to `releases.json`, then advance `DEFAULT_RELEASE_LINE`. The
 current matrix selects predecessors within the same major version; crossing a
 major-version boundary requires explicit release ordering. Image tags supply

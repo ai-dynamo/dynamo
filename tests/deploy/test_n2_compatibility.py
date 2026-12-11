@@ -38,7 +38,11 @@ def version_pairs(request):
         raise pytest.UsageError("N-2 requires a prepared shared --model-cache-pvc")
     line = os.environ.get("N2_RELEASE_LINE") or DEFAULT_RELEASE_LINE
     releases = json.loads((ROOT / "tests/deploy/n2/releases.json").read_text())
-    return version_matrix(releases, line, frontend, worker)
+    pairs = version_matrix(releases, line, frontend, worker)
+    logger.info("N-2 compatibility release line: %s", line)
+    for pair in pairs:
+        logger.info("%s: frontend=%s worker=%s", pair.name, pair.frontend, pair.worker)
+    return pairs
 
 
 @pytest.fixture

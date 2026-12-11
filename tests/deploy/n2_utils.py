@@ -18,7 +18,7 @@ MODELS = {
     ),
 }
 
-DEFAULT_RELEASE_LINE = "1.6"
+DEFAULT_RELEASE_LINE = "1.8"
 
 
 @dataclass(frozen=True)
