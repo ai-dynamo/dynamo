@@ -43,14 +43,14 @@ class DynamoPortRange(IntEnum):
     NIXL, and FPM workloads.
     """
 
-    FRONTEND = 10500
-    SERVE = 12000
-    BOOTSTRAP = 12600
-    PREFILL = 13200
-    NIXL = 13800
-    NCCL = 14400
-    ROUTER = 15000
-    FPM = 16500
+    FRONTEND = 12400
+    SERVE = 13900
+    BOOTSTRAP = 14500
+    PREFILL = 15100
+    NIXL = 15700
+    NCCL = 16300
+    ROUTER = 16900
+    FPM = 18400
 
 
 # Env-driven defaults for specific test groups
