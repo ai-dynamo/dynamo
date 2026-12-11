@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Experimental KV routing: two prefill and two decode worker pods.
+# Disaggregated KV routing: two prefill and two decode worker pods.
 # KV cache transfers directly between engines over NIXL.
 # Validated on one node; configure placement or validate the interconnect for multiple nodes.
 # For RDMA, request rdma/ib resources and configure memory-lock limits.

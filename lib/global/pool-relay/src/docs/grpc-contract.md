@@ -167,6 +167,9 @@ replace the local catalog with the first snapshot after reconnecting.
 - `DYNAMO_STANDARD_V1` uses `kv_block_size` token windows.
 - `DYNAMO_EAGLE_V1` uses `kv_block_size + 1` token windows with a `kv_block_size` stride.
 
+A card whose KV hash lookahead covers more than one token after each block has no query format.
+Pool Relay rejects its query semantics, as it does for a zero block size.
+
 Each format also fixes token and multimodal encoding, request-wide LoRA/cache-namespace salting,
 local block hashing, and rolling sequence hashing. Compute hashes separately for each pool using
 its declared semantics; Prefill and Decode formats can differ. Unknown or unspecified formats

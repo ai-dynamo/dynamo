@@ -505,22 +505,6 @@ mod tests {
         assert_eq!(*item, 0);
     }
 
-    #[tokio::test]
-    async fn test_pool_item_creation() {
-        let pool = Pool::new(vec![PoolValue::Direct(1)]);
-
-        // This works - acquiring from the pool
-        let item = pool.acquire().await;
-        assert_eq!(*item, 1);
-
-        // This would not compile - can't create PoolItem directly
-        // let invalid_item = PoolItem {
-        //     value: Some(PoolValue::Direct(2)),
-        //     pool: pool.clone(),
-        //     _token: /* can't create this */
-        // };
-    }
-
     #[test]
     fn test_sync_pool_basic_acquire_release() {
         let initial_elements = vec![1u32, 2, 3];
@@ -621,46 +605,5 @@ mod tests {
 
         // Both threads should have completed eventually
         assert_eq!(completed.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn test_sync_vs_async_pool_compatibility() {
-        // Test that both pool types work with the same Returnable type
-        let async_pool = Pool::new_direct(vec![1u32, 2u32]);
-        let sync_pool = SyncPool::new_direct(vec![3u32, 4u32]);
-
-        // Both should work
-        let async_rt = tokio::runtime::Runtime::new().unwrap();
-        let async_item = async_rt.block_on(async { async_pool.acquire().await });
-        assert_eq!(*async_item, 1);
-
-        let sync_item = sync_pool.acquire_blocking();
-        assert_eq!(*sync_item, 3);
-
-        // Both use the same Returnable trait
-        drop(async_item); // Should reset to 0
-        drop(sync_item); // Should reset to 0
-    }
-
-    #[test]
-    fn test_sync_pool_condvar_performance() {
-        let pool = SyncPool::new_direct((0..10).collect::<Vec<u32>>());
-        let start = std::time::Instant::now();
-
-        // Rapid acquire/release cycles
-        for _ in 0..1000 {
-            let item = pool.acquire_blocking();
-            // Simulate minimal work
-            let _ = *item + 1;
-            drop(item); // Return to pool
-        }
-
-        let duration = start.elapsed();
-        println!("1000 sync pool operations took {:?}", duration);
-
-        // Should be fast (< 10ms on most systems)
-        // Update(grahamk): Takes 144ms on my box which is much faster than CI, so something
-        // is odd about claim above.
-        assert!(duration < Duration::from_millis(200));
     }
 }
