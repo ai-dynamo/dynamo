@@ -352,7 +352,13 @@ fn derive_topology(
                     sorted_worker_roles(evaluation.missing)
                 },
                 members: group.members,
-                duplicate_role_endpoints: sorted_worker_roles(evaluation.ambiguous),
+                duplicate_role_endpoints: sorted_worker_roles(
+                    evaluation
+                        .ambiguous
+                        .into_iter()
+                        .filter(|role| matches!(role, WorkerType::Prefill | WorkerType::Decode))
+                        .collect(),
+                ),
                 adapters,
             }
         })
@@ -1162,43 +1168,55 @@ mod tests {
 
     #[test]
     fn duplicate_encode_endpoints_are_ambiguous_like_the_core_evaluation() {
-        let view = view(vec![
-            endpoint(
-                "production.encode-a.generate",
-                "llama",
-                1,
-                Some(WorkerType::Encode),
-                Vec::new(),
-            ),
-            endpoint(
-                "production.encode-b.generate",
-                "llama",
-                2,
-                Some(WorkerType::Encode),
-                Vec::new(),
-            ),
-            endpoint(
-                "production.prefill.generate",
-                "llama",
-                3,
-                Some(WorkerType::Prefill),
-                vec![vec![WorkerType::Decode]],
-            ),
-            endpoint(
-                "production.decode.generate",
-                "llama",
-                4,
-                Some(WorkerType::Decode),
-                vec![vec![WorkerType::Prefill]],
-            ),
-        ]);
-        let publisher = publisher(&view);
-        publish_live(&publisher, &view);
-        let snapshot = publisher.snapshot();
-        let topology = entry(&snapshot, "llama");
+        for has_untyped in [false, true] {
+            let mut endpoints = vec![
+                endpoint(
+                    "production.encode-a.generate",
+                    "llama",
+                    1,
+                    Some(WorkerType::Encode),
+                    Vec::new(),
+                ),
+                endpoint(
+                    "production.encode-b.generate",
+                    "llama",
+                    2,
+                    Some(WorkerType::Encode),
+                    Vec::new(),
+                ),
+                endpoint(
+                    "production.prefill.generate",
+                    "llama",
+                    3,
+                    Some(WorkerType::Prefill),
+                    vec![vec![WorkerType::Decode]],
+                ),
+                endpoint(
+                    "production.decode.generate",
+                    "llama",
+                    4,
+                    Some(WorkerType::Decode),
+                    vec![vec![WorkerType::Prefill]],
+                ),
+            ];
+            if has_untyped {
+                endpoints.push(endpoint(
+                    "production.untyped.generate",
+                    "llama",
+                    5,
+                    None,
+                    Vec::new(),
+                ));
+            }
+            let view = view(endpoints);
+            let publisher = publisher(&view);
+            publish_live(&publisher, &view);
+            let snapshot = publisher.snapshot();
+            let topology = entry(&snapshot, "llama");
 
-        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
-        assert_eq!(topology.duplicate_role_endpoints, [WorkerRole::Encode]);
+            assert_eq!(topology.state, TopologyReadinessState::Unavailable);
+            assert!(topology.duplicate_role_endpoints.is_empty());
+        }
     }
 
     #[test]
