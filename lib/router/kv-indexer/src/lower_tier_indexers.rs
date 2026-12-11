@@ -208,7 +208,7 @@ fn tier_backends(
         .map(|(tier, indexer)| (*tier, indexer.backend()))
 }
 
-/// One [`InlineLowerTierIndexer`] for every non-device [`StorageTier`] that has received an
+/// One inline [`LowerTierIndexer`] for every non-device [`StorageTier`] that has received an
 /// event: [`LowerTierIndexers`] for a single-threaded caller, such as an offline replay.
 ///
 /// It has no worker threads and nothing to await. An event or a worker removal is applied by
