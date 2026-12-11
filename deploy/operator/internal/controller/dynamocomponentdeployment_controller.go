@@ -76,6 +76,8 @@ const (
 // DynamoComponentDeploymentReconciler reconciles a DynamoComponentDeployment object
 type DynamoComponentDeploymentReconciler struct {
 	client.Client
+	// APIReader is uncached; nil uses Client when the client has no informer cache.
+	APIReader             client.Reader
 	Recorder              events.EventRecorder
 	Config                *configv1alpha1.OperatorConfiguration
 	RuntimeConfig         *commonController.RuntimeConfig
@@ -351,7 +353,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		}
 
 		deployment = &appsv1.Deployment{Name: dynamoComponentDeployment.Name, Namespace: dynamoComponentDeployment.Namespace}
-		scaled, _, scaleErr := r.scaleDownWithoutRender(ctx, dynamoComponentDeployment, deployment, *dynamoComponentDeployment.Spec.Replicas)
+		scaled, _, scaleErr := r.scaleDownWithoutRender(ctx, r.Client, dynamoComponentDeployment, deployment, *dynamoComponentDeployment.Spec.Replicas)
 		if scaleErr != nil {
 			return ComponentReconcileResult{}, fmt.Errorf("failed to create or update the deployment: %w", stderrors.Join(err, scaleErr))
 		}
@@ -477,18 +479,36 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 			return ComponentReconcileResult{}, fmt.Errorf("failed to sync the LeaderWorkerSet: %w", err)
 		}
 
-		// Reserve the other owned set's existing groups before recovering the selected set.
-		unused, unusedFound, readErr := r.getUnselectedLeaderWorkerSet(ctx, dynamoComponentDeployment, selectedName)
 		target := *dynamoComponentDeployment.Spec.Replicas
+		// Stale child counts can permit recovery above the shared target without a conflict.
+		// Read both uncached for positive targets; watches cannot fence the other child's write.
+		reader := client.Reader(r.Client)
+		if target > 0 && r.APIReader != nil {
+			reader = r.APIReader
+		}
+		unused, unusedFound, readErr := r.getUnselectedLeaderWorkerSet(ctx, reader, dynamoComponentDeployment, selectedName)
 		if readErr != nil && target > 0 {
 			return ComponentReconcileResult{}, stderrors.Join(err, readErr)
 		}
+
+		// Preserve the serving legacy set by draining its abandoned replacement first.
+		unusedScaled := false
+		preserveSelected := selectedName == legacy.Name && legacy.Status.ReadyReplicas > 0
+		if unusedFound && preserveSelected {
+			unusedScaled, readErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, unused, 0)
+			if readErr != nil {
+				return ComponentReconcileResult{}, stderrors.Join(err, readErr)
+			}
+		}
+
+		// Reserve the other owned set's remaining groups before recovering the selected set.
 		selectedTarget := target
 		if unusedFound {
 			selectedTarget = max(0, target-ptr.Deref(unused.Spec.Replicas, 1))
 		}
 		lwsObj = &leaderworkersetv1.LeaderWorkerSet{Name: selectedName, Namespace: dynamoComponentDeployment.Namespace}
-		scaled, found, scaleErr := r.scaleDownWithoutRender(ctx, dynamoComponentDeployment, lwsObj, selectedTarget)
+		scaled, found, scaleErr := r.scaleDownWithoutRender(ctx, reader, dynamoComponentDeployment, lwsObj, selectedTarget)
+		scaled = scaled || unusedScaled
 		lwsReplicaStatus := nvidiacomv1beta1.ComponentReplicaStatus{
 			ComponentKind:    nvidiacomv1beta1.ComponentKindLeaderWorkerSet,
 			RuntimeNamespace: dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment),
@@ -502,7 +522,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		scaleErr = stderrors.Join(scaleErr, readErr)
 		if unusedFound {
 			// A failed selected write leaves its replica budget uncertain until the cache catches up.
-			if target == 0 || (scaleErr == nil && unused.Annotations[dcdScaleDownRecoveryAnnotation] != "") {
+			if !preserveSelected && (target == 0 || (scaleErr == nil && unused.Annotations[dcdScaleDownRecoveryAnnotation] != "")) {
 				var unusedScaled bool
 				unusedTarget := target
 				if found {
@@ -684,8 +704,8 @@ func scaleDownWithoutRenderApplies(dcd *nvidiacomv1beta1.DynamoComponentDeployme
 // scaleDownWithoutRender lowers an owned workload or recovers a canceled drain
 // without rendering; workload names the object and receives its live state.
 // It reports whether it patched the workload and whether it found an owned workload.
-func (r *DynamoComponentDeploymentReconciler) scaleDownWithoutRender(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object, target int32) (bool, bool, error) {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
+func (r *DynamoComponentDeploymentReconciler) scaleDownWithoutRender(ctx context.Context, reader client.Reader, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object, target int32) (bool, bool, error) {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
 		return false, false, client.IgnoreNotFound(err)
 	}
 	if err := commonController.CheckControllerOwnership(workload, dcd, r.Scheme()); err != nil {
@@ -865,7 +885,7 @@ func preserveLegacyLeaderWorkerSet(legacy *leaderworkersetv1.LeaderWorkerSet) bo
 
 // getUnselectedLeaderWorkerSet reads the DCD's LWS under the name that was not selected.
 // found is false when both names are the same, the LWS is missing, or the DCD does not control it.
-func (r *DynamoComponentDeploymentReconciler) getUnselectedLeaderWorkerSet(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) (unused *leaderworkersetv1.LeaderWorkerSet, found bool, err error) {
+func (r *DynamoComponentDeploymentReconciler) getUnselectedLeaderWorkerSet(ctx context.Context, reader client.Reader, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) (unused *leaderworkersetv1.LeaderWorkerSet, found bool, err error) {
 	legacyName := legacyLeaderWorkerSetName(dcd.Name)
 	boundedName := leaderworkerset.Name(dcd.Name)
 	if legacyName == boundedName {
@@ -878,7 +898,7 @@ func (r *DynamoComponentDeploymentReconciler) getUnselectedLeaderWorkerSet(ctx c
 		unusedName = boundedName
 	}
 	unused = &leaderworkersetv1.LeaderWorkerSet{}
-	if err := r.Get(ctx, types.NamespacedName{Name: unusedName, Namespace: dcd.Namespace}, unused); err != nil {
+	if err := reader.Get(ctx, types.NamespacedName{Name: unusedName, Namespace: dcd.Namespace}, unused); err != nil {
 		return nil, false, client.IgnoreNotFound(err)
 	}
 	if !metav1.IsControlledBy(unused, dcd) {
@@ -890,7 +910,7 @@ func (r *DynamoComponentDeploymentReconciler) getUnselectedLeaderWorkerSet(ctx c
 // deleteUnselectedLeaderWorkerSet removes the unused controlled LWS after the selected
 // resource syncs. It preserves serving legacy groups; dcd must be non-nil.
 func (r *DynamoComponentDeploymentReconciler) deleteUnselectedLeaderWorkerSet(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string) error {
-	unused, found, err := r.getUnselectedLeaderWorkerSet(ctx, dcd, selectedName)
+	unused, found, err := r.getUnselectedLeaderWorkerSet(ctx, r.Client, dcd, selectedName)
 	if err != nil || !found {
 		return err
 	}
