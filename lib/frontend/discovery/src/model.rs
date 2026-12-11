@@ -2669,7 +2669,6 @@ mod tests {
         assert!(!topo.ready);
         let ns = &topo.namespaces["ns1"];
         assert!(!ns.ready);
-        // An untyped card is not keyed under worker_types; the reason names the cause.
         assert!(ns.worker_types.is_empty());
         assert!(ns.missing_worker_types.is_empty());
         assert!(
