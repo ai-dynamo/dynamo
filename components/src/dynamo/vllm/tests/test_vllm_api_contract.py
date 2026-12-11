@@ -26,8 +26,12 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import transformers
 
 # Module-level vLLM import so the real site-packages ``vllm`` loads (matches the
 # pattern in test_vllm_instrumented_scheduler.py / test_vllm_unit.py).
@@ -188,3 +192,83 @@ def test_vllm_freezes_serving_heap_with_freeze_gc_heap():
     # in both processes the benchmark touches.
     assert "freeze_gc_heap()" in inspect.getsource(EngineCore.__init__)
     assert "freeze_gc_heap()" in inspect.getsource(Worker)
+
+
+@pytest.mark.multimodal
+def test_qwen_video_placeholder_target_matches_vllm(monkeypatch):
+    """The frontend predicts vLLM's Qwen3 video prompt from the placeholder that
+    the worker publishes. With Transformers 5.25 or newer, vLLM 0.35 replaces
+    the chat template's whole ``<|vision_start|><|video_pad|><|vision_end|>``,
+    while vLLM 0.34 replaced only ``<|video_pad|>``. A worker that kept the 0.34
+    rule published ``bare_video_token`` on vLLM 0.35, and the router then matched
+    no KV block of a frontend-decoded video. This test reads the video targets
+    from vLLM's own prompt updates."""
+    from vllm.model_executor.models import qwen3_vl
+
+    from dynamo.vllm.multimodal_utils.models import qwen_video_routing
+
+    served_model = qwen3_vl.Qwen3VLForConditionalGeneration
+    vision_start, video_pad, vision_end = 151652, 151656, 151653
+    hf_processor = object.__new__(transformers.Qwen3VLProcessor)
+    hf_processor.image_token_id = 151655
+    processor = object.__new__(served_model._processor_factory.processor)
+    processor.info = SimpleNamespace(
+        get_hf_processor=lambda **_: hf_processor,
+        get_image_processor=lambda **_: SimpleNamespace(merge_size=2),
+        get_tokenizer=lambda: None,
+        get_hf_config=lambda: SimpleNamespace(
+            video_token_id=video_pad,
+            vision_start_token_id=vision_start,
+            vision_end_token_id=vision_end,
+        ),
+    )
+    updates = processor._get_prompt_updates(None, {}, None)
+    video_targets = [
+        tuple(update.target) for update in updates if update.modality == "video"
+    ]
+    # vLLM tries the targets in order, so the first one decides the layout of a
+    # prompt that contains the chat template's wrapper.
+    known_targets = {
+        (vision_start, video_pad, vision_end): (
+            qwen_video_routing.QWEN_VIDEO_TARGET_WRAPPED
+        ),
+        (video_pad,): qwen_video_routing.QWEN_VIDEO_TARGET_BARE,
+    }
+    assert video_targets and video_targets[0] in known_targets, (
+        f"vLLM's Qwen3 video targets are now {video_targets}. Update the "
+        "frontend's Qwen video expansion and qwen_video_routing."
+    )
+    expected = known_targets[video_targets[0]]
+
+    monkeypatch.setattr(
+        qwen_video_routing,
+        "get_model_architecture",
+        lambda model_config: (served_model, "Qwen3VLForConditionalGeneration"),
+    )
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3_vl",
+                architectures=["Qwen3VLForConditionalGeneration"],
+            ),
+            multimodal_config=SimpleNamespace(
+                mm_processor_kwargs=None,
+                get_video_pruning_spec=lambda: None,
+            ),
+        )
+    )
+    qwen_video_routing.publish_vllm_qwen_video_processor_contract(
+        runtime_config, vllm_config
+    )
+    assert runtime_config.set_engine_specific.call_count == 1, (
+        "The worker turned exact video routing off. Read the captured warning: "
+        "vLLM no longer reports _expands_only_video_token, or smart_resize changed."
+    )
+    key, payload = runtime_config.set_engine_specific.call_args.args
+    assert key == qwen_video_routing.VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY
+    published = json.loads(payload)["placeholder_target"]
+    assert published == expected, (
+        f"vLLM's first video target is {video_targets[0]}, so it replaces the "
+        f"{expected} placeholder, but the worker publishes {published}."
+    )

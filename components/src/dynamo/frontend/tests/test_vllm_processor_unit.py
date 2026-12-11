@@ -7,6 +7,7 @@ Tests for the tool-stripping behaviour of _prepare_request when
 tool_choice='none' and the exclude_tools_when_tool_choice_none flag.
 """
 
+import inspect
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -3331,7 +3332,16 @@ class TestRoutedEnginePath:
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats"
+            in inspect.signature(module.OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **{stats_kwarg: False}
+        )
         response_stream = processor._generate_and_stream(
             "external", request, _base_preproc(), tokens, vllm_preproc, posts
         )
@@ -3585,7 +3595,16 @@ class TestRoutedEnginePath:
         items.append({"token_ids": [42], "index": 0})
         routed_engine = _FakeRoutedEngine(items)
         processor = _make_processor(module, routed_engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats"
+            in inspect.signature(module.OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **{stats_kwarg: False}
+        )
         if other_request:
             processor.output_processor.add_request(
                 module.msgspec_replace(

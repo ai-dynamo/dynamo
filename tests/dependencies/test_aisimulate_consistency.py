@@ -105,7 +105,7 @@ def test_dynamo_pins_matching_aisimulate_release_source() -> None:
     environment["python_version"] = "3.13"
     assert python_requirement.marker.evaluate(environment)
     environment["python_version"] = "3.14"
-    assert not python_requirement.marker.evaluate(environment)
+    assert python_requirement.marker.evaluate(environment)
     assert container_requirement.marker is None
     assert _exact_version(container_requirement) == python_version
     with (ROOT / "benchmarks/pyproject.toml").open("rb") as handle:
@@ -160,6 +160,13 @@ def test_container_builds_the_pinned_aisimulate_wheel() -> None:
     assert "COPY container/deps/build_aisimulate.py" in wheel_builder
     assert "python /opt/dynamo/container/deps/build_aisimulate.py" in wheel_builder
     assert "--source /opt/aisim-source --output /opt/dynamo/dist" in wheel_builder
+    vllm_runtime = (ROOT / "container/templates/vllm_runtime.Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl"
+        in vllm_runtime
+    )
     assert "COPY aisimulate" not in wheel_builder
     assert "/opt/dynamo/aisimulate" not in wheel_builder
     assert not (ROOT / "aisimulate").exists()
@@ -176,8 +183,8 @@ def test_planner_ci_image_collects_unified_cli_e2e_tests() -> None:
 
 
 def test_installed_aisimulate_matches_the_declared_release() -> None:
-    if sys.version_info < (3, 11) or sys.version_info >= (3, 14):
-        pytest.skip("AISimulate supports Python 3.11 through 3.13")
+    if sys.version_info < (3, 11):
+        pytest.skip("AISimulate requires Python 3.11 or newer")
     pyproject, _ = _root_configs()
     expected = _exact_version(_python_requirement(pyproject))
 
