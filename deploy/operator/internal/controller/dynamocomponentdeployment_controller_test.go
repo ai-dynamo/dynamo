@@ -4126,6 +4126,7 @@ func TestDCDScaleDownChecksLiveIntent(t *testing.T) {
 				dcd.Generation = 2
 				dcd.Spec.Replicas = new(int32(0))
 				dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
+				dcd.Spec.PodTemplate.Annotations = map[string]string{commonconsts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"}
 				dcd.Status.ObservedGeneration = 1
 				controller_common.AddFinalizer(dcd)
 				if !multinode {
@@ -4203,6 +4204,7 @@ func TestDCDPositiveTargetLeavesBothOwnedLWSSetsUnchanged(t *testing.T) {
 	dcd := multinodeLWSTestDCD(t, strings.Repeat("a", 49))
 	dcd.Spec.Replicas = new(int32(1))
 	dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
+	dcd.Spec.PodTemplate.Annotations = map[string]string{commonconsts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"}
 	legacy := &leaderworkersetv1.LeaderWorkerSet{
 		Name: legacyLeaderWorkerSetName(dcd.Name), Namespace: dcd.Namespace,
 		Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(2))},
@@ -4238,6 +4240,7 @@ func TestDCDFailedDependencyReadPreservesReadiness(t *testing.T) {
 	dcd.Generation = 2
 	dcd.Status.ObservedGeneration = 1
 	dcd.Spec.Experimental = nativeCheckpointExperimental("snapshot")
+	dcd.Spec.PodTemplate.Annotations = map[string]string{commonconsts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"}
 	controller_common.AddFinalizer(dcd)
 	ready := metav1.Condition{
 		Type:   v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
