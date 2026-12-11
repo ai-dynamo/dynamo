@@ -3375,7 +3375,11 @@ mod tests {
         };
 
         // The TCP server is process-global. Use fresh listeners for this test.
-        let test_name = "video_uploads_route_to_capable_workers_in_a_mixed_pool";
+        const TEST: &str = concat!(
+            module_path!(),
+            "::video_uploads_route_to_capable_workers_in_a_mixed_pool"
+        );
+        let test_name = TEST.split_once("::").unwrap().1;
         if std::env::var("DYNAMO_VIDEO_UPLOAD_TEST").as_deref() != Ok(test_name) {
             let mut command = crate::test_utils::isolated_command(test_name);
             command
