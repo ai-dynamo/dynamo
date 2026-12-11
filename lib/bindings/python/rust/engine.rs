@@ -617,10 +617,10 @@ where
         // once per streamed chunk.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.decode_response", nvtx_key);
         Python::attach(|py| decode(&item.into_bound(py)))
+            .map_err(|e| ResponseProcessingError::Deserialize(e.to_string()))
     })
     .await
-    .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?
-    .map_err(|e| ResponseProcessingError::Deserialize(e.to_string()))?;
+    .map_err(|e| ResponseProcessingError::Offload(e.to_string()))??;
 
     Ok(response)
 }
