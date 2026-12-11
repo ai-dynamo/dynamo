@@ -17,6 +17,14 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 <UpgradeSelector />
 
+<a id="v190"></a>
+
+## v1.9.0 - Upcoming
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the v1.3 compatibility in the Router config of worker model cards** ([#20574](https://github.com/ai-dynamo/dynamo/pull/20574)). The Router config (`KvRouterConfig`) in a worker's model card now always writes seven fields that v1.4 left out when they held their default values: `decode_active_request_weight`, `router_tracking_hash`, `enable_session_prefix_index`, `conditional_disagg_enabled`, `conditional_disagg_policy`, `conditional_disagg_eff_isl_threshold`, and `conditional_disagg_eff_isl_ratio_threshold`. v1.4 left them out so that v1.3 frontends could read v1.4 cards during a rolling upgrade. Optional fields that are unset, such as `router_tracking_key_file`, and settings that apply only to the local process are still left out. Frontends older than v1.6 cannot read the new cards, and they are outside the supported N-2 window. The `durable_kv_events` key has had no effect since JetStream durable KV events were removed, and no Router config input accepts it anymore, including `KvRouterConfig.from_json`. A config that contains it now fails with an unknown-field error. Before, `durable_kv_events: false` was ignored and only `true` was rejected.
+
+  > **Migrate:** Delete `durable_kv_events` from saved Router configs. Keep frontends and workers within the supported N-2 version window.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming
@@ -380,10 +388,6 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the C bindings crate `libdynamo_llm` (`lib/bindings/c`)**, which built `libdynamo_llm_capi` and the `llm_engine.h` header. Its only consumer was the Go endpoint picker, which the Rust endpoint picker replaced. The crate was never published to a registry, and no current image ships the library.
 
   > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
-
-<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the v1.3 compatibility in the Router config of worker model cards.** The Router config (`KvRouterConfig`) in a worker's model card now always writes seven fields that v1.4 left out when they held their default values: `decode_active_request_weight`, `router_tracking_hash`, `enable_session_prefix_index`, `conditional_disagg_enabled`, `conditional_disagg_policy`, `conditional_disagg_eff_isl_threshold`, and `conditional_disagg_eff_isl_ratio_threshold`. v1.4 left them out so that v1.3 frontends could read v1.4 cards during a rolling upgrade. Optional fields that are unset, such as `router_tracking_key_file`, and settings that apply only to the local process are still left out. Frontends older than v1.6 cannot read the new cards, and they are outside the supported N-2 window. The `durable_kv_events` key has had no effect since JetStream durable KV events were removed, and no Router config input accepts it anymore, including `KvRouterConfig.from_json`. A config that contains it now fails with an unknown-field error. Before, `durable_kv_events: false` was ignored and only `true` was rejected.
-
-  > **Migrate:** Delete `durable_kv_events` from saved Router configs. Keep frontends and workers within the supported N-2 version window.
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the flat Planner Sweeper preset fields**, deprecated since v1.5.0. The Dynamo Planner search space of the AISimulate Sweeper no longer accepts a bare list for `scaling_policy`, `fpm_sampling`, or `load_sensitivity`, or the `load_predictor_candidates` field. A sweep config that uses them now fails validation instead of being upgraded with a `FutureWarning`. A Sweeper plan whose state was written before v1.5.0 stores the flat fields, so it no longer materializes; generate the search space again.
 
