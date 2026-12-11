@@ -329,7 +329,7 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 					path := filepath.Join(filepath.Dir(input), "output.yaml")
 					var variables golden.Variables
 					if !isHistory {
-						variables = upgradeLatestVariables(t, path, version)
+						variables = upgradeLatestVariables(t, path, version, dgd.UID)
 					}
 					golden.MatchCapturedManifestsWithVariables(t, after, path, variables)
 				}

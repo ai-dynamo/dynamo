@@ -312,14 +312,15 @@ namespace. Each eligible DGD owns an immutable Secret with its own
 and set their permissions before use.
 
 Authored native sidecar volumes, selected keys, modes, and mounts remain as
-written. This includes references to the configured shared MPI SSH Secret.
-SnapshotJob Pods also retain their authored references.
+written. Pods that mount the configured shared MPI SSH Secret share its key
+pair with every other workload that mounts it; they do not get per-DGD key
+isolation. To give each DGD its own key, use operator-generated TensorRT-LLM
+multinode volumes. SnapshotJob Pods also retain their authored references.
 
-The recorded version comes from the operator chart's `appVersion`. While that
-value is `1.7.0`, newly created DGDs keep the shared key. DGDs recorded before
-`1.8.0` and standalone DCDs retain existing shared-key behavior. Legacy
-multinode graphs still receive the namespace copy, including when their
-containers reference it through environment variables.
+The recorded version comes from the operator chart's `appVersion`. DGDs
+recorded before `1.8.0` and standalone DCDs retain existing shared-key
+behavior. Legacy multinode graphs still receive the namespace copy,
+including when their containers reference it through environment variables.
 
 To rotate or recover a deleted key, delete and recreate the DGD. Its new UID
 gives it a new Secret name and key, and garbage collection removes the old
