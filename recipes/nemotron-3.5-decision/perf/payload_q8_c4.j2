@@ -1,0 +1,95 @@
+{#
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+AIPerf benchmark request payload: eight questions with four choices each.
+#}
+{
+  "model": {{ model|tojson }},
+  "state": {{ text|tojson }},
+  "read_kwargs": {
+    "decision_attention_layout": "state_sees_no_questions"
+  },
+  "questions": {
+    "q1": {
+      "type": "choice",
+      "instructions": "which action should the agent take next based on the current status of the request described in the text above",
+      "criteria": {
+        "A": "accept the request now",
+        "B": "reject the request now",
+        "C": "ask for more details",
+        "D": "send to a manager"
+      }
+    },
+    "q2": {
+      "type": "choice",
+      "instructions": "what level of risk does the content of the text above present for the business and its customers right now",
+      "criteria": {
+        "A": "very low risk level",
+        "B": "medium risk level only",
+        "C": "high risk level today",
+        "D": "critical risk level now"
+      }
+    },
+    "q3": {
+      "type": "choice",
+      "instructions": "which team should handle the issue reported in the text above given the details that were provided by the user",
+      "criteria": {
+        "A": "the billing support team",
+        "B": "the security review team",
+        "C": "the network operations team",
+        "D": "the product design team"
+      }
+    },
+    "q4": {
+      "type": "choice",
+      "instructions": "how soon does the problem in the text above need a response from the support staff to meet the target",
+      "criteria": {
+        "A": "within the next hour",
+        "B": "before the day ends",
+        "C": "some time this week",
+        "D": "no response is needed"
+      }
+    },
+    "q5": {
+      "type": "choice",
+      "instructions": "which product area does the message in the text above belong to according to the words used by the author",
+      "criteria": {
+        "A": "the payment system area",
+        "B": "the user account area",
+        "C": "the mobile app area",
+        "D": "the data storage area"
+      }
+    },
+    "q6": {
+      "type": "choice",
+      "instructions": "what is the main feeling of the person who wrote the text above about the service they received this week",
+      "criteria": {
+        "A": "very happy with it",
+        "B": "mostly fine with it",
+        "C": "not happy with it",
+        "D": "very angry about it"
+      }
+    },
+    "q7": {
+      "type": "choice",
+      "instructions": "how many people are affected by the problem described in the text above based on what the writer has said",
+      "criteria": {
+        "A": "only one single person",
+        "B": "a small group only",
+        "C": "most of the users",
+        "D": "every user right now"
+      }
+    },
+    "q8": {
+      "type": "choice",
+      "instructions": "what kind of reply should the support agent send to the person who wrote the text above in this case",
+      "criteria": {
+        "A": "a short thank you",
+        "B": "a full step guide",
+        "C": "a request for data",
+        "D": "no reply at all"
+      }
+    }
+  }
+}

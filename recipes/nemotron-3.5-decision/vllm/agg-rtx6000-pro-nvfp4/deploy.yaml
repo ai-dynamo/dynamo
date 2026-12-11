@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Configure target GPU scheduling in a private cluster overlay.
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: nemotron-decision-vllm-rtx6k-agg
+spec:
+  backendFramework: vllm
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1-nemotron-3.5-decision-8b-post.1
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+              args:
+                - -m
+                - dynamo.frontend
+                - --http-host
+                - 0.0.0.0
+                - --http-port
+                - '8000'
+                - --enable-systemone-api
+              env:
+                - name: DYN_ROUTER_MODE
+                  value: round-robin
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: TRANSFORMERS_OFFLINE
+                  value: '1'
+                - name: DYN_EVENT_PLANE
+                  value: zmq
+                - name: DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES
+                  value: '4096'
+              ports:
+                - name: http
+                  containerPort: 8000
+              resources:
+                requests:
+                  cpu: '4'
+                  memory: 8Gi
+      minAvailable: 1
+    - name: Worker
+      type: worker
+      replicas: 1
+      sharedMemorySize: 8Gi
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1-nemotron-3.5-decision-8b-post.1
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_PTRACE
+                    - SYS_RESOURCE
+              # Disable operator-injected FPM; this runtime uses its own scheduler.
+              command:
+                - env
+                - -u
+                - DYN_FORWARDPASS_METRIC_PORT
+                - python3
+              args:
+                - -m
+                - dynamo.vllm
+                - --model
+                - $(MODEL_NAME)
+                - --endpoint-types
+                - none
+                - --no-fpm-trace
+                - --no-enable-prefix-caching
+                - --logprobs-mode
+                - raw_logprobs
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --hf-overrides
+                - '{"ar_mode": true, "is_causal": false, "decision_attention_layout": "state_sees_no_questions"}'
+                - --tensor-parallel-size
+                - '1'
+                - --max-num-seqs
+                - '1024'
+                - --gpu-memory-utilization
+                - '0.85'
+                - --seed
+                - '0'
+                - --max-num-batched-tokens
+                - '131072'
+              env:
+                - name: MODEL_NAME
+                  value: /shared-model-cache/hub/models--nvidia--NVIDIA-Nemotron-3.5-Decision-8B-NVFP4/snapshots/03bc2f39311ecac1e7d6d519a0cc2e3136371203
+                - name: SERVED_MODEL_NAME
+                  value: nemotron-decision
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: TRANSFORMERS_OFFLINE
+                  value: '1'
+                - name: HF_HOME
+                  value: /shared-model-cache
+                - name: DYN_EVENT_PLANE
+                  value: zmq
+              resources:
+                requests:
+                  cpu: '8'
+                  memory: 32Gi
+                  nvidia.com/gpu: '1'
+                  ephemeral-storage: 16Gi
+                limits:
+                  nvidia.com/gpu: '1'
+              volumeMounts:
+                - name: shared-model-cache
+                  mountPath: /shared-model-cache
+          volumes:
+            - name: shared-model-cache
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+      minAvailable: 1
