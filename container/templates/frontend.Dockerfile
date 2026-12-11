@@ -168,7 +168,11 @@ RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home
     fi && \
     cd /workspace/benchmarks && \
     export UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
-    uv pip install .
+    uv pip install . && \
+    # aiperf pulls in soundfile, which bundles libsndfile (LGPL-2.1) and its
+    # codecs. Nothing in this image uses it, so it does not ship.
+    uv pip uninstall soundfile && \
+    ! uv pip show soundfile >/dev/null 2>&1
 
 # Setup environment for all users
 USER root

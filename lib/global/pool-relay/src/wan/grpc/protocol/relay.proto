@@ -259,6 +259,8 @@ message TopologyEntry
   // Unique typed roles advertised by more than one endpoint in this topology.
   // Only PREFILL and DECODE are valid values.
   repeated WorkerRole duplicate_role_endpoints = 7;
+  // Always false: a card without a worker_type no longer bypasses readiness
+  // gating. Kept so the field number stays reserved for older peers.
   bool legacy_fallback_active = 8;
   repeated AdapterReadiness adapters = 9;
 }

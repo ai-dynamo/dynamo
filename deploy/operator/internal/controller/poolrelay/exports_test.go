@@ -189,9 +189,8 @@ func newExportTestReconciler(
 	version string,
 ) *reconciler {
 	return &reconciler{
-		Client:         c,
-		scheme:         c.Scheme(),
-		defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+		Client: c,
+		scheme: c.Scheme(),
 		exports: &exportSettings{
 			cache:    c,
 			recorder: recorder,
@@ -627,6 +626,45 @@ func TestRelayControllerMaintainsThePoolsExports(t *testing.T) {
 	g.Expect(fakeClient.Get(ctx, serviceKey, &corev1.Service{})).To(gomega.Succeed())
 	g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).
 		To(gomega.ConsistOf("green-pool-relay", "green-frontend"))
+
+	t.Log("Add a worker without a namespace binding, keeping the published listeners and source file")
+	service, deployment, sources := &corev1.Service{}, &appsv1.Deployment{}, &corev1.ConfigMap{}
+	g.Expect(fakeClient.Get(ctx, serviceKey, service)).To(gomega.Succeed())
+	g.Expect(fakeClient.Get(ctx, serviceKey, deployment)).To(gomega.Succeed())
+	g.Expect(fakeClient.Get(ctx, serviceKey, sources)).To(gomega.Succeed())
+	g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(first), first)).To(gomega.Succeed())
+	first.Spec.Components = append(first.Spec.Components, v1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName: "prefill", ComponentType: v1beta1.ComponentTypeWorker,
+	})
+	g.Expect(fakeClient.Update(ctx, first)).To(gomega.Succeed())
+
+	t.Log("Repair deleted exports both when entering pending and while the worker binding stays pending")
+	for range 2 {
+		for _, export := range listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace) {
+			g.Expect(fakeClient.Delete(ctx, &export)).To(gomega.Succeed())
+		}
+		_, err = r.Reconcile(ctx, request)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).
+			To(gomega.ConsistOf("green-pool-relay", "green-frontend"))
+		g.Expect(fakeClient.Get(ctx, request.NamespacedName, relay)).To(gomega.Succeed())
+		ready := meta.FindStatusCondition(relay.Status.Conditions, "Ready")
+		g.Expect(ready).NotTo(gomega.BeNil())
+		g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionUnknown))
+		g.Expect(ready.Reason).To(gomega.Equal("RuntimeNamespacePending"))
+		exported := meta.FindStatusCondition(relay.Status.Conditions, conditionExported)
+		g.Expect(exported).NotTo(gomega.BeNil())
+		g.Expect(exported.Status).To(gomega.Equal(metav1.ConditionTrue))
+	}
+
+	t.Log("Export repairs do not rewrite the last complete listener or source configuration")
+	currentService, currentDeployment, currentSources := &corev1.Service{}, &appsv1.Deployment{}, &corev1.ConfigMap{}
+	g.Expect(fakeClient.Get(ctx, serviceKey, currentService)).To(gomega.Succeed())
+	g.Expect(fakeClient.Get(ctx, serviceKey, currentDeployment)).To(gomega.Succeed())
+	g.Expect(fakeClient.Get(ctx, serviceKey, currentSources)).To(gomega.Succeed())
+	g.Expect(currentService).To(gomega.Equal(service))
+	g.Expect(currentDeployment).To(gomega.Equal(deployment))
+	g.Expect(currentSources).To(gomega.Equal(sources))
 
 	t.Log("Delete the DGD: the Relay's Service and the pool's exports are withdrawn, and the Relay stays")
 	g.Expect(fakeClient.Delete(ctx, first)).To(gomega.Succeed())
