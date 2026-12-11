@@ -146,15 +146,19 @@ def native_server_port():
 
 
 @pytest.fixture
-def sglang_nccl_ports(spec):
-    """Rendezvous ports for the native SGLang server and the Dynamo SGLang worker.
-
-    Without --nccl-port, SGLang probes and closes a random port in 22000-29999 and
-    binds it seconds later, so a test running in parallel can take it first.
-    """
-    count = 2 if spec.framework == "sglang" else 0
+def native_nccl_port(spec):
+    """Keep SGLang's rendezvous port reserved until the native server stops."""
+    count = 1 if spec.framework == "sglang" else 0
     with reserved_ports(count, DynamoPortRange.NCCL.value) as ports:
-        yield ports or [None, None]
+        yield ports[0] if ports else None
+
+
+@pytest.fixture
+def dynamo_nccl_port(spec):
+    """Keep SGLang's rendezvous port reserved until the Dynamo worker stops."""
+    count = 1 if spec.framework == "sglang" else 0
+    with reserved_ports(count, DynamoPortRange.NCCL.value) as ports:
+        yield ports[0] if ports else None
 
 
 def _write_trtllm_options(tmp_path: Path) -> Path:
@@ -180,7 +184,7 @@ def _write_trtllm_options(tmp_path: Path) -> Path:
 
 
 def _native_command(
-    spec: BackendParitySpec, port: int, tmp_path: Path, nccl_port: int | None = None
+    spec: BackendParitySpec, port: int, tmp_path: Path, nccl_port: int | None
 ) -> list[str]:
     """Build the native server command with the test's context and KV limits."""
     if spec.framework == "vllm":
@@ -241,8 +245,7 @@ def _native_command(
         ]
         if spec.mode == "auto-truncate":
             command.append("--allow-auto-truncate")
-        if nccl_port is not None:
-            command.extend(["--nccl-port", str(nccl_port)])
+        command.extend(["--nccl-port", str(nccl_port)])
         return command
 
     if spec.framework == "trtllm":
@@ -263,8 +266,9 @@ def _native_command(
 def _dynamo_config(
     spec: BackendParitySpec,
     tmp_path: Path,
+    *,
+    nccl_port: int | None,
     output_limit: int | None = None,
-    nccl_port: int | None = None,
 ) -> EngineConfig:
     backend_dir = os.path.join(WORKSPACE_DIR, "examples", "backends", spec.framework)
     script_args: list[str] = []
@@ -284,8 +288,7 @@ def _dynamo_config(
         ]
         if spec.mode == "auto-truncate":
             script_args.append("--allow-auto-truncate")
-        if nccl_port is not None:
-            script_args.extend(["--nccl-port", str(nccl_port)])
+        script_args.extend(["--nccl-port", str(nccl_port)])
     elif spec.framework == "trtllm":
         delayed_start = 5
         env = {
@@ -318,7 +321,7 @@ def _native_process(
     port: int,
     tmp_path: Path,
     request,
-    nccl_port: int | None = None,
+    nccl_port: int | None,
 ) -> ManagedProcess:
     return ManagedProcess(
         command=_native_command(spec, port, tmp_path, nccl_port),
@@ -519,12 +522,12 @@ def test_native_and_dynamo_token_budget_parity(
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
     native_server_port,
-    sglang_nccl_ports,
+    native_nccl_port,
+    dynamo_nccl_port,
     predownload_models,
     tmp_path,
 ):
     """Pin native overflow semantics and require Dynamo to match them."""
-    native_nccl_port, dynamo_nccl_port = sglang_nccl_ports
     dynamo_config = _dynamo_config(spec, tmp_path, nccl_port=dynamo_nccl_port)
 
     with _native_process(
@@ -581,14 +584,13 @@ def test_worker_output_ceiling(
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
-    sglang_nccl_ports,
+    dynamo_nccl_port,
     predownload_models,
     tmp_path,
 ):
     """Prove termination at a small configured ceiling, with EOS disabled."""
     if ceiling_source == "generation-config" and spec.framework != "vllm":
         pytest.skip("Explicit generation-config ceiling is a vLLM server control")
-    _, dynamo_nccl_port = sglang_nccl_ports
     config = _dynamo_config(
         spec,
         tmp_path,
