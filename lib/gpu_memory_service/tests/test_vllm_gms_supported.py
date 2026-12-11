@@ -34,11 +34,32 @@ pytestmark = [
 ]
 
 
-def _config(enable_eplb=False, method=None):
-    speculative = None if method is None else SimpleNamespace(method=method)
+_TARGET = SimpleNamespace(model="target")
+
+
+def _config(enable_eplb=False, speculative=None):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(enable_eplb=enable_eplb),
         speculative_config=speculative,
+    )
+
+
+def _speculative(method, draft, custom_method=None):
+    """A speculative config as vLLM leaves it once set up.
+
+    `draft` is "own" for a draft model config of its own, "target" when vLLM
+    reuses the target's config, or None for no draft config.
+    """
+    draft_model_config = {
+        "own": SimpleNamespace(model="draft"),
+        "target": _TARGET,
+        None: None,
+    }[draft]
+    return SimpleNamespace(
+        method=method,
+        custom_method=custom_method,
+        target_model_config=_TARGET,
+        draft_model_config=draft_model_config,
     )
 
 
@@ -51,12 +72,45 @@ def test_eplb_is_refused():
         check_gms_supported(_config(enable_eplb=True))
 
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "draft_model", "dspark"])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "eagle",
+        "eagle3",
+        "mtp",
+        "draft_model",
+        "dflash",
+        "dspark",
+        "extract_hidden_states",
+    ],
+)
 def test_speculative_decoding_with_a_draft_model_is_refused(method):
     with pytest.raises(RuntimeError, match="draft model"):
-        check_gms_supported(_config(method=method))
+        check_gms_supported(_config(speculative=_speculative(method, "own")))
 
 
-@pytest.mark.parametrize("method", ["ngram", "ngram_gpu", "suffix", "custom_class"])
-def test_draft_free_speculative_decoding_is_supported(method):
-    check_gms_supported(_config(method=method))
+@pytest.mark.parametrize(
+    ("method", "draft"),
+    [
+        ("ngram", "target"),
+        ("ngram_gpu", "target"),
+        ("suffix", None),
+        # vLLM 0.33 and earlier: a custom proposer class.
+        ("custom_class", "target"),
+    ],
+)
+def test_draft_free_speculative_decoding_is_supported(method, draft):
+    check_gms_supported(_config(speculative=_speculative(method, draft)))
+
+
+def test_draft_free_custom_speculator_is_supported():
+    # vLLM 0.34+ moves a registered custom method to `custom_method` and sets
+    # `method` to the built-in method it is based on: None here.
+    speculative = _speculative(None, "target", custom_method="my_speculator")
+    check_gms_supported(_config(speculative=speculative))
+
+
+def test_custom_speculator_with_a_draft_model_is_refused():
+    speculative = _speculative("eagle3", "own", custom_method="my_eagle3")
+    with pytest.raises(RuntimeError, match="draft model"):
+        check_gms_supported(_config(speculative=speculative))

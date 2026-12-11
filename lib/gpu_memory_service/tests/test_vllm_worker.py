@@ -14,11 +14,19 @@ if not HAS_TORCH:
 pytest.importorskip("vllm")
 
 from gpu_memory_service.integrations.vllm import worker as gms_worker  # noqa: E402
+from gpu_memory_service.integrations.vllm.model_loader import (  # noqa: E402
+    check_gms_supported,
+)
 from gpu_memory_service.v1.integrations.vllm import (  # noqa: E402
     backend as gms_v1_backend,
 )
 from gpu_memory_service.v1.integrations.vllm import (  # noqa: E402
     worker as gms_v1_worker,
+)
+from vllm.config import SpeculativeConfig  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.speculator_config import (  # noqa: E402
+    SpeculatorConfig,
+    register_speculative_method,
 )
 
 pytestmark = [
@@ -88,6 +96,34 @@ def test_init_device_refuses_unsupported_config_before_connecting(
 
     manager_factory.assert_not_called()
     set_device.assert_not_called()
+
+
+class _DraftFreeSpeculatorConfig(SpeculatorConfig):
+    """A custom speculator based on no built-in one, loading no draft model."""
+
+    speculator_class = "gms_tests.DraftFreeSpeculator"
+
+
+@pytest.mark.parametrize("method", ["gms_test_draft_free", "ngram", "suffix"])
+def test_draft_free_speculation_set_up_by_vllm_is_supported(method):
+    # vLLM's own setup of the speculative config, on a stand-in target model:
+    # a draft-free custom speculator gets method=None and custom_method set.
+    register_speculative_method("gms_test_draft_free", _DraftFreeSpeculatorConfig)
+    speculative = SpeculativeConfig(
+        method=method,
+        num_speculative_tokens=2,
+        target_model_config=SimpleNamespace(
+            verify_with_parallel_config=lambda *_args, **_kwargs: None
+        ),
+        target_parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+
+    check_gms_supported(
+        SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_eplb=False),
+            speculative_config=speculative,
+        )
+    )
 
 
 def test_v1_worker_uses_upstream_sleep_backend_accessor(monkeypatch):

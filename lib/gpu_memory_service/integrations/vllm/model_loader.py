@@ -243,10 +243,6 @@ def register_gms_loader(load_format: str = "gms") -> None:
                 )
 
 
-# Speculative methods that load no draft model through this loader.
-_DRAFT_FREE_SPECULATION = frozenset({"ngram", "ngram_gpu", "suffix", "custom_class"})
-
-
 def check_gms_supported(vllm_config) -> None:
     """Refuse, before GMS is connected, what no GMS engine can serve.
 
@@ -265,14 +261,29 @@ def check_gms_supported(vllm_config) -> None:
             "--expert-placement-strategy is supported)"
         )
     speculative = vllm_config.speculative_config
-    if speculative is not None and speculative.method not in _DRAFT_FREE_SPECULATION:
+    if speculative is not None and _loads_draft_model(speculative):
         raise RuntimeError(
             f"speculative decoding with method {speculative.method!r} loads a "
             "draft model through the same loader as the target, and GMS "
             "publishes one model per worker: run without speculative decoding, "
-            "or with a draft-free method "
-            f"({', '.join(sorted(_DRAFT_FREE_SPECULATION))})"
+            "or with a method that loads no draft model (such as ngram, "
+            "ngram_gpu or suffix)"
         )
+
+
+def _loads_draft_model(speculative) -> bool:
+    """Whether vLLM loads a separate draft model for this speculative config.
+
+    vLLM gives every speculator that loads no draft model (ngram, suffix, a
+    draft-free custom speculator) either no draft config or the target's own
+    config. Speculators with a draft (EAGLE, MTP, a separate draft, hidden
+    state extraction) get a draft config of their own, which vLLM loads with
+    the target's loader. Checking that, not the method name, also covers
+    custom speculators, whose `method` vLLM sets to the built-in method they
+    are based on, or None.
+    """
+    draft = speculative.draft_model_config
+    return draft is not None and draft is not speculative.target_model_config
 
 
 # =============================================================================
