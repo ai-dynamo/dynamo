@@ -806,7 +806,9 @@ def test_indexers_sync(
     )
 
 
-@pytest.mark.timeout(120, func_only=True)  # bumped for xdist contention (was 42s; ~13.80s serial avg)
+@pytest.mark.timeout(
+    120, func_only=True
+)  # bumped for xdist contention (was 42s; ~13.80s serial avg)
 def test_query_instance_id_returns_worker_and_tokens(
     request, runtime_services_dynamic_ports, predownload_tokenizers
 ):
@@ -1627,7 +1629,9 @@ def test_router_decisions_disagg_router_ais(
 
 
 @pytest.mark.parametrize("request_plane", ["nats", "tcp"], indirect=True)
-@pytest.mark.timeout(120, func_only=True)  # bumped for xdist contention (was 39s; ~12.84s serial avg)
+@pytest.mark.timeout(
+    120, func_only=True
+)  # bumped for xdist contention (was 39s; ~12.84s serial avg)
 def test_busy_threshold_endpoint(
     request,
     runtime_services_dynamic_ports,
