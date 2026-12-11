@@ -84,7 +84,8 @@ func (r *graphReconciler) GetRecorder() events.EventRecorder {
 // +kubebuilder:rbac:groups=grove.io,resources=podcliquesets/finalizers,verbs=update
 // +kubebuilder:rbac:groups=grove.io,resources=podcliques/scale;podcliquescalinggroups/scale,verbs=update
 // +kubebuilder:rbac:groups=scheduling.lpu.nvidia.com,resources=lpupipelinerequests,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;delete
+// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch;delete
+// +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 
 // Reconcile observes dependencies once, then persists the final child status.
 // Workload observations use the cache; Grove validates writes against its installed API.
@@ -99,21 +100,33 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, nil
 	}
 
-	var cleanupErr error
+	// A step whose error must not stop the pass, and a final plan that the Cyborg
+	// placement refuses.
+	var stepErr, refused error
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
-		if cleanupErr != nil {
-			err = errors.Join(err, cleanupErr)
-			// A later workload wakeup must not postpone failed release cleanup.
+		if stepErr != nil {
+			err = errors.Join(err, stepErr)
+			// A later workload wakeup must not postpone failed release cleanup or placement.
 			if result.RequeueAfter > 0 {
 				result.RequeueAfter = min(result.RequeueAfter, pipelineRequestDeadlineRetryInterval)
 			}
 		}
 
-		if err != nil {
-			setReadyCondition(deployment, v1beta1.DGDStateFailed, err.Error())
-		} else {
+		switch {
+		// An error does not hide a refused plan of the same pass. The refusal is
+		// first: the condition message has a size limit, and a long error must not
+		// cut the refusal.
+		case err != nil:
+			setReadyCondition(deployment, v1beta1.DGDStateFailed, errors.Join(refused, err).Error())
+		// A retry cannot change a refused plan. Report it and stop: the status write
+		// occurs one time, and the report stays until the user changes the workload,
+		// because the scheduler does not plan a committed request again.
+		case refused != nil:
+			setReadyCondition(deployment, v1beta1.DGDStateFailed, refused.Error())
+			deployment.Status.ObservedGeneration = deployment.Generation
+		default:
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
 
@@ -202,12 +215,17 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+
+		// A replacement Cyborg Pod of a serving replica must not wait behind its placement
+		// gate for a download. A placement error must not stop the PodCliqueSet write that
+		// corrects it.
+		refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
 	}
 
 	// Cleanup follows DGD handoff and owned Grove observations, but precedes downloads
 	// and desired workload resolution. Before PCS synchronization, Grove may recreate
 	// Agents from the old template, requiring another release cycle.
-	cleanupErr = r.removeReleasedAgentPods(ctx, pcsgs, requests)
+	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
 
 	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
 		return result, err
@@ -434,7 +452,8 @@ func resolveWorkloadCapacity(
 		if role := component.ComponentRole(v1beta1.ComponentRoleLPXConductor); role.Replicas != nil {
 			for index := range pcsg.Spec.Replicas {
 				name := workload.ConductorCliqueName(index)
-				if clique := pclqs[name]; clique == nil || clique.Spec.Replicas != *role.Replicas {
+				// A fabric-pod placement owns the capacity of its PodClique.
+				if clique := pclqs[name]; clique == nil || (!hasCyborgPlacement(clique) && clique.Spec.Replicas != *role.Replicas) {
 					required = true
 				}
 			}
@@ -534,7 +553,9 @@ func (r *graphReconciler) reconcileWorkloadCapacity(
 	for index := range pcsg.Spec.Replicas {
 		name := workload.ConductorCliqueName(index)
 		pclq := pclqs[name]
-		if pclq == nil {
+
+		// A fabric-pod placement owns the capacity of its PodClique.
+		if pclq == nil || hasCyborgPlacement(pclq) {
 			continue
 		}
 

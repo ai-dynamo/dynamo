@@ -23,8 +23,8 @@ use dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostHints, HostLoad,
-    HostReplication, HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplication,
+    HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
     OverloadedWorkerProvider, PrefillLoadEstimator, RejectThresholdsProvider, SelectionHost,
     SelectionOperation, SelectionOutcome, SelectionPartition, SelectionRun, SelectionScheduler,
     WorkerAvailabilityProvider, WorkerCatalogSource, WorkerConfigLike, WorkerRequest,
@@ -47,7 +47,7 @@ pub(crate) struct EmbeddedSelectionArgs {
     pub metric_worker_type: &'static str,
     pub model_name: Option<String>,
     pub block_size: u32,
-    pub is_eagle: bool,
+    pub lookahead_tokens: u32,
     pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     pub overloaded_worker_provider: OverloadedWorkerProvider,
     /// Live busy thresholds the queue applies at selection.
@@ -55,7 +55,6 @@ pub(crate) struct EmbeddedSelectionArgs {
     pub available_worker_provider: WorkerAvailabilityProvider,
     pub registration_availability_provider: RegistrationAvailabilityProvider,
     pub shared_cache: Option<Arc<dyn dynamo_scheduler::host::SharedKvCache>>,
-    pub lora_worker_filter: Option<Arc<dyn dynamo_worker_selection::host::LoraWorkerFilter>>,
     /// Builds and feeds the router's index from the runtime; the partition
     /// takes its index from it.
     pub ingress: Arc<dyn KvEventIngress>,
@@ -283,9 +282,6 @@ impl EmbeddedSelection {
                 shared: args.shared_cache,
                 index: KvIndexSource::Owned(args.ingress),
             },
-            eligibility: HostEligibility {
-                lora_worker_filter: args.lora_worker_filter,
-            },
             telemetry: HostTelemetry {
                 scheduler_load: Some(Arc::new(SenderLoadSink {
                     sender: args.scheduler_load,
@@ -307,7 +303,7 @@ impl EmbeddedSelection {
         let service = Arc::new(service);
         let partition = service
             .core()
-            .ensure_partition(key.clone(), args.block_size, args.is_eagle)
+            .ensure_partition(key.clone(), args.block_size, args.lookahead_tokens)
             .context("failed to create embedded selection partition")?;
         if let Some(spec) = dynamo_telemetry::request_trace::router_selection_spec()
             && !partition.scheduler().set_selection_trace(spec)
@@ -352,7 +348,7 @@ impl EmbeddedSelection {
             watch: workers_with_configs,
             key,
             block_size: args.block_size,
-            is_eagle: args.is_eagle,
+            lookahead_tokens: args.lookahead_tokens,
             primed: false,
         };
         let mut reconciler = CatalogReconciler::new(Arc::clone(service.core()));
@@ -415,18 +411,18 @@ impl EmbeddedSelection {
         self.partition.key()
     }
 
-    /// Run one selection through the shared core.
-    pub(crate) async fn run_selection(
+    pub(crate) async fn run_selection_with_refresh(
         &self,
         operation: SelectionOperation<'_>,
         allow_cache_credit: bool,
+        refresh: Option<dynamo_scheduler::host::RequestEligibilityRefresh>,
     ) -> SelectionRun {
         // Keep the selection state out of the frontend's nested request future.
-        let run = Box::pin(
-            self.service
-                .core()
-                .run_selection_with_cache_credit(operation, allow_cache_credit),
-        )
+        let run = Box::pin(self.service.core().run_selection_with_refresh(
+            operation,
+            allow_cache_credit,
+            refresh,
+        ))
         .await;
         self.observe_queue(match &run.result {
             Ok(SelectionOutcome::QueueRejected { rejection }) => Some(rejection),
@@ -450,7 +446,7 @@ struct RuntimeDiscoverySource {
     watch: RuntimeConfigWatch,
     key: RoutingPartitionId,
     block_size: u32,
-    is_eagle: bool,
+    lookahead_tokens: u32,
     primed: bool,
 }
 
@@ -471,7 +467,7 @@ impl WorkerCatalogSource for RuntimeDiscoverySource {
                     config,
                     &self.key,
                     self.block_size,
-                    self.is_eagle,
+                    self.lookahead_tokens,
                 )
             })
             .collect();
@@ -487,7 +483,7 @@ pub(crate) fn worker_request_from_runtime_config(
     config: &ModelRuntimeConfig,
     key: &RoutingPartitionId,
     block_size: u32,
-    is_eagle: bool,
+    lookahead_tokens: u32,
 ) -> WorkerRequest {
     let dp_start = config.data_parallel_start_rank();
     let dp_size = config.data_parallel_size();
@@ -540,12 +536,17 @@ pub(crate) fn worker_request_from_runtime_config(
         total_kv_blocks: config.total_kv_blocks,
         cache_owner_capacity_blocks: config.cache_owner_capacity_blocks,
         stable_routing_id: config.stable_routing_id.clone(),
-        is_eagle: Some(is_eagle),
+        lookahead_tokens: Some(lookahead_tokens),
         taints: config.taints().clone(),
         topology_domains: config.topology_domains.clone(),
         kv_transfer_domain: config.kv_transfer_domain.clone(),
         kv_transfer_enforcement: config.kv_transfer_enforcement,
         kv_transfer_preferred_weight: config.kv_transfer_preferred_weight,
+        router_hint_native_ids_worker_type: if config.router_hint_requires_native_block_ids() {
+            router_hint_worker_type.take()
+        } else {
+            None
+        },
         router_hint_worker_type,
         router_hint_source_control_endpoints,
         kv_event_source_mode: config.kv_event_source_mode.clone(),
@@ -630,7 +631,7 @@ mod tests {
             serde_json::json!({"2": "tcp://w:9002", "3": "tcp://w:9003"}),
         );
         let key = RoutingPartitionId::new("model", DEFAULT_ROUTING_GROUP);
-        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, 0);
         assert_eq!(request.worker_id, 7);
         assert_eq!(request.model_name, "model");
         assert_eq!(request.endpoint.as_deref(), Some("dyn://7"));
@@ -656,7 +657,7 @@ mod tests {
     fn worker_request_defaults_unreported_capacity() {
         let key = RoutingPartitionId::new("model", DEFAULT_ROUTING_GROUP);
         let request =
-            worker_request_from_runtime_config(7, &ModelRuntimeConfig::default(), &key, 16, false);
+            worker_request_from_runtime_config(7, &ModelRuntimeConfig::default(), &key, 16, 0);
         assert_eq!(
             request.max_num_batched_tokens,
             Some(DEFAULT_MAX_BATCHED_TOKENS)
@@ -675,7 +676,7 @@ mod tests {
                 .to_string(),
             serde_json::json!({"0": "tcp://engine:5557", "1": "tcp://engine:5558"}),
         );
-        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, 0);
         assert_eq!(
             request.kv_events_endpoints,
             HashMap::from([
@@ -691,7 +692,7 @@ mod tests {
                 .to_string(),
             true.into(),
         );
-        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, 0);
         assert_eq!(request.idempotent_stores, Some(true));
     }
 

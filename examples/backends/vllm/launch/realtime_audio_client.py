@@ -224,6 +224,7 @@ async def run(args: argparse.Namespace) -> int:
                                 f"{os.path.basename(chunk_path)}"
                             )
                     elif event_type in (
+                        "response.output_text.delta",
                         "response.output_audio_transcript.delta",
                         "conversation.item.input_audio_transcription.delta",
                     ):

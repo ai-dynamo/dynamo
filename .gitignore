@@ -93,7 +93,6 @@ lib/frontend/llm/tests/data/sample-models/models--openai--gpt-oss-120b/
 # will have compiled files and executables
 debug/
 target/
-llm_engine.h
 
 ### Virtual Environment ###
 .venv/

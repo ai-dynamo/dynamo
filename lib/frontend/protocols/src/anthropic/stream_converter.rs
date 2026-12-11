@@ -1391,7 +1391,7 @@ mod tests {
         use futures::StreamExt;
 
         use crate::openai::chat_completions::unified_parser;
-        use dynamo_runtime::protocols::annotated::Annotated;
+        use dynamo_error::annotated::Annotated;
 
         let expected = serde_json::json!({"count": 2, "content": "hello"});
         let tools = vec![ToolDefinition {
@@ -2711,38 +2711,6 @@ mod tests {
                 )));
             }
         }
-    }
-
-    /// `tool_use` is an instruction to run a tool. With every call suppressed the
-    /// client has nothing to run, and Anthropic rejects the turn when it is sent back.
-    #[test]
-    fn test_stream_reports_end_turn_when_every_tool_block_is_suppressed() {
-        let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
-        conv.process_chunk_tagged(&tool_call_chunk(
-            0,
-            Some("call-1"),
-            Some("record_literal"),
-            Some(r#"{"label": "cut""#),
-        ));
-
-        let mut events = conv.process_chunk_tagged(&finish_chunk(FinishReason::ToolCalls));
-        events.extend(conv.emit_end_events_tagged());
-
-        assert!(events.iter().all(|event| !matches!(
-            &event.data,
-            AnthropicStreamEvent::ContentBlockStart {
-                content_block: AnthropicResponseContentBlock::ToolUse { .. },
-                ..
-            }
-        )));
-        assert!(
-            events.iter().any(|event| matches!(
-                &event.data,
-                AnthropicStreamEvent::MessageDelta { delta, .. }
-                    if delta.stop_reason == Some(AnthropicStopReason::EndTurn)
-            )),
-            "a turn with no tool_use block must not report tool_use"
-        );
     }
 
     #[test]

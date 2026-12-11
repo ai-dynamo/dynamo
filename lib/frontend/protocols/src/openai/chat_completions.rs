@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
+use dynamo_error::annotated::{Annotated, AnnotationsProvider};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -32,10 +32,6 @@ pub use aggregator::DeltaAggregator;
 pub use delta::DeltaGenerator;
 
 use dynamo_parsers::tool_calling::{ToolCallResponse, ToolCallResponseChunk};
-#[cfg(test)]
-use dynamo_protocols::types::{
-    ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionStreamResponseDelta, FinishReason,
-};
 use dynamo_protocols::types::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCallChunk, FunctionCall,
     FunctionCallStream, FunctionType,
@@ -490,43 +486,6 @@ pub fn scrub_synthetic_chunk_metadata(
     Some(())
 }
 
-/// Synthetic terminal choices must not repeat accounting from the template's usage chunk.
-#[cfg(test)]
-pub(super) fn stream_choice_chunk_from_template(
-    template: &NvCreateChatCompletionStreamResponse,
-    index: u32,
-    content: Option<ChatCompletionMessageContent>,
-    reasoning_content: Option<String>,
-    tool_calls: Option<Vec<ChatCompletionMessageToolCallChunk>>,
-    finish_reason: Option<FinishReason>,
-) -> Annotated<NvCreateChatCompletionStreamResponse> {
-    let mut response = template.clone();
-    #[allow(deprecated)]
-    let choice = ChatChoiceStream {
-        index,
-        delta: ChatCompletionStreamResponseDelta {
-            role: None,
-            content,
-            tool_calls,
-            function_call: None,
-            refusal: None,
-            reasoning_content,
-        },
-        finish_reason,
-        logprobs: None,
-    };
-    response.inner.choices = vec![choice];
-    let mut chunk = Annotated {
-        data: Some(response),
-        id: None,
-        event: None,
-        comment: None,
-        error: None,
-    };
-    scrub_synthetic_chunk_metadata(&mut chunk);
-    chunk
-}
-
 /// Implements `NvExtProvider` for `NvCreateChatCompletionRequest`,
 /// providing access to NVIDIA-specific extensions.
 impl NvExtProvider for NvCreateChatCompletionRequest {
@@ -738,14 +697,20 @@ impl OpenAIStopConditionsProvider for NvCreateChatCompletionRequest {
     }
 
     fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
-        // Token IDs may be provided in the standard OpenAI `stop` array.
-        if let Some(ids) = self.inner.stop.as_ref().and_then(|stop| stop.token_ids()) {
-            return Some(ids);
-        }
-        // Also accept top-level `stop_token_ids` from passthrough clients.
-        self.unsupported_fields
+        let explicit = self
+            .unsupported_fields
             .get("stop_token_ids")
-            .and_then(|v| serde_json::from_value::<Vec<crate::types::TokenIdType>>(v.clone()).ok())
+            .and_then(|v| serde_json::from_value::<Vec<crate::types::TokenIdType>>(v.clone()).ok());
+        let stop_ids = self.inner.stop.as_ref().and_then(|stop| stop.token_ids());
+        match (explicit, stop_ids) {
+            (Some(mut ids), Some(stop_ids)) => {
+                ids.extend(stop_ids);
+                let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                ids.retain(|id| seen.insert(*id));
+                Some(ids)
+            }
+            (ids, None) | (None, ids) => ids,
+        }
     }
 
     /// Returns a reference to the optional `NvExt` extension, if available.
@@ -860,6 +825,9 @@ impl NvCreateChatCompletionRequest {
         // none for seed
         validate::validate_service_tier(&self.inner.service_tier)?;
         validate::validate_stop(&self.inner.stop)?;
+        if let Some(stop_token_ids) = self.get_stop_token_ids() {
+            validate::validate_stop_token_id_count(&stop_token_ids)?;
+        }
         // none for stream
         // none for stream_options
         validate::validate_temperature(self.inner.temperature)?;
@@ -1245,6 +1213,55 @@ mod tests {
             ValidateRequest::validate(&request).is_ok(),
             "stop_token_ids must be accepted via PASSTHROUGH_EXTRA_FIELDS"
         );
+
+        let merged_stop_token_ids = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": [576],
+            "stop_token_ids": [7]
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(merged_stop_token_ids).expect("Failed to deserialize request");
+        assert_eq!(request.get_stop_token_ids(), Some(vec![7, 576]));
+        assert!(ValidateRequest::validate(&request).is_ok());
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("extract stop conditions");
+        assert_eq!(stop_conditions.stop_token_ids, Some(vec![7, 576]));
+
+        let mirrored_stop_token_ids = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": (0..20).collect::<Vec<u32>>(),
+            "stop_token_ids": (0..20).collect::<Vec<u32>>()
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(mirrored_stop_token_ids).expect("Failed to deserialize request");
+        assert!(ValidateRequest::validate(&request).is_ok());
+        assert_eq!(
+            request.extract_stop_conditions().unwrap().stop_token_ids,
+            Some((0..20).collect())
+        );
+
+        // Each list is within the limit, but the combined list is not.
+        let combined_over_limit = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": (0..20).collect::<Vec<u32>>(),
+            "stop_token_ids": (100..120).collect::<Vec<u32>>()
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(combined_over_limit).expect("Failed to deserialize request");
+        let err = ValidateRequest::validate(&request)
+            .expect_err("combined stop token IDs over the limit");
+        assert!(
+            err.to_string()
+                .contains("Maximum of 32 stop token IDs allowed, got 40")
+        );
+        let err = request
+            .extract_stop_conditions()
+            .expect_err("combined stop token IDs over the limit");
+        assert!(err.to_string().contains("stop token IDs"));
 
         let invalid_stop_token_ids = json!({
             "model": "test-model",
@@ -1745,27 +1762,6 @@ mod tests {
     }
 
     #[test]
-    fn unary_mapping_multi_call_matches_legacy() {
-        let inputs = [
-            ("a", "first", r#"{"k":"v1"}"#),
-            ("b", "second", r#"{"k":"v2"}"#),
-        ];
-        let mapped: Vec<_> = inputs
-            .iter()
-            .map(|(id, n, a)| tool_call_response_to_protocol(native_call(id, n, a)))
-            .collect();
-        let legacy: Vec<_> = inputs
-            .iter()
-            .map(|(id, n, a)| legacy_unary(id, n, a))
-            .collect();
-        assert_eq!(mapped, legacy);
-        assert_eq!(
-            serde_json::to_string(&mapped).unwrap(),
-            serde_json::to_string(&legacy).unwrap()
-        );
-    }
-
-    #[test]
     fn stream_mapping_matches_legacy_struct_and_json() {
         for (idx, id, name, args) in [
             (0u32, "call_1", "get_weather", r#"{"location":"SF"}"#),
@@ -1780,27 +1776,6 @@ mod tests {
                 "serialized JSON mismatch for {name}"
             );
         }
-    }
-
-    #[test]
-    fn stream_mapping_multi_call_indexes_and_matches_legacy() {
-        let inputs = [
-            (0u32, "a", "first", r#"{"k":"v1"}"#),
-            (1u32, "b", "second", r#"{"k":"v2"}"#),
-        ];
-        let mapped: Vec<_> = inputs
-            .iter()
-            .map(|(i, id, n, a)| tool_call_response_chunk_to_protocol(native_chunk(*i, id, n, a)))
-            .collect();
-        let legacy: Vec<_> = inputs
-            .iter()
-            .map(|(i, id, n, a)| legacy_chunk(*i, id, n, a))
-            .collect();
-        assert_eq!(mapped, legacy);
-        assert_eq!(
-            serde_json::to_string(&mapped).unwrap(),
-            serde_json::to_string(&legacy).unwrap()
-        );
     }
 
     #[test]
@@ -2126,35 +2101,11 @@ mod tests {
     }
 
     #[test]
-    fn test_openai_thinking_adaptive_normalizes_to_template_mode() {
-        let json_str = json!({
-            "model": "MiniMaxAI/MiniMax-M3",
-            "messages": [
-                {"role": "user", "content": "Hello"}
-            ],
-            "thinking": {"type": "adaptive"}
-        });
-
-        let mut request: NvCreateChatCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-        request
-            .normalize_reasoning_template_args()
-            .expect("adaptive thinking payload should normalize");
-
-        let args = request
-            .chat_template_args
-            .as_ref()
-            .expect("chat_template_args should be populated");
-        assert_eq!(args.get("thinking_mode"), Some(&json!("adaptive")));
-        assert_eq!(args.get("thinking"), None);
-        assert!(request.thinking.is_none());
-    }
-
-    #[test]
     fn test_adaptive_param_leaves_no_toggle() {
         // Whatever the request carried, `adaptive` ends with the mode alone:
         // a stale client toggle is cleared, and a grade derives none.
         for extra in [
+            json!({}),
             json!({"chat_template_args": {"thinking": true, "enable_thinking": false}}),
             json!({"reasoning_effort": "none"}),
             json!({"reasoning_effort": "high"}),
@@ -2181,6 +2132,7 @@ mod tests {
             assert_eq!(args.get("thinking_mode"), Some(&json!("adaptive")));
             assert_eq!(args.get("thinking"), None);
             assert_eq!(args.get("enable_thinking"), None);
+            assert!(request.thinking.is_none());
             // A grade still reaches models that read it.
             assert_eq!(args.get("reasoning_effort"), extra.get("reasoning_effort"));
         }

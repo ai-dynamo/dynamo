@@ -293,13 +293,15 @@ fn native_and_legacy_names_reach_muse_parser_with_verbatim_custom_input() {
         let raw = format!(
             "<|start|>assistant to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"input\">{input}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
         );
-        let (calls, _, _) =
-            crate::openai::chat_completions::tool_parser_v2::parse_complete_unified(
-                &raw,
-                Some(&tools),
-                "muse_spark",
-            )
-            .unwrap();
+        let calls = crate::openai::chat_completions::unified_parser::parse_complete_with_policy(
+            "muse_spark",
+            &raw,
+            &crate::openai::GuidedToolConstraint::None,
+            &tools,
+            Default::default(),
+        )
+        .unwrap()
+        .tool_calls;
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, name);
         assert_eq!(custom_input(&calls[0].function.arguments).unwrap(), input);
@@ -326,7 +328,7 @@ fn python_adapter_preserves_native_catalog_and_engine_identities() {
     ]);
     let chat: NvCreateChatCompletionRequest = request(namespace(true), input).try_into().unwrap();
     let python = chat
-        .python_chat_processor_request_json(&Default::default())
+        .python_chat_processor_request_json(Default::default())
         .unwrap();
     assert!(python.get("positional_tool_history").is_none());
     let native = &python["responses_native_tools"];
@@ -345,7 +347,7 @@ fn python_adapter_preserves_native_catalog_and_engine_identities() {
     let decoded: NvCreateChatCompletionRequest = serde_json::from_value(spoofed).unwrap();
     assert!(
         decoded
-            .python_chat_processor_request_json(&Default::default())
+            .python_chat_processor_request_json(Default::default())
             .unwrap()
             .get("responses_native_tools")
             .is_none()
@@ -365,7 +367,7 @@ fn python_adapter_merges_split_tool_results_for_kimi_k3_alias() {
     .unwrap();
     let chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
     let python = chat
-        .python_chat_processor_request_json(&Default::default())
+        .python_chat_processor_request_json(Default::default())
         .unwrap();
     let history = python["positional_tool_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
