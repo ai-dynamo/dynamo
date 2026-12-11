@@ -564,8 +564,8 @@ func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerS
 	preserveSelected := false
 	if target > 0 {
 		legacyName := legacyLeaderWorkerSetName(dynamoComponentDeployment.Name)
-		preserveSelected = found && lwsObj.Name == legacyName && preserveLegacyLeaderWorkerSet(lwsObj)
-		preserveUnused := unusedFound && unused.Name == legacyName && preserveLegacyLeaderWorkerSet(unused)
+		preserveSelected = found && lwsObj.Name == legacyName && lwsObj.Status.ReadyReplicas > 0
+		preserveUnused := unusedFound && unused.Name == legacyName && unused.Status.ReadyReplicas > 0
 		if preserveUnused || (lwsObj.Name == legacyName && !preserveSelected && unusedFound) {
 			lwsObj, unused = unused, lwsObj
 			found, unusedFound = unusedFound, found

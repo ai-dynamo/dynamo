@@ -4269,7 +4269,9 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 		unmarkedSelected     bool
 		servingLegacy        bool
 		staleLegacyReadiness bool
+		shortName            bool
 	}{
+		{name: "supported legacy name does not displace a serving bounded set", selected: 1, authoritative: true, staleLegacyReadiness: true, shortName: true},
 		{name: "stale legacy readiness preserves the live serving replacement", selected: 1, unused: 1, authoritative: true, staleLegacyReadiness: true},
 		{name: "both drained"},
 		{name: "unused still running", unused: 1},
@@ -4281,7 +4283,11 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Build two owned sets with a shared component target of one group")
-			dcd := multinodeLWSTestDCD(t, strings.Repeat("a", 49))
+			dcdName := strings.Repeat("a", 49)
+			if tt.shortName {
+				dcdName = "worker"
+			}
+			dcd := multinodeLWSTestDCD(t, dcdName)
 			dcd.Generation = 2
 			dcd.Spec.Replicas = new(int32(1))
 			dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
@@ -4299,6 +4305,9 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 			for _, set := range sets {
 				set.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))}
 				set.Annotations = map[string]string{dcdScaleDownRecoveryAnnotation: `{"generation":1,"replicas":1}`}
+			}
+			if tt.shortName {
+				sets[1].Annotations = nil
 			}
 			if tt.unmarkedSelected {
 				sets[0].Annotations = nil
