@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use validator::{Validate, ValidationError};
 
 use dynamo_kv_hints::{
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+    KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvHintTransferWorkerMetadata, KvTransferEnforcement,
 };
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
@@ -176,6 +177,9 @@ pub const VLLM_CAUSAL_DECISION_V1: &str = "vllm_causal_decision_v1";
 /// Both prefill and decode workers must advertise this versioned capability.
 /// Absence is conservative and leaves remote prefill cancellation disabled.
 pub const DISAGG_PREFILL_CANCEL_ANYTIME_V1: &str = "disagg_prefill_cancel_anytime_v1";
+
+/// Worker-advertised support for applying EBNF to the complete assistant turn.
+pub const SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY: &str = "sglang_ebnf_full_assistant";
 
 /// Tokenizer backend used by the Rust preprocessor for BPE tokenizer.json models.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -370,6 +374,12 @@ pub struct ModelRuntimeConfig {
     #[serde(default = "default_eagle")]
     pub enable_eagle: bool,
 
+    /// Tokens after each KV block that the engine's block hashes also cover.
+    /// Published only for lookaheads `enable_eagle` cannot express (more than one
+    /// token); read it through [`Self::hash_lookahead_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_hash_lookahead_tokens: Option<u32>,
+
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub taints: HashSet<String>,
 
@@ -464,6 +474,7 @@ impl Default for ModelRuntimeConfig {
             runtime_data: HashMap::new(),
             disaggregated_endpoint: None,
             enable_eagle: false,
+            kv_hash_lookahead_tokens: None,
             taints: HashSet::new(),
             stable_routing_id: None,
             topology_domains: HashMap::new(),
@@ -508,6 +519,23 @@ impl ModelRuntimeConfig {
             tool_call_parser: self.tool_call_parser.as_deref(),
             reasoning_parser: self.reasoning_parser.as_deref(),
         }
+    }
+
+    /// Tokens after each KV block that the engine's block hashes cover: one for an
+    /// Eagle-style engine, none for plain block hashes. Older workers publish only
+    /// `enable_eagle`.
+    pub fn hash_lookahead_tokens(&self) -> u32 {
+        self.kv_hash_lookahead_tokens
+            .unwrap_or_else(|| u32::from(self.enable_eagle))
+    }
+
+    /// Publish the hash lookahead. `enable_eagle` keeps describing the one-token
+    /// window so older frontends hash prompts the same way; a wider lookahead is
+    /// only visible through `kv_hash_lookahead_tokens` and leaves older frontends
+    /// on plain hashing.
+    pub fn set_hash_lookahead_tokens(&mut self, lookahead_tokens: u32) {
+        self.enable_eagle = lookahead_tokens == 1;
+        self.kv_hash_lookahead_tokens = (lookahead_tokens > 1).then_some(lookahead_tokens);
     }
 
     /// Whether the configured grammar can replay distinct Responses phases.
@@ -555,6 +583,14 @@ impl ModelRuntimeConfig {
         self.runtime_flag_enabled(capability)
     }
 
+    /// This worker needs a router that resolves a routing chain to source-native block IDs.
+    pub fn router_hint_requires_native_block_ids(&self) -> bool {
+        self.runtime_data
+            .get(KV_HINT_TRANSFER_CAPABILITY_KEY)
+            .and_then(serde_json::Value::as_str)
+            == Some(KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1)
+    }
+
     fn kv_hint_transfer_endpoint_for_dp_rank(&self, dp_rank: u32) -> Option<&str> {
         let dp_rank = dp_rank.to_string();
         let endpoint = self
@@ -594,7 +630,9 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
         &self,
         dp_rank: u32,
     ) -> Option<KvHintTransferWorkerMetadata<'_>> {
-        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY) {
+        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY)
+            && !self.router_hint_requires_native_block_ids()
+        {
             return None;
         }
 
@@ -939,6 +977,36 @@ mod tests {
         assert!(!config.responses_emit_raw_reasoning());
         config.runtime_data.clear();
         assert!(config.responses_emit_raw_reasoning());
+    }
+
+    #[test]
+    fn hash_lookahead_tokens_stays_compatible_with_enable_eagle() {
+        // Cards from workers that only know `enable_eagle`.
+        let legacy_eagle: ModelRuntimeConfig =
+            serde_json::from_value(serde_json::json!({"enable_eagle": true})).unwrap();
+        assert_eq!(legacy_eagle.hash_lookahead_tokens(), 1);
+        assert_eq!(ModelRuntimeConfig::default().hash_lookahead_tokens(), 0);
+
+        // A wider lookahead has no `enable_eagle` encoding; the new field wins.
+        let wide: ModelRuntimeConfig =
+            serde_json::from_value(serde_json::json!({"kv_hash_lookahead_tokens": 3})).unwrap();
+        assert_eq!(wide.hash_lookahead_tokens(), 3);
+
+        // Writers keep `enable_eagle` for one token, so older frontends hash the
+        // same window, and publish the new field only when it is needed.
+        let mut config = ModelRuntimeConfig::default();
+        config.set_hash_lookahead_tokens(1);
+        assert!(config.enable_eagle);
+        assert_eq!(config.kv_hash_lookahead_tokens, None);
+        config.set_hash_lookahead_tokens(3);
+        assert!(!config.enable_eagle);
+        assert_eq!(config.hash_lookahead_tokens(), 3);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["kv_hash_lookahead_tokens"],
+            3
+        );
+        config.set_hash_lookahead_tokens(0);
+        assert_eq!(config.hash_lookahead_tokens(), 0);
     }
 
     #[test]
@@ -1307,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn kv_hint_transfer_support_requires_explicit_true() {
+    fn kv_hint_transfer_support_negotiates_native_ids() {
         use dynamo_scheduler::host::WorkerConfigLike;
 
         let mut config = ModelRuntimeConfig::default();
@@ -1351,6 +1419,23 @@ mod tests {
                 .unwrap()
                 .worker_type,
             "prefill"
+        );
+
+        config
+            .set_engine_specific(
+                KV_HINT_TRANSFER_CAPABILITY_KEY,
+                KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+            )
+            .unwrap();
+        // Released frontends used the generic boolean capability check.
+        assert!(!config.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY));
+        assert!(config.router_hint_requires_native_block_ids());
+        assert_eq!(
+            config
+                .kv_hint_transfer_metadata_for_dp_rank(0)
+                .unwrap()
+                .source_control_endpoint,
+            Some("tcp://127.0.0.1:23280")
         );
 
         config

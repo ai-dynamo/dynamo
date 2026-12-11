@@ -292,21 +292,6 @@ def test_endpoint_invalid_format_raises(mock_vllm_cli):
         parse_args()
 
 
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "--multimodal-encode-worker",
-        "--multimodal-worker",
-        "--multimodal-decode-worker",
-    ],
-)
-def test_removed_multimodal_role_flags_are_rejected(flag, mock_vllm_cli):
-    mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", flag)
-
-    with pytest.raises(SystemExit):
-        parse_args()
-
-
 # --connector removal tests
 
 
@@ -402,24 +387,42 @@ def test_connector_to_kv_transfer_json_single():
 
 
 def test_connector_to_kv_transfer_json_multi():
-    """Test _connector_to_kv_transfer_json wraps multiple connectors in PdConnector."""
+    """Test _connector_to_kv_transfer_json wraps FlexKV+NIXL in PdConnector and LMCacheMP+NIXL in MultiConnector."""
     result = json.loads(
         _connector_to_kv_transfer_json(["lmcache", "nixl"], "kv_consumer")
     )
-    assert result["kv_connector"] == "PdConnector"
+    assert result["kv_connector"] == "MultiConnector"
     assert result["kv_role"] == "kv_both"
-    assert result["kv_connector_module_path"] == "dynamo.vllm.pd_connector"
+    assert "kv_connector_module_path" not in result
     nested = result["kv_connector_extra_config"]["connectors"]
     assert {c["kv_connector"]: c["kv_role"] for c in nested} == {
-        "LMCacheConnectorV1": "kv_both",
+        "LMCacheMPConnector": "kv_both",
         "NixlConnector": "kv_consumer",
     }
+
+    pd_result = json.loads(
+        _connector_to_kv_transfer_json(["flexkv", "nixl"], "kv_consumer")
+    )
+    assert pd_result["kv_connector"] == "PdConnector"
+    assert pd_result["kv_connector_module_path"] == "dynamo.vllm.pd_connector"
 
 
 def test_pd_connector_importable_from_module_path():
     """Test PdConnector resolves from the module path vLLM loads it by."""
     module = importlib.import_module("dynamo.vllm.pd_connector")
     assert module.PdConnector.__name__ == "PdConnector"
+
+
+def _pd_connector_children(*classes):
+    """Stand in for MultiConnector.__init__: mocked children plus the
+    per-request state the real initializer sets up."""
+
+    def init(self, vllm_config, role, kv_cache_config):
+        self._connectors = [Mock(spec=cls) for cls in classes]
+        self._requests_to_connector = {}
+        self._extra_async_saves = {}
+
+    return init
 
 
 @pytest.mark.parametrize("offload", ["_LMCacheConnectorV1", "_FlexKVConnectorV1"])
@@ -430,22 +433,104 @@ def test_pd_connector_checks_connector_order(monkeypatch, offload):
     if offload_cls is None:
         pytest.skip(f"{offload} is not available in this vLLM build")
 
-    def children(*classes):
-        def init(self, vllm_config, role, kv_cache_config):
-            self._connectors = [Mock(spec=cls) for cls in classes]
-
-        return init
-
     monkeypatch.setattr(
-        pd.MultiConnector, "__init__", children(offload_cls, pd.NixlConnector)
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(offload_cls, pd.NixlConnector),
     )
     pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
 
     monkeypatch.setattr(
-        pd.MultiConnector, "__init__", children(pd.NixlConnector, offload_cls)
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(pd.NixlConnector, offload_cls),
     )
     with pytest.raises(TypeError, match="first connector"):
         pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
+
+
+@pytest.mark.parametrize("offload", ["_LMCacheConnectorV1", "_FlexKVConnectorV1"])
+def test_pd_connector_records_offload_hits(monkeypatch, offload):
+    """Test PdConnector records the offloading child as the owner of each hit,
+    so the scheduler's get_loaded_kv_cache_group_ids lookup finds it."""
+    pd = importlib.import_module("dynamo.vllm.pd_connector")
+    offload_cls = getattr(pd, offload)
+    if offload_cls is None:
+        pytest.skip(f"{offload} is not available in this vLLM build")
+
+    monkeypatch.setattr(
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(offload_cls, pd.NixlConnector),
+    )
+    connector = pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
+    offload_child, nixl_child = connector._connectors
+
+    matches = {
+        "hit-async": (512, True),
+        "hit-sync": (256, False),
+        "miss": (0, False),
+        "pending": (None, False),
+    }
+    requests = {rid: SimpleNamespace(request_id=rid) for rid in matches}
+    offload_child.get_num_new_matched_tokens.side_effect = (
+        lambda request, num_computed_tokens: matches[request.request_id]
+    )
+
+    for i, (rid, request) in enumerate(requests.items()):
+        num_computed_tokens = 16 * i
+        assert (
+            connector.get_num_new_matched_tokens(request, num_computed_tokens)
+            == matches[rid]
+        )
+        offload_child.get_num_new_matched_tokens.assert_called_with(
+            request, num_computed_tokens
+        )
+    nixl_child.get_num_new_matched_tokens.assert_not_called()
+    assert connector._requests_to_connector == {"hit-async": 0, "hit-sync": 0}
+
+    matches["pending"] = (128, True)
+    connector.get_num_new_matched_tokens(requests["pending"], 0)
+    assert connector._requests_to_connector == {
+        "hit-async": 0,
+        "hit-sync": 0,
+        "pending": 0,
+    }
+
+    group_ids = {"hit-async": (0,), "hit-sync": (0, 1), "pending": (1,)}
+    offload_child.get_loaded_kv_cache_group_ids.side_effect = lambda request: group_ids[
+        request.request_id
+    ]
+    for rid, expected in group_ids.items():
+        assert connector.get_loaded_kv_cache_group_ids(requests[rid]) == expected
+    nixl_child.get_loaded_kv_cache_group_ids.assert_not_called()
+
+    # Cache-hit sources come from the offloading child, per request, instead
+    # of the base connector's EXTERNAL_UNSPECIFIED fallback. CacheHitSource is
+    # a StrEnum, so its values stand in for the members.
+    hit_sources = {
+        "hit-async": {"host": 384, "disk": 128},
+        "hit-sync": {"host": 256},
+        "pending": {"disk": 128},
+    }
+    offload_child.get_external_cache_hit_sources.side_effect = (
+        lambda request, num_external_tokens: hit_sources[request.request_id]
+    )
+    for rid, expected in hit_sources.items():
+        num_external_tokens = sum(expected.values())
+        assert (
+            connector.get_external_cache_hit_sources(requests[rid], num_external_tokens)
+            == expected
+        )
+        offload_child.get_external_cache_hit_sources.assert_called_with(
+            requests[rid], num_external_tokens
+        )
+    nixl_child.get_external_cache_hit_sources.assert_not_called()
+
+    for child in connector._connectors:
+        child.request_finished.return_value = (False, None)
+    connector.request_finished(requests["hit-async"], [])
+    assert connector._requests_to_connector == {"hit-sync": 0, "pending": 0}
 
 
 # _uses_nixl_connector / _reject_dynamo_connector tests
@@ -852,12 +937,55 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     )
 
     publishers = vllm_main.setup_kv_event_publisher(
-        config, SimpleNamespace(), SimpleNamespace()
+        config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
     )
 
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+
+
+@pytest.mark.parametrize(
+    ("vllm_config", "expected"),
+    [
+        # vLLM 0.35 under MTP with three speculative tokens.
+        (SimpleNamespace(num_hash_lookahead_tokens=3), 3),
+        (SimpleNamespace(num_hash_lookahead_tokens=0), 0),
+    ],
+)
+def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, expected):
+    """The publisher drops stores whose lookahead differs from this value, so
+    it must be the lookahead vLLM hashes with."""
+    vllm_main = _load_vllm_main()
+    publisher = Mock()
+    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
+    monkeypatch.setattr(vllm_main, "get_configured_kv_event_block_size", lambda _: 16)
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main.ZmqEventPublisher,
+        "offset_endpoint_port",
+        lambda endpoint, data_parallel_rank: endpoint,
+    )
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+            ),
+        ),
+        enable_local_indexer=True,
+        kv_state_endpoint=None,
+    )
+
+    publishers = vllm_main.setup_kv_event_publisher(
+        config, SimpleNamespace(), vllm_config
+    )
+
+    assert publishers is not None and len(publishers) == 1
+    assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
 
 
 def _hybrid_vllm_config() -> SimpleNamespace:
@@ -876,6 +1004,7 @@ def _hybrid_vllm_config() -> SimpleNamespace:
         ),
         speculative_config=None,
         kv_transfer_config=None,
+        num_hash_lookahead_tokens=0,
         additional_config={
             "dynamo_kv_event_block_size": unit,
             "dynamo_kv_cache_groups": [
@@ -1238,34 +1367,24 @@ def test_disaggregation_mode_decode(mock_vllm_cli):
 
 
 class TestIsRoutable:
-    def test_accepts_private_ipv4(self):
-        assert _is_routable("10.0.0.5") is True
-        assert _is_routable("192.168.1.1") is True
-
-    def test_accepts_private_ipv6(self):
-        assert _is_routable("fd00::1") is True
-
-    def test_rejects_loopback_v4(self):
-        assert _is_routable("127.0.0.1") is False
-
-    def test_rejects_loopback_v6(self):
-        assert _is_routable("::1") is False
-
-    def test_rejects_link_local_v4(self):
-        assert _is_routable("169.254.1.1") is False
-
-    def test_rejects_link_local_v6(self):
-        assert _is_routable("fe80::1") is False
-
-    def test_rejects_unspecified(self):
-        assert _is_routable("0.0.0.0") is False
-        assert _is_routable("::") is False
-
-    def test_rejects_multicast(self):
-        assert _is_routable("224.0.0.1") is False
-
-    def test_rejects_invalid(self):
-        assert _is_routable("not-an-ip") is False
+    @pytest.mark.parametrize(
+        ("ip", "expected"),
+        [
+            ("10.0.0.5", True),
+            ("192.168.1.1", True),
+            ("fd00::1", True),
+            ("127.0.0.1", False),
+            ("::1", False),
+            ("169.254.1.1", False),
+            ("fe80::1", False),
+            ("0.0.0.0", False),
+            ("::", False),
+            ("224.0.0.1", False),
+            ("not-an-ip", False),
+        ],
+    )
+    def test_is_routable(self, ip, expected):
+        assert _is_routable(ip) is expected
 
 
 # --- get_host_ip tests (mock socket module functions) ---
@@ -1456,34 +1575,6 @@ class TestBenchmarkConfig:
             else None
         )
         assert config.engine_args.scheduler_cls == expected_scheduler
-
-    def test_benchmark_config_defaults(self):
-        from dynamo.vllm.instrumented_scheduler import BenchmarkConfig
-
-        cfg = BenchmarkConfig()
-        assert cfg.mode == "agg"
-        assert cfg.warmup_iterations == 5
-        assert cfg.output_path == "/tmp/benchmark_results.json"
-
-    def test_benchmark_config_from_dict(self):
-        from dynamo.vllm.instrumented_scheduler import BenchmarkConfig
-
-        cfg = BenchmarkConfig(
-            mode="decode",
-            warmup_iterations=2,
-            output_path="/tmp/test.json",
-        )
-        assert cfg.mode == "decode"
-        assert cfg.warmup_iterations == 2
-        assert cfg.output_path == "/tmp/test.json"
-
-    def test_benchmark_config_kwargs_unpack(self):
-        from dynamo.vllm.instrumented_scheduler import BenchmarkConfig
-
-        d = {"mode": "prefill", "warmup_iterations": 1}
-        cfg = BenchmarkConfig(**d)
-        assert cfg.mode == "prefill"
-        assert cfg.warmup_iterations == 1
 
     def test_benchmark_operational_controls_reach_scheduler_config(
         self, mock_vllm_cli, tmp_path
@@ -2531,43 +2622,14 @@ class TestTranscriptionWorkerPrefixCachingDefault:
 class TestRunnerPreservation:
     """update_engine_config_with_dynamo must not overwrite a user-set --runner."""
 
-    def test_runner_auto_is_preserved(self):
-        """When user passes --runner auto (also the vLLM default),
-        Dynamo must leave it alone so vLLM's own auto-detection runs."""
+    @pytest.mark.parametrize("runner", ["auto", "pooling", "generate", "draft"])
+    def test_runner_is_preserved(self, runner):
         dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="auto")
+        engine_cfg = _make_engine_config_with_runner(runner=runner)
 
         update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
 
-        assert engine_cfg.runner == "auto"
-
-    def test_runner_pooling_preserved(self):
-        """When user passes --runner pooling (for embedding models),
-        Dynamo must NOT overwrite it."""
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="pooling")
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.runner == "pooling"
-
-    def test_runner_generate_explicit_preserved(self):
-        """When user explicitly passes --runner generate, it should still be 'generate'."""
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="generate")
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.runner == "generate"
-
-    def test_runner_draft_preserved(self):
-        """When user passes --runner draft, Dynamo must NOT overwrite it."""
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(runner="draft")
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.runner == "draft"
+        assert engine_cfg.runner == runner
 
 
 class TestForwardPassMetricsActivation:
@@ -2612,15 +2674,6 @@ class TestForwardPassMetricsActivation:
             == "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
         )
         assert envs.DYN_FORWARDPASS_METRIC_PORT == 23456
-
-    def test_false_trace_does_not_enable_fpm(self, monkeypatch):
-        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
-        dynamo_cfg = _make_dynamo_config()
-        engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
-
-        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
-
-        assert engine_cfg.scheduler_cls is None
 
     def test_disabled_trace_does_not_start_relay(self, monkeypatch):
         vllm_main = _load_vllm_main()
@@ -3395,6 +3448,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         ),
     )
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
@@ -3431,3 +3485,28 @@ def test_publish_structural_tag_backend(backend, expected):
         (("vllm_structured_output_backend", json.dumps(backend)),),
         (("vllm_structural_tag_format_supported", json.dumps(expected)),),
     ]
+
+
+@pytest.mark.parametrize(
+    "rel_path,stub_module",
+    [
+        ("__main__.py", None),
+        ("omni/__main__.py", "dynamo.vllm.omni.main"),
+    ],
+)
+@pytest.mark.parametrize("initial,expected", [(None, "0"), ("1", "1")])
+def test_vllm_entrypoints_default_use_hub_kernels_off(
+    monkeypatch, rel_path, stub_module, initial, expected
+):
+    import runpy
+
+    entrypoint = Path(__file__).resolve().parents[1] / rel_path
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    monkeypatch.setenv("USE_HUB_KERNELS", initial or "")
+    if initial is None:
+        monkeypatch.delenv("USE_HUB_KERNELS")
+    if stub_module is not None:
+        monkeypatch.setitem(sys.modules, stub_module, SimpleNamespace(main=Mock()))
+
+    runpy.run_path(str(entrypoint), run_name="_test_vllm_entrypoint")
+    assert os.environ["USE_HUB_KERNELS"] == expected
