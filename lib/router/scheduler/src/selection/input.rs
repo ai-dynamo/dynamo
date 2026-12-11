@@ -169,6 +169,20 @@ impl PromptView<'_> {
         Ok(normalize_hashes(block_hashes, sequence_hashes, isl_tokens)?.block_hashes)
     }
 
+    /// Raw tokens a shared-cache lookup may hash: those before the first block that holds
+    /// a multimodal item, since an engine also keys that block and every later one by it.
+    pub(super) fn shared_cache_tokens(&self, block_size: u32) -> Option<&[u32]> {
+        let tokens = self.token_ids?;
+        let first_mm_block = self
+            .routing_tokens_and_mm_infos()
+            .and_then(|(_, block_mm_infos)| block_mm_infos)
+            .and_then(|block_mm_infos| block_mm_infos.iter().position(Option::is_some));
+        Some(match first_mm_block {
+            Some(block) => &tokens[..tokens.len().min(block * block_size as usize)],
+            None => tokens,
+        })
+    }
+
     pub(super) fn routing_tokens_and_mm_infos(&self) -> Option<RoutingTokensAndMmInfos<'_>> {
         if let Some(mm_routing_info) = self.mm_routing_info
             && !mm_routing_info.routing_token_ids.is_empty()

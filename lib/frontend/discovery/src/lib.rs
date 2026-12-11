@@ -44,6 +44,7 @@ pub mod engines;
 pub mod experimental;
 pub mod shared_cache;
 pub mod types;
+pub mod vllm_block_hash;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]

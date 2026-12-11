@@ -29,6 +29,12 @@ pub use dynamo_model_card_types::structural_tag::{
     StructuralTagSchemaMode, StructuralTagScope, default_exclude_tools_when_tool_choice_none,
 };
 
+mod vllm_mooncake_store;
+pub use vllm_mooncake_store::{
+    MAX_VLLM_LOOKUP_PREFIXES, VLLM_MOONCAKE_STORE_RUNTIME_KEY, VllmHashAlgo,
+    VllmMooncakeStoreConfig,
+};
+
 // Reserve a topology namespace so generated taints can be rebuilt without touching caller taints.
 pub const TOPOLOGY_TAINT_PREFIX: &str = "dynamo.topology/";
 
