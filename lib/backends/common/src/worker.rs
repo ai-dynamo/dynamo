@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dynamo_model_card::local_model::runtime_config::{
@@ -497,6 +498,8 @@ pub struct Worker {
     admission_gate: WorkerAdmissionGate,
     /// Held from the end of standby until the worker is dropped.
     failover_lock: Option<HeldFailoverLock>,
+    /// Set when the engine is lost, which is what started the shutdown.
+    engine_lost: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -533,6 +536,7 @@ impl Worker {
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
             failover_lock: None,
+            engine_lost: Arc::default(),
         }
     }
 
@@ -649,6 +653,7 @@ impl Worker {
         // never hit this — the timer only starts after `shutdown_token`
         // is cancelled. A lost engine starts the same shutdown.
         let engine = self.engine.clone();
+        let engine_lost = self.engine_lost.clone();
         let outcome = {
             let inner_fut = self.run_inner(runtime.clone(), drt, &shutdown_token);
             tokio::pin!(inner_fut);
@@ -664,6 +669,7 @@ impl Worker {
                 None => {
                     if let Some(error) = &lost {
                         tracing::error!(%error, "Engine lost; shutting down the worker");
+                        engine_lost.store(true, Ordering::Relaxed);
                         shutdown_token.cancel();
                     }
                     runtime.mark_shutting_down();
@@ -839,9 +845,9 @@ impl Worker {
         let advertised = |control: &str| controls.iter().any(|c| c == control);
         let sleep_wake = STANDBY_CONTROLS
             .iter()
-            .find(|(sleep, wake)| advertised(sleep) && advertised(wake));
-        if let Some((sleep, _)) = sleep_wake {
-            self.standby_control(sleep).await?;
+            .find(|pair| advertised(pair.sleep) && advertised(pair.wake));
+        if let Some(pair) = sleep_wake {
+            self.standby_control(pair.sleep, (pair.body)()).await?;
         }
         tracing::info!(
             path = %lock.path.display(),
@@ -859,8 +865,9 @@ impl Worker {
                 )
             })?,
         };
-        if let Some((_, wake)) = sleep_wake {
-            let response = self.standby_control(wake).await?;
+        if let Some(pair) = sleep_wake {
+            let wake = pair.wake;
+            let response = self.standby_control(wake, (pair.body)()).await?;
             if !control_response_allows_registration(&response) {
                 return Err(err(
                     ErrorType::Backend(BackendError::Unknown),
@@ -876,10 +883,14 @@ impl Worker {
         Ok(Some(held))
     }
 
-    async fn standby_control(&self, control: &str) -> Result<serde_json::Value, DynamoError> {
+    async fn standby_control(
+        &self,
+        control: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, DynamoError> {
         let response = self
             .engine
-            .engine_control(control.to_string(), serde_json::json!({}))
+            .engine_control(control.to_string(), body)
             .await?;
         if control_response_is_error(&response) {
             return Err(err(
@@ -1504,8 +1515,14 @@ impl Worker {
     /// non-fatal failures so a misbehaving engine can't block the worker
     /// from exiting.
     async fn run_engine_shutdown_steps(&mut self) {
-        self.run_engine_shutdown_steps_with_grace(grace_period_secs())
-            .await
+        // A lost engine serves nothing more. Waiting would only delay the
+        // exit, and with it the failover lock a standby waits for.
+        let grace = if self.engine_lost.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            grace_period_secs()
+        };
+        self.run_engine_shutdown_steps_with_grace(grace).await
     }
 
     /// Same as [`run_engine_shutdown_steps`] but with an explicit grace
@@ -1779,12 +1796,28 @@ fn grace_period_secs_from(value: Option<&str>) -> f64 {
     }
 }
 
-/// The (sleep, wake) engine controls a failover standby uses, by the names
-/// engines advertise them under. A standby whose engine advertises no pair
-/// stays awake while it waits.
-const STANDBY_CONTROLS: [(&str, &str); 2] = [
-    ("sleep", "wake_up"),
-    ("release_memory_occupation", "resume_memory_occupation"),
+/// A pair of engine controls a failover standby sleeps and wakes with, by the
+/// names engines advertise them under, and the body both calls carry.
+struct StandbyControls {
+    sleep: &'static str,
+    wake: &'static str,
+    body: fn() -> serde_json::Value,
+}
+
+/// A standby whose engine advertises no pair stays awake while it waits.
+const STANDBY_CONTROLS: [StandbyControls; 2] = [
+    StandbyControls {
+        sleep: "sleep",
+        wake: "wake_up",
+        body: || serde_json::json!({}),
+    },
+    // The KV cache alone: a standby keeps its weights, which the engines of a
+    // group may share, and SGLang refuses to release shared weights.
+    StandbyControls {
+        sleep: "release_memory_occupation",
+        wake: "resume_memory_occupation",
+        body: || serde_json::json!({"tags": ["kv_cache"]}),
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4903,6 +4936,7 @@ mod handoff_and_lifecycle_tests {
         .expect("worker registers its endpoint");
 
         engine.lost.cancel();
+        let lost_at = std::time::Instant::now();
         let error = tokio::time::timeout(Duration::from_secs(30), run)
             .await
             .expect("a lost engine stops the worker")
@@ -4927,6 +4961,10 @@ mod handoff_and_lifecycle_tests {
             1
         );
         assert!(shutdown.is_cancelled(), "engine loss uses the SIGTERM path");
+        assert!(
+            lost_at.elapsed() < Duration::from_secs_f64(DEFAULT_GRACE_PERIOD_SECS),
+            "a lost engine serves nothing more, so the worker skips the grace period"
+        );
     }
 
     /// A lost engine withdraws the serving worker, runs cleanup, and makes the
@@ -5257,6 +5295,7 @@ mod standby_tests {
         controls: Vec<String>,
         failing: Option<&'static str>,
         ran: Arc<StdMutex<Vec<String>>>,
+        bodies: Arc<StdMutex<Vec<serde_json::Value>>>,
     }
 
     #[async_trait]
@@ -5287,8 +5326,9 @@ mod standby_tests {
         async fn engine_control(
             &self,
             control: String,
-            _body: serde_json::Value,
+            body: serde_json::Value,
         ) -> Result<serde_json::Value, DynamoError> {
+            self.bodies.lock().unwrap().push(body);
             let response = match self.failing {
                 Some(failing) if failing == control => serde_json::json!({"status": "error"}),
                 // A wake that reclaimed only part of the engine's memory.
@@ -5306,12 +5346,17 @@ mod standby_tests {
         worker: Worker,
         lock: FailoverLock,
         ran: Arc<StdMutex<Vec<String>>>,
+        bodies: Arc<StdMutex<Vec<serde_json::Value>>>,
         _dir: tempfile::TempDir,
     }
 
     impl Standby {
         fn ran(&self) -> Vec<String> {
             self.ran.lock().unwrap().clone()
+        }
+
+        fn bodies(&self) -> Vec<serde_json::Value> {
+            self.bodies.lock().unwrap().clone()
         }
 
         /// The lock as another engine of the group asks for it.
@@ -5326,10 +5371,12 @@ mod standby_tests {
     fn standby(controls: &[&str], failing: Option<&'static str>) -> Standby {
         let dir = tempfile::tempdir().unwrap();
         let ran = Arc::new(StdMutex::new(Vec::new()));
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
         let engine = StandbyMockEngine {
             controls: controls.iter().map(|c| c.to_string()).collect(),
             failing,
             ran: ran.clone(),
+            bodies: bodies.clone(),
         };
         Standby {
             worker: Worker::from_kind(EngineKind::Llm(Arc::new(engine)), WorkerConfig::default()),
@@ -5338,6 +5385,7 @@ mod standby_tests {
                 engine_id: "engine-1".to_string(),
             },
             ran,
+            bodies,
             _dir: dir,
         }
     }
@@ -5369,6 +5417,9 @@ mod standby_tests {
 
         assert!(held.contended);
         assert_eq!(standby.ran(), SLEEP_WAKE);
+        // SGLang's memory controls release and reclaim the KV cache alone.
+        let kv_cache = serde_json::json!({"tags": ["kv_cache"]});
+        assert_eq!(standby.bodies(), [kv_cache.clone(), kv_cache]);
     }
 
     #[tokio::test]
