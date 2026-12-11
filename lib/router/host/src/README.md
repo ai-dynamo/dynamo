@@ -37,7 +37,7 @@ flowchart TB
     host[RoutingHost] --> push["PushRouter<br/>discovery and transport"]
     host --> policy[RoutingPolicy]
     policy --> kv["KV: KvRouter<br/>selects and books; never dispatches"]
-    policy --> builtin["Hosted picker, Direct, or DeviceAwareWeighted"]
+    policy --> builtin["Hosted picker or Direct"]
     kv --> index[Indexer]
     kv --> leases["RequestLeaseManager<br/>booking ownership and expiry"]
     kv --> core["EmbeddedSelection<br/>SelectionService / SelectionCore"]

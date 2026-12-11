@@ -42,7 +42,7 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::{OAIPromptFormatter, PromptRenderError, RenderedPrompt};
 use dynamo_runtime::config::{
-    env_is_falsey, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
+    env_is_falsey, env_is_truthy, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
 use dynamo_runtime::telemetry::{LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTrace};
@@ -8026,10 +8026,17 @@ impl OpenAIPreprocessor {
         let reasoning_disabled_by_request =
             !Self::unified_keeps_gemma4_reasoning(tool_call_parser, reasoning_parser)
                 && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args);
-        has_reasoning_decoder
-            && Self::wants_reasoning_as_content_when_empty(chat_template_args)
-            && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
-                || !reasoning_disabled_by_request)
+        let complete_only_kimi_parser = [tool_call_parser, reasoning_parser]
+            .into_iter()
+            .flatten()
+            .filter_map(dynamo_model_card::parser_family::canonical_family)
+            .any(|family| family == dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && !env_is_truthy(env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING);
+        complete_only_kimi_parser
+            || (has_reasoning_decoder
+                && Self::wants_reasoning_as_content_when_empty(chat_template_args)
+                && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
+                    || !reasoning_disabled_by_request))
     }
 
     /// Parsers that begin streaming in reasoning mode (force_reasoning=true).
@@ -10975,6 +10982,9 @@ pub mod test_fixtures {
         pub native: String,
         pub arguments: String,
         pub release: Option<Arc<tokio::sync::Semaphore>>,
+        pub split_at: Option<usize>,
+        pub pause_reached: Option<Arc<tokio::sync::Semaphore>>,
+        pub chunk_sizes: Option<Vec<usize>>,
     }
 
     #[async_trait]
@@ -11018,10 +11028,29 @@ pub mod test_fixtures {
                 }
                 _ => self.native.clone(),
             };
+            let parts: Vec<String> = if let Some(chunk_sizes) = &self.chunk_sizes {
+                assert!(self.split_at.is_none());
+                let characters: Vec<char> = raw.chars().collect();
+                assert_eq!(chunk_sizes.iter().sum::<usize>(), characters.len());
+                let mut offset = 0;
+                chunk_sizes
+                    .iter()
+                    .map(|size| {
+                        let end = offset + size;
+                        let part = characters[offset..end].iter().collect();
+                        offset = end;
+                        part
+                    })
+                    .collect()
+            } else if let Some(split_at) = self.split_at {
+                vec![raw[..split_at].to_string(), raw[split_at..].to_string()]
+            } else {
+                raw.chars().map(|character| character.to_string()).collect()
+            };
             let mut chunks = Vec::new();
-            for (index, character) in raw.chars().enumerate() {
+            for (index, part) in parts.into_iter().enumerate() {
                 let response = serde_json::from_value(
-                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":character.to_string()},"finish_reason":null}]}),
+                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":part},"finish_reason":null}]}),
                 )?;
                 chunks.push(Annotated::from_data(response));
             }
@@ -11030,9 +11059,19 @@ pub mod test_fixtures {
                 .into_iter()
                 .filter_map(|marker| raw.find(marker).map(|at| raw[..at].chars().count()))
                 .collect();
+            let split_at = self.split_at;
+            let pause_reached = self.pause_reached.clone();
             let release = self.release.clone();
             let source = async_stream::stream! {
                 for (index, chunk) in chunks.into_iter().enumerate() {
+                    if split_at.is_some() && index == 1 {
+                        if let Some(reached) = &pause_reached {
+                            reached.add_permits(1);
+                        }
+                        if let Some(release) = &release {
+                            release.acquire().await.expect("replay barrier closed").forget();
+                        }
+                    }
                     if pauses.contains(&index) && let Some(release) = &release {
                         release.acquire().await.expect("replay barrier closed").forget();
                     }
@@ -21804,6 +21843,74 @@ mod tests {
                 force.clone(),
                 ("enable_thinking", serde_json::Value::Bool(false)),
             ])),
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_complete_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_complete_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
+        ));
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi-k3"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_reasoning_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_reasoning_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            None,
+            Some("kimi_k3"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_streaming_opt_in_does_not_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_streaming_opt_in_does_not_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "true"),
+            ],
+        ) {
+            return;
+        }
+        assert!(!OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
         ));
     }
 
