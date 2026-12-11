@@ -125,7 +125,6 @@ impl AsyncEngine<SingleIn<u64>, ManyOut<TestResponse>, Error> for SilentEngine {
     }
 }
 
-/// Emits one healthy item, then stalls until released.
 struct StallAfterFirstEngine {
     release: Arc<Notify>,
 }

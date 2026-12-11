@@ -467,7 +467,7 @@ impl RoutingHost {
         request
             .context()
             .set_defer_pre_first_output_quarantine(true);
-        guard.set_prefill_handoff(prefill_worker_id, Some(handoff), self.inner.client.clone());
+        guard.set_prefill_handoff(prefill_worker_id, handoff, self.inner.client.clone());
     }
 
     pub(crate) fn kv_router_if_enabled(&self) -> Option<&Arc<KvRouter>> {

@@ -646,7 +646,7 @@ impl OutputBlockTracker {
 /// tracking, and, once the worker accepted the send, the session-affinity lease.
 pub(super) struct HandoffGuardState {
     prefill_worker_id: u64,
-    handoff: Option<PrefillHandoffContext>,
+    handoff: PrefillHandoffContext,
     decode_client: Client,
     succeeded: bool,
 }
@@ -777,10 +777,11 @@ impl RequestGuard {
         self.cleanup.retarget_worker(worker_id)
     }
 
+    /// Records prefill handoff context for a decode attempt; `handoff` must be a valid context.
     pub(super) fn set_prefill_handoff(
         &mut self,
         prefill_worker_id: u64,
-        handoff: Option<PrefillHandoffContext>,
+        handoff: PrefillHandoffContext,
         decode_client: Client,
     ) {
         self.handoff = Some(HandoffGuardState {
@@ -799,11 +800,10 @@ impl RequestGuard {
             return;
         }
         handoff_state.succeeded = true;
-        if let Some(handoff) = handoff_state.handoff.as_ref() {
-            handoff
-                .blame_tracker
-                .record_success(handoff_state.prefill_worker_id, self.cleanup.worker_id());
-        }
+        handoff_state
+            .handoff
+            .blame_tracker
+            .record_success(handoff_state.prefill_worker_id, self.cleanup.worker_id());
     }
 
     pub(super) fn record_handoff_timeout(&self, error: Option<DynamoError>) {
@@ -813,12 +813,7 @@ impl RequestGuard {
         };
         let decode_worker_id = self.cleanup.worker_id();
         let prefill_worker_id = handoff_state.prefill_worker_id;
-        let Some(handoff) = handoff_state.handoff.as_ref() else {
-            if let Some(state) = self.migration_state.as_ref() {
-                state.record_prefill_failure(prefill_worker_id, error);
-            }
-            return;
-        };
+        let handoff = &handoff_state.handoff;
 
         let outcome = handoff.blame_tracker.record_timeout(
             prefill_worker_id,
