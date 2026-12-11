@@ -257,7 +257,7 @@ impl RoutingHost {
         let migration_excluded_worker_ids = request
             .migration_state
             .as_ref()
-            .map(|state| state.excluded_worker_ids())
+            .map(|state| state.excluded_worker_ids_for_phase(phase))
             .unwrap_or_default();
         if explicit_pin.is_none() && !migration_excluded_worker_ids.is_empty() {
             let workers = self.kv_router().workers_with_configs.borrow();

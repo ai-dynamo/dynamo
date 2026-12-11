@@ -13,6 +13,7 @@ use dynamo_kv_hashing::routing::TokensWithHashes;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
+    component::Client,
     error::{DynamoError, ErrorType, match_error_chain},
     metrics::frontend_perf::{STAGE_ROUTE, StageGuard},
     pipeline::{
@@ -33,6 +34,7 @@ use crate::{
     KvRouter,
     lora_routing::{LoraHostedPolicy, check_candidate_policy},
     metrics::RouterRequestMetrics,
+    prefill_router::{PREFILL_HANDOFF_CONTEXT_KEY, PrefillHandoffContext},
     request_lease::RequestAttemptRelease,
     session_affinity::{
         AffinityCoordinator, AffinityTarget, Hold, SessionAffinityMode, affinity_id,
@@ -193,7 +195,11 @@ fn monitor_response_stream(
                         ResponseItemOutcome::Failed => {
                             // Supersedes the withheld frame: never end a request about to be retried.
                             drop(pending_terminal.take());
-                            guard.record_migration_failure(item.error.clone());
+                            if context.has_deferred_pre_first_output_timeout() {
+                                guard.record_handoff_timeout(item.error.clone());
+                            } else {
+                                guard.record_migration_failure(item.error.clone());
+                            }
                             // Release the failed attempt before Migration can observe
                             // the item and start another one. This keeps serialized
                             // retries free of stale-cleanup ABA races. A migratable
@@ -234,6 +240,7 @@ fn monitor_response_stream(
                         ResponseItemOutcome::Healthy => {
                             // More data followed, so the withheld frame was not last after all.
                             drainable_terminal = false;
+                            guard.record_handoff_success();
                             if let Some(previous) = pending_terminal.take() {
                                 yield previous;
                             }
@@ -420,6 +427,40 @@ impl RoutingHost {
     pub fn kv_router(&self) -> &Arc<KvRouter> {
         self.kv_router_if_enabled()
             .expect("routing host has no KV capability")
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.inner.client
+    }
+
+    pub(crate) fn selectable_worker_count(&self) -> usize {
+        self.inner
+            .with_selectable_worker_ids(<[u64]>::len)
+            .unwrap_or(0)
+    }
+
+    fn prepare_handoff_context(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        guard: &mut RequestGuard,
+    ) {
+        let Some(prefill_worker_id) = request
+            .content()
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.prefill_worker_id)
+        else {
+            return;
+        };
+        request
+            .context()
+            .set_defer_pre_first_output_quarantine(true);
+        let handoff = request
+            .get_optional::<PrefillHandoffContext>(PREFILL_HANDOFF_CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .map(|arc| (*arc).clone());
+        guard.set_prefill_handoff(prefill_worker_id, handoff, self.inner.client.clone());
     }
 
     pub(crate) fn kv_router_if_enabled(&self) -> Option<&Arc<KvRouter>> {

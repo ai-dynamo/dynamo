@@ -398,6 +398,8 @@ where
                 return Err(error);
             }
         };
+        let defer_pre_first_output_quarantine =
+            request.context().defer_pre_first_output_quarantine();
         let establish_timeout = self
             .establish_timeout
             .filter(|_| self.fault_detection_enabled);
@@ -416,7 +418,12 @@ where
             .generate(request)
             .instrument(route_span.clone())
             .await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        let stream = self.wrap_with_fault_detection_with_policy(
+            stream,
+            instance_id,
+            route_span,
+            defer_pre_first_output_quarantine,
+        )?;
         Ok((metadata, stream))
     }
 
@@ -472,12 +479,18 @@ where
             .with_label_values(&[STAGE_ROUTE])
             .observe(route_start.elapsed().as_secs_f64());
 
+        let defer_pre_first_output_quarantine = input.context().defer_pre_first_output_quarantine();
         let _nvtx_transport = dynamo_nvtx_request_range!(transport_kind, &request_id);
         let setup = self
             .addressed
             .generate_bidirectional(instance, address, input);
         let stream = instrument_bidirectional_setup(&route_span, setup).await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        let stream = self.wrap_with_fault_detection_with_policy(
+            stream,
+            instance_id,
+            route_span,
+            defer_pre_first_output_quarantine,
+        )?;
         Ok(match reservation {
             Some(reservation) => track_occupancy_stream(reservation, stream),
             None => stream,

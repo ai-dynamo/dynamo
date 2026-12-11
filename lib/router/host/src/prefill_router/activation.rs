@@ -16,8 +16,8 @@ use dynamo_runtime::{
 };
 
 use super::{
-    PrefillBinding, PrefillBuildContext, PrefillEndpointProvider, PrefillKvRouterArgs,
-    PrefillLifecycleState, PrefillRouter,
+    HandoffBlameTracker, PrefillBinding, PrefillBuildContext, PrefillEndpointProvider,
+    PrefillKvRouterArgs, PrefillLifecycleState, PrefillRouter,
 };
 
 use crate::{
@@ -190,6 +190,7 @@ impl PrefillRouter {
             namespace: String::new(),  // Not used for disabled router
             task_guard: None,
             lifecycle: std::sync::atomic::AtomicU8::new(PrefillLifecycleState::Pending as u8),
+            handoff_blame: Arc::new(HandoffBlameTracker::default()),
             #[cfg(test)]
             activation_task_state: Arc::new(()),
         })
@@ -250,6 +251,7 @@ impl PrefillRouter {
             namespace,
             task_guard: task_guard.clone(),
             lifecycle: std::sync::atomic::AtomicU8::new(PrefillLifecycleState::Pending as u8),
+            handoff_blame: Arc::new(HandoffBlameTracker::default()),
             #[cfg(test)]
             activation_task_state: Arc::new(()),
         });

@@ -125,6 +125,24 @@ impl AsyncEngine<SingleIn<u64>, ManyOut<TestResponse>, Error> for SilentEngine {
     }
 }
 
+/// Emits one healthy item, then stalls until released.
+struct StallAfterFirstEngine {
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<u64>, ManyOut<TestResponse>, Error> for StallAfterFirstEngine {
+    async fn generate(&self, input: SingleIn<u64>) -> Result<ManyOut<TestResponse>, Error> {
+        let (_request, context) = input.into_parts();
+        let release = self.release.clone();
+        let stream = async_stream::stream! {
+            yield TestResponse { error: None };
+            release.notified().await;
+        };
+        Ok(ResponseStream::new(Box::pin(stream), context.context()))
+    }
+}
+
 /// Answers every request with a single successful response.
 struct CountingEngine {
     requests: Arc<AtomicUsize>,
@@ -474,6 +492,134 @@ async fn assert_local_admission_wait_is_not_bounded(distributed: &DistributedRun
         .unwrap();
 }
 
+/// When `defer_pre_first_output_quarantine` is set, an inactivity timeout before
+/// any output item must mark the stream context without quarantining the worker,
+/// whereas a stall after the first output item must still quarantine the worker.
+async fn assert_deferred_quarantine_only_before_first_output(distributed: &DistributedRuntime) {
+    use dynamo_runtime::pipeline::Context;
+
+    // Case 1: silence before first output -> no worker quarantine.
+    let endpoint = test_endpoint(distributed, "deferred_pre_first_output_quarantine");
+    let release = Arc::new(Notify::new());
+    let handler: Arc<dyn PushWorkHandler> = Ingress::for_engine(Arc::new(SilentEngine {
+        release: release.clone(),
+    }))
+    .unwrap();
+    let started = endpoint
+        .clone()
+        .endpoint_builder()
+        .handler(handler)
+        .graceful_shutdown(false)
+        .start_with_registration()
+        .await
+        .unwrap();
+    let client = endpoint.client().await.unwrap();
+    let instance_id = client.wait_for_instances().await.unwrap()[0].id();
+    let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+        client.clone(),
+        RouterMode::RoundRobin,
+        selector::options(),
+    )
+    .await
+    .unwrap();
+
+    let request = Context::new(7u64);
+    request
+        .context()
+        .set_defer_pre_first_output_quarantine(true);
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), router.generate(request))
+        .await
+        .expect("dispatch did not complete after prologue")
+        .expect("dispatch failed");
+    let item = tokio::time::timeout(Duration::from_secs(15), stream.next())
+        .await
+        .expect("inactivity timeout did not fire")
+        .expect("stream ended without inactivity timeout");
+    let error = item.err().expect("expected inactivity timeout error");
+    assert!(match_error_chain(
+        &error,
+        &[ErrorType::ResponseTimeout],
+        &[]
+    ));
+    assert!(
+        stream.context().has_deferred_pre_first_output_timeout(),
+        "deferred pre-first-output timeout must be marked on stream context"
+    );
+    assert!(
+        client.instance_ids_avail().contains(&instance_id),
+        "worker must NOT be quarantined on pre-first-output timeout when deferred"
+    );
+    drop(stream);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), started.shutdown())
+        .await
+        .expect("worker endpoint did not shut down")
+        .unwrap();
+
+    // Case 2: first output arrives, then worker stalls -> MUST quarantine worker.
+    let endpoint = test_endpoint(distributed, "deferred_quarantine_after_first_output");
+    let release = Arc::new(Notify::new());
+    let handler: Arc<dyn PushWorkHandler> = Ingress::for_engine(Arc::new(StallAfterFirstEngine {
+        release: release.clone(),
+    }))
+    .unwrap();
+    let started = endpoint
+        .clone()
+        .endpoint_builder()
+        .handler(handler)
+        .graceful_shutdown(false)
+        .start_with_registration()
+        .await
+        .unwrap();
+    let client = endpoint.client().await.unwrap();
+    let instance_id = client.wait_for_instances().await.unwrap()[0].id();
+    let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+        client.clone(),
+        RouterMode::RoundRobin,
+        selector::options(),
+    )
+    .await
+    .unwrap();
+
+    let request = Context::new(8u64);
+    request
+        .context()
+        .set_defer_pre_first_output_quarantine(true);
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), router.generate(request))
+        .await
+        .expect("dispatch did not complete after prologue")
+        .expect("dispatch failed");
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("first output item did not arrive")
+        .expect("stream ended before first output");
+    assert!(first.err().is_none());
+    let second = tokio::time::timeout(Duration::from_secs(15), stream.next())
+        .await
+        .expect("mid-stream inactivity timeout did not fire")
+        .expect("stream ended without mid-stream inactivity timeout");
+    let error = second.err().expect("expected mid-stream timeout error");
+    assert!(match_error_chain(
+        &error,
+        &[ErrorType::ResponseTimeout],
+        &[]
+    ));
+    assert!(
+        !stream.context().has_deferred_pre_first_output_timeout(),
+        "mid-stream stall after first output must NOT mark deferred pre-first-output timeout"
+    );
+    assert!(
+        poll_until(|| !client.instance_ids_avail().contains(&instance_id)).await,
+        "worker stalling after first output must still be quarantined"
+    );
+    drop(stream);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), started.shutdown())
+        .await
+        .expect("worker endpoint did not shut down")
+        .unwrap();
+}
+
 // All cases share one runtime: the TCP request-plane server is process-wide
 // and does not outlive the tokio runtime that started it. One request-plane
 // connection with one admission permit lets a held ACK saturate local admission.
@@ -530,6 +676,7 @@ async fn response_stream_establish_timeout_starts_at_ack() {
             .await;
 
             assert_first_response_uses_inactivity_timeout(&distributed).await;
+            assert_deferred_quarantine_only_before_first_output(&distributed).await;
             assert_local_admission_wait_is_not_bounded(&distributed).await;
 
             runtime.shutdown();

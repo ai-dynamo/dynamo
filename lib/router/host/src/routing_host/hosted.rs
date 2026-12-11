@@ -14,19 +14,47 @@ pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRe
 use super::*;
 
 impl RoutingHost {
+    #[cfg(test)]
     pub(super) fn select_hosted_worker(
         &self,
         request: &SingleIn<PreprocessedRequest>,
         target_constraint: Option<AffinityTarget>,
         affinity_target: Option<AffinityTarget>,
     ) -> Result<HostedSelection, Error> {
+        self.select_hosted_worker_for_phase(
+            request,
+            request.content().phase(),
+            target_constraint,
+            affinity_target,
+        )
+    }
+
+    pub(super) fn select_hosted_worker_for_phase(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
+        target_constraint: Option<AffinityTarget>,
+        affinity_target: Option<AffinityTarget>,
+    ) -> Result<HostedSelection, Error> {
+        let excluded_worker_ids = if target_constraint.is_none() {
+            request
+                .content()
+                .migration_state
+                .as_ref()
+                .map(|state| state.excluded_worker_ids_for_phase(phase))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let preferred_worker = || match affinity_target {
-            Some(target) => self.inner.with_selectable_worker_ids(|ids| {
-                ids.binary_search(&target.worker_id)
-                    .is_ok()
-                    .then_some(target.worker_id)
-            }),
-            None => Ok(None),
+            Some(target) if !excluded_worker_ids.contains(&target.worker_id) => {
+                self.inner.with_selectable_worker_ids(|ids| {
+                    ids.binary_search(&target.worker_id)
+                        .is_ok()
+                        .then_some(target.worker_id)
+                })
+            }
+            _ => Ok(None),
         };
         match &self.policy {
             RoutingPolicy::Kv(_) => unreachable!("hosted selection called for KV routing"),
@@ -49,13 +77,14 @@ impl RoutingHost {
                         .hosted_occupancy
                         .as_ref()
                         .expect("ACTIVE_REQUESTS policy must have hosted occupancy state");
-                    let selection = occupancy.select_and_reserve(
+                    let selection = occupancy.select_and_reserve_excluding(
                         &self.inner,
                         picker,
                         request.content(),
                         target_constraint
                             .map(|target| target.worker_id)
                             .or(preferred_worker),
+                        &excluded_worker_ids,
                     )?;
                     Ok(HostedSelection {
                         initial_worker: selection.worker_id,
@@ -74,16 +103,36 @@ impl RoutingHost {
                             if let Some(worker_id) = preferred_worker {
                                 Ok(worker_id)
                             } else {
+                                let filtered: Vec<u64>;
+                                let selectable = if excluded_worker_ids.is_empty() {
+                                    ids
+                                } else {
+                                    filtered = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|id| !excluded_worker_ids.contains(id))
+                                        .collect();
+                                    if filtered.is_empty()
+                                        && let Some(error) = request
+                                            .content()
+                                            .migration_state
+                                            .as_ref()
+                                            .and_then(|state| state.exhausted_error())
+                                    {
+                                        return Err(anyhow::anyhow!(error));
+                                    }
+                                    &filtered
+                                };
                                 let device_type = self.inner.device_type_lookup();
                                 let devices = |worker_id| device_type(worker_id).map(worker_device);
                                 picker
                                     .select_with_devices(
-                                        ids,
+                                        selectable,
                                         None,
                                         &devices,
                                         &hosted_request(request.content()),
                                     )
-                                    .map_err(KvSchedulerError::from)
+                                    .map_err(|err| anyhow::Error::from(KvSchedulerError::from(err)))
                             }
                         })??,
                     };
@@ -124,6 +173,22 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.lora.is_some())?;
+        let excluded_for_lora = if explicit.is_none() {
+            request
+                .content()
+                .migration_state
+                .as_ref()
+                .map(|state| state.excluded_worker_ids_for_phase(phase))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let filter_excluded = |mut ids: Vec<u64>| {
+            if !excluded_for_lora.is_empty() {
+                ids.retain(|id| !excluded_for_lora.contains(id));
+            }
+            ids
+        };
         let candidate = self
             .lora
             .as_ref()
@@ -131,8 +196,8 @@ impl RoutingHost {
                 policy.select(
                     request.content(),
                     explicit.map(|pin| pin.worker_id),
-                    &|| self.inner.client.instance_ids_avail(),
-                    &|| self.inner.client.instance_ids_free(),
+                    &|| filter_excluded(self.inner.client.instance_ids_avail()),
+                    &|| filter_excluded(self.inner.client.instance_ids_free()),
                 )
             })
             .transpose()?
@@ -176,7 +241,12 @@ impl RoutingHost {
                     (None, SessionAffinityMode::Soft) => target,
                     _ => None,
                 };
-                ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
+                ready(self.select_hosted_worker_for_phase(
+                    &request,
+                    phase,
+                    pinned_target,
+                    affinity_target,
+                ))
             })
             .await?
         };
@@ -220,6 +290,7 @@ impl RoutingHost {
 
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
+        self.prepare_handoff_context(&request, &mut guard);
         guard.begin_dispatch(&phase_label, request.content());
         let dispatch_result = if is_direct && !has_affinity_session {
             let target = target_constraint.expect("Direct routing requires an explicit target");

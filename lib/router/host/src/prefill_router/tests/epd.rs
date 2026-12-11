@@ -1118,3 +1118,504 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
         fixture.runtime.shutdown();
     }
 }
+
+struct PdTimeoutHarness {
+    runtime: dynamo_runtime::Runtime,
+    prefill_client: dynamo_runtime::component::Client,
+    decode_client: dynamo_runtime::component::Client,
+    pipeline: dynamo_runtime::pipeline::ServerStreamingEngine<
+        PreprocessedRequest,
+        Annotated<LLMEngineOutput>,
+    >,
+    _store: tempfile::TempDir,
+    _drts: Vec<dynamo_runtime::DistributedRuntime>,
+}
+
+async fn build_pd_round_robin_harness(
+    ns: &str,
+    decode_dispatch: Arc<
+        dyn dynamo_runtime::pipeline::StreamingDispatch<
+                PreprocessedRequest,
+                Annotated<LLMEngineOutput>,
+            >,
+    >,
+) -> PdTimeoutHarness {
+    use crate::migration::Migration;
+    use dynamo_metrics::request::Metrics;
+    use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig};
+    use dynamo_runtime::pipeline::{
+        AsyncEngineContextProvider, ManyOut, ResponseStream, ServiceBackend, ServiceFrontend,
+        SingleIn, Source, StreamingDispatch,
+    };
+    use dynamo_runtime::storage::kv::Selector;
+    use dynamo_runtime::{DistributedRuntime, Runtime};
+
+    struct BootstrapPrefillDispatch;
+
+    #[async_trait]
+    impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
+        for BootstrapPrefillDispatch
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let (_addressed, context) = request.transfer(());
+            let output = Annotated::from_data(LLMEngineOutput {
+                disaggregated_params: Some(Box::new(serde_json::json!({
+                    "bootstrap_host": "prefill",
+                    "bootstrap_port": 4242,
+                    "bootstrap_room": 1,
+                }))),
+                ..Default::default()
+            });
+            Ok(ResponseStream::new(
+                Box::pin(stream::once(async move { output })),
+                context.context(),
+            ))
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            _instance: dynamo_runtime::component::Instance,
+            _address: String,
+            _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            unreachable!()
+        }
+    }
+
+    async fn shared_drt(runtime: Runtime, store_path: &std::path::Path) -> DistributedRuntime {
+        DistributedRuntime::new(
+            runtime,
+            DistributedConfig {
+                discovery_backend: DiscoveryBackend::KvStore(Selector::File(
+                    store_path.to_path_buf(),
+                )),
+                ..DistributedConfig::process_local()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    let runtime = Runtime::from_current().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let router_drt = shared_drt(runtime.clone(), store.path()).await;
+    let p1_drt = shared_drt(runtime.clone(), store.path()).await;
+    let p2_drt = shared_drt(runtime.clone(), store.path()).await;
+    let d1_drt = shared_drt(runtime.clone(), store.path()).await;
+    let d2_drt = shared_drt(runtime.clone(), store.path()).await;
+    let d3_drt = shared_drt(runtime.clone(), store.path()).await;
+
+    let endpoint_for = |drt: &DistributedRuntime, comp: &str| {
+        drt.namespace(ns.to_string())
+            .unwrap()
+            .component(comp.to_string())
+            .unwrap()
+            .endpoint("generate")
+    };
+
+    endpoint_for(&p1_drt, "prefill")
+        .register_endpoint_instance()
+        .await
+        .unwrap();
+    endpoint_for(&p2_drt, "prefill")
+        .register_endpoint_instance()
+        .await
+        .unwrap();
+    endpoint_for(&d1_drt, "decode")
+        .register_endpoint_instance()
+        .await
+        .unwrap();
+    endpoint_for(&d2_drt, "decode")
+        .register_endpoint_instance()
+        .await
+        .unwrap();
+    endpoint_for(&d3_drt, "decode")
+        .register_endpoint_instance()
+        .await
+        .unwrap();
+
+    let prefill_ep = endpoint_for(&router_drt, "prefill");
+    let decode_ep = endpoint_for(&router_drt, "decode");
+    let prefill_client = prefill_ep.client().await.unwrap();
+    let decode_client = decode_ep.client().await.unwrap();
+
+    for (label, client, expected) in [
+        ("prefill", &prefill_client, 2),
+        ("decode", &decode_client, 3),
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut src = client.instance_source.as_ref().clone();
+            loop {
+                if src.borrow_and_update().len() == expected {
+                    return;
+                }
+                src.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label} workers not discovered"));
+    }
+
+    let prefill_load = RoutingLoadContext::start(
+        prefill_client.clone(),
+        RouterLoadSource::Prefill,
+        LoadThresholdHandle::new(Default::default()),
+        &router_drt.child_token(),
+        None,
+    )
+    .await
+    .unwrap();
+    let prefill_host = Arc::new(
+        RoutingHost::builder(prefill_client.clone(), RouterMode::RoundRobin)
+            .load_context(prefill_load)
+            .dispatch(Arc::new(BootstrapPrefillDispatch)
+                as Arc<
+                    dyn StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+                >)
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let router = fresh_decode_router_with_mode(RouterMode::RoundRobin);
+    router.set_test_binding(Some(Arc::new(PrefillBinding {
+        target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
+        endpoint_id: prefill_ep.id(),
+        router: prefill_host,
+        prefill_router_mode: RouterMode::RoundRobin,
+        encoder_result_requires_prefill: false,
+    })));
+
+    let decode_load = RoutingLoadContext::start(
+        decode_client.clone(),
+        RouterLoadSource::Decode,
+        LoadThresholdHandle::new(Default::default()),
+        &router_drt.child_token(),
+        None,
+    )
+    .await
+    .unwrap();
+    let decode_host: dynamo_runtime::pipeline::ServerStreamingEngine<
+        PreprocessedRequest,
+        Annotated<LLMEngineOutput>,
+    > = Arc::new(
+        RoutingHost::builder(decode_client.clone(), RouterMode::RoundRobin)
+            .load_context(decode_load)
+            .dispatch(decode_dispatch)
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let migration =
+        Migration::new(5, None, "test".to_string(), Arc::new(Metrics::new())).into_operator();
+    let prefill_op = router.into_operator();
+    let backend = ServiceBackend::from_engine(decode_host);
+    let source =
+        ServiceFrontend::<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>::new(
+        );
+    let pipeline = source
+        .link(migration.forward_edge())
+        .unwrap()
+        .link(prefill_op.forward_edge())
+        .unwrap()
+        .link(backend)
+        .unwrap()
+        .link(prefill_op.backward_edge())
+        .unwrap()
+        .link(migration.backward_edge())
+        .unwrap()
+        .link(source)
+        .unwrap();
+
+    PdTimeoutHarness {
+        runtime,
+        prefill_client,
+        decode_client,
+        pipeline,
+        _store: store,
+        _drts: vec![router_drt, p1_drt, p2_drt, d1_drt, d2_drt, d3_drt],
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_load_timeout_quarantines_faulted_prefill_not_decode() {
+    use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS;
+    use dynamo_runtime::pipeline::{
+        AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, StreamingDispatch,
+    };
+
+    struct DynamicBadPrefillDecodeDispatch {
+        bad_prefill_id: Arc<std::sync::atomic::AtomicU64>,
+        attempts: Mutex<Vec<(Option<u64>, u64)>>,
+    }
+
+    #[async_trait]
+    impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
+        for DynamicBadPrefillDecodeDispatch
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let (addressed, context) = request.transfer(());
+            let (req, _, instance) = addressed.into_parts();
+            let decode_id = instance.expect("selected decode worker").id();
+            let prefill_id = req.routing.as_ref().and_then(|r| r.prefill_worker_id);
+            self.attempts.lock().push((prefill_id, decode_id));
+            let pid = prefill_id.expect("prefill_worker_id stamped on decode request");
+            let _ = self.bad_prefill_id.compare_exchange(
+                0,
+                pid,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if pid
+                == self
+                    .bad_prefill_id
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(ResponseStream::new(
+                    Box::pin(stream::pending::<Annotated<LLMEngineOutput>>()),
+                    context.context(),
+                ));
+            }
+            let output = Annotated::from_data(LLMEngineOutput {
+                token_ids: vec![42],
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            });
+            Ok(ResponseStream::new(
+                Box::pin(stream::once(async move { output })),
+                context.context(),
+            ))
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            _instance: dynamo_runtime::component::Instance,
+            _address: String,
+            _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            unreachable!()
+        }
+    }
+
+    temp_env::async_with_vars([(DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS, Some("1"))], async {
+        let bad_prefill_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let decode_dispatch = Arc::new(DynamicBadPrefillDecodeDispatch {
+            bad_prefill_id: bad_prefill_slot.clone(),
+            attempts: Mutex::new(Vec::new()),
+        });
+        let harness = build_pd_round_robin_harness(
+            "kv-load-timeout-quarantine-prefill",
+            decode_dispatch.clone(),
+        )
+        .await;
+
+        let resp1: Vec<_> = harness
+            .pipeline
+            .generate(Context::new(query_only_request()))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(resp1.len(), 1);
+        assert!(
+            resp1[0].error.is_none(),
+            "req1 failed: {:?}",
+            resp1[0].error
+        );
+        assert_eq!(resp1[0].data.as_ref().unwrap().token_ids, vec![42]);
+        let bad_prefill = bad_prefill_slot.load(std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(bad_prefill, 0);
+        assert_eq!(
+            harness.decode_client.instance_ids_avail().len(),
+            3,
+            "decode workers must NOT be quarantined after a single prefill KV-load timeout"
+        );
+
+        let resp2: Vec<_> = harness
+            .pipeline
+            .generate(Context::new(query_only_request()))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(resp2.len(), 1);
+        assert!(
+            resp2[0].error.is_none(),
+            "req2 failed: {:?}",
+            resp2[0].error
+        );
+        assert_eq!(resp2[0].data.as_ref().unwrap().token_ids, vec![42]);
+        assert_eq!(
+            harness.decode_client.instance_ids_avail().len(),
+            3,
+            "all decode workers must remain in rotation"
+        );
+        assert!(
+            !harness
+                .prefill_client
+                .instance_ids_avail()
+                .contains(&bad_prefill),
+            "bad prefill worker must be quarantined after timing out across 2 decode workers"
+        );
+        assert_eq!(
+            harness.prefill_client.instance_ids_avail().len(),
+            1,
+            "healthy prefill worker must remain in rotation"
+        );
+
+        let attempts_before_req3 = decode_dispatch.attempts.lock().len();
+        let resp3: Vec<_> = harness
+            .pipeline
+            .generate(Context::new(query_only_request()))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(resp3.len(), 1);
+        assert!(
+            resp3[0].error.is_none(),
+            "req3 failed: {:?}",
+            resp3[0].error
+        );
+        assert_eq!(
+            decode_dispatch.attempts.lock().len(),
+            attempts_before_req3 + 1,
+            "subsequent request must route around quarantined prefill without timing out"
+        );
+
+        harness.runtime.shutdown();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_load_timeout_quarantines_faulted_decode_across_two_prefill_workers() {
+    use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS;
+    use dynamo_runtime::pipeline::{
+        AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, StreamingDispatch,
+    };
+
+    struct DynamicBadDecodeDispatch {
+        bad_decode_id: Arc<std::sync::atomic::AtomicU64>,
+        attempts: Mutex<Vec<(Option<u64>, u64)>>,
+    }
+
+    #[async_trait]
+    impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
+        for DynamicBadDecodeDispatch
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let (addressed, context) = request.transfer(());
+            let (req, _, instance) = addressed.into_parts();
+            let decode_id = instance.expect("selected decode worker").id();
+            let prefill_id = req.routing.as_ref().and_then(|r| r.prefill_worker_id);
+            self.attempts.lock().push((prefill_id, decode_id));
+            let _ = self.bad_decode_id.compare_exchange(
+                0,
+                decode_id,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if decode_id == self.bad_decode_id.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(ResponseStream::new(
+                    Box::pin(stream::pending::<Annotated<LLMEngineOutput>>()),
+                    context.context(),
+                ));
+            }
+            let output = Annotated::from_data(LLMEngineOutput {
+                token_ids: vec![42],
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            });
+            Ok(ResponseStream::new(
+                Box::pin(stream::once(async move { output })),
+                context.context(),
+            ))
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            _instance: dynamo_runtime::component::Instance,
+            _address: String,
+            _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            unreachable!()
+        }
+    }
+
+    temp_env::async_with_vars([(DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS, Some("1"))], async {
+        let bad_decode_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let decode_dispatch = Arc::new(DynamicBadDecodeDispatch {
+            bad_decode_id: bad_decode_slot.clone(),
+            attempts: Mutex::new(Vec::new()),
+        });
+        let harness = build_pd_round_robin_harness(
+            "kv-load-timeout-quarantine-decode",
+            decode_dispatch.clone(),
+        )
+        .await;
+
+        let resp1: Vec<_> = harness
+            .pipeline
+            .generate(Context::new(query_only_request()))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(resp1.len(), 1);
+        assert!(resp1[0].error.is_none());
+        let bad_decode = bad_decode_slot.load(std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(bad_decode, 0);
+        assert_eq!(
+            harness.decode_client.instance_ids_avail().len(),
+            3,
+            "single pair timeout must not quarantine decode worker yet"
+        );
+        assert_eq!(harness.prefill_client.instance_ids_avail().len(), 2);
+
+        for _ in 0..2 {
+            let resp: Vec<_> = harness
+                .pipeline
+                .generate(Context::new(query_only_request()))
+                .await
+                .unwrap()
+                .collect()
+                .await;
+            assert_eq!(resp.len(), 1);
+            assert!(
+                resp[0].error.is_none(),
+                "request failed: {:?}",
+                resp[0].error
+            );
+        }
+
+        assert!(
+            !harness
+                .decode_client
+                .instance_ids_avail()
+                .contains(&bad_decode),
+            "bad decode worker must be quarantined after failing across 2 prefill workers"
+        );
+        assert_eq!(harness.decode_client.instance_ids_avail().len(), 2);
+        assert_eq!(
+            harness.prefill_client.instance_ids_avail().len(),
+            2,
+            "both healthy prefill workers must remain in rotation"
+        );
+
+        harness.runtime.shutdown();
+    })
+    .await;
+}

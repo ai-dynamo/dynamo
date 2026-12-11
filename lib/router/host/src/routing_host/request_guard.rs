@@ -9,7 +9,9 @@ use crate::{
     AdmittedBooking, KvRouter,
     lora_demand::LoraDemandLease,
     metrics::RouterRequestMetrics,
-    prefill_router::BYPASS_REMOTE_PREFILL_ANNOTATION,
+    prefill_router::{
+        BYPASS_REMOTE_PREFILL_ANNOTATION, HandoffBlameOutcome, PrefillHandoffContext,
+    },
     request_lease::{RequestAttemptLease, RequestAttemptRelease},
 };
 use dynamo_admission::host::AbortCause;
@@ -31,6 +33,7 @@ use dynamo_kv_indexer::host::{
 use dynamo_kv_router::plugins::experimental::decode_progress::DECODE_PROGRESS;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
+    component::Client,
     error::DynamoError,
     metrics::frontend_perf::{STAGE_DISPATCH, StageGuard},
     pipeline::OccupancyReservation,
@@ -641,6 +644,13 @@ impl OutputBlockTracker {
 /// One request attempt from booking to the end of its response stream: the
 /// scheduler and approximate-LRU cleanup, observability, streamed output-block
 /// tracking, and, once the worker accepted the send, the session-affinity lease.
+pub(super) struct HandoffGuardState {
+    prefill_worker_id: u64,
+    handoff: Option<PrefillHandoffContext>,
+    decode_client: Client,
+    succeeded: bool,
+}
+
 pub(super) struct RequestGuard {
     cleanup: RequestCleanup,
     observability: RequestObservability,
@@ -652,6 +662,7 @@ pub(super) struct RequestGuard {
     migration_state: Option<MigrationState>,
     kv_hit: Option<KvHitTracking>,
     affinity_lease: Option<AffinityLease>,
+    handoff: Option<HandoffGuardState>,
     _attempt_lease: Option<LoraDemandLease>,
 }
 
@@ -722,6 +733,7 @@ impl RequestGuard {
                 .filter(|_| crate::lora_routing::allows_replay(request)),
             kv_hit,
             affinity_lease: None,
+            handoff: None,
             _attempt_lease: None,
         }
     }
@@ -756,12 +768,80 @@ impl RequestGuard {
                 .filter(|_| crate::lora_routing::allows_replay(request)),
             kv_hit: None,
             affinity_lease: None,
+            handoff: None,
             _attempt_lease: attempt_lease,
         }
     }
 
     pub(super) fn retarget_worker(&mut self, worker_id: u64) -> Option<u64> {
         self.cleanup.retarget_worker(worker_id)
+    }
+
+    pub(super) fn set_prefill_handoff(
+        &mut self,
+        prefill_worker_id: u64,
+        handoff: Option<PrefillHandoffContext>,
+        decode_client: Client,
+    ) {
+        self.handoff = Some(HandoffGuardState {
+            prefill_worker_id,
+            handoff,
+            decode_client,
+            succeeded: false,
+        });
+    }
+
+    pub(super) fn record_handoff_success(&mut self) {
+        let Some(handoff_state) = self.handoff.as_mut() else {
+            return;
+        };
+        if handoff_state.succeeded {
+            return;
+        }
+        handoff_state.succeeded = true;
+        if let Some(handoff) = handoff_state.handoff.as_ref() {
+            handoff
+                .blame_tracker
+                .record_success(handoff_state.prefill_worker_id, self.cleanup.worker_id());
+        }
+    }
+
+    pub(super) fn record_handoff_timeout(&self, error: Option<DynamoError>) {
+        let Some(handoff_state) = self.handoff.as_ref() else {
+            self.record_migration_failure(error);
+            return;
+        };
+        let decode_worker_id = self.cleanup.worker_id();
+        let prefill_worker_id = handoff_state.prefill_worker_id;
+        let Some(handoff) = handoff_state.handoff.as_ref() else {
+            if let Some(state) = self.migration_state.as_ref() {
+                state.record_prefill_failure(prefill_worker_id, error);
+            }
+            return;
+        };
+
+        let outcome = handoff.blame_tracker.record_timeout(
+            prefill_worker_id,
+            decode_worker_id,
+            handoff.prefill_client.as_ref(),
+            &handoff_state.decode_client,
+        );
+        if let Some(state) = self.migration_state.as_ref() {
+            match outcome {
+                HandoffBlameOutcome::QuarantinedDecode => {
+                    state.record_failure(decode_worker_id, error);
+                }
+                HandoffBlameOutcome::SuspectPrefill {
+                    prefill_quarantined,
+                } => {
+                    if handoff.available_prefill_workers > 1 || prefill_quarantined {
+                        state.record_prefill_failure(prefill_worker_id, error);
+                    } else {
+                        state.record_failure(decode_worker_id, error);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn record_migration_failure(&self, error: Option<DynamoError>) {

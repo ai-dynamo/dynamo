@@ -559,6 +559,7 @@ impl RoutingHost {
             backend_input.routing_mut().priority = Some(priority);
         }
         let updated_request = context.map(|_| backend_input);
+        self.prepare_handoff_context(&updated_request, &mut guard);
         guard.begin_dispatch(&phase_label, updated_request.content());
 
         let dispatch = self
