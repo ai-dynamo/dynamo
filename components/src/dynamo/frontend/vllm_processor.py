@@ -1452,7 +1452,11 @@ class VllmProcessor:
                     if locally_finished and not pending_terminals:
                         break
                     # The choice ended here, but the worker's late usage still counts.
-                    if engine_report:
+                    # Routing metadata alone must not emit another step after its finish.
+                    if (
+                        "completion_usage" in engine_report
+                        or "engine_data" in engine_report
+                    ):
                         yield {
                             "_dynamo_parsed": True,
                             "index": output_idx,

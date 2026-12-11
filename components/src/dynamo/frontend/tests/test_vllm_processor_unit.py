@@ -3227,6 +3227,14 @@ class TestRoutedEnginePath:
                 id="one-stop-metadata-other-choice",
             ),
             pytest.param(("hello STOP tail",), "empty", id="tokens-after-stop-empty"),
+            *[
+                pytest.param(
+                    ("hello STOP", "world"),
+                    f"{backend_end}-routing",
+                    id=f"one-stop-{backend_end}-routing",
+                )
+                for backend_end in ("metadata", "empty", "metadata-other-choice")
+            ],
         ],
     )
     async def test_local_stop_preserves_late_backend_outcome(
@@ -3240,6 +3248,16 @@ class TestRoutedEnginePath:
             "prompt_logprobs": 0,
             "nvext": {"extra_fields": ["prompt_logprobs"]},
         }
+        with_routing = backend_end.endswith("-routing")
+        backend_end = backend_end.removesuffix("-routing")
+        if with_routing:
+            # Emit the local stop immediately while the sibling keeps generating.
+            request.pop("prompt_logprobs")
+            request["nvext"] = {"extra_fields": ["worker_id"]}
+            request["stream_options"] = {
+                "include_usage": True,
+                "continuous_usage_stats": True,
+            }
         sampling_params = SamplingParams(
             n=len(texts),
             max_tokens=16,
@@ -3321,6 +3339,9 @@ class TestRoutedEnginePath:
             frames.append(terminal)
         if len(texts) == 2 and backend_end != "metadata-other-choice":
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
+        if with_routing:
+            for frame in frames:
+                frame["routing_data"] = {"choice": {"index": frame.get("index", 0)}}
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
         # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
@@ -3337,14 +3358,20 @@ class TestRoutedEnginePath:
             "external", request, _base_preproc(), vllm_preproc, posts
         )
 
-        # The stopped choice's last step waits for the worker's prompt logprobs;
-        # its tokens are reported at once.
+        # When prompt logprobs are requested, the stopped choice's last step
+        # waits for the worker's report; its tokens are reported at once.
         first = await anext(response_stream)
-        assert first == {
-            "_dynamo_parsed": True,
-            "index": 0,
-            "token_ids": frames[0]["token_ids"],
-        }
+        if with_routing:
+            assert first["finish_reason"] == "stop"
+            assert first["index"] == 0
+            assert first["token_ids"] == frames[0]["token_ids"]
+            assert first["routing_data"] == frames[0]["routing_data"]
+        else:
+            assert first == {
+                "_dynamo_parsed": True,
+                "index": 0,
+                "token_ids": frames[0]["token_ids"],
+            }
         assert engine.yielded == 1
         assert len(processor.output_processor.request_states) == len(texts) - 1
         if backend_end == "close":
@@ -3396,6 +3423,12 @@ class TestRoutedEnginePath:
         )
         # Tokens after a local stop are not reported.
         assert _reported_tokens(steps) == output_tokens
+        if with_routing:
+            # After the local finish, only genuine backend reports may emit a step.
+            late_steps = [step for step in steps[1:] if step["index"] == 0]
+            assert len(late_steps) == (1 if backend_end == "metadata" else 0)
+            if late_steps:
+                assert late_steps[0]["routing_data"] == terminal["routing_data"]
 
     @pytest.mark.asyncio
     async def test_prompt_logprobs_survive_buffered_output(self, vllm_processor_module):
