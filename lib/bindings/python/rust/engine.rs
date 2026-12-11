@@ -23,6 +23,7 @@ pub use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use dynamo_backend_common::admission_gate::{
     AdmissionRequest, AdmissionResponse, WorkerAdmissionGate,
@@ -605,10 +606,15 @@ where
     let item = match item {
         Ok(item) => item,
         Err(error) => {
-            // Classifying the exception reads it under the GIL.
-            let error = tokio::task::spawn_blocking(move || map_python_exception(error))
-                .await
-                .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
+            // Classifying the exception reads it under the GIL. The span keeps
+            // the request fields on the error it may log.
+            let span = tracing::Span::current();
+            let error = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                map_python_exception(error)
+            })
+            .await
+            .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
             return Err(ResponseProcessingError::Dynamo(error));
         }
     };
@@ -680,11 +686,55 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
             BackendError::Unknown
         };
 
+        let message = if backend_err == BackendError::Unknown {
+            // `display` above only prints to stderr.
+            unclassified_exception_message(py, &error)
+        } else {
+            error.to_string()
+        };
         DynamoError::builder()
             .error_type(ErrorType::Backend(backend_err))
-            .message(error.to_string())
+            .message(message)
             .build()
     })
+}
+
+/// Logs an exception no mapping classified and returns the message for its
+/// `BackendError::Unknown`, so the cause reaches the structured logs and the
+/// message the frontend logs.
+pub(crate) fn unclassified_exception_message(py: Python<'_>, error: &PyErr) -> String {
+    let message = message_with_causes(py, error);
+    tracing::error!(error = %message, "Python engine raised an unclassified exception");
+    message
+}
+
+/// Most `__cause__` links [`message_with_causes`] follows; a chain can be cyclic.
+const MAX_CAUSE_DEPTH: usize = 8;
+/// Most characters kept from the innermost cause's text.
+const MAX_CAUSE_CHARS: usize = 512;
+
+/// The exception's text then its `raise ... from` chain. Intermediate causes
+/// give only their type name, since wrapper text can embed the prompt and media.
+fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.cause(py);
+    for _ in 0..MAX_CAUSE_DEPTH {
+        let Some(current) = cause else {
+            break;
+        };
+        let next = current.cause(py);
+        message.push_str("; caused by ");
+        if next.is_some() {
+            match current.get_type(py).qualname() {
+                Ok(name) => message.push_str(&name.to_string_lossy()),
+                Err(_) => message.push_str("<unknown>"),
+            }
+        } else {
+            message.extend(current.to_string().chars().take(MAX_CAUSE_CHARS));
+        }
+        cause = next;
+    }
+    message
 }
 
 /// Channel depth between the response-forwarding task and the consumer of
@@ -789,7 +839,8 @@ where
             request_id,
             "finished processing python async generator stream"
         );
-    });
+    }
+    .instrument(tracing::Span::current()));
 
     rx
 }
