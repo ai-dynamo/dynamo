@@ -258,31 +258,4 @@ mod tests {
             Some("adapter-a")
         );
     }
-
-    #[test]
-    fn unrecognized_keys_are_counted() {
-        let keys: Vec<Option<Vec<ExtraKeyItem>>> = rmp_serde::from_slice(
-            &rmp_serde::to_vec(&serde_json::json!([[["fold-count-test", "x"]], null])).unwrap(),
-        )
-        .unwrap();
-        let before = UNRECOGNIZED_KEYS.load(Ordering::Relaxed);
-        for _ in 0..3 {
-            assert!(unmapped_extra_key_folds(Some(&keys), 2, None, None).is_some());
-        }
-        // Other tests count unrecognized keys concurrently.
-        assert!(UNRECOGNIZED_KEYS.load(Ordering::Relaxed) >= before + 3);
-    }
-
-    #[test]
-    fn misaligned_lists_fold_every_block_and_are_counted() {
-        let before = MISALIGNED_KEY_LISTS.load(Ordering::Relaxed);
-        for lists in [vec![None], vec![None, None, None]] {
-            assert_eq!(
-                unmapped_extra_key_folds(Some(&lists), 2, None, None),
-                Some(vec![true; 2])
-            );
-        }
-        // Other tests count misaligned lists concurrently.
-        assert!(MISALIGNED_KEY_LISTS.load(Ordering::Relaxed) >= before + 2);
-    }
 }

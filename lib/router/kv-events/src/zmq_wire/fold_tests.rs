@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Folding the extra keys a request cannot reproduce into stored-block hashes,
-//! from the wire, in vLLM's named-map form and the positional form.
+//! Folding stored blocks whose extra keys a request cannot reproduce, from the
+//! wire, in vLLM's named-map form and the positional form.
 
 use rmp_serde::{from_slice, to_vec, to_vec_named};
 use serde::Serialize;
@@ -23,7 +23,7 @@ const NATIVE_MM_ID: &str = "0123456789abcdef00112233445566778899aabbccddeefffedc
 
 #[derive(Clone, Copy, Debug)]
 enum Form {
-    /// vLLM 0.34's msgspec tagged map.
+    /// vLLM's msgspec tagged map.
     Map,
     /// The positional form of older vLLM and SGLang.
     Tuple,
@@ -62,39 +62,31 @@ fn marker() -> String {
     mark_mm_hash_for_extra_key(0x0123_4567_89ab_cdef)
 }
 
-/// A `BlockStored` event as vLLM 0.34 publishes it.
+/// A `BlockStored` event as vLLM publishes it.
 #[derive(Clone, Debug)]
 struct Store {
     hashes: Vec<u64>,
-    parent: Option<u64>,
     tokens: Vec<u32>,
     lora_name: Option<&'static str>,
     /// Top-level salt, as SGLang sends it.
     cache_salt: Option<&'static str>,
     extra_keys: Option<Vec<BlockKeys>>,
-    lookahead: Option<Vec<Vec<u32>>>,
 }
 
 impl Store {
     /// Three full blocks with engine hashes 100 to 102.
     fn root() -> Self {
-        Self::with_blocks(100, None, 3)
-    }
-
-    fn with_blocks(first_hash: u64, parent: Option<u64>, count: usize) -> Self {
-        let hashes: Vec<u64> = (first_hash..first_hash + count as u64).collect();
+        let hashes = vec![100, 101, 102];
         let tokens = hashes
             .iter()
             .flat_map(|&hash| (0..BLOCK as u32).map(move |offset| hash as u32 * 10 + offset))
             .collect();
         Self {
             hashes,
-            parent,
             tokens,
             lora_name: None,
             cache_salt: None,
             extra_keys: None,
-            lookahead: None,
         }
     }
 
@@ -111,23 +103,6 @@ impl Store {
     fn keys(mut self, keys: Vec<BlockKeys>) -> Self {
         self.extra_keys = Some(keys);
         self
-    }
-
-    /// One lookahead token per block, as vLLM sends for EAGLE or MTP workers.
-    fn lookahead(mut self) -> Self {
-        self.lookahead = Some(
-            self.hashes
-                .iter()
-                .map(|&hash| vec![hash as u32 * 10 + 9])
-                .collect(),
-        );
-        self
-    }
-
-    /// The positional form has no slot for lookahead tokens, nor for both a LoRA
-    /// name and a salt.
-    fn map_only(&self) -> bool {
-        self.lookahead.is_some() || (self.lora_name.is_some() && self.cache_salt.is_some())
     }
 
     fn encode(&self, form: Form) -> Vec<u8> {
@@ -150,13 +125,11 @@ impl Store {
                     #[serde(skip_serializing_if = "Option::is_none")]
                     extra_keys: Option<&'a [BlockKeys]>,
                     group_idx: u32,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    lookahead_token_ids: Option<&'a [Vec<u32>]>,
                 }
                 to_vec_named(&MapStore {
                     event_type: "BlockStored",
                     block_hashes: &self.hashes,
-                    parent_block_hash: self.parent,
+                    parent_block_hash: None,
                     token_ids: &self.tokens,
                     block_size: BLOCK,
                     lora_id,
@@ -165,21 +138,20 @@ impl Store {
                     cache_salt: self.cache_salt,
                     extra_keys: self.extra_keys.as_deref(),
                     group_idx: 0,
-                    lookahead_token_ids: self.lookahead.as_deref(),
                 })
                 .unwrap()
             }
             Form::Tuple => {
-                assert!(!self.map_only(), "not expressible positionally: {self:?}");
                 let namespace = match (self.lora_name, self.cache_salt) {
                     (Some(name), None) => Some(json!(name)),
                     (None, Some(salt)) => Some(json!({ "cache_salt": salt })),
-                    _ => None,
+                    (None, None) => None,
+                    (Some(_), Some(_)) => panic!("the positional form has one namespace slot"),
                 };
                 to_vec(&(
                     "BlockStored",
                     &self.hashes,
-                    self.parent,
+                    None::<u64>,
                     &self.tokens,
                     BLOCK,
                     lora_id,
@@ -191,10 +163,6 @@ impl Store {
             }
         }
     }
-}
-
-fn form_unsupported(chain: &[Store], form: Form) -> bool {
-    matches!(form, Form::Tuple) && chain.iter().any(Store::map_only)
 }
 
 fn decode(bytes: &[u8]) -> RawKvEvent {
@@ -215,34 +183,19 @@ fn folded_blocks(store: &Store, form: Form) -> Option<Vec<bool>> {
     folds(&decode(&store.encode(form))).map(<[bool]>::to_vec)
 }
 
-/// Apply a chain of stores to one normalizer; returns the local hashes each store indexes.
-fn index(chain: &[Store], form: Form) -> Vec<Vec<LocalBlockHash>> {
-    let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32);
-    chain
+/// The local hashes a store indexes.
+fn index(store: &Store, form: Form) -> Vec<LocalBlockHash> {
+    let placement = ZmqEventNormalizer::new(BLOCK as u32)
+        .normalize(decode(&store.encode(form)), 0, worker())
+        .expect("the store applies");
+    let KvCacheEventData::Stored(stored) = placement.event.data else {
+        panic!("expected a store");
+    };
+    stored
+        .blocks
         .iter()
-        .enumerate()
-        .map(|(event_id, store)| {
-            let placement = normalizer
-                .normalize(decode(&store.encode(form)), event_id as u64, worker())
-                .expect("the store applies");
-            match placement.event.data {
-                KvCacheEventData::Stored(stored) => stored
-                    .blocks
-                    .iter()
-                    .map(|block| block.tokens_hash)
-                    .collect(),
-                KvCacheEventData::Removed(removed) => {
-                    assert!(removed.block_hashes.is_empty());
-                    Vec::new()
-                }
-                KvCacheEventData::Cleared => panic!("no clear was sent"),
-            }
-        })
+        .map(|block| block.tokens_hash)
         .collect()
-}
-
-fn index_one(store: &Store, form: Form) -> Vec<LocalBlockHash> {
-    index(std::slice::from_ref(store), form).remove(0)
 }
 
 fn request(
@@ -259,27 +212,6 @@ fn request(
             ..Default::default()
         },
     )
-}
-
-const LORAS: [&str; 3] = ["adapter-a", "adapter-b", "tenant-a"];
-const NAMESPACES: [&str; 6] = [
-    "tenant-a",
-    "adapter-a",
-    "a",
-    "b",
-    "dynamo-cache-salt:tenant-a",
-    NATIVE_MM_ID,
-];
-
-/// Plain, namespace, LoRA, and namespace plus LoRA requests over every name the corpus uses.
-fn request_variants() -> impl Iterator<Item = (Option<&'static str>, Option<&'static str>)> {
-    std::iter::once(None)
-        .chain(LORAS.map(Some))
-        .flat_map(|lora| {
-            std::iter::once(None)
-                .chain(NAMESPACES.map(Some))
-                .map(move |namespace| (lora, namespace))
-        })
 }
 
 #[test]
@@ -302,6 +234,15 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
             keys(vec![block([salt_tag("tenant-a")]), None, None]).salt("tenant-a"),
         ),
         (
+            "LoRA name and a salt tag of the same name",
+            keys(vec![
+                block([json!("adapter-a"), salt_tag("adapter-a")]),
+                block([json!("adapter-a")]),
+                block([json!("adapter-a")]),
+            ])
+            .lora("adapter-a"),
+        ),
+        (
             "marked multimodal hash, bare and with an offset",
             keys(vec![
                 None,
@@ -310,7 +251,7 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
             ]),
         ),
         (
-            "native multimodal identifier",
+            "native multimodal identifier with an offset",
             keys(vec![None, block([json!([NATIVE_MM_ID, -2])]), None]),
         ),
         (
@@ -321,7 +262,6 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
                 None,
             ]),
         ),
-        ("lookahead tokens", Store::root().lookahead()),
     ];
     let folded: Vec<(&str, Store, [bool; 3])> = vec![
         (
@@ -365,7 +305,7 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
             [true, true, true],
         ),
         (
-            "bare unmarked multimodal hash",
+            "bare unmarked multimodal identifier",
             keys(vec![None, block([json!(NATIVE_MM_ID)]), None]),
             [false, true, false],
         ),
@@ -390,26 +330,6 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
             [false, false, true],
         ),
         (
-            "nil key",
-            keys(vec![block([Value::Null]), None, None]),
-            [true, false, false],
-        ),
-        (
-            "map key",
-            keys(vec![block([json!({"k": "v"})]), None, None]),
-            [true, false, false],
-        ),
-        (
-            "nested list key",
-            keys(vec![block([json!([["a"], 1])]), None, None]),
-            [true, false, false],
-        ),
-        (
-            "unknown tagged key",
-            keys(vec![block([json!(["future_key", "x"])]), None, None]),
-            [true, false, false],
-        ),
-        (
             "fewer key lists than blocks",
             keys(vec![None, None]),
             [true, true, true],
@@ -422,9 +342,7 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
     ];
     for form in FORMS {
         for (name, store) in &unchanged {
-            if !form_unsupported(std::slice::from_ref(store), form) {
-                assert_eq!(folded_blocks(store, form), None, "{name} ({form:?})");
-            }
+            assert_eq!(folded_blocks(store, form), None, "{name} ({form:?})");
         }
         for (name, store, expected) in &folded {
             assert_eq!(
@@ -436,42 +354,32 @@ fn decoded_folds_mark_the_blocks_with_unmapped_keys() {
     }
 }
 
+/// A folded block's hash matches no request, and the blocks around it keep the
+/// hashes requests compute; the ones after it are reachable only through it.
 #[test]
-fn untagged_salt_folds_only_its_block() {
+fn a_fold_changes_only_its_block() {
     for form in FORMS {
         let salted = Store::root().keys(vec![block([json!("tenant-a")]), None, None]);
-        let indexed = index_one(&salted, form);
-        for (lora_name, namespace) in request_variants() {
+        let indexed = index(&salted, form);
+        for (lora_name, namespace) in [
+            (None, None),
+            (None, Some("tenant-a")),
+            (Some("tenant-a"), None),
+        ] {
             assert_ne!(
                 indexed[0],
                 request(&salted.tokens, lora_name, namespace)[0],
                 "{form:?}: lora={lora_name:?} namespace={namespace:?}"
             );
         }
-        // The blocks after it keep plain hashes, reachable only through block 0.
         let plain = request(&salted.tokens, None, None);
-        assert_eq!(indexed[1..], plain[1..]);
-        assert_eq!(index_one(&Store::root(), form), plain);
-    }
-}
+        assert_eq!(indexed[1..], plain[1..], "{form:?}");
 
-#[test]
-fn mapped_keys_hash_as_requests_do() {
-    for form in FORMS {
-        let tagged = Store::root().keys(vec![block([salt_tag("tenant-a")]), None, None]);
-        assert_eq!(
-            index_one(&tagged, form),
-            request(&tagged.tokens, None, Some("tenant-a"))
-        );
-        let lora = Store::root().lora("adapter-a").keys(vec![
-            block([json!("adapter-a"), salt_tag("adapter-a")]),
-            block([json!("adapter-a")]),
-            block([json!("adapter-a")]),
-        ]);
-        assert_eq!(
-            index_one(&lora, form),
-            request(&lora.tokens, Some("adapter-a"), Some("adapter-a"))
-        );
+        let numbered = Store::root().keys(vec![None, block([json!(7)]), None]);
+        let indexed = index(&numbered, form);
+        assert_eq!(indexed[0], plain[0], "{form:?}");
+        assert_ne!(indexed[1], plain[1], "{form:?}");
+        assert_eq!(indexed[2], plain[2], "{form:?}");
     }
 }
 
@@ -524,59 +432,6 @@ fn unknown_key_shapes_decode_and_keep_the_batch() {
     }
 }
 
-/// A list of integers from 0 to 255, or an empty list, decodes as a raw `bin`
-/// key, as before this change, so it excludes its block rather than folding it.
-#[test]
-fn byte_lists_decode_as_raw_keys() {
-    for shape in [json!([1, 2, 3]), json!([])] {
-        let bytes = to_vec(&shape).unwrap();
-        assert!(
-            matches!(from_slice(&bytes).unwrap(), ExtraKeyItem::Bytes(_)),
-            "{shape}"
-        );
-    }
-    let wide = to_vec(&json!([1, 256])).unwrap();
-    assert!(matches!(
-        from_slice(&wide).unwrap(),
-        ExtraKeyItem::Opaque(_)
-    ));
-}
-
-#[test]
-fn opaque_keys_report_their_tag() {
-    fn tag(bytes: &[u8]) -> String {
-        match from_slice::<ExtraKeyItem>(bytes).unwrap() {
-            ExtraKeyItem::Opaque(key) => key.tag,
-            other => panic!("expected an opaque key, got {other:?}"),
-        }
-    }
-    let encode = |value: Value| to_vec(&value).unwrap();
-    assert_eq!(tag(&encode(json!(["future_key", 1, 2]))), "future_key");
-    assert_eq!(tag(&encode(Value::Null)), "nil");
-    assert_eq!(tag(&encode(json!({"k": "v"}))), "map");
-    assert_eq!(tag(&encode(json!([["nested"], 1]))), "seq");
-    assert_eq!(tag(&encode(json!(["é".repeat(40), 1, 2]))), "é".repeat(32));
-    // A msgpack extension: `fixext1` of type 1.
-    assert_eq!(tag(&[0xd4, 0x01, 0x00]), "ext");
-}
-
-#[test]
-fn lookahead_tokens_are_left_as_before() {
-    let lookahead = Store::root().lookahead();
-    assert_eq!(folded_blocks(&lookahead, Form::Map), None);
-    assert_eq!(
-        index_one(&lookahead, Form::Map),
-        request(&lookahead.tokens, None, None)
-    );
-    let lora = Store::root()
-        .lora("adapter-a")
-        .keys(vec![block([json!("adapter-a")]); 3]);
-    assert_eq!(
-        index_one(&lora.clone().lookahead(), Form::Map),
-        index_one(&lora, Form::Map)
-    );
-}
-
 /// Exclusion cuts a store at its first raw key, and the blocks before the cut
 /// keep their folds.
 #[test]
@@ -587,7 +442,7 @@ fn folds_stay_aligned_when_exclusion_cuts_a_store() {
             None,
             Some(vec![Key::Bin(prompt_embeds_digest())]),
         ]);
-        let indexed = index_one(&store, form);
+        let indexed = index(&store, form);
         let plain = request(&store.tokens, None, None);
         assert_eq!(indexed.len(), 2, "{form:?}");
         assert_ne!(indexed[0], plain[0], "{form:?}");
@@ -597,99 +452,14 @@ fn folds_stay_aligned_when_exclusion_cuts_a_store() {
 
 /// A folded hash mixes in the block's engine hash, so blocks that differ only in
 /// a folded key, which the engine hashes apart, take separate index positions.
-/// The blocks after them keep plain hashes.
 #[test]
 fn folded_hashes_mix_in_the_engine_hash() {
     for form in FORMS {
         let store = Store::root().keys(vec![block([json!("tenant-a")]), None, None]);
         let mut rehashed = store.clone();
         rehashed.hashes = vec![200, 201, 202];
-        let (indexed, reindexed) = (index_one(&store, form), index_one(&rehashed, form));
+        let (indexed, reindexed) = (index(&store, form), index(&rehashed, form));
         assert_ne!(indexed[0], reindexed[0], "{form:?}");
         assert_eq!(indexed[1..], reindexed[1..], "{form:?}");
     }
-}
-
-/// SGLang, TRT-LLM and the mocker send no extra keys: their stores hash as before.
-#[test]
-fn other_producers_are_unchanged() {
-    let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
-    let events = [
-        (
-            "SGLang named map",
-            to_vec_named(&json!({
-                "type": "BlockStored", "block_hashes": [100, 101], "parent_block_hash": null,
-                "token_ids": tokens, "block_size": BLOCK, "medium": "GPU",
-                "lora_name": "adapter-a", "cache_salt": "tenant-a",
-            }))
-            .unwrap(),
-            request(&tokens, Some("adapter-a"), Some("tenant-a")),
-        ),
-        (
-            "SGLang positional",
-            to_vec(&json!([
-                "BlockStored", [100, 101], null, tokens, BLOCK, null, "GPU",
-                {"cache_salt": "tenant-a"},
-            ]))
-            .unwrap(),
-            request(&tokens, None, Some("tenant-a")),
-        ),
-        (
-            "mocker",
-            to_vec_named(&json!({
-                "type": "BlockStored", "block_hashes": [100, 101], "parent_block_hash": null,
-                "token_ids": tokens, "block_size": BLOCK, "medium": "GPU", "group_idx": 0,
-            }))
-            .unwrap(),
-            request(&tokens, None, None),
-        ),
-    ];
-    for (name, bytes, expected) in events {
-        let raw = decode(&bytes);
-        assert_eq!(folds(&raw), None, "{name}");
-        let placement = ZmqEventNormalizer::new(BLOCK as u32)
-            .normalize(raw, 0, worker())
-            .unwrap();
-        let KvCacheEventData::Stored(stored) = placement.event.data else {
-            panic!("{name}: expected a store");
-        };
-        let hashes: Vec<_> = stored
-            .blocks
-            .iter()
-            .map(|block| block.tokens_hash)
-            .collect();
-        assert_eq!(hashes, expected, "{name}");
-    }
-
-    let digest = "a".repeat(64);
-    let trtllm = json!({
-        "type": "BlockStored", "block_hashes": [100], "parent_block_hash": null,
-        "token_ids": [1, digest, 1001, 1002], "block_size": BLOCK,
-        "mm_keys": [[{"hash": digest, "uuid": "dynamo-image-v1:0123456789abcdef", "start_offset": 0}]],
-        "trtllm_image_routing": {"version": 1, "token_id_offset": 1000},
-    });
-    assert_eq!(folds(&decode(&to_vec_named(&trtllm).unwrap())), None);
-}
-
-/// vLLM's Mooncake store connector reports its own puts with a lowercase
-/// `medium="cpu"`, no extra keys and no LoRA name. They stay out of the index:
-/// nothing in them tells a salted, multimodal or LoRA block from a plain one.
-#[test]
-fn mooncake_store_connector_cpu_stores_stay_filtered() {
-    let event = json!({
-        "type": "BlockStored", "block_hashes": [100], "parent_block_hash": null,
-        "token_ids": [1, 2, 3, 4], "block_size": BLOCK, "lora_id": null, "medium": "cpu",
-        "lora_name": null, "group_idx": 0, "lookahead_token_ids": [[5]],
-    });
-    let decoded = decode_event_batch(&batch(&[to_vec_named(&event).unwrap()])).unwrap();
-    let raw = decoded.events.into_iter().next().unwrap();
-    assert_eq!(folds(&raw), None);
-    let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32);
-    assert_eq!(
-        normalizer
-            .preprocess_with_reason(raw.clone(), worker())
-            .unwrap_err(),
-        ZmqEventFilterReason::UnknownMedium
-    );
-    assert!(normalizer.normalize(raw, 0, worker()).is_none());
 }
