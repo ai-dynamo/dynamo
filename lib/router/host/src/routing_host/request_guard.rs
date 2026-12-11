@@ -23,7 +23,7 @@ use dynamo_frontend_protocols::{
 };
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{
-    BlockHashOptions, compute_block_hash_for_seq, compute_next_seq_hash,
+    BlockHashOptions, complete_block_count, compute_block_hash_for_seq, compute_next_seq_hash,
 };
 use dynamo_kv_indexer::host::{
     ApproximateAcquireMode, ApproximateLruBlock, ApproximateRequestLease, RoutingDecisionHashes,
@@ -156,11 +156,8 @@ impl CanonicalOutputTracker {
         cache_namespace: Option<String>,
     ) -> Self {
         let stride = block_size as usize;
-        let complete_blocks = tokens
-            .len()
-            .saturating_sub(lookahead_tokens as usize)
-            .checked_div(stride)
-            .unwrap_or(0);
+        let complete_blocks =
+            complete_block_count(tokens.len(), block_size, lookahead_tokens as usize);
         let tail_start = complete_blocks.saturating_mul(stride).min(tokens.len());
         let template = OutputHashBranch {
             tail: tokens[tail_start..].to_vec(),

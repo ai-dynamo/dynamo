@@ -523,6 +523,8 @@ impl ZmqEventNormalizer {
             }
             RawKvEvent::AllBlocksCleared { .. } => {
                 self.full_block_workers.remove(&worker);
+                // A restarted engine warns again if its lookahead still differs.
+                self.lookahead_mismatch_workers.remove(&worker);
                 // The clear is published untagged and drops the worker's
                 // checkpoints downstream too; the groups start over here.
                 self.recurrent_presence
