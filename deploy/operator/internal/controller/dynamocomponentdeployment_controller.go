@@ -479,8 +479,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 			return ComponentReconcileResult{}, fmt.Errorf("failed to sync the LeaderWorkerSet: %w", err)
 		}
 
-		return r.reconcileUnrenderableLeaderWorkerSets(ctx, dynamoComponentDeployment, selectedName,
-			selectedName == legacy.Name && legacy.Status.ReadyReplicas > 0, err)
+		return r.reconcileUnrenderableLeaderWorkerSets(ctx, dynamoComponentDeployment, selectedName, err)
 	}
 
 	// Clean up the unused name after sync so later readiness changes still converge.
@@ -532,7 +531,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 
 // reconcileUnrenderableLeaderWorkerSets shares the replica target between owned sets
 // while preserving serving legacy groups and retrying the render failure.
-func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerSets(ctx context.Context, dynamoComponentDeployment *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string, preserveSelected bool, renderErr error) (ComponentReconcileResult, error) {
+func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerSets(ctx context.Context, dynamoComponentDeployment *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string, renderErr error) (ComponentReconcileResult, error) {
 	target := *dynamoComponentDeployment.Spec.Replicas
 	// Stale child counts can permit recovery above the shared target without a conflict.
 	// Read both uncached for positive targets; watches cannot fence the other child's write.
@@ -540,12 +539,42 @@ func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerS
 	if target > 0 && r.APIReader != nil {
 		reader = r.APIReader
 	}
+
+	// Observe the selected set before choosing which workload to preserve.
+	lwsObj := &leaderworkersetv1.LeaderWorkerSet{Name: selectedName, Namespace: dynamoComponentDeployment.Namespace}
+	found := false
+	if target > 0 {
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(lwsObj), lwsObj); err != nil {
+			if !k8serrors.IsNotFound(err) {
+				return ComponentReconcileResult{}, stderrors.Join(renderErr, err)
+			}
+		} else if err := commonController.CheckControllerOwnership(lwsObj, dynamoComponentDeployment, r.Scheme()); err != nil {
+			return ComponentReconcileResult{}, stderrors.Join(renderErr, err)
+		} else {
+			found = true
+		}
+	}
+
 	unused, unusedFound, readErr := r.getUnselectedLeaderWorkerSet(ctx, reader, dynamoComponentDeployment, selectedName)
 	if readErr != nil && target > 0 {
 		return ComponentReconcileResult{}, stderrors.Join(renderErr, readErr)
 	}
 
-	// Preserve the serving legacy set by draining its abandoned replacement first.
+	// Choose the serving set from the same observations that reserve its replica budget.
+	preserveSelected := false
+	if target > 0 {
+		legacyName := legacyLeaderWorkerSetName(dynamoComponentDeployment.Name)
+		preserveSelected = found && lwsObj.Name == legacyName && preserveLegacyLeaderWorkerSet(lwsObj)
+		preserveUnused := unusedFound && unused.Name == legacyName && preserveLegacyLeaderWorkerSet(unused)
+		if preserveUnused || (lwsObj.Name == legacyName && !preserveSelected && unusedFound) {
+			lwsObj, unused = unused, lwsObj
+			found, unusedFound = unusedFound, found
+			preserveSelected = preserveUnused
+		}
+		preserveSelected = preserveSelected || (found && lwsObj.Status.ReadyReplicas > 0)
+	}
+
+	// Preserve the serving set by draining the unused set first.
 	unusedScaled := false
 	if unusedFound && preserveSelected {
 		unusedScaled, readErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, unused, 0)
@@ -559,8 +588,13 @@ func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerS
 	if unusedFound {
 		selectedTarget = max(0, target-ptr.Deref(unused.Spec.Replicas, 1))
 	}
-	lwsObj := &leaderworkersetv1.LeaderWorkerSet{Name: selectedName, Namespace: dynamoComponentDeployment.Namespace}
-	scaled, found, scaleErr := r.scaleDownWithoutRender(ctx, reader, dynamoComponentDeployment, lwsObj, selectedTarget)
+	var scaled bool
+	var scaleErr error
+	if target == 0 {
+		scaled, found, scaleErr = r.scaleDownWithoutRender(ctx, reader, dynamoComponentDeployment, lwsObj, selectedTarget)
+	} else if found {
+		scaled, scaleErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, lwsObj, selectedTarget)
+	}
 	scaled = scaled || unusedScaled
 	lwsReplicaStatus := nvidiacomv1beta1.ComponentReplicaStatus{
 		ComponentKind:    nvidiacomv1beta1.ComponentKindLeaderWorkerSet,
@@ -765,7 +799,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileWorkloadReplicasWithoutRe
 	} else if live == target {
 		return false, nil
 	} else if dcd.Generation > recovery.Generation {
-		recovery = workloadScaleDownRecovery{Generation: dcd.Generation, Replicas: live}
+		recovery = workloadScaleDownRecovery{Generation: dcd.Generation, Replicas: max(recovery.Replicas, live)}
 	}
 
 	// Fence the replica count and recovery marker with the same child observation.

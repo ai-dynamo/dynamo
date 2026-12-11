@@ -4164,18 +4164,113 @@ func TestDCDWorkloadRenderer_FrontendStartupProbeOrigin(t *testing.T) {
 	}
 }
 
+func TestDCDZeroTargetDrainsBothLWSSetsDespitePatchConflict(t *testing.T) {
+	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
+	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
+	for _, conflictOnLegacy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "bounded conflict", true: "legacy conflict"}[conflictOnLegacy], func(t *testing.T) {
+			t.Log("Create a zero-target DCD with two owned sets and a serving legacy set")
+			ctx := context.Background()
+			dcd := multinodeLWSTestDCD(t, strings.Repeat("a", 49))
+			dcd.Spec.Replicas = new(int32(0))
+			dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
+			legacy := &leaderworkersetv1.LeaderWorkerSet{
+				Name: legacyLeaderWorkerSetName(dcd.Name), Namespace: dcd.Namespace,
+				Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+				Status: leaderworkersetv1.LeaderWorkerSetStatus{ReadyReplicas: 1},
+			}
+			bounded := &leaderworkersetv1.LeaderWorkerSet{
+				Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace,
+				Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+			}
+			for _, set := range []*leaderworkersetv1.LeaderWorkerSet{legacy, bounded} {
+				set.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))}
+			}
+			failing, independent := bounded, legacy
+			if conflictOnLegacy {
+				failing, independent = legacy, bounded
+			}
+			apiClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(dcd, legacy, bounded).Build()
+			reconciler := multinodeLWSTestReconciler()
+			reconciler.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if obj.GetName() == failing.Name {
+						return k8serrors.NewConflict(schema.GroupResource{Resource: "leaderworkersets"}, obj.GetName(), errors.New("injected patch conflict"))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			reconciler.RuntimeConfig.Gate = features.Gates{Checkpoint: true, LWS: true}
+
+			t.Log("Keep the conflict retryable and drain the independent set in the same pass")
+			_, err := reconciler.reconcileLeaderWorkerSetResources(ctx, dcd)
+			require.True(t, k8serrors.IsConflict(err))
+			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(independent), independent))
+			require.Equal(t, int32(0), *independent.Spec.Replicas)
+			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(failing), failing))
+			require.Equal(t, int32(1), *failing.Spec.Replicas)
+
+			t.Log("Retry without the conflict and drain the remaining set")
+			reconciler.Client = apiClient
+			_, err = reconciler.reconcileLeaderWorkerSetResources(ctx, dcd)
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(failing), failing))
+			require.Equal(t, int32(0), *failing.Spec.Replicas)
+		})
+	}
+}
+
+func TestDCDSuccessiveDrainsPreserveRecoveryCeiling(t *testing.T) {
+	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
+	for _, multinode := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Deployment", true: "LeaderWorkerSet"}[multinode], func(t *testing.T) {
+			t.Log("Create a workload with two replicas before the first drain")
+			ctx := context.Background()
+			dcd := multinodeLWSTestDCD(t, "worker")
+			var workload client.Object = &appsv1.Deployment{
+				Name: dcd.Name, Namespace: dcd.Namespace,
+				Spec: appsv1.DeploymentSpec{Replicas: new(int32(2))},
+			}
+			if multinode {
+				workload = &leaderworkersetv1.LeaderWorkerSet{
+					Name: dcd.Name, Namespace: dcd.Namespace,
+					Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(2))},
+				}
+			}
+			reconciler := multinodeLWSTestReconciler(workload)
+
+			t.Log("Drain in two generations, then cancel the drain in a third generation")
+			for i, target := range []int32{1, 0, 2} {
+				dcd.Generation = int64(i + 1)
+				modified, err := reconciler.reconcileWorkloadReplicasWithoutRender(ctx, dcd, workload, target)
+				require.NoError(t, err)
+				require.True(t, modified)
+				require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(workload), workload))
+				switch live := workload.(type) {
+				case *appsv1.Deployment:
+					require.Equal(t, target, *live.Spec.Replicas)
+				case *leaderworkersetv1.LeaderWorkerSet:
+					require.Equal(t, target, *live.Spec.Replicas)
+				}
+			}
+		})
+	}
+}
+
 func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
 	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
 	for _, tt := range []struct {
-		name             string
-		selected, unused int32
-		staleSelected    bool
-		staleUnused      bool
-		authoritative    bool
-		unmarkedSelected bool
-		servingLegacy    bool
+		name                 string
+		selected, unused     int32
+		staleSelected        bool
+		staleUnused          bool
+		authoritative        bool
+		unmarkedSelected     bool
+		servingLegacy        bool
+		staleLegacyReadiness bool
 	}{
+		{name: "stale legacy readiness preserves the live serving replacement", selected: 1, unused: 1, authoritative: true, staleLegacyReadiness: true},
 		{name: "both drained"},
 		{name: "unused still running", unused: 1},
 		{name: "selected still running", selected: 1},
@@ -4193,6 +4288,9 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 			sets := []*leaderworkersetv1.LeaderWorkerSet{
 				{Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace, Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(tt.selected)}},
 				{Name: legacyLeaderWorkerSetName(dcd.Name), Namespace: dcd.Namespace, Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(tt.unused)}},
+			}
+			if tt.staleLegacyReadiness {
+				sets[0].Status.ReadyReplicas = 1
 			}
 			if tt.servingLegacy {
 				sets[0].Name, sets[1].Name = sets[1].Name, sets[0].Name
@@ -4218,6 +4316,9 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if err := c.Get(ctx, key, obj, opts...); err != nil {
 						return err
+					}
+					if set, ok := obj.(*leaderworkersetv1.LeaderWorkerSet); ok && tt.staleLegacyReadiness && key.Name == sets[1].Name {
+						set.Status.ReadyReplicas = 1
 					}
 					if set, ok := obj.(*leaderworkersetv1.LeaderWorkerSet); ok && staleSelected && key.Name == sets[0].Name {
 						set.Spec.Replicas = new(int32(0))
@@ -4261,7 +4362,7 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 				require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKeyFromObject(set), set))
 			}
 			require.Equal(t, int32(1), *sets[0].Spec.Replicas+*sets[1].Spec.Replicas)
-			if tt.servingLegacy || tt.unmarkedSelected {
+			if tt.servingLegacy || tt.unmarkedSelected || tt.staleLegacyReadiness {
 				require.Equal(t, int32(1), *sets[0].Spec.Replicas)
 				require.Equal(t, int32(0), *sets[1].Spec.Replicas)
 			}
