@@ -21,7 +21,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
@@ -304,6 +303,7 @@ func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 ) {
 	logs := log.FromContext(ctx)
 	logs.Error(reconcileErr, "Failed to reconcile DynamoComponentDeployment.")
+
 	// Preserve the current status and include every observed owned workload on failure.
 	if dcd.Status.Component != nil {
 		dcd.Status.Component.GPUsPerEngine = nil
@@ -311,9 +311,6 @@ func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 		dcd.Status.Component.ServedModelName = ""
 		dcd.Status.Component.RuntimeComponentName = ""
 		dcd.Status.Component.GPUPowerLimitWatts = nil
-	}
-	if componentResult.serviceReplicaStatus == nil {
-		componentResult.serviceReplicaStatus = dcd.Status.Component
 	}
 	componentResult.status = metav1.ConditionFalse
 	componentResult.reason = dcdReasonReconciling
@@ -352,30 +349,42 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 			return ComponentReconcileResult{}, fmt.Errorf("failed to create or update the deployment: %w", err)
 		}
 
+		// Observe the owned Deployment before checking that the drain target is still current.
 		deployment = &appsv1.Deployment{Name: dynamoComponentDeployment.Name, Namespace: dynamoComponentDeployment.Namespace}
-		scaled, _, scaleErr := r.scaleDownWithoutRender(ctx, r.Client, dynamoComponentDeployment, deployment, *dynamoComponentDeployment.Spec.Replicas)
-		if scaleErr != nil {
-			return ComponentReconcileResult{}, fmt.Errorf("failed to create or update the deployment: %w", stderrors.Join(err, scaleErr))
-		}
+		found, readErr := r.readOwnedWorkload(ctx, dynamoComponentDeployment, deployment)
 		result := ComponentReconcileResult{
-			modified: scaled,
-			status:   metav1.ConditionFalse,
-			reason:   dcdReasonScaledDownWithoutRender,
-			message:  fmt.Sprintf("Deployment scaled to 0 replicas without rendering its spec: %v", err),
-			serviceReplicaStatus: &nvidiacomv1beta1.ComponentReplicaStatus{
-				ComponentKind:     nvidiacomv1beta1.ComponentKindDeployment,
-				ComponentNames:    []string{deployment.Name},
-				RuntimeNamespace:  dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment),
-				Replicas:          deployment.Status.Replicas,
-				UpdatedReplicas:   deployment.Status.UpdatedReplicas,
-				ReadyReplicas:     &deployment.Status.ReadyReplicas,
-				AvailableReplicas: &deployment.Status.AvailableReplicas,
-			},
+			status: metav1.ConditionFalse, reason: dcdReasonScaledDownWithoutRender,
+			message: fmt.Sprintf("Deployment scaled to 0 replicas without rendering its spec: %v", err),
 		}
-		if *dynamoComponentDeployment.Spec.Replicas > 0 {
-			result.reason = dcdReasonReconciling
-			result.message = fmt.Sprintf("Failed to render Deployment: %v", err)
-			return result, err
+		if found {
+			result.serviceReplicaStatus = &nvidiacomv1beta1.ComponentReplicaStatus{
+				ComponentKind:    nvidiacomv1beta1.ComponentKindDeployment,
+				ComponentNames:   []string{deployment.Name},
+				RuntimeNamespace: dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment),
+				Replicas:         deployment.Status.Replicas, UpdatedReplicas: deployment.Status.UpdatedReplicas,
+				ReadyReplicas: &deployment.Status.ReadyReplicas, AvailableReplicas: &deployment.Status.AvailableReplicas,
+			}
+		}
+		if readErr != nil {
+			return result, stderrors.Join(err, readErr)
+		}
+		if !found {
+			result.serviceReplicaStatus = &nvidiacomv1beta1.ComponentReplicaStatus{
+				ComponentKind:    nvidiacomv1beta1.ComponentKindDeployment,
+				RuntimeNamespace: dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment),
+			}
+		}
+
+		// Reject stale DCD intent before the replica write, including a canceled drain.
+		current, checkErr := r.scaleDownTargetIsCurrent(ctx, dynamoComponentDeployment)
+		if checkErr != nil || !current {
+			return result, stderrors.Join(err, checkErr)
+		}
+		if found {
+			result.modified, checkErr = r.reconcileWorkloadReplicasWithoutRender(ctx, deployment, *dynamoComponentDeployment.Spec.Replicas)
+		}
+		if checkErr != nil || *dynamoComponentDeployment.Spec.Replicas > 0 {
+			return result, stderrors.Join(err, checkErr)
 		}
 		return result, nil
 	}
@@ -472,8 +481,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		return r.generateLeaderWorkerSet(ctx, generateResourceOption{
 			dynamoComponentDeployment: dynamoComponentDeployment,
 		}, selectedName)
-	}), commonController.WithPreservedListOrder(dynamo.DCDUsesOrderedEnvironment(dynamoComponentDeployment)),
-		commonController.WithRemovedAnnotations(dcdScaleDownRecoveryAnnotation))
+	}), commonController.WithPreservedListOrder(dynamo.DCDUsesOrderedEnvironment(dynamoComponentDeployment)))
 	if err != nil {
 		if !scaleDownWithoutRenderApplies(dynamoComponentDeployment, err) {
 			return ComponentReconcileResult{}, fmt.Errorf("failed to sync the LeaderWorkerSet: %w", err)
@@ -529,112 +537,58 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 	}, nil
 }
 
-// reconcileUnrenderableLeaderWorkerSets shares the replica target between owned sets
-// while preserving serving legacy groups and retrying the render failure.
-func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerSets(ctx context.Context, dynamoComponentDeployment *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string, renderErr error) (ComponentReconcileResult, error) {
-	target := *dynamoComponentDeployment.Spec.Replicas
-	// Stale child counts can permit recovery above the shared target without a conflict.
-	// Read both uncached for positive targets; watches cannot fence the other child's write.
-	reader := client.Reader(r.Client)
-	if target > 0 && r.APIReader != nil {
-		reader = r.APIReader
+// reconcileUnrenderableLeaderWorkerSets drains both owned names at zero. A positive
+// target with two owned sets is ambiguous, so only normal rendering can change it.
+func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerSets(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, selectedName string, renderErr error) (ComponentReconcileResult, error) {
+	// Observe each name independently so a failed read does not hide its sibling.
+	names := []string{selectedName}
+	otherName := legacyLeaderWorkerSetName(dcd.Name)
+	if selectedName == otherName {
+		otherName = leaderworkerset.Name(dcd.Name)
 	}
-
-	// Observe the selected set before choosing which workload to preserve.
-	lwsObj := &leaderworkersetv1.LeaderWorkerSet{Name: selectedName, Namespace: dynamoComponentDeployment.Namespace}
-	found := false
-	if target > 0 {
-		if err := reader.Get(ctx, client.ObjectKeyFromObject(lwsObj), lwsObj); err != nil {
-			if !k8serrors.IsNotFound(err) {
-				return ComponentReconcileResult{}, stderrors.Join(renderErr, err)
-			}
-		} else if err := commonController.CheckControllerOwnership(lwsObj, dynamoComponentDeployment, r.Scheme()); err != nil {
-			return ComponentReconcileResult{}, stderrors.Join(renderErr, err)
-		} else {
-			found = true
-		}
+	if otherName != selectedName {
+		names = append(names, otherName)
 	}
-
-	unused, unusedFound, readErr := r.getUnselectedLeaderWorkerSet(ctx, reader, dynamoComponentDeployment, selectedName)
-	if readErr != nil && target > 0 {
-		return ComponentReconcileResult{}, stderrors.Join(renderErr, readErr)
-	}
-
-	// Choose the serving set from the same observations that reserve its replica budget.
-	preserveSelected := false
-	if target > 0 {
-		legacyName := legacyLeaderWorkerSetName(dynamoComponentDeployment.Name)
-		preserveSelected = found && lwsObj.Name == legacyName && lwsObj.Status.ReadyReplicas > 0
-		preserveUnused := unusedFound && unused.Name == legacyName && unused.Status.ReadyReplicas > 0
-		if preserveUnused || (lwsObj.Name == legacyName && !preserveSelected && unusedFound) {
-			lwsObj, unused = unused, lwsObj
-			found, unusedFound = unusedFound, found
-			preserveSelected = preserveUnused
-		}
-		preserveSelected = preserveSelected || (found && lwsObj.Status.ReadyReplicas > 0)
-	}
-
-	// Preserve the serving set by draining the unused set first.
-	unusedScaled := false
-	if unusedFound && preserveSelected {
-		unusedScaled, readErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, unused, 0)
-		if readErr != nil {
-			return ComponentReconcileResult{}, stderrors.Join(renderErr, readErr)
-		}
-	}
-
-	// Reserve the other owned set's remaining groups before recovering the selected set.
-	selectedTarget := target
-	if unusedFound {
-		selectedTarget = max(0, target-ptr.Deref(unused.Spec.Replicas, 1))
-	}
-	var scaled bool
+	sets := make([]*leaderworkersetv1.LeaderWorkerSet, 0, len(names))
 	var scaleErr error
-	if target == 0 {
-		scaled, found, scaleErr = r.scaleDownWithoutRender(ctx, reader, dynamoComponentDeployment, lwsObj, selectedTarget)
-	} else if found {
-		scaled, scaleErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, lwsObj, selectedTarget)
-	}
-	scaled = scaled || unusedScaled
-	lwsReplicaStatus := nvidiacomv1beta1.ComponentReplicaStatus{
+	status := &nvidiacomv1beta1.ComponentReplicaStatus{
 		ComponentKind:    nvidiacomv1beta1.ComponentKindLeaderWorkerSet,
-		RuntimeNamespace: dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment),
+		RuntimeNamespace: dynamo.GetDCDRuntimeNamespace(dcd),
 	}
-	if found {
-		lwsReplicaStatus = getLeaderWorkerSetReplicasStatus(lwsObj)
-		lwsReplicaStatus.RuntimeNamespace = dynamo.GetDCDRuntimeNamespace(dynamoComponentDeployment)
-	}
-
-	// Include the other owned name until its observed replicas have drained.
-	scaleErr = stderrors.Join(scaleErr, readErr)
-	if unusedFound {
-		// A failed selected write leaves its replica budget uncertain until the cache catches up.
-		if !preserveSelected && (target == 0 || (scaleErr == nil && unused.Annotations[dcdScaleDownRecoveryAnnotation] != "")) {
-			var unusedScaled bool
-			unusedTarget := target
-			if found {
-				unusedTarget = max(0, target-ptr.Deref(lwsObj.Spec.Replicas, 1))
-			}
-			unusedScaled, readErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, unused, unusedTarget)
-			scaleErr = stderrors.Join(scaleErr, readErr)
-			scaled = scaled || unusedScaled
+	for _, name := range names {
+		set := &leaderworkersetv1.LeaderWorkerSet{Name: name, Namespace: dcd.Namespace}
+		found, readErr := r.readOwnedWorkload(ctx, dcd, set)
+		scaleErr = stderrors.Join(scaleErr, readErr)
+		if !found {
+			continue
 		}
-		lwsReplicaStatus.ComponentNames = append(lwsReplicaStatus.ComponentNames, unused.Name)
-		lwsReplicaStatus.Replicas += unused.Status.Replicas
-		lwsReplicaStatus.UpdatedReplicas += unused.Status.UpdatedReplicas
-		lwsReplicaStatus.ReadyReplicas = new(ptr.Deref(lwsReplicaStatus.ReadyReplicas, 0) + unused.Status.ReadyReplicas)
+		sets = append(sets, set)
+		status.ComponentNames = append(status.ComponentNames, set.Name)
+		status.Replicas += set.Status.Replicas
+		status.UpdatedReplicas += set.Status.UpdatedReplicas
+		status.ReadyReplicas = new(ptr.Deref(status.ReadyReplicas, 0) + set.Status.ReadyReplicas)
+	}
+	result := ComponentReconcileResult{
+		status: metav1.ConditionFalse, reason: dcdReasonScaledDownWithoutRender,
+		message:              fmt.Sprintf("LeaderWorkerSet scaled to 0 replicas without rendering its spec: %v", renderErr),
+		serviceReplicaStatus: status,
+	}
+	target := *dcd.Spec.Replicas
+	if target > 0 && (len(sets) > 1 || scaleErr != nil) {
+		return result, stderrors.Join(renderErr, scaleErr)
 	}
 
-	result := ComponentReconcileResult{
-		modified:             scaled,
-		status:               metav1.ConditionFalse,
-		reason:               dcdReasonScaledDownWithoutRender,
-		message:              fmt.Sprintf("LeaderWorkerSet scaled to 0 replicas without rendering its spec: %v", renderErr),
-		serviceReplicaStatus: &lwsReplicaStatus,
+	// Check the live DCD once immediately before attempting the independent drains.
+	current, checkErr := r.scaleDownTargetIsCurrent(ctx, dcd)
+	if checkErr != nil || !current {
+		return result, stderrors.Join(renderErr, scaleErr, checkErr)
 	}
-	if scaleErr != nil || *dynamoComponentDeployment.Spec.Replicas > 0 {
-		result.reason = dcdReasonReconciling
-		result.message = fmt.Sprintf("Failed to render LeaderWorkerSet: %v", renderErr)
+	for _, set := range sets {
+		modified, patchErr := r.reconcileWorkloadReplicasWithoutRender(ctx, set, target)
+		result.modified = result.modified || modified
+		scaleErr = stderrors.Join(scaleErr, patchErr)
+	}
+	if scaleErr != nil || target > 0 {
 		return result, stderrors.Join(renderErr, scaleErr)
 	}
 	return result, nil
@@ -651,11 +605,15 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditionAndServiceReplic
 	}
 
 	availableCondition := metav1.Condition{
-		Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
-		ObservedGeneration: dynamoComponentDeployment.Generation,
-		Status:             componentReconcileResult.status,
-		Reason:             componentReconcileResult.reason,
-		Message:            componentReconcileResult.message,
+		Type:    nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+		Status:  componentReconcileResult.status,
+		Reason:  componentReconcileResult.reason,
+		Message: componentReconcileResult.message,
+	}
+
+	// Preserve the ownership-conflict condition behavior that predates the fallback.
+	if componentReconcileResult.reason == commonController.EventReasonOwnershipConflict {
+		availableCondition.ObservedGeneration = dynamoComponentDeployment.Generation
 	}
 
 	var componentReadyReason, componentReadyMessage string
@@ -668,16 +626,19 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditionAndServiceReplic
 	}
 
 	componentReadyCondition := metav1.Condition{
-		Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
-		ObservedGeneration: dynamoComponentDeployment.Generation,
-		Status:             componentReconcileResult.status,
-		Reason:             componentReadyReason,
-		Message:            componentReadyMessage,
+		Type:    nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+		Status:  componentReconcileResult.status,
+		Reason:  componentReadyReason,
+		Message: componentReadyMessage,
 	}
 
 	meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, availableCondition)
-	meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, componentReadyCondition)
-	dynamoComponentDeployment.Status.Component = componentReconcileResult.serviceReplicaStatus
+
+	// A failed dependency read supplies no new workload readiness observation.
+	if reconciled || componentReconcileResult.serviceReplicaStatus != nil {
+		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, componentReadyCondition)
+		dynamoComponentDeployment.Status.Component = componentReconcileResult.serviceReplicaStatus
+	}
 	if reconciled {
 		dynamoComponentDeployment.Status.ObservedGeneration = dynamoComponentDeployment.Generation
 	}
@@ -741,73 +702,53 @@ func scaleDownWithoutRenderApplies(dcd *nvidiacomv1beta1.DynamoComponentDeployme
 	return dcd.Spec.Replicas != nil && stderrors.As(syncErr, &renderErr)
 }
 
-// scaleDownWithoutRender lowers an owned workload or recovers a canceled drain
-// without rendering; workload names the object and receives its live state.
-// It reports whether it patched the workload and whether it found an owned workload.
-func (r *DynamoComponentDeploymentReconciler) scaleDownWithoutRender(ctx context.Context, reader client.Reader, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object, target int32) (bool, bool, error) {
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
-		return false, false, client.IgnoreNotFound(err)
+// readOwnedWorkload reports only workloads this DCD controls. Missing workloads need no drain.
+func (r *DynamoComponentDeploymentReconciler) readOwnedWorkload(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object) (bool, error) {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
+		return false, client.IgnoreNotFound(err)
 	}
 	if err := commonController.CheckControllerOwnership(workload, dcd, r.Scheme()); err != nil {
-		return false, false, err
+		return false, err
 	}
-	modified, err := r.reconcileWorkloadReplicasWithoutRender(ctx, dcd, workload, target)
-	return modified, true, err
+	return true, nil
 }
 
-const dcdScaleDownRecoveryAnnotation = "nvidia.com/render-failure-scale-down"
-
-type workloadScaleDownRecovery struct {
-	Generation int64 `json:"generation"`
-	Replicas   int32 `json:"replicas"`
+// scaleDownTargetIsCurrent fences stale cached intent before changing a child. This
+// uncached read is needed because a deleted snapshot cannot render a canceled drain.
+// The DCD can still change between this GET and a child patch; the child's resourceVersion
+// fences changes to that child only. Normal rendering handles subsequent scale-up.
+func (r *DynamoComponentDeploymentReconciler) scaleDownTargetIsCurrent(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment) (bool, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	live := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(dcd), live); err != nil {
+		return false, err
+	}
+	return live.UID == dcd.UID && live.Generation == dcd.Generation &&
+		live.DeletionTimestamp.IsZero() && live.Spec.Replicas != nil &&
+		*live.Spec.Replicas == *dcd.Spec.Replicas, nil
 }
 
-// reconcileWorkloadReplicasWithoutRender lowers a live workload, or restores replicas removed by an
-// earlier generation's canceled drain. Both changes use the observed resourceVersion.
-func (r *DynamoComponentDeploymentReconciler) reconcileWorkloadReplicasWithoutRender(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object, target int32) (bool, error) {
-	var liveReplicas *int32
+// reconcileWorkloadReplicasWithoutRender only lowers replicas, with the child's
+// observed resourceVersion preventing stale writes. workload must be an owned live object.
+func (r *DynamoComponentDeploymentReconciler) reconcileWorkloadReplicasWithoutRender(ctx context.Context, workload client.Object, target int32) (bool, error) {
+	var replicas *int32
 	switch w := workload.(type) {
 	case *appsv1.Deployment:
-		liveReplicas = w.Spec.Replicas
+		replicas = w.Spec.Replicas
 	case *leaderworkersetv1.LeaderWorkerSet:
-		liveReplicas = w.Spec.Replicas
+		replicas = w.Spec.Replicas
 	default:
 		return false, fmt.Errorf("cannot scale %T without rendering", workload)
 	}
-	// Remember the first replica count in this drain so a later generation can cancel it.
-	live := ptr.Deref(liveReplicas, 1)
-	recovery := workloadScaleDownRecovery{Generation: dcd.Generation, Replicas: live}
-	marker := workload.GetAnnotations()[dcdScaleDownRecoveryAnnotation]
-	if marker != "" {
-		if err := json.Unmarshal([]byte(marker), &recovery); err != nil {
-			return false, fmt.Errorf("read workload scale-down recovery: %w", err)
-		}
-		if dcd.Generation < recovery.Generation {
-			return false, nil
-		}
-	}
-
-	// Restore only replicas that this fallback removed, after the desired generation changed.
-	if live < target {
-		if marker == "" || dcd.Generation <= recovery.Generation {
-			return false, nil
-		}
-		target = min(target, recovery.Replicas)
-		if live >= target {
-			return false, nil
-		}
-	} else if live == target {
+	if ptr.Deref(replicas, 1) <= target {
 		return false, nil
-	} else if dcd.Generation > recovery.Generation {
-		recovery = workloadScaleDownRecovery{Generation: dcd.Generation, Replicas: max(recovery.Replicas, live)}
 	}
 
-	// Fence the replica count and recovery marker with the same child observation.
-	markerBytes, err := json.Marshal(recovery)
-	if err != nil {
-		return false, err
-	}
-	patch := fmt.Appendf(nil, `{"metadata":{"resourceVersion":%q,"annotations":{%q:%q}},"spec":{"replicas":%d}}`, workload.GetResourceVersion(), dcdScaleDownRecoveryAnnotation, markerBytes, target)
+	// Patch replicas without touching the template that failed to render.
+	patch := fmt.Appendf(nil, `{"metadata":{"resourceVersion":%q},"spec":{"replicas":%d}}`, workload.GetResourceVersion(), target)
 	if err := r.Patch(ctx, workload, client.RawPatch(types.MergePatchType, patch)); err != nil {
 		return false, err
 	}
@@ -1050,8 +991,7 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditions(ctx context.Co
 func (r *DynamoComponentDeploymentReconciler) createOrUpdateOrDeleteDeployments(ctx context.Context, opt generateResourceOption) (bool, *appsv1.Deployment, error) {
 	modified, depl, err := commonController.SyncResource(ctx, r, opt.dynamoComponentDeployment, markRenderErrors(func(ctx context.Context) (*appsv1.Deployment, bool, error) {
 		return r.generateDeployment(ctx, opt)
-	}), commonController.WithPreservedListOrder(dynamo.DCDUsesOrderedEnvironment(opt.dynamoComponentDeployment)),
-		commonController.WithRemovedAnnotations(dcdScaleDownRecoveryAnnotation))
+	}), commonController.WithPreservedListOrder(dynamo.DCDUsesOrderedEnvironment(opt.dynamoComponentDeployment)))
 	if err != nil {
 		return false, nil, errors.Wrap(err, "create or update deployment")
 	}

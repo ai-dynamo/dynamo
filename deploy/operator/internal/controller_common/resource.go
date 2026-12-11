@@ -81,22 +81,14 @@ type ResourceGenerator[T client.Object] func(ctx context.Context) (T, bool, erro
 type SyncOption func(*syncOptions)
 
 type syncOptions struct {
-	sharedOwnership    bool
-	preserveListOrder  bool
-	removedAnnotations []string
+	sharedOwnership   bool
+	preserveListOrder bool
 }
 
 // WithPreservedListOrder selects whether authored list order is significant in spec hashes.
 func WithPreservedListOrder(enabled bool) SyncOption {
 	return func(options *syncOptions) {
 		options.preserveListOrder = enabled
-	}
-}
-
-// WithRemovedAnnotations clears named metadata keys in the normal resource write.
-func WithRemovedAnnotations(keys ...string) SyncOption {
-	return func(options *syncOptions) {
-		options.removedAnnotations = append(options.removedAnnotations, keys...)
 	}
 }
 
@@ -280,9 +272,6 @@ func SyncObservedResource[T client.Object](
 			return false, zero, err
 		}
 		updateAnnotations(desired, hash, 1)
-		for _, key := range resolveSyncOptions(opts).removedAnnotations {
-			delete(desired.GetAnnotations(), key)
-		}
 
 		if err := r.Create(ctx, desired); err != nil {
 			logs.Error(err, "Failed to create Resource.")
@@ -346,11 +335,7 @@ func SyncObservedResource[T client.Object](
 		logs.Info(fmt.Sprintf("%s spec is equivalent. Updating bookkeeping annotations only.", resourceType))
 	}
 
-	// Clear caller-owned metadata together with the desired spec and bookkeeping.
 	updateAnnotations(synced, *changeResult.NewHash, changeResult.NewGeneration)
-	for _, key := range resolveSyncOptions(opts).removedAnnotations {
-		delete(synced.GetAnnotations(), key)
-	}
 	if err := r.Update(ctx, synced); err != nil {
 		logs.Error(err, fmt.Sprintf("Failed to update %s.", resourceType))
 		recordResourceEvent(r, observed, corev1.EventTypeWarning, fmt.Sprintf("Update%s", resourceType), "Update", "Failed to update %s %s: %s", resourceType, resourceNamespace, err)
@@ -572,13 +557,6 @@ func GetSpecChangeResult(current client.Object, desired client.Object, opts ...S
 			return annotationOnlyChange(), nil
 		}
 		return specChange(true), nil
-	}
-
-	// Persist requested metadata removal even when the spec already matches.
-	for _, key := range resolveSyncOptions(opts).removedAnnotations {
-		if _, exists := current.GetAnnotations()[key]; exists {
-			return annotationOnlyChange(), nil
-		}
 	}
 
 	// No update needed
