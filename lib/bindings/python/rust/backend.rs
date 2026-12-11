@@ -979,8 +979,14 @@ impl PyEngineCore {
 
         if let Err(e) = res {
             // Aborts are best-effort — log and swallow so cancellation
-            // bookkeeping isn't blocked by a misbehaving engine.
-            tracing::debug!(error = %e, "engine.abort raised; ignoring");
+            // bookkeeping isn't blocked by a misbehaving engine. Formatting
+            // the exception takes the GIL, so log on a blocking thread.
+            let span = tracing::Span::current();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _entered = span.enter();
+                tracing::debug!(error = %e, "engine.abort raised; ignoring");
+            })
+            .await;
         }
     }
 
