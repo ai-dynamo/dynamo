@@ -306,9 +306,9 @@ Requirements and limits:
   change that limit.
 - A live Planner takes the request rate from the same series, under the same 10-second
   limit: the requests the frontend started over the policy's `adjustment_interval_seconds`,
-  up to the newest readable scrape. The request lengths and the KV hit rate are averages over
-  `throughput_adjustment_interval_seconds`. Replay hands a policy the requests of its interval
-  as the simulator counts them, without the scrape lag.
+  rounded up to whole scrape intervals, up to the newest readable scrape. The request lengths
+  and the KV hit rate are averages over `throughput_adjustment_interval_seconds`. Replay hands
+  a policy the requests of its interval as the simulator counts them, without the scrape lag.
 - `feedback: telemetry` reads the per-request feedback of replay telemetry and works in replay
   only: a live Planner refuses it at startup. It is scored against the SLA of the replay, so set
   that to the Planner's `ttft_ms` and `itl_ms` (`sla_ttft_ms` and `sla_itl_ms`, or
