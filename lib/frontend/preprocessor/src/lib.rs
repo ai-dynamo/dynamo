@@ -2989,7 +2989,7 @@ impl OpenAIPreprocessor {
         default_enabled
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     fn normalize_thinking_arg(
         request: &mut NvCreateChatCompletionRequest,
         reasoning_parser: Option<&str>,
