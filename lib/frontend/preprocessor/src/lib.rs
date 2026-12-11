@@ -9391,7 +9391,8 @@ impl
             .get_optional::<bool>(responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
             .ok()
             .flatten()
-            .is_some_and(|enabled| *enabled);
+            .is_some_and(|enabled| *enabled)
+            && !tool_result_indices.has_rewritten_tool_results();
         let auto_budget = self
             .envelope
             .token_budget
