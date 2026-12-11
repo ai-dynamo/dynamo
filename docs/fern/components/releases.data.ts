@@ -799,7 +799,6 @@ export const ARTIFACTS: Artifact[] = [
     description: "Dynamo Sidecar, which runs Dynamo beside a stock SGLang, TensorRT-LLM, or vLLM engine",
     meta: "CPU-only · AMD64/ARM64",
     href: `${NGC_C}/dynamo-sidecar/tags`,
-    badge: "Experimental",
     tags: [{ label: "1.7.0", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.0" }],
   },
   {
