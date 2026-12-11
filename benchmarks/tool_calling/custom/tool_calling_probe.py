@@ -4139,10 +4139,12 @@ def decode_tool_args(
     tc: dict[str, Any],
     errors: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
+    *,
+    allow_partial: bool = False,
 ) -> dict[str, Any] | None:
     fn = tc.get("function") or {}
-    args_str = fn.get("arguments") or ""
-    if not isinstance(args_str, str) or not args_str:
+    args_str = fn.get("arguments", "")
+    if not isinstance(args_str, str) or (not args_str and not allow_partial):
         errors.append(
             error("empty_arguments", f"{fn.get('name') or '<unknown>'} has empty args")
         )
@@ -4150,6 +4152,15 @@ def decode_tool_args(
     try:
         args = json.loads(args_str)
     except json.JSONDecodeError as exc:
+        if allow_partial:
+            warnings.append(
+                error(
+                    "tool_call_truncated",
+                    "The final tool call reached the token limit with incomplete arguments.",
+                    tool_name=fn.get("name"),
+                )
+            )
+            return None
         errors.append(
             error(
                 "invalid_arguments_json",
@@ -4434,6 +4445,11 @@ def validate_result(
     allowed_finish = set(case.expected_finish_reasons)
     request_payload = case_request_payload(case, result)
     policy = effective_tool_policy(request_payload)
+    truncated_stream = (
+        request_payload.get("stream") is True
+        and result.finish_reason == "length"
+        and "length" in allowed_finish
+    )
 
     if (
         result.api == "responses"
@@ -4565,7 +4581,12 @@ def validate_result(
                 )
             )
 
-        args = decode_tool_args(tc, errors, warnings)
+        args = decode_tool_args(
+            tc,
+            errors,
+            warnings,
+            allow_partial=truncated_stream and idx == len(result.tool_calls) - 1,
+        )
         if args is None:
             continue
         decoded_calls.append((name, args))

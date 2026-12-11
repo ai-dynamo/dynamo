@@ -306,12 +306,11 @@ flowchart LR
 - `coverage` records the resolved selection and counts.
 - `provenance` records profile hashes, selection hashes, and evaluator images.
 
-### Known verifier limitation
+### Intentional tool-call truncation
 
-At this revision, intentional tool-call truncation checks can report
-`invalid_arguments_json` for partial streaming arguments even when the response
-correctly ends with `finish_reason: length`. Keep those failures visible and
-note the limitation rather than treating that label alone as a parser defect.
+If a streaming case expects and receives `finish_reason: length`, the verifier
+records partial or empty arguments in the final call as a warning. It still
+checks for leaked markers and checks that completed calls have valid arguments.
 
 The reported verifier commit identifies committed code. If you modify profiles
 or cases, commit those changes before running, or include the patch and new
