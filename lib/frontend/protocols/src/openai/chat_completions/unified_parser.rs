@@ -5134,7 +5134,8 @@ where
 pub mod test_fixtures {
     use dynamo_model_card_types::parser_family::{
         DEEPSEEK_V4_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GEMMA4_UNIFIED_FAMILY,
-        GLM47_UNIFIED_FAMILY, KIMI_K2_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY,
+        GLM47_UNIFIED_FAMILY, KIMI_K2_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
+        QWEN3_UNIFIED_FAMILY,
     };
 
     pub fn reasoning_markers(family: &str) -> (&'static str, &'static str) {
