@@ -38,7 +38,7 @@ func TestDCDSnapshotDeletionWatchAllowsWorkloadDrain(t *testing.T) {
 	config.Namespace.Restricted = env.Namespace()
 	env.StartManager(func(mgr ctrl.Manager) error {
 		return SetupDynamoComponentDeployment(mgr, DynamoComponentDeploymentSetupOptions{
-			SetupOptions: SetupOptions{Config: config, RuntimeConfig: &commoncontroller.RuntimeConfig{Gate: features.Gates{Checkpoint: true}}},
+			Config: config, RuntimeConfig: &commoncontroller.RuntimeConfig{Gate: features.Gates{Checkpoint: true}},
 			DockerSecretRetriever: &mockDockerSecretRetriever{
 				GetSecretsFunc: func(namespace, imageName string) ([]string, error) { return nil, nil },
 			},
@@ -64,8 +64,8 @@ func TestDCDSnapshotDeletionWatchAllowsWorkloadDrain(t *testing.T) {
 				ComponentName: "worker", ComponentType: v1beta1.ComponentTypePrefill,
 				Replicas: new(int32(1)), Experimental: nativeCheckpointExperimental(snapshot.Name),
 				PodTemplate: &corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{consts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"}},
-					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/dynamo-sglang:test"}}},
+					Annotations: map[string]string{consts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"},
+					Spec:        corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/dynamo-sglang:test"}}},
 				},
 			},
 		},

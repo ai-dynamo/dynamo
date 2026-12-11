@@ -68,6 +68,7 @@ import (
 )
 
 const (
+	dcdReasonReconciling      = "Reconciling"
 	DefaultClusterName        = "default"
 	DefaultServiceAccountName = "default"
 )
@@ -189,12 +190,12 @@ func (r *DynamoComponentDeploymentReconciler) Reconcile(ctx context.Context, req
 		r.Recorder.Eventf(dynamoComponentDeployment, nil, corev1.EventTypeNormal, "Reconciling", "Reconcile", "Starting to reconcile DynamoComponentDeployment")
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, metav1.Condition{
 			Type:   nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
-			Status: metav1.ConditionUnknown, Reason: "Reconciling",
+			Status: metav1.ConditionUnknown, Reason: dcdReasonReconciling,
 			Message: "Starting to reconcile DynamoComponentDeployment",
 		})
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, metav1.Condition{
 			Type:   nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
-			Status: metav1.ConditionUnknown, Reason: "Reconciling",
+			Status: metav1.ConditionUnknown, Reason: dcdReasonReconciling,
 			Message: "Starting to reconcile DynamoComponentDeployment",
 		})
 	}
@@ -313,7 +314,7 @@ func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 		componentResult.serviceReplicaStatus = dcd.Status.Component
 	}
 	componentResult.status = metav1.ConditionFalse
-	componentResult.reason = "Reconciling"
+	componentResult.reason = dcdReasonReconciling
 	componentResult.message = fmt.Sprintf("Failed to reconcile DynamoComponentDeployment: %v", reconcileErr)
 
 	// Report an ownership collision alongside progress from independent owned workloads.
@@ -371,7 +372,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 			},
 		}
 		if *dynamoComponentDeployment.Spec.Replicas > 0 {
-			result.reason = "Reconciling"
+			result.reason = dcdReasonReconciling
 			result.message = fmt.Sprintf("Failed to render Deployment: %v", err)
 			return result, err
 		}
@@ -518,7 +519,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 			serviceReplicaStatus: &lwsReplicaStatus,
 		}
 		if scaleErr != nil || *dynamoComponentDeployment.Spec.Replicas > 0 {
-			result.reason = "Reconciling"
+			result.reason = dcdReasonReconciling
 			result.message = fmt.Sprintf("Failed to render LeaderWorkerSet: %v", err)
 			return result, stderrors.Join(err, scaleErr)
 		}
