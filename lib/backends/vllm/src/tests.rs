@@ -603,6 +603,27 @@ impl pb::control_server::Control for FakeVllm {
             weight_version: self.weight_version.lock().await.clone(),
         }))
     }
+
+    async fn reset_prefix_cache(
+        &self,
+        _request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        Err(Status::unimplemented("reset_prefix_cache"))
+    }
+
+    async fn start_profile(
+        &self,
+        _request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        Err(Status::unimplemented("start_profile"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        Err(Status::unimplemented("stop_profile"))
+    }
 }
 
 struct FakeServer {

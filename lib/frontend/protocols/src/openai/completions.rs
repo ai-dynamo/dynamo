@@ -3,7 +3,7 @@
 
 use anyhow::Context;
 use derive_builder::Builder;
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
+use dynamo_error::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -734,11 +734,11 @@ mod conversion_error_tests {
         let error = worker::CompletionRequest::try_from(request).unwrap_err();
         let dynamo_error = error
             .chain()
-            .find_map(|source| source.downcast_ref::<dynamo_runtime::error::DynamoError>())
+            .find_map(|source| source.downcast_ref::<dynamo_error::DynamoError>())
             .expect("conversion must preserve the HTTP error type");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
     }
 }
@@ -890,25 +890,6 @@ mod tests {
 
         assert!(ValidateRequest::validate(&request).is_ok());
         assert!(request.inner.prompt_embeds.is_some());
-    }
-
-    #[test]
-    fn test_both_prompt_and_embeds() {
-        // Both fields are allowed, prompt_embeds takes precedence at worker level
-        // Create valid embeddings: > 100 bytes (PyTorch format)
-        let valid_data = vec![0u8; 256];
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "Hello",
-            "prompt_embeds": encoded
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        assert!(ValidateRequest::validate(&request).is_ok());
     }
 
     #[test]

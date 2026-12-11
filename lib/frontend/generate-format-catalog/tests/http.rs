@@ -53,7 +53,7 @@ fn sglang() -> SharedFormat {
 async fn respond(
     state: Arc<service_v2::State>,
     format: SharedFormat,
-    engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine,
+    engine: dynamo_discovery::types::openai::generate::GenerateStreamingEngine,
     body: Value,
     mut headers: HeaderMap,
 ) -> Response {
