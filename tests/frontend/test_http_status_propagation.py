@@ -11,11 +11,14 @@ The SSRF case also guards the network boundary with a connection canary.
 from __future__ import annotations
 
 import os
+import time
+import uuid
 from typing import Generator
 
 import pytest
 import requests
 
+from tests.frontend.test_request_tracing_logs import parse_jsonl_logs, read_log_file
 from tests.utils.managed_process import DynamoFrontendProcess, ManagedProcess
 from tests.utils.network_canary import (
     ConnectionCanary,
@@ -31,6 +34,11 @@ PASSTHROUGH_ENDPOINT_PATH = "test.http_status_prop.generate_passthrough"
 EXPECTED_STATUS = 415
 BACKEND_MESSAGE = "unsupported-media-via-wire"
 EXPECTED_MESSAGE = "Unsupported Media Type"
+UNCLASSIFIED_MODELS = {
+    path: f"test-http-status-prop-unclassified-{path}"
+    for path in ("pull", "push", "on_call")
+}
+UNCLASSIFIED_MESSAGE = "intentional unclassified failure"
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -43,6 +51,7 @@ class _WorkerProcess(ManagedProcess):
     def __init__(self, request, *, frontend_port: int) -> None:
         env = os.environ.copy()
         env["DYN_MM_ALLOW_INTERNAL"] = "0"
+        env["DYN_LOGGING_JSONL"] = "1"
         super().__init__(
             command=["python3", "-m", "tests.frontend.http_status_propagation_worker"],
             health_check_urls=[
@@ -66,26 +75,36 @@ class _WorkerProcess(ManagedProcess):
             return False
         # Ready only when both models have been registered and advertised
         listed = {m.get("id") for m in data.get("data", [])}
-        return {MODEL_NAME, PASSTHROUGH_MODEL_NAME} <= listed
+        return {
+            MODEL_NAME,
+            PASSTHROUGH_MODEL_NAME,
+            *UNCLASSIFIED_MODELS.values(),
+        } <= listed
 
 
 @pytest.fixture(scope="function")
-def services(
+def services_with_worker(
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports: ServicePorts,
-) -> Generator[int, None, None]:
+) -> Generator[tuple[int, ManagedProcess], None, None]:
     _ = runtime_services_dynamic_ports
     frontend_port = dynamo_dynamic_ports.frontend_port
     with DynamoFrontendProcess(
         request,
         frontend_port=frontend_port,
         extra_args=["--discovery-backend", "etcd", "--request-plane", "tcp"],
-        extra_env={"DYN_MM_ALLOW_INTERNAL": "0"},
+        # JSONL logging is what forwards `x-request-id` to the worker.
+        extra_env={"DYN_MM_ALLOW_INTERNAL": "0", "DYN_LOGGING_JSONL": "1"},
         terminate_all_matching_process_names=False,
     ):
-        with _WorkerProcess(request, frontend_port=frontend_port):
-            yield frontend_port
+        with _WorkerProcess(request, frontend_port=frontend_port) as worker:
+            yield frontend_port, worker
+
+
+@pytest.fixture(scope="function")
+def services(services_with_worker) -> int:
+    return services_with_worker[0]
 
 
 @pytest.fixture
@@ -110,6 +129,41 @@ def test_http_status_propagates_through_wire(services: int) -> None:
         "code": EXPECTED_STATUS,
     }
     assert BACKEND_MESSAGE not in response.text
+
+
+@pytest.mark.parametrize("path", sorted(UNCLASSIFIED_MODELS))
+def test_unclassified_worker_error_log_has_request_context(
+    services_with_worker, path: str
+) -> None:
+    """The worker's unclassified-exception ERROR carries the request's IDs."""
+    frontend_port, worker = services_with_worker
+    x_request_id = str(uuid.uuid4())
+    response = requests.post(
+        f"http://localhost:{frontend_port}/v1/chat/completions",
+        headers={"x-request-id": x_request_id},
+        json={
+            "model": UNCLASSIFIED_MODELS[path],
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+        timeout=30,
+    )
+    assert response.status_code == 500, response.text
+
+    deadline = time.monotonic() + 10
+    while True:
+        errors = [
+            entry
+            for entry in parse_jsonl_logs(read_log_file(worker))
+            if entry.get("message") == "Python engine raised an unclassified exception"
+            and UNCLASSIFIED_MESSAGE in entry.get("error", "")
+        ]
+        if errors or time.monotonic() > deadline:
+            break
+        time.sleep(0.2)
+    assert len(errors) == 1, errors
+    assert errors[0].get("x_request_id") == x_request_id, errors[0]
+    assert errors[0].get("trace_id"), errors[0]
+    assert errors[0].get("span_id"), errors[0]
 
 
 @pytest.mark.timeout(120)
