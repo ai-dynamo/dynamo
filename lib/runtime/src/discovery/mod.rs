@@ -28,7 +28,7 @@ pub use kube::{KubeDiscoveryClient, hash_container_name, hash_pod_name};
 
 pub mod utils;
 use crate::{
-    component::{DeviceType, Instance, TransportType},
+    component::{DeviceType, TransportType},
     pipeline::network::RequestPlanePayloadCodec,
 };
 pub use utils::watch_and_extract_field;
@@ -1846,6 +1846,7 @@ pub(crate) mod startup_contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::Instance;
 
     #[test]
     fn endpoint_channel_id_path_round_trips_reserved_segments() {

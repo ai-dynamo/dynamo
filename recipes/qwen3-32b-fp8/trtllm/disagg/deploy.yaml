@@ -248,7 +248,7 @@ spec:
               --extra-engine-args "${ENGINE_ARGS}" \
               --tensor-parallel-size 1 \
               --max-batch-size 1 \
-              --free-gpu-memory-fraction 0.9 \
+              --free-gpu-memory-fraction 0.7 \
               --disaggregation-mode prefill
           command:
           - /bin/sh
@@ -308,7 +308,7 @@ spec:
               --extra-engine-args "${ENGINE_ARGS}" \
               --tensor-parallel-size 2 \
               --max-batch-size 128 \
-              --free-gpu-memory-fraction 0.9 \
+              --free-gpu-memory-fraction 0.7 \
               --disaggregation-mode decode
           command:
           - /bin/sh

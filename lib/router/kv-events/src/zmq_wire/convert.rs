@@ -104,9 +104,10 @@ pub fn convert_event(
             block_size,
             lora_name,
             cache_namespace,
+            request_cache_salt,
             block_mm_infos,
             medium: _,
-            is_eagle,
+            lookahead_tokens,
             group_idx: _,
             kv_cache_spec_kind: _,
             kv_cache_spec_sliding_window: _,
@@ -114,6 +115,7 @@ pub fn convert_event(
             ownership: _,
             session_id,
         } => {
+            let cache_namespace = request_cache_salt.unwrap_or(cache_namespace);
             // Reject self-referencing blocks: all block hashes (including parent) must be unique.
             if has_duplicate_block_hashes(&block_hashes, parent_block_hash) {
                 tracing::warn!(
@@ -156,7 +158,7 @@ pub fn convert_event(
                         cache_namespace.as_deref(),
                         warning_count,
                         block_mm_infos.as_deref(),
-                        is_eagle,
+                        lookahead_tokens,
                         image_token_id,
                         video_token_id,
                     ),
@@ -220,9 +222,11 @@ pub(super) fn convert_recurrent_event(
             session_id,
             ..
         } => {
-            // The join of the recurrent groups keeps the hashes whose
-            // checkpoint became complete, and leaves none in a store that
-            // repeated a hash: checked once there, not again here.
+            // The normalizer filters a store that repeats a hash, has no
+            // block geometry, or completes no checkpoint, so none of them
+            // reaches this point through it and a repeat is not checked
+            // again. A caller that converts a store with nothing to name
+            // gets a no-op that keeps its event id.
             if block_size == 0 || block_hashes.is_empty() {
                 return Some(PlacementEvent::new(
                     Placement::local_worker(worker.worker_id, worker.dp_rank, tier),
@@ -407,7 +411,7 @@ pub struct StoredBlockOptions<'a> {
     pub lora_name: Option<&'a str>,
     pub cache_namespace: Option<&'a str>,
     pub mm_extra_info: Option<BlockExtraInfo>,
-    pub is_eagle: Option<bool>,
+    pub lookahead_tokens: Option<u32>,
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
 }
@@ -439,7 +443,7 @@ fn create_stored_block_from_parts_with_video_context(
         lora_name,
         cache_namespace,
         mm_extra_info,
-        is_eagle,
+        lookahead_tokens,
         image_token_id,
         video_token_id,
     } = options;
@@ -492,7 +496,7 @@ fn create_stored_block_from_parts_with_video_context(
             block_mm_infos: fallback_mm_infos.as_deref(),
             lora_name,
             cache_namespace,
-            is_eagle,
+            lookahead_tokens,
         },
     )[0];
 
@@ -521,14 +525,14 @@ pub fn create_stored_blocks(
     cache_namespace: Option<&str>,
     warning_count: &Arc<AtomicU32>,
     block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
-    is_eagle: Option<bool>,
+    lookahead_tokens: Option<u32>,
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
 ) -> Vec<KvCacheStoredBlockData> {
     let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
 
     let mut token_offset: usize = 0;
-    let append = is_eagle.unwrap_or(false) as usize;
+    let append = lookahead_tokens.unwrap_or(0) as usize;
     let requires_exact_mm_mapping = video_token_id.is_some();
 
     for (block_idx, (num_tokens_it, block_hash_it)) in
@@ -570,7 +574,7 @@ pub fn create_stored_blocks(
                 lora_name,
                 cache_namespace,
                 mm_extra_info,
-                is_eagle,
+                lookahead_tokens,
                 image_token_id,
                 video_token_id,
             },
