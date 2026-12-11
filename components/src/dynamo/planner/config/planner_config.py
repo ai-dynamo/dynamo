@@ -3365,6 +3365,7 @@ class PlannerConfig(BaseModel):
                 )
 
         # At least one scaling mode must be enabled, except in retune-only mode
+        # and under a whole-fleet policy
         if (
             not self.enable_throughput_scaling
             and not self.enable_load_scaling
