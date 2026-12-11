@@ -84,6 +84,7 @@ fn choice(
 
 fn chunk(choice: ChatChoiceStream) -> NvCreateChatCompletionStreamResponse {
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "tool-dispatch-stream".to_string(),

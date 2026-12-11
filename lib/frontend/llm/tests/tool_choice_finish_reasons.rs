@@ -45,6 +45,7 @@ fn create_test_request() -> NvCreateChatCompletionRequest {
 
 fn build_backend_output_with_finish(text: &str, finish: worker::FinishReason) -> BackendOutput {
     BackendOutput {
+        weight_versions: None,
         token_ids: vec![],
         tokens: vec![],
         text: Some(text.to_string()),
@@ -101,6 +102,7 @@ async fn apply_jail_transformation(
     tokio::pin!(output_stream);
     let out = output_stream.next().await.unwrap();
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: out.data.unwrap(),
         nvext: None,

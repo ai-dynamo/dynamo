@@ -166,6 +166,11 @@ pub const VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY: &str = "vllm_enable_towe
 /// to the other engine.
 pub const SGLANG_GENERATE_CAPABILITY: &str = "sglang_generate";
 
+/// Worker-advertised support for complete per-choice output-token weight attribution.
+/// The worker owns stopping and sends contiguous half-open spans on each successful
+/// terminal output, covering all generated token IDs from zero. Errors and cancellations may omit spans.
+pub const WEIGHT_VERSION_SPANS_CAPABILITY: &str = "weight_version_spans";
+
 /// Worker-confirmed isolated scheduling for zero-decode candidate scoring.
 pub const SGLANG_SYSTEMONE_SERIAL_V1: &str = "sglang_systemone_serial_v1";
 

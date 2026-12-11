@@ -66,6 +66,13 @@ pub struct NvCreateCompletionRequest {
 
 #[derive(ToSchema, Serialize, Deserialize, Validate, Debug, Clone)]
 pub struct NvCreateCompletionResponse {
+    #[serde(
+        default,
+        rename = "dynamo_weight_versions",
+        skip_serializing_if = "super::weight_versions::ChoiceWeightVersions::is_empty"
+    )]
+    #[schema(ignore)]
+    pub weight_versions: super::weight_versions::ChoiceWeightVersions,
     #[serde(flatten)]
     #[schema(value_type = CompletionResponseSchema)]
     pub inner: dynamo_protocols::types::CreateCompletionResponse,
@@ -467,6 +474,7 @@ impl ResponseFactory {
             usage,
         };
         NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner,
             nvext: None,
             echo: None,

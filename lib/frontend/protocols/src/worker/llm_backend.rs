@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
-use std::ops::Deref;
+use std::{ops::Deref, sync::Arc};
 
 pub use super::FinishReason;
 pub use super::preprocessor::PreprocessedRequest;
@@ -128,6 +128,14 @@ pub struct TopLogprob {
 }
 pub type TopLogprobs = Vec<Vec<TopLogprob>>; // num_tokens x top_logprobs
 
+/// Weights that sampled the generated tokens in a choice's half-open range.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct WeightVersionSpan {
+    pub version: String,
+    pub start: u32,
+    pub end: u32,
+}
+
 /// Backend's output, one stream item per token or chunk. As in [`LLMEngineOutput`], the large
 /// fields that are `None` on the default path are boxed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -153,6 +161,10 @@ pub struct BackendOutput {
     // TODO: Enrich this with more information as can apply our first-level postprocessing
     // logic and return more detailed information
     pub finish_reason: Option<FinishReason>,
+
+    /// Complete generated-token attribution, supplied on the terminal output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_versions: Option<Arc<Vec<WeightVersionSpan>>>,
 
     /// The stop string or token that triggered the stop condition.
     /// This is set when finish_reason is Stop and identifies what triggered it.
@@ -259,6 +271,10 @@ pub struct LLMEngineOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<FinishReason>,
 
+    /// Complete generated-token attribution, supplied on the terminal output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_versions: Option<Arc<Vec<WeightVersionSpan>>>,
+
     /// The stop string or token that triggered the stop condition.
     /// This is set when finish_reason is Stop and identifies what triggered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +340,7 @@ impl LLMEngineOutput {
             log_probs: None,
             top_logprobs: None,
             finish_reason: Some(FinishReason::Cancelled),
+            weight_versions: None,
             stop_reason: None,
             index: None,
             disaggregated_params: None,
@@ -347,6 +364,7 @@ impl LLMEngineOutput {
             cum_log_probs: None,
             log_probs: None,
             finish_reason: Some(FinishReason::Stop),
+            weight_versions: None,
             stop_reason: None,
             top_logprobs: None,
             index: None,
@@ -372,6 +390,7 @@ impl LLMEngineOutput {
             log_probs: None,
             top_logprobs: None,
             finish_reason: Some(FinishReason::Length),
+            weight_versions: None,
             stop_reason: None,
             index: None,
             disaggregated_params: None,
@@ -396,6 +415,7 @@ impl LLMEngineOutput {
             log_probs: None,
             top_logprobs: None,
             finish_reason: Some(FinishReason::Error(err_msg)),
+            weight_versions: None,
             stop_reason: None,
             index: None,
             disaggregated_params: None,
@@ -434,6 +454,7 @@ impl LLMEngineOutput {
             log_probs: None,
             top_logprobs: None,
             finish_reason: Some(FinishReason::Stop),
+            weight_versions: None,
             stop_reason: None,
             index: Some(0),
             disaggregated_params: None,
@@ -497,6 +518,7 @@ mod tests {
             log_probs: None,
             top_logprobs: None,
             finish_reason: None,
+            weight_versions: None,
             stop_reason: None,
             index: None,
             completion_usage: None,
@@ -528,6 +550,32 @@ mod tests {
         "engine_data": {"raw": [1, 2, 3]},
         "routing_data": {"token_ids": [7, 8]}
     }"#;
+
+    #[test]
+    fn weight_version_spans_are_additive_on_the_worker_wire() {
+        #[derive(Deserialize)]
+        struct LegacyOutput {
+            token_ids: Vec<TokenIdType>,
+        }
+
+        let mut output: LLMEngineOutput =
+            serde_json::from_str(ENGINE_OUTPUT_WITH_EVERY_FIELD).unwrap();
+        assert!(output.weight_versions.is_none());
+        output.weight_versions = Some(Arc::new(vec![WeightVersionSpan {
+            version: "step-3".into(),
+            start: 0,
+            end: 2,
+        }]));
+        let wire = serde_json::to_value(&output).unwrap();
+        assert_eq!(
+            wire["weight_versions"],
+            serde_json::json!([
+                {"version": "step-3", "start": 0, "end": 2}
+            ])
+        );
+        let old_reader: LegacyOutput = serde_json::from_value(wire).unwrap();
+        assert_eq!(old_reader.token_ids, output.token_ids);
+    }
 
     /// Every field of the engine's and the backend's output keeps its JSON shape, whatever
     /// its type in Rust (a field held in a `Box` serializes as the value itself). These are
@@ -574,8 +622,9 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn engine_and_backend_outputs_stay_small() {
-        assert!(std::mem::size_of::<LLMEngineOutput>() <= 456);
-        assert!(std::mem::size_of::<BackendOutput>() <= 416);
+        // Each stream item reserves one optional pointer for terminal weight versions.
+        assert!(std::mem::size_of::<LLMEngineOutput>() <= 464);
+        assert!(std::mem::size_of::<BackendOutput>() <= 424);
     }
 
     /// Decoder checkpoints retain the legacy optional-string wire shape while keeping

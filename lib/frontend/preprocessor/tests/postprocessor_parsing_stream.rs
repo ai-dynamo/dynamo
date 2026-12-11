@@ -495,6 +495,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
         logprobs: None,
     };
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -542,6 +543,7 @@ fn mock_multi_choice_content_chunk(
         .collect();
 
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -586,6 +588,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
         logprobs: None,
     };
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -625,6 +628,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
         logprobs: None,
     };
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -651,6 +655,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
 fn mock_usage_only_chunk() -> NvCreateChatCompletionStreamResponse {
     use dynamo_protocols::types::{CompletionUsage, CreateChatCompletionStreamResponse};
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
@@ -701,6 +706,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
         })
         .collect();
     NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),

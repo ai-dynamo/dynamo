@@ -5376,6 +5376,7 @@ where
             let last = emitted.len().checked_sub(1);
             let llm_metrics_position = fanout_llm_metrics_position(&emitted);
             let mut deferred_qwen_responses = deferred_qwen_responses.into_iter().peekable();
+            let mut weight_versions = std::mem::take(&mut chat.weight_versions);
             for position in 0..=emitted.len() {
                 while deferred_qwen_responses
                     .peek()
@@ -5398,6 +5399,7 @@ where
                 // Every child referencing a call can carry its final parser state,
                 // even before its arguments. Completion is not a delivery barrier.
                 attach_call_completion(&mut data, &choice, &states, &records);
+                data.weight_versions = weight_versions.take_terminal_choice(choice.index, choice.finish_reason.is_some());
                 data.inner.choices = vec![choice];
                 if !is_last {
                     data.inner.usage = None;
@@ -5596,6 +5598,7 @@ pub(crate) mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let response = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -5777,6 +5780,45 @@ pub(crate) mod tests {
     }
 
     // --- selected_family / configured_family -------------------------------------
+
+    #[tokio::test]
+    async fn unified_parser_emits_weight_versions_only_with_the_terminal_choice() {
+        use crate::openai::weight_versions::WithChoiceWeightVersions;
+        use crate::worker::llm_backend::WeightVersionSpan;
+
+        let mut source = chunk("<think>plan</think>answer", true);
+        source.data.as_mut().unwrap().weight_versions.insert(
+            0,
+            std::sync::Arc::new(vec![WeightVersionSpan {
+                version: "v1".into(),
+                start: 0,
+                end: 5,
+            }]),
+        );
+        let output = apply_stream(
+            stream::iter([source]),
+            None,
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            DEEPSEEK_V41_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(output.len() > 1);
+        let expected = serde_json::json!([{"version":"v1","start":0,"end":5}]);
+        for (position, frame) in output.iter().enumerate() {
+            let data = frame.data.as_ref().unwrap();
+            let wire = serde_json::to_value(WithChoiceWeightVersions(data)).unwrap();
+            let choice = &wire["choices"][0];
+            if position + 1 == output.len() {
+                assert_eq!(choice["finish_reason"], "stop");
+                assert_eq!(choice["weight_versions"], expected);
+            } else {
+                assert!(choice.get("weight_versions").is_none());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn deepseek_v41_preserves_calls_across_utf8_chunk_boundaries() {
@@ -10745,6 +10787,7 @@ pub(crate) mod tests {
             };
             #[allow(deprecated)]
             let response = NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -12342,6 +12385,7 @@ pub(crate) mod tests {
         ) -> Annotated<NvCreateChatCompletionStreamResponse> {
             #[allow(deprecated)]
             let response = NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),

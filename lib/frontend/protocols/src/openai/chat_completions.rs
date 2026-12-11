@@ -346,6 +346,13 @@ impl ResponseOutputEvent {
 /// `CreateChatCompletionResponse` with optional NVIDIA extension metadata.
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionResponse {
+    #[serde(
+        default,
+        rename = "dynamo_weight_versions",
+        skip_serializing_if = "super::weight_versions::ChoiceWeightVersions::is_empty"
+    )]
+    #[schema(ignore)]
+    pub weight_versions: super::weight_versions::ChoiceWeightVersions,
     #[serde(skip)]
     pub response_events: Vec<ResponseOutputEvent>,
     #[serde(flatten)]
@@ -377,6 +384,13 @@ pub struct ToolCallCompletion {
 /// `CreateChatCompletionStreamResponse` with optional NVIDIA extension metadata.
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionStreamResponse {
+    #[serde(
+        default,
+        rename = "dynamo_weight_versions",
+        skip_serializing_if = "super::weight_versions::ChoiceWeightVersions::is_empty"
+    )]
+    #[schema(ignore)]
+    pub weight_versions: super::weight_versions::ChoiceWeightVersions,
     #[serde(skip)]
     pub message_boundary: Option<MessageBoundary>,
     #[serde(flatten)]
@@ -480,6 +494,7 @@ pub fn scrub_synthetic_chunk_metadata(
     data.tool_call_completion.clear();
     data.message_boundary = None;
     data.model_eos.clear();
+    data.weight_versions = Default::default();
     data.nvext = None;
     data.prompt_logprobs = None;
     Some(())
