@@ -332,6 +332,7 @@ async def test_handle_non_leader_node_resolves_worker_before_kv_publish(monkeypa
         enable_dp_attention=True,
         dist_timeout=5,
         kv_events_config='{"endpoint": "tcp://*:5557"}',
+        forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
     )
 
     class FakePublisher:
@@ -344,6 +345,9 @@ async def test_handle_non_leader_node_resolves_worker_before_kv_publish(monkeypa
         def init_kv_event_publish(self):
             calls.append(self.kv_worker_id)
             init_called.set()
+
+        def init_fpm_relay(self, worker_id=None):
+            calls.append(worker_id)
 
         def cleanup(self):
             pass
@@ -364,7 +368,7 @@ async def test_handle_non_leader_node_resolves_worker_before_kv_publish(monkeypa
     )
 
     await asyncio.wait_for(init_called.wait(), timeout=1)
-    assert calls == [1234]
+    assert calls == [1234, "1234"]
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -373,9 +377,113 @@ async def test_handle_non_leader_node_resolves_worker_before_kv_publish(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_handle_non_leader_node_relays_fpm_under_leader_worker_id(monkeypatch):
+    """Only the leader registers a model card, so consumers drop frames that
+    carry the non-leader's own identity."""
+    relayed = []
+    shut_down = []
+
+    class FakeFpmEventRelay:
+        def __init__(self, *, endpoint, zmq_endpoint, worker_id):
+            self.zmq_endpoint = zmq_endpoint
+            relayed.append((zmq_endpoint, worker_id))
+
+        def shutdown(self):
+            shut_down.append(self.zmq_endpoint)
+
+    monkeypatch.setattr("dynamo.llm.FpmEventRelay", FakeFpmEventRelay, raising=False)
+    monkeypatch.setattr(
+        publisher_mod,
+        "_resolve_multinode_leader_worker_ids",
+        AsyncMock(return_value=[1234]),
+    )
+    server_args = SimpleNamespace(
+        forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
+        attn_dp_size=8,
+        nnodes=2,
+        node_rank=1,
+    )
+    publisher = DynamoSglangPublisher(
+        engine=SimpleNamespace(),
+        config=SimpleNamespace(
+            server_args=server_args,
+            dynamo_args=SimpleNamespace(use_kv_events=False),
+        ),
+        generate_endpoint=SimpleNamespace(),
+        component_gauges=SimpleNamespace(),
+    )
+    metrics_task = asyncio.create_task(asyncio.Event().wait())
+    task = asyncio.create_task(
+        handle_non_leader_node(
+            FakeRuntime(),
+            SimpleNamespace(server_args=server_args),
+            publisher,
+            metrics_task,
+        )
+    )
+
+    await asyncio.sleep(0)
+
+    endpoints = [f"ipc:///tmp/fpm.{rank}" for rank in (4, 5, 6, 7)]
+    assert relayed == [(endpoint, "1234") for endpoint in endpoints]
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert shut_down == endpoints
+
+
+@pytest.mark.asyncio
+async def test_handle_non_leader_node_survives_failed_resolution_for_fpm(monkeypatch):
+    """Without KV events, the leader id is only needed for metrics."""
+    fpm_relay = Mock()
+    # The binding raises a plain Exception when discovery fails.
+    resolve_leader = AsyncMock(side_effect=Exception("discovery unavailable"))
+    monkeypatch.setattr(
+        publisher_mod, "_resolve_multinode_leader_worker_ids", resolve_leader
+    )
+    server_args = SimpleNamespace(
+        forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
+        attn_dp_size=8,
+        nnodes=2,
+        node_rank=1,
+    )
+    publisher = SimpleNamespace(
+        server_args=server_args,
+        dynamo_args=SimpleNamespace(use_kv_events=False),
+        generate_endpoint=SimpleNamespace(),
+        init_fpm_relay=fpm_relay,
+        cleanup=Mock(),
+    )
+    metrics_task = asyncio.create_task(asyncio.Event().wait())
+    task = asyncio.create_task(
+        handle_non_leader_node(
+            FakeRuntime(),
+            SimpleNamespace(server_args=server_args),
+            publisher,
+            metrics_task,
+        )
+    )
+
+    # A node that stops takes several loop turns to tear down.
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    resolve_leader.assert_awaited_once()
+    fpm_relay.assert_not_called()
+    publisher.cleanup.assert_not_called()
+    assert not task.done()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
 async def test_handle_non_leader_node_skips_tp_only_kv_event_setup(monkeypatch):
     resolve_leader = AsyncMock(return_value=[1234])
     kv_event_publisher = Mock()
+    fpm_relay = Mock()
     monkeypatch.setattr(
         publisher_mod,
         "_resolve_multinode_leader_worker_ids",
@@ -386,6 +494,7 @@ async def test_handle_non_leader_node_skips_tp_only_kv_event_setup(monkeypatch):
     server_args = SimpleNamespace(
         dp_size=1,
         enable_dp_attention=False,
+        forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
         nnodes=2,
         node_rank=1,
     )
@@ -398,6 +507,7 @@ async def test_handle_non_leader_node_skips_tp_only_kv_event_setup(monkeypatch):
         ),
         generate_endpoint=SimpleNamespace(),
         init_kv_event_publish=lambda: publisher_mod.KvEventPublisher(),
+        init_fpm_relay=fpm_relay,
         cleanup=cleanup,
     )
     metrics_task = asyncio.create_task(asyncio.Event().wait())
@@ -414,6 +524,7 @@ async def test_handle_non_leader_node_skips_tp_only_kv_event_setup(monkeypatch):
 
     resolve_leader.assert_not_awaited()
     kv_event_publisher.assert_not_called()
+    fpm_relay.assert_not_called()
     assert runtime.health_calls == [True]
     assert not task.done()
 
@@ -444,12 +555,16 @@ async def test_handle_non_leader_node_skips_kv_publish_without_resolved_worker(
             node_rank=1,
             dp_size=8,
             enable_dp_attention=True,
+            forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
             kv_events_config='{"endpoint": "tcp://*:5557"}',
         )
         dynamo_args = SimpleNamespace(use_kv_events=True)
         kv_worker_id = None
 
         def init_kv_event_publish(self):
+            init_called.set()
+
+        def init_fpm_relay(self, worker_id=None):
             init_called.set()
 
         def cleanup(self):
@@ -498,6 +613,7 @@ async def test_handle_non_leader_node_cleans_up_when_resolution_fails(monkeypatc
             dp_size=8,
             enable_dp_attention=True,
             kv_events_config='{"endpoint": "tcp://*:5557"}',
+            forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
         )
         dynamo_args = SimpleNamespace(use_kv_events=True)
 
@@ -512,11 +628,14 @@ async def test_handle_non_leader_node_cleans_up_when_resolution_fails(monkeypatc
     metrics_task = asyncio.create_task(asyncio.Event().wait())
 
     with pytest.raises(RuntimeError, match="resolution failed"):
-        await handle_non_leader_node(
-            FakeRuntime(),
-            SimpleNamespace(server_args=SimpleNamespace(node_rank=1)),
-            FakePublisher(),
-            metrics_task,
+        await asyncio.wait_for(
+            handle_non_leader_node(
+                FakeRuntime(),
+                SimpleNamespace(server_args=SimpleNamespace(node_rank=1)),
+                FakePublisher(),
+                metrics_task,
+            ),
+            timeout=1,
         )
 
     assert cleanup_called.is_set()
@@ -600,22 +719,25 @@ async def test_handle_non_leader_node_clears_ready_on_error(
     metrics_task = asyncio.create_task(asyncio.Event().wait())
 
     with pytest.raises(RuntimeError, match="non-leader failed"):
-        await handle_non_leader_node(
-            runtime,
-            SimpleNamespace(server_args=SimpleNamespace(node_rank=1)),
-            SimpleNamespace(
-                generate_endpoint=object(),
-                server_args=SimpleNamespace(
-                    nnodes=2,
-                    node_rank=1,
-                    dp_size=8,
-                    enable_dp_attention=True,
-                    kv_events_config=None,
+        await asyncio.wait_for(
+            handle_non_leader_node(
+                runtime,
+                SimpleNamespace(server_args=SimpleNamespace(node_rank=1)),
+                SimpleNamespace(
+                    generate_endpoint=object(),
+                    server_args=SimpleNamespace(
+                        nnodes=2,
+                        node_rank=1,
+                        dp_size=8,
+                        enable_dp_attention=True,
+                        kv_events_config=None,
+                    ),
+                    dynamo_args=SimpleNamespace(use_kv_events=True),
+                    cleanup=lambda: None,
                 ),
-                dynamo_args=SimpleNamespace(use_kv_events=True),
-                cleanup=lambda: None,
+                metrics_task,
             ),
-            metrics_task,
+            timeout=1,
         )
 
     assert runtime.health_calls == [True, False]
@@ -856,11 +978,10 @@ def test_init_kv_event_publish_subscribes_to_every_pure_dp_replica(monkeypatch):
     ("layout", "expected_ranks"),
     [
         ({"dp_size": 4}, [0, 1, 2, 3]),
-        ({"attn_dp_size": 8, "nnodes": 2, "node_rank": 1}, [4, 5, 6, 7]),
         # A scale joiner's one-rank group must still relay its own rank.
         ({"ep_join_mode": "scale", "nnodes": 2, "node_rank": 1}, [0]),
     ],
-    ids=["pure-dp", "attn-dp-multinode", "elastic-ep-scale-joiner"],
+    ids=["pure-dp", "elastic-ep-scale-joiner"],
 )
 def test_init_fpm_relay_follows_local_dp_rank_bounds(
     monkeypatch, layout, expected_ranks
@@ -1148,12 +1269,25 @@ async def test_setup_sgl_metrics_skips_chat_pipeline_for_pooling_worker(
     assert calls == {}
 
 
+@pytest.mark.parametrize(
+    ("layout", "fpm_relay_setups"),
+    [
+        ({"node_rank": 0}, 1),
+        ({"attn_dp_size": 8, "nnodes": 2, "node_rank": 1}, 0),
+        ({"nnodes": 2, "node_rank": 1}, 1),
+    ],
+    ids=["leader", "attn-dp-non-leader", "tp-only-non-leader"],
+)
 @pytest.mark.asyncio
-async def test_setup_sgl_metrics_returns_publisher_for_chat_worker(monkeypatch):
+async def test_setup_sgl_metrics_returns_publisher_for_chat_worker(
+    monkeypatch, layout, fpm_relay_setups
+):
     """The chat-worker path still constructs the publisher.
 
     Sibling to the embedding-worker test above: gives confidence the
     gating doesn't accidentally short-circuit the default code path.
+    An attention-DP non-leader node starts its FPM relays later, under the
+    leader's worker id.
     """
     constructed: dict[str, int] = {}
 
@@ -1191,8 +1325,7 @@ async def test_setup_sgl_metrics_returns_publisher_for_chat_worker(monkeypatch):
         def init_kv_event_publish(self):
             pass
 
-        def init_fpm_relay(self):
-            pass
+        init_fpm_relay = _count("init_fpm_relay")
 
         async def run(self):
             await asyncio.Event().wait()
@@ -1206,7 +1339,7 @@ async def test_setup_sgl_metrics_returns_publisher_for_chat_worker(monkeypatch):
         server_args=SimpleNamespace(
             served_model_name="Qwen/Qwen3-0.6B",
             enable_metrics=False,  # skip setup_prometheus_registry but still run chat path
-            node_rank=0,
+            **layout,
         )
     )
     config = SimpleNamespace(
@@ -1229,6 +1362,7 @@ async def test_setup_sgl_metrics_returns_publisher_for_chat_worker(monkeypatch):
         assert constructed.get("register_engine_metrics_callback", 0) == 1
         assert constructed.get("LLMBackendMetrics", 0) == 1
         assert constructed.get("DynamoSglangPublisher", 0) == 1
+        assert constructed.get("init_fpm_relay", 0) == fpm_relay_setups
         # setup_prometheus_registry was gated off by enable_metrics=False.
         assert "setup_prometheus_registry" not in constructed
     finally:
