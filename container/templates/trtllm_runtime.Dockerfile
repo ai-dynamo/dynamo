@@ -506,6 +506,21 @@ RUN /usr/bin/python3 -m pip install --break-system-packages --upgrade pip==26.2.
     /opt/dynamo/venv/bin/python3 -c 'import importlib.metadata as m, sys; from packaging.version import Version; bounds = {"jupyter-server": ("2.21.0", "3"), "jupyterlab": ("4.6.4", "5"), "notebook": ("7.6.3", "8"), "urllib3": ("2.8.0", "3")}; versions = {n: m.version(n) for n in bounds}; print("runtime interpreter versions:", versions); assert all(Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); from jupyter_server.serverapp import ServerApp; from jupyterlab.labapp import LabApp; from notebook.app import JupyterNotebookApp; import urllib3; print("runtime import paths:", sys.modules[ServerApp.__module__].__file__, sys.modules[LabApp.__module__].__file__, sys.modules[JupyterNotebookApp.__module__].__file__, urllib3.__file__)' && \
     /opt/dynamo/venv/bin/python3 -c 'import importlib.metadata as m; from packaging.version import Version; bounds = {"datasets": ("5.2.0", "5.2.1"), "fsspec": ("2026.9.0", "2026.9.1"), "filelock": ("4.2.1", "5"), "pyasn1": ("0.6.5", "0.7"), "onnx": ("1.22.0", "1.22.1"), "multidict": ("6.9.1", "6.9.2"), "werkzeug": ("3.1.9", "3.1.10")}; versions = {n: m.version(n) for n in bounds}; print("runtime interpreter versions:", versions); assert all(Version(lo) <= Version(versions[n]) < Version(hi) for n, (lo, hi) in bounds.items()); import datasets, fsspec, filelock, pyasn1, onnx, multidict, werkzeug; paths = [datasets.__file__, fsspec.__file__, filelock.__file__, pyasn1.__file__, onnx.__file__, multidict.__file__, werkzeug.__file__]; print("runtime import paths:", *paths); assert all(p.startswith("/usr/local/lib/python3.12/dist-packages/") for p in paths)'{% endif %}
 
+# GPT-OSS: newer transformers alias num_experts, so TensorRT-LLM treats HF configs as legacy; apply NVIDIA/TensorRT-LLM#23407.
+# Delete with tests/dependencies/test_trtllm_gpt_oss_config.py once the base image ships #23407.
+RUN f="$(/usr/bin/python3 -c 'import importlib.util; print(importlib.util.find_spec("tensorrt_llm").submodule_search_locations[0])')/_torch/models/modeling_gpt_oss.py" && \
+    old="        if hasattr(model_config.pretrained_config, 'num_experts'):" && \
+    new="        if hasattr(model_config.pretrained_config, 'num_experts') and hasattr(model_config.pretrained_config, 'experts_per_token') and hasattr(model_config.pretrained_config, 'rope_scaling_factor'):" && \
+    [ -f "$f" ] || { echo "ERROR: $f not found; the GPT-OSS patch step needs updating." >&2; exit 1; }; \
+    [ "$(grep -cxF "$old" "$f")" = 1 ] \
+        || { echo "ERROR: $f does not contain the GPT-OSS legacy-config check exactly once." >&2; \
+             echo "       If the base image ships NVIDIA/TensorRT-LLM#23407, delete this step." >&2; exit 1; }; \
+    sed -i "s/^        if hasattr(model_config\.pretrained_config, 'num_experts'):\$/$new/" "$f" && \
+    [ "$(grep -cxF "$old" "$f")" = 0 ] && \
+    [ "$(grep -cxF "$new" "$f")" = 1 ] && \
+    /usr/bin/python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f" && \
+    echo "Patched GPT-OSS legacy-config check in $f"
+
 # Pull /workspace_src (incl. LICENSE) from the transport stage and
 # wire up the launch screen in a single RUN — saves the standalone workspace COPY layer.
 RUN --mount=type=bind,from=workspace_files,source=/workspace_src,target=/tmp/workspace_src \
