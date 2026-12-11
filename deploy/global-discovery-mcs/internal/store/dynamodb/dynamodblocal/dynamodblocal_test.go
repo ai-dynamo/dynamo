@@ -39,17 +39,26 @@ func TestWaitForDynamoDBRetriesUntilReady(t *testing.T) {
 }
 
 func TestWaitForDynamoDBReportsLastProbeError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	probeDone := make(chan struct{})
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 2 {
+			cancel()
+			<-probeDone
+			return
+		}
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = fmt.Fprint(w, `{"__type":"ServiceUnavailable","message":"still starting"}`)
 	}))
 	defer server.Close()
+	defer close(probeDone)
 
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
 	err := waitForDynamoDB(ctx, server.URL)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "still starting")
 }
 
