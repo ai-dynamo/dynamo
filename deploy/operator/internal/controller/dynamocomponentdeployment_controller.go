@@ -329,7 +329,6 @@ func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 		return
 	}
 
-	// Emit failure events after the complete status has been persisted.
 	if transition == ownershipConflictRaised && r.Recorder != nil {
 		r.Recorder.Eventf(dcd, nil, corev1.EventTypeWarning, ownershipCondition.Reason, "Reconcile",
 			"Refusing to reconcile a resource with conflicting controller ownership: %s", ownershipCondition.Message)
@@ -509,7 +508,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 				if found {
 					unusedTarget = max(0, target-ptr.Deref(lwsObj.Spec.Replicas, 1))
 				}
-				unusedScaled, readErr = r.lowerWorkloadReplicas(ctx, dynamoComponentDeployment, unused, unusedTarget)
+				unusedScaled, readErr = r.reconcileWorkloadReplicasWithoutRender(ctx, dynamoComponentDeployment, unused, unusedTarget)
 				scaleErr = stderrors.Join(scaleErr, readErr)
 				scaled = scaled || unusedScaled
 			}
@@ -692,7 +691,7 @@ func (r *DynamoComponentDeploymentReconciler) scaleDownWithoutRender(ctx context
 	if err := commonController.CheckControllerOwnership(workload, dcd, r.Scheme()); err != nil {
 		return false, false, err
 	}
-	modified, err := r.lowerWorkloadReplicas(ctx, dcd, workload, target)
+	modified, err := r.reconcileWorkloadReplicasWithoutRender(ctx, dcd, workload, target)
 	return modified, true, err
 }
 
@@ -703,9 +702,9 @@ type workloadScaleDownRecovery struct {
 	Replicas   int32 `json:"replicas"`
 }
 
-// lowerWorkloadReplicas lowers a live workload, or restores replicas removed by an
+// reconcileWorkloadReplicasWithoutRender lowers a live workload, or restores replicas removed by an
 // earlier generation's canceled drain. Both changes use the observed resourceVersion.
-func (r *DynamoComponentDeploymentReconciler) lowerWorkloadReplicas(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object, target int32) (bool, error) {
+func (r *DynamoComponentDeploymentReconciler) reconcileWorkloadReplicasWithoutRender(ctx context.Context, dcd *nvidiacomv1beta1.DynamoComponentDeployment, workload client.Object, target int32) (bool, error) {
 	var liveReplicas *int32
 	switch w := workload.(type) {
 	case *appsv1.Deployment:

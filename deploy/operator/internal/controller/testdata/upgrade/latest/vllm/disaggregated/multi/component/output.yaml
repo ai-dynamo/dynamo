@@ -1064,11 +1064,13 @@ status:
     reason: $ignore
     status: 'False'
     type: Available
+    observedGeneration: 1
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
+    observedGeneration: 1
   observedGeneration: 1
 ---
 apiVersion: nvidia.com/v1beta1
@@ -1127,11 +1129,13 @@ status:
     reason: $ignore
     status: 'False'
     type: Available
+    observedGeneration: 1
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
+    observedGeneration: 1
   observedGeneration: 1
 ---
 apiVersion: nvidia.com/v1beta1
@@ -1204,11 +1208,13 @@ status:
     reason: $ignore
     status: 'False'
     type: Available
+    observedGeneration: 1
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
+    observedGeneration: 1
   observedGeneration: 1
 ---
 apiVersion: rbac.authorization.k8s.io/v1
