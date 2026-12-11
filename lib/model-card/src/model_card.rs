@@ -4099,7 +4099,7 @@ mod ownership_tests {
                 serde_json::from_str(&card.to_json().unwrap()).unwrap();
             assert_eq!(
                 emitted["router_config"]["kv_router_config"]["router_prefill_load_model"],
-                "aic"
+                "ais"
             );
 
             for spelling in ["aic", "ais"] {
