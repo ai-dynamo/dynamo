@@ -5118,14 +5118,29 @@ func mpiSSHKeyDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 							if transition == "set empty UID" {
 								value = ""
 							}
-							updated.Annotations[consts.KubeAnnotationMPISSHKeyCreated] = value
+							entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+								t.Helper()
+								annotations := current.GetAnnotations()
+								annotations[consts.KubeAnnotationMPISSHKeyCreated] = value
+								current.SetAnnotations(annotations)
+							}
 							entry.wantFieldErrors = append(entry.wantFieldErrors, field.Invalid(markerPath, value, "must match the DGD UID"))
 						}
 					case "replace":
-						updated.Annotations[consts.KubeAnnotationMPISSHKeyCreated] = "other-uid"
+						entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+							t.Helper()
+							annotations := current.GetAnnotations()
+							annotations[consts.KubeAnnotationMPISSHKeyCreated] = "other-uid"
+							current.SetAnnotations(annotations)
+						}
 						entry.wantFieldErrors = field.ErrorList{field.Invalid(markerPath, "other-uid", apivalidation.FieldImmutableErrorMsg)}
 					case "remove":
-						delete(updated.Annotations, consts.KubeAnnotationMPISSHKeyCreated)
+						entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+							t.Helper()
+							annotations := current.GetAnnotations()
+							delete(annotations, consts.KubeAnnotationMPISSHKeyCreated)
+							current.SetAnnotations(annotations)
+						}
 						entry.wantFieldErrors = field.ErrorList{field.Invalid(markerPath, nil, apivalidation.FieldImmutableErrorMsg)}
 					}
 

@@ -30,6 +30,7 @@ import (
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/rest"
@@ -239,9 +240,12 @@ func (r *DynamoGraphDeploymentReconciler) persistWorkloadProgramResult(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	result workloadProgramResult,
 ) error {
-	dgd.Status = result.Status
-	if err := r.Status().Update(ctx, dgd); err != nil {
-		return fmt.Errorf("update DynamoGraphDeployment status: %w", err)
+	// Metadata-only progress needs no status write when the stored status already matches.
+	if !equality.Semantic.DeepEqual(dgd.Status, result.Status) {
+		dgd.Status = result.Status
+		if err := r.Status().Update(ctx, dgd); err != nil {
+			return fmt.Errorf("update DynamoGraphDeployment status: %w", err)
+		}
 	}
 	if r.Recorder != nil {
 		for _, event := range result.Events {
