@@ -47,7 +47,8 @@ from dynamo.common.ais_perf_model import config_to_dict, load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
-from dynamo.planner.config.defaults import MAX_POLICY_FLEETS, SLAPlannerDefaults
+from dynamo.planner.config.defaults import SLAPlannerDefaults
+from dynamo.planner.config.fleet_bounds import MAX_POLICY_FLEETS, feasible_fleet_count
 from dynamo.planner.plugins.registry.config import PluginRegistrationConfig
 from dynamo.planner.plugins.types import HoldPolicy
 
@@ -3271,16 +3272,28 @@ class PlannerConfig(BaseModel):
                         f"{policy} refuses feedback older than 10 s; "
                         "burst_scaling.signals.lag_scrapes must be 1"
                     )
-            if (
-                self.mode == "disagg"
-                and self.max_gpu_budget <= 0
-                and settings.max_replicas**2 > MAX_POLICY_FLEETS
-            ):
-                raise ValueError(
-                    f"{policy}.max_replicas={settings.max_replicas} leaves more "
-                    f"than {MAX_POLICY_FLEETS} fleets without a GPU budget; "
-                    "lower it or set max_gpu_budget"
+            if self.max_gpu_budget <= 0:
+                # Without a GPU budget the replica bounds alone limit the
+                # fleets, so their number is known here. With one it depends
+                # on the GPUs of a worker: the policy counts them when it is
+                # built.
+                disagg = self.mode == "disagg"
+                fleets = feasible_fleet_count(
+                    topology=self.mode,
+                    gpu_budget=2 * settings.max_replicas,
+                    prefill_gpus=1 if disagg else 0,
+                    decode_gpus=1,
+                    min_prefill=max(1, self.effective_prefill_min_endpoint),
+                    max_prefill=settings.max_replicas,
+                    min_decode=max(1, self.effective_decode_min_endpoint),
+                    max_decode=settings.max_replicas,
                 )
+                if fleets > MAX_POLICY_FLEETS:
+                    raise ValueError(
+                        f"{policy}.max_replicas={settings.max_replicas} leaves "
+                        f"more than {MAX_POLICY_FLEETS} fleets without a GPU "
+                        "budget; lower it or set max_gpu_budget"
+                    )
             errors = self.fleet_policy_endpoint_errors(*self.active_min_endpoints())
             if errors:
                 raise ValueError("; ".join(errors))

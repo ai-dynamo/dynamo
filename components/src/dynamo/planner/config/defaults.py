@@ -19,10 +19,6 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel
 
-# Most fleets a whole-fleet scaling policy enumerates; more means that its
-# replica bounds were left open.
-MAX_POLICY_FLEETS = 100_000
-
 
 class BasePlannerDefaults:
     # Namespace from DYN_NAMESPACE env var (injected by operator as "{k8s_namespace}-{dgd_name}")

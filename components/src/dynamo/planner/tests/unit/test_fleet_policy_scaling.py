@@ -22,7 +22,7 @@ from dynamo.common.forward_pass_metrics import (
 )
 from dynamo.common.forward_pass_metrics import encode as encode_fpm
 from dynamo.planner.config.decision_endpoint import decision_endpoint_origin
-from dynamo.planner.config.defaults import MAX_POLICY_FLEETS
+from dynamo.planner.config.fleet_bounds import MAX_POLICY_FLEETS, feasible_fleet_count
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core import agent_scaling, mpc_scaling
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
@@ -297,6 +297,20 @@ def test_a_fleet_policy_refuses_a_config_it_cannot_run_under(
         config(**{name: value for name, value in values.items() if value is not None})
 
 
+def test_the_fleet_limit_counts_the_minimum_endpoints(stub_perf_model):
+    unbudgeted = {
+        "mode": "disagg",
+        "max_gpu_budget": -1,
+        "ais_perf_model": PERF_MODEL,
+        "mpc_scaling": {**MPC, "max_replicas": 317},
+    }
+
+    # 317 x 317 fleets from minimums of one, 316 x 316 from minimums of two.
+    with pytest.raises(ValidationError, match="lower it or set max_gpu_budget"):
+        config(**unbudgeted)
+    assert config(**unbudgeted, min_endpoint=2).mpc_scaling.max_replicas == 317
+
+
 def test_a_quoted_enabled_sets_the_tick_as_an_unquoted_one_does():
     quoted = config(
         agent_scaling={**AGENT, "enabled": "true", "adjustment_interval_seconds": 7}
@@ -513,6 +527,39 @@ async def test_a_runtime_change_of_the_budget_rebuilds_the_policy(agent_client):
     assert plugin._policy() is not first
     assert effects.scale_to.num_decode == 3
     assert "p=0,d=3" in agent_client[-1]["questions"]["fleet"]["criteria"]
+
+
+async def test_a_runtime_change_of_the_sla_rebuilds_the_policy_and_its_scorer(
+    agent_client,
+):
+    planner = config(agent_scaling=FRONTEND_AGENT)
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+    plugin = engine._builtins["agent_propose"]
+    series = frontend_series(90)
+    engine.attach_live_signals(series)
+
+    async def ticks(tick, steps):
+        for _ in range(steps):
+            series.advance(tick.at_s)
+            effects = await engine.tick(tick, tick_input(tick.at_s))
+            tick = effects.next_tick
+        return effects
+
+    decided = await ticks(engine.initial_tick(0.0), 2)
+    first, scorer = plugin._policy(), plugin._frontend_feedback
+    assert agent_client[-1]["state"]["context"]["slo"]["ttft_ms"] == 100.0
+
+    planner.ttft_ms = 200.0
+    restarted = await ticks(decided.next_tick, 1)
+    # The new scorer reads the scrapes that begin from now on.
+    assert "agent_scale_no_feedback" in restarted.diagnostics.short_circuit_reason
+    await ticks(restarted.next_tick, 1)
+    await engine.shutdown()
+
+    assert plugin._policy() is not first
+    assert plugin._frontend_feedback is not scorer
+    assert plugin._frontend_feedback._ttft_ms == 200.0
+    assert agent_client[-1]["state"]["context"]["slo"]["ttft_ms"] == 200.0
 
 
 async def test_a_policys_shutdown_error_is_raised_after_the_plugins_shut_down(
@@ -791,6 +838,44 @@ def test_fleets_are_not_enumerated_beyond_the_limit():
             max_decode=1000,
             max_total=10**6,
         )
+
+
+def test_the_limit_counts_the_fleets_the_gpu_budget_leaves():
+    # 400 x 400 replica bounds, of which a budget of 400 GPUs leaves 79,800.
+    fleets = feasible_fleets(
+        topology="disagg",
+        gpu_budget=400,
+        prefill_gpus=1,
+        decode_gpus=1,
+        max_prefill=400,
+        max_decode=400,
+        max_total=800,
+    )
+
+    assert len(fleets) == 79_800
+
+
+@pytest.mark.parametrize("topology", ["agg", "disagg"])
+@pytest.mark.parametrize("gpu_budget", [8, 24, 41])
+@pytest.mark.parametrize("bounds", [(1, 4, 1, 6), (2, 3, 3, 16), (1, None, 2, None)])
+@pytest.mark.parametrize("totals", [(1, None), (4, 7)])
+def test_the_count_of_fleets_is_the_number_enumerated(
+    topology, gpu_budget, bounds, totals
+):
+    limits = {
+        "topology": topology,
+        "gpu_budget": gpu_budget,
+        "prefill_gpus": 4 if topology == "disagg" else 0,
+        "decode_gpus": 8,
+        "min_prefill": bounds[0],
+        "max_prefill": bounds[1],
+        "min_decode": bounds[2],
+        "max_decode": bounds[3],
+        "min_total": totals[0],
+        "max_total": totals[1],
+    }
+
+    assert feasible_fleet_count(**limits) == len(feasible_fleets(**limits))
 
 
 async def test_an_answer_outside_the_options_is_not_applied():

@@ -148,8 +148,9 @@ class _PolicyEnginePropose:
         self._capabilities = capabilities
         self._clock = clock
         self._engine: Any = None
-        # The limits the policy was built with; a runtime update changes them.
-        self._built_for: Optional[tuple[int, int, int]] = None
+        # The limits and objectives the policy was built with; a runtime
+        # update changes them.
+        self._built_for: Optional[tuple[float, ...]] = None
         self._feedback_seen = False
         self._warned = False
         # Telemetry samples finer than the policy's interval, until they
@@ -171,29 +172,37 @@ class _PolicyEnginePropose:
     def _build(self) -> Any:
         raise NotImplementedError
 
-    def _limits_key(self) -> tuple[int, int, int]:
+    def _built_from(self) -> tuple[float, ...]:
+        """What a policy and its feedback scorer copy from the config when
+        they are built, and a runtime update can change."""
         config = self._config
         return (
             config.max_gpu_budget,
             config.effective_prefill_min_endpoint,
             config.effective_decode_min_endpoint,
+            config.ttft_ms,
+            config.itl_ms,
         )
 
     def _policy(self) -> Any:
         # Built on first use: the workers' capabilities can arrive after the
         # planner's engine is constructed.
         if self._engine is None:
-            self._built_for = self._limits_key()
+            self._built_for = self._built_from()
             self._engine = self._build()
         return self._engine
 
     async def _rebuild_for_new_limits(self) -> None:
-        """Build the policy again when the GPU budget or the minimum
-        endpoints were changed at runtime: the fleets it may choose are
-        fixed when it is built. It starts again from the feedback at hand."""
-        if self._engine is None or self._built_for == self._limits_key():
+        """Build the policy again when the GPU budget, the minimum endpoints
+        or the SLA targets were changed at runtime: the fleets it may choose
+        and the objectives it and its feedback scorer judge by are fixed
+        when they are built. It starts again from the feedback at hand."""
+        if self._engine is None or self._built_for == self._built_from():
             return
-        log.info("%s: the fleet limits changed; rebuilding the policy", self.plugin_id)
+        log.info(
+            "%s: the fleet limits or the SLA targets changed; rebuilding the policy",
+            self.plugin_id,
+        )
         retired, self._engine = self._engine, None
         self._frontend_feedback = None
         self._feedback_seen = False

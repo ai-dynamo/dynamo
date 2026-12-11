@@ -311,8 +311,10 @@ Requirements and limits:
   `agent_scaling` does that without asking the model.
 - On 24 short traces of the Autoscaling Gym, `mpc_scaling` on the emulated frontend series
   reached 97% of the goodput per GPU it reaches on telemetry feedback (77% on the worst trace).
-- The sections are fixed at startup. A runtime change of the GPU budget or of the minimum
-  endpoints applies from the next decision; a minimum above `max_replicas` is rejected.
+- The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
+  or the SLA targets builds the policy again: it applies from the next decision, and a policy
+  on frontend feedback first waits for the scrapes that begin after the change. A minimum above
+  `max_replicas` is rejected.
 
 | Next | Guide |
 |---|---|
