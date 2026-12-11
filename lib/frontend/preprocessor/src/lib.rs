@@ -4732,19 +4732,23 @@ impl OpenAIPreprocessor {
                     message,
                 ));
             }
-            // Collect first: a mapped iterator inside the stream fails the async
-            // trait's `Send` check. `buffered` keeps request order for the zip.
             let dim_fetches: Vec<_> = url_passthrough_images
                 .iter()
-                .map(|(mm_hash, url)| {
-                    Self::fetch_image_dims(*mm_hash, url, self.routing_image_dimension_policy)
+                .enumerate()
+                .map(|(index, (mm_hash, url))| {
+                    let fetch =
+                        Self::fetch_image_dims(*mm_hash, url, self.routing_image_dimension_policy);
+                    async move { (index, fetch.await) }
                 })
                 .collect();
-            let dim_results: Vec<_> = futures::stream::iter(dim_fetches)
-                .buffered(MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST)
+            let mut dim_results: Vec<_> = futures::stream::iter(dim_fetches)
+                .buffer_unordered(MAX_CONCURRENT_DIM_FETCHES_PER_REQUEST)
                 .collect()
                 .await;
-            for ((mm_hash, url), dim_res) in url_passthrough_images.into_iter().zip(dim_results) {
+            dim_results.sort_unstable_by_key(|(index, _)| *index);
+            for ((mm_hash, url), (_, dim_res)) in
+                url_passthrough_images.into_iter().zip(dim_results)
+            {
                 match dim_res {
                     Ok((w, h)) => {
                         // `image_tokens` is `None` for request-budgeted counters and after a failed count.

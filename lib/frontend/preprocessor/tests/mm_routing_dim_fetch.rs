@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -22,6 +22,7 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_runtime::error::{DynamoError, ErrorType};
+use tokio::sync::Notify;
 
 const IMAGE_WIDTH: u32 = 64;
 const IMAGE_HEIGHT: u32 = 48;
@@ -45,6 +46,7 @@ struct FetchCounters {
     total: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    seventeenth_request: Notify,
 }
 
 struct ImageServer {
@@ -55,39 +57,51 @@ struct ImageServer {
 #[derive(Clone)]
 struct ServerState {
     counters: Arc<FetchCounters>,
-    png: Arc<Vec<u8>>,
 }
 
-async fn serve_image(State(state): State<ServerState>) -> impl IntoResponse {
+async fn serve_image(
+    State(state): State<ServerState>,
+    Path((_name, index)): Path<(String, u32)>,
+) -> impl IntoResponse {
     let counters = &state.counters;
-    counters.total.fetch_add(1, Ordering::SeqCst);
+    let total = counters.total.fetch_add(1, Ordering::SeqCst) + 1;
+    if total == 17 {
+        counters.seventeenth_request.notify_one();
+    }
     let now = counters.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     counters.max_in_flight.fetch_max(now, Ordering::SeqCst);
+    if index == 0 {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            counters.seventeenth_request.notified(),
+        )
+        .await
+        .expect("the seventeenth fetch starts while the first is waiting");
+    }
     tokio::time::sleep(Duration::from_millis(100)).await;
     counters.in_flight.fetch_sub(1, Ordering::SeqCst);
 
-    let len = state.png.len();
+    let mut png = Vec::new();
+    image::RgbImage::new(IMAGE_WIDTH + index, IMAGE_HEIGHT + index)
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let len = png.len();
     (
         StatusCode::PARTIAL_CONTENT,
         [
             (header::CONTENT_TYPE, "image/png".to_string()),
             (header::CONTENT_RANGE, format!("bytes 0-{}/{len}", len - 1)),
         ],
-        state.png.as_ref().clone(),
+        png,
     )
 }
 
 async fn start_image_server() -> ImageServer {
-    let mut png = Vec::new();
-    image::RgbImage::new(IMAGE_WIDTH, IMAGE_HEIGHT)
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
     let counters = Arc::new(FetchCounters::default());
     let app = Router::new()
-        .route("/img/{name}", get(serve_image))
+        .route("/img/{name}/{index}", get(serve_image))
         .with_state(ServerState {
             counters: counters.clone(),
-            png: Arc::new(png),
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -122,7 +136,7 @@ fn request_with_images(urls: &[String]) -> NvCreateChatCompletionRequest {
 
 fn image_urls(server: &ImageServer, test: &str, count: usize) -> Vec<String> {
     (0..count)
-        .map(|i| format!("http://127.0.0.1:{}/img/{test}-{i}.png", server.port))
+        .map(|i| format!("http://127.0.0.1:{}/img/{test}/{i}", server.port))
         .collect()
 }
 
@@ -152,14 +166,21 @@ async fn bounds_concurrent_image_dimension_fetches() {
     let request = request_with_images(&image_urls(&server, "bounded", 48));
 
     let mut builder = PreprocessedRequest::builder();
-    let entries = preprocessor
-        .gather_multi_modal_data(&request, &mut builder, None, &[])
-        .await
-        .expect("a request under the image limit succeeds");
+    let entries = tokio::time::timeout(
+        Duration::from_secs(10),
+        preprocessor.gather_multi_modal_data(&request, &mut builder, None, &[]),
+    )
+    .await
+    .expect("dimension fetching finishes without holding completed slots")
+    .expect("a request under the image limit succeeds");
 
     assert_eq!(entries.len(), 48);
-    for entry in &entries {
-        assert_eq!((entry.width, entry.height), (IMAGE_WIDTH, IMAGE_HEIGHT));
+    for (index, entry) in entries.iter().enumerate() {
+        let index = index as u32;
+        assert_eq!(
+            (entry.width, entry.height),
+            (IMAGE_WIDTH + index, IMAGE_HEIGHT + index),
+        );
     }
     assert_eq!(server.counters.total.load(Ordering::SeqCst), 48);
     let max_in_flight = server.counters.max_in_flight.load(Ordering::SeqCst);
