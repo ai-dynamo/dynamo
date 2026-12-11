@@ -413,6 +413,18 @@ def test_pd_connector_importable_from_module_path():
     assert module.PdConnector.__name__ == "PdConnector"
 
 
+def _pd_connector_children(*classes):
+    """Stand in for MultiConnector.__init__: mocked children plus the
+    per-request state the real initializer sets up."""
+
+    def init(self, vllm_config, role, kv_cache_config):
+        self._connectors = [Mock(spec=cls) for cls in classes]
+        self._requests_to_connector = {}
+        self._extra_async_saves = {}
+
+    return init
+
+
 @pytest.mark.parametrize("offload", ["_LMCacheConnectorV1", "_FlexKVConnectorV1"])
 def test_pd_connector_checks_connector_order(monkeypatch, offload):
     """Test PdConnector takes LMCache or FlexKV first and NIXL second."""
@@ -421,22 +433,104 @@ def test_pd_connector_checks_connector_order(monkeypatch, offload):
     if offload_cls is None:
         pytest.skip(f"{offload} is not available in this vLLM build")
 
-    def children(*classes):
-        def init(self, vllm_config, role, kv_cache_config):
-            self._connectors = [Mock(spec=cls) for cls in classes]
-
-        return init
-
     monkeypatch.setattr(
-        pd.MultiConnector, "__init__", children(offload_cls, pd.NixlConnector)
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(offload_cls, pd.NixlConnector),
     )
     pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
 
     monkeypatch.setattr(
-        pd.MultiConnector, "__init__", children(pd.NixlConnector, offload_cls)
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(pd.NixlConnector, offload_cls),
     )
     with pytest.raises(TypeError, match="first connector"):
         pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
+
+
+@pytest.mark.parametrize("offload", ["_LMCacheConnectorV1", "_FlexKVConnectorV1"])
+def test_pd_connector_records_offload_hits(monkeypatch, offload):
+    """Test PdConnector records the offloading child as the owner of each hit,
+    so the scheduler's get_loaded_kv_cache_group_ids lookup finds it."""
+    pd = importlib.import_module("dynamo.vllm.pd_connector")
+    offload_cls = getattr(pd, offload)
+    if offload_cls is None:
+        pytest.skip(f"{offload} is not available in this vLLM build")
+
+    monkeypatch.setattr(
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(offload_cls, pd.NixlConnector),
+    )
+    connector = pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
+    offload_child, nixl_child = connector._connectors
+
+    matches = {
+        "hit-async": (512, True),
+        "hit-sync": (256, False),
+        "miss": (0, False),
+        "pending": (None, False),
+    }
+    requests = {rid: SimpleNamespace(request_id=rid) for rid in matches}
+    offload_child.get_num_new_matched_tokens.side_effect = (
+        lambda request, num_computed_tokens: matches[request.request_id]
+    )
+
+    for i, (rid, request) in enumerate(requests.items()):
+        num_computed_tokens = 16 * i
+        assert (
+            connector.get_num_new_matched_tokens(request, num_computed_tokens)
+            == matches[rid]
+        )
+        offload_child.get_num_new_matched_tokens.assert_called_with(
+            request, num_computed_tokens
+        )
+    nixl_child.get_num_new_matched_tokens.assert_not_called()
+    assert connector._requests_to_connector == {"hit-async": 0, "hit-sync": 0}
+
+    matches["pending"] = (128, True)
+    connector.get_num_new_matched_tokens(requests["pending"], 0)
+    assert connector._requests_to_connector == {
+        "hit-async": 0,
+        "hit-sync": 0,
+        "pending": 0,
+    }
+
+    group_ids = {"hit-async": (0,), "hit-sync": (0, 1), "pending": (1,)}
+    offload_child.get_loaded_kv_cache_group_ids.side_effect = lambda request: group_ids[
+        request.request_id
+    ]
+    for rid, expected in group_ids.items():
+        assert connector.get_loaded_kv_cache_group_ids(requests[rid]) == expected
+    nixl_child.get_loaded_kv_cache_group_ids.assert_not_called()
+
+    # Cache-hit sources come from the offloading child, per request, instead
+    # of the base connector's EXTERNAL_UNSPECIFIED fallback. CacheHitSource is
+    # a StrEnum, so its values stand in for the members.
+    hit_sources = {
+        "hit-async": {"host": 384, "disk": 128},
+        "hit-sync": {"host": 256},
+        "pending": {"disk": 128},
+    }
+    offload_child.get_external_cache_hit_sources.side_effect = (
+        lambda request, num_external_tokens: hit_sources[request.request_id]
+    )
+    for rid, expected in hit_sources.items():
+        num_external_tokens = sum(expected.values())
+        assert (
+            connector.get_external_cache_hit_sources(requests[rid], num_external_tokens)
+            == expected
+        )
+        offload_child.get_external_cache_hit_sources.assert_called_with(
+            requests[rid], num_external_tokens
+        )
+    nixl_child.get_external_cache_hit_sources.assert_not_called()
+
+    for child in connector._connectors:
+        child.request_finished.return_value = (False, None)
+    connector.request_finished(requests["hit-async"], [])
+    assert connector._requests_to_connector == {"hit-sync": 0, "pending": 0}
 
 
 # _uses_nixl_connector / _reject_dynamo_connector tests
