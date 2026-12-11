@@ -293,6 +293,7 @@ type ComponentReconcileResult struct {
 	message              string
 	serviceReplicaStatus *nvidiacomv1beta1.ComponentReplicaStatus
 	gpuShape             *dynamo.GPUShape
+	preserveReadiness    bool
 }
 
 func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
@@ -378,6 +379,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		// Reject stale DCD intent before the replica write, including a canceled drain.
 		current, checkErr := r.scaleDownTargetIsCurrent(ctx, dynamoComponentDeployment)
 		if checkErr != nil || !current {
+			result.preserveReadiness = true
 			return result, stderrors.Join(err, checkErr)
 		}
 		if found {
@@ -557,7 +559,13 @@ func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerS
 	}
 	for _, name := range names {
 		set := &leaderworkersetv1.LeaderWorkerSet{Name: name, Namespace: dcd.Namespace}
-		found, readErr := r.readOwnedWorkload(ctx, dcd, set)
+		var found bool
+		var readErr error
+		if name == selectedName {
+			found, readErr = r.readOwnedWorkload(ctx, dcd, set)
+		} else {
+			set, found, readErr = r.getUnselectedLeaderWorkerSet(ctx, r.Client, dcd, selectedName)
+		}
 		scaleErr = stderrors.Join(scaleErr, readErr)
 		if !found {
 			continue
@@ -581,6 +589,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileUnrenderableLeaderWorkerS
 	// Check the live DCD once immediately before attempting the independent drains.
 	current, checkErr := r.scaleDownTargetIsCurrent(ctx, dcd)
 	if checkErr != nil || !current {
+		result.preserveReadiness = true
 		return result, stderrors.Join(renderErr, scaleErr, checkErr)
 	}
 	for _, set := range sets {
@@ -634,9 +643,11 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditionAndServiceReplic
 
 	meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, availableCondition)
 
-	// A failed dependency read supplies no new workload readiness observation.
-	if reconciled || componentReconcileResult.serviceReplicaStatus != nil {
+	// Replica counts can be observed even when a failed intent check leaves readiness unchanged.
+	if (reconciled || componentReconcileResult.serviceReplicaStatus != nil) && !componentReconcileResult.preserveReadiness {
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, componentReadyCondition)
+	}
+	if reconciled || componentReconcileResult.serviceReplicaStatus != nil {
 		dynamoComponentDeployment.Status.Component = componentReconcileResult.serviceReplicaStatus
 	}
 	if reconciled {

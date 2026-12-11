@@ -375,49 +375,67 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 	}
 }
 
-func TestDCDDrainsOwnedLegacyLWSDespiteForeignSelectedName(t *testing.T) {
+func TestDCDDrainsOwnedLWSDespiteForeignOtherName(t *testing.T) {
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
 	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
-	t.Log("Create an unrenderable DCD with an owned legacy LWS and a foreign bounded LWS")
-	ctx := context.Background()
-	dcd := multinodeLWSTestDCD(t, strings.Repeat("a", 49))
-	dcd.Generation = 2
-	dcd.Spec.Replicas = new(int32(0))
-	dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
-	dcd.Status.ObservedGeneration = 1
-	controller_common.AddFinalizer(dcd)
-	legacy := &leaderworkersetv1.LeaderWorkerSet{
-		Name: legacyLeaderWorkerSetName(dcd.Name), Namespace: dcd.Namespace,
-		Spec:            leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
-		Status:          leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1},
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))},
-	}
-	foreign := &leaderworkersetv1.LeaderWorkerSet{
-		Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace,
-		Spec:            leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(multinodeLWSTestDCD(t, "foreign"), v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))},
-	}
-	reconciler := multinodeLWSTestReconciler(dcd, legacy, foreign)
-	reconciler.RuntimeConfig.Gate = features.Gates{Checkpoint: true, LWS: true}
+	for _, foreignSelected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("foreignSelected=%t", foreignSelected), func(t *testing.T) {
+			t.Log("Create an unrenderable DCD with one owned LWS and one foreign LWS")
+			ctx := context.Background()
+			dcd := multinodeLWSTestDCD(t, strings.Repeat("a", 49))
+			dcd.Generation = 2
+			dcd.Spec.Replicas = new(int32(0))
+			dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
+			dcd.Spec.PodTemplate.Annotations = map[string]string{commonconsts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"}
+			dcd.Status.ObservedGeneration = 1
+			controller_common.AddFinalizer(dcd)
+			ownedName, foreignName := leaderworkerset.Name(dcd.Name), legacyLeaderWorkerSetName(dcd.Name)
+			if foreignSelected {
+				ownedName, foreignName = foreignName, ownedName
+			}
+			owned := &leaderworkersetv1.LeaderWorkerSet{
+				Name: ownedName, Namespace: dcd.Namespace,
+				Spec:            leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+				Status:          leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 1},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))},
+			}
+			foreign := &leaderworkersetv1.LeaderWorkerSet{
+				Name: foreignName, Namespace: dcd.Namespace,
+				Spec:            leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(1))},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(multinodeLWSTestDCD(t, "foreign"), v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))},
+			}
+			reconciler := multinodeLWSTestReconciler(dcd, owned, foreign)
+			reconciler.RuntimeConfig.Gate = features.Gates{Checkpoint: true, LWS: true}
 
-	t.Log("Reconcile both names and preserve the collision error")
-	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
-	require.ErrorContains(t, err, "already owned by another DynamoComponentDeployment")
-	require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(legacy), legacy))
-	require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(foreign), foreign))
-	require.Equal(t, int32(0), *legacy.Spec.Replicas)
-	require.Equal(t, int32(1), *foreign.Spec.Replicas)
+			t.Log("Drain the owned workload and reject ownership only at the selected name")
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
+			if foreignSelected {
+				require.ErrorContains(t, err, "already owned by another DynamoComponentDeployment")
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(owned), owned))
+			require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(foreign), foreign))
+			require.Equal(t, int32(0), *owned.Spec.Replicas)
+			require.Equal(t, int32(1), *foreign.Spec.Replicas)
 
-	t.Log("Check failure status includes the observed owned legacy replicas")
-	require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(dcd), dcd))
-	require.NotNil(t, dcd.Status.Component)
-	require.Equal(t, int32(1), dcd.Status.Component.Replicas)
-	require.Equal(t, []string{legacy.Name}, dcd.Status.Component.ComponentNames)
-	require.Equal(t, int64(1), dcd.Status.ObservedGeneration)
-	available := meta.FindStatusCondition(dcd.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
-	require.NotNil(t, available)
-	require.Equal(t, dcd.Generation, available.ObservedGeneration)
-	require.Contains(t, available.Message, "already owned")
+			t.Log("Publish the owned replica counts and advance generation only without a selected-name collision")
+			require.NoError(t, reconciler.Get(ctx, client.ObjectKeyFromObject(dcd), dcd))
+			require.NotNil(t, dcd.Status.Component)
+			require.Equal(t, int32(1), dcd.Status.Component.Replicas)
+			require.Equal(t, []string{owned.Name}, dcd.Status.Component.ComponentNames)
+			available := meta.FindStatusCondition(dcd.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
+			require.NotNil(t, available)
+			if foreignSelected {
+				require.Equal(t, int64(1), dcd.Status.ObservedGeneration)
+				require.Equal(t, dcd.Generation, available.ObservedGeneration)
+				require.Contains(t, available.Message, "already owned")
+			} else {
+				require.Equal(t, dcd.Generation, dcd.Status.ObservedGeneration)
+				require.Equal(t, dcdReasonScaledDownWithoutRender, available.Reason)
+			}
+		})
+	}
 }
 
 func normalizeLeaderWorkerSetForCompare(lws *leaderworkersetv1.LeaderWorkerSet) *leaderworkersetv1.LeaderWorkerSet {
@@ -4128,18 +4146,25 @@ func TestDCDScaleDownChecksLiveIntent(t *testing.T) {
 				dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
 				dcd.Spec.PodTemplate.Annotations = map[string]string{commonconsts.SnapshotCandidateCompatibilityHashAnnotation: "compatibility-v1"}
 				dcd.Status.ObservedGeneration = 1
+				ready := metav1.Condition{
+					Type:   v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+					Status: metav1.ConditionTrue, Reason: "ComponentReady", Message: "DynamoComponent is ready",
+				}
+				meta.SetStatusCondition(&dcd.Status.Conditions, ready)
 				controller_common.AddFinalizer(dcd)
 				if !multinode {
 					dcd.Spec.Multinode = nil
 				}
 				var workload client.Object = &appsv1.Deployment{
 					Name: dcd.Name, Namespace: dcd.Namespace,
-					Spec: appsv1.DeploymentSpec{Replicas: new(int32(2))},
+					Spec:   appsv1.DeploymentSpec{Replicas: new(int32(2))},
+					Status: appsv1.DeploymentStatus{Replicas: 2, ReadyReplicas: 2},
 				}
 				if multinode {
 					workload = &leaderworkersetv1.LeaderWorkerSet{
 						Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace,
-						Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(2))},
+						Spec:   leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(int32(2))},
+						Status: leaderworkersetv1.LeaderWorkerSetStatus{Replicas: 2, ReadyReplicas: 2},
 					}
 				}
 				workload.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))})
@@ -4193,6 +4218,16 @@ func TestDCDScaleDownChecksLiveIntent(t *testing.T) {
 				}
 				require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(dcd), dcd))
 				require.Equal(t, int64(1), dcd.Status.ObservedGeneration)
+
+				t.Log("Publish observed counts without clearing readiness after the rejected live check")
+				require.NotNil(t, dcd.Status.Component)
+				require.Equal(t, int32(2), dcd.Status.Component.Replicas)
+				require.Equal(t, int32(2), *dcd.Status.Component.ReadyReplicas)
+				condition := meta.FindStatusCondition(dcd.Status.Conditions, ready.Type)
+				require.NotNil(t, condition)
+				require.Equal(t, ready.Status, condition.Status)
+				require.Equal(t, ready.Reason, condition.Reason)
+				require.Equal(t, ready.Message, condition.Message)
 			})
 		}
 	}
