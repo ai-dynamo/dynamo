@@ -249,8 +249,14 @@ def test_native_renderer_tokenizer_skips_template_lookup(metadata):
         }
     else:
         request["responses_history_phases"] = ["commentary"]
+    # Production always passes a ModelConfig; without one, the wrapper's
+    # model_config=None fallback would hide a missing native-renderer check.
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="mistral"))
     _, _, _, rendered, params = _prepare_request(
-        request, tokenizer=SimpleNamespace(), tool_parser_class=None
+        request,
+        tokenizer=SimpleNamespace(),
+        tool_parser_class=None,
+        model_config=model_config,
     )
     assert params.chat_template is None
     assert rendered[0]["content"] == "Read a file"
