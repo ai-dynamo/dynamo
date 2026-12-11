@@ -3,23 +3,23 @@
 
 use super::super::input::PromptRequest;
 use super::reservations::{
-    Reservation, ReservationClaim, ReservationIndexObserver, sweep_reservation_index,
+    sweep_reservation_index, Reservation, ReservationClaim, ReservationIndexObserver,
 };
 use super::*;
 use crate::config::RouterConfig;
-use crate::kv_hints::{KvCopySource, KvTransferCandidateSource, kv_copy_locations};
+use crate::kv_hints::{kv_copy_locations, KvCopySource, KvTransferCandidateSource};
 use crate::protocols::RoutingConstraints;
 use crate::replication::HostReplicaChannels;
 use crate::test_utils::{test_core_with, test_router_config};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_kv_indexer::testing::store_event;
 use dynamo_kv_indexer::RemotePrimary;
 use dynamo_kv_indexer::ResidencyOwnerKeyExt;
-use dynamo_kv_indexer::testing::store_event;
 use dynamo_session_affinity::SessionAffinityMode;
 use dynamo_slot_tracker::{ActiveSequenceEvent, ActiveSequenceEventData};
 use dynamo_worker_selection::experimental::resident_blocks::{
-    CacheOwnerCapacity, RESIDENT_BLOCKS, ResidentBlocksByRow,
+    CacheOwnerCapacity, ResidentBlocksByRow, RESIDENT_BLOCKS,
 };
 use dynamo_worker_selection::host::SelectionConfigHostExt;
 use dynamo_worker_selection::{
@@ -179,7 +179,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         total_kv_blocks: None,
         cache_owner_capacity_blocks: None,
         stable_routing_id: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         taints: HashSet::new(),
         topology_domains: HashMap::new(),
         kv_transfer_domain: None,
@@ -210,7 +210,7 @@ fn prompt() -> PromptRequest {
         isl_tokens: None,
         lora_name: None,
         cache_namespace: None,
-        is_eagle: None,
+        lookahead_tokens: None,
     }
 }
 
@@ -561,7 +561,7 @@ async fn hint_fixture_on(
     prompt_tokens: u32,
     configure: impl Fn(&mut WorkerRequest),
 ) -> (SelectionCore, Arc<SelectionEntry>, Vec<u32>) {
-    use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+    use dynamo_kv_hashing::routing::{compute_block_hash_for_seq, BlockHashOptions};
     use dynamo_kv_indexer::KvIndexerInterface;
 
     for worker_id in [1, 2] {
@@ -704,10 +704,10 @@ fn cache_owner(slot: u8) -> dynamo_router_protocol::identity::CacheOwnerId {
 #[tokio::test]
 async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
     use dynamo_kv_events::event::RouterEvent;
-    use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_hashing::routing::{
-        BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+        compute_block_hash_for_seq, compute_seq_hash_for_block, BlockHashOptions,
     };
+    use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_indexer::{
         ResidencyProjection, ResidencyRoutingSnapshot, RouterHintSourceMetadata,
     };
@@ -817,7 +817,7 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
 /// catalog instead of lingering as `Unschedulable`.
 #[tokio::test]
 async fn hint_capability_tracks_catalog_membership() {
-    use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+    use dynamo_kv_hashing::routing::{compute_block_hash_for_seq, BlockHashOptions};
     use dynamo_kv_indexer::KvIndexerInterface;
 
     let (core, entry, tokens) = hint_fixture(|_| {}).await;
@@ -1078,13 +1078,11 @@ async fn wire_explicit_pin_suppresses_affinity_context(#[case] reserve: bool) {
 async fn wire_explicit_pin_does_not_report_affinity_overlap_loss() {
     let (core, entry, tokens) = hint_fixture(|_| {}).await;
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    assert!(
-        entry
-            .scheduler
-            .set_non_max_overlap_selection_observer(Arc::new(move |request_id, event| {
-                events_tx.send((request_id.to_owned(), event)).unwrap();
-            }))
-    );
+    assert!(entry
+        .scheduler
+        .set_non_max_overlap_selection_observer(Arc::new(move |request_id, event| {
+            events_tx.send((request_id.to_owned(), event)).unwrap();
+        })));
     let target = WorkerWithDpRank::new(2, 0);
 
     let mut request = reserve_request("explicit");
@@ -1377,7 +1375,7 @@ async fn accounting_attribution_preserves_routing_identity_and_reservation_repla
             core.upsert_worker(worker(2)).await.unwrap();
             let mut prompt = prompt();
             prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
-            let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+            let expected_hashes = prompt.view().block_hashes_for_indexer(4, 0).unwrap();
             let mut operation = lease_operation(prompt.view(), "accounting", true);
             operation.accounting_attribution = attribution;
             operation.return_routing_hashes = true;
@@ -1855,7 +1853,7 @@ async fn uncached_selection_stays_uncached_after_queue_refresh_deadline() {
         8
     );
     let input = prompt();
-    let block_hashes = input.view().block_hashes_for_indexer(4, false).unwrap();
+    let block_hashes = input.view().block_hashes_for_indexer(4, 0).unwrap();
     let entry = core.entry(&default_key()).unwrap();
     assert!(entry.indexer.supports_overlap_refresh());
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -2363,13 +2361,11 @@ async fn same_selection_id_in_two_partitions_is_a_conflict() {
         .expect("first booking indexed");
     assert_eq!(entry.key.routing_group, "group-a");
     assert!(entry.scheduler.has_request("shared"));
-    assert!(
-        !core
-            .entry(&RoutingPartitionId::new("model", "group-b"))
-            .expect("entry")
-            .scheduler
-            .has_request("shared")
-    );
+    assert!(!core
+        .entry(&RoutingPartitionId::new("model", "group-b"))
+        .expect("entry")
+        .scheduler
+        .has_request("shared"));
 }
 
 #[tokio::test]
@@ -2765,11 +2761,9 @@ async fn early_peer_accounting_follows_host_policy_without_granting_eligibility(
             core.indexed_booking("early").is_some(),
             policy == ReplicaWorkerPolicy::LazyRegister
         );
-        assert!(
-            !core
-                .catalog
-                .is_schedulable(WorkerAffinityTarget::new(2, None), &default_key())
-        );
+        assert!(!core
+            .catalog
+            .is_schedulable(WorkerAffinityTarget::new(2, None), &default_key()));
         let mut request = select_request();
         request.allowed_worker_ids = Some(HashSet::from([2]));
         assert!(
@@ -3802,14 +3796,13 @@ async fn replicated_binding_steers_a_new_session_and_frees_with_the_booking() {
         .await
         .expect("booking");
     assert_eq!(response.worker_id, 2);
-    assert!(
-        core.reservation_index
-            .read()
-            .get("r2")
-            .unwrap()
-            ._affinity_lease
-            .is_some()
-    );
+    assert!(core
+        .reservation_index
+        .read()
+        .get("r2")
+        .unwrap()
+        ._affinity_lease
+        .is_some());
     core.free_reservation("r2").await.expect("free");
     assert!(core.reservation_index.read().is_empty());
 }
@@ -4036,13 +4029,11 @@ async fn catalog_updates_commit_in_order_without_exposing_candidates() {
     assert!(entry.scheduler.has_request("live"));
     let deletion = core.delete_worker(1);
     tokio::pin!(deletion);
-    assert!(
-        std::future::Future::poll(
-            deletion.as_mut(),
-            &mut std::task::Context::from_waker(std::task::Waker::noop())
-        )
-        .is_pending()
-    );
+    assert!(std::future::Future::poll(
+        deletion.as_mut(),
+        &mut std::task::Context::from_waker(std::task::Waker::noop())
+    )
+    .is_pending());
     ingress.release.notify_one();
     assert_eq!(update.await.unwrap().max_num_batched_tokens, Some(2048));
     // A capacity update must not temporarily withdraw this worker; only the
@@ -4114,7 +4105,7 @@ fn hint_config(worker_type: &str, endpoints: &[(u32, &str)]) -> SelectionWorkerC
         total_kv_blocks: None,
         cache_owner_capacity_blocks: None,
         stable_routing_id: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         taints: HashSet::new(),
         topology_domains: HashMap::new(),
         kv_transfer_domain: None,

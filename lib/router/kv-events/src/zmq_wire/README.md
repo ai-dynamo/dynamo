@@ -73,6 +73,13 @@ vLLM's `BlockStored` tuple includes the vLLM-compatible fixed prefix before
 the metadata tail, so `group_idx` and cache metadata are parsed from tail
 positions.
 
+With EAGLE or MTP, vLLM's `BlockStored` map carries `lookahead_token_ids`. For
+each block, it lists the tokens after the block that the block's hash also
+covers. The parser appends the last block's list to `token_ids` and hashes
+windows of `block_size` plus that width. If the lists differ in width, or do
+not match the tokens that follow each block, the parser hashes the blocks
+without lookahead. The parser reads this field only from map events.
+
 SGLang workers should always publish with `"format": "dynamo"` in
 `--kv-events-config`, with or without LoRA. `dynamo.sglang` adds it when no
 format is set and the installed SGLang supports it; an SGLang server started

@@ -95,6 +95,16 @@ pub struct ZmqEventNormalizer {
     /// partial tail (vLLM `--prefix-match-unit` below the block size), not a
     /// misconfiguration, and is filtered quietly instead of warned about.
     full_block_workers: FxHashSet<WorkerWithDpRank>,
+    /// Tokens after each block that the worker's registered block hashes
+    /// cover. `None` when the source declares no lookahead; then every store
+    /// passes. See [`Self::with_hash_lookahead_tokens`]. The registered
+    /// source sets it, so a snapshot leaves it out.
+    #[serde(skip)]
+    hash_lookahead_tokens: Option<u32>,
+    /// Workers already warned about a store with a different lookahead, so
+    /// each worker warns once.
+    #[serde(skip)]
+    lookahead_mismatch_workers: FxHashSet<WorkerWithDpRank>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +132,10 @@ pub enum ZmqEventFilterReason {
     NonMainAttentionGroup,
     UnlearnedGroupIdx,
     PartialBlock,
+    /// A store whose block hashes cover a different lookahead than the
+    /// worker registered. The router hashes requests with the registered
+    /// lookahead, so this store names nothing a router can match.
+    LookaheadMismatch,
 }
 
 impl ZmqEventFilterReason {
@@ -138,6 +152,7 @@ impl ZmqEventFilterReason {
             Self::NonMainAttentionGroup => "non_main_attention_group",
             Self::UnlearnedGroupIdx => "unlearned_group_idx",
             Self::PartialBlock => "partial_block",
+            Self::LookaheadMismatch => "lookahead_mismatch",
         }
     }
 }
@@ -153,6 +168,8 @@ impl ZmqEventNormalizer {
             cache_namespaces: FxHashMap::default(),
             engine_mm: mm_exclusion::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
+            hash_lookahead_tokens: None,
+            lookahead_mismatch_workers: FxHashSet::default(),
         }
     }
 
@@ -166,6 +183,8 @@ impl ZmqEventNormalizer {
             cache_namespaces: FxHashMap::default(),
             engine_mm: mm_exclusion::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
+            hash_lookahead_tokens: None,
+            lookahead_mismatch_workers: FxHashSet::default(),
         }
     }
 
@@ -185,6 +204,18 @@ impl ZmqEventNormalizer {
             self.engine_mm.engine_owned(),
             excluded_capacity,
         );
+        self
+    }
+
+    /// Declare the lookahead the worker registered: the tokens after each
+    /// block that its block hashes cover (0 for plain hashes). A store whose
+    /// lookahead differs is filtered as
+    /// [`ZmqEventFilterReason::LookaheadMismatch`], with one warning per
+    /// worker, because no request the router hashes can match it. `None`
+    /// checks nothing.
+    pub fn with_hash_lookahead_tokens(mut self, lookahead_tokens: Option<u32>) -> Self {
+        self.hash_lookahead_tokens = lookahead_tokens;
+        self.lookahead_mismatch_workers.clear();
         self
     }
 
@@ -287,13 +318,31 @@ impl ZmqEventNormalizer {
         // the history: the engine behind this worker may come back with a
         // different block size.
         match &raw {
-            RawKvEvent::BlockStored { block_size, .. } => {
+            RawKvEvent::BlockStored {
+                block_size,
+                token_ids,
+                lookahead_tokens,
+                medium,
+                ..
+            } => {
                 if let Some(reason) = self.filter_partial_block(*block_size, worker) {
+                    return Err(reason);
+                }
+                // A store without tokens names hashes only and has no
+                // lookahead to compare: lower-tier stores, and the
+                // placeholders vLLM's CPU offload tier publishes.
+                if !is_lower_tier
+                    && !token_ids.is_empty()
+                    && let Some(reason) =
+                        self.filter_lookahead_mismatch(*lookahead_tokens, medium.as_deref(), worker)
+                {
                     return Err(reason);
                 }
             }
             RawKvEvent::AllBlocksCleared { .. } => {
                 self.full_block_workers.remove(&worker);
+                // A restarted engine warns again if its lookahead still differs.
+                self.lookahead_mismatch_workers.remove(&worker);
             }
             _ => {}
         }
@@ -404,6 +453,36 @@ impl ZmqEventNormalizer {
             return Some(ZmqEventFilterReason::PartialBlock);
         }
         None
+    }
+
+    /// Filter a store whose lookahead differs from the registered one. vLLM
+    /// hashes each block over its tokens and the next `L` tokens when EAGLE,
+    /// EAGLE3 or MTP is on, and the router hashes requests with the registered
+    /// `L`, so such a store would sit in the index without ever matching.
+    /// Dropping it and warning makes the disagreement visible.
+    fn filter_lookahead_mismatch(
+        &mut self,
+        lookahead_tokens: Option<u32>,
+        medium: Option<&str>,
+        worker: WorkerWithDpRank,
+    ) -> Option<ZmqEventFilterReason> {
+        let registered = self.hash_lookahead_tokens?;
+        let event = lookahead_tokens.unwrap_or(0);
+        if event == registered {
+            return None;
+        }
+        if self.lookahead_mismatch_workers.insert(worker) {
+            tracing::warn!(
+                worker_id = worker.worker_id,
+                dp_rank = worker.dp_rank,
+                medium,
+                event_lookahead_tokens = event,
+                registered_lookahead_tokens = registered,
+                "Dropping KV store events whose block hashes cover a different lookahead \
+                 than the worker registered; the router cannot match these blocks"
+            );
+        }
+        Some(ZmqEventFilterReason::LookaheadMismatch)
     }
 
     fn learn_metadata(&mut self, metadata: KvCacheEventMetadata, dp_rank: DpRank) {

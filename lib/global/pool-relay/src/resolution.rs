@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
-use dynamo_kv_indexer::cuckoo::{CKF_LANE_COUNT, GlobalCkfIndexer};
+use dynamo_kv_indexer::cuckoo::{GlobalCkfIndexer, CKF_LANE_COUNT};
 use dynamo_kv_indexer::host::CanonicalIdentityMaterial;
 use dynamo_router_protocol::identity::{
     CacheSemanticsId, ClusterId, IndexerDomainId, PoolId, RoutingScopeId,
@@ -78,11 +78,9 @@ impl PoolBinding {
         kv_state_endpoint: Option<EndpointLocator>,
     ) -> Self {
         debug_assert_eq!(serving_endpoint.cluster_id, pool_id.cluster_id());
-        debug_assert!(
-            kv_state_endpoint
-                .as_ref()
-                .is_none_or(|endpoint| endpoint.cluster_id == pool_id.cluster_id())
-        );
+        debug_assert!(kv_state_endpoint
+            .as_ref()
+            .is_none_or(|endpoint| endpoint.cluster_id == pool_id.cluster_id()));
         Self {
             pool_id,
             serving_endpoint,
@@ -206,7 +204,8 @@ pub(crate) fn resolve_indexer_domain(
     card: &ModelDeploymentCard,
     serving_endpoint: &EndpointId,
 ) -> Result<ResolvedIndexerDomain, KvQuerySemanticsError> {
-    let hash_format = KvQueryHashFormat::from_enable_eagle(card.runtime_config.enable_eagle);
+    let hash_format =
+        KvQueryHashFormat::from_lookahead_tokens(card.runtime_config.hash_lookahead_tokens())?;
     let query_semantics = KvQuerySemantics::new(card.kv_cache_block_size, hash_format)?;
     let spec = card.indexer_identity.as_ref();
     let semantic_material = CanonicalIdentityMaterial::cache_semantics(
@@ -266,10 +265,10 @@ mod tests {
     use dynamo_kv_events::event::{
         KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
     };
-    use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_hashing::routing::{
-        BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+        compute_block_hash_for_seq, compute_seq_hash_for_block, BlockHashOptions,
     };
+    use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_indexer::cuckoo::{
         CkfConfig, ConsumerInstanceId, DcCkfState, GlobalCkfIngestOutcome, GlobalCkfManifest,
         GlobalCkfSnapshot, LaneLease, PrefixSearchConfig, ProducerIdentity,
@@ -430,7 +429,7 @@ mod tests {
         let hash_options = BlockHashOptions {
             lora_name,
             cache_namespace: Some("tenant-ns"),
-            is_eagle: Some(hash_format.is_eagle()),
+            lookahead_tokens: Some(u32::from(hash_format == KvQueryHashFormat::DynamoEagleV1)),
             ..Default::default()
         };
         let local_hashes = compute_block_hash_for_seq(&tokens, block_size, hash_options);
