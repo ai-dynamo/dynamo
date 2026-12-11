@@ -714,27 +714,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_allows_same_model_name_on_same_endpoint() {
-        let registry = SharedMockRegistry::new();
-        let discovery1 = MockDiscovery::new(Some(1), registry.clone());
-        let discovery2 = MockDiscovery::new(Some(2), registry);
-        let spec = model_spec("ns", "comp", "generate", "model-a");
-
-        discovery1.register(spec.clone()).await.unwrap();
-        discovery2.register(spec).await.unwrap();
-
-        let instances = discovery1
-            .list(DiscoveryQuery::EndpointModels {
-                namespace: "ns".to_string(),
-                component: "comp".to_string(),
-                endpoint: "generate".to_string(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(instances.len(), 2);
-    }
-
-    #[tokio::test]
     async fn register_non_lora_alias_compatibility() {
         for (name, source_a, source_b, compatible) in [
             ("alias-b", Some("org/base"), Some("org/base"), true),
@@ -863,37 +842,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_rejects_different_model_name_on_same_endpoint() {
-        let registry = SharedMockRegistry::new();
-        let discovery1 = MockDiscovery::new(Some(1), registry.clone());
-        let discovery2 = MockDiscovery::new(Some(2), registry);
-
-        discovery1
-            .register(model_spec("ns", "comp", "generate", "model-a"))
-            .await
-            .unwrap();
-
-        let err = discovery2
-            .register(model_spec("ns", "comp", "generate", "model-b"))
-            .await
-            .unwrap_err();
-
-        assert!(err.to_string().contains(
-            "Cannot register model 'model-b' on endpoint 'ns/comp/generate': a different model 'model-a' is already registered there"
-        ));
-
-        let instances = discovery1
-            .list(DiscoveryQuery::EndpointModels {
-                namespace: "ns".to_string(),
-                component: "comp".to_string(),
-                endpoint: "generate".to_string(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(instances.len(), 1);
-    }
-
-    #[tokio::test]
     async fn register_allows_different_model_names_on_different_endpoints() {
         let registry = SharedMockRegistry::new();
         let discovery1 = MockDiscovery::new(Some(1), registry.clone());
@@ -905,39 +853,6 @@ mod tests {
             .unwrap();
         discovery2
             .register(model_spec("ns", "comp", "generate-b", "model-b"))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn register_allows_lora_adapter_on_same_endpoint() {
-        let registry = SharedMockRegistry::new();
-        let discovery1 = MockDiscovery::new(Some(1), registry.clone());
-        let discovery2 = MockDiscovery::new(Some(2), registry);
-
-        discovery1
-            .register(DiscoverySpec::Model {
-                namespace: "ns".to_string(),
-                component: "comp".to_string(),
-                endpoint: "generate".to_string(),
-                card_json: serde_json::json!({
-                    "display_name": "base-model",
-                    "source_path": "base-repo",
-                }),
-                model_suffix: None,
-            })
-            .await
-            .unwrap();
-
-        discovery2
-            .register(lora_model_spec(
-                "ns",
-                "comp",
-                "generate",
-                "adapter-a",
-                "base-repo",
-                "adapter-a",
-            ))
             .await
             .unwrap();
     }

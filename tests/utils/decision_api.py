@@ -10,6 +10,25 @@ import time
 import pytest
 import requests
 
+# (profile, output tokens per question or None for request-level usage, template overrides)
+DECISION_EXECUTION_PROFILES = (
+    ("sglang", 0, True),
+    ("vllm_causal", 1, True),
+    ("canonical", None, False),
+)
+
+
+def decision_profile(name):
+    for profile, tokens_per_question, template_overrides in DECISION_EXECUTION_PROFILES:
+        if profile == name:
+            return tokens_per_question, template_overrides
+    raise ValueError(f"Unknown decision execution profile: {name!r}")
+
+
+def expected_decision_output_tokens(profile, question_count):
+    tokens_per_question, _ = decision_profile(profile)
+    return None if tokens_per_question is None else question_count * tokens_per_question
+
 
 def post_with_capacity_retry(url, payload):
     for attempt in range(3):
@@ -33,13 +52,18 @@ def _is_capacity_rejection(response):
     return isinstance(error, dict) and error.get("code") == "rate_limit_exceeded"
 
 
-def decision_payload(model, dialect="oai"):
+def decision_payload(model, dialect="oai", *, execution_profile="sglang"):
+    _, template_overrides = decision_profile(execution_profile)
     state = "A customer was charged twice and requests a refund today."
     if dialect == "systemone":
         return {
             "model": model,
             "state": state,
-            "chat_template_kwargs": {"enable_thinking": False},
+            **(
+                {"chat_template_kwargs": {"enable_thinking": False}}
+                if template_overrides
+                else {}
+            ),
             "questions": {
                 "route": {
                     "type": "choice",
@@ -90,9 +114,33 @@ def assert_distribution(values):
     assert sum(values) == pytest.approx(1.0, abs=1e-9)
 
 
+def assert_decision_usage(usage, dialect, *, expected_output_tokens):
+    assert dialect in ("oai", "systemone")
+    input_tokens = usage["input_tokens"]
+    output_tokens = usage["output_tokens"]
+    assert type(input_tokens) is int and input_tokens >= 0
+    assert type(output_tokens) is int and output_tokens >= 0
+    if expected_output_tokens is not None:
+        assert input_tokens > 0
+        assert output_tokens == expected_output_tokens
+    if dialect == "oai":
+        cached_tokens = usage["input_tokens_details"]["cached_tokens"]
+        assert type(cached_tokens) is int and 0 <= cached_tokens <= input_tokens
+        assert usage["input_tokens_details"]["cache_write_tokens"] == 0
+        reasoning_tokens = usage["output_tokens_details"]["reasoning_tokens"]
+        assert type(reasoning_tokens) is int and 0 <= reasoning_tokens <= output_tokens
+        if expected_output_tokens is not None:
+            assert reasoning_tokens == 0
+        assert type(usage["total_tokens"]) is int
+        assert usage["total_tokens"] == input_tokens + output_tokens
+
+
 def assert_decision_body(body, model, dialect, *, expected_output_tokens=0):
     assert dialect in ("oai", "systemone")
     assert body["model"] == model
+    assert_decision_usage(
+        body["usage"], dialect, expected_output_tokens=expected_output_tokens
+    )
     if dialect == "oai":
         answers = body["answers"]
         assert [answer["name"] for answer in answers] == ["route", "urgent", "severity"]
@@ -117,15 +165,6 @@ def assert_decision_body(body, model, dialect, *, expected_output_tokens=0):
                 math.isfinite(answer["confidence"]) and 0 <= answer["confidence"] <= 1
             )
             assert "label_mass" not in answer and "x_label_mass" not in answer
-        usage = body["usage"]
-        assert usage["input_tokens"] > 0
-        assert (
-            0 <= usage["input_tokens_details"]["cached_tokens"] <= usage["input_tokens"]
-        )
-        assert usage["input_tokens_details"]["cache_write_tokens"] == 0
-        assert usage["output_tokens"] == expected_output_tokens
-        assert usage["output_tokens_details"]["reasoning_tokens"] == 0
-        assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
     else:
         assert list(body["answers"]) == ["route", "urgent", "severity"]
         route, urgent, severity = body["answers"].values()
@@ -140,8 +179,6 @@ def assert_decision_body(body, model, dialect, *, expected_output_tokens=0):
             assert urgent["type"] == "noul"
             assert severity["type"] == "score"
             assert severity["legend"] == {"0": "Low", "1": "Moderate", "2": "High"}
-            assert body["usage"]["input_tokens"] > 0
-            assert body["usage"]["output_tokens"] == expected_output_tokens
             for answer in (route, urgent, severity):
                 if "x_label_mass" in answer:
                     assert (
