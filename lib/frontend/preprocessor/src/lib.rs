@@ -4116,21 +4116,6 @@ impl OpenAIPreprocessor {
             }
         }
 
-        // The engine's prompt is also not ours when the BACKEND truncates it. The
-        // capture was already marked non-exact for this prompt
-        // (`capture_prompt_token_ids` reads the same budget), so ask the engine
-        // for what it ran, exactly as a media request does. It is decided here
-        // and not beside the rest of `output_options`, which is filled before
-        // the prompt is tokenized and so cannot see its length.
-        if request.wants_prompt_token_ids()
-            && Self::backend_truncates_prompt(
-                self.envelope.token_budget.as_ref(),
-                preprocessed.token_ids.len(),
-            )
-        {
-            preprocessed.output_options.return_prompt_token_ids = Some(true);
-        }
-
         // If omitted, allow generation up to the remaining context length. Responses requests
         // preserve omission so backend adapters can compute the dynamic cap from their
         // effective prompt length/tokenization.
@@ -4328,7 +4313,7 @@ impl OpenAIPreprocessor {
                 );
             });
         }
-        if Self::wants_engine_prompt_token_ids(request) {
+        if Self::wants_engine_prompt_token_ids(request, self.envelope.token_budget.as_ref()) {
             output_options.return_prompt_token_ids = Some(true);
         }
         builder.output_options(output_options);
@@ -6055,14 +6040,22 @@ impl OpenAIPreprocessor {
     ///
     /// A backend that owns prompt overflow (SGLang with `allow_auto_truncate`)
     /// shortens an over-length prompt in the engine instead of rejecting it
-    /// here, so the sequence this stage rendered is longer than the one that
-    /// ran. That is the media mismatch from the other end, and it gets the same
+    /// here, so the sequence this stage rendered may not be the one that ran.
+    /// That is the media mismatch from the other end, and it gets the same
     /// treatment: the capture is not engine-exact and the engine is asked.
-    fn backend_truncates_prompt(token_budget: Option<&TokenBudget>, prompt_len: usize) -> bool {
-        token_budget.is_some_and(|token_budget| {
-            !token_budget.reject_prompt_overflow
-                && prompt_len >= token_budget.combined_limit as usize
-        })
+    ///
+    /// The prompt's length is deliberately not consulted. `combined_limit` is
+    /// not where such a backend cuts: SGLang truncates above
+    /// `max_req_input_len`, which its `get_request_length_limits` puts a fixed
+    /// reserve below the context length, and nothing publishes that reserve
+    /// here. Comparing against `combined_limit` would call a prompt a few
+    /// tokens under the limit engine-exact after the engine had already cut it.
+    /// So every prompt on such a backend is backend-owned. That costs one
+    /// engine ask per `return_token_ids` request there and nothing anywhere
+    /// else: `allow_auto_truncate` is the only setting in the tree that clears
+    /// `reject_prompt_overflow`.
+    pub(crate) fn backend_truncates_prompt(token_budget: Option<&TokenBudget>) -> bool {
+        token_budget.is_some_and(|token_budget| !token_budget.reject_prompt_overflow)
     }
 
     /// Whether the ENGINE must report the prompt it received, because the
@@ -6070,20 +6063,27 @@ impl OpenAIPreprocessor {
     ///
     /// vLLM's `return_token_ids` root field is the post-input-processor prompt.
     /// The frontend's rendered prompt is that sequence for an ordinary request,
-    /// so it answers locally and the engine is not asked. A media prompt is the
-    /// exception: the frontend holds ONE placeholder token per medium and the
-    /// engine expands each into its full feature span, so only the engine knows
-    /// what ran. Asking only in that case keeps the ordinary request free.
+    /// so it answers locally and the engine is not asked. Two requests are not
+    /// ordinary: a media prompt, where the frontend holds ONE placeholder token
+    /// per medium and the engine expands each into its full feature span; and
+    /// any prompt on a backend that owns prompt overflow and cuts it in the
+    /// engine (see [`Self::backend_truncates_prompt`]). In both, only the
+    /// engine knows what ran. Asking only there keeps the ordinary request
+    /// free.
     ///
     /// The conditions here are the same ones [`Self::capture_prompt_token_ids`]
     /// uses to mark a capture non-engine-exact. They belong together: this
     /// decides who answers, that one decides whether the local answer counts,
-    /// and a request must not end up with neither. The length-dependent half,
-    /// [`Self::backend_truncates_prompt`], is applied in
-    /// `preprocess_request_with_options`, where the prompt length is known;
-    /// `output_options` is filled before the prompt is tokenized.
-    fn wants_engine_prompt_token_ids<R: NvExtProvider + OAIChatLikeRequest>(request: &R) -> bool {
-        request.wants_prompt_token_ids() && Self::request_has_media(request)
+    /// and a request must not end up with neither. Both are reached from
+    /// [`Self::builder_with_lora`] and [`Self::gather_tokens`], which every
+    /// endpoint runs, so `/v1/completions` is covered on the same terms as
+    /// chat.
+    fn wants_engine_prompt_token_ids<R: NvExtProvider + OAIChatLikeRequest>(
+        request: &R,
+        token_budget: Option<&TokenBudget>,
+    ) -> bool {
+        request.wants_prompt_token_ids()
+            && (Self::request_has_media(request) || Self::backend_truncates_prompt(token_budget))
     }
 
     /// Retain the authoritative rendered prompt only for clients that request
@@ -6107,8 +6107,8 @@ impl OpenAIPreprocessor {
         // does. Marking the capture rather than deciding per reader is what keeps
         // asking for BOTH spellings from serving the unexpanded sequence under the
         // new name.
-        let engine_exact = !Self::request_has_media(request)
-            && !Self::backend_truncates_prompt(token_budget, token_ids.len());
+        let engine_exact =
+            !Self::request_has_media(request) && !Self::backend_truncates_prompt(token_budget);
         let return_token_ids_requested = request.wants_prompt_token_ids() && engine_exact;
         if (nvext_requested || return_token_ids_requested)
             && let Some(tracker) = tracker
@@ -17054,8 +17054,9 @@ mod tests {
     }
 
     /// Media is not the only way the engine ends up running a different prompt.
-    /// A backend that owns prompt overflow truncates it in the engine, so an
-    /// over-length prompt is no more exact than a media one.
+    /// A backend that owns prompt overflow truncates it in the engine, so no
+    /// prompt sent there is more exact than a media one -- including one under
+    /// `combined_limit`, because that is not the length such a backend cuts at.
     #[test]
     fn capture_prompt_token_ids_skips_a_prompt_the_backend_truncates() {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -17080,18 +17081,18 @@ mod tests {
         );
         assert!(truncating.engine_exact_prompt_token_ids().is_none());
 
-        // The same backend and a prompt that fits: unchanged, still exact.
-        let fits = RequestTracker::new();
+        // The same backend, a prompt UNDER `combined_limit`. SGLang cuts above
+        // `max_req_input_len`, a fixed reserve below the context length that it
+        // does not publish, so this prompt may have been truncated too and the
+        // frontend cannot tell. It is not exact either.
+        let under_the_limit = RequestTracker::new();
         OpenAIPreprocessor::capture_prompt_token_ids(
             &request,
-            Some(&fits),
+            Some(&under_the_limit),
             &[501, 502],
             Some(&budget(false)),
         );
-        assert_eq!(
-            fits.engine_exact_prompt_token_ids(),
-            Some(&[501u32, 502][..])
-        );
+        assert!(under_the_limit.engine_exact_prompt_token_ids().is_none());
 
         // A backend that rejects overflow never runs a truncated prompt, so an
         // over-length one stays exact here and is refused before it is sent.
@@ -17106,26 +17107,51 @@ mod tests {
             rejecting.engine_exact_prompt_token_ids(),
             Some(&[501u32, 502, 503][..])
         );
+
+        // No published budget: nothing says the backend owns the prompt.
+        let unknown = RequestTracker::new();
+        OpenAIPreprocessor::capture_prompt_token_ids(
+            &request,
+            Some(&unknown),
+            &[501, 502, 503],
+            None,
+        );
+        assert_eq!(
+            unknown.engine_exact_prompt_token_ids(),
+            Some(&[501u32, 502, 503][..])
+        );
     }
 
     /// The engine is asked exactly when the frontend's own capture is not
     /// engine-exact, so no `return_token_ids` request falls between the two.
     #[test]
-    fn wants_engine_prompt_token_ids_only_for_media_return_token_ids() {
+    fn wants_engine_prompt_token_ids_only_when_the_capture_is_not_exact() {
+        let truncating = TokenBudget {
+            combined_limit: 3,
+            reject_prompt_overflow: false,
+            reject_total_overflow: false,
+        };
+        let rejecting = TokenBudget {
+            reject_prompt_overflow: true,
+            ..truncating
+        };
+
         let media_and_flag = multimodal_request(serde_json::json!({
             "return_token_ids": true
         }));
         assert!(OpenAIPreprocessor::wants_engine_prompt_token_ids(
-            &media_and_flag
+            &media_and_flag,
+            None
         ));
 
         let media_without_flag = multimodal_request(serde_json::json!({}));
         assert!(!OpenAIPreprocessor::wants_engine_prompt_token_ids(
-            &media_without_flag
+            &media_without_flag,
+            None
         ));
 
-        // Text: the frontend's capture IS the engine's prompt, so the worker
-        // is not asked to do the extra work.
+        // Text on a backend that rejects overflow: the frontend's capture IS
+        // the engine's prompt, so the worker is not asked to do the extra work.
         let text_with_flag: NvCreateChatCompletionRequest =
             serde_json::from_value(serde_json::json!({
                 "model": "test-model",
@@ -17134,14 +17160,35 @@ mod tests {
             }))
             .unwrap();
         assert!(!OpenAIPreprocessor::wants_engine_prompt_token_ids(
-            &text_with_flag
-        ));
-        OpenAIPreprocessor::capture_prompt_token_ids(
             &text_with_flag,
-            Some(&RequestTracker::new()),
-            &[1, 2],
-            None,
-        );
+            Some(&rejecting)
+        ));
+
+        // The same text prompt on a backend that cuts it in the engine: the
+        // capture is not exact (`capture_prompt_token_ids` above), so the
+        // worker must report what it ran or the field is dropped.
+        assert!(OpenAIPreprocessor::wants_engine_prompt_token_ids(
+            &text_with_flag,
+            Some(&truncating)
+        ));
+
+        // /v1/completions reaches the same predicate through the same builder,
+        // so a truncating backend asks there too. The endpoint carries no
+        // media, which is why it was previously never asked at all.
+        let completion: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "prompt": "hi",
+            "return_token_ids": true
+        }))
+        .unwrap();
+        assert!(OpenAIPreprocessor::wants_engine_prompt_token_ids(
+            &completion,
+            Some(&truncating)
+        ));
+        assert!(!OpenAIPreprocessor::wants_engine_prompt_token_ids(
+            &completion,
+            Some(&rejecting)
+        ));
 
         // The nvext spelling is a different field and must not reach for the
         // engine: it has always reported the frontend's rendered prompt.
@@ -17149,7 +17196,8 @@ mod tests {
             "nvext": {"extra_fields": ["prompt_token_ids"]}
         }));
         assert!(!OpenAIPreprocessor::wants_engine_prompt_token_ids(
-            &media_nvext_only
+            &media_nvext_only,
+            Some(&truncating)
         ));
     }
 

@@ -100,6 +100,9 @@ impl RequestEnvelope {
                 .and_then(|nvext| nvext.extra_fields.as_ref())
                 .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids")),
             prompt_has_media: crate::OpenAIPreprocessor::request_has_media(chat),
+            backend_truncates_prompt: crate::OpenAIPreprocessor::backend_truncates_prompt(
+                self.token_budget.as_ref(),
+            ),
         }));
         scope
     }
@@ -239,6 +242,12 @@ struct RequestFacts {
     /// not disagree, or the root `return_token_ids` field serves the unexpanded
     /// sequence.
     prompt_has_media: bool,
+    /// Whether the backend cuts the prompt in the engine, the other way the
+    /// sequence this stage renders is not the one that runs. Read once from the
+    /// engine-published budget, because the processor's own request never sees
+    /// it. The same mirroring rule applies: both capture paths must agree, or
+    /// the root field serves a prompt the engine had already truncated.
+    backend_truncates_prompt: bool,
 }
 
 /// One request's engine-agnostic facts, read when the request arrives.
@@ -319,7 +328,10 @@ impl RequestScope {
             && let Some(facts) = self.request.as_deref()
             && facts.wants_prompt_token_ids
         {
-            tracker.set_prompt_token_ids(token_ids.to_vec(), !facts.prompt_has_media);
+            tracker.set_prompt_token_ids(
+                token_ids.to_vec(),
+                !facts.prompt_has_media && !facts.backend_truncates_prompt,
+            );
         }
     }
 
@@ -766,5 +778,48 @@ mod tests {
         scope.record_prompt(&[42]);
         assert_eq!(scope.prompt_tokens().load(Ordering::Relaxed), 1);
         assert_eq!(tracker.prompt_token_ids(), Some(&[42][..]));
+    }
+
+    /// This capture must mark exactness on the same terms as the preprocessor's
+    /// own, or the two disagree and the root field serves a prompt the engine
+    /// had already cut. Media is one way; a backend that owns prompt overflow
+    /// is the other, and it is the one a chat-processor route hits with no
+    /// media in sight. Asking for both spellings is what reaches it: the nvext
+    /// one opens the capture, and `return_token_ids` then reads it.
+    #[test]
+    fn a_truncating_backend_keeps_the_routed_prompt_out_of_the_exact_reader() {
+        let request = chat_request(serde_json::json!({
+            "nvext": {"extra_fields": ["prompt_token_ids"]},
+            "return_token_ids": true,
+        }));
+
+        let record = |envelope: RequestEnvelope| {
+            let mut scope = envelope.begin_chat(&request);
+            let tracker = Arc::new(RequestTracker::new());
+            scope.share_tracker(tracker.clone());
+            scope.record_prompt(&[7, 8, 9]);
+            tracker
+        };
+
+        let truncating = record(envelope(Some(TokenBudget {
+            combined_limit: 10,
+            reject_prompt_overflow: false,
+            reject_total_overflow: false,
+        })));
+        // The nvext spelling still reports what this stage rendered ...
+        assert_eq!(truncating.prompt_token_ids(), Some(&[7u32, 8, 9][..]));
+        // ... but `return_token_ids` promises the prompt the engine ran, and
+        // on this backend nothing here can prove that is the same sequence.
+        assert!(truncating.engine_exact_prompt_token_ids().is_none());
+
+        let rejecting = record(envelope(Some(TokenBudget {
+            combined_limit: 10,
+            reject_prompt_overflow: true,
+            reject_total_overflow: true,
+        })));
+        assert_eq!(
+            rejecting.engine_exact_prompt_token_ids(),
+            Some(&[7u32, 8, 9][..])
+        );
     }
 }

@@ -1318,6 +1318,53 @@ mod context_length_validation {
             .expect("prompt truncation belongs to the backend");
         assert_eq!(preprocessed.stop_conditions.max_tokens, None);
     }
+
+    fn return_token_ids_request() -> NvCreateChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "What is deep learning?"}],
+            "return_token_ids": true
+        }))
+        .unwrap()
+    }
+
+    /// A backend that owns prompt overflow cuts the prompt in the engine, so
+    /// the frontend's capture is not the sequence that ran and the worker must
+    /// report its own. The predicate is unit-tested; this covers the wiring
+    /// from it to the `output_options` the worker actually receives, which is
+    /// where the request stops being the frontend's business.
+    #[tokio::test]
+    async fn test_a_truncating_backend_is_asked_for_the_prompt_it_ran() {
+        let mut mdc = ModelDeploymentCard::load_from_disk(MODEL_PATH, None).unwrap();
+        set_token_budget(&mut mdc, 131072, false, false);
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&return_token_ids_request(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            preprocessed.output_options.return_prompt_token_ids,
+            Some(true),
+            "a backend that cuts the prompt in the engine must be asked what it ran"
+        );
+    }
+
+    /// The counterpart: a backend that rejects overflow runs the prompt the
+    /// frontend rendered, so the ordinary request keeps costing the worker
+    /// nothing.
+    #[tokio::test]
+    async fn test_a_rejecting_backend_is_not_asked_for_the_prompt() {
+        let mut mdc = ModelDeploymentCard::load_from_disk(MODEL_PATH, None).unwrap();
+        set_rejecting_token_budget(&mut mdc, 131072);
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&return_token_ids_request(), None)
+            .await
+            .unwrap();
+        assert_eq!(preprocessed.output_options.return_prompt_token_ids, None);
+    }
 }
 
 mod embedding_without_chat_template {
