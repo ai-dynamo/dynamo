@@ -1140,12 +1140,11 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/stream` | Experimental Motion JPEG (MJPEG) streaming for workers that emit JPEG frames |
 | `GET` | `/v1/models` | List available models |
 
-`POST /v1/videos/sync` and its `/v1/videos` alias accept JSON and text-only
+`POST /v1/videos/sync` and its `/v1/videos` alias accept JSON and
 `multipart/form-data` requests. Send `model` and `prompt` as form fields. Optional
 fields are `size`, `seconds`, `user`, `response_format`, `output_format`, `stream`,
 and `nvext`. Send `nvext` as a JSON object in a single field. The routes limit
-form text to 64 KiB and the multipart body to 128 KiB. They reject file parts
-and repeated fields.
+form text to 64 KiB and reject repeated text fields.
 
 ```bash
 curl http://localhost:8000/v1/videos/sync \
@@ -1154,6 +1153,31 @@ curl http://localhost:8000/v1/videos/sync \
   -F 'size=832x480' \
   -F 'response_format=b64_json' \
   -F 'nvext={"fps":16,"num_frames":33}'
+```
+
+For video conditioning, upload files in repeated `image_reference`,
+`video_reference`, or `audio_reference` parts. `input_reference` and
+`input_references` file parts infer the media kind from the file contents. Use
+`first_frame` and `last_frame` file parts for models that expose those slots.
+Dynamo preserves the order of uploaded references within each media kind.
+The limits are 16 files and 20 MiB of combined file data. The whole form body
+can use 20 MiB plus 128 KiB. A lower configured HTTP body limit takes precedence.
+The worker request includes base64-encoded media, so a smaller request-plane
+limit, such as NATS `max_payload`, can lower the effective upload limit.
+
+TensorRT-LLM VisualGen validates reference kinds, roles, and counts against the
+loaded pipeline. Aggregated vLLM-Omni supports first and last images on Wan I2V and its
+DMD2 variant, one image and one audio file on Wan S2V, ordered images on Wan
+VACE, and image, video, and audio references on MiniMax H3. MiniMax H3 accepts
+up to two images for image-only conditioning. SGLang and staged vLLM-Omni reject
+reference uploads with a client error.
+
+```bash
+curl http://localhost:8000/v1/videos/sync \
+  -F 'model=wan-i2v' \
+  -F 'prompt=A kayak glides across a calm lake' \
+  -F 'image_reference=@first-frame.png' \
+  -F 'response_format=b64_json'
 ```
 
 Set `"stream": true` in a request to `/v1/videos` or `/v1/videos/sync` to receive

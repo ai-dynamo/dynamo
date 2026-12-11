@@ -13,6 +13,7 @@ from vllm_omni.distributed.omni_connectors import initialize_orchestrator_connec
 from dynamo import prometheus_names
 from dynamo.common.model_taints import register_model_taint_route
 from dynamo.common.protocols.image_protocol import NvCreateImageRequest
+from dynamo.common.protocols.video_references import VIDEO_REFERENCE_UPLOADS
 from dynamo.common.storage import get_fs
 from dynamo.common.utils.output_modalities import (
     RequestType,
@@ -118,6 +119,12 @@ class OmniStageRouter:
         context,  # noqa: ARG002 — context unused; router generates its own request_id
     ) -> AsyncGenerator[dict, None]:
         """Run the request through each stage and format the final output."""
+        extra_args = request.get("extra_args")
+        if isinstance(extra_args, dict) and VIDEO_REFERENCE_UPLOADS in extra_args:
+            raise InvalidArgument(
+                "Multipart video reference uploads are unsupported by staged vLLM-Omni"
+            )
+
         json_schema_stage_index(
             request,
             self.stage_configs,

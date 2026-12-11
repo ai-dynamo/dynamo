@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2705,6 +2706,124 @@ class TestChatAudioValidation:
 
 class TestVideoEndpointValidation:
     """Video requests reject invalid controls before generation."""
+
+    @staticmethod
+    def _upload(field, data):
+        return {"field": field, "data": base64.b64encode(data).decode()}
+
+    @staticmethod
+    def _png(color):
+        with io.BytesIO() as buffer:
+            Image.new("RGB", (8, 8), color=color).save(buffer, format="PNG")
+            return buffer.getvalue()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mixed", [True, False], ids=["minimax-h3", "wan-s2v"])
+    async def test_multipart_conditioning_reaches_omni_engine_in_order(self, mixed):
+        handler = _make_handler()
+        handler.config.output_modalities = ["video"]
+        handler.engine_client.engine.od_config.model_class_name = (
+            "MiniMaxH3Pipeline" if mixed else "WanS2VPipeline"
+        )
+        handler._image_loader = ImageLoader()
+        handler._abort_monitor = lambda *_: nullcontext()
+        handler.output_formatter = AsyncMock()
+        handler.output_formatter.format.return_value = {"status": "completed"}
+        video = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00"
+        audio = b"RIFF\x00\x00\x00\x00WAVEaudio"
+        files = []
+
+        async def generate(**kwargs):
+            media = kwargs["prompt"]["multi_modal_data"]
+            if mixed:
+                assert [image.getpixel((0, 0)) for image in media["image"]] == [
+                    (255, 0, 0),
+                    (0, 0, 255),
+                ]
+                files.append(Path(media["video"]))
+                assert files[-1].read_bytes() == video
+            else:
+                assert media["image"].getpixel((0, 0)) == (255, 0, 0)
+            files.append(Path(media["audio"]))
+            assert files[-1].read_bytes() == audio
+            yield SimpleNamespace(final_output_type="video")
+
+        handler.engine_client.generate = generate
+        uploads = [self._upload("input_references", self._png("red"))]
+        if mixed:
+            uploads.extend(
+                [
+                    self._upload("video_reference", video),
+                    self._upload("image_reference", self._png("blue")),
+                ]
+            )
+        uploads.append(self._upload("audio_reference", audio))
+        request = {
+            "model": "test-model",
+            "prompt": "a drone",
+            "extra_args": {"video_reference_uploads": uploads},
+        }
+        context = _live_context()
+        context.id.return_value = "refs"
+        assert [chunk async for chunk in handler.generate(request, context)] == [
+            {"status": "completed"}
+        ]
+        assert len(files) == (2 if mixed else 1) and not files[0].parent.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("multipart", [False, True], ids=["json", "multipart"])
+    async def test_wan_reference_uploads_and_legacy_json(self, multipart):
+        handler = _make_handler()
+        handler.config.output_modalities = ["video"]
+        handler.engine_client.engine.od_config.model_class_name = (
+            "WanImageToVideoPipeline"
+        )
+        handler._image_loader = ImageLoader()
+        handler._abort_monitor = lambda *_: nullcontext()
+        first = self._png("red")
+        request = {"model": "test-model", "prompt": "a drone"}
+        if multipart:
+            request["extra_args"] = {
+                "video_reference_uploads": [
+                    self._upload("last_frame", self._png("blue")),
+                    self._upload("first_frame", first),
+                ]
+            }
+        else:
+            request["input_reference"] = (
+                "data:image/png;base64," + base64.b64encode(first).decode()
+            )
+
+        assert [
+            c async for c in handler._generate_openai_mode(request, None, "wan")
+        ] == []
+        media = handler.engine_client.generate.call_args.kwargs["prompt"][
+            "multi_modal_data"
+        ]
+        assert media["image"].getpixel((0, 0)) == (255, 0, 0)
+        if multipart:
+            assert media["last_image"].getpixel((0, 0)) == (0, 0, 255)
+        else:
+            assert set(media) == {"image"}
+
+    @pytest.mark.asyncio
+    async def test_multipart_rejects_references_unsupported_by_selected_model(self):
+        handler = _make_handler()
+        handler.config.output_modalities = ["video"]
+        handler.engine_client.engine.od_config.model_class_name = "WanPipeline"
+        handler._image_loader = ImageLoader()
+        request = {
+            "model": "test-model",
+            "prompt": "a drone",
+            "extra_args": {
+                "video_reference_uploads": [
+                    self._upload("image_reference", self._png("red")),
+                ]
+            },
+        }
+        with pytest.raises(InvalidArgument, match="selected Omni video model"):
+            await anext(handler._generate_openai_mode(request, None, "t2v"))
+        handler.engine_client.generate.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -4099,6 +4099,59 @@ async fn test_video_multipart_and_json_dispatch_the_same_request() {
 }
 
 #[tokio::test]
+async fn test_video_reference_uploads_keep_form_order_at_worker_boundary() {
+    use reqwest::multipart::{Form, Part};
+
+    let engine = Arc::new(CaptureVideosEngine::default());
+    let (port, _, token, task) = start_videos_service(engine.clone()).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://localhost:{port}/v1/videos/sync");
+    let file = |data: &'static [u8]| Part::bytes(data).file_name("ignored");
+    let form = Form::new()
+        .text("model", "video-model")
+        .part("image_reference", file(b"first"))
+        .part("audio_reference", file(b"second"))
+        .text("prompt", "cat")
+        .part("image_reference", file(b"third"))
+        .part("last_frame", file(b"last"));
+    let response = client.post(&url).multipart(form).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let json = serde_json::json!({
+        "model": "video-model", "prompt": "cat",
+        "extra_args": {"video_reference_uploads": [{"field": "image_reference", "data": "YQ=="}]}
+    });
+    let response = client.post(&url).json(&json).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = std::mem::take(&mut *engine.requests.lock().unwrap());
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&requests[0]).unwrap(),
+        serde_json::json!({
+            "model": "video-model", "prompt": "cat",
+            "extra_args": {"video_reference_uploads": [
+                {"field": "image_reference", "data": "Zmlyc3Q="},
+                {"field": "audio_reference", "data": "c2Vjb25k"},
+                {"field": "image_reference", "data": "dGhpcmQ="},
+                {"field": "last_frame", "data": "bGFzdA=="}
+            ]}
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&requests[1]).unwrap(),
+        serde_json::json!({
+            "model": "video-model", "prompt": "cat",
+            "extra_args": {"media_passthrough": {"extra_args": json["extra_args"]}}
+        })
+    );
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn test_invalid_video_multipart_is_rejected_before_dispatch() {
     use reqwest::multipart::{Form, Part};
 
@@ -4131,11 +4184,42 @@ async fn test_invalid_video_multipart_is_rejected_before_dispatch() {
         ),
         (
             form().part(
-                "input_reference",
+                "unknown_reference",
                 Part::bytes(b"image".to_vec()).file_name("image.png"),
             ),
             StatusCode::BAD_REQUEST,
-            "Multipart reference uploads are not supported",
+            "Unsupported video upload field",
+        ),
+        (
+            form().part(
+                "input_reference",
+                Part::bytes(Vec::new()).file_name("empty"),
+            ),
+            StatusCode::BAD_REQUEST,
+            "Empty video reference upload",
+        ),
+        (
+            (0..17).fold(form(), |form, _| {
+                form.part(
+                    "input_references",
+                    Part::bytes(&b"media"[..]).file_name("file"),
+                )
+            }),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "at most 16 reference uploads",
+        ),
+        (
+            form()
+                .part(
+                    "input_references",
+                    Part::bytes(vec![0; 10 * 1024 * 1024]).file_name("one"),
+                )
+                .part(
+                    "input_references",
+                    Part::bytes(vec![0; 10 * 1024 * 1024 + 1]).file_name("two"),
+                ),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "20 MiB total limit",
         ),
         (
             Form::new()
@@ -4174,12 +4258,18 @@ async fn test_invalid_video_multipart_is_rejected_before_dispatch() {
             "content-type",
             "multipart/form-data; boundary=test-boundary",
         )
-        .body(vec![b'x'; 128 * 1024 + 1])
+        .body(vec![b'x'; 20 * 1024 * 1024 + 128 * 1024 + 1])
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(response.text().await.unwrap().contains("128 KiB limit"));
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("128 KiB overhead budget")
+    );
 
     let response = client
         .post(&url)

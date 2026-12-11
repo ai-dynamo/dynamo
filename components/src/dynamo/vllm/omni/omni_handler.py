@@ -6,7 +6,7 @@ import functools
 import logging
 import os
 import random
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -36,6 +36,7 @@ from dynamo.common.protocols import sanitize_media_passthrough
 from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
 from dynamo.common.protocols.image_protocol import ImageNvExt, NvCreateImageRequest
 from dynamo.common.protocols.video_protocol import NvCreateVideoRequest, VideoNvExt
+from dynamo.common.protocols.video_references import VIDEO_REFERENCE_UPLOADS
 from dynamo.common.rl import RLAdminValidationError
 from dynamo.common.utils.output_modalities import (
     RequestType,
@@ -89,6 +90,7 @@ from dynamo.vllm.omni.utils import (
     image_generation_size_from_str,
     streaming_sampling_params,
 )
+from dynamo.vllm.omni.video_references import load_video_reference_uploads
 
 logger = logging.getLogger(__name__)
 
@@ -412,7 +414,7 @@ class OmniHandler(BaseOmniHandler):
             parsed_request_raw,
         )
 
-        async def preload_inputs() -> EngineInputs:
+        async def preload_inputs(resources: AsyncExitStack) -> EngineInputs:
             """Load request media and build the inputs before generation starts."""
             # Pre-load input image for I2V requests (async I/O before sync build)
             image = None
@@ -430,115 +432,130 @@ class OmniHandler(BaseOmniHandler):
                     raise InvalidArgument("Failed to load input_reference") from e
 
             try:
-                return await self.build_engine_inputs(
+                inputs = await self.build_engine_inputs(
                     parsed_request, request_type, image=image, request_id=request_id
                 )
             except ValueError as error:
                 raise InvalidArgument(str(error)) from error
-
-        inputs = await self._run_until_context_stops(
-            preload_inputs(), context, request_id
-        )
-
-        generate_kwargs: Dict[str, Any] = {
-            "prompt": inputs.prompt,
-            "request_id": request_id,
-        }
-        if schema_request:
-            generate_kwargs["output_modalities"] = ["text"]
-        if inputs.request_type == RequestType.AUDIO_GENERATION:
-            inputs.sampling_params_list = streaming_sampling_params(
-                self.engine_client, inputs.sampling_params_list
-            )
-        if inputs.sampling_params_list is not None:
-            generate_kwargs["sampling_params_list"] = inputs.sampling_params_list
-        # Diffusion embeds LoRA in stage params; text LoRA remains top-level.
-        if inputs.lora_request is not None and (
-            inputs.sampling_params_list is None or schema_request
-        ):
-            generate_kwargs["lora_request"] = inputs.lora_request
-
-        audio_stream_state = AudioStreamState() if inputs.stream_audio else None
-        # Read the coerced params, not the request's: the coercion above is what
-        # decides whether the engine emits disjoint deltas or whole-waveform
-        # snapshots, so aggregation has to follow its result rather than the
-        # model's identity.
-        audio_aggregate_state = (
-            AudioAggregateState(
-                cumulative=audio_output_is_cumulative(inputs.sampling_params_list)
-            )
-            if inputs.request_type == RequestType.AUDIO_GENERATION
-            and not inputs.stream_audio
-            else None
-        )
-
-        async def create_generator(
-            admitted_lora_request: LoRARequest | None,
-        ) -> AsyncIterator[Dict[str, Any]]:
-            per_request_kwargs = dict(generate_kwargs)
-            # Critical: Apply the re-resolved adapter under the admission lock.
-            # This ensures that if a hot-swap occurred between build time and lock
-            # acquisition, the freshly loaded adapter is used for generation.
-            # For diffusion paths, the adapter must be embedded in sampling_params_list
-            # because AsyncOmni diffusion stages read LoRA from the params, not from
-            # the top-level generate() argument.
-            if admitted_lora_request is not None:
-                if inputs.sampling_params_list is not None and not schema_request:
-                    # Diffusion path: update embedded LoRA in sampling params
-                    # This must happen BEFORE generate() is called to take effect
-                    self._apply_lora_to_sampling_params(
-                        inputs.sampling_params_list, admitted_lora_request
+            if isinstance(parsed_request, NvCreateVideoRequest):
+                uploads = (parsed_request.extra_args or {}).get(VIDEO_REFERENCE_UPLOADS)
+                if uploads is not None:
+                    inputs.prompt[
+                        "multi_modal_data"
+                    ] = await load_video_reference_uploads(
+                        uploads,
+                        get_model_class_name(self.engine_client),
+                        self._image_loader,
+                        resources,
                     )
-                else:
-                    # LLM path: set top-level lora_request for text generation
-                    per_request_kwargs["lora_request"] = admitted_lora_request
+            return inputs
 
-            async for stage_output in self.engine_client.generate(**per_request_kwargs):
-                chunk = await self.output_formatter.format(
-                    stage_output,
-                    request_id,
-                    request_type=inputs.request_type,
-                    fps=inputs.fps,
-                    response_format=inputs.response_format,
-                    output_format=inputs.output_format,
-                    # No previous_text: with no sampling_params_list the text stage
-                    # streams as DELTA, so each outputs[0].text is new text to emit.
-                    speed=inputs.speed,
-                    audio_stream_state=audio_stream_state,
-                    audio_aggregate_state=audio_aggregate_state,
-                    input_images=inputs.input_images,
-                    num_inference_steps=inputs.num_inference_steps,
+        async with AsyncExitStack() as resources:
+            inputs = await self._run_until_context_stops(
+                preload_inputs(resources), context, request_id
+            )
+
+            generate_kwargs: Dict[str, Any] = {
+                "prompt": inputs.prompt,
+                "request_id": request_id,
+            }
+            if schema_request:
+                generate_kwargs["output_modalities"] = ["text"]
+            if inputs.request_type == RequestType.AUDIO_GENERATION:
+                inputs.sampling_params_list = streaming_sampling_params(
+                    self.engine_client, inputs.sampling_params_list
                 )
-                yield {"stage_output": stage_output, "formatted_chunk": chunk}
+            if inputs.sampling_params_list is not None:
+                generate_kwargs["sampling_params_list"] = inputs.sampling_params_list
+            # Diffusion embeds LoRA in stage params; text LoRA remains top-level.
+            if inputs.lora_request is not None and (
+                inputs.sampling_params_list is None or schema_request
+            ):
+                generate_kwargs["lora_request"] = inputs.lora_request
 
-            if audio_aggregate_state is not None:
-                chunk = await self.output_formatter.finish_audio(
-                    request_id,
-                    audio_aggregate_state,
-                    response_format=inputs.response_format,
-                    output_format=inputs.output_format,
-                    speed=inputs.speed,
+            audio_stream_state = AudioStreamState() if inputs.stream_audio else None
+            # Read the coerced params, not the request's: the coercion above is what
+            # decides whether the engine emits disjoint deltas or whole-waveform
+            # snapshots, so aggregation has to follow its result rather than the
+            # model's identity.
+            audio_aggregate_state = (
+                AudioAggregateState(
+                    cumulative=audio_output_is_cumulative(inputs.sampling_params_list)
                 )
-                yield {"stage_output": None, "formatted_chunk": chunk}
+                if inputs.request_type == RequestType.AUDIO_GENERATION
+                and not inputs.stream_audio
+                else None
+            )
 
-        async with self._abort_monitor(context, request_id):
-            try:
-                async for chunk in self._generate_with_lora_admission_lock(
-                    inputs.lora_request,
-                    create_generator,
-                    sampling_params_list=inputs.sampling_params_list,
+            async def create_generator(
+                admitted_lora_request: LoRARequest | None,
+            ) -> AsyncIterator[Dict[str, Any]]:
+                per_request_kwargs = dict(generate_kwargs)
+                # Critical: Apply the re-resolved adapter under the admission lock.
+                # This ensures that if a hot-swap occurred between build time and lock
+                # acquisition, the freshly loaded adapter is used for generation.
+                # For diffusion paths, the adapter must be embedded in sampling_params_list
+                # because AsyncOmni diffusion stages read LoRA from the params, not from
+                # the top-level generate() argument.
+                if admitted_lora_request is not None:
+                    if inputs.sampling_params_list is not None and not schema_request:
+                        # Diffusion path: update embedded LoRA in sampling params
+                        # This must happen BEFORE generate() is called to take effect
+                        self._apply_lora_to_sampling_params(
+                            inputs.sampling_params_list, admitted_lora_request
+                        )
+                    else:
+                        # LLM path: set top-level lora_request for text generation
+                        per_request_kwargs["lora_request"] = admitted_lora_request
+
+                async for stage_output in self.engine_client.generate(
+                    **per_request_kwargs
                 ):
-                    if chunk and chunk.get("formatted_chunk"):
-                        yield chunk["formatted_chunk"]
+                    chunk = await self.output_formatter.format(
+                        stage_output,
+                        request_id,
+                        request_type=inputs.request_type,
+                        fps=inputs.fps,
+                        response_format=inputs.response_format,
+                        output_format=inputs.output_format,
+                        # No previous_text: with no sampling_params_list the text stage
+                        # streams as DELTA, so each outputs[0].text is new text to emit.
+                        speed=inputs.speed,
+                        audio_stream_state=audio_stream_state,
+                        audio_aggregate_state=audio_aggregate_state,
+                        input_images=inputs.input_images,
+                        num_inference_steps=inputs.num_inference_steps,
+                    )
+                    yield {"stage_output": stage_output, "formatted_chunk": chunk}
 
-            except EngineShutdown:
-                logger.info(f"Request {request_id} aborted due to shutdown")
-                raise
-            except Exception as e:
-                logger.error(
-                    "Error during generation for request %s: %s", request_id, e
-                )
-                raise
+                if audio_aggregate_state is not None:
+                    chunk = await self.output_formatter.finish_audio(
+                        request_id,
+                        audio_aggregate_state,
+                        response_format=inputs.response_format,
+                        output_format=inputs.output_format,
+                        speed=inputs.speed,
+                    )
+                    yield {"stage_output": None, "formatted_chunk": chunk}
+
+            async with self._abort_monitor(context, request_id):
+                try:
+                    async for chunk in self._generate_with_lora_admission_lock(
+                        inputs.lora_request,
+                        create_generator,
+                        sampling_params_list=inputs.sampling_params_list,
+                    ):
+                        if chunk and chunk.get("formatted_chunk"):
+                            yield chunk["formatted_chunk"]
+
+                except EngineShutdown:
+                    logger.info(f"Request {request_id} aborted due to shutdown")
+                    raise
+                except Exception as e:
+                    logger.error(
+                        "Error during generation for request %s: %s", request_id, e
+                    )
+                    raise
 
     @staticmethod
     async def _run_until_context_stops(

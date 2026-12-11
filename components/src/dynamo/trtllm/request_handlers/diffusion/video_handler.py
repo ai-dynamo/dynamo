@@ -23,6 +23,7 @@ from dynamo.common.protocols.video_protocol import (
     VideoData,
     VideoNvExt,
 )
+from dynamo.common.protocols.video_references import VIDEO_REFERENCE_UPLOADS
 from dynamo.common.storage import get_fs, upload_to_fs
 from dynamo.common.utils.video_utils import encode_to_video_bytes
 from dynamo.llm.exceptions import InvalidArgument
@@ -190,6 +191,8 @@ class VideoGenerationHandler(BaseGenerativeHandler):
         logger.info(f"Received generation request: {request_id}")
 
         req = parse_media_request(NvCreateVideoRequest, request)
+        uploads = (req.extra_args or {}).get(VIDEO_REFERENCE_UPLOADS)
+        reference_kwargs = {"reference_uploads": uploads} if uploads is not None else {}
         nvext = req.nvext or VideoNvExt()
         response_format = req.response_format or "url"
         output_format = req.output_format or "mp4"
@@ -236,6 +239,7 @@ class VideoGenerationHandler(BaseGenerativeHandler):
                     num_inference_steps=num_inference_steps,
                     guidance_scale=guidance_scale,
                     seed=nvext.seed,
+                    **reference_kwargs,
                 )
 
             if output is None:

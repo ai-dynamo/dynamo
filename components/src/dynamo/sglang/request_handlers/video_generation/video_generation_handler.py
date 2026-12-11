@@ -17,7 +17,9 @@ from dynamo.common.http.media_reference import local_media_reference
 from dynamo.common.http.url_validator import UrlValidationPolicy
 from dynamo.common.protocols.request_parsing import parse_media_request
 from dynamo.common.protocols.video_protocol import NvVideosResponse, VideoData
+from dynamo.common.protocols.video_references import VIDEO_REFERENCE_UPLOADS
 from dynamo.common.storage import upload_to_fs
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.args import Config
 from dynamo.sglang.media_protocol import SGLangCreateVideoRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -86,6 +88,12 @@ class VideoGenerationWorkerHandler(BaseGenerativeHandler):
         Yields:
             Response dict with generated video (OpenAI-compatible format).
         """
+        extra_args = request.get("extra_args")
+        if isinstance(extra_args, dict) and VIDEO_REFERENCE_UPLOADS in extra_args:
+            raise InvalidArgument(
+                "Multipart video reference uploads are unsupported by SGLang video workers"
+            )
+
         start_time = time.time()
 
         # Get trace header for distributed tracing (for logging/observability)
