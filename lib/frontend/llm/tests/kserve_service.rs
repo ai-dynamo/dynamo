@@ -1529,6 +1529,8 @@ pub mod kserve_test {
         ),
         text_input: inference::model_infer_request::InferInputTensor,
     ) {
+        use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status as RequestStatus};
+
         // add tensor model
 
         // Failure, model registered as Tensor but does not provide model config (in runtime config)
@@ -1694,6 +1696,27 @@ pub mod kserve_test {
         };
         let error = client.model_infer(versioned_request).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unimplemented);
+        let metrics = service_with_engines.0.state().metrics_clone();
+        assert_eq!(
+            metrics.get_request_counter(
+                model_name,
+                &Endpoint::Tensor,
+                &RequestType::Unary,
+                &RequestStatus::Error,
+                &ErrorType::NotImplemented,
+            ),
+            1
+        );
+        assert_eq!(
+            metrics.get_request_counter(
+                model_name,
+                &Endpoint::Tensor,
+                &RequestType::Unary,
+                &RequestStatus::Success,
+                &ErrorType::None,
+            ),
+            0
+        );
 
         let mut second_client = client.clone();
         let (first, second) = timeout(

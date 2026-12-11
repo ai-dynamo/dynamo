@@ -49,7 +49,7 @@ CLI equivalents:
 
 ## When To Stop And Troubleshoot
 
-Stop mode comparison and use `troubleshoot-dynamo` when:
+Stop mode comparison and use `dynamo-troubleshoot` when:
 
 - `/v1/models` is empty or unavailable
 - frontend service exists but chat completions return 503/5xx

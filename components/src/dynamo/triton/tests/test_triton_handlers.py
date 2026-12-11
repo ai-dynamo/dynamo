@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import tritonclient.grpc.model_config_pb2 as TritonModelConfigPb
-from tritonserver import DataType, MemoryType, Tensor
+from tritonserver import DataType, MemoryBuffer, MemoryType, Tensor
 
 from dynamo.triton import handlers
 
@@ -133,6 +133,21 @@ def _mock_bytes_tensor(array: np.ndarray) -> types.SimpleNamespace:
     return types.SimpleNamespace(to_bytes_array=lambda: array)
 
 
+# A CPU BF16 Triton output of [3.0, 3.0]. np.from_dlpack cannot import BF16.
+_BF16_OUTPUT_BITS = np.array([0x4040, 0x4040], np.uint16)
+_BF16_OUTPUT = Tensor(
+    DataType.BF16,
+    [2],
+    MemoryBuffer(
+        data_ptr=_BF16_OUTPUT_BITS.ctypes.data,
+        memory_type=MemoryType.CPU,
+        memory_type_id=0,
+        size=_BF16_OUTPUT_BITS.nbytes,
+        owner=_BF16_OUTPUT_BITS,
+    ),
+)
+
+
 # --- Tests ------------------------------------------------------------------
 
 
@@ -197,12 +212,18 @@ def test_generate_converts_dynamo_request_to_triton(
             [1],
             [list(b"hello world 1234")],
         ),
+        # Rust `half::f16` / `half::bf16` take u16 bit patterns: 3.0 is
+        # 0x4200 in FP16 and 0x4040 in BF16.
+        ("FP16", np.array([3.0, 3.0], np.float16), "Float16", [2], [0x4200] * 2),
+        ("BF16", _BF16_OUTPUT, "BFloat16", [2], [0x4040] * 2),
     ],
     ids=[
         "fp32",
         "int64",
         "bytes",
         "2d-shape",
+        "fp16",
+        "bf16",
     ],
 )
 def test_generate_converts_triton_response_to_dynamo(
