@@ -1147,6 +1147,21 @@ worker responses as Server-Sent Events (SSE).
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
 
+For text-only conversations served by the Rust chat processor, set
+`truncation: "auto"` to allow Dynamo to drop older turns when the rendered
+prompt and the requested `max_output_tokens` exceed the model's token budget.
+Dynamo retains the leading instructions, the last user message, and any plain
+assistant text that follows it. If you omit `max_output_tokens`, Dynamo leaves
+room for at least one output token.
+
+The model must publish a token budget with frontend prompt overflow checks
+enabled (`reject_prompt_overflow=true`). SGLang's `allow_auto_truncate`
+setting delegates prompt overflow to SGLang.
+
+Tool history, multimodal input, system or developer messages after the first
+user message, and assistant history with phase tags follow the model's existing
+overflow behavior.
+
 ### Log-probability limits
 
 `top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on

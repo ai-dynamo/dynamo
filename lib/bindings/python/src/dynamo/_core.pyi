@@ -528,6 +528,7 @@ def compute_block_hash_for_seq(
     lora_name: Optional[str] = None,
     is_eagle: Optional[bool] = None,
     cache_namespace: Optional[str] = None,
+    lookahead_tokens: Optional[int] = None,
 ) -> List[int]:
     """
     Compute block hashes for a sequence of tokens, optionally including multimodal metadata.
@@ -551,6 +552,11 @@ def compute_block_hash_for_seq(
         lora_name: Optional LoRA adapter name for adapter-aware block hashing.
         is_eagle: Optional Eagle mode flag. When true, hashes use overlapping
                   `kv_block_size + 1` token windows with `kv_block_size` stride.
+                  Equivalent to `lookahead_tokens=1`.
+        lookahead_tokens: Optional number of tokens after each block that its hash
+                  also covers, using overlapping `kv_block_size + lookahead_tokens`
+                  token windows with `kv_block_size` stride. Takes precedence over
+                  `is_eagle`.
 
     Returns:
         List of block hashes (one per block)
@@ -1113,6 +1119,7 @@ class ModelRuntimeConfig:
     kv_event_source_mode: str | None
     kv_state_endpoint: str | None
     enable_eagle: bool
+    hash_lookahead_tokens: int
     taints: Set[str]
     stable_routing_id: str | None
     runtime_data: dict[str, Any]
@@ -1384,6 +1391,7 @@ class KvStoredEventInput(TypedDict):
     lora_name: NotRequired[Optional[str]]
     is_eagle: NotRequired[Optional[bool]]
     cache_salt: NotRequired[Optional[str]]
+    lookahead_tokens: NotRequired[Optional[int]]
 
 
 class KvRemovedEventInput(TypedDict):
@@ -1415,6 +1423,7 @@ class KvEventPublisher:
         idempotent_stores: bool = False,
         recurrent_groups: Optional[List[int]] = None,
         mm_request_cache_scope: bool = False,
+        hash_lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1451,6 +1460,10 @@ class KvEventPublisher:
                 every block of the source gets a Dynamo canonical ID.
                 A ZMQ source rejects this option together with recurrent groups
                 because recurrent checkpoints require native block IDs.
+            hash_lookahead_tokens: Tokens after each block that the worker's
+                registered block hashes cover. KV events whose lookahead differs are
+                dropped with a warning, because the router cannot match them. When
+                None, nothing is checked.
         """
 
     def publish_stored(
@@ -1463,6 +1476,7 @@ class KvEventPublisher:
         lora_name: Optional[str] = None,
         is_eagle: Optional[bool] = None,
         cache_salt: Optional[str] = None,
+        lookahead_tokens: Optional[int] = None,
     ) -> None:
         """
         Publish a KV stored event.
@@ -1480,6 +1494,10 @@ class KvEventPublisher:
             lora_name: Optional LoRA adapter name for adapter-aware block hashing.
             is_eagle: Optional Eagle mode flag. When true, stored blocks are
                 reconstructed using overlapping `kv_block_size + 1` token windows.
+            lookahead_tokens: Optional number of tokens after each block that its
+                hash also covers; stored blocks are reconstructed using overlapping
+                `kv_block_size + lookahead_tokens` token windows. Takes precedence
+                over `is_eagle`.
         """
         ...
 
@@ -2451,6 +2469,25 @@ def _is_kimi_k3_prompt_hint(hint: str) -> bool: ...
 
 def lora_name_to_id(lora_name: str) -> int:
     """Generate a deterministic integer ID from a LoRA name using blake3 hash."""
+    ...
+
+def b64decode(data: str, start: int = 0) -> bytes:
+    """Strictly decode standard padded base64 from ``data[start:]``.
+
+    Accepts what ``base64.b64decode(s, validate=True)`` accepts, including padding
+    after a complete quartet, which CPython stopped accepting in 3.12.4. Raises
+    ``ValueError`` for anything else, and for a ``start`` past the end. An ASCII
+    ``data`` is read in place and decoded with the GIL released; only allocating
+    the result holds it.
+    """
+    ...
+
+def sha256_hex(data: str) -> str:
+    """Lowercase hex SHA-256 of the UTF-8 bytes of ``data``.
+
+    Equals ``hashlib.sha256(data.encode()).hexdigest()``. An ASCII ``data`` is
+    hashed in place, with the GIL released.
+    """
     ...
 
 def resolve_routing_image_token_id(model_id: str, model_dir: str) -> Optional[int]:

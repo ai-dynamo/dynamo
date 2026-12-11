@@ -1147,20 +1147,6 @@ pub struct ModelDeploymentCard {
     #[builder(default)]
     pub architectural_max_context_length: Option<u32>,
 
-    /// Deprecated v1.2 MDC wire field.
-    ///
-    /// This is only a deserialization fallback and serialization projection. Canonical state
-    /// remains in `runtime_config.context_length` and `architectural_max_context_length`.
-    ///
-    /// TODO(v1.5): Remove after the temporary v1.2-to-v1.4 upgrade exception expires.
-    #[serde(
-        default,
-        rename = "context_length",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[builder(default, setter(skip))]
-    legacy_context_length: Option<u32>,
-
     /// Size of a KV cache block.
     /// Passed to the engine, KV router, and trace replay hash path.
     pub kv_cache_block_size: u32,
@@ -1313,26 +1299,13 @@ impl ModelDeploymentCard {
         ModelDeploymentCardBuilder::default()
     }
 
-    /// Return this card's explicit worker role, with compatibility for legacy cards.
+    /// Return this card's worker role.
     ///
-    /// Before `worker_type` was added, prefill cards used `ModelType::Prefill`; every other
-    /// worker was a full-request worker.
+    /// A card without `worker_type` is bucketed as aggregated only so it has a key; the
+    /// serving-readiness gate still refuses to vouch for its namespace.
     pub fn effective_worker_type(&self) -> dynamo_router_protocol::worker_type::WorkerType {
-        Self::resolve_worker_type(self.worker_type, self.model_type)
-    }
-
-    /// Resolve an explicit or legacy worker role without constructing a model card.
-    pub fn resolve_worker_type(
-        worker_type: Option<dynamo_router_protocol::worker_type::WorkerType>,
-        model_type: ModelType,
-    ) -> dynamo_router_protocol::worker_type::WorkerType {
-        worker_type.unwrap_or_else(|| {
-            if model_type.supports_prefill() {
-                dynamo_router_protocol::worker_type::WorkerType::Prefill
-            } else {
-                dynamo_router_protocol::worker_type::WorkerType::Aggregated
-            }
-        })
+        self.worker_type
+            .unwrap_or(dynamo_router_protocol::worker_type::WorkerType::Aggregated)
     }
 
     /// Create a ModelDeploymentCard where only the name is filled in.
@@ -1387,13 +1360,11 @@ impl ModelDeploymentCard {
         self.runtime_config
             .context_length
             .or(self.architectural_max_context_length)
-            .or(self.legacy_context_length)
             .unwrap_or(0)
     }
 
     pub(crate) fn for_mdc_wire(&self) -> Self {
         let mut card = self.clone();
-        card.legacy_context_length = Some(self.effective_context_length());
         card.runtime_config.normalize_structural_tag_compatibility();
         card
     }
@@ -2528,7 +2499,6 @@ impl ModelDeploymentCard {
             chat_template_file,
             prompt_context: None, // TODO - auto-detect prompt context
             architectural_max_context_length,
-            legacy_context_length: None,
             kv_cache_block_size: 0, // set later
             migration_limit: 0,
             model_type: Default::default(),  // set later
@@ -4129,7 +4099,7 @@ mod ownership_tests {
                 serde_json::from_str(&card.to_json().unwrap()).unwrap();
             assert_eq!(
                 emitted["router_config"]["kv_router_config"]["router_prefill_load_model"],
-                "aic"
+                "ais"
             );
 
             for spelling in ["aic", "ais"] {
@@ -4161,18 +4131,21 @@ mod ownership_tests {
     }
 
     #[test]
-    fn context_length_wire_compatibility() {
+    fn top_level_context_length_is_ignored_and_not_written() {
         let card = ModelDeploymentCard::with_name_only("model");
-        let mut legacy_value = serde_json::to_value(&card).unwrap();
-        legacy_value["context_length"] = serde_json::json!(32_768);
+        let mut old_value = serde_json::to_value(&card).unwrap();
+        old_value["context_length"] = serde_json::json!(32_768);
 
-        let mut parsed: ModelDeploymentCard = serde_json::from_value(legacy_value).unwrap();
-        assert_eq!(parsed.effective_context_length(), 32_768);
+        // Older workers still send the top-level key; it must parse but carry no meaning.
+        let mut parsed: ModelDeploymentCard = serde_json::from_value(old_value).unwrap();
+        assert_eq!(parsed.effective_context_length(), 0);
 
         parsed.runtime_config.context_length = Some(8_192);
+        assert_eq!(parsed.effective_context_length(), 8_192);
         let wire_value: serde_json::Value =
             serde_json::from_str(&parsed.to_json().unwrap()).unwrap();
-        assert_eq!(wire_value["context_length"], 8_192);
+        assert!(wire_value.get("context_length").is_none());
+        assert_eq!(wire_value["runtime_config"]["context_length"], 8_192);
     }
 
     #[test]
