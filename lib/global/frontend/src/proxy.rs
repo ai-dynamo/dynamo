@@ -19,9 +19,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
+use dynamo_frontend_protocols::nvext::session_affinity_from_headers;
 use dynamo_global_common::{PolicyVersion, ReplicaPolicyStatus, RouterReplicaId};
 use dynamo_global_router::affinity::{ANONYMOUS_TENANT, tenant_id};
-use dynamo_global_router::{InFlightTracker, PoolSelector, RoutingRequest, SelectionCoreSelector};
+use dynamo_global_router::{
+    InFlightTracker, PoolSelector, RoutingRequest, SelectionCoreSelector, extract_prompt_fields,
+};
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
 use futures::StreamExt;
@@ -264,22 +267,52 @@ async fn forward(
             .and_then(|credential| credential.to_str().ok()),
     );
     let fallback_org = (tenant != ANONYMOUS_TENANT).then_some(tenant.as_str());
-    let arrival = proxy
-        .policy
-        .is_some()
-        .then(|| extract_arrival_context(&model, &body, &headers, fallback_org, session.is_some()));
-    let request = RoutingRequest::new(&model)
-        .with_session(session)
-        .with_tenant(&tenant)
-        .with_arrival(arrival.as_ref());
+    // Only scan the request body for prefix / cache-key fields when the active
+    // selector actually uses them and no higher-precedence session header is
+    // already present, keeping zero extra work on other policies and session-
+    // keyed requests.
+    let uses_prefix_key = matches!(&proxy.selector, Selector::Pool(s) if s.uses_prefix_key());
+    let prefix_session = uses_prefix_key
+        .then(|| session_affinity_from_headers(&headers))
+        .flatten();
+    let session_str = if uses_prefix_key {
+        prefix_session.as_ref().map(|id| id.as_str())
+    } else {
+        session
+    };
     let selecting = Instant::now();
-    let selected = match &proxy.selector {
-        Selector::Pool(selector) => selector
-            .select(&request, &candidates)
-            .await
-            .map(|target| (target, proxy.in_flight.start(&target.pool.id))),
-        Selector::SelectionCore(selection_core) => {
-            selection_core.select(&request, &candidates).await
+    let selected = {
+        let arrival = proxy.policy.is_some().then(|| {
+            extract_arrival_context(&model, &body, &headers, fallback_org, session_str.is_some())
+        });
+        let prompt_fields =
+            (uses_prefix_key && session_str.is_none()).then(|| extract_prompt_fields(&body));
+        let mut request = RoutingRequest::new(&model)
+            .with_session(session_str)
+            .with_tenant(&tenant)
+            .with_arrival(arrival.as_ref());
+        if let Some(fields) = &prompt_fields {
+            request = request
+                .with_prompt_cache_key(fields.prompt_cache_key.as_deref())
+                .with_prefix((!fields.prefix.is_empty()).then_some(fields.prefix));
+        }
+        if uses_prefix_key {
+            let prompt_bytes = prompt_fields
+                .as_ref()
+                .map(|f| f.prefix.byte_len())
+                .filter(|&len| len > 0)
+                .unwrap_or(body.len());
+            request =
+                request.with_estimated_prompt_tokens(Some(((prompt_bytes / 4) as u64).max(1)));
+        }
+        match &proxy.selector {
+            Selector::Pool(selector) => selector
+                .select(&request, &candidates)
+                .await
+                .map(|target| (target, proxy.in_flight.start(&target.pool.id))),
+            Selector::SelectionCore(selection_core) => {
+                selection_core.select(&request, &candidates).await
+            }
         }
     };
     metrics.selected(selecting);

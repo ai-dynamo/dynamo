@@ -12,6 +12,7 @@
 //! [`SelectionCoreSelector`] selects through the embedded router core instead.
 
 pub mod affinity;
+mod consistent_hash;
 mod load;
 pub mod policy;
 mod pool;
@@ -21,6 +22,10 @@ mod signals;
 pub mod virtual_clock;
 
 pub use affinity::AffinitySelector;
+pub use consistent_hash::{
+    AdaptivePrefixConfig, AdaptivePrefixStats, ConsistentHashConfig, ConsistentHashSelector,
+    PromptFields, PromptPrefix, extract_prompt_fields,
+};
 pub use load::{InFlightGuard, InFlightTracker};
 pub use policy::PolicySelector;
 pub use pool::Pool;

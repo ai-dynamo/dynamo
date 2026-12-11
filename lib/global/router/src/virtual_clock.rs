@@ -1451,6 +1451,7 @@ mod tests {
             in_flight,
             generating: in_flight,
             max_concurrency: Some(capacity),
+            active_prefill_tokens: None,
             window: Duration::from_millis(window_ms),
         }
     }

@@ -265,6 +265,7 @@ impl FleetRouter for DynamoGlobalRouter {
             in_flight: load.in_flight,
             generating: load.generating,
             max_concurrency: Some(load.max_concurrency),
+            active_prefill_tokens: None,
             window,
         };
         group.broadcast_load_report(&pool.id, source, report, now_ms);

@@ -954,6 +954,7 @@ mod tests {
                 in_flight: 6,
                 generating: 4,
                 max_concurrency: Some(20),
+                active_prefill_tokens: None,
                 window: Duration::from_secs(10),
             },
         );
@@ -965,6 +966,7 @@ mod tests {
                 in_flight: 1,
                 generating: 1,
                 max_concurrency: Some(20),
+                active_prefill_tokens: None,
                 window: Duration::from_secs(10),
             },
         );
@@ -1105,6 +1107,7 @@ mod tests {
                 in_flight: 5,
                 generating: 5,
                 max_concurrency: Some(10),
+                active_prefill_tokens: None,
                 window: Duration::from_secs(10),
             },
         );
@@ -1122,6 +1125,7 @@ mod tests {
                 in_flight: 9,
                 generating: 9,
                 max_concurrency: Some(10),
+                active_prefill_tokens: None,
                 window: Duration::from_secs(10),
             },
         );
