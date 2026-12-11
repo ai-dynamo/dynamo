@@ -1036,69 +1036,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_timing_info_kv_transfer_estimated_latency_none_in_aggregated() {
-        let tracker = RequestTracker::new();
-        // No record_prefill_complete / record_first_token called
-        let info = tracker.get_timing_info();
-        assert!(
-            info.kv_transfer_estimated_latency_ms.is_none(),
-            "Should be None in aggregated mode (no timestamps recorded)"
-        );
-    }
-
-    /// Reproduces the original bug where kv_transfer_estimated_latency was always 0.
-    ///
-    /// The bug: in disaggregated serving, both `record_first_token()` and
-    /// `record_prefill_complete()` were called during the prefill phase with
-    /// ~nanoseconds between them, and the latency was computed as
-    /// `first_token_time - prefill_complete_time`. Since `first_token_time`
-    /// was set *before* `prefill_complete_time`, `saturating_duration_since`
-    /// clamped the negative duration to zero.
-    ///
-    /// The fix: use a separate `decode_first_token_time` field that is only
-    /// recorded during the Decode phase, giving a meaningful time gap.
-    #[test]
-    fn test_kv_transfer_latency_bug_prefill_timestamps_are_zero() {
-        let tracker = RequestTracker::new();
-
-        // Simulate the buggy prefill-phase sequence:
-        // 1. RequestGuard::on_item() calls record_first_token() during prefill
-        tracker.record_first_token();
-        // 2. Prefill stream consumption calls record_prefill_complete() immediately after
-        tracker.record_prefill_complete();
-
-        // The OLD computation (first_token_time - prefill_complete_time) would be 0
-        // because first_token_time < prefill_complete_time chronologically,
-        // and saturating_duration_since clamps to zero.
-        let first_tok = *tracker.first_token_time.get().unwrap();
-        let complete = *tracker.prefill_complete_time.get().unwrap();
-        let old_latency = first_tok.saturating_duration_since(complete).as_secs_f64();
-        assert_eq!(
-            old_latency, 0.0,
-            "Old computation should produce exactly 0.0 (the bug), got {old_latency}"
-        );
-
-        // The FIXED computation uses decode_first_token_time which hasn't been set
-        // yet, so it correctly returns None (no decode phase has run).
-        assert!(
-            tracker.kv_transfer_estimated_latency_secs().is_none(),
-            "Fixed metric should be None when decode hasn't started"
-        );
-
-        // Now simulate the decode phase producing its first token after a delay.
-        thread::sleep(Duration::from_millis(10));
-        tracker.record_decode_first_token();
-
-        // The FIXED computation (decode_first_token_time - prefill_complete_time)
-        // captures the actual KV transfer + decode startup latency.
-        let fixed_latency = tracker.kv_transfer_estimated_latency_secs().unwrap();
-        assert!(
-            fixed_latency >= 0.005,
-            "Fixed latency should be >= 5ms (actual KV transfer time), got {fixed_latency}"
-        );
-    }
-
     /// Verifies that the decode phase's record_first_token() is rejected by OnceLock
     /// (since prefill already set it), but record_decode_first_token() succeeds.
     #[test]

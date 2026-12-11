@@ -9,10 +9,6 @@ you to.
 
 # vLLM sidecar
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-vllm-sidecar` connects a Dynamo worker to vLLM's native gRPC server
 (`vllm-rs`). See the [sidecar overview](../README.md) for installation.
 
@@ -51,8 +47,7 @@ curl -s localhost:8000/v1/chat/completions \
 
 ## Deploy on Kubernetes
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../README.md#docker).
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the vLLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 

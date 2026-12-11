@@ -3,17 +3,18 @@
 
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 mod openpi;
+pub mod plugin;
 
+use bytes::Bytes;
 use dynamo_backend_common::{
-    DynamoError, EngineConfig, EngineKind, ModelInput, WorkerConfig,
-    direct::{DirectEngineFactory, DirectEngineSpec},
+    DynamoError, EngineConfig,
     error::{cannot_connect, engine_shutdown, invalid_argument},
     experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
     transport::{GrpcEndpoint, lazy_channel},
@@ -22,8 +23,9 @@ use dynamo_runtime::{
     engine::{AsyncEngineContextProvider, ResponseStream},
     pipeline::{ManyIn, ManyOut},
 };
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::StreamExt;
 use openpi::PolicyRequest;
+use parking_lot::RwLock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
@@ -32,12 +34,11 @@ use uuid::Uuid;
 mod wire {
     tonic::include_proto!("robotics.scheduler.v1");
 }
-use wire::{DescribeRequest, PolicyInfo, policy_scheduler_client::PolicySchedulerClient};
+use wire::{DescribeRequest, policy_scheduler_client::PolicySchedulerClient};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const SELECT_GRACE: Duration = Duration::from_millis(50);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// Consecutive health rounds with no serving replica before the pool is reported lost.
+/// Consecutive health rounds where the replica fails to serve before it is reported lost.
 const LOST_AFTER_FAILED_ROUNDS: u32 = 3;
 /// How long a Predict call that carries no `remaining_ms` waits for its reply.
 const UNBUDGETED_PREDICT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,29 +48,18 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_PER_SESSION: usize = 4;
 /// WebSocket close code 1012, Service Restart.
-const POOL_STOPPED: u16 = 1012;
+const REPLICA_STOPPED: u16 = 1012;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-// Room for the three bounded IDs and protobuf headers around one OpenPI frame.
+// Room for the bounded IDs and protobuf headers around one OpenPI frame.
 const MAX_RPC_BYTES: usize = MAX_FRAME_BYTES + 2 * 1024;
 type Client = PolicySchedulerClient<Channel>;
 
-struct Replica {
-    url: String,
-    client: Client,
-    /// What the last health round found: `UNKNOWN`, `SERVING` or `NOT_SERVING`.
-    state: AtomicU8,
-}
-
-const UNKNOWN: u8 = 0;
-const SERVING: u8 = 1;
-const NOT_SERVING: u8 = 2;
-
-/// Why a replica cannot serve. A session that opens while another replica serves drops it
-/// unread, so it is formatted only where it is shown.
+/// Why a replica cannot serve.
 enum ProbeFailure {
     NoAnswer,
     Status(tonic::Status),
-    OtherModel(String),
+    EmptyModel,
+    OtherModel { expected: String, actual: String },
     NoBatch,
 }
 
@@ -78,32 +68,61 @@ impl std::fmt::Display for ProbeFailure {
         match self {
             Self::NoAnswer => write!(f, "no answer in {PROBE_TIMEOUT:?}"),
             Self::Status(status) => write!(f, "{:?}: {}", status.code(), status.message()),
-            Self::OtherModel(model) => write!(f, "serves model {model:?}"),
+            Self::EmptyModel => f.write_str("reports empty model name"),
+            Self::OtherModel { expected, actual } => {
+                write!(f, "serves model {actual:?} instead of {expected:?}")
+            }
             Self::NoBatch => f.write_str("reports max_batch 0"),
         }
     }
 }
 
-/// A replica's place in the rotation, and its answer or why it cannot serve.
-type Probe<'a> = (usize, &'a Replica, Result<PolicyInfo, ProbeFailure>);
+/// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`ActionEngine`].
+struct PolicyReplica {
+    url: String,
+    client: Client,
+    /// Whether the last `Describe` round found the replica serving. False until `start` has.
+    is_serving: AtomicBool,
+    /// The model `start` found. A later `Describe` that reports another one fails.
+    model: OnceLock<String>,
+    metadata: RwLock<Bytes>,
+    closed: CancellationToken,
+}
 
-impl Replica {
+impl PolicyReplica {
     fn new(url: String, client: Client) -> Self {
         Self {
             url,
             client,
-            state: AtomicU8::new(UNKNOWN),
+            is_serving: AtomicBool::new(false),
+            model: OnceLock::new(),
+            metadata: RwLock::new(Bytes::new()),
+            closed: CancellationToken::new(),
         }
     }
 
-    /// Record a health round's result, and log it when the replica starts or stops serving.
+    fn connect(endpoint: &GrpcEndpoint) -> Result<Self, DynamoError> {
+        // The host probes a scheduler that is down every 1 to 30 s, so dial through
+        // the shared transport, which rejects a loopback socket connected to itself.
+        let channel = lazy_channel(endpoint, |endpoint| {
+            endpoint
+                .connect_timeout(PROBE_TIMEOUT)
+                // A host that vanishes sends no FIN or RST. Fail its calls in flight and
+                // reconnect, instead of waiting for TCP to give up on the connection.
+                .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+                .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+                .keep_alive_while_idle(true)
+        })?;
+        let client = Client::new(channel)
+            .max_encoding_message_size(MAX_RPC_BYTES)
+            .max_decoding_message_size(MAX_RPC_BYTES);
+        Ok(Self::new(endpoint.as_str().to_string(), client))
+    }
+
+    /// Records what a health round found, and logs it when the round before found otherwise.
     fn observed(&self, failure: Option<&ProbeFailure>) {
-        let state = if failure.is_none() {
-            SERVING
-        } else {
-            NOT_SERVING
-        };
-        if self.state.swap(state, Ordering::Relaxed) == state {
+        let is_serving = failure.is_none();
+        if self.is_serving.swap(is_serving, Ordering::Relaxed) == is_serving {
             return;
         }
         match failure {
@@ -113,129 +132,57 @@ impl Replica {
             }
         }
     }
-}
 
-struct Policy {
-    replicas: Vec<Replica>,
-    model: String,
-    next: AtomicUsize,
-    closed: CancellationToken,
-}
-
-impl Policy {
-    /// One `Describe` per replica, starting the rotation at `rotation`.
-    fn probes(&self, rotation: usize) -> FuturesUnordered<impl Future<Output = Probe<'_>>> {
-        let start = rotation % self.replicas.len();
-        self.replicas
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(self.replicas.len())
-            .enumerate()
-            .map(|(order, replica)| async move {
-                let mut client = replica.client.clone();
-                let describe = client.describe(DescribeRequest {});
-                let probe = match tokio::time::timeout(PROBE_TIMEOUT, describe).await {
-                    Err(_) => Err(ProbeFailure::NoAnswer),
-                    Ok(Err(status)) => Err(ProbeFailure::Status(status)),
-                    Ok(Ok(info)) => {
-                        let info = info.into_inner();
-                        if info.model != self.model {
-                            Err(ProbeFailure::OtherModel(info.model))
-                        } else if info.max_batch == 0 {
-                            Err(ProbeFailure::NoBatch)
-                        } else {
-                            Ok(info)
-                        }
-                    }
-                };
-                (order, replica, probe)
-            })
-            .collect()
-    }
-
-    fn unserved(&self, failures: &[(&Replica, ProbeFailure)]) -> DynamoError {
-        let reasons: Vec<_> = failures
-            .iter()
-            .map(|(replica, failure)| format!("{}: {failure}", replica.url))
-            .collect();
-        cannot_connect(format!(
-            "no scheduler serves {}: {}",
-            self.model,
-            reasons.join("; ")
-        ))
-    }
-
-    /// Probe every replica and pick the shortest estimated finish. Once one replica answers,
-    /// wait at most `SELECT_GRACE` for the rest, so a stalled replica cannot hold every new
-    /// session for the full probe timeout.
-    async fn select(&self, rotation: usize) -> Result<(Client, PolicyInfo), DynamoError> {
-        self.select_from(self.probes(rotation)).await
-    }
-
-    /// `select` over the given probes, so its timing can be tested without a scheduler.
-    async fn select_from<'a>(
-        &'a self,
-        mut probes: FuturesUnordered<impl Future<Output = Probe<'a>>>,
-    ) -> Result<(Client, PolicyInfo), DynamoError> {
-        let mut best: Option<(usize, &Replica, PolicyInfo)> = None;
-        let mut failures = Vec::new();
-        let mut grace = None;
-        loop {
-            let next = match grace {
-                None => probes.next().await,
-                Some(deadline) => match tokio::time::timeout_at(deadline, probes.next()).await {
-                    Ok(next) => next,
-                    Err(_) => break,
-                },
-            };
-            let Some((order, replica, probe)) = next else {
-                break;
-            };
-            let info = match probe {
-                Ok(info) => info,
-                Err(reason) => {
-                    tracing::debug!(url = %replica.url, %reason, "policy scheduler probe failed");
-                    failures.push((replica, reason));
-                    continue;
-                }
-            };
-            grace.get_or_insert_with(|| tokio::time::Instant::now() + SELECT_GRACE);
-            // Ties keep the rotation order so equal replicas share new sessions.
-            if best.as_ref().is_none_or(|(current, _, serving)| {
-                (info.estimated_finish_ms, order) < (serving.estimated_finish_ms, *current)
-            }) {
-                best = Some((order, replica, info));
-            }
+    /// One `Describe` round, at start and in every health round. Caches the metadata of a
+    /// replica that serves, and returns the model it reports.
+    async fn describe(&self) -> Result<String, ProbeFailure> {
+        let mut client = self.client.clone();
+        let describe = client.describe(DescribeRequest {});
+        let info = match tokio::time::timeout(PROBE_TIMEOUT, describe).await {
+            Err(_) => return Err(ProbeFailure::NoAnswer),
+            Ok(Err(status)) => return Err(ProbeFailure::Status(status)),
+            Ok(Ok(info)) => info.into_inner(),
+        };
+        if info.model.is_empty() {
+            return Err(ProbeFailure::EmptyModel);
         }
-        best.map(|(_, replica, info)| (replica.client.clone(), info))
-            .ok_or_else(|| self.unserved(&failures))
+        if info.max_batch == 0 {
+            return Err(ProbeFailure::NoBatch);
+        }
+        if let Some(expected) = self.model.get()
+            && info.model != *expected
+        {
+            return Err(ProbeFailure::OtherModel {
+                expected: expected.clone(),
+                actual: info.model,
+            });
+        }
+        let replaced = std::mem::replace(&mut *self.metadata.write(), info.metadata);
+        // Freed here, after the guard: every session open reads this lock.
+        drop(replaced);
+        Ok(info.model)
     }
 
-    /// One health round. Unlike `select` it waits for every replica, so one that stops
-    /// answering is seen and logged, not passed over.
+    fn not_serving(&self, failure: ProbeFailure) -> DynamoError {
+        cannot_connect(format!("{}: {failure}", self.url))
+    }
+
+    /// One health round of a replica that has started.
     async fn check(&self) -> Result<(), DynamoError> {
-        let mut probes = self.probes(0);
-        let mut failures = Vec::new();
-        while let Some((_, replica, probe)) = probes.next().await {
-            let failure = probe.err();
-            replica.observed(failure.as_ref());
-            failures.extend(failure.map(|failure| (replica, failure)));
-        }
-        if failures.len() < self.replicas.len() {
-            Ok(())
-        } else {
-            Err(self.unserved(&failures))
-        }
+        let described = self.describe().await;
+        self.observed(described.as_ref().err());
+        described
+            .map(drop)
+            .map_err(|failure| self.not_serving(failure))
     }
 }
 
 /// Runs one health round per `HEALTH_CHECK_INTERVAL` and returns the error of the round
 /// that makes `LOST_AFTER_FAILED_ROUNDS` failed rounds in a row.
 ///
-/// One failed round is not a lost pool: a scheduler that is busy in a long forward, or whose
-/// connection was reset, answers the next one, and withdrawing the pool ends every open
-/// episode.
+/// One failed round is not a lost replica: a scheduler that is busy in a long forward, or whose
+/// connection was reset, answers the next one, and withdrawing the replica ends every open
+/// episode on it.
 async fn lost_after<F>(mut round: impl FnMut() -> F) -> DynamoError
 where
     F: Future<Output = Result<(), DynamoError>>,
@@ -255,79 +202,19 @@ where
     }
 }
 
-/// A pool exposes a single Actions card. Each new session selects from ready replicas;
-/// its subsequent observations all go to the selected scheduler.
-pub fn direct_pool(
-    specs: Vec<DirectEngineSpec>,
-    namespace: String,
-    model: Option<String>,
-) -> Result<(Vec<DirectEngineSpec>, DirectEngineFactory), DynamoError> {
-    let model = model.unwrap_or_else(|| "robot-policy".into());
-    // Parsed before they are compared, so that two spellings of one address are one endpoint.
-    let mut endpoints = specs
-        .iter()
-        .map(|spec| GrpcEndpoint::parse(&spec.url, "--engine-url"))
-        .collect::<Result<Vec<_>, _>>()?;
-    endpoints.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    if endpoints.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(invalid_argument("duplicate scheduler endpoint"));
-    }
-    let urls: Vec<_> = endpoints.iter().map(GrpcEndpoint::as_str).collect();
-    let pool = DirectEngineSpec {
-        url: format!("policy-scheduler:{}", urls.join(",")),
-    };
-    let clients: Vec<_> = endpoints
-        .iter()
-        .map(|endpoint| {
-            // The host probes a scheduler that is down every 1 to 30 s, so dial through
-            // the shared transport, which rejects a loopback socket connected to itself.
-            let channel = lazy_channel(endpoint, |endpoint| {
-                endpoint
-                    .connect_timeout(PROBE_TIMEOUT)
-                    // A host that vanishes sends no FIN or RST. Fail its calls in flight and
-                    // reconnect, instead of waiting for TCP to give up on the connection.
-                    .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-                    .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-                    .keep_alive_while_idle(true)
-            })?;
-            let client = Client::new(channel)
-                .max_encoding_message_size(MAX_RPC_BYTES)
-                .max_decoding_message_size(MAX_RPC_BYTES);
-            Ok((endpoint.as_str().to_string(), client))
-        })
-        .collect::<Result<_, DynamoError>>()?;
-    if clients.is_empty() || model.is_empty() {
-        return Err(invalid_argument("provide a policy name and scheduler URL"));
-    }
-    let factory: DirectEngineFactory = Arc::new(move |_| {
-        let policy = Policy {
-            replicas: clients
-                .iter()
-                .cloned()
-                .map(|(url, client)| Replica::new(url, client))
-                .collect(),
-            model: model.clone(),
-            next: AtomicUsize::new(0),
-            closed: CancellationToken::new(),
-        };
-        let config = WorkerConfig {
-            namespace: namespace.clone(),
-            component: "policy-scheduler".into(),
-            model_input: ModelInput::Text,
-            served_model_name: Some(model.clone()),
-            ..Default::default()
-        };
-        async move { Ok((EngineKind::Action(Arc::new(policy)), config)) }.boxed()
-    });
-    Ok((vec![pool], factory))
-}
-
 #[async_trait::async_trait]
-impl ActionEngine for Policy {
+impl ActionEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-        self.select(0).await?;
+        // Not through `observed`: the host logs what each probe finds, and builds a new
+        // replica for the next one.
+        let described = self.describe().await;
+        let model = described.map_err(|failure| self.not_serving(failure))?;
+        // One replica per probe, so this runs once. A second call finds the same model
+        // pinned, or `describe` has failed.
+        let _ = self.model.set(model.clone());
+        self.is_serving.store(true, Ordering::Relaxed);
         Ok(EngineConfig {
-            model: self.model.clone(),
+            model,
             ..Default::default()
         })
     }
@@ -345,23 +232,32 @@ impl ActionEngine for Policy {
         &self,
         frames: ManyIn<ActionFrame>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError> {
-        let rotation = self.next.fetch_add(1, Ordering::Relaxed);
-        let (client, info) = tokio::select! {
-            biased;
-            _ = self.closed.cancelled() => return Err(engine_shutdown("policy pool stopped")),
-            result = self.select(rotation) => result?,
-        };
-        let closed = self.closed.clone();
+        if self.closed.is_cancelled() {
+            return Err(engine_shutdown("policy replica stopped"));
+        }
+        // The last health round found the scheduler down, or serving another model. A session
+        // opened now would get the cached metadata and then fail every observation in a data
+        // frame, which the router does not read. Refuse it with the error type the router
+        // inhibits a worker for: it then sends this replica no session for its inhibition
+        // period, whatever the next round finds. The refused session is not moved to another
+        // replica: its client is disconnected and opens a new one. A replica that has not
+        // started has no metadata to send, and refuses too.
+        if !self.is_serving.load(Ordering::Relaxed) {
+            return Err(cannot_connect(format!("{}: not serving", self.url)));
+        }
         let context = frames.context();
-        let stop = context.clone();
         let input = frames
             .into_parts()
             .0
             .take()
             .ok_or_else(|| invalid_argument("session has no input"))?;
+        let client = self.client.clone();
+        let metadata = self.metadata.read().clone();
+        let closed = self.closed.clone();
+        let stop = context.clone();
         let session = Uuid::new_v4().to_string();
         let stream = async_stream::stream! {
-            yield ActionResponse::from_data(ActionFrame::binary(info.metadata));
+            yield ActionResponse::from_data(ActionFrame::binary(metadata));
             // Stock clients match replies to requests by order. Each stock frame, and a
             // frame this engine rejects, takes a turn in arrival order and waits for the
             // turn before it. The turn is taken while the frame is mapped, because the order
@@ -397,7 +293,7 @@ impl ActionEngine for Policy {
                     }
                 }
             }).buffer_unordered(MAX_PENDING_PER_SESSION);
-            // Built once per session. A new pair per reply would lock the pool's waiter list
+            // Built once per session. A new pair per reply would lock the replica's waiter list
             // twice and box `stopped` again.
             let cancelled = closed.cancelled();
             let stopped = stop.stopped();
@@ -405,11 +301,11 @@ impl ActionEngine for Policy {
             loop {
                 let frame = tokio::select! {
                     biased;
-                    // 1012, so the client and the route span see a withdrawn pool, not a
+                    // 1012, so the client and the route span see a withdrawn replica, not a
                     // finished session.
                     _ = &mut cancelled => ActionFrame::close(
-                        Some(POOL_STOPPED),
-                        Some("policy pool stopped".into()),
+                        Some(REPLICA_STOPPED),
+                        Some("policy replica stopped".into()),
                     ),
                     _ = &mut stopped => break,
                     frame = replies.next() => match frame { Some(f) => f, None => break },

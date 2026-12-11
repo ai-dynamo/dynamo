@@ -154,7 +154,10 @@ def recurrent_kv_layout(
         cache = vllm_config.cache_config
         prefix_match_unit = cache.prefix_match_unit
         prefix_caching = cache.enable_prefix_caching
-        mamba_cache_mode = cache.mamba_cache_mode
+        # vLLM 0.35 removed mamba_cache_mode (vllm#63830); prefix caching always aligns.
+        mamba_cache_mode = (
+            cache.mamba_cache_mode if hasattr(cache, "mamba_cache_mode") else "align"
+        )
         parallel = vllm_config.parallel_config
         dcp_size = parallel.decode_context_parallel_size
         pcp_size = parallel.prefill_context_parallel_size

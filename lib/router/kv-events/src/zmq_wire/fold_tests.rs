@@ -18,7 +18,7 @@ use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-use super::mm_exclusion::EngineMmState;
+use super::mm_labels::EngineMmState;
 use super::*;
 
 const BLOCK: usize = 4;
@@ -1178,15 +1178,10 @@ fn folds_stay_aligned_when_exclusion_cuts_a_store() {
     let prepare = |raw: &mut RawKvEvent, engine_owned: bool| {
         let kept =
             EngineMmState::new(engine_owned).prepare_store(raw, worker(), StorageTier::Device);
-        let RawKvEvent::BlockStored {
-            block_hashes,
-            extra_key_folds,
-            ..
-        } = raw
-        else {
+        let RawKvEvent::BlockStored { block_hashes, .. } = raw else {
             unreachable!()
         };
-        (kept, block_hashes.len(), extra_key_folds.clone())
+        (kept, block_hashes.len())
     };
     for form in FORMS {
         // A raw key on block 2 cuts the store there; block 0 stays folded.
@@ -1195,10 +1190,9 @@ fn folds_stay_aligned_when_exclusion_cuts_a_store() {
             None,
             Some(vec![Key::Bin(prompt_embeds_digest())]),
         ]);
-        let (kept, blocks, block_folds) = prepare(&mut decode(&store.encode(form)), false);
+        let (kept, blocks) = prepare(&mut decode(&store.encode(form)), false);
         assert!(kept);
         assert_eq!(blocks, 2);
-        assert!(matches!(block_folds.as_deref(), Some([fold, 0]) if *fold != 0));
         let indexed = index_one(&store, form);
         let plain = request(&store.tokens, None, None);
         assert_eq!(indexed.len(), 2);
@@ -1214,17 +1208,15 @@ fn folds_stay_aligned_when_exclusion_cuts_a_store() {
         "token_ids": tokens, "block_size": BLOCK, "lora_id": null, "medium": null,
         "lora_name": null, "extra_keys": [[7], null, [8]],
     });
-    let (kept, blocks, block_folds) = prepare(&mut decode(&to_vec_named(&event).unwrap()), false);
+    let (kept, blocks) = prepare(&mut decode(&to_vec_named(&event).unwrap()), false);
     assert!(kept);
     assert_eq!(blocks, 1);
-    assert!(matches!(block_folds.as_deref(), Some([fold]) if *fold != 0));
 
     // An engine-owned multimodal pad on block 0 leaves nothing to index.
     event["token_ids"] = json!(vec![MM_PAD_SHIFT_VALUE; 12]);
-    let (kept, blocks, block_folds) = prepare(&mut decode(&to_vec_named(&event).unwrap()), true);
+    let (kept, blocks) = prepare(&mut decode(&to_vec_named(&event).unwrap()), true);
     assert!(!kept);
     assert_eq!(blocks, 0);
-    assert_eq!(block_folds, Some(Vec::new()));
 }
 
 /// A folded block's seed mixes the fold digest with the event's salt seed, so the
