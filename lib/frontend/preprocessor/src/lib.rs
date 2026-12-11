@@ -2838,11 +2838,14 @@ impl OpenAIPreprocessor {
     }
 
     fn structured_response_supports_sglang_reasoning_gate(reasoning_parser: Option<&str>) -> bool {
-        // GPT-OSS/Harmony must skip SGLang's `require_reasoning + json_schema`
+        // Framed grammars must skip SGLang's `require_reasoning + json_schema`
         // path for structured output until upstream fixes malformed Harmony:
         // https://github.com/sgl-project/sglang/issues/31019
         // Tool calling still uses `require_reasoning`.
-        !matches!(reasoning_parser, Some("gpt_oss"))
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration;
+        reasoning_parser
+            .and_then(registration)
+            .is_none_or(|entry| !entry.descriptor.guidance.frames_structured_output)
     }
 
     /// Beam-route history policy (the partner's serving contract).
@@ -2905,8 +2908,7 @@ impl OpenAIPreprocessor {
                 self.runtime_config.reasoning_parser.as_deref(),
             );
         if Self::reasoning_is_mandatory(family)
-            && Self::normalize_thinking_aliases(request.chat_template_args.as_ref(), family)
-                == Some(false)
+            && Self::normalize_thinking_aliases(request.chat_template_args.as_ref()) == Some(false)
         {
             let message = "The selected model does not support disabling reasoning. Remove the reasoning-off setting (thinking, enable_thinking, thinking_mode, or reasoning_effort=none).";
             return Err(DynamoError::builder()
@@ -2933,44 +2935,35 @@ impl OpenAIPreprocessor {
         reasoning_parser: Option<&str>,
         chat_template_args: Option<&std::collections::HashMap<String, serde_json::Value>>,
     ) -> bool {
-        let thinking_enabled = dynamo_renderer::thinking_bool_from_args(chat_template_args);
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration;
+        use dynamo_parsers_v2::unified::{Thinking, ThinkingRequest};
+
+        if let Some(entry) = reasoning_parser.and_then(registration) {
+            let declaration = &entry.descriptor.thinking;
+            let mut args = chat_template_args.cloned();
+            return match Self::prepare_registered_thinking(
+                declaration,
+                &mut args,
+                ThinkingRequest::default(),
+            ) {
+                Thinking::On => true,
+                Thinking::Off => false,
+                _ => !declaration.keys.is_empty(),
+            };
+        }
 
         match reasoning_parser {
-            // These SGLang reasoners are enabled unless the request opts out.
-            Some("qwen3" | "glm45" | "nemotron_nano" | "nemotron3" | "nemotron_v3") => {
-                thinking_enabled != Some(false)
+            Some("nemotron_nano") => {
+                dynamo_renderer::thinking_bool_from_args(chat_template_args) != Some(false)
             }
-            Some("kimi_k25" | "kimi_k3" | "kimi-k3") => thinking_enabled != Some(false),
-            Some("minimax_m2") => {
-                Self::deepseek_renderer_reasoning_enabled(chat_template_args, true)
-            }
-
-            // DeepSeek V3/V3.1 templates are opt-in. The native V3.2/V4
-            // renderers default to thinking; all honor the same aliases.
             Some("deepseek_v3" | "deepseek_v3_1") => {
                 Self::deepseek_renderer_reasoning_enabled(chat_template_args, false)
             }
-            Some(
-                "deepseek_v3_2" | "deepseek_v4" | "deepseek-v4" | "deepseekv4" | "deepseek_v41",
-            ) => Self::deepseek_renderer_reasoning_enabled(chat_template_args, true),
-            Some("gemma4" | "gemma-4") => thinking_enabled == Some(true),
-
-            // SGLang's Mistral reasoner is active only for a concrete effort.
+            Some("deepseek_v3_2" | "minimax_m2") => {
+                Self::deepseek_renderer_reasoning_enabled(chat_template_args, true)
+            }
             Some("mistral") => Self::mistral_reasoning_enabled(chat_template_args),
-
-            // MiniMax M3 defaults to adaptive reasoning unless disabled.
-            Some("minimax_m3" | "minimax-m3") => chat_template_args
-                .and_then(|args| args.get("thinking_mode"))
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|mode| mode != "disabled"),
-
-            // Muse Spark always advertises the `self` recipient. Its public
-            // template has no `disable_reasoning` switch; `reasoning_effort`
-            // controls strength without disabling the reasoning channel.
-            Some("muse_spark_open" | "muse_spark") => true,
-
-            // These SGLang reasoners do not expose a per-request off mode.
-            Some("deepseek_r1" | "step3" | "gpt_oss" | "kimi") => true,
+            Some("deepseek_r1" | "step3" | "kimi") => true,
             _ => false,
         }
     }
@@ -3017,139 +3010,157 @@ impl OpenAIPreprocessor {
         tool_call_parser: Option<&str>,
         thinking_control_from_client: bool,
     ) {
-        let constrained_generation = !thinking_control_from_client
-            && Self::is_minimax_m3_family(reasoning_parser, tool_call_parser)
-            && Self::has_minimax_m3_constrained_generation(request);
-        Self::normalize_thinking_args_with_source(
-            &mut request.chat_template_args,
-            reasoning_parser,
-            tool_call_parser,
-            thinking_control_from_client,
-            constrained_generation,
-        );
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        use dynamo_parsers_v2::unified::ThinkingRequest;
+
+        let registration =
+            unified_parser::configured_registration(tool_call_parser, reasoning_parser)
+                .or_else(|| reasoning_parser.and_then(unified_parser::registration))
+                .or_else(|| Self::legacy_thinking_registration(tool_call_parser));
+        if let Some(entry) = registration {
+            let descriptor = &entry.descriptor;
+            let mut input = ThinkingRequest::default();
+            input.constrained_generation = Self::has_constrained_generation(request);
+            input.named_tool_selected = tool_call_parser
+                .is_some_and(|selector| descriptor.accepts(selector))
+                && matches!(
+                    request.inner.tool_choice,
+                    Some(ChatCompletionToolChoiceOption::Named(_))
+                );
+            Self::apply_constrained_thinking_default(
+                &descriptor.thinking,
+                &mut request.chat_template_args,
+                thinking_control_from_client,
+                input.constrained_generation,
+            );
+            Self::prepare_registered_thinking(
+                &descriptor.thinking,
+                &mut request.chat_template_args,
+                input,
+            );
+        } else {
+            let normalized = Self::normalize_thinking_aliases(request.chat_template_args.as_ref());
+            Self::apply_normalized_thinking_aliases(&mut request.chat_template_args, normalized);
+        }
     }
 
-    fn normalize_thinking_args_with_source(
-        chat_template_args: &mut Option<HashMap<String, serde_json::Value>>,
-        reasoning_parser: Option<&str>,
-        tool_call_parser: Option<&str>,
-        thinking_control_from_client: bool,
-        constrained_generation: bool,
+    /// Discard a deployment-supplied thinking switch when the declared constrained
+    /// default takes precedence. Client switches and unrelated kwargs stay intact.
+    fn apply_constrained_thinking_default(
+        declaration: &dynamo_parsers_v2::unified::ThinkingDecl,
+        args: &mut Option<HashMap<String, serde_json::Value>>,
+        from_client: bool,
+        constrained: bool,
     ) {
-        let normalized =
-            Self::normalize_thinking_aliases(chat_template_args.as_ref(), reasoning_parser);
-
-        if Self::is_minimax_m3_family(reasoning_parser, tool_call_parser) {
-            Self::normalize_minimax_m3_thinking_mode(
-                chat_template_args,
-                normalized,
-                thinking_control_from_client,
-                constrained_generation,
-            );
-            return;
+        if !from_client
+            && constrained
+            && declaration.disable_for_constrained_generation
+            && let Some(args) = args
+        {
+            for key in declaration.keys {
+                args.remove(key.name);
+            }
         }
+    }
 
-        Self::apply_normalized_thinking_aliases(chat_template_args, normalized);
+    /// Adapt accepted public aliases to the types declared by the renderer.
+    fn prepare_registered_thinking(
+        declaration: &dynamo_parsers_v2::unified::ThinkingDecl,
+        args: &mut Option<HashMap<String, serde_json::Value>>,
+        mut input: dynamo_parsers_v2::unified::ThinkingRequest,
+    ) -> dynamo_parsers_v2::unified::Thinking {
+        use dynamo_parsers_v2::unified::{KeyRead, Thinking, ThinkingError};
+
+        let mut normalized = args.clone().unwrap_or_default();
+        // Boolean spellings have historically been accepted on the public
+        // protocol, including when the renderer consumes a named mode.
+        if declaration.keys.iter().any(|key| key.read == KeyRead::Bool)
+            && let Some(enabled) = Self::normalize_thinking_aliases(args.as_ref())
+        {
+            input.client = Some(if enabled { Thinking::On } else { Thinking::Off });
+            for key in declaration.keys {
+                let value = match key.read {
+                    KeyRead::Bool => Some(enabled.into()),
+                    KeyRead::Values { on, off, .. } => {
+                        let choices = if enabled { on } else { off };
+                        choices.first().map(|value| (*value).into())
+                    }
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    normalized.insert(key.name.into(), value);
+                }
+            }
+        }
+        match declaration.prepare(&input, &mut normalized) {
+            Ok(thinking) => {
+                if !normalized.is_empty() || args.is_some() {
+                    *args = Some(normalized);
+                }
+                thinking
+            }
+            Err(error) => {
+                let key = match error {
+                    ThinkingError::ExpectedBoolean { key }
+                    | ThinkingError::UnsupportedValue { key, .. }
+                    | ThinkingError::UnsupportedEffort { key, .. } => key,
+                    _ => "<unknown>",
+                };
+                tracing::debug!(
+                    key,
+                    "Preserving unrecognized thinking argument for compatibility"
+                );
+                input.client.unwrap_or(declaration.default)
+            }
+        }
     }
 
     fn normalize_thinking_aliases(
         chat_template_args: Option<&HashMap<String, serde_json::Value>>,
-        reasoning_parser: Option<&str>,
     ) -> Option<bool> {
-        chat_template_args
-            .and_then(|args| {
-                // Normalize public aliases in array order: `thinking`,
-                // `enable_thinking`, then `thinking_mode`.
-                // Preserve "adaptive" as tri-state by returning None.
-                for key in ["thinking", "enable_thinking", "thinking_mode"] {
-                    match args.get(key) {
-                        Some(serde_json::Value::Bool(b)) => {
-                            // `thinking_bool_from_args` ignores `thinking_mode`,
-                            // so read that bool directly.
-                            if key == "thinking_mode" {
-                                return Some(*b);
-                            }
-                            return dynamo_renderer::thinking_bool_from_args(Some(args));
+        chat_template_args.and_then(|args| {
+            // Normalize public aliases in array order: `thinking`,
+            // `enable_thinking`, then `thinking_mode`.
+            // Preserve "adaptive" as tri-state by returning None.
+            for key in ["thinking", "enable_thinking", "thinking_mode"] {
+                match args.get(key) {
+                    Some(serde_json::Value::Bool(b)) => {
+                        // `thinking_bool_from_args` ignores `thinking_mode`,
+                        // so read that bool directly.
+                        if key == "thinking_mode" {
+                            return Some(*b);
                         }
-                        Some(serde_json::Value::String(value)) => {
-                            // Parse `thinking_mode` explicitly so
-                            // "enabled"/"disabled" and boolean spellings
-                            // behave predictably. Preserve unrecognized strings
-                            // such as "adaptive" or DeepSeek's "chat"/"thinking".
-                            if key == "thinking_mode" {
-                                if value.eq_ignore_ascii_case("enabled") {
-                                    return Some(true);
-                                }
-                                if value.eq_ignore_ascii_case("disabled") {
-                                    return Some(false);
-                                }
-                                if let Some(b) = parse_bool_opt(value) {
-                                    return Some(b);
-                                }
-                                return None;
-                            }
-                            return Some(is_truthy(value));
-                        }
-                        Some(serde_json::Value::Number(value)) => {
-                            if let Some(value) = value.as_f64() {
-                                return Some(value != 0.0);
-                            }
-                        }
-                        _ => {}
+                        return dynamo_renderer::thinking_bool_from_args(Some(args));
                     }
+                    Some(serde_json::Value::String(value)) => {
+                        // Parse `thinking_mode` explicitly so
+                        // "enabled"/"disabled" and boolean spellings
+                        // behave predictably. Preserve unrecognized strings
+                        // such as "adaptive" or DeepSeek's "chat"/"thinking".
+                        if key == "thinking_mode" {
+                            if value.eq_ignore_ascii_case("enabled") {
+                                return Some(true);
+                            }
+                            if value.eq_ignore_ascii_case("disabled") {
+                                return Some(false);
+                            }
+                            if let Some(b) = parse_bool_opt(value) {
+                                return Some(b);
+                            }
+                            return None;
+                        }
+                        return Some(is_truthy(value));
+                    }
+                    Some(serde_json::Value::Number(value)) => {
+                        if let Some(value) = value.as_f64() {
+                            return Some(value != 0.0);
+                        }
+                    }
+                    _ => {}
                 }
-                None
-            })
-            .or_else(|| {
-                matches!(reasoning_parser, Some("kimi_k25" | "kimi_k3" | "kimi-k3")).then_some(true)
-            })
-    }
-
-    fn normalize_minimax_m3_thinking_mode(
-        chat_template_args: &mut Option<HashMap<String, serde_json::Value>>,
-        normalized: Option<bool>,
-        thinking_control_from_client: bool,
-        constrained_generation: bool,
-    ) {
-        // MiniMax M3 defaults `thinking_mode` to "adaptive", which breaks
-        // constrained JSON/schema and forced-tool generation. If the client
-        // did not set thinking controls, force "disabled" for those requests.
-        let explicit_thinking_mode_is_adaptive = chat_template_args
-            .as_ref()
-            .and_then(|args| args.get("thinking_mode"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("adaptive"));
-        if !thinking_control_from_client && constrained_generation {
-            let args = chat_template_args.get_or_insert_default();
-            args.insert(
-                "thinking_mode".to_string(),
-                serde_json::Value::String("disabled".to_string()),
-            );
-            args.insert("thinking".to_string(), serde_json::Value::Bool(false));
-            args.insert(
-                "enable_thinking".to_string(),
-                serde_json::Value::Bool(false),
-            );
-            return;
-        }
-
-        Self::apply_normalized_thinking_aliases(chat_template_args, normalized);
-
-        let Some(normalized) = normalized else {
-            return;
-        };
-
-        // Canonicalize for M3 because its template only treats exact
-        // "disabled" as off. Preserve explicit "adaptive" as client intent.
-        if !explicit_thinking_mode_is_adaptive {
-            let args = chat_template_args.get_or_insert_default();
-            args.insert(
-                "thinking_mode".to_string(),
-                serde_json::Value::String(
-                    if normalized { "enabled" } else { "disabled" }.to_string(),
-                ),
-            );
-        }
+            }
+            None
+        })
     }
 
     fn apply_normalized_thinking_aliases(
@@ -3167,35 +3178,30 @@ impl OpenAIPreprocessor {
         );
     }
 
-    /// True when the deployment renders MiniMax M3's `thinking_mode` template.
-    /// Either parser is sufficient, and tool-call aliases include `_nom`.
-    fn is_minimax_m3_family(
-        reasoning_parser: Option<&str>,
+    /// These V1 tool parsers use the same renderer switch as their unified family.
+    fn legacy_thinking_registration(
         tool_call_parser: Option<&str>,
-    ) -> bool {
-        matches!(reasoning_parser, Some("minimax_m3") | Some("minimax-m3"))
-            || matches!(
-                tool_call_parser,
-                Some("minimax_m3")
-                    | Some("minimax-m3")
-                    | Some("minimax_m3_nom")
-                    | Some("minimax-m3-nom")
-            )
+    ) -> Option<&'static dynamo_parsers_v2::UnifiedParserRegistration> {
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration;
+        match tool_call_parser {
+            Some("minimax_m3_nom" | "minimax-m3-nom") => registration("minimax_m3"),
+            _ => None,
+        }
     }
 
-    /// A structured `response_format`, top-level `guided_*`, and a forced tool
-    /// choice each constrain output from the first token.
-    ///
-    /// With no client thinking control, a request this returns true for
-    /// renders thinking disabled (see `normalize_minimax_m3_thinking_mode`),
-    /// even when the grammar itself contains `<mm:think>...</mm:think>`. The
-    /// reasoning parser is then skipped, and a generated think block stays
-    /// verbatim in `content`. A client that wants that block split into
-    /// `reasoning_content` must send a thinking control that does not disable
-    /// thinking, preferably an adaptive one (`thinking_mode: "adaptive"` or
-    /// `thinking: {type: "adaptive"}`): its prompt prefills no marker for the
-    /// grammar to repeat.
-    fn has_minimax_m3_constrained_generation(request: &NvCreateChatCompletionRequest) -> bool {
+    fn thinking_defaults_off_for_constraints(
+        tool_call_parser: Option<&str>,
+        reasoning_parser: Option<&str>,
+    ) -> bool {
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        unified_parser::configured_registration(tool_call_parser, reasoning_parser)
+            .or_else(|| reasoning_parser.and_then(unified_parser::registration))
+            .or_else(|| Self::legacy_thinking_registration(tool_call_parser))
+            .is_some_and(|entry| entry.descriptor.thinking.disable_for_constrained_generation)
+    }
+
+    /// A structured response, explicit guidance, or a forced tool choice constrains output.
+    fn has_constrained_generation(request: &NvCreateChatCompletionRequest) -> bool {
         Self::has_structured_response_format(request)
             || Self::has_guided_tool_choice(request)
             || crate::tool_choice::has_explicit_guided_decoding(request)
@@ -3212,38 +3218,6 @@ impl OpenAIPreprocessor {
                 None => true,
             }
         })
-    }
-
-    /// Apply Moonshot's named-tool exception for Kimi K3.
-    ///
-    /// The public K3 API treats a specified function as incompatible with
-    /// thinking. Normalize that rule onto the request before prompt rendering
-    /// so every downstream consumer observes the same effective mode:
-    ///
-    /// - the K3 renderer omits current and preserved thinking channels,
-    /// - prompt-injected reasoning detection stays false,
-    /// - backend reasoning-parser kwargs carry the disabled state, and
-    /// - response postprocessing does not try to parse a reasoning stream.
-    fn normalize_kimi_k3_named_tool_choice(
-        request: &mut NvCreateChatCompletionRequest,
-        tool_call_parser: Option<&str>,
-    ) {
-        let uses_kimi_k3_parser =
-            tool_call_parser.is_some_and(|parser| matches!(parser, "kimi_k3" | "kimi-k3"));
-        let is_named = matches!(
-            request.inner.tool_choice.as_ref(),
-            Some(ChatCompletionToolChoiceOption::Named(_))
-        );
-        if !uses_kimi_k3_parser || !is_named {
-            return;
-        }
-
-        let args = request.chat_template_args.get_or_insert_default();
-        args.insert("thinking".to_string(), serde_json::Value::Bool(false));
-        args.insert(
-            "enable_thinking".to_string(),
-            serde_json::Value::Bool(false),
-        );
     }
 
     fn mistral_reasoning_enabled(
@@ -4009,26 +3983,32 @@ impl OpenAIPreprocessor {
         }
 
         let mut preprocessed = builder.build()?;
-        preprocessed.require_reasoning |=
-            Self::is_minimax_m3_reasoning_parser(self.runtime_config.reasoning_parser.as_deref())
-                && prompt_injected_reasoning.legacy
-                && tool_choice::has_explicit_guided_decoding_ext(request);
-        let glm_reasoning_ended =
+        let reasoning_parser = self.runtime_config.reasoning_parser.as_deref();
+        let prompt_closure = reasoning_parser
+            .and_then(
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration,
+            )
+            .map(|entry| entry.descriptor.prompt_closure);
+        preprocessed.require_reasoning |= prompt_closure
+            == Some(dynamo_parsers_v2::unified::prefill::PromptClosure::OpenUnlessClosed)
+            && prompt_injected_reasoning.legacy
+            && tool_choice::has_explicit_guided_decoding_ext(request);
+        let explicit_reasoning_ended =
             prompt_injected_reasoning
                 .reasoning_closed_by_prompt
                 .filter(|_| {
-                    matches!(
-                        self.runtime_config.reasoning_parser.as_deref(),
-                        Some("glm45" | "glm47")
-                    )
+                    prompt_closure
+                        == Some(
+                            dynamo_parsers_v2::unified::prefill::PromptClosure::ClosedWhenPresent,
+                        )
                 });
-        if let Some(reasoning_ended) = glm_reasoning_ended {
+        if let Some(reasoning_ended) = explicit_reasoning_ended {
             preprocessed.require_reasoning = !reasoning_ended
                 && (Self::has_guided_tool_choice(request)
                     || Self::has_structured_response_format(request)
                     || preprocessed.stop_conditions.max_thinking_tokens.is_some());
         }
-        if let Some(reasoning_ended) = glm_reasoning_ended.or_else(|| {
+        if let Some(reasoning_ended) = explicit_reasoning_ended.or_else(|| {
             Self::prompt_injected_reasoning_ended_arg(
                 self.runtime_config.reasoning_parser.as_deref(),
                 formatted_prompt.as_ref().map(RenderedPrompt::as_str),
@@ -4041,7 +4021,7 @@ impl OpenAIPreprocessor {
                 .as_object_mut()
                 .context("preprocessed extra_args must be an object")?;
             extra_args.insert("reasoning_ended".to_string(), reasoning_ended.into());
-            if glm_reasoning_ended.is_some() {
+            if explicit_reasoning_ended.is_some() {
                 // vLLM's GLM parser drops the reasoning terminator when thinking is disabled.
                 let kwargs = extra_args
                     .entry("reasoning_parser_kwargs")
@@ -4524,6 +4504,36 @@ impl OpenAIPreprocessor {
             header_search_end,
         )
         .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
+        if request.should_add_generation_prompt()
+            && let Some(entry) = self.unified_family().and_then(
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration,
+            )
+        {
+            use dynamo_parsers_v2::unified::{GrammarScope, Thinking, prefill::ParserPromptState};
+            let descriptor = &entry.descriptor;
+            let mut state = ParserPromptState::default();
+            // Preserve the parser state already inferred from the prompt, including
+            // an explicit watch state. The applied mode can override it only for a
+            // descriptor that declares a different start when thinking is off.
+            state.starting_state = Some(prefill.unified_starting_state.unwrap_or_else(|| {
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::stream_prefill(
+                    &descriptor.family,
+                    prefill.unified,
+                )
+            }));
+            state.prefix = prefill.prefix.as_deref().map(str::to_owned);
+            let start = descriptor.start(
+                &state,
+                Thinking::ModelDecides,
+                None,
+                GrammarScope::None,
+                self.tool_call_parser
+                    .as_deref()
+                    .is_some_and(|selector| descriptor.accepts(selector)),
+            );
+            prefill.unified_starting_state = Some(start.parser);
+            prefill.prefix = start.prefix.map(Arc::from);
+        }
         // Without a generation prompt (`add_generation_prompt: false`, or a
         // continued final message, which ends inside the assistant's text) the
         // tail cannot establish the template's reasoning state: keep the
@@ -6470,9 +6480,11 @@ impl OpenAIPreprocessor {
         );
         let is_structured_response = Self::has_structured_response_format(request);
         let reasoning_parser = self.runtime_config.reasoning_parser.as_deref();
-        let is_minimax_m3_explicit_guided_output =
-            Self::is_minimax_m3_family(reasoning_parser, self.tool_call_parser.as_deref())
-                && crate::tool_choice::has_explicit_guided_decoding(request);
+        let is_minimax_m3_explicit_guided_output = Self::thinking_defaults_off_for_constraints(
+            self.tool_call_parser.as_deref(),
+            reasoning_parser,
+        )
+            && crate::tool_choice::has_explicit_guided_decoding(request);
         let is_guided_output =
             is_guided_tool_choice || is_structured_response || is_minimax_m3_explicit_guided_output;
         let is_minimax_m3_guided_reasoning = is_minimax_m3_explicit_guided_output
@@ -6482,7 +6494,14 @@ impl OpenAIPreprocessor {
         if let ToolProcessingRoute::Unified(family) = &tool_processing_route {
             let tool_definitions = crate::tool_choice::effective_tool_definitions(request)?;
             let tool_definitions = (!tool_definitions.is_empty()).then_some(tool_definitions);
-            // Explicit M3 guidance follows the reasoning state opened by the prompt.
+            let explicit_guidance_waits_for_prompt =
+                crate::tool_choice::has_explicit_guided_decoding(request)
+                    && reasoning_parser.is_some()
+                    && prompt_injected_reasoning
+                    && unified_parser::registration(family).is_some_and(|entry| {
+                        entry.descriptor.prompt_closure
+                            == dynamo_parsers_v2::unified::prefill::PromptClosure::OpenUnlessClosed
+                    });
             let reasoning_disabled =
                 Self::request_disables_reasoning_with_family(
                     request,
@@ -6491,7 +6510,7 @@ impl OpenAIPreprocessor {
                     None,
                     Some(family),
                 ) && (prompt_prefill.reasoning_closed_by_prompt != Some(false) || is_guided_output)
-                    && !is_minimax_m3_guided_reasoning;
+                    && !explicit_guidance_waits_for_prompt;
             // TODO: Replace family-specific guidance decisions with parser capabilities;
             // migrate equivalent batch/stream branches together while preserving legacy/v2 behavior.
             let policy = unified_parser::UnifiedRequestPolicy {
@@ -7975,16 +7994,32 @@ impl OpenAIPreprocessor {
                 reasoning_parser,
             )
             .is_some();
-        // Same exception as the unified request path: Gemma 4 reasoning stays on with
-        // the Gemma 4 tool-call parser. The legacy route only strips a leading empty
-        // channel, which withholds nothing past it.
-        let reasoning_disabled_by_request =
-            !Self::unified_keeps_gemma4_reasoning(tool_call_parser, reasoning_parser)
-                && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args);
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        use dynamo_parsers_v2::unified::ThinkingRequest;
+        let reasoning_disabled_by_request = if let Some(entry) =
+            unified_parser::selected_content_decoder_family(tool_call_parser, reasoning_parser)
+                .and_then(unified_parser::registration)
+        {
+            let descriptor = &entry.descriptor;
+            let mut args = chat_template_args.cloned();
+            let thinking = Self::prepare_registered_thinking(
+                &descriptor.thinking,
+                &mut args,
+                ThinkingRequest::default(),
+            );
+            // A rendered prompt can still open reasoning despite an off request.
+            !descriptor.thinking.disable_for_constrained_generation
+                && descriptor.thinking.disables_reasoning(
+                    thinking,
+                    tool_call_parser.is_some_and(|selector| descriptor.accepts(selector)),
+                )
+        } else {
+            !Self::thinking_defaults_off_for_constraints(tool_call_parser, reasoning_parser)
+                && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args)
+        };
         has_reasoning_decoder
             && Self::wants_reasoning_as_content_when_empty(chat_template_args)
-            && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
-                || !reasoning_disabled_by_request)
+            && !reasoning_disabled_by_request
     }
 
     /// Parsers that begin streaming in reasoning mode (force_reasoning=true).
@@ -8212,19 +8247,18 @@ impl OpenAIPreprocessor {
         reasoning_parser: Option<&str>,
         formatted_prompt: Option<&str>,
     ) -> Option<bool> {
-        let should_forward = matches!(
-            reasoning_parser,
-            Some(
-                "minimax_m2" | "minimax_m3" | "minimax-m3" | "kimi_k3" | "kimi-k3" | "deepseek_v41"
-            )
-        );
-        if should_forward
-            && Self::prompt_injected_reasoning_start(reasoning_parser, formatted_prompt)
-        {
-            Some(false)
-        } else {
-            None
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration;
+        if let Some(entry) = reasoning_parser.and_then(registration) {
+            let descriptor = &entry.descriptor;
+            return (descriptor.thinking.forward_open_reasoning
+                && descriptor
+                    .resolve_prompt(formatted_prompt, None)
+                    .explicit_reasoning)
+                .then_some(false);
         }
+        (reasoning_parser == Some("minimax_m2")
+            && Self::prompt_injected_reasoning_start(reasoning_parser, formatted_prompt))
+        .then_some(false)
     }
 
     /// Check if reasoning parsing should be disabled based on per-request parameters.
@@ -8256,43 +8290,55 @@ impl OpenAIPreprocessor {
         }
         let mut chat_template_args = request.chat_template_args.clone();
         let from_client = Self::request_has_client_thinking_control(request);
-        let constrained_generation = !from_client
-            && Self::is_minimax_m3_family(reasoning_parser, tool_parser)
-            && Self::has_minimax_m3_constrained_generation(request);
         Self::apply_default_thinking_mode_value(
             default_thinking_mode,
             &mut chat_template_args,
             from_client,
         );
-        Self::normalize_thinking_args_with_source(
-            &mut chat_template_args,
-            reasoning_parser,
-            tool_parser,
-            from_client,
-            constrained_generation,
-        );
-        // Unified owns both channels even when only a tool selector was configured.
-        // The legacy split path retains its existing request-control behavior.
-        if let Some(entry) = unified_family.and_then(
-            dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration,
-        ) {
-            use dynamo_parsers_v2::unified::ReasoningControl;
-            let thinking = dynamo_renderer::thinking_bool_from_args(chat_template_args.as_ref());
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration;
+        use dynamo_parsers_v2::unified::{Thinking, ThinkingRequest};
+        if let Some(entry) = unified_family
+            .and_then(registration)
+            .or_else(|| reasoning_parser.and_then(registration))
+        {
             let descriptor = &entry.descriptor;
-            return match descriptor.reasoning_control {
-                ReasoningControl::AlwaysParse => false,
-                ReasoningControl::OptInUnlessToolSelected => {
-                    thinking != Some(true)
-                        && !tool_parser.is_some_and(|selector| descriptor.accepts(selector))
-                }
-                ReasoningControl::DeepSeek => {
-                    !Self::deepseek_renderer_reasoning_enabled(chat_template_args.as_ref(), true)
-                }
-                ReasoningControl::Request => thinking == Some(false),
-                // Preserve channel separation when a newer policy is not understood.
-                _ => false,
-            };
+            let mut input = ThinkingRequest::default();
+            input.constrained_generation = Self::has_constrained_generation(request);
+            let matching_tool = tool_parser.is_some_and(|selector| descriptor.accepts(selector));
+            if descriptor.thinking.keys.is_empty()
+                && descriptor.thinking.default == Thinking::ModelDecides
+            {
+                input.client = Self::normalize_thinking_aliases(chat_template_args.as_ref())
+                    .map(|enabled| if enabled { Thinking::On } else { Thinking::Off });
+            }
+            input.named_tool_selected = matching_tool
+                && matches!(
+                    request.inner.tool_choice,
+                    Some(ChatCompletionToolChoiceOption::Named(_))
+                );
+            Self::apply_constrained_thinking_default(
+                &descriptor.thinking,
+                &mut chat_template_args,
+                from_client,
+                input.constrained_generation,
+            );
+            let thinking = Self::prepare_registered_thinking(
+                &descriptor.thinking,
+                &mut chat_template_args,
+                input,
+            );
+            if unified_family.is_some() {
+                return descriptor
+                    .thinking
+                    .disables_reasoning(thinking, matching_tool);
+            }
+            return Self::is_reasoning_disabled_by_request(
+                reasoning_parser,
+                chat_template_args.as_ref(),
+            );
         }
+        let normalized = Self::normalize_thinking_aliases(chat_template_args.as_ref());
+        Self::apply_normalized_thinking_aliases(&mut chat_template_args, normalized);
         Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args.as_ref())
     }
 
@@ -8309,20 +8355,6 @@ impl OpenAIPreprocessor {
     /// Turns without channel markers pass through unchanged.
     fn is_gemma4_tool_parser(tool_parser: Option<&str>) -> bool {
         matches!(tool_parser, Some("gemma4" | "gemma-4"))
-    }
-
-    /// Whether the unified route keeps Gemma 4 reasoning on for a request that turned
-    /// thinking off (see `is_gemma4_tool_parser`). Used by the stream heartbeat
-    /// predicate, which runs before the route is chosen.
-    fn unified_keeps_gemma4_reasoning(
-        tool_parser: Option<&str>,
-        reasoning_parser: Option<&str>,
-    ) -> bool {
-        Self::is_gemma4_tool_parser(tool_parser)
-            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_content_decoder_family(
-                tool_parser,
-                reasoning_parser,
-            ) == Some(dynamo_model_card::parser_family::GEMMA4_UNIFIED_FAMILY)
     }
 
     /// Leading marker the model can still emit after the request turned reasoning off,
@@ -8345,48 +8377,39 @@ impl OpenAIPreprocessor {
 
     fn is_reasoning_disabled_by_request(
         reasoning_parser: Option<&str>,
-        chat_template_args: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        chat_template_args: Option<&HashMap<String, serde_json::Value>>,
     ) -> bool {
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::registration;
+        use dynamo_parsers_v2::unified::ThinkingRequest;
+        // The split decoders historically keep parsing these channels when
+        // the renderer's switch is off. The unified route decides separately.
         match reasoning_parser {
-            Some("kimi_k25" | "kimi_k3" | "kimi-k3") => {
-                dynamo_renderer::thinking_bool_from_args(chat_template_args) == Some(false)
-            }
+            Some("mistral") => return !Self::mistral_reasoning_enabled(chat_template_args),
+            Some("qwen3" | "kimi_k2") => return false,
+            _ => {}
+        }
+        if let Some(entry) = reasoning_parser.and_then(registration) {
+            let mut args = chat_template_args.cloned();
+            let thinking = Self::prepare_registered_thinking(
+                &entry.descriptor.thinking,
+                &mut args,
+                ThinkingRequest::default(),
+            );
+            return entry
+                .descriptor
+                .thinking
+                .disables_reasoning(thinking, false);
+        }
+
+        match reasoning_parser {
             parser if Self::is_nemotron_force_reasoning(parser) => {
-                // `enable_thinking=false` turns reasoning off entirely (streaming
-                // and non-streaming). `force_nonempty_content=true` does NOT
-                // disable parsing: keeping the parser on splits reasoning from the
-                // answer, so a reasoning+answer turn no longer leaks the reasoning
-                // text and `</think>` into `content`.
-                //
-                // The reasoning-*only* move (surface reasoning as content when the
-                // answer is empty) happens on both paths, by different means.
-                // Non-streaming uses the aggregator flag
-                // ParsingOptions::move_reasoning_to_content_when_empty. Streaming
-                // cannot retract a reasoning_content delta already sent, so it
-                // instead holds reasoning back until it knows whether an answer
-                // follows — see `defer_reasoning_for_nonempty_content` and
-                // `drain_deferred_reasoning`. Both end with the same contract: a
-                // reasoning-only turn surfaces its text as `content`.
                 dynamo_renderer::thinking_bool_from_args(chat_template_args) == Some(false)
             }
             Some("deepseek_v3" | "deepseek_v3_1") => {
                 !Self::deepseek_renderer_reasoning_enabled(chat_template_args, false)
             }
-            Some(
-                "deepseek_r1" | "deepseek_v3_2" | "deepseek_v4" | "deepseek-v4" | "deepseekv4"
-                | "deepseek_v41" | "minimax_m2",
-            ) => !Self::deepseek_renderer_reasoning_enabled(chat_template_args, true),
-            Some("gemma4") | Some("gemma-4") => {
-                dynamo_renderer::thinking_bool_from_args(chat_template_args) != Some(true)
-            }
-            Some("mistral") => !Self::mistral_reasoning_enabled(chat_template_args),
-            Some("minimax_m3") | Some("minimax-m3") => {
-                if let Some(args) = chat_template_args
-                    && let Some(mode) = args.get("thinking_mode").and_then(|v| v.as_str())
-                {
-                    return mode == "disabled";
-                }
-                false
+            Some("deepseek_r1" | "deepseek_v3_2" | "minimax_m2") => {
+                !Self::deepseek_renderer_reasoning_enabled(chat_template_args, true)
             }
             _ => false,
         }
@@ -9281,7 +9304,6 @@ impl
             self.tool_call_parser.as_deref(),
             thinking_control_from_client,
         );
-        Self::normalize_kimi_k3_named_tool_choice(&mut request, self.tool_call_parser.as_deref());
         crate::tool_choice::declare_legacy_builtin_tools_for_beam(
             &mut request,
             self.tool_call_parser.as_deref(),
@@ -10930,8 +10952,9 @@ pub mod test_fixtures {
         ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
             use dynamo_runtime::pipeline::{AsyncEngineContextProvider, ResponseStream};
             let (mut request, context) = request.transfer(());
-            OpenAIPreprocessor::normalize_kimi_k3_named_tool_choice(
+            OpenAIPreprocessor::normalize_thinking_arg(
                 &mut request,
+                self.preprocessor.runtime_config.reasoning_parser.as_deref(),
                 self.preprocessor.tool_call_parser.as_deref(),
             );
             let mut backend_request = preprocessed_budget_request(None);
@@ -12031,7 +12054,16 @@ mod tests {
                         serde_json::json!("required"),
                         serde_json::json!({"type":"function","function":{"name":"write_file"}}),
                     ] {
-                        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({"model":"test","messages":[{"role":"user","content":"write it"}], "chat_template_kwargs":{"thinking":thinking},"tool_choice":choice,"tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"count":{"type":"integer"},"content":{"type":"string"}}}}}]})).unwrap();
+                        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({"model":"test","messages":[{"role":"user","content":"write it"}], "chat_template_kwargs":{"thinking":thinking},"tool_choice":choice,"tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"count":{"type":"integer"},"content":{"type":"string"}}}}}]})).unwrap();
+                        OpenAIPreprocessor::normalize_thinking_arg(
+                            &mut request,
+                            Some(reason),
+                            Some(tool),
+                        );
+                        let thinking = dynamo_renderer::thinking_bool_from_args(
+                            request.chat_template_args.as_ref(),
+                        )
+                        .unwrap_or(thinking);
                         let constraint = crate::tool_choice::guided_tool_constraint(
                             &request,
                             Some(tool),
@@ -18969,9 +19001,17 @@ mod tests {
                 }))
                 .unwrap();
 
+            assert!(OpenAIPreprocessor::request_disables_reasoning_with_family(
+                &request,
+                Some(parser),
+                Some(parser),
+                None,
+                Some("kimi_k3"),
+            ));
+
             request.normalize_reasoning_template_args().unwrap();
             OpenAIPreprocessor::normalize_thinking_arg(&mut request, Some(parser), None);
-            OpenAIPreprocessor::normalize_kimi_k3_named_tool_choice(&mut request, Some(parser));
+            OpenAIPreprocessor::normalize_thinking_arg(&mut request, None, Some(parser));
 
             let args = request.chat_template_args.as_ref().unwrap();
             assert_eq!(args.get("thinking"), Some(&serde_json::Value::Bool(false)));
@@ -19013,7 +19053,7 @@ mod tests {
         for parser in [None, Some("hermes"), Some("kimi_k2")] {
             let mut request: NvCreateChatCompletionRequest =
                 serde_json::from_value(request_json.clone()).unwrap();
-            OpenAIPreprocessor::normalize_kimi_k3_named_tool_choice(&mut request, parser);
+            OpenAIPreprocessor::normalize_thinking_arg(&mut request, None, parser);
             assert_eq!(
                 dynamo_renderer::thinking_bool_from_args(request.chat_template_args.as_ref()),
                 Some(true),
@@ -19319,6 +19359,23 @@ mod tests {
     }
 
     #[test]
+    fn unknown_registered_thinking_mode_keeps_request_accepted() {
+        let mut request = minimax_m3_request(serde_json::json!({
+            "chat_template_kwargs": {"thinking_mode": "future_mode", "unrelated": 7}
+        }));
+        let original = request.chat_template_args.clone();
+        OpenAIPreprocessor::normalize_thinking_arg(&mut request, Some("minimax_m3"), None);
+        assert_eq!(request.chat_template_args, original);
+        assert!(!OpenAIPreprocessor::request_disables_reasoning_with_family(
+            &request,
+            None,
+            Some("minimax_m3"),
+            None,
+            Some("minimax_m3"),
+        ));
+    }
+
+    #[test]
     fn test_normalize_thinking_arg_m3_leaves_plain_chat_untouched() {
         let mut request = minimax_m3_request(serde_json::json!({}));
         OpenAIPreprocessor::normalize_thinking_arg(&mut request, Some("minimax_m3"), None);
@@ -19508,7 +19565,7 @@ mod tests {
                 let mut request = minimax_m3_request(body);
                 let desc = format!("{field} with {reasoning_parser:?}/{tool_call_parser:?}");
                 assert!(
-                    OpenAIPreprocessor::has_minimax_m3_constrained_generation(&request),
+                    OpenAIPreprocessor::has_constrained_generation(&request),
                     "{desc} is constrained generation"
                 );
                 if reasoning_parser.is_some() {
@@ -19556,7 +19613,7 @@ mod tests {
         ] {
             let mut request = minimax_m3_request(body.clone());
             assert!(
-                !OpenAIPreprocessor::has_minimax_m3_constrained_generation(&request),
+                !OpenAIPreprocessor::has_constrained_generation(&request),
                 "{body} installs no grammar"
             );
             OpenAIPreprocessor::normalize_thinking_arg(&mut request, Some("minimax_m3"), None);

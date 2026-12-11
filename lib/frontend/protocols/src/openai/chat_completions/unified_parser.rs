@@ -337,23 +337,20 @@ impl UnifiedRequestPolicy {
         family: &str,
         inferred: UnifiedParserStartingState,
     ) -> UnifiedParserStartingState {
-        if self.reasoning_disabled
-            && registration(family).is_some_and(|entry| {
-                entry
-                    .descriptor
-                    .force_response_start_when_reasoning_disabled
-            })
-        {
-            // Gemma's Response state preserves literal thought delimiters and still parses tools.
-            // Nemotron 3 defaults to an implicit open thought; `enable_thinking=false` renders
-            // a closed `<think></think>` pair instead, so generation starts in the answer.
-            // MiniMax M3 reaches this only when the rendered prompt closed the thought with
-            // `</mm:think>` or a grammar owns the output (the preprocessor's rendered-prompt
-            // gate), so there is no reasoning channel left to parse.
-            UnifiedParserStartingState::Response
-        } else {
-            inferred
-        }
+        use dynamo_parsers_v2::unified::{GrammarScope, Thinking, prefill::ParserPromptState};
+        registration(family).map_or(inferred, |entry| {
+            let mut prompt = ParserPromptState::default();
+            prompt.starting_state = Some(inferred);
+            let thinking = if self.reasoning_disabled {
+                Thinking::Off
+            } else {
+                Thinking::On
+            };
+            entry
+                .descriptor
+                .start(&prompt, thinking, None, GrammarScope::None, false)
+                .parser
+        })
     }
 
     fn inspects_json_prefill(self, constraint: &GuidedToolConstraint) -> bool {
@@ -961,7 +958,9 @@ fn bare_guided_json_prefill(
 
 /// The starting state that lets a bare guided JSON payload reach the tool parser.
 fn bare_json_starting_state(family: &str) -> UnifiedParserStartingState {
-    if registration(family).is_some_and(|entry| entry.descriptor.implicit_stream_reasoning) {
+    if registration(family).is_some_and(|entry| {
+        entry.descriptor.thinking.silent == dynamo_parsers_v2::unified::SilentStart::InReasoning
+    }) {
         UnifiedParserStartingState::Response
     } else {
         UnifiedParserStartingState::None
