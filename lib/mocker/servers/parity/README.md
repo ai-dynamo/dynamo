@@ -46,6 +46,6 @@ Build the test binary, then run it inside the engine's image on a GPU:
 ```bash
 cargo test -p dynamo-vllm-mocker --test sidecar --no-run
 docker run --rm --gpus all --network host -v "$PWD:/ws" -w /ws \
-  --entrypoint python3 vllm/vllm-openai:v0.34.0 \
+  --entrypoint python3 vllm/vllm-openai:v0.35.0 \
   lib/mocker/servers/parity/run.py --engine vllm --binary <test binary>
 ```

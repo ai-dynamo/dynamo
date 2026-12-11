@@ -100,10 +100,11 @@ def parse_args():
     parser.add_argument(
         "--cuda-version",
         type=str,
-        default="13.0",
-        choices=["13.0", "13.4"],
+        default=None,
+        choices=["13.0", "13.2", "13.4"],
         help=(
-            "CUDA version to use. [13.0 for vllm and sglang, 13.4 for trtllm].\n"
+            "CUDA version to use. Defaults to the framework's version:\n"
+            "13.2 for vllm, 13.4 for trtllm, 13.0 for sglang and dynamo.\n"
             "Not required for non-cuda devices.\n"
             "Not supported by Triton - CUDA version is predefined by its release image."
         ),
@@ -144,7 +145,7 @@ def validate_args(args):
                 "wheel_builder",
                 "base",
             ],
-            "cuda_version": ["13.0"],
+            "cuda_version": ["13.2"],
         },
         "trtllm": {
             "device": ["cuda"],
@@ -205,6 +206,8 @@ def validate_args(args):
                 "fixed by the Triton release image."
             )
         args.cuda_version = valid_inputs["triton"]["cuda_version"][0]
+    elif args.cuda_version is None:
+        args.cuda_version = valid_inputs[args.framework]["cuda_version"][0]
 
     if args.variant == "enterprise" and not (
         args.framework in ("vllm", "sglang")
