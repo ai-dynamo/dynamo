@@ -85,6 +85,7 @@ fn setup_kv_publishers(
                     expected_rank: Some(dp_rank),
                     liveness: heartbeat_timeout.map(|timeout| (dp_rank, timeout)),
                     engine_owned_mm_identity: false,
+                    mm_request_cache_scope: false,
                     idempotent_stores,
                     recurrent_groups: None,
                     recovery: None,

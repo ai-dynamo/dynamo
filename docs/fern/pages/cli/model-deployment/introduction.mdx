@@ -9,13 +9,13 @@ This guide walks through the basic **aggregated deployment** flow: a single fron
 
 A deployment is always a **frontend** (`python -m dynamo.frontend`, the HTTP ingress) plus **one or more workers** (`python -m dynamo.<backend>`, which wrap an inference engine). Workers register with the frontend automatically on startup. The steps below start one of each.
 
-<Warning>
-**Experimental sidecar launch mode.** The steps below run an integrated backend,
-with the Dynamo worker and inference engine in the same process. The
+<Note>
+**Integrated backend.** The steps below run the Dynamo worker and inference
+engine in the same process. The
 [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md) page explains how to run
 a stock engine server beside a CPU-only Dynamo worker and links to the
 framework-specific launch guides.
-</Warning>
+</Note>
 
 > **Prerequisites.** Dynamo installed for your backend (see the [installation guide](../installation/install-dynamo.mdx)), and etcd + NATS reachable on localhost so the frontend and worker can discover each other:
 >

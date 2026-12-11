@@ -42,12 +42,8 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::time::FormatTime;
-use tracing_subscriber::fmt::time::LocalTime;
-use tracing_subscriber::fmt::time::SystemTime;
-use tracing_subscriber::fmt::time::UtcTime;
 use tracing_subscriber::fmt::{FmtContext, FormatFields};
 use tracing_subscriber::fmt::{FormattedFields, format::Writer};
-use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{filter::Directive, fmt};
 
@@ -55,15 +51,9 @@ use crate::config::{
     ConsoleLogFormat, console_log_format, disable_ansi_logging, env_is_truthy,
     legacy_jsonl_logging_enabled, span_events_enabled,
 };
-use async_nats::{HeaderMap, HeaderValue};
-use axum::extract::FromRequestParts;
 use axum::http;
 use axum::http::Request;
-use axum::http::request::Parts;
 use serde_json::Value;
-use std::convert::Infallible;
-use std::time::Instant;
-use tower_http::trace::{DefaultMakeSpan, TraceLayer};
 use tracing::Id;
 use tracing::Span;
 use tracing::field::Field;
@@ -78,23 +68,15 @@ use tracing_subscriber::registry::SpanData;
 use uuid::Uuid;
 
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
-use opentelemetry::trace::{Span as OtelSpan, TraceContextExt};
-use opentelemetry::{global, trace::Tracer};
+use opentelemetry::trace::TraceContextExt;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
 
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry::{Key, KeyValue};
-use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::trace::Sampler;
-use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing::error;
 use tracing_subscriber::layer::SubscriberExt;
-// use tracing_subscriber::Registry;
 
-use std::time::Duration;
-use tracing::{info, instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -411,10 +393,6 @@ pub struct DistributedTraceContext {
     pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracestate: Option<String>,
-    #[serde(skip)]
-    start: Option<Instant>,
-    #[serde(skip)]
-    end: Option<Instant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1027,19 +1005,6 @@ impl<S> Layer<S> for DistributedTraceIdLayer
 where
     S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    // Capture close span time
-    // Currently not used but added for future use in timing
-    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(&id) {
-            let mut extensions = span.extensions_mut();
-            if let Some(distributed_tracing_context) =
-                extensions.get_mut::<DistributedTraceContext>()
-            {
-                distributed_tracing_context.end = Some(Instant::now());
-            }
-        }
-    }
-
     // Collects span attributes and metadata in on_new_span
     // Final initialization deferred to on_enter when OtelData is available
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
@@ -1233,8 +1198,6 @@ where
                 trace_flags: trace_flags.unwrap_or_else(default_trace_flags),
                 parent_id,
                 tracestate,
-                start: Some(Instant::now()),
-                end: None,
                 x_request_id,
                 request_id,
             });
@@ -2163,6 +2126,7 @@ pub mod tests {
     use anyhow::{Result, anyhow};
     use chrono::{DateTime, Utc};
     use jsonschema::{Draft, JSONSchema};
+    use opentelemetry_sdk::trace::SdkTracerProvider;
     use serde_json::Value;
     use std::fs::File;
     use std::io::{BufRead, BufReader};
@@ -2616,8 +2580,6 @@ pub mod tests {
             trace_flags: "00".to_string(),
             parent_id: None,
             tracestate: None,
-            start: None,
-            end: None,
             x_request_id: None,
             request_id: None,
         };

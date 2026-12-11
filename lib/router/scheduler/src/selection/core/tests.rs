@@ -12,6 +12,7 @@ use crate::protocols::RoutingConstraints;
 use crate::replication::HostReplicaChannels;
 use crate::test_utils::{test_core_with, test_router_config};
 use dynamo_kv_events::residency::StorageTier;
+use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, decode_event_batch};
 use dynamo_kv_hints::KvSourceLocationsPayload;
 use dynamo_kv_indexer::RemotePrimary;
 use dynamo_kv_indexer::ResidencyOwnerKeyExt;
@@ -186,9 +187,11 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         kv_transfer_enforcement: None,
         kv_transfer_preferred_weight: None,
         router_hint_worker_type: None,
+        router_hint_native_ids_worker_type: None,
         router_hint_source_control_endpoints: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
+        mm_request_cache_scope: None,
         idempotent_stores: None,
     }
 }
@@ -481,6 +484,7 @@ async fn unreachable_remote_indexer_is_reported_not_ready() {
     impl KvEventIngress for OfflineIngress {
         fn open(&self, _: &IndexRegistry, _: &RoutingPartitionId, _: u32) -> Indexer {
             Indexer::Remote {
+                recurrent_layouts: Default::default(),
                 primary: Arc::new(OfflineRemote),
                 approx: None,
                 primary_records_routing_decisions: false,
@@ -634,6 +638,121 @@ async fn booked_selection_attaches_router_hint_from_a_better_source() {
     request.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
     let response = core.select(request).await.expect("select");
     assert!(response.kv_hint.is_none());
+}
+
+/// Two hint-capable workers fed only canonical events from the request-scoped
+/// normalizer: `hint_fixture` seeds legacy IDs, and a CRTC worker reset
+/// deliberately retains those structural edges.
+struct NativeHintFixture {
+    core: SelectionCore,
+    entry: Arc<SelectionEntry>,
+    normalizer: ZmqEventNormalizer,
+    threads: usize,
+}
+
+impl NativeHintFixture {
+    async fn new(threads: usize) -> Self {
+        let core = local_core_with(test_config(true), threads, CancellationToken::new());
+        for worker_id in [1, 2] {
+            let mut request = worker_with_kv_events(worker_id);
+            hint_capable(&mut request);
+            request.engine_owned_mm_identity = Some(true);
+            request.mm_request_cache_scope = Some(true);
+            core.upsert_worker(request).await.expect("worker upsert");
+        }
+        let entry = core.entry(&default_key()).expect("entry");
+        let normalizer = ZmqEventNormalizer::new(4)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true);
+        Self {
+            core,
+            entry,
+            normalizer,
+            threads,
+        }
+    }
+
+    async fn apply(&mut self, worker: WorkerId, wire: serde_json::Value) {
+        let bytes = rmp_serde::to_vec_named(&(0.0, vec![wire], None::<i32>)).unwrap();
+        let raw = decode_event_batch(&bytes).unwrap().events.remove(0);
+        let event = self
+            .normalizer
+            .normalize(raw, 1, WorkerWithDpRank::new(worker, 0))
+            .unwrap()
+            .into_router_event()
+            .unwrap();
+        self.entry.indexer.try_apply_event(event).await.unwrap();
+    }
+
+    /// Books the prompt on worker 2 and returns the IDs it fetches from worker 1.
+    async fn fetched_ids(&self, selection_id: &str, tokens: &[u32]) -> Vec<u64> {
+        self.entry.indexer.dump_events().await.unwrap();
+        let response = reserve_pinned(&self.core, selection_id, tokens, 2).await;
+        let hint = response.kv_hint.unwrap_or_else(|| {
+            panic!(
+                "fetch hint: threads={}, selection={selection_id}",
+                self.threads
+            )
+        });
+        let payload: KvSourceLocationsPayload =
+            serde_json::from_value(serde_json::to_value(&hint.actions[0].payload).unwrap())
+                .unwrap();
+        assert_eq!(payload.source_control_endpoint, "tcp://worker-1:9000");
+        payload.block_hashes.iter().map(|id| id.0).collect()
+    }
+}
+
+#[tokio::test]
+async fn booked_hint_uses_live_native_ids_after_normalization() {
+    for threads in [1, 2] {
+        let mut fixture = NativeHintFixture::new(threads).await;
+        let tokens: Vec<u32> = (1..=8).collect();
+        let original = [(1u64 << 63) + 11, (1u64 << 63) + 12];
+        let alias = [21u64, 22];
+        for ids in [&original, &alias] {
+            let wire = serde_json::json!({
+                "type": "BlockStored", "block_hashes": ids,
+                "parent_block_hash": null, "token_ids": tokens,
+                "block_size": 4, "lora_id": null,
+            });
+            fixture.apply(1, wire).await;
+        }
+        assert_eq!(fixture.fetched_ids("native-first", &tokens).await, original);
+        let removed = serde_json::json!({"type": "BlockRemoved", "block_hashes": original});
+        fixture.apply(1, removed).await;
+        assert_eq!(fixture.fetched_ids("native-alias", &tokens).await, alias);
+        fixture.core.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn booked_hint_keeps_fetchable_suffix_after_source_prefix_eviction() {
+    for threads in [1, 2] {
+        let mut fixture = NativeHintFixture::new(threads).await;
+        let tokens: Vec<u32> = (1..=8).collect();
+        let source = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [101, 102],
+            "parent_block_hash": null, "token_ids": tokens,
+            "block_size": 4, "medium": "CPU",
+        });
+        fixture.apply(1, source).await;
+        let target = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [201],
+            "parent_block_hash": null, "token_ids": tokens[..4],
+            "block_size": 4,
+        });
+        fixture.apply(2, target).await;
+        let evict = serde_json::json!({
+            "type": "BlockRemoved", "block_hashes": [101], "medium": "CPU",
+        });
+        fixture.apply(1, evict).await;
+        // The target's own prefix lets worker 1's surviving suffix continue it.
+        assert_eq!(
+            fixture.fetched_ids("fetch-suffix", &tokens).await,
+            [201, 102]
+        );
+        fixture.core.shutdown();
+    }
 }
 
 /// Worker 1 holds the whole prompt but is busy; idle worker 2 could copy it.
@@ -1254,6 +1373,7 @@ struct ReadyIngress;
 impl KvEventIngress for ReadyIngress {
     fn open(&self, _: &IndexRegistry, _: &RoutingPartitionId, _: u32) -> Indexer {
         Indexer::Remote {
+            recurrent_layouts: Default::default(),
             primary: Arc::new(ReadyIndexer),
             approx: None,
             primary_records_routing_decisions: false,
@@ -2152,6 +2272,7 @@ async fn shutdown_interrupts_indexer_waits(
     impl KvEventIngress for PausedIngress {
         fn open(&self, _: &IndexRegistry, _: &RoutingPartitionId, _: u32) -> Indexer {
             Indexer::Remote {
+                recurrent_layouts: Default::default(),
                 primary: self.0.clone(),
                 approx: None,
                 primary_records_routing_decisions: true,
@@ -2271,6 +2392,7 @@ async fn dropped_book_selection_during_routing_record_frees_booking_and_claim() 
     impl KvEventIngress for PausedRecordIngress {
         fn open(&self, _: &IndexRegistry, _: &RoutingPartitionId, _: u32) -> Indexer {
             Indexer::Remote {
+                recurrent_layouts: Default::default(),
                 primary: self.0.clone(),
                 approx: None,
                 primary_records_routing_decisions: true,

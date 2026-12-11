@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -56,6 +58,39 @@ def _engine_args(worker_type: str | None = None):
             }
         }
     )
+
+
+@pytest.mark.timeout(60)
+def test_ais_perf_config_does_not_require_component_distribution(monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+class RuntimeOnly:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "dynamo.common" or fullname.startswith("dynamo.common."):
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, RuntimeOnly())
+from dynamo.llm import AisPerfConfig
+
+config = AisPerfConfig(config={
+    "model": "test-model", "system": "test-system", "backend": "vllm",
+    "worker_type": "prefill", "systems_paths": ["default"],
+})
+assert config.to_dict()["systems_paths"] == ["default"]
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_real_ais_memory_estimates_gpu_blocks() -> None:
@@ -126,8 +161,11 @@ def test_disaggregated_replay_uses_native_ais_engine() -> None:
     "input_kind,policy",
     [("mapping", "off"), ("json", "balanced"), ("external_json", None)],
 )
+@pytest.mark.parametrize(
+    "roots", [["default"], ["default", "custom"], ["custom", "default"]]
+)
 def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
-    input_kind, policy
+    input_kind, policy, roots, tmp_path
 ) -> None:
     from aisim_core.sdk import ForwardPassPerfModelConfig
 
@@ -142,10 +180,17 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
         "worker_type": "aggregated",
         "estimation_mode": "op_level",
         "transfer_policy": policy,
-        "systems_paths": ["default"],
+        "systems_paths": [
+            str(tmp_path) if root == "custom" else root for root in roots
+        ],
     }
-    expected = ForwardPassPerfModelConfig(**payload).to_dict()
+    expected = ForwardPassPerfModelConfig(**{**payload, "systems_paths": []}).to_dict(
+        resolve_systems_paths=False
+    )
+    expected["systems_paths"] = payload["systems_paths"]
     assert AisPerfConfig(payload).to_dict() == expected
+    expected_launch = ForwardPassPerfModelConfig(**payload).to_dict()
+    expected_launch["systems_paths"] = list(expected_launch["systems_paths"])
     raw = {
         "engine": {
             "num_gpu_blocks": 1000,
@@ -157,16 +202,65 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
         }
     }
     args = normalize_mocker_config(raw if input_kind == "mapping" else json.dumps(raw))
-    assert args["engine"]["timing_model"]["config"] == expected
+    assert args["engine"]["timing_model"]["config"] == expected_launch
     args["engine"]["num_gpu_blocks"] = 1001
     restored = normalize_mocker_config(json.dumps(args))
-    assert restored["engine"]["timing_model"]["config"] == expected
+    assert restored["engine"]["timing_model"]["config"] == expected_launch
     assert restored["engine"]["num_gpu_blocks"] == 1001
     report = run_mocker_synthetic_trace_replay(
         128, 2, 1, extra_engine_args=restored, replay_concurrency=1
     ).summary
     assert report["num_requests"] == 1
     assert report["mean_ttft_ms"] > 0
+    assert report["mean_tpot_ms"] > 0
+
+
+@pytest.mark.parametrize("normalize_first", [False, True])
+def test_explicit_default_replay_ignores_environment_override(
+    monkeypatch, tmp_path, normalize_first
+) -> None:
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
+    from dynamo._core import run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
+
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = {
+        "model": AIS_MODEL,
+        "system": AIS_SYSTEM,
+        "backend": "vllm",
+        "backend_version": AIS_BACKEND_VERSION,
+        "worker_type": "aggregated",
+        "estimation_mode": "op_level",
+        "systems_paths": ["default"],
+    }
+    expected_roots = ForwardPassPerfModelConfig(**payload).to_dict()["systems_paths"]
+    raw = {
+        "engine": {
+            "num_gpu_blocks": 1000,
+            "timing_model": {"type": "external", "provider": "ais", "config": payload},
+        }
+    }
+    baseline = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+    ).summary
+    empty_root = tmp_path / "empty-environment-root"
+    empty_root.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(empty_root))
+    normalized = normalize_mocker_config(raw)
+    assert normalized["engine"]["timing_model"]["config"]["systems_paths"] == list(
+        expected_roots
+    )
+    report = run_mocker_synthetic_trace_replay(
+        128,
+        2,
+        1,
+        extra_engine_args=normalized if normalize_first else raw,
+        replay_concurrency=1,
+    ).summary
+    assert report["num_requests"] == 1
+    assert report["mean_ttft_ms"] == baseline["mean_ttft_ms"]
+    assert report["mean_tpot_ms"] == baseline["mean_tpot_ms"]
     assert report["mean_tpot_ms"] > 0
 
 

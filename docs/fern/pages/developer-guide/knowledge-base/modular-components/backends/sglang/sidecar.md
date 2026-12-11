@@ -7,10 +7,6 @@ title: SGLang Sidecar
 subtitle: Run Dynamo beside SGLang's Rust server through native gRPC.
 ---
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-sglang-sidecar` connects a Dynamo worker to SGLang's Rust server
 (`SGLANG_RUST_SERVER=1`, SGLang v0.5.23 or later) through its native gRPC
 service, `sglang.api.v1`. See
@@ -46,9 +42,7 @@ curl -s localhost:8000/v1/chat/completions \
 See [`lib/sidecar/sglang/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/sglang/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging) and create the `hf-token-secret`
-Secret that the manifest reads.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../../../concepts/system-architecture/sidecar-backends.md#container-packaging)) with a Dynamo release, and on the SGLang image with a release that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifest reads.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \

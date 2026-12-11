@@ -354,11 +354,8 @@ impl Drop for ConnectingGuard<'_> {
 /// - Reader task uses framed codec, pops response_tx from SegQueue
 /// - FIFO ordering: writer pushes ALL response_txs AFTER write_all succeeds
 struct TcpConnection {
-    addr: SocketAddr,
     /// Lock-free queue for callers to submit requests
     submit_queue: Arc<SegQueue<PendingRequest>>,
-    /// Lock-free queue for writer→reader response_tx handoff
-    response_queue: Arc<SegQueue<oneshot::Sender<Result<Bytes>>>>,
     /// Notify to wake writer when submit_queue transitions from empty
     writer_notify: Arc<tokio::sync::Notify>,
     /// Writer task handle for cleanup
@@ -568,9 +565,7 @@ impl TcpConnection {
         };
 
         Ok(Self {
-            addr,
             submit_queue,
-            response_queue,
             writer_notify,
             writer_handle: Arc::new(writer_handle),
             reader_handle: Arc::new(reader_handle),
@@ -2599,54 +2594,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connection_health_check() {
-        use crate::pipeline::network::codec::TcpResponseMessage;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut read_half, mut write_half) = tokio::io::split(stream);
-
-            let mut len_buf = [0u8; 2];
-            read_half.read_exact(&mut len_buf).await.unwrap();
-            let path_len = u16::from_be_bytes(len_buf) as usize;
-            let mut path_buf = vec![0u8; path_len];
-            read_half.read_exact(&mut path_buf).await.unwrap();
-
-            let mut headers_len_buf = [0u8; 2];
-            read_half.read_exact(&mut headers_len_buf).await.unwrap();
-            let headers_len = u16::from_be_bytes(headers_len_buf) as usize;
-            let mut headers_buf = vec![0u8; headers_len];
-            read_half.read_exact(&mut headers_buf).await.unwrap();
-
-            let mut len_buf = [0u8; 4];
-            read_half.read_exact(&mut len_buf).await.unwrap();
-            let payload_len = u32::from_be_bytes(len_buf) as usize;
-            let mut payload_buf = vec![0u8; payload_len];
-            read_half.read_exact(&mut payload_buf).await.unwrap();
-
-            let response = TcpResponseMessage::new(Bytes::from_static(b"pong"));
-            let encoded = response.encode().unwrap();
-            write_half.write_all(&encoded).await.unwrap();
-        });
-
-        let conn = TcpConnection::connect(addr, Duration::from_secs(5), 10)
-            .await
-            .unwrap();
-
-        assert!(conn.is_healthy(), "New connection should be healthy");
-
-        let mut headers = Headers::new();
-        headers.insert("x-endpoint-path".to_string(), "test".to_string());
-
-        let result = conn.send_request(Bytes::from("ping"), &headers).await;
-        assert!(result.is_ok(), "Request should succeed");
-        assert_eq!(result.unwrap(), Bytes::from("pong"));
-    }
-
-    #[tokio::test]
     async fn test_concurrent_requests_single_connection() {
         use crate::pipeline::network::codec::TcpResponseMessage;
 
@@ -2705,6 +2652,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        assert!(conn.is_healthy(), "New connection should be healthy");
 
         let mut handles = vec![];
         for i in 0..5 {
@@ -2838,43 +2786,6 @@ mod tests {
             total_conns
         );
         assert!(ok_count > 0, "At least some requests should succeed");
-    }
-
-    #[tokio::test]
-    async fn test_thundering_herd_cold_start() {
-        let (addr, conn_count) = spawn_echo_server().await;
-
-        let config = TcpRequestConfig {
-            request_timeout: Duration::from_secs(10),
-            connect_timeout: Duration::from_secs(5),
-            pool_size: 4,
-            channel_buffer: 50,
-        };
-        let pool = Arc::new(TcpConnectionPool::new(config));
-
-        // 100 tasks all racing on a cold pool
-        let mut handles = vec![];
-        for i in 0..100 {
-            let pool = pool.clone();
-            handles.push(tokio::spawn(async move {
-                let conn = pool.get_connection(addr).await?;
-                let mut headers = Headers::new();
-                headers.insert("x-endpoint-path".to_string(), "test".to_string());
-                conn.send_request(Bytes::from(format!("req_{}", i)), &headers)
-                    .await
-            }));
-        }
-
-        for handle in handles {
-            let _ = handle.await.unwrap();
-        }
-
-        let total_conns = conn_count.load(Ordering::SeqCst);
-        assert!(
-            total_conns <= 4,
-            "Thundering herd: should create at most pool_size (4) connections, got {}",
-            total_conns
-        );
     }
 
     #[tokio::test]
@@ -3063,45 +2974,6 @@ mod tests {
         assert!(
             total_conns <= 4,
             "Pool should not exceed pool_size (4), got {}",
-            total_conns
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pool_size_cap_sustained_load() {
-        let (addr, conn_count) = spawn_echo_server().await;
-
-        let config = TcpRequestConfig {
-            request_timeout: Duration::from_secs(10),
-            connect_timeout: Duration::from_secs(5),
-            pool_size: 3,
-            channel_buffer: 50,
-        };
-        let pool = Arc::new(TcpConnectionPool::new(config));
-
-        // 3 rounds of 200 requests
-        for round in 0..3 {
-            let mut handles = vec![];
-            for i in 0..200 {
-                let pool = pool.clone();
-                handles.push(tokio::spawn(async move {
-                    let conn = pool.get_connection(addr).await?;
-                    let mut headers = Headers::new();
-                    headers.insert("x-endpoint-path".to_string(), "test".to_string());
-                    conn.send_request(Bytes::from(format!("round_{}_req_{}", round, i)), &headers)
-                        .await
-                }));
-            }
-
-            for handle in handles {
-                let _ = handle.await.unwrap();
-            }
-        }
-
-        let total_conns = conn_count.load(Ordering::SeqCst);
-        assert!(
-            total_conns <= 3,
-            "Sustained load should not exceed pool_size (3), got {}",
             total_conns
         );
     }
@@ -3324,44 +3196,6 @@ mod tests {
         assert!(
             !pool.hosts.contains_key(&addr),
             "Idle host entry should be cleaned up"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_connection_pool_reuse() {
-        let (addr, conn_count) = spawn_echo_server().await;
-
-        let config = TcpRequestConfig {
-            request_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(5),
-            pool_size: 2,
-            channel_buffer: 10,
-        };
-        let pool = TcpConnectionPool::new(config);
-
-        // Get connection twice from pool
-        let conn1 = pool.get_connection(addr).await.unwrap();
-        let mut headers = Headers::new();
-        headers.insert("x-endpoint-path".to_string(), "test".to_string());
-        let _ = conn1
-            .send_request(Bytes::from("test1"), &headers)
-            .await
-            .unwrap();
-        drop(conn1);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let conn2 = pool.get_connection(addr).await.unwrap();
-        let _ = conn2
-            .send_request(Bytes::from("test2"), &headers)
-            .await
-            .unwrap();
-        drop(conn2);
-
-        assert_eq!(
-            conn_count.load(Ordering::SeqCst),
-            1,
-            "Should reuse connection from pool"
         );
     }
 
