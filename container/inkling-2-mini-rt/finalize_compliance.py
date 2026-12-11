@@ -44,9 +44,7 @@ def run(command, env):
 
 def sglang_identity(sglang_ref, sglang):
     if sglang_ref != SGLANG_REF:
-        raise ValueError(
-            "AAC approval covers only the pinned SGLang revision"
-        )
+        raise ValueError("AAC approval covers only the pinned SGLang revision")
     if (sglang / "REVISION").read_text().strip() != sglang_ref:
         raise ValueError("SGLang REVISION does not match --sglang-ref")
     license_path = sglang / "LICENSE"
