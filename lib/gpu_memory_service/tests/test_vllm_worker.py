@@ -11,7 +11,9 @@ if not HAS_GMS:
     pytest.skip("gpu_memory_service is required", allow_module_level=True)
 if not HAS_TORCH:
     pytest.skip("torch is required", allow_module_level=True)
-pytest.importorskip("vllm")
+# A bare "vllm" import can resolve to dynamo.vllm when components/src/dynamo is on
+# sys.path, so guard on the module this file imports.
+pytest.importorskip("vllm.v1.worker.gpu.spec_decode.speculator_config")
 
 from gpu_memory_service.integrations.vllm import worker as gms_worker  # noqa: E402
 from gpu_memory_service.integrations.vllm.model_loader import (  # noqa: E402
