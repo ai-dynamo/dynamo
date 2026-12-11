@@ -89,7 +89,6 @@ dynamo-engine-catalog = { path = "../../backends/plugins/catalog", optional = tr
 dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
-dynamo-robot-policy = { path = "../../backends/robot-policy" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang", default-features = false }
 dynamo-trtllm-sidecar = { path = "../../sidecar/trtllm", default-features = false }

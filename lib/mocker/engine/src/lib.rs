@@ -712,6 +712,7 @@ impl MockerExecutionContext {
                                 image_token_id: None,
                                 video_token_id: None,
                                 engine_owned_mm_identity: false,
+                                mm_request_cache_scope: false,
                                 idempotent_stores: false,
                                 recurrent_groups: None,
                                 recovery: None,

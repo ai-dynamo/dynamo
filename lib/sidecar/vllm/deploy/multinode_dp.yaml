@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode vLLM hybrid load balancing (hybrid-LB) data parallelism (DP) with explicit leader and worker templates.
+# Multinode vLLM hybrid load balancing (hybrid-LB) data parallelism (DP) with explicit leader and worker templates.
 # One engine group spans two Pods with four DP ranks. Every Pod runs the Dynamo
 # sidecar and serves only its two local ranks. The KV-aware router selects the
 # rank and the Pod that owns it.
