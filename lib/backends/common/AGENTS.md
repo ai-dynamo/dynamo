@@ -18,14 +18,9 @@ drives one of two engine traits, selected by request modality:
 A third trait is experimental and has no compatibility guarantee:
 
 - `ActionEngine` (`experimental::actions`) — robot action policies.
-  `generate` takes one bidirectional stream of opaque `ActionFrame`s per
-  client session and yields `ActionResponse`s; the engine owns the session
-  protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
-  sessions in-process, with no adapter. The policy's card carries no routing
-  of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode except round-robin, random, and least-loaded: a
-  frontend that hosts one must refuse the other modes at startup. A `Worker`
-  rejects one.
+  `generate` accepts one OpenPI metadata or prediction request and returns a response
+  stream. Cadence yields one frame per request. The frontend owns the WebSocket and
+  picks a replica for each prediction. Only the direct-mode host serves this trait.
 
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.

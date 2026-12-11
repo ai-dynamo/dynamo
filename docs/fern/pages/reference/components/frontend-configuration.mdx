@@ -921,12 +921,12 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   The experimental `policy-scheduler` backend serves OpenPI clients at
   `/v1/realtime/robot/openpi?model=<name>`. Each replica implements
   `robotics.scheduler.v1.PolicyScheduler` over plaintext gRPC. Set `--model-name` to the model
-  name each replica returns from its `Describe` RPC (default `robot-policy`). New WebSocket sessions
-  select the matching replica with the shortest estimated finish time among those that
-  answer `Describe` within 50 ms of the first.
-  Keep a stateful episode on one connection. Each connection allows four outstanding
-  scheduler calls and limits incoming WebSocket messages to 16 MiB. This backend supports only
-  `--router-mode round-robin` (the default) or `random`; any other router mode fails at startup.
+  name each replica returns from its `Describe` RPC (default `robot-policy`).
+  The configured picker selects a replica for each prediction, including tagged `predict/1`
+  requests on the same WebSocket. Keep the model and OpenPI metadata consistent across all
+  replica URLs for the lifetime of a connection. Use a single replica if a policy keeps episode
+  state locally.
+  Each connection allows four outstanding scheduler calls and limits incoming messages to 16 MiB.
 
   ```bash
   python -m dynamo.frontend --direct --direct-backend policy-scheduler \
@@ -944,17 +944,15 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   `busy`, `deadline_exceeded`, `superseded`, `invalid_argument`, or `unavailable`, and an
   error reply has an empty action. A stock client instead receives a text frame naming the
   status, which the OpenPI client raises as a server error. The connection stays open after
-  either error. The robot decides
-  whether the episode and ticks are still current when it applies a chunk.
+  either error. Tick supersession is local to each scheduler. The robot checks whether a chunk
+  still belongs to the current episode and tick before applying it.
 
   The frontend forwards the `robot`, `episode`, and `tick` of a tagged request to the
   scheduler as the client sent them, and it does not authenticate clients. One client can
   therefore use another robot's IDs, so serve this route only to clients you trust.
 
-  The frontend checks the replicas about once a second; a check waits up to 2 seconds for a
-  replica that does not answer. When none answers three checks in a row (3 to 9 seconds), it
-  stops serving the policy and closes every open session with WebSocket code 1012. It then
-  probes again after a delay of 1 to 30 seconds and serves the policy once a replica answers.
+  The frontend withdraws an unhealthy replica and reprobes it with a backoff of 1 to 30 seconds.
+  Predictions on an open connection can continue on a compatible replica.
 
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
