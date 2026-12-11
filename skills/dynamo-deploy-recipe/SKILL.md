@@ -159,9 +159,14 @@ Review the assigned DGD and any support manifests explicitly included in the han
 - model download or validation jobs
 - secrets referenced by `secretKeyRef`, `envFromSecret`, or `imagePullSecrets`
 - GPU requests, node selectors, tolerations, and GPU SKU expectations
+- ModelExpress server, when a worker selects the ModelExpress loader (`--load-format modelexpress` for vLLM,
+  `--remote-instance-weight-loader-backend modelexpress` for SGLang) without `MX_METADATA_BACKEND=k8s-service`:
+  confirm read-only that the Service named by the worker's `MODEL_EXPRESS_URL` or `MX_SERVER_ADDRESS` exists
+  (`MODEL_EXPRESS_URL` takes precedence, and the operator can inject it). Setup belongs to the ModelExpress
+  `modelexpress-p2p` skill, not this one.
 
-Stop before mutation if required namespace, CRDs, PVC prerequisites, secret names, storage class, images, or GPU
-capacity are missing. **Optimization-loop mode only:** also verify before mutation that the assigned manifest changes
+Stop before mutation if required namespace, CRDs, PVC prerequisites, secret names, storage class, images, a required
+ModelExpress server, or GPU capacity are missing. **Optimization-loop mode only:** also verify before mutation that the assigned manifest changes
 no knob listed in the contract's `resources.pinned` and that total concurrent GPU holdings stay within
 `resources.gpu_ceiling`.
 
@@ -341,6 +346,10 @@ After a successful smoke test, record durable config-engagement evidence in `dep
 the candidate's changed knob is live (applied YAML plus a passing smoke request are not sufficient by themselves). Preserve the full chat
 response before validation and write it unchanged to `api_response`; on failure, preserve the full API error body.
 
+When the changed knob enables ModelExpress P2P, the evidence is an `RDMA transfer complete` line in the main-container
+log of a worker replica that started after the first was ready. The first replica loads from storage, so with one
+replica per worker component, record that P2P is configured but was not exercised.
+
 ## Examples
 
 Standalone preflight, dry-run, and deploy of the `recipes/qwen3-32b-fp8/vllm/disagg` recipe (vLLM backend,
@@ -412,3 +421,4 @@ iteration eventually succeeds).
 - `references/kubernetes-recipe-workflow.md`
 - `references/run-artifacts.md`
 - `references/config-engagement.md`
+- [ModelExpress `modelexpress-p2p` skill](https://github.com/ai-dynamo/modelexpress/tree/main/.agents/skills/modelexpress-p2p)
