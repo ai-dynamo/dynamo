@@ -20,6 +20,7 @@ from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
 from dynamo.sglang.engine_generate import (
     build_native_generate_request,
     native_generate_stream,
+    unary_engine_request,
 )
 from dynamo.sglang.protocol import (
     PreprocessedRequest,
@@ -799,23 +800,19 @@ def test_engine_generate_preserves_native_fields_and_overrides_worker_state(
 
 
 @pytest.mark.parametrize(
-    "payload,expected_stream",
+    "payload,expected",
     [
-        ({}, True),
-        ({"stream": False}, True),
-        ({"stream": True, "return_flat_raw_output_top_logprobs": True}, True),
-        ({"stream": False, "return_flat_raw_output_top_logprobs": True}, False),
-        ({"stream": False, "return_flat_raw_sampling_mask": True}, False),
-        ({"return_flat_raw_output_top_logprobs": True}, True),
+        ({"stream": False}, False),
+        ({"stream": True, "return_flat_raw_output_top_logprobs": True}, False),
+        ({"stream": False, "return_flat_raw_output_top_logprobs": True}, True),
+        ({"stream": False, "return_flat_raw_sampling_mask": True}, True),
+        ({"return_flat_raw_output_top_logprobs": True}, False),
     ],
 )
-def test_native_generate_streams_unless_unary_needs_finished_only_fields(
-    payload, expected_stream
+def test_unary_engine_request_needs_unary_client_and_finished_only_field(
+    payload, expected
 ):
-    native = build_native_generate_request(
-        payload, input_ids=[1], request_id="request", priority=None
-    )
-    assert native.stream is expected_stream
+    assert unary_engine_request(payload) is expected
 
 
 def test_native_generate_rejects_salt_without_engine_support(monkeypatch):

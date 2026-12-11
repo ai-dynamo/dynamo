@@ -46,6 +46,19 @@ def native_generate_payload(
     return payload if isinstance(payload, dict) else None
 
 
+def unary_engine_request(native_payload: Mapping[str, Any]) -> bool:
+    """Whether SGLang can serve this request only unary.
+
+    The frontend joins streamed chunks for unary clients, so the engine
+    streams unless a unary request asks for a finished-only field. A unary
+    engine request returns nothing before it finishes, so dispatch it unary
+    only when the caller can abort it before its first response.
+    """
+    return native_payload.get("stream") is False and any(
+        native_payload.get(flag) for flag in _FINISHED_ONLY_FLAGS
+    )
+
+
 def _media_urls(value: Any) -> Iterator[str]:
     """Yield the URLs in one SGLang media field.
 
@@ -121,11 +134,7 @@ def build_native_generate_request(
         payload["cache_salt"] = salt
     payload["input_ids"] = input_ids
     payload["rid"] = request_id
-    # The frontend joins streamed chunks for unary clients, so the engine
-    # streams unless a unary request asks for a finished-only field.
-    payload["stream"] = payload.get("stream") is not False or not any(
-        payload.get(flag) for flag in _FINISHED_ONLY_FLAGS
-    )
+    payload["stream"] = True
     if priority is None:
         payload.pop("priority", None)
     else:
