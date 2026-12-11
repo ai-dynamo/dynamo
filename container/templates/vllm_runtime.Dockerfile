@@ -440,8 +440,8 @@ RUN set -eu; \
 
 {% if device == "cuda" and variant != "enterprise" %}{# The enterprise base's own PyNvVideoCodec is kept as shipped. #}
 # Delete the base image's PyNvVideoCodec before the install below replaces it.
-# The vllm-openai base ships 2.0.4, which bundles a complete FFmpeg including a
-# libavcodec the codec gate denies on presence.
+# The vllm-openai base ships an older release (2.2.4 in v0.35.0) whose bundled
+# FFmpeg libraries and source tarball must not survive the upgrade.
 #
 # Uninstall first, then rm. The wheel's RECORD is the only complete list of what
 # it wrote -- it reaches top-level `samples/` and `benchmarks/` trees and an
@@ -518,7 +518,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 # Assert what the removal and install left. The pin is repeated from the
 # requirements file on purpose; a test asserts the two agree.
 RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
-    PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
+    PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 3.0.0
 {% else %}
 # PyNvVideoCodec decodes on NVDEC through libnvcuvid, so it is inert on a
 # non-NVIDIA device. Drop it from the shared requirements rather than ship an
@@ -615,30 +615,21 @@ RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,targe
     python3 -c "import os, sys; libs=[os.path.join(p, n) for p in sys.path if p and os.path.isdir(p) for n in os.listdir(p) if n.startswith('opencv_python') and n.endswith('.libs')]; sys.exit('ERROR: cv2 ships vendored libraries: ' + ', '.join(libs) if libs else 0)"; \
     python3 -c "import cv2,re,sys; enabled=[name for name,value in re.findall(r'^\s*(FFMPEG|GSTREAMER):\s*(\S+)', cv2.getBuildInformation(), re.M|re.I) if value.upper()=='YES']; sys.exit('ERROR: cv2 was built with video backends: '+', '.join(enabled) if enabled else 0)"
 
-# PyNvVideoCodec is KEPT (removed from the purge above) but REPLACED with 2.2.4 by
-# the removal and requirements install above: the base image's 2.0.4 bundles a
-# full FFmpeg 8.1.1 (incl. libavcodec) that the codec gate rejects, while 2.2.4
-# bundles only libavutil.so.61 + libavformat.so.63 (FFmpeg 9.0.1, container
-# demux, no software codec). It provides the built-in H.264/H.265 video-input
-# path (NVDEC hardware decode via libnvcuvid;
-# common/multimodal/nvdec_decoder.py) and requires the driver "video" capability
-# at runtime or it cannot import; set it in the image and ensure the K8s
-# pod/runtimeClass does not drop it.
+# PyNvVideoCodec is KEPT (removed from the purge above) but REPLACED with 3.0.0 by
+# the removal and requirements install above. 3.0.0 bundles only libavutil.so.61
+# + libavformat.so.63 (FFmpeg 9.1, container demux, no software codec). It
+# provides the built-in H.264/H.265 video-input path (NVDEC hardware decode via
+# libnvcuvid; common/multimodal/nvdec_decoder.py) and requires the driver
+# "video" capability at runtime or it cannot import; set it in the image and
+# ensure the K8s pod/runtimeClass does not drop it.
 #
-# This deliberately overrides a dependency of vLLM's: `importlib.metadata.requires
-# ("vllm")` lists `PyNvVideoCodec==2.0.4`, an exact pin, and the image ships 2.2.4
-# against it. Do not expect a resolver complaint in the build log to confirm it:
-# this stage runs `uv pip install --no-deps`, which prints none. `uv pip check`
-# on the finished image is what surfaces it.
-#
-# The override is deliberate: 2.0.4 is the version whose bundled libavcodec the
-# codec gate rejects, so the override is the point. vLLM's own consumer is
-# vllm/multimodal/video_decoders/pynvvideocodec.py
-# (PyNvVideoCodecVideoBackendMixin), and everything it touches -- SimpleDecoder,
-# OutputColorType, get_batch_frames_by_index, get_stream_metadata,
-# reconfigure_decoder -- still exists in 2.2.4. The one API 2.2.x drops is
-# SimpleDecoder.stop(), which neither vLLM nor Dynamo calls. Re-check that list
-# when the base image moves.
+# vLLM 0.35.0 declares `PyNvVideoCodec>=2.2.4`, which 3.0.0 meets. vLLM's own
+# consumer is vllm/multimodal/video_decoders/pynvvideocodec.py, and everything it
+# calls -- SimpleDecoder, OutputColorType, CreateDemuxer, GetDecoderCaps,
+# get_batch_frames_by_index, get_stream_metadata, get_scanned_stream_metadata,
+# reconfigure_decoder -- exists in 3.0.0. It also calls SimpleDecoder.stop(),
+# which neither 2.2.4 nor 3.0.0 defines, under suppress(Exception). Re-check that
+# list when the base image moves.
 ENV NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
 {% endif %}
 
