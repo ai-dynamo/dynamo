@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::Result;
-use dynamo_runtime::config::environment_names::llm::DYN_FPM_PUBLISH_MODE;
+use anyhow::{Context, Result, ensure};
+use dynamo_runtime::config::environment_names::llm::{
+    DYN_FPM_MAX_PUBLISH_INTERVAL_MS, DYN_FPM_MIN_PUBLISH_INTERVAL_MS, DYN_FPM_PUBLISH_MODE,
+};
 use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::{FPM_VERSION, PendingFpm};
 
-const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 // Independent relays see the same engine iteration IDs without a cross-rank barrier.
 const SYNC_ITERATION_STRIDE: u64 = 16;
 
@@ -72,9 +73,8 @@ impl Frame {
         }
     }
 
-    fn should_publish(&self, previous: &Self, elapsed: Duration) -> bool {
-        // Preserve every engine heartbeat and the first real pass after it.
-        if self.wall_time == 0.0 || previous.wall_time == 0.0 || elapsed >= REFRESH_INTERVAL {
+    fn changed_since(&self, previous: &Self) -> bool {
+        if self.wall_time == 0.0 || previous.wall_time == 0.0 {
             return true;
         }
         // Choose the same IDs across ranks, even if one missed the first step of a group.
@@ -102,16 +102,44 @@ fn significant_delta(current: u64, last: u64, minimum: u64) -> bool {
 /// One publisher owns one worker's rank history. Full mode never inspects the payload.
 pub(super) enum PublishPolicy {
     Full,
-    OnChange(HashMap<u32, (Frame, Instant)>),
+    OnChange {
+        ranks: HashMap<u32, (Frame, Instant)>,
+        min_interval: Duration,
+        max_interval: Duration,
+    },
+}
+
+fn interval_from_env(name: &'static str, default_ms: u64) -> Result<Duration> {
+    let ms = match std::env::var(name) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .with_context(|| format!("{name} must be an unsigned integer in milliseconds"))?,
+        Err(std::env::VarError::NotPresent) => default_ms,
+        Err(error) => return Err(error).context(name),
+    };
+    Ok(Duration::from_millis(ms))
 }
 
 impl PublishPolicy {
-    pub(super) fn from_env() -> Self {
+    pub(super) fn from_env() -> Result<Self> {
         let Some(value) = std::env::var_os(DYN_FPM_PUBLISH_MODE) else {
-            return Self::Full;
+            return Ok(Self::Full);
         };
-        match value.to_str().map(str::trim) {
-            Some(mode) if mode.eq_ignore_ascii_case("on_change") => Self::OnChange(HashMap::new()),
+        Ok(match value.to_str().map(str::trim) {
+            Some(mode) if mode.eq_ignore_ascii_case("on_change") => {
+                let min_interval = interval_from_env(DYN_FPM_MIN_PUBLISH_INTERVAL_MS, 0)?;
+                let max_interval = interval_from_env(DYN_FPM_MAX_PUBLISH_INTERVAL_MS, 100)?;
+                ensure!(
+                    min_interval <= max_interval,
+                    "{DYN_FPM_MIN_PUBLISH_INTERVAL_MS} must not exceed {DYN_FPM_MAX_PUBLISH_INTERVAL_MS}"
+                );
+                Self::OnChange {
+                    ranks: HashMap::new(),
+                    min_interval,
+                    max_interval,
+                }
+            }
             Some(mode) if mode.eq_ignore_ascii_case("full") => Self::Full,
             _ => {
                 tracing::warn!(
@@ -121,21 +149,30 @@ impl PublishPolicy {
                 );
                 Self::Full
             }
-        }
+        })
     }
 
     pub(super) fn is_on_change(&self) -> bool {
-        matches!(self, Self::OnChange(_))
+        matches!(self, Self::OnChange { .. })
     }
 
     pub(super) fn should_publish(&self, frame: Option<&Frame>) -> bool {
-        let (Self::OnChange(ranks), Some(frame)) = (self, frame) else {
+        let (
+            Self::OnChange {
+                ranks,
+                min_interval,
+                max_interval,
+            },
+            Some(frame),
+        ) = (self, frame)
+        else {
             // Full mode, unknown schema, or opaque legacy payload.
             return true;
         };
-        ranks
-            .get(&frame.dp_rank)
-            .is_none_or(|(last, sent)| frame.should_publish(last, sent.elapsed()))
+        ranks.get(&frame.dp_rank).is_none_or(|(last, sent)| {
+            let elapsed = sent.elapsed();
+            elapsed >= *min_interval && (elapsed >= *max_interval || frame.changed_since(last))
+        })
     }
 
     pub(super) async fn publish(
@@ -144,7 +181,7 @@ impl PublishPolicy {
         send: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         send.await?;
-        if let (Self::OnChange(ranks), Some(frame)) = (self, frame) {
+        if let (Self::OnChange { ranks, .. }, Some(frame)) = (self, frame) {
             ranks.insert(frame.dp_rank, (frame, Instant::now()));
         }
         Ok(())
@@ -170,6 +207,21 @@ mod tests {
         }
     }
 
+    fn policy_from_env(
+        mode: Option<&str>,
+        min: Option<&str>,
+        max: Option<&str>,
+    ) -> Result<PublishPolicy> {
+        temp_env::with_vars(
+            [
+                (DYN_FPM_PUBLISH_MODE, mode),
+                (DYN_FPM_MIN_PUBLISH_INTERVAL_MS, min),
+                (DYN_FPM_MAX_PUBLISH_INTERVAL_MS, max),
+            ],
+            PublishPolicy::from_env,
+        )
+    }
+
     #[test]
     fn publish_mode_from_env() {
         for (value, on_change) in [
@@ -180,33 +232,51 @@ mod tests {
             (Some("on_change"), true),
             (Some("on-change"), false),
         ] {
-            temp_env::with_var(DYN_FPM_PUBLISH_MODE, value, || {
-                assert_eq!(PublishPolicy::from_env().is_on_change(), on_change);
-            });
+            assert_eq!(
+                policy_from_env(value, None, None).unwrap().is_on_change(),
+                on_change
+            );
         }
     }
 
     #[test]
-    fn changes_use_last_published_load_and_refresh_stable_passes() {
+    fn intervals_are_validated_only_for_on_change() {
+        for (min, max, invalid) in [
+            ("-1", "100", DYN_FPM_MIN_PUBLISH_INTERVAL_MS),
+            ("50", "abc", DYN_FPM_MAX_PUBLISH_INTERVAL_MS),
+            ("101", "100", DYN_FPM_MIN_PUBLISH_INTERVAL_MS),
+        ] {
+            let error = policy_from_env(Some("on_change"), Some(min), Some(max))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(invalid));
+            assert!(
+                !policy_from_env(Some("full"), Some(min), Some(max))
+                    .unwrap()
+                    .is_on_change()
+            );
+        }
+        assert!(policy_from_env(Some("on_change"), Some("0"), Some("0")).is_ok());
+    }
+
+    #[test]
+    fn changes_use_last_published_load() {
         let mut pending = decode_pass();
         let previous = Frame::from_direct(&pending);
-        let select = |pending: &PendingFpm, ms| {
-            Frame::from_direct(pending).should_publish(&previous, Duration::from_millis(ms))
-        };
-        assert!(!select(&pending, 99));
-        assert!(select(&pending, 100));
+        let select = |pending: &PendingFpm| Frame::from_direct(pending).changed_since(&previous);
+        assert!(!select(&pending));
         pending.snapshot.num_decode_requests = 79;
-        assert!(!select(&pending, 99));
+        assert!(!select(&pending));
         pending.snapshot.num_decode_requests = 80;
-        assert!(select(&pending, 1));
+        assert!(select(&pending));
         pending.snapshot.num_decode_requests = 48;
-        assert!(select(&pending, 1));
+        assert!(select(&pending));
         pending.snapshot.num_decode_requests = 64;
         pending.snapshot.num_queued_prefill = 1;
-        assert!(select(&pending, 0));
+        assert!(select(&pending));
         pending.snapshot.num_queued_prefill = 0;
         pending.snapshot.sum_prefill_tokens = 256;
-        assert!(select(&pending, 0));
+        assert!(select(&pending));
     }
 
     #[test]
@@ -225,7 +295,7 @@ mod tests {
                 Frame::from_direct(pending),
                 Frame::from_relay(&bytes).unwrap(),
             ] {
-                assert!(frame.should_publish(&last, Duration::ZERO));
+                assert!(frame.changed_since(&last));
             }
         };
         pending.snapshot.sum_queued_prefill_tokens = 80_000;
@@ -238,25 +308,23 @@ mod tests {
         check(&pending);
     }
 
-    #[test]
-    fn synchronized_ranks_retain_common_frames_despite_different_loads() {
+    #[tokio::test(start_paused = true)]
+    async fn synchronized_ranks_retain_common_frames_despite_different_loads() -> Result<()> {
+        let mut policy = policy_from_env(Some("on_change"), None, None)?;
         let mut pending = decode_pass();
-        let mut sent = [None, None];
         for id in 0..=33 {
             pending.iteration_id = Some(id);
-            for (rank, last) in sent.iter_mut().enumerate() {
+            for rank in 0..2 {
                 // Rank 1 has no measurement for the first step of each group.
                 if rank == 1 && id % SYNC_ITERATION_STRIDE == 0 {
                     continue;
                 }
-                pending.dp_rank = rank as u32;
+                pending.dp_rank = rank;
                 pending.snapshot.num_decode_requests = if rank == 0 { 64 } else { id as u32 * 8 };
                 let frame = Frame::from_direct(&pending);
-                let selected = last
-                    .as_ref()
-                    .is_none_or(|previous| frame.should_publish(previous, Duration::ZERO));
+                let selected = policy.should_publish(Some(&frame));
                 if selected {
-                    *last = Some(frame);
+                    policy.publish(Some(frame), async { Ok(()) }).await?;
                 }
                 if id % SYNC_ITERATION_STRIDE < 2 {
                     assert!(selected, "rank {rank} skipped shared iteration {id}");
@@ -266,7 +334,55 @@ mod tests {
             }
         }
         pending.iteration_id = Some(0);
-        assert!(Frame::from_direct(&pending).should_publish(&sent[1].unwrap(), Duration::ZERO));
+        assert!(policy.should_publish(Some(&Frame::from_direct(&pending))));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_intervals_bound_each_rank_from_its_last_successful_send() -> Result<()> {
+        let mut policy = policy_from_env(Some("on_change"), Some("50"), Some("200"))?;
+        let stable = Frame {
+            iteration_id: Some(14),
+            ..Frame::from_direct(&decode_pass())
+        };
+        let heartbeat = Frame {
+            wall_time: 0.0,
+            ..stable
+        };
+        let sync = Frame {
+            iteration_id: Some(16),
+            ..stable
+        };
+        let mut changed = stable;
+        changed.queued_requests.num_prefill_requests = 1;
+
+        assert!(policy.should_publish(Some(&stable)));
+        policy.publish(Some(stable), async { Ok(()) }).await?;
+        tokio::time::advance(Duration::from_millis(49)).await;
+        for frame in [&heartbeat, &sync, &changed] {
+            assert!(!policy.should_publish(Some(frame)));
+        }
+        let rank1 = Frame {
+            dp_rank: 1,
+            ..stable
+        };
+        assert!(policy.should_publish(Some(&rank1)));
+        policy.publish(Some(rank1), async { Ok(()) }).await?;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!policy.should_publish(Some(&stable)));
+        for frame in [&heartbeat, &sync, &changed] {
+            assert!(policy.should_publish(Some(frame)));
+        }
+        // Rank 1 published later, so the same sync iteration is still inside its minimum.
+        assert!(!policy.should_publish(Some(&Frame { dp_rank: 1, ..sync })));
+        policy.publish(Some(heartbeat), async { Ok(()) }).await?;
+        assert!(!policy.should_publish(Some(&stable)));
+
+        tokio::time::advance(Duration::from_millis(198)).await;
+        assert!(!policy.should_publish(Some(&rank1)));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(policy.should_publish(Some(&rank1)));
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -274,7 +390,7 @@ mod tests {
         let mut pending = decode_pass();
         let mut payload = Vec::new();
         for relay in [false, true] {
-            let mut policy = PublishPolicy::OnChange(HashMap::new());
+            let mut policy = policy_from_env(Some("on_change"), None, None).unwrap();
             let mut selected = Vec::new();
             // Same-rank steady passes, another rank, heartbeat, first pass after idle.
             for (counter, rank, wall) in [
@@ -326,7 +442,7 @@ mod tests {
         for (mut policy, frame) in [
             (PublishPolicy::Full, Some(pass)),
             (
-                PublishPolicy::OnChange(HashMap::new()),
+                policy_from_env(Some("on_change"), Some("50"), None).unwrap(),
                 Frame::from_relay(b"opaque"),
             ),
         ] {

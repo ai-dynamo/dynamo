@@ -538,6 +538,10 @@ pub mod llm {
 
     /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+    /// Minimum time between on_change publications for one DP rank, in milliseconds.
+    pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
+    /// Refresh stable on_change load on the next frame after this many milliseconds.
+    pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
 
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
@@ -1136,6 +1140,8 @@ mod tests {
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
             llm::DYN_FPM_PUBLISH_MODE,
+            llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
+            llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,

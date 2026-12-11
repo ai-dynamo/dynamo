@@ -127,6 +127,7 @@ impl FpmEventRelay {
     /// - `zmq_endpoint`: Local ZMQ PUB address to subscribe to
     ///   (e.g., `tcp://127.0.0.1:20380`).
     pub fn new(endpoint: Endpoint, zmq_endpoint: String) -> Result<Self> {
+        let policy = PublishPolicy::from_env()?;
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let cancel = CancellationToken::new();
@@ -134,7 +135,6 @@ impl FpmEventRelay {
 
         let trace = rt.block_on(init_fpm_trace(component));
         let progress = EngineProgress::new(&endpoint);
-        let policy = PublishPolicy::from_env();
 
         let publisher =
             rt.block_on(async { EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await })?;
@@ -465,6 +465,7 @@ impl FpmDirectPublisher {
         worker_id: String,
         dp_size: u32,
     ) -> Result<(Self, Vec<FpmPublisher>)> {
+        let mut policy = PublishPolicy::from_env()?;
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let cancel = CancellationToken::new();
@@ -472,7 +473,6 @@ impl FpmDirectPublisher {
         let publisher = EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?;
         let trace = init_fpm_trace(component).await;
         let mut progress = EngineProgress::new(&endpoint);
-        let mut policy = PublishPolicy::from_env();
 
         // Shared channel: per-dp_rank tasks send snapshots here. A single publisher task
         // serializes them into a reusable buffer and preserves event-plane publish ordering.

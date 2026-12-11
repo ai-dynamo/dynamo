@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::{BufRead, BufReader};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dynamo_fpm::FpmDirectPublisher;
@@ -41,7 +41,8 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
             )
             .await?;
             let trace_path = tempfile::TempPath::try_from_path(format!(
-                "{OUTPUT}.{}.000000.jsonl.gz", drt.connection_id()
+                "{OUTPUT}.{}.000000.jsonl.gz",
+                drt.connection_id()
             ))?;
             let endpoint = drt
                 .namespace("test")?
@@ -65,7 +66,12 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     .unwrap()
             };
             let (publisher, ranks) = temp_env::async_with_vars(
-                [(llm::DYN_FPM_PUBLISH_MODE, Some("on_change"))],
+                [
+                    (llm::DYN_FPM_PUBLISH_MODE, Some("on_change")),
+                    (llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS, None),
+                    // Longer than the test timeout, so steady passes cannot trigger a refresh.
+                    (llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS, Some("60000")),
+                ],
                 FpmDirectPublisher::new(endpoint.clone(), "worker".into(), 1),
             )
             .await?;
@@ -82,7 +88,6 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     break;
                 }
             }
-            let pair_started = Instant::now();
             for _ in 0..2 {
                 rank.publish(ForwardPassSnapshot {
                     wall_time_secs: 0.01,
@@ -107,8 +112,6 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     published.push(frame["counter_id"].as_u64().unwrap());
                 }
             }
-            // Receiving the sentinel bounds the time between the two publisher decisions.
-            let refresh_possible = pair_started.elapsed() >= Duration::from_millis(100);
             // The trace writer holds a graceful shutdown guard until gzip is finalized.
             drt.shutdown();
             drt.primary_token().cancelled().await;
@@ -123,10 +126,7 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
             }
             assert_eq!(traced.len(), 2);
             assert_eq!(traced[1], traced[0] + 1);
-            assert!(
-                published == traced[..1] || (refresh_possible && published == traced),
-                "event plane {published:?}, full trace {traced:?}, refresh possible {refresh_possible}"
-            );
+            assert_eq!(published, traced[..1]);
             Ok(())
         }),
     )

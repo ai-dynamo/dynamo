@@ -315,7 +315,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
   An unrecognized value logs a warning and selects `full`.
 
-  For each data-parallel rank, `on_change` publishes the first pass, every zero-duration frame
+  With the default intervals, `on_change` publishes each data-parallel rank's first pass, every zero-duration frame
   (including heartbeats and queue snapshots), and the first pass after one. During steady work it
   publishes the next pass once 100 ms have elapsed since the last publication.
   It sends the current frame immediately when a scheduled
@@ -324,10 +324,28 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   also qualifies. Dynamo checks these totals separately for scheduled and queued requests.
   All changes are measured against the last published frame for that rank.
 
-  For synchronized ranks, Dynamo also publishes frames with iteration IDs 0, 1, 16, 17, 32, 33,
+  With the default minimum interval, Dynamo also publishes synchronized frames with iteration IDs 0, 1, 16, 17, 32, 33,
   and so on. Subscribers can match these iterations when the ranks report the same ID.
   Selected frames retain their original counters and iteration IDs, so skipped counters are expected.
   Use `full` for per-pass capture or transport-loss diagnostics.
+</ParamField>
+
+<ParamField path="DYN_FPM_MIN_PUBLISH_INTERVAL_MS" type="integer" default="0">
+  In `on_change` mode, sets the minimum time in milliseconds between successful publications for
+  each data-parallel rank. The first frame for each rank publishes immediately. A positive minimum
+  also limits load changes, heartbeats, passes after heartbeats, and synchronized iteration samples.
+  For example, `50` caps a rank at 20 frames per second. Frames that arrive too early are skipped,
+  so subscribers can miss brief load changes and shared iteration IDs. Keep the minimum at `0`
+  when a consumer needs the synchronized samples. If the Planner has no fresh iteration ID in
+  common across ranks, it uses each rank's latest frame. Opaque legacy frames still pass through.
+</ParamField>
+
+<ParamField path="DYN_FPM_MAX_PUBLISH_INTERVAL_MS" type="integer" default="100">
+  In `on_change` mode, publishes the next incoming frame once this many milliseconds have elapsed
+  since the rank's last successful publication, even under stable load. A quiet rank waits for
+  its next frame. Set the minimum and maximum to the same value for fixed-interval sampling on
+  incoming frames. Both values must be nonnegative integers with the minimum at most the maximum.
+  Invalid intervals cause publisher initialization to fail in `on_change` mode.
 </ParamField>
 
 ## Forward Pass Metrics tracing
