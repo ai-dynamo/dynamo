@@ -1291,3 +1291,44 @@ def test_truncation_probes_do_not_schema_validate_the_partial_call() -> None:
         )
         errors, _ = validation.validate_result(case, partial)
         assert errors == [], (case_id, errors)
+
+
+def test_truncated_stream_allows_partial_json_only_in_final_call() -> None:
+    case = case_by_id(
+        model_cases.build_cases("generic"), "required_truncated_call_reports_length"
+    )
+    call = _call("record_literal", {})
+    call["function"]["arguments"] = '{"label":"cut-eof","literal_text":"customer'
+    result = validation.ChatResult(
+        finish_reason="length",
+        tool_calls=[call],
+        request_payload={**validation.case_request_payload(case), "stream": True},
+    )
+
+    errors, warnings = validation.validate_result(case, result)
+    assert errors == []
+    assert "tool_call_truncated" in error_kinds(warnings)
+
+    errors, _ = validation.validate_result(
+        case, dataclasses.replace(result, content="<tool_call>")
+    )
+    assert error_kinds(errors) == {"tool_marker_leaked_to_content"}
+
+    errors, _ = validation.validate_result(
+        case, dataclasses.replace(result, finish_reason="tool_calls")
+    )
+    assert error_kinds(errors) == {"unexpected_finish_reason", "invalid_arguments_json"}
+
+    errors, _ = validation.validate_result(
+        case,
+        dataclasses.replace(
+            result, request_payload={**result.request_payload, "stream": False}
+        ),
+    )
+    assert error_kinds(errors) == {"invalid_arguments_json"}
+
+    complete_call = _call("record_literal", {"label": "cut-eof"}, "call_2")
+    errors, _ = validation.validate_result(
+        case, dataclasses.replace(result, tool_calls=[call, complete_call])
+    )
+    assert "invalid_arguments_json" in error_kinds(errors)
