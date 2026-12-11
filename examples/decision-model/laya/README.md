@@ -49,7 +49,7 @@ The worker verifies the checkpoint files before serving and loads them offline.
 
 ## Start the Frontend and Worker
 
-In the launch terminal, run the following command block. Both processes share a fresh local discovery directory and use loopback addresses. The frontend enables both public routes on port 8000.
+In the same terminal where you set `laya_snapshot` (the launch terminal), run the following command block. Both processes share a fresh local discovery directory and use loopback addresses. The frontend enables both public routes on port 8000.
 
 ```bash
 (
@@ -85,7 +85,7 @@ uv pip install --python .venv-laya-client/bin/python 'openai==3.26.0' 'typesafe-
 .venv-laya-client/bin/python examples/decision-model/laya/smoke.py --origin http://127.0.0.1:8000
 ```
 
-The smoke script uses the official OpenAI and Jev SDKs. The OpenAI SDK takes the API root with `/v1`; the Jev SDK takes the server origin without it.
+The smoke script uses the official OpenAI and Jev/TypeSafe SDKs. The OpenAI SDK takes the API root with `/v1`; the Jev/TypeSafe SDK takes the server origin without it.
 
 ## Profile Limits
 
