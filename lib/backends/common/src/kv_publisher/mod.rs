@@ -100,6 +100,10 @@ pub enum KvEventSourceConfig {
         /// emits a remove per store.
         idempotent_stores: bool,
         recurrent_groups: Option<Vec<u32>>,
+        /// Tokens after each block that the worker's registered block hashes
+        /// cover. Stores whose lookahead differs are dropped with a warning,
+        /// because the router cannot match them. `None` checks nothing.
+        hash_lookahead_tokens: Option<u32>,
         /// Opt-in replay recovery that gates readiness on verified continuity.
         /// Cannot be combined with `liveness`.
         recovery: Option<ZmqRecoveryConfig>,
@@ -167,6 +171,7 @@ impl KvEventSource {
                 mm_request_cache_scope,
                 idempotent_stores,
                 recurrent_groups,
+                hash_lookahead_tokens,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -194,6 +199,7 @@ impl KvEventSource {
                             mm_request_cache_scope,
                             idempotent_stores,
                             recurrent_groups,
+                            hash_lookahead_tokens,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
