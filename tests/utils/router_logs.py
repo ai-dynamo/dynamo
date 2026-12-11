@@ -265,23 +265,19 @@ def wait_for_kv_event_diagnostics(
         time.sleep(poll_interval_s)
 
 
-WorkerRoutingEvent = Literal[
-    "worker_overloaded",
-    "worker_rank_overloaded",
-    "worker_inhibited",
-]
+WorkerRoutingEvent = Literal["worker_overloaded", "worker_inhibited"]
 
 WORKER_ROUTING_EVENTS = frozenset(get_args(WorkerRoutingEvent))
 
 
 @dataclass(frozen=True)
 class WorkerRoutingRecord:
-    """A router client's change to one worker or rank's routability, decoded
-    from the runtime JSONL log stream."""
+    """A router client's change to one worker's routability, decoded from the
+    runtime JSONL log stream: marked overloaded for a bounded lease, or
+    inhibited as down."""
 
     routing_event: WorkerRoutingEvent
     instance_id: int
-    dp_rank: int | None = None
 
 
 def parse_worker_routing_events(log_content: str) -> list[WorkerRoutingRecord]:
@@ -310,11 +306,6 @@ def parse_worker_routing_events(log_content: str) -> list[WorkerRoutingRecord]:
             WorkerRoutingRecord(
                 routing_event=cast(WorkerRoutingEvent, routing_event),
                 instance_id=_require_int(record, "instance_id", line_number),
-                dp_rank=(
-                    _require_int(record, "dp_rank", line_number)
-                    if routing_event == "worker_rank_overloaded"
-                    else None
-                ),
             )
         )
     return records

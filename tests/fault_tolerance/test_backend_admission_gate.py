@@ -33,9 +33,8 @@ records both as structured `routing_event` log records, which the shared
 `worker_inhibited` one. For the length of that overload lease (one second) the
 frontend refuses new work for the worker itself, so a scenario that sends new
 requests after such a refusal waits the lease out first. A refusal limited to
-the request's DP rank, while the worker could still take other work, creates a
-short router-local lease for only that rank, so sibling ranks keep receiving
-work at once.
+the request's DP rank, while the worker could still take other work, marks
+nothing, so the worker's other ranks keep receiving work at once.
 
 The gate has two engine limits, applied per rank and across the worker. A
 request holds engine request capacity from admission until it finishes, and
@@ -191,10 +190,7 @@ ENGINE_WAITING = "vllm:num_requests_waiting"
 FRONTEND_LOG_ENV = {
     "DYN_LOGGING_CONSOLE_FORMAT": "jsonl",
     "DYN_LOGGING_JSONL": "1",
-    "DYN_LOG": (
-        "info,dynamo_runtime::component::client=debug,"
-        "dynamo_router_host::routing_host::kv=debug"
-    ),
+    "DYN_LOG": "info,dynamo_runtime::component::client=debug",
 }
 
 Series = tuple[str, tuple[tuple[str, str], ...]]
@@ -587,9 +583,8 @@ async def _shed(
     """Submit one request the gate must reject rather than queue, and check the
     client sees the frontend's overload status for it, and that the frontend
     never reported the worker down. A whole-worker refusal must also make the
-    frontend mark the worker overloaded; a refusal limited to `rank` must not
-    mark the whole worker, which the caller checks once later traffic has been logged.
-    """
+    frontend mark the worker overloaded; a refusal limited to `rank` marks
+    nothing, which the caller checks once later traffic has been logged."""
     marks = len(_routing_events(gate, "worker_overloaded"))
     # Read before the request exists: a scrape awaits, and the request could
     # otherwise be rejected first and leave no further rejection to wait for.
@@ -1313,7 +1308,6 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
     ) -> None:
         on_rank = {rank: _pin(worker_id, rank) for rank in (0, 1)}
         marks = len(_routing_events(gate, "worker_overloaded"))
-        rank_marks = len(_routing_events(gate, "worker_rank_overloaded"))
 
         hold_0 = await _start_running(
             gate, session, url, (1, 0, 0), "rank-0", "0", on_rank[0]
@@ -1330,14 +1324,6 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
         assert await gate.occupancy("1") == (0, 0, 0)
 
         await _shed(gate, session, url, "0", on_rank[0], whole_worker=False)
-        rank_events = await asyncio.to_thread(
-            wait_for_worker_routing_events,
-            gate.frontend,
-            instance_id=worker_id,
-            routing_event="worker_rank_overloaded",
-            expected_count=rank_marks + 1,
-        )
-        assert rank_events[-1].dp_rank == 0
         hold_1 = await _start_running(
             gate, session, url, (1, 0, 0), "rank-1", "1", on_rank[1]
         )
