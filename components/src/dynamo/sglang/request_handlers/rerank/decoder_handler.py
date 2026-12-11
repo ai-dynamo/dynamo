@@ -128,19 +128,35 @@ class DecoderRerankWorkerHandler(RerankWorkerHandler):
                 raise HttpError(error.status_code, str(error.detail)) from error
             completed = True
         finally:
-            try:
-                if not completed:
-                    # Abort while the native request is still registered. Cancelling
-                    # the waiter first removes that registration on older SGLang.
-                    await self._abort_sglang_request(
-                        manager, request_id, manager.rid_to_state, context.id()
-                    )
-            finally:
-                for task in [inference, *signals]:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(inference, *signals, return_exceptions=True)
-                await responses.aclose()
+
+            async def finish_candidate() -> None:
+                try:
+                    if not completed:
+                        # Abort while the native request is still registered. Cancelling
+                        # the waiter first removes that registration on older SGLang.
+                        await self._abort_sglang_request(
+                            manager, request_id, manager.rid_to_state, context.id()
+                        )
+                finally:
+                    for task in [inference, *signals]:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(inference, *signals, return_exceptions=True)
+                    await responses.aclose()
+
+            # Cancelling siblings must not interrupt abort before the waiter closes.
+            cleanup = asyncio.create_task(finish_candidate())
+            cancelled_during_cleanup: asyncio.CancelledError | None = None
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as error:
+                    if cleanup.cancelled():
+                        raise
+                    cancelled_during_cleanup = error
+            cleanup.result()
+            if completed and cancelled_during_cleanup is not None:
+                raise cancelled_during_cleanup
 
         meta = result["meta_info"]
         reason = meta.get("finish_reason")

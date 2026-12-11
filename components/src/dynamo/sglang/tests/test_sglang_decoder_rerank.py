@@ -172,6 +172,55 @@ async def test_aborts_all_candidates_before_waiters_are_cancelled(signal):
 
 
 @pytest.mark.asyncio
+async def test_sibling_cancellation_waits_for_delayed_abort(monkeypatch):
+    handler, manager = _handler([[], []], block=True)
+    context = _Context()
+    slow_abort_started = asyncio.Event()
+    release_slow_abort = asyncio.Event()
+    score_document = handler._score_document
+    submit_abort = handler._abort_sglang_request
+    slow_candidate = None
+
+    async def score(query, document, labels, context):
+        nonlocal slow_candidate
+        if document == "Paris":
+            slow_candidate = asyncio.current_task()
+        return await score_document(query, document, labels, context)
+
+    async def abort(manager, request_id, registry, context_id):
+        if request_id == manager.requests[1].rid:
+            slow_abort_started.set()
+            await release_slow_abort.wait()
+        else:
+            await slow_abort_started.wait()
+        await submit_abort(manager, request_id, registry, context_id)
+
+    monkeypatch.setattr(handler, "_score_document", score)
+    monkeypatch.setattr(handler, "_abort_sglang_request", abort)
+    task = asyncio.create_task(_generate(handler, context))
+    try:
+        async with asyncio.timeout(2):
+            await manager.started.wait()
+            context.stop.set()
+            await slow_abort_started.wait()
+            assert slow_candidate is not None
+            # Release the dispatch wait only after the parent has cancelled the sibling.
+            while not slow_candidate.cancelling():
+                await asyncio.sleep(0)
+            release_slow_abort.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        release_slow_abort.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert manager.aborts == [request.rid for request in manager.requests]
+    assert manager.rid_to_state == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "logprobs",
     [[], [(0.0, 7, None)], [(float("nan"), 7, None), (0.0, 8, None)]],
