@@ -9,10 +9,6 @@ you to.
 
 # TensorRT-LLM sidecar
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-trtllm-sidecar` connects a Dynamo worker to TensorRT-LLM's OpenEngine
 gRPC server. See the [sidecar overview](../README.md) for installation.
 
@@ -106,7 +102,7 @@ preserves explicit engine settings, including `guided_decoding_backend: null`.
 
 ## Deploy on Kubernetes
 
-Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker), and `tensorrtllm-runtime`) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). Keep the frontend, runtime, and operator versions compatible, and use an operator that supports the engine-primary native-sidecar layout. If you use nightly Dynamo images, whose tags are not plain versions, set `runtimeVersionOverride` on each component to the matching Dynamo version. Create the `hf-token-secret` Secret that the manifests read before applying them.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the TensorRT-LLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). Keep the frontend, runtime, and operator versions compatible, and use an operator that supports the engine-primary native-sidecar layout. If you use nightly Dynamo images, whose tags are not plain versions, set `runtimeVersionOverride` on each component to the matching Dynamo version. Create the `hf-token-secret` Secret that the manifests read before applying them.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 
