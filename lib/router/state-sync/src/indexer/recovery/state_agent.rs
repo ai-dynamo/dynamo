@@ -331,6 +331,7 @@ struct PublishedOwner {
 /// at its current revision, so a stale plan can never republish it.
 #[derive(Default)]
 struct ProjectionFence {
+    startup_recovery: Option<StartupRecovery>,
     epoch: u64,
     owners: HashMap<CacheOwnerId, u64>,
     published: HashMap<CacheOwnerId, PublishedOwner>,
@@ -348,6 +349,12 @@ impl ProjectionFence {
 
     /// Advances the affected owners' revisions and withdraws them from routing.
     fn invalidate(&mut self, indexer: &Indexer, affected: &Affected) {
+        if let Some(gate) = &self.startup_recovery {
+            gate.invalidate_owners(match affected {
+                Affected::All => None,
+                Affected::Owners(owners) => Some(owners),
+            });
+        }
         let withdrawn = match affected {
             Affected::All => {
                 self.epoch = self.epoch.wrapping_add(1);
@@ -608,7 +615,10 @@ pub(crate) async fn start_state_agent_router(
         cancellation_token.child_token(),
     );
     let (completion_tx, completion_rx) = oneshot::channel();
-    let fence = SharedFence::default();
+    let fence = Arc::new(Mutex::new(ProjectionFence {
+        startup_recovery,
+        ..Default::default()
+    }));
     let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
     start_observation_fence(
         component.clone(),
@@ -633,7 +643,6 @@ pub(crate) async fn start_state_agent_router(
             fence,
             fenced_rx,
             cancellation_token,
-            startup_recovery,
         )
         .await;
         let _ = completion_tx.send(());
@@ -777,7 +786,6 @@ async fn run_state_agent_router(
     fence: SharedFence,
     mut fenced_rx: mpsc::UnboundedReceiver<Affected>,
     cancel: CancellationToken,
-    startup_recovery: Option<StartupRecovery>,
 ) {
     let mut attachment_stream: Option<DiscoveryStream> = None;
     let mut ingest_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1082,7 +1090,6 @@ async fn run_state_agent_router(
             &fence,
             &owners,
             schedule_generation,
-            startup_recovery.as_ref(),
         )
         .await
         {
@@ -1471,7 +1478,6 @@ async fn schedule_state_sources(
     fence: &SharedFence,
     owners: &HashSet<CacheOwnerId>,
     schedule_generation: u64,
-    startup_recovery: Option<&StartupRecovery>,
 ) -> Result<()> {
     let revisions: HashMap<_, _> = {
         let fence = fence.lock().await;
@@ -1660,6 +1666,25 @@ async fn schedule_state_sources(
             .map(|value| value.worker)
             .or_else(|| previous.as_ref().and_then(|value| value.last_worker));
         let recognized_worker = last_worker.filter(|worker| live_workers.contains(worker));
+        // Register against the observed revision before any acknowledged clear.
+        // The independent discovery fence can retire this attempt while we await it.
+        let startup_attempt = {
+            let fence = fence.lock().await;
+            fence.startup_recovery.as_ref().and_then(|gate| {
+                if fence.revision(&owner) != revision {
+                    return None;
+                }
+                gate.register_source(
+                    recognized_worker?,
+                    Source {
+                        publisher_id: source.publisher_id,
+                        attachment_generation: expected_generation,
+                        versioned: true,
+                    },
+                    Some(owner),
+                )
+            })
+        };
         let attachment_changed = previous.as_ref().is_none_or(|value| {
             value.publisher_id != Some(source.publisher_id)
                 || value.attachment_generation != expected_generation
@@ -1760,16 +1785,7 @@ async fn schedule_state_sources(
             transport.clone(),
             status_permits.clone(),
             OwnerRecoveryPlan {
-                startup_attempt: startup_recovery.and_then(|gate| {
-                    gate.register(
-                        recognized_worker?,
-                        Source {
-                            publisher_id: source.publisher_id,
-                            attachment_generation: expected_generation,
-                            versioned: true,
-                        },
-                    )
-                }),
+                startup_attempt,
                 owner,
                 source: source.clone(),
                 attachment: attachment.cloned(),
@@ -2931,6 +2947,54 @@ mod tests {
                 .kv_transfer_candidates
                 .is_none()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_fence_retires_completed_startup_attempt_before_replanning() {
+        let worker = WorkerWithDpRank::new(17, 3);
+        let endpoint = EndpointId::from("ns.backend.generate");
+        let (_tx, rx) = watch::channel(KvSourceMembershipView {
+            serving_endpoint: endpoint.clone(),
+            endpoint_resolution: KvStateEndpointResolution::Resolved(endpoint),
+            sources: HashMap::from([(worker, KvSourceStatus::Suppressed)]),
+            kv_event_publishing_enabled: HashMap::new(),
+            kv_event_source_mode: HashMap::new(),
+            recovery_expected: HashMap::new(),
+        });
+        let gate = StartupRecovery::default();
+        gate.expect(worker, Some(super::super::startup::Expected::Versioned));
+        gate.reconciled(rx.clone());
+        let owner = owner(1);
+        let source = Source {
+            versioned: true,
+            publisher_id: 7,
+            attachment_generation: Some(1),
+        };
+        let old = gate.register_source(worker, source, Some(owner)).unwrap();
+        old.finish();
+        let cancel = CancellationToken::new();
+        let wait = gate.wait(rx, &cancel);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        let mut fence = ProjectionFence {
+            startup_recovery: Some(gate.clone()),
+            ..Default::default()
+        };
+        fence.invalidate(&Indexer::None, &Affected::Owners(HashSet::from([owner])));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut wait).is_pending());
+        let replacement = gate.register_source(worker, source, Some(owner)).unwrap();
+        old.finish();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+        replacement.finish();
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

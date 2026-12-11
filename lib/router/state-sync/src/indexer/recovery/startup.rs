@@ -3,8 +3,13 @@
 
 //! Best-effort startup barrier. Count source incarnations, never retry tasks.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
+use dynamo_router_protocol::identity::CacheOwnerId;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
@@ -37,70 +42,163 @@ struct Inner {
 #[derive(Default, Debug)]
 struct State {
     closed: bool,
-    revision: u64,
-    attempts: HashMap<WorkerWithDpRank, (Source, bool)>,
+    next_attempt_id: u64,
+    attempts: HashMap<WorkerWithDpRank, (Source, u64, bool)>,
+    owners: HashMap<CacheOwnerId, (WorkerWithDpRank, u64)>,
+    expected: HashMap<WorkerWithDpRank, Expected>,
+    completed: usize,
+    // Cursor for the last membership snapshot fully processed by WorkerQueryClient.
+    membership: Option<watch::Receiver<KvSourceMembershipView>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Expected {
+    Legacy(u64),
+    Versioned,
+}
+
+impl Expected {
+    pub(super) fn from_status(status: &KvSourceStatus) -> Option<Self> {
+        match status {
+            KvSourceStatus::ActiveRecoverable(source) => Some(Self::Legacy(source.publisher_id)),
+            KvSourceStatus::Suppressed => Some(Self::Versioned),
+            _ => None,
+        }
+    }
+}
+
+impl State {
+    fn counted(&self, worker: &WorkerWithDpRank) -> usize {
+        let Some((source, _, true)) = self.attempts.get(worker) else {
+            return 0;
+        };
+        usize::from(
+            self.expected.get(worker)
+                == Some(&if source.versioned {
+                    Expected::Versioned
+                } else {
+                    Expected::Legacy(source.publisher_id)
+                }),
+        )
+    }
+
+    fn invalidate(&mut self, owner: &CacheOwnerId) {
+        if let Some((worker, id)) = self.owners.remove(owner)
+            && self
+                .attempts
+                .get(&worker)
+                .is_some_and(|entry| entry.1 == id)
+        {
+            self.completed -= self.counted(&worker);
+            self.attempts.remove(&worker);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct Attempt {
     gate: StartupRecovery,
     worker: WorkerWithDpRank,
-    source: Source,
+    id: u64,
 }
 
 impl StartupRecovery {
+    pub(super) fn expect(&self, worker: WorkerWithDpRank, expected: Option<Expected>) {
+        let mut state = self.0.state.lock();
+        if state.closed {
+            return;
+        }
+        state.completed -= state.counted(&worker);
+        match expected {
+            Some(value) => {
+                state.expected.insert(worker, value);
+            }
+            None => {
+                state.expected.remove(&worker);
+                state.attempts.remove(&worker);
+            }
+        }
+        state.completed += state.counted(&worker);
+    }
+
+    pub(super) fn reconciled(&self, membership: watch::Receiver<KvSourceMembershipView>) {
+        let mut state = self.0.state.lock();
+        if state.closed {
+            return;
+        }
+        if state
+            .membership
+            .as_ref()
+            .is_some_and(|cursor| matches!(cursor.has_changed(), Ok(false)))
+        {
+            return;
+        }
+        state.membership = Some(membership);
+        self.0.changed.notify_one();
+    }
+
     pub(super) fn register(&self, worker: WorkerWithDpRank, source: Source) -> Option<Attempt> {
+        self.register_source(worker, source, None)
+    }
+
+    pub(super) fn register_source(
+        &self,
+        worker: WorkerWithDpRank,
+        source: Source,
+        owner: Option<CacheOwnerId>,
+    ) -> Option<Attempt> {
         let mut state = self.0.state.lock();
         if state.closed {
             return None;
         }
-        let changed = state
-            .attempts
-            .get(&worker)
-            .is_none_or(|entry| entry.0 != source);
-        if changed {
-            state.attempts.insert(worker, (source, false));
-            state.revision += 1;
+        if let Some(owner) = &owner
+            && state
+                .owners
+                .get(owner)
+                .is_some_and(|(previous, _)| *previous != worker)
+        {
+            state.invalidate(owner);
         }
-        drop(state);
-        if changed {
-            self.0.changed.notify_one();
+        let id = match state.attempts.get(&worker) {
+            Some((current, id, _)) if *current == source => *id,
+            _ => {
+                state.completed -= state.counted(&worker);
+                state.next_attempt_id += 1;
+                let id = state.next_attempt_id;
+                state.attempts.insert(worker, (source, id, false));
+                self.0.changed.notify_one();
+                id
+            }
+        };
+        if let Some(owner) = owner {
+            state.owners.insert(owner, (worker, id));
         }
         Some(Attempt {
             gate: self.clone(),
             worker,
-            source,
+            id,
         })
     }
 
-    fn progress(&self, view: &KvSourceMembershipView) -> (usize, usize, u64) {
+    pub(super) fn invalidate_owners(&self, owners: Option<&HashSet<CacheOwnerId>>) {
         let mut state = self.0.state.lock();
-        state
-            .attempts
-            .retain(|worker, _| view.sources.contains_key(worker));
-        let mut expected = 0;
-        let mut completed = 0;
-        for (worker, status) in &view.sources {
-            if !matches!(
-                status,
-                KvSourceStatus::ActiveRecoverable(_) | KvSourceStatus::Suppressed
-            ) {
-                continue;
-            }
-            expected += 1;
-            let Some((source, true)) = state.attempts.get(worker) else {
-                continue;
-            };
-            let matches = match status {
-                KvSourceStatus::ActiveRecoverable(active) => {
-                    !source.versioned && active.publisher_id == source.publisher_id
-                }
-                KvSourceStatus::Suppressed => source.versioned,
-                _ => false,
-            };
-            completed += usize::from(matches);
+        if state.closed {
+            return;
         }
-        (expected, completed, state.revision)
+        match owners {
+            Some(owners) => {
+                for owner in owners {
+                    state.invalidate(owner);
+                }
+            }
+            None => {
+                let owners: Vec<_> = state.owners.keys().copied().collect();
+                for owner in owners {
+                    state.invalidate(&owner);
+                }
+            }
+        }
+        self.0.changed.notify_one();
     }
 
     pub(super) async fn wait(
@@ -120,46 +218,55 @@ impl StartupRecovery {
                 !cancel.is_cancelled(),
                 "cancelled while waiting for initial KV recovery"
             );
-            let (expected, completed, revision) = self.progress(&membership.borrow_and_update());
-            let enough = completed == expected;
-            let settled = if enough {
-                Instant::now().duration_since(*stable_since.get_or_insert_with(Instant::now))
-                    >= SETTLE
-            } else {
-                stable_since = None;
-                false
-            };
-            if settled || Instant::now() >= deadline {
+            membership.borrow_and_update();
+            let (expected, completed, enough) = {
                 let mut state = self.0.state.lock();
-                anyhow::ensure!(
-                    !cancel.is_cancelled(),
-                    "cancelled while waiting for initial KV recovery"
-                );
-                let membership_changed = membership.has_changed().map_err(|_| {
-                    anyhow::anyhow!("KV membership watch closed during initial recovery")
-                })?;
-                if Instant::now() < deadline && (state.revision != revision || membership_changed) {
+                let expected = state.expected.len();
+                let completed = state.completed;
+                let current = state
+                    .membership
+                    .as_ref()
+                    .is_some_and(|rx| matches!(rx.has_changed(), Ok(false)));
+                let enough = current && completed == expected;
+                let now = Instant::now();
+                let settled =
+                    enough && now.duration_since(*stable_since.get_or_insert(now)) >= SETTLE;
+                if !enough {
                     stable_since = None;
-                    continue;
                 }
-                state.closed = true;
-                state.attempts.clear();
-                drop(state);
-                if settled {
-                    tracing::info!(
-                        expected,
-                        completed,
-                        "Initial KV recovery attempts reached startup target"
+                if settled || now >= deadline {
+                    anyhow::ensure!(
+                        !cancel.is_cancelled(),
+                        "cancelled while waiting for initial KV recovery"
                     );
-                } else {
-                    tracing::warn!(
-                        expected,
-                        completed,
-                        "Initial KV recovery wait timed out; remaining recovery continues in background"
-                    );
+                    if membership.has_changed().map_err(|_| {
+                        anyhow::anyhow!("KV membership watch closed during initial recovery")
+                    })? && now < deadline
+                    {
+                        stable_since = None;
+                        continue;
+                    }
+                    *state = State {
+                        closed: true,
+                        ..State::default()
+                    };
+                    if settled {
+                        tracing::info!(
+                            expected,
+                            completed,
+                            "Initial KV recovery attempts reached startup target"
+                        );
+                    } else {
+                        tracing::warn!(
+                            expected,
+                            completed,
+                            "Initial KV recovery wait timed out; remaining recovery continues in background"
+                        );
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
+                (expected, completed, enough)
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => anyhow::bail!("cancelled while waiting for initial KV recovery"),
@@ -179,12 +286,12 @@ impl StartupRecovery {
 impl Attempt {
     pub fn finish(&self) {
         let mut state = self.gate.0.state.lock();
-        let changed = if let Some((source, completed)) = state.attempts.get_mut(&self.worker)
-            && *source == self.source
+        let changed = if let Some((_, id, completed)) = state.attempts.get_mut(&self.worker)
+            && *id == self.id
             && !*completed
         {
             *completed = true;
-            state.revision += 1;
+            state.completed += state.counted(&self.worker);
             true
         } else {
             false
@@ -243,12 +350,30 @@ mod tests {
         .unwrap()
     }
 
+    fn reconcile(gate: &StartupRecovery, rx: &watch::Receiver<KvSourceMembershipView>) {
+        let mut cursor = rx.clone();
+        let view = cursor.borrow_and_update();
+        let old = gate.0.state.lock().expected.clone();
+        for worker in old
+            .keys()
+            .filter(|worker| !view.sources.contains_key(worker))
+        {
+            gate.expect(*worker, None);
+        }
+        for (worker, status) in &view.sources {
+            gate.expect(*worker, Expected::from_status(status));
+        }
+        drop(view);
+        gate.reconciled(cursor);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn waits_for_every_recoverable_rank() {
         for count in [1, 20] {
             let gate = StartupRecovery::default();
             let (_tx, rx) = watch::channel(view(count));
             let cancel = CancellationToken::new();
+            reconcile(&gate, &rx);
             let wait = gate.wait(rx, &cancel);
             tokio::pin!(wait);
             assert!(futures::poll!(&mut wait).is_pending());
@@ -269,7 +394,8 @@ mod tests {
         let gate = StartupRecovery::default();
         let (tx, rx) = watch::channel(view(1));
         let cancel = CancellationToken::new();
-        let wait = gate.wait(rx, &cancel);
+        reconcile(&gate, &rx);
+        let wait = gate.wait(rx.clone(), &cancel);
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());
         tx.send_replace(view(2));
@@ -277,7 +403,11 @@ mod tests {
         assert!(futures::poll!(&mut wait).is_pending());
         tokio::time::advance(SETTLE * 2).await;
         assert!(futures::poll!(&mut wait).is_pending());
+        // Reconciliation now sees the arrival. Its outstanding rank still blocks.
+        reconcile(&gate, &rx);
+        assert!(tokio::time::timeout(SETTLE * 2, &mut wait).await.is_err());
         tx.send_replace(view(1));
+        reconcile(&gate, &rx);
         wait.await.unwrap();
     }
 
@@ -294,17 +424,18 @@ mod tests {
         {
             source.publisher_id = 100;
         }
+        let (_tx, rx) = watch::channel(membership);
+        reconcile(&gate, &rx);
         old.finish();
-        assert_eq!(gate.progress(&membership).1, 0);
+        assert_eq!(gate.0.state.lock().completed, 0);
         replacement.finish();
         for _ in 0..100 {
             register(&gate, 0, 100).finish();
         }
-        assert_eq!(gate.progress(&membership).0, 2);
-        assert_eq!(gate.progress(&membership).1, 1);
-        let (_tx, rx) = watch::channel(membership);
+        assert_eq!(gate.0.state.lock().expected.len(), 2);
+        assert_eq!(gate.0.state.lock().completed, 1);
         let cancel = CancellationToken::new();
-        let wait = gate.wait(rx, &cancel);
+        let wait = gate.wait(rx.clone(), &cancel);
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());
         register(&gate, 1, 1).finish();
@@ -317,6 +448,7 @@ mod tests {
             let gate = StartupRecovery::default();
             let (_tx, rx) = watch::channel(view(1));
             let cancel = CancellationToken::new();
+            reconcile(&gate, &rx);
             let wait = gate.wait(rx, &cancel);
             tokio::pin!(wait);
             assert!(futures::poll!(&mut wait).is_pending());
@@ -336,7 +468,8 @@ mod tests {
         let gate = StartupRecovery::default();
         let (tx, rx) = watch::channel(view(1));
         let cancel = CancellationToken::new();
-        let wait = gate.wait(rx, &cancel);
+        reconcile(&gate, &rx);
+        let wait = gate.wait(rx.clone(), &cancel);
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());
         for _ in 0..MAX_WAIT.as_secs() {
@@ -360,7 +493,8 @@ mod tests {
         register(&gate, 0, 0).finish(); // An old legacy completion cannot release the V2 gate.
         let (_tx, rx) = watch::channel(membership);
         let cancel = CancellationToken::new();
-        let wait = gate.wait(rx, &cancel);
+        reconcile(&gate, &rx);
+        let wait = gate.wait(rx.clone(), &cancel);
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());
         let old = gate
@@ -401,6 +535,7 @@ mod tests {
             let (_tx, rx) = watch::channel(membership);
             let cancel = CancellationToken::new();
             let started = Instant::now();
+            reconcile(&gate, &rx);
             gate.wait(rx, &cancel).await.unwrap();
             assert!(started.elapsed() < MAX_WAIT);
         }
