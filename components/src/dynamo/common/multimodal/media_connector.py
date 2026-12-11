@@ -30,7 +30,14 @@ from dynamo.common.http.url_validator import (
     check_remote_url_allowed,
     validate_media_url,
 )
+from dynamo.common.multimodal.codec_errors import (
+    MEDIA_SIGNATURE_BYTES,
+    SOUNDFILE_ERRORS,
+    raise_if_invalid_audio,
+    raise_if_not_media,
+)
 from dynamo.common.multimodal.image_loader import ImageLoader
+from dynamo.common.multimodal.media_source import decode_data_uri_head
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +70,7 @@ try:
     from urllib3.util import parse_url
     from vllm.multimodal.image import convert_image_mode, normalize_image
     from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media.audio import AudioMediaIO
 
     @MEDIA_CONNECTOR_REGISTRY.register("dynamo")
     class DynamoMediaConnector(MediaConnector):
@@ -141,9 +149,20 @@ try:
             policy = UrlValidationPolicy.from_env()
             await validate_media_url(url, policy)
             if url[:5].lower() == "data:":
-                return await super().load_from_url_async(
-                    url, media_io, fetch_timeout=fetch_timeout
-                )
+                try:
+                    return await super().load_from_url_async(
+                        url, media_io, fetch_timeout=fetch_timeout
+                    )
+                except SOUNDFILE_ERRORS as exc:
+                    if isinstance(media_io, AudioMediaIO):
+                        raise_if_invalid_audio(exc)
+                    raise
+                except ImportError as exc:
+                    if isinstance(media_io, AudioMediaIO):
+                        raise_if_not_media(
+                            exc, decode_data_uri_head(url, MEDIA_SIGNATURE_BYTES)
+                        )
+                    raise
             url_spec = parse_url(url)
             if not (url_spec.scheme and url_spec.scheme.lower() in ("http", "https")):
                 return await super().load_from_url_async(
@@ -162,7 +181,16 @@ try:
                 policy=policy,
                 max_bytes=min(limits) if limits else None,
             )
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            try:
+                return await asyncio.to_thread(media_io.load_bytes, content)
+            except SOUNDFILE_ERRORS as exc:
+                if isinstance(media_io, AudioMediaIO):
+                    raise_if_invalid_audio(exc)
+                raise
+            except ImportError as exc:
+                if isinstance(media_io, AudioMediaIO):
+                    raise_if_not_media(exc, content)
+                raise
 
     logger.debug("Registered 'dynamo' MediaConnector with vLLM")
 
