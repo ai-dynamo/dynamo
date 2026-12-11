@@ -35,7 +35,7 @@ pub struct DuruConfig {
     /// Fallback standalone decode cost in milliseconds per generated token when no
     /// calibration table is configured.
     pub fallback_decode_ms_per_step: f64,
-    /// Optional lowercase captured agent-header name (e.g. `x-codex-thread-id`) carrying the
+    /// Optional case-insensitive captured agent-header name (e.g. `x-codex-thread-id`) carrying the
     /// multi-agent root identifier. When `None` (the default), falls back to
     /// `SessionContext::parent_session_id`, then `SessionContext::session_id`.
     pub root_header: Option<String>,
@@ -108,6 +108,13 @@ impl DuruConfig {
                 "fallback_decode_ms_per_step must be finite and positive",
             ));
         }
+        if self
+            .root_header
+            .as_ref()
+            .is_some_and(|header| header.trim().is_empty())
+        {
+            return Err(DuruConfigError::Invalid("root_header must not be empty"));
+        }
         if let Some(scale) = self.backend_priority_scale
             && (!scale.is_finite() || scale <= 0.0)
         {
@@ -128,6 +135,15 @@ impl DuruConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_empty_root_header() {
+        let config = DuruConfig {
+            root_header: Some(String::new()),
+            ..DuruConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn validates_default_and_rejects_bad_alpha() {

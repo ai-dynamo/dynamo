@@ -6,13 +6,13 @@
 //! Composes in-process `LiveU` fairness accounting with ThunderAgent's capacity/placement
 //! ledger so Duru runs natively on Dynamo's Rust router plugin surface without external IPC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
+    DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, LaneKey,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
@@ -26,7 +26,7 @@ use crate::thunderagent::request_classifier::{
     WorkerCapacityProvider, WorkerCapacitySnapshot, capacity_provider,
 };
 
-use super::accounting::{DuruPolicy, LiveU};
+use super::accounting::{DuruPolicy, LiveU, MIN_RECHECK_DELAY};
 use super::calibration::{CalibrationTables, CostModel};
 use super::config::DuruConfig;
 use super::history::SessionBlockHistory;
@@ -66,7 +66,7 @@ struct DuruInnerState {
     ta: ThunderAgentState,
     live_u: LiveU,
     history: SessionBlockHistory,
-    requests: HashMap<String, RequestMeta>,
+    requests: HashMap<Arc<str>, RequestMeta>,
     ranking: Option<RankedAdmissions>,
     winner: Option<(String, Option<WorkerWithDpRank>, Option<i32>, usize)>,
     hold_until: Option<Instant>,
@@ -108,11 +108,14 @@ struct SharedState {
 
 impl SharedState {
     fn new(
-        config: DuruConfig,
+        mut config: DuruConfig,
         cost_model: CostModel,
         block_size: usize,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Self {
+        if let Some(header) = &mut config.root_header {
+            header.make_ascii_lowercase();
+        }
         let initial_capacity = config.capacity_override.unwrap_or(1.0);
         let ta = ThunderAgentState::new(config.thunderagent.clone());
         Self {
@@ -175,6 +178,9 @@ impl SharedState {
 
 pub struct DuruClassifier {
     inner: Arc<SharedState>,
+    // Classifier callbacks are serialized. Share the IDs with the gate's map so irrelevant
+    // events can return without taking the gate's lock.
+    tracked_requests: HashSet<Arc<str>>,
 }
 
 impl DuruClassifier {
@@ -185,6 +191,7 @@ impl DuruClassifier {
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Self {
         Self {
+            tracked_requests: HashSet::new(),
             inner: Arc::new(SharedState::new(
                 config,
                 cost_model,
@@ -214,7 +221,7 @@ impl RequestClassifier for DuruClassifier {
         let Some(session) = info.session_context() else {
             return Ok(request);
         };
-        let Some(request_id) = info.request_id().map(str::to_owned) else {
+        let Some(request_id) = info.request_id() else {
             return Err(
                 Box::new(DuruClassifierError::MissingRequestId) as Box<RequestClassifierError>
             );
@@ -225,7 +232,7 @@ impl RequestClassifier for DuruClassifier {
         let progress = request.progress().clone();
         let prompt_hashes = progress.prompt_sequence_hashes().unwrap_or_default();
         let registration = RequestRegistration::new(
-            request_id.clone(),
+            request_id.to_owned(),
             session_id.clone(),
             prompt_tokens,
             progress.clone(),
@@ -263,6 +270,8 @@ impl RequestClassifier for DuruClassifier {
                 &self.inner.cost_model,
                 self.inner.config.prefill_budget,
             );
+            let request_id = Arc::<str>::from(request_id);
+            self.tracked_requests.insert(Arc::clone(&request_id));
             inner.requests.insert(
                 request_id,
                 RequestMeta {
@@ -287,6 +296,19 @@ impl RequestClassifier for DuruClassifier {
     }
 
     async fn on_event(&mut self, event: ClassifyEvent) {
+        let tracked = match &event {
+            ClassifyEvent::Sent { request_id, .. } => {
+                self.tracked_requests.contains(request_id.as_str())
+            }
+            ClassifyEvent::Completed { request_id, .. }
+            | ClassifyEvent::Aborted { request_id, .. } => {
+                self.tracked_requests.remove(request_id.as_str())
+            }
+            _ => false,
+        };
+        if !tracked {
+            return;
+        }
         let now = Instant::now();
         let capacities = self.inner.capacities();
         let should_notify = {
@@ -304,7 +326,7 @@ impl RequestClassifier for DuruClassifier {
                     context_tokens,
                     ..
                 } => {
-                    if let Some(meta) = inner.requests.remove(request_id) {
+                    if let Some(meta) = inner.requests.remove(request_id.as_str()) {
                         let observed = context_tokens
                             .unwrap_or_else(|| meta.progress.context_tokens())
                             .max(meta.prompt_tokens);
@@ -332,7 +354,7 @@ impl RequestClassifier for DuruClassifier {
                     }
                 }
                 ClassifyEvent::Aborted { request_id, .. } => {
-                    if let Some(meta) = inner.requests.remove(request_id) {
+                    if let Some(meta) = inner.requests.remove(request_id.as_str()) {
                         let observed = meta.progress.context_tokens();
                         let generated = observed > meta.prompt_tokens;
                         if generated {
@@ -364,7 +386,7 @@ impl RequestClassifier for DuruClassifier {
                             .finish_request(&meta.root_id, &meta.session_id, now);
                     }
                 }
-                ClassifyEvent::Sent { .. } | ClassifyEvent::Responding { .. } | _ => {}
+                _ => {}
             }
             let terminal = matches!(
                 event,
@@ -400,7 +422,7 @@ impl DispatchGate for DuruGate {
         let _ = self.inner.recheck.set(recheck);
     }
 
-    fn prepare(&self, can_dispatch: &mut dyn FnMut(&str, &str, Option<WorkerWithDpRank>) -> bool) {
+    fn prepare(&self, can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool) {
         let capacities = self.inner.capacities();
         let now = Instant::now();
         let mut inner = self.inner.state.lock();
@@ -419,7 +441,7 @@ impl DispatchGate for DuruGate {
             .unwrap_or_else(|| {
                 inner.live_u.advance(now);
                 let mut alpha_wake = None;
-                let mut established = 0;
+                let mut paused_sessions = HashSet::new();
                 let mut candidates: Vec<_> = inner
                     .ta
                     .queued_admissions()
@@ -456,7 +478,9 @@ impl DispatchGate for DuruGate {
                                     Some(alpha_wake.map_or(at, |prev: Instant| prev.min(at)));
                             }
                         }
-                        established += usize::from(!first);
+                        if !first {
+                            paused_sessions.insert(session);
+                        }
                         Some((id.to_owned(), arrival, score))
                     })
                     .collect();
@@ -466,17 +490,17 @@ impl DispatchGate for DuruGate {
                 let deadline = now + CAPACITY_SNAPSHOT_TTL;
                 RankedAdmissions {
                     candidates,
-                    established,
+                    established: paused_sessions.len(),
                     alpha_wake,
                     valid_until: alpha_wake.map_or(deadline, |at| at.min(deadline)),
                 }
             });
-        let ceiling = (ranking.established > 0).then(|| inner.ta.resume_ceiling());
         let mut hold_until = inner
             .ta
             .next_retention_expiry()
             .into_iter()
             .chain(ranking.alpha_wake)
+            .filter(|at| *at > now)
             .min();
         inner.winner = None;
         for (index, (id, _, score)) in ranking.candidates.iter().enumerate().rev() {
@@ -484,16 +508,16 @@ impl DispatchGate for DuruGate {
                 id,
                 &capacities,
                 now,
-                ceiling,
+                ranking.established > 0,
                 DuruPolicy::may_force_admit(config.alpha, *score),
-                true,
+                false,
             );
             match decision {
                 DispatchDecision::Go { target, .. } => {
-                    let Some(meta) = inner.requests.get(id) else {
+                    let Some(meta) = inner.requests.get(id.as_str()) else {
                         continue;
                     };
-                    if can_dispatch(&meta.session_id, id, target) {
+                    if can_dispatch(LaneKey::new(&meta.session_id), id, target) {
                         inner.winner =
                             Some((id.clone(), target, config.quantize_priority(*score), index));
                         break;
@@ -505,7 +529,10 @@ impl DispatchGate for DuruGate {
                     );
                 }
                 DispatchDecision::Hold { until } => {
-                    hold_until = hold_until.into_iter().chain(until).min();
+                    hold_until = hold_until
+                        .into_iter()
+                        .chain(until.filter(|at| *at > now))
+                        .min();
                 }
             }
         }
@@ -522,7 +549,9 @@ impl DispatchGate for DuruGate {
         let now = Instant::now();
         let mut inner = self.inner.state.lock();
         if inner.ta.is_immediate_admission(id) {
-            let decision = inner.ta.check(id, &capacities, now);
+            let decision = inner
+                .ta
+                .check_with_policy(id, &capacities, now, false, false, false);
             if let DispatchDecision::Go { target, .. } = decision {
                 inner.refresh_cache_credit(id, self.inner.block_size);
                 inner
@@ -553,7 +582,10 @@ impl DispatchGate for DuruGate {
             };
         }
         DispatchDecision::Hold {
-            until: inner.hold_until,
+            // Ranking may have taken us past the deadline. Give the host a future retry.
+            until: inner
+                .hold_until
+                .map(|at| at.max(Instant::now() + MIN_RECHECK_DELAY)),
         }
     }
 
@@ -562,7 +594,7 @@ impl DispatchGate for DuruGate {
             return;
         };
         let capacities = self.inner.capacities();
-        let has_remaining = {
+        let needs_recheck = {
             let mut inner = self.inner.state.lock();
             inner.refresh_cache_credit(request_id, self.inner.block_size);
             let established = inner
@@ -585,9 +617,9 @@ impl DispatchGate for DuruGate {
                 ranking.candidates.remove(index);
                 ranking.established = ranking.established.saturating_sub(usize::from(established));
             }
-            inner.ta.has_queued_requests()
+            changed && inner.ta.has_queued_requests()
         };
-        if has_remaining {
+        if needs_recheck {
             self.inner.notify_recheck();
         }
     }
@@ -642,6 +674,64 @@ mod tests {
             16,
             Arc::new(move || Arc::clone(&snapshot)),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ignored_events_skip_the_capacity_snapshot() {
+        let mut classifier = test_classifier(DuruConfig::default());
+        let session = SessionContext::new("s".into(), None, None, None);
+        classify(
+            &mut classifier,
+            classify_request(32, Some("tracked"), Some(session), None),
+        )
+        .unwrap();
+        classify(
+            &mut classifier,
+            classify_request(32, Some("sessionless"), None, None),
+        )
+        .unwrap();
+        let worker = WorkerWithDpRank::new(1, 0);
+        let shared = Arc::clone(&classifier.inner);
+        shared.cached_capacity.lock().take();
+        for event in [
+            ClassifyEvent::Responding {
+                request_id: "tracked".into(),
+                worker,
+            },
+            ClassifyEvent::Sent {
+                request_id: "sessionless".into(),
+                worker,
+            },
+            ClassifyEvent::Completed {
+                request_id: "sessionless".into(),
+                worker,
+                context_tokens: None,
+            },
+            ClassifyEvent::Aborted {
+                request_id: "unknown".into(),
+                worker: None,
+                error: None,
+            },
+        ] {
+            classifier.on_event(event).await;
+            assert!(shared.cached_capacity.lock().is_none());
+        }
+        classifier
+            .on_event(ClassifyEvent::Completed {
+                request_id: "tracked".into(),
+                worker,
+                context_tokens: None,
+            })
+            .await;
+        assert!(shared.cached_capacity.lock().take().is_some());
+        classifier
+            .on_event(ClassifyEvent::Aborted {
+                request_id: "tracked".into(),
+                worker: None,
+                error: None,
+            })
+            .await;
+        assert!(shared.cached_capacity.lock().is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -782,7 +872,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nested_sessions_inherit_the_stored_root_unless_an_explicit_root_is_supplied() {
         let mut classifier = test_classifier(DuruConfig {
-            root_header: Some("x-root".into()),
+            root_header: Some("X-Root".into()),
             ..DuruConfig::default()
         });
         let submit = |classifier: &mut DuruClassifier,
@@ -828,6 +918,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn elapsed_hold_deadline_still_arms_a_retry() {
+        let mut classifier = test_classifier(DuruConfig::default());
+        let gate = classifier.dispatch_gate().unwrap();
+        let session = SessionContext::new("s".into(), None, None, None);
+        classify(
+            &mut classifier,
+            classify_request(32, Some("a"), Some(session.clone()), None),
+        )
+        .unwrap();
+        let head = DispatchHead::new(
+            Some("a"),
+            Some(&session),
+            32,
+            None,
+            "default",
+            Instant::now(),
+        );
+        gate.prepare(&mut |_, _, _| false);
+        let DispatchDecision::Hold { until: Some(at) } = gate.check(&head) else {
+            panic!("busy worker must yield a timed hold");
+        };
+        tokio::time::advance(at - Instant::now()).await;
+        assert!(
+            matches!(gate.check(&head), DispatchDecision::Hold { until: Some(retry) } if retry > Instant::now())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn busy_winner_backfills_an_available_lane_and_is_reconsidered() {
         let mut classifier = test_classifier(DuruConfig::default());
         let gate = classifier.dispatch_gate().unwrap();
@@ -854,6 +972,9 @@ mod tests {
         assert_eq!(probes, ["a", "b"]);
         assert!(matches!(gate.check(&a_head), DispatchDecision::Hold { .. }));
         assert!(matches!(gate.check(&b_head), DispatchDecision::Go { .. }));
+        gate.attach(DispatchRecheck::new(Arc::new(|| {
+            panic!("an ordinary dispatch should not request a full recheck")
+        })));
         gate.dispatched(&b_head, Some(WorkerWithDpRank::new(1, 0)));
         gate.prepare(&mut |_, _, _| true);
         assert!(matches!(gate.check(&a_head), DispatchDecision::Go { .. }));

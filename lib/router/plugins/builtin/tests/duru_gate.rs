@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use dynamo_kv_router::KvRouterConfig;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierContext;
 use dynamo_kv_router::plugins::{WorkerCapacity, WorkerInfo};
@@ -26,10 +25,13 @@ use dynamo_kv_router::scheduling::{
 use dynamo_kv_router::test_utils::{
     SimpleWorkerConfig, TestScheduler as Scheduler, local_test_scheduler, test_schedule_request,
 };
+use dynamo_kv_router::{KvRouterConfig, WorkerId};
 use tokio_util::sync::CancellationToken;
 
 type Admission =
     Pin<Box<dyn Future<Output = Result<AdmittedSchedulingResponse, KvSchedulerError>>>>;
+
+type WorkerConfigs = tokio::sync::watch::Sender<HashMap<WorkerId, SimpleWorkerConfig>>;
 
 const BLOCK_SIZE: u32 = 64;
 
@@ -40,7 +42,7 @@ fn worker() -> WorkerWithDpRank {
 fn scheduler_with_duru(
     kv_blocks: u64,
     parameters_yaml: &str,
-) -> (Arc<Scheduler>, CancellationToken) {
+) -> (Arc<Scheduler>, CancellationToken, WorkerConfigs) {
     let config = SimpleWorkerConfig {
         max_num_batched_tokens: Some(10_000),
         total_kv_blocks: Some(kv_blocks),
@@ -53,7 +55,6 @@ fn scheduler_with_duru(
         BLOCK_SIZE,
         cancel.clone(),
     );
-    std::mem::forget(configs);
 
     let policy = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
@@ -85,7 +86,7 @@ worker_selection:
     });
     let classifier = plugins.request_classifier().unwrap()(context);
     assert!(scheduler.install_request_classifier(classifier, cancel.clone()));
-    (scheduler, cancel)
+    (scheduler, cancel, configs)
 }
 
 fn turn(
@@ -159,7 +160,7 @@ impl Harness {
 
 #[tokio::test(start_paused = true)]
 async fn higher_priority_lane_head_can_dispatch_before_an_older_sibling() {
-    let (scheduler, cancel) = scheduler_with_duru(
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
         10,
         "\n    alpha: null\n    thunderagent:\n      buffer_per_program: 0",
     );
@@ -189,7 +190,7 @@ async fn higher_priority_lane_head_can_dispatch_before_an_older_sibling() {
 #[tokio::test(start_paused = true)]
 async fn underserved_root_is_admitted_before_heavy_root() {
     // 10 blocks * 64 tokens = 640 token capacity.
-    let (scheduler, cancel) = scheduler_with_duru(
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
         10,
         r#"
     alpha: null
@@ -267,7 +268,7 @@ async fn underserved_root_is_admitted_before_heavy_root() {
 #[tokio::test(start_paused = true)]
 async fn final_turn_leaves_freed_room_for_the_higher_scoring_paused_waiter() {
     // 1,024 tokens of capacity, with a resume ceiling of 800.
-    let (scheduler, cancel) = scheduler_with_duru(
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
         16,
         r#"
     alpha: null
@@ -317,7 +318,7 @@ async fn final_turn_leaves_freed_room_for_the_higher_scoring_paused_waiter() {
 #[tokio::test(start_paused = true)]
 async fn capacity_backfill_admits_smaller_fitting_request() {
     // 10 blocks * 64 tokens = 640 token capacity.
-    let (scheduler, cancel) = scheduler_with_duru(
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
         10,
         r#"
     thunderagent:
@@ -351,7 +352,7 @@ async fn capacity_backfill_admits_smaller_fitting_request() {
 #[tokio::test(start_paused = true)]
 async fn default_alpha_forces_underserved_waiter() {
     // 10 blocks * 64 tokens = 640 token capacity, alpha = 1.0.
-    let (scheduler, cancel) = scheduler_with_duru(
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
         10,
         r#"
     thunderagent:
@@ -362,26 +363,88 @@ async fn default_alpha_forces_underserved_waiter() {
         lifecycles: HashMap::new(),
     };
 
-    // Occupy 600/640 tokens so normal admission has no room for a 300-token request.
-    let mut blocker = harness
-        .submit(turn("b1", "blocker", None, 600, false))
-        .await;
-    assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(worker())));
-
-    // Submit a waiter with zero prior work; at t=0 its entitlement is 0 so U=0 < alpha=1.0.
-    let mut waiter = harness.submit(turn("w1", "waiter", None, 300, false)).await;
+    // Two running roots leave only 140 tokens of room. The third root needs 500.
+    for id in ["b1", "b2"] {
+        let mut blocker = harness.submit(turn(id, id, None, 250, false)).await;
+        assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(worker())));
+    }
+    let mut waiter = harness.submit(turn("w1", "waiter", None, 500, false)).await;
     assert!(poll_once(&mut waiter).is_pending());
 
-    // Advance time so entitlement grows well above next_five (U >> alpha=1.0), then trigger
-    // a recheck via a tiny unrelated final request.
-    tokio::time::advance(Duration::from_secs(10)).await;
-    let mut trigger = harness.submit(turn("t1", "trigger", None, 10, true)).await;
-    assert_eq!(poll_once(&mut trigger), Poll::Ready(Some(worker())));
-    harness.finish_with_context("t1", 10);
+    // At one third of capacity, the waiter's 85 ms of entitlement takes 255 ms.
+    tokio::time::advance(Duration::from_millis(254)).await;
+    assert!(poll_once(&mut waiter).is_pending());
+    let admitted = tokio::time::timeout(Duration::from_millis(10), waiter)
+        .await
+        .expect("alpha timer must wake the waiter without another request")
+        .unwrap();
+    assert_eq!(admitted.response.best_worker, worker());
+
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabled_alpha_keeps_waiter_queued_past_resume_timeout() {
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
+        10,
+        "\n    alpha: null\n    thunderagent:\n      buffer_per_program: 0",
+    );
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut blocker = harness.submit(turn("b", "blocker", None, 500, false)).await;
+    assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(worker())));
+    let mut waiter = harness.submit(turn("w", "waiter", None, 300, false)).await;
+    assert!(poll_once(&mut waiter).is_pending());
+
+    tokio::time::advance(Duration::from_secs(1_801)).await;
     harness.settle().await;
+    assert!(poll_once(&mut waiter).is_pending());
 
-    // Waiter must now be force-admitted by the alpha exception despite blocker still holding 600/640.
+    harness.finish_with_context("b", 500);
+    let mut end = harness.submit(turn("end", "blocker", None, 1, true)).await;
+    assert_eq!(poll_once(&mut end), Poll::Ready(Some(worker())));
+    harness.settle().await;
     assert_eq!(poll_once(&mut waiter), Poll::Ready(Some(worker())));
+    cancel.cancel();
+}
 
+#[tokio::test(start_paused = true)]
+async fn two_queued_turns_reserve_resume_room_for_one_session() {
+    let (scheduler, cancel, _configs) = scheduler_with_duru(
+        16,
+        r#"
+    alpha: null
+    thunderagent:
+      buffer_per_program: 0
+      pause_threshold: 0.9375
+      pause_target: 0.80
+      resume_hysteresis: 0.15625"#,
+    );
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut seed = harness.submit(turn("s0", "s", None, 400, false)).await;
+    assert_eq!(poll_once(&mut seed), Poll::Ready(Some(worker())));
+    harness.finish_with_context("s0", 400);
+    harness.settle().await;
+    let mut blocker = harness.submit(turn("b", "blocker", None, 600, false)).await;
+    assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(worker())));
+    let mut first = harness.submit(turn("s1", "s", None, 400, false)).await;
+    let mut second = harness.submit(turn("s2", "s", None, 400, false)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut fresh = harness.submit(turn("f", "fresh", None, 550, false)).await;
+    assert!(poll_once(&mut first).is_pending() && poll_once(&mut fresh).is_pending());
+
+    harness.finish_with_context("b", 600);
+    let mut end = harness.submit(turn("end", "blocker", None, 1, true)).await;
+    assert_eq!(poll_once(&mut end), Poll::Ready(Some(worker())));
+    harness.settle().await;
+    assert_eq!(poll_once(&mut first), Poll::Ready(Some(worker())));
+    assert!(poll_once(&mut second).is_pending());
+    // 400 + 550 fits the worker's 1,024 tokens once the only paused session resumes.
+    assert_eq!(poll_once(&mut fresh), Poll::Ready(Some(worker())));
     cancel.cancel();
 }
