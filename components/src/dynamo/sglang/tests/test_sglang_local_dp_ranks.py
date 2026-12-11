@@ -12,6 +12,7 @@ from dynamo.sglang.capacity import (
     model_card_dp_rank_bounds,
     per_rank_max_running_requests,
     publishes_kv_events,
+    relays_fpm_under_leader_id,
     sglang_attention_tp_size,
     sglang_dp_layout,
 )
@@ -175,6 +176,32 @@ def test_attn_dp_size_multinode_slices_by_node():
     assert [local_dp_rank_bounds(node) for node in nodes] == [(0, 4), (4, 8)]
     assert all(model_card_dp_rank_bounds(node) == (0, 8) for node in nodes)
     assert all(publishes_kv_events(node) is True for node in nodes)
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        ({"attn_dp_size": 8, "nnodes": 2, "node_rank": 1}, True),
+        ({"attn_dp_size": 8, "nnodes": 2, "node_rank": 0}, False),
+        # The only FPM publisher of a TP-only engine is on the leader.
+        ({"nnodes": 2, "node_rank": 1}, False),
+        ({"enable_dp_attention": True, "nnodes": 2, "node_rank": 1}, False),
+        # A scale joiner numbers its ranks from 0, as its primary does.
+        (
+            {"attn_dp_size": 2, "ep_join_mode": "scale", "nnodes": 2, "node_rank": 1},
+            False,
+        ),
+    ],
+    ids=[
+        "attn-dp-non-leader",
+        "attn-dp-leader",
+        "tp-only-non-leader",
+        "attn-dp-size-one-non-leader",
+        "elastic-ep-scale-joiner",
+    ],
+)
+def test_relays_fpm_under_leader_id(layout, expected):
+    assert relays_fpm_under_leader_id(_args(**layout)) is expected
 
 
 def test_attn_dp_size_splits_global_max_running_requests():

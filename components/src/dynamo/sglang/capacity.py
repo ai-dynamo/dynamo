@@ -113,6 +113,25 @@ def publishes_kv_events(server_args: Any) -> bool:
     return not (nnodes > 1 and node_rank > 0)
 
 
+def relays_fpm_under_leader_id(server_args: Any) -> bool:
+    """Whether this node's forward pass metrics need the leader's worker ID.
+
+    True on a non-leader node of an attention-DP engine. Its schedulers stamp
+    their frames with the node's own ID, while consumers join frames to a model
+    card, which only the leader registers. An elastic EP scale joiner numbers
+    its ranks from 0, as its primary does, so it keeps its own ID.
+    """
+    dp_size, enable_dp_attention = sglang_dp_layout(server_args)
+    node_rank = getattr(server_args, "node_rank", 0) or 0
+
+    return (
+        node_rank > 0
+        and enable_dp_attention
+        and dp_size > 1
+        and getattr(server_args, "ep_join_mode", None) != "scale"
+    )
+
+
 def model_card_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
     dp_size, _ = sglang_dp_layout(server_args)
     return 0, dp_size

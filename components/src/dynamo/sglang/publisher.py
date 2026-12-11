@@ -43,6 +43,7 @@ from dynamo.sglang.capacity import (
     kv_metrics_block_values,
     local_dp_rank_bounds,
     publishes_kv_events,
+    relays_fpm_under_leader_id,
 )
 from dynamo.sglang.gateway import (
     effective_gateway_workers,
@@ -98,6 +99,9 @@ async def _resolve_multinode_leader_worker_ids(
     if worker_group_id is not None:
         timeout_s = getattr(server_args, "dist_timeout", None)
         timeout_s = None if timeout_s is None else float(timeout_s)
+        logging.info(
+            "Waiting for the SGLang leader of worker group %s", worker_group_id
+        )
         try:
             if expected > 1:
                 worker_ids = await client.wait_for_instances_by_runtime_data(
@@ -116,14 +120,14 @@ async def _resolve_multinode_leader_worker_ids(
                 ]
         except Exception as e:
             raise RuntimeError(
-                "Failed to resolve SGLang leader worker_id for non-leader "
-                f"KV event attribution using {SGLANG_WORKER_GROUP_ID_KEY}="
+                "Failed to resolve SGLang leader worker_id for a non-leader "
+                f"node using {SGLANG_WORKER_GROUP_ID_KEY}="
                 f"{worker_group_id!r}"
             ) from e
 
         logging.info(
-            "Using SGLang leader worker_ids=%s for non-leader KV event "
-            "publishing via worker_group_id=%s",
+            "Using SGLang leader worker_ids=%s for non-leader publishing "
+            "via worker_group_id=%s",
             worker_ids,
             worker_group_id,
         )
@@ -138,14 +142,14 @@ async def _resolve_multinode_leader_worker_ids(
     if len(instances) == 1:
         worker_id = int(instances[0])
         logging.info(
-            "Using SGLang leader worker_id=%s for non-leader KV event publishing",
+            "Using SGLang leader worker_id=%s for non-leader publishing",
             worker_id,
         )
         return [worker_id]
 
     logging.warning(
-        "Expected exactly one SGLang leader endpoint instance for non-leader "
-        "KV event attribution, got %d; skipping non-leader KV event publishing",
+        "Expected exactly one SGLang leader endpoint instance for a non-leader "
+        "node, got %d; skipping non-leader publishing",
         len(instances),
     )
     return []
@@ -468,12 +472,16 @@ class DynamoSglangPublisher:
 
         return self.kv_publishers
 
-    def init_fpm_relay(self) -> list:
+    def init_fpm_relay(self, worker_id: Optional[str] = None) -> list:
         """Set up forward pass metrics relays for the event plane.
 
         Connects to the IPC endpoint published by SGLang's _FpmPublisherThread
         (exposed as server_args.forward_pass_metrics_ipc_name after engine init)
         and re-publishes to the Dynamo event plane.
+
+        Args:
+            worker_id: Identity re-stamped on every frame. A non-leader node
+                passes the leader's (see ``relays_fpm_under_leader_id``).
 
         Returns:
             List of FpmEventRelay instances, or empty list if not enabled.
@@ -484,7 +492,8 @@ class DynamoSglangPublisher:
         if not owns_engine_metrics():
             # Gateway child 0 relays the shared schedulers' FPM for the engine.
             return []
-        worker_id = forward_pass_metrics_worker_id(self.generate_endpoint)
+        if worker_id is None:
+            worker_id = forward_pass_metrics_worker_id(self.generate_endpoint)
 
         try:
             from dynamo.llm import FpmEventRelay
@@ -659,7 +668,10 @@ async def setup_sgl_metrics(
     # and forward-pass metrics are consumed once, by the process that owns them.
     if node_rank <= 0 and config.dynamo_args.use_kv_events:
         publisher.init_kv_event_publish()
-    publisher.init_fpm_relay()
+    # An attention-DP non-leader starts its relays in handle_non_leader_node,
+    # under the leader's id.
+    if not relays_fpm_under_leader_id(config.server_args):
+        publisher.init_fpm_relay()
 
     task = asyncio.create_task(publisher.run())
     logging.info("SGLang metrics loop started")
@@ -772,7 +784,8 @@ async def handle_non_leader_node(
 
     Non-leader nodes run scheduler processes but don't handle requests directly.
     They still need:
-    - KV event publishing for local DP-attention ranks
+    - KV event and forward pass metrics publishing for local DP-attention
+      ranks, under the leader's worker id
     - Metrics collection from local schedulers
     - Prometheus metrics exposure
 
@@ -791,17 +804,39 @@ async def handle_non_leader_node(
 
     runtime.set_health_status(True)
     try:
-        if publisher.dynamo_args.use_kv_events and publishes_kv_events(
+        relays_kv_events = publisher.dynamo_args.use_kv_events and publishes_kv_events(
             publisher.server_args
-        ):
-            kv_worker_ids = await _resolve_multinode_leader_worker_ids(
-                publisher.generate_endpoint,
-                publisher.server_args,
-                effective_gateway_workers(publisher.server_args, publisher.dynamo_args),
-            )
-            for kv_worker_id in kv_worker_ids:
-                publisher.kv_worker_id = kv_worker_id
-                publisher.init_kv_event_publish()
+        )
+        relays_fpm = (
+            relays_fpm_under_leader_id(publisher.server_args)
+            and getattr(publisher.server_args, "forward_pass_metrics_ipc_name", None)
+            is not None
+        )
+        if relays_kv_events or relays_fpm:
+            try:
+                leader_worker_ids = await _resolve_multinode_leader_worker_ids(
+                    publisher.generate_endpoint,
+                    publisher.server_args,
+                    effective_gateway_workers(
+                        publisher.server_args, publisher.dynamo_args
+                    ),
+                )
+            except Exception:
+                if relays_kv_events:
+                    raise
+                # Missing metrics must not stop the node's schedulers.
+                logging.exception(
+                    "Forward pass metrics of this non-leader node are not relayed"
+                )
+                leader_worker_ids = []
+            if relays_kv_events:
+                for kv_worker_id in leader_worker_ids:
+                    publisher.kv_worker_id = kv_worker_id
+                    publisher.init_kv_event_publish()
+            if relays_fpm and leader_worker_ids:
+                # One leader identity: gateway mode rejects forward pass
+                # metrics on a multi-node engine.
+                publisher.init_fpm_relay(worker_id=str(leader_worker_ids[0]))
 
         await asyncio.Event().wait()
     finally:

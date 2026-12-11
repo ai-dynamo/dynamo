@@ -228,7 +228,10 @@ SGLang multinode LLM workers have two different DP-rank views:
 - **KV events, FPM, and component metrics** are local. Each node subscribes only
   to its own rank slice from `local_dp_rank_bounds(server_args)`, and non-leader
   nodes publish those events using the leader worker id so the router-visible KV
-  trees remain keyed as `(leader_worker_id, dp_rank)`.
+  trees remain keyed as `(leader_worker_id, dp_rank)`. Under attention DP, the
+  schedulers of a non-leader node stamp FPM with that node's own id, so its
+  relays re-stamp frames with the leader's (`relays_fpm_under_leader_id`,
+  `capacity.py`).
 
 Do not reuse the local per-node rank slice for model registration. Keep
 registration on the global range and local publishers on the local range.
