@@ -257,9 +257,7 @@ fn interval_from_env(name: &'static str, default_ms: u64) -> Result<Duration> {
 
 impl PublishPolicy {
     pub(super) fn from_env() -> Result<Self> {
-        let Some(value) = std::env::var_os(DYN_FPM_PUBLISH_MODE) else {
-            return Ok(Self::Full);
-        };
+        let value = std::env::var_os(DYN_FPM_PUBLISH_MODE).unwrap_or_else(|| "on_change".into());
         Ok(match value.to_str().map(str::trim) {
             Some(mode) if mode.eq_ignore_ascii_case("on_change") => {
                 let min_interval = interval_from_env(DYN_FPM_MIN_PUBLISH_INTERVAL_MS, 0)?;
@@ -392,7 +390,7 @@ mod tests {
     #[test]
     fn publish_mode_from_env() {
         for (value, on_change) in [
-            (None, false),
+            (None, true),
             (Some(" full "), false),
             (Some("FULL"), false),
             (Some(" ON_Change "), true),
@@ -557,7 +555,7 @@ mod tests {
         let mut pending = decode_pass();
         let mut payload = Vec::new();
         for relay in [false, true] {
-            let mut policy = policy_from_env(Some("on_change"), None, None).unwrap();
+            let mut policy = policy_from_env(None, None, None).unwrap();
             let mut selected = Vec::new();
             // Same-rank steady passes, another rank, heartbeat, first pass after idle.
             for (counter, rank, wall) in [
@@ -714,7 +712,10 @@ mod tests {
         let pass = Frame::from_direct(&decode_pass());
         let mut sent = 0;
         for (mut policy, frame) in [
-            (PublishPolicy::Full, Some(pass)),
+            (
+                policy_from_env(Some("full"), None, None).unwrap(),
+                Some(pass),
+            ),
             (
                 policy_from_env(Some("on_change"), Some("50"), None).unwrap(),
                 Frame::from_relay(b"opaque"),

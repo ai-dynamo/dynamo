@@ -141,19 +141,22 @@ async fn check_publishers(ipc_dir: &Path) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_publishers_emit_matching_iterations_with_skewed_ranks() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    temp_env::async_with_vars(
-        [
-            (llm::DYN_FPM_PUBLISH_MODE, Some("on_change")),
-            (llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS, Some("50")),
-            (llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS, Some("100")),
-            (llm::fpm_trace::DYN_FPM_TRACE, None),
-            (event_plane::DYN_EVENT_PLANE_HOST, Some("127.0.0.1")),
-            (zmq_broker::DYN_ZMQ_BROKER_ENABLED, None),
-            (zmq_broker::DYN_ZMQ_BROKER_URL, None),
-        ],
-        tokio::time::timeout(Duration::from_secs(10), check_publishers(dir.path())),
-    )
-    .await
-    .context("timed out waiting for aligned FPM frames")?
+    for minimum in [None, Some("50")] {
+        let dir = tempfile::tempdir()?;
+        temp_env::async_with_vars(
+            [
+                (llm::DYN_FPM_PUBLISH_MODE, None),
+                (llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS, minimum),
+                (llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS, None),
+                (llm::fpm_trace::DYN_FPM_TRACE, None),
+                (event_plane::DYN_EVENT_PLANE_HOST, Some("127.0.0.1")),
+                (zmq_broker::DYN_ZMQ_BROKER_ENABLED, None),
+                (zmq_broker::DYN_ZMQ_BROKER_URL, None),
+            ],
+            tokio::time::timeout(Duration::from_secs(10), check_publishers(dir.path())),
+        )
+        .await
+        .context("timed out waiting for aligned FPM frames")??;
+    }
+    Ok(())
 }

@@ -536,7 +536,7 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
-    /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
+    /// Event-plane publication of forward-pass metrics: `on_change` (default) or `full`.
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
     /// Minimum time between on_change publications for one DP rank, in milliseconds.
     pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";

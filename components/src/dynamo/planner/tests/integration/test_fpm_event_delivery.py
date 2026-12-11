@@ -74,7 +74,12 @@ def test_endpoint_fpm_reaches_planner_and_drives_scale_up(tmp_path):
     subprocess.run(
         [sys.executable, __file__],
         check=True,
-        env={**os.environ, "DYN_FILE_KV": str(tmp_path)},
+        # The subscriber alignment checks below exercise partially delivered iterations.
+        env={
+            **os.environ,
+            "DYN_FILE_KV": str(tmp_path),
+            "DYN_FPM_PUBLISH_MODE": "full",
+        },
         timeout=30,
     )
 

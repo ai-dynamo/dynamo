@@ -308,10 +308,11 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
 ## Forward Pass Metrics publication
 
-<ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="full">
-  On workers with Forward Pass Metrics (FPM) enabled, controls which frames reach the event plane. `full` publishes every
-  frame. Use `on_change` for live load monitoring. Local trace capture and health checks still
-  observe the full input stream in either mode.
+<ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="on_change">
+  Workers with Forward Pass Metrics (FPM) enabled use `on_change` by default. Significant load
+  changes are eligible immediately (0 ms minimum), and the next eligible sample refreshes stable
+  load after 100 ms. Set `full` to publish every frame to the event plane. Local trace capture
+  and health checks observe the full input stream in either mode.
   Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
   An unrecognized value logs a warning and selects `full`.
 
