@@ -79,10 +79,31 @@ ENV NIXL_PREFIX=/opt/dynamo/nixl \
 COPY --chmod=755 container/deps/vllm/install_nixl_from_wheel.sh /usr/local/bin/install_nixl_from_wheel
 RUN install_nixl_from_wheel \
     --cuda-major "${CUDA_MAJOR}" \
-    --site-packages "${SITE_PACKAGES}" \
+    --site-packages "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" \
     --prefix "${NIXL_PREFIX}" \
     --skip-headers
 ENV LD_LIBRARY_PATH=${NIXL_LIB_DIR}:${NIXL_PLUGIN_DIR}:${LD_LIBRARY_PATH:-}
+{% endif %}
+
+{% if device == "cuda" and variant != "enterprise" %}
+# Use the official wheel until the next upstream image includes #61733.
+ARG TARGETARCH
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        amd64) wheel_arch=x86_64 ;; \
+        arm64) wheel_arch=aarch64 ;; \
+        *) echo "Unsupported vLLM wheel architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    python3 -m pip install --no-deps --no-cache-dir --force-reinstall \
+        "vllm @ https://wheels.vllm.ai/{{ context.vllm[device_key].vllm_wheel_commit }}/vllm-{{ context.vllm[device_key].vllm_wheel_version | replace("+", "%2B") }}-cp38-abi3-manylinux_2_28_${wheel_arch}.whl"
+# Preserve Dynamo's bounded preparation and prompt admission hooks.
+COPY container/deps/vllm/decision-sdk.patch /tmp/decision-sdk.patch
+RUN set -eu; \
+    apt-get update && apt-get install -y --no-install-recommends patch && \
+    rm -rf /var/lib/apt/lists/*; \
+    vllm_root="$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${vllm_root}" < /tmp/decision-sdk.patch; \
+    rm /tmp/decision-sdk.patch
 {% endif %}
 
 # Install NATS and ETCD
@@ -277,14 +298,17 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 # suppress transitive dependency resolution unless a later validation proves a
 # missing package must be added explicitly.
 
+{% if device == "cuda" and variant != "enterprise" %}
+# AISim does not support the default CUDA image's Python 3.14.
+{% endif %}
 # Install Dynamo runtime wheels and the optional GMS wheel.
 # Use --no-deps to prevent dependency conflicts with the upstream solve.
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
-    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
+{% if device != "cuda" or variant == "enterprise" %}    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
+{% endif %}    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
         if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
     fi
@@ -309,6 +333,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("enable_vllm_omni", "true") == "true" %}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -319,6 +344,7 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% endif %}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu

@@ -38,13 +38,39 @@ from vllm.config import CUDAGraphMode  # noqa: E402
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_manager
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+
+try:
+    # vLLM up to 0.34: one spec class per attention allocation policy.
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        SlidingWindowSpec,
+    )
+except ImportError:
+    # Later vLLM moved the allocation policy from the spec class to the group's
+    # manager and removed these classes. A test that builds its cache config
+    # from them is skipped at the point where it constructs one.
+    def _removed_spec_class(*_args, **_kwargs):
+        pytest.skip(
+            "this vLLM has no per-policy KV cache spec classes "
+            "(FullAttentionSpec, SlidingWindowSpec, KVCacheGroupSpec)"
+        )
+
+    FullAttentionSpec = KVCacheGroupSpec = SlidingWindowSpec = _removed_spec_class
+
 from vllm.v1.request import Request, RequestStatus  # noqa: E402
+
+
+def _align_state_spec():
+    """A recurrent-state spec; `mamba_cache_mode` exists only up to vLLM 0.34."""
+    fields = MambaSpec.__dataclass_fields__
+    mode = {"mamba_cache_mode": "align"} if "mamba_cache_mode" in fields else {}
+    return MambaSpec(block_size=16, shapes=(), dtypes=(), **mode)
 
 
 @pytest.fixture(autouse=True)
@@ -1708,6 +1734,9 @@ def heartbeat_scheduler(monkeypatch):
     stub.running = []
     stub.requests = {}
     stub.finished_req_ids = set()
+    # vLLM after 0.34 also keeps the scheduler busy while it holds dropped
+    # streaming updates; has_requests() reads this list.
+    stub.dropped_streaming_updates = []
     stub.connector = None
     stub.ec_connector = None
     stub._bench_active = False
@@ -5078,7 +5107,24 @@ def test_steady_step_unavailable_waits_out_the_deadline():
     stub._bench_save_current_point.assert_called_once_with()
 
 
-def test_make_steady_step_builds_production_shaped_output():
+@pytest.fixture(params=[False, True], ids=["installed-schema", "legacy-resume-schema"])
+def cached_request_schema(request, monkeypatch):
+    schema = instrumented_scheduler_module.CachedRequestData
+    if request.param and "resumed_req_ids" not in schema.__dataclass_fields__:
+
+        @dataclasses.dataclass
+        class LegacyCachedRequestData(schema):
+            resumed_req_ids: set[str] = dataclasses.field(default_factory=set)
+            all_token_ids: dict[str, list[int]] = dataclasses.field(
+                default_factory=dict
+            )
+
+        schema = LegacyCachedRequestData
+    monkeypatch.setattr(instrumented_scheduler_module, "CachedRequestData", schema)
+    return schema
+
+
+def test_make_steady_step_builds_production_shaped_output(cached_request_schema):
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     requests = [
         SimpleNamespace(
@@ -5109,7 +5155,8 @@ def test_make_steady_step_builds_production_shaped_output():
     assert output.scheduled_new_reqs == []
     cached = output.scheduled_cached_reqs
     assert cached.req_ids == ["__bench_0", "__bench_1"]
-    assert cached.resumed_req_ids == set()
+    if "resumed_req_ids" in cached_request_schema.__dataclass_fields__:
+        assert cached.resumed_req_ids == set()
     assert cached.new_token_ids == []
     assert cached.num_computed_tokens == [63, 64]
     assert cached.num_output_tokens == [1, 1]
@@ -6209,7 +6256,11 @@ def _kvwarm_native_resume_stub(use_v2):
     stub.requests = {request.request_id: request for request in requests}
     stub.running = []
     stub._bench_active_req_ids = set()
-    stub.use_v2_model_runner = use_v2
+    if (
+        "resumed_req_ids"
+        in instrumented_scheduler_module.CachedRequestData.__dataclass_fields__
+    ):
+        stub.use_v2_model_runner = use_v2
     stub._bench_random_kda = False
     stub._kvwarm_borrowed_ids = set()
     blocks = MagicMock()
@@ -6234,9 +6285,17 @@ def _kvwarm_native_resume_stub(use_v2):
 
 @pytest.mark.core
 @pytest.mark.parametrize("with_state", [False, True])
-@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize(
+    "cached_request_schema,use_v2",
+    [
+        pytest.param(False, True, id="installed-v2"),
+        pytest.param(True, False, id="legacy-v1"),
+        pytest.param(True, True, id="legacy-v2"),
+    ],
+    indirect=["cached_request_schema"],
+)
 def test_kvwarm_native_resume_continues_private_requests_and_preserves_runner_state(
-    use_v2, with_state
+    use_v2, with_state, cached_request_schema
 ):
     stub, requests = _kvwarm_native_resume_stub(use_v2)
     tables = {"chain-a": ([1, 11], [2, 21]), "chain-b": ([3, 12], [4, 22])}
@@ -6262,12 +6321,15 @@ def test_kvwarm_native_resume_continues_private_requests_and_preserves_runner_st
     assert stub._kvwarm_borrowed_ids == set()
     cached = output.scheduled_cached_reqs
     assert cached.num_computed_tokens == [3, 4]
-    assert cached.all_token_ids == {
-        request.request_id: request.all_token_ids for request in requests
-    }
-    if use_v2:
+    legacy_resumes = "resumed_req_ids" in cached_request_schema.__dataclass_fields__
+    if legacy_resumes:
+        assert cached.all_token_ids == {
+            request.request_id: request.all_token_ids for request in requests
+        }
+    if use_v2 or not legacy_resumes:
         # V2 keeps the parked tables and accepts only the appended delta.
-        assert cached.resumed_req_ids == set()
+        if legacy_resumes:
+            assert cached.resumed_req_ids == set()
         assert cached.new_block_ids == [delta, delta]
     else:
         # V1 re-adds the parked requests: every group's full table, unchanged.
@@ -7660,6 +7722,57 @@ def test_kvwarm_live_state_keeps_circular_kpool_geometry():
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks(stub, 3) == 2
 
 
+def _newer_vllm_shadow_stub(manager_cls, chain_len, cap=None):
+    """Shadow stub on newer vLLM: the manager has no kv_cache_spec, and its group,
+    found through kv_cache_group_id, names the manager class."""
+    stub, mgr, pool, chain = _shadow_stub(cow=True)
+    mgr.req_to_blocks["chain"] = chain[:chain_len]
+    mgr.kv_cache_group_id = 0
+    if cap is not None:
+        mgr.max_admission_blocks_per_request = cap
+    stub.kv_cache_manager.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"l0": object()},
+                manager_cls=manager_cls,
+                prefix_cacheable=False,
+            )
+        ]
+    )
+    return stub, mgr, pool, chain
+
+
+def test_kvwarm_shadow_registration_forks_the_ring_block_on_newer_vllm():
+    """CircularBufferManager claims one ring block per request and has no
+    admission cap. Walking positions at ctx 64 with headroom 2 would need 5
+    blocks of 16 tokens, so the shadow must fork the ring block instead."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(CircularBufferManager, 1)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 64, 2
+    )
+    assert table == ([1000],)
+    assert mgr.cows == [(0, 1000)]
+    assert zero_ids == []
+    assert stub._kvwarm_circular_table_manager(mgr)
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 64, 2) == 1
+    assert stub._bench_blocks_per_req(152, apply_admission_cap=True) == 1
+
+
+def test_kvwarm_bounded_replay_window_keeps_its_positional_table_on_newer_vllm():
+    """A bounded-replay sliding window is left out of prefix caching like a
+    ring, but its table stays positional: the shadow at ctx 40 shares blocks
+    0 and 1 and forks block 2."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(SlidingWindowManager, 4, cap=4)
+    assert not stub._kvwarm_circular_table_manager(mgr)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 40, 3
+    )
+    assert table == ([0, 1, 1000],)
+    assert mgr.cows == [(2, 1000)]
+    assert zero_ids == []
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 40, 3) == 1
+
+
 def test_kvwarm_plan_keeps_kimi_long_context_real_kv_coverage(monkeypatch):
     """Kimi K3 TP8/DCP8 layout (three align-mode recurrent groups, block 1536;
     one attention group, effective block 12288): a 1M-token batch-8 point must
@@ -8817,9 +8930,7 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     stub._bench_random_kda = True
     state_chain = [_FakeBlock(900)]  # a deep chain retains one current state
     kda = _FakeManager(state_chain)
-    kda.kv_cache_spec = instrumented_scheduler_module.MambaSpec(
-        block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align"
-    )
+    kda.kv_cache_spec = _align_state_spec()
     pool.null_block = _FakeBlock(0)
     pool.null_block.is_null = True
     stub.kv_cache_manager.coordinator.single_type_managers.append(kda)
@@ -8837,9 +8948,70 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     assert set(table[0]).isdisjoint(zero_ids)
 
 
+def test_random_kda_state_manager_resolves_specs_through_group_binding():
+    """Newer vLLM managers carry kv_cache_group_id and no kv_cache_spec; the
+    random-state predicate must resolve them like the state-group detection."""
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_random_kda = True
+    state = _align_state_spec()
+    groups = [
+        SimpleNamespace(kv_cache_specs={"mla": object()}, layer_names=["mla"]),
+        SimpleNamespace(kv_cache_specs={"kda": state}, layer_names=["kda"]),
+    ]
+    attention = SimpleNamespace(kv_cache_group_id=0, block_size=16)
+    kda = SimpleNamespace(kv_cache_group_id=1, block_size=16)
+    stub.kv_cache_manager = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        coordinator=SimpleNamespace(single_type_managers=[attention, kda]),
+    )
+    assert not stub._kvwarm_random_state_manager(attention)
+    assert stub._kvwarm_random_state_manager(kda)
+    assert stub._kvwarm_random_state_resolved()
+    # A state manager that cannot be bound to its group must not admit random mode.
+    kda.kv_cache_group_id = None
+    assert not stub._kvwarm_random_state_manager(kda)
+    assert not stub._kvwarm_random_state_resolved()
+
+
+@pytest.mark.parametrize(
+    "manager_name,base,reach,policy",
+    [
+        ("FullAttentionManager", None, 0, "full"),
+        ("RSWAManager", "full_base", 0, "full"),
+        ("SinkFullAttentionManager", "full_base", 0, "full"),
+        ("SlidingWindowManager", object, 127, "window"),
+        ("DFlashSlidingWindowManager", object, 127, "window"),
+        ("CircularBufferManager", object, 0, "other"),
+    ],
+)
+def test_kv_group_policy_reads_the_manager_policy_on_newer_vllm(
+    manager_name, base, reach, policy
+):
+    """Newer vLLM groups carry no kv_cache_spec; the policy comes from the
+    group's manager class (subclasses included) and its sliding-window reach."""
+    full = instrumented_scheduler_module.FullAttentionManager
+    if base is None:
+        manager_cls = full
+    else:
+        manager_cls = type(manager_name, (full if base == "full_base" else base,), {})
+    group = SimpleNamespace(
+        kv_cache_specs={"l0": object()},
+        manager_cls=manager_cls,
+        sliding_window_reach=reach,
+    )
+    assert instrumented_scheduler_module._kv_group_policy(group) == policy
+
+
 def test_random_kda_allows_hybrid_warm_chains_without_expert_parallelism(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
     stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec", "MambaSpec"), ep=False)
+    # The random-state gate counts vLLM's single-type managers, one per group.
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(kv_cache_spec=group.kv_cache_spec)
+            for group in stub.kv_cache_manager.kv_cache_config.kv_cache_groups
+        ]
+    )
     stub._bench_random_kda = True
     assert stub._kvwarm_warm_eligible()
     assert stub._kvwarm_meta["skip_reason"] is None

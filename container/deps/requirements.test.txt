@@ -16,7 +16,9 @@ boto3-stubs[s3]==1.42.9  # Type stubs for boto3 S3 client
 chardet<6
 coverage[toml]==7.13.1
 # For IFEval dataset loading in kvbm tests
-datasets==4.4.1
+# datasets 4 caps Hub below 2.0, incompatible with the Python 3.14 runtime.
+datasets==4.4.1; python_version < "3.14"
+datasets==5.2.0; python_version >= "3.14"
 # Datadog Test Optimization pytest plugin (--ddtrace). Pre-installed rather than
 # letting Datadog's CI action pip-install it at run time: that installer needs
 # `pip` on PATH, and it pulls its own coverage version over the coverage pin.
@@ -38,7 +40,9 @@ hf-xet>=1.5.2
 # (added in 1.23.0). This floor is satisfied by the runtime image's own hub
 # version; it is declared so that a future cap fails resolution loudly here
 # instead of silently downgrading the hub underneath diffusers.
-huggingface-hub>=1.23.0
+huggingface-hub>=1.23.0; python_version < "3.14"
+# The nightly runtime's Transformers 5.27 requires Hub 2.4 or newer.
+huggingface-hub>=2.4.0,<3.0; python_version >= "3.14"
 # Kustomize recipe template renderer
 jinja2==3.1.6
 # For Kubernetes operations in deploy tests

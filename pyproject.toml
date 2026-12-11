@@ -18,9 +18,9 @@ dependencies = [
     "aiohttp>=3.14.3,<4.0",
     # Set the CA bundle floor for transitive HTTP clients outside containers too.
     "certifi>=2026.10.23",
-    # Same ceiling as container/deps/requirements.common.txt: the Triton image
-    # installs this wheel with its dependencies and does not read that file.
-    "transformers>=4.56.0,<5.25.0",
+    # Preserve the release's ceiling outside the Python 3.14 Nemotron runtime.
+    "transformers>=4.56.0,<5.25.0 ; python_version < '3.14'",
+    "transformers>=4.56.0,<5.28.0 ; python_version >= '3.14'",
     "kubernetes>=32.0.1,<33.0.0",
     "prometheus_client>=0.23.1,<1.0",
     "msgspec>=0.19.0",
@@ -257,6 +257,9 @@ xfail_strict = true
 log_cli_level = "INFO"
 filterwarnings = [
     "error",
+    # These dependencies still call asyncio.iscoroutinefunction on Python 3.14.
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:kr8s",
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:nats",
     # kr8s 0.20.13 predates Kubernetes 1.36; keep its version warning visible
     # without aborting deploy tests. Remove when the pinned release supports 1.36.
     # Upstream coverage: https://github.com/kr8s-org/kr8s/pull/744
@@ -291,6 +294,8 @@ filterwarnings = [
     "ignore:.*unclosed event loop.*:ResourceWarning",
     # unraisable exception warnings
     "ignore:.*Exception ignored in.*:pytest.PytestUnraisableExceptionWarning",
+    # Python 3.14 uses "while" when reporting the same finalization warnings.
+    "ignore:.*Exception ignored while.*:pytest.PytestUnraisableExceptionWarning",
     # pynvml deprecation, temporary until upstream migrates to nvidia-ml-py
     "ignore:The pynvml package is deprecated.*:FutureWarning",
     # Dynamo's own KV events deprecation warning
