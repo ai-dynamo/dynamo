@@ -175,7 +175,7 @@ def test_the_hub_header_and_the_way_back_to_the_dashboards():
     ]
 
     # Every other link, in the markup and in the markup the script writes, is absolute or a file of the directory.
-    targets = re.findall(r'href="([^"]*)"', template)
+    targets = [target for _, target in re.findall(r"href=([\"'])(.*?)\1", template)]
     assert len(targets) > 20
     for target in targets:
         assert target.startswith("https://") or (

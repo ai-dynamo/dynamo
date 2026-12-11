@@ -64,6 +64,9 @@ const tools=`
  const length=s=>{const fine=units[Math.min(3,units.findIndex(u=>s>=u[1])+1)][1];let left=Math.round(s/fine)*fine;return units.map(([unit,size])=>{const n=Math.floor(left/size);left-=n*size;return n?n+' '+unit:'';}).filter(Boolean).join(' ')||'0 s';};
  const shown=e=>{if(!e||e.closest('details:not([open])')||!e.getClientRects().length)return false;const b=e.getBoundingClientRect();if(b.width<1||b.height<1||getComputedStyle(e).visibility!=='visible')return false;for(let n=e;n&&n.nodeType===1;n=n.parentElement)if(Number(getComputedStyle(n).opacity)<.99)return false;return true;};
  const met=e=>{if(!shown(e))return false;const x=scrollX,y=scrollY;e.scrollIntoView({block:'center',inline:'nearest'});const b=e.getBoundingClientRect(),hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2);scrollTo(x,y);return !!hit&&e.contains(hit);};
+ // A cell of a heatmap stands in the row of its planner and under the column of its trace: the cells of a row name
+ // the traces in the order of the columns, and each has the middle of its column's header above it.
+ const placed=table=>{const heads=[...table?.querySelectorAll('.heat-col')||[]],wrong=[];for(const row of table?.querySelectorAll('tbody tr')||[]){const cells=[...row.querySelectorAll('td[data-case]')];if(cells.map(c=>c.dataset.case).join()!==heads.map(b=>b.dataset.case).join())wrong.push(row.dataset.planner+': cells not in the order of the columns');else if(cells.some((c,k)=>{const a=c.getBoundingClientRect(),b=heads[k].closest('th').getBoundingClientRect();return c.dataset.planner!==row.dataset.planner||Math.abs(a.left+a.width/2-b.left-b.width/2)>1;}))wrong.push(row.dataset.planner+': a cell of another planner, or a cell that is not under its column');}return wrong;};
  const paint=document.createElement('canvas').getContext('2d',{willReadFrequently:true}),painted=new Map();
  const rgba=color=>{if(!painted.has(color)){paint.clearRect(0,0,1,1);paint.fillStyle='#000';paint.fillStyle=color;paint.fillRect(0,0,1,1);painted.set(color,[...paint.getImageData(0,0,1,1).data]);}return painted.get(color);};
  const bright=color=>{const [r,g,b]=rgba(color).slice(0,3).map(v=>v/255).map(v=>v<=.03928?v/12.92:((v+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b;},contrast=(a,b)=>(Math.max(bright(a),bright(b))+.05)/(Math.min(bright(a),bright(b))+.05);
@@ -198,7 +201,7 @@ async function pareto(key){
    drawn:{
     marks:marks.every(m=>Math.abs(m.dataset.x-at[m.dataset.planner][0])<1e-9&&Math.abs(m.dataset.y-at[m.dataset.planner][1])<1e-9&&(single||Number(m.dataset.n)===values[m.dataset.planner].length)&&sits(m)&&num(m,'r')>=1.5*dotSize&&getComputedStyle(m).stroke!=='none'&&parseFloat(getComputedStyle(m).strokeWidth)>=1),
     // Every mark has a part that no later mark covers: of marks at one place the one on top is drawn smaller.
-    seen:marks.every((m,i)=>Array.from({length:24},(_,k)=>k*Math.PI/12).some(a=>marks.slice(i+1).every(o=>Math.hypot(num(m,'cx')+(num(m,'r')-1.2)*Math.cos(a)-num(o,'cx'),num(m,'cy')+(num(m,'r')-1.2)*Math.sin(a)-num(o,'cy'))>=num(o,'r')+1))),
+    clear:marks.every((m,i)=>Array.from({length:24},(_,k)=>k*Math.PI/12).some(a=>marks.slice(i+1).every(o=>Math.hypot(num(m,'cx')+(num(m,'r')-1.2)*Math.cos(a)-num(o,'cx'),num(m,'cy')+(num(m,'r')-1.2)*Math.sin(a)-num(o,'cy'))>=num(o,'r')+1))),
     // One dot for every shown planner on every trace: each dot is one of those pairs, no pair has two, and the
     // number of dots is the number of pairs.
     dots:new Set(dots.map(d=>d.dataset.planner+' '+d.dataset.paretoCase)).size===dots.length&&dots.every(d=>{const v=shown.includes(d.dataset.planner)&&values[d.dataset.planner].find(v=>v[2].case_id===d.dataset.paretoCase);return v&&Math.abs(d.dataset.x-v[0])<1e-9&&Math.abs(d.dataset.y-v[1])<1e-9&&sits(d);}),
@@ -646,6 +649,7 @@ try{
      (colors[cell.className]||(colors[cell.className]=new Set())).add(getComputedStyle(cell).backgroundColor);
     }
     if(Object.values(colors).some(set=>set.size!==1)||new Set(Object.values(colors).map(set=>[...set][0])).size!==Object.keys(colors).length)wrong.push('the steps do not have one color each');
+    for(const what of placed(host.querySelector('table.heat')))wrong.push(what);
     const legend=host.querySelector('.heat-legend')?.textContent||'',missing=cases.some(c=>report.core.some(p=>!done(c,p)));
     if(cases.length&&(!['% of the best planner','best','≥ 98%','≥ 95%','≥ 85%','≥ 70%','< 70%'].every(text=>legend.includes(text))||legend.includes('no result')!==missing))wrong.push('legend '+legend);
     if(cases.length){
@@ -910,6 +914,7 @@ try{
      noted+=named.length;
      if([...document.querySelectorAll('#latency-'+key+' .heat-dx button')].map(b=>b.dataset.diagnoseCase+'-'+b.dataset.diagnosePlanner).join()!==named.join())wrong.push(view+' '+key+': the diagnoses under the chart are not those of its red results');
      if(table&&!(shown(table)&&met(table.querySelector('tbody td[data-case]'))))wrong.push(view+' '+key+': heatmap not shown');
+     for(const what of placed(table))wrong.push(view+' '+key+' '+what);
     }
     if(Object.values(colors).some(set=>set.size!==1)||new Set(Object.values(colors).map(set=>[...set][0])).size!==Object.keys(colors).length)wrong.push(view+': the bands and steps do not have one color each');
     // The key, once for both charts: the rules of the view, and what a corner means when there is one. Its marks
@@ -1140,6 +1145,7 @@ try{
    const mismatches=await derive(`
     const wrong=[],heads=['Rank','Planner','Goodput / GPU ↑','Good rate','Goodput','GPU hours','Avg GPUs','Mean TTFT','P95 TTFT','P99 TTFT','Mean ITL','P95 E2E','Oscillations','Scale events','SLO status'];
     const ms=v=>number(v,v>=1000?0:1),close=(a,b)=>Math.abs(a-b)<=1e-9*Math.max(1,Math.abs(b)),end=t=>number(t,Number.isInteger(t)?0:2)+'×';
+    let pointed=false;
     for(const c of every){
      showTrace(c.case_id,true);
      const say=what=>wrong.push(c.case_id+': '+what),s=setup[c.case_id],order=ranks(c),top=best(c);
@@ -1163,10 +1169,12 @@ try{
      const scale=key=>Math.max(1.25,Math.min(5,Math.max(0,...finished.map(p=>f[p][key]).filter(v=>v!=null)))),tops={ttft:scale('ttft'),itl:scale('itl')},bars=document.querySelector('#trace-leaderboard .tbars');
      if(bars.dataset.traceBars!==c.case_id||!close(Number(bars.dataset.topTtft),tops.ttft)||!close(Number(bars.dataset.topItl),tops.itl)||!shown(bars))say('scales of the latency bars');
      // The bars and the charts over time can be seen: every bar at least 6 px high on a track that stands out,
-     // every chart visible and not faded out. On the first trace a bar and every chart are pointed at.
+     // every chart visible and not faded out. Every chart of the first trace is pointed at, and a bar of the first
+     // trace that has one: a trace with no finished run has no bar.
      if([...bars.querySelectorAll('.tbar .cellbar')].some(t=>t.getBoundingClientRect().height<6||!shown(t)||t.firstElementChild.getBoundingClientRect().height<6||getComputedStyle(t.firstElementChild).visibility!=='visible')||![...bars.querySelectorAll('.tbar b,.trace-name,.place')].every(legible))say('a bar less than 6 px high, or a bar or a number that cannot be seen');
      if(!traceState.panels.every(p=>shown(p.canvas)))say('a chart over time that is not shown');
-     if(c===every[0]&&!(met(bars.querySelector('.tbar .cellbar'))&&traceState.panels.every(p=>met(p.canvas))))say('a bar or a chart over time that is not under the pointer at its middle');
+     if(c===every[0]&&!traceState.panels.every(p=>met(p.canvas)))say('a chart over time that is not under the pointer at its middle');
+     if(!pointed&&bars.querySelector('.tbar .cellbar')){pointed=true;if(!met(bars.querySelector('.tbar .cellbar')))say('a bar that is not under the pointer at its middle');}
      if([...bars.querySelectorAll('.tbar-head small')].map(e=>e.textContent).join('|')!==['req/s per GPU','of requests','line: Static '+s.baseline_gpus+' · full bar: ceiling '+s.gpu_budget,'line: 1× = '+number(c.ttft_ms,0)+' ms · full bar: '+end(tops.ttft),'line: 1× = '+number(c.itl_ms,0)+' ms · full bar: '+end(tops.itl)].join('|'))say('what the bars are measured against: '+[...bars.querySelectorAll('.tbar-head small')].map(e=>e.textContent).join(' | '));
      const drawn=[...bars.querySelectorAll('[data-trace-row]')];
      if(drawn.map(r=>r.dataset.traceRow).join()!==all.map(r=>r.dataset.planner).join())say('rows of bars not in the order of the table');
