@@ -300,7 +300,18 @@ FAILING_CLIENT_SCRIPT = textwrap.dedent(
             probes.append([started_at, error, time.monotonic() - t0])
             time.sleep(0.05)
 
+    def management_request():
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            c.request("POST", endpoint, "{}", {"content-type": "application/json"})
+            response = c.getresponse()
+            return [response.status, response.read().decode()]
+        finally:
+            c.close()
+
     async def stream(client):
+        if endpoint.startswith("/engine/"):
+            return await asyncio.to_thread(management_request)
         try:
             async for _ in await client.generate({"token_ids": [1, 2, 3]}):
                 pass
@@ -309,9 +320,11 @@ FAILING_CLIENT_SCRIPT = textwrap.dedent(
         return None
 
     async def main():
-        runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
-        client = await runtime.endpoint(endpoint).client()
-        await asyncio.wait_for(client.wait_for_instances(), timeout=30)
+        runtime = client = None
+        if not endpoint.startswith("/engine/"):
+            runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
+            client = await runtime.endpoint(endpoint).client()
+            await asyncio.wait_for(client.wait_for_instances(), timeout=30)
         prober = threading.Thread(target=probe, daemon=True)
         prober.start()
         try:
@@ -321,7 +334,8 @@ FAILING_CLIENT_SCRIPT = textwrap.dedent(
             done.set()
             prober.join()
         print(json.dumps({"probes": probes, "ends": ends}), flush=True)
-        runtime.shutdown()
+        if runtime is not None:
+            runtime.shutdown()
 
     asyncio.run(main())
     """
@@ -398,7 +412,7 @@ class FailingEngine(LLMEngine):
 @pytest.mark.asyncio
 @pytest.mark.forked
 @pytest.mark.timeout(90)
-@pytest.mark.parametrize("path", ["token", "raw", "push"])
+@pytest.mark.parametrize("path", ["token", "raw", "push", "route", "http_handler"])
 async def test_failing_streams_do_not_stall_runtime_workers(
     path, tmp_path, monkeypatch
 ):
@@ -413,7 +427,20 @@ async def test_failing_streams_do_not_stall_runtime_workers(
     with reserved_ports(1, DefaultPort.SYSTEM1.value) as (system_port,):
         monkeypatch.setenv("DYN_SYSTEM_PORT", str(system_port))
         try:
-            if path == "push":
+            client_endpoint = FAILING_ENDPOINT
+            if path in ("route", "http_handler"):
+                runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
+
+                async def failing_callback(request):
+                    await engine.fail()
+                    return {}
+
+                if path == "route":
+                    runtime.register_engine_route("gil_fail", failing_callback)
+                else:
+                    runtime.register_engine_http_handler("gil_fail", failing_callback)
+                client_endpoint = "/engine/gil_fail"
+            elif path == "push":
                 runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
                 server = asyncio.ensure_future(
                     runtime.endpoint(FAILING_ENDPOINT).serve_endpoint(engine.push)
@@ -436,7 +463,7 @@ async def test_failing_streams_do_not_stall_runtime_workers(
                 sys.executable,
                 "-c",
                 FAILING_CLIENT_SCRIPT,
-                FAILING_ENDPOINT,
+                client_endpoint,
                 str(system_port),
                 str(FAILING_STREAMS),
                 str(PROBE_TIMEOUT_S),
@@ -460,11 +487,23 @@ async def test_failing_streams_do_not_stall_runtime_workers(
                 f"/live stalled while the GIL was held: {len(failed)}/{len(during)} "
                 f"probes failed, slowest {slowest:.2f}s, first failure {failed[:1]}"
             )
-            assert (
-                report["ends"]
-                == [["InvalidArgument", "engine rejected the request"]]
-                * FAILING_STREAMS
-            ), report["ends"]
+            if path in ("route", "http_handler"):
+                assert len(report["ends"]) == FAILING_STREAMS
+                for status, body in report["ends"]:
+                    assert status == 500, body
+                    if path == "route":
+                        assert json.loads(body) == {
+                            "error": "Handler error",
+                            "message": "Python callback failed: SlowToRenderError: engine rejected the request",
+                        }
+                    else:
+                        assert body == ""
+            else:
+                assert (
+                    report["ends"]
+                    == [["InvalidArgument", "engine rejected the request"]]
+                    * FAILING_STREAMS
+                ), report["ends"]
         finally:
             if client is not None:
                 await _kill(client)
