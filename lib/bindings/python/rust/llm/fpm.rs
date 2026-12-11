@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Endpoint;
 use crate::to_pyerr;
+use dynamo_fpm::msgpack::{MSGPACK_SKIP_DEPTH, read_msgpack_str, skip_msgpack_value};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::component::Endpoint as RuntimeEndpoint;
 use dynamo_runtime::discovery::{
@@ -277,7 +278,14 @@ fn fresh_fpm_snapshot(
         if unjoined {
             health.unjoined_worker_ids.push(worker.key().clone());
         }
-        if matches!(worker.lifecycle, FpmWorkerLifecycle::Active { .. }) {
+        let relays_fpm = expected.is_some_and(|ranks| {
+            worker
+                .ranks
+                .keys()
+                .any(|&rank| u32::try_from(rank).is_ok_and(|rank| ranks.contains(&rank)))
+        });
+        let may_skip = worker.model_cards.selected_fpm_may_be_absent() && !relays_fpm;
+        if matches!(worker.lifecycle, FpmWorkerLifecycle::Active { .. }) && !may_skip {
             health.missing_rank_count +=
                 expected.map_or(1, |ranks| ranks.len().saturating_sub(fresh.len()));
         }
@@ -326,12 +334,26 @@ impl FpmEventRelay {
     ///     endpoint: Dynamo component endpoint (provides runtime + discovery).
     ///     zmq_endpoint: Local ZMQ PUB address to subscribe to
     ///         (e.g., "tcp://127.0.0.1:20380").
+    ///     worker_id: When set, re-stamp every frame's ``worker_id`` with it.
+    ///         For engines started before the serving process's identity was
+    ///         known (the SGLang multi-process gateway).
     #[new]
-    #[pyo3(signature = (endpoint, zmq_endpoint))]
-    fn new(py: Python<'_>, endpoint: Endpoint, zmq_endpoint: String) -> PyResult<Self> {
+    #[pyo3(signature = (endpoint, zmq_endpoint, worker_id=None))]
+    fn new(
+        py: Python<'_>,
+        endpoint: Endpoint,
+        zmq_endpoint: String,
+        worker_id: Option<String>,
+    ) -> PyResult<Self> {
         // Don't hold the GIL while blocking on the runtime; its tasks may need it.
         let inner = py
-            .detach(move || dynamo_fpm::FpmEventRelay::new(endpoint.inner, zmq_endpoint))
+            .detach(move || {
+                dynamo_fpm::FpmEventRelay::new_with_worker_id(
+                    endpoint.inner,
+                    zmq_endpoint,
+                    worker_id,
+                )
+            })
             .map_err(to_pyerr)?;
         Ok(Self { inner })
     }
@@ -545,160 +567,6 @@ fn extract_fpm_key(data: &[u8]) -> Option<((String, i64), Option<u64>)> {
     Some(((worker_id?, dp_rank?), iteration_id))
 }
 
-/// Read a msgpack string and advance the cursor past it.
-fn read_msgpack_str<'a>(cursor: &mut std::io::Cursor<&'a [u8]>) -> Option<&'a str> {
-    let len = rmp::decode::read_str_len(cursor).ok()? as usize;
-    let data: &'a [u8] = cursor.get_ref();
-    let start = cursor.position() as usize;
-    let end = start.checked_add(len)?;
-    let bytes = data.get(start..end)?;
-    cursor.set_position(end as u64);
-    std::str::from_utf8(bytes).ok()
-}
-
-/// How deep `skip_msgpack_value` follows nested arrays and maps. A
-/// `ForwardPassMetrics` frame nests two levels.
-const MSGPACK_SKIP_DEPTH: u32 = 32;
-
-/// Advance the cursor past one msgpack value of any type, or return `None`
-/// for a value nested deeper than `depth`, so that a malformed frame cannot
-/// exhaust the stack.
-///
-/// Handles all msgpack formats needed for `ForwardPassMetrics` fields:
-/// positive/negative fixint, uint/int 8-64, float 32/64, fixstr/str 8-32,
-/// bool, nil, fixarray/array 16-32, fixmap/map 16-32, bin 8-32.
-fn skip_msgpack_value(cursor: &mut std::io::Cursor<&[u8]>, depth: u32) -> Option<()> {
-    use rmp::Marker;
-
-    let marker = rmp::decode::read_marker(cursor).ok()?;
-    match marker {
-        // Integers
-        Marker::FixPos(_) | Marker::FixNeg(_) => {}
-        Marker::U8 | Marker::I8 => skip_bytes(cursor, 1)?,
-        Marker::U16 | Marker::I16 => skip_bytes(cursor, 2)?,
-        Marker::U32 | Marker::I32 | Marker::F32 => skip_bytes(cursor, 4)?,
-        Marker::U64 | Marker::I64 | Marker::F64 => skip_bytes(cursor, 8)?,
-        // Nil / Bool
-        Marker::Null | Marker::True | Marker::False => {}
-        // Strings
-        Marker::FixStr(len) => skip_bytes(cursor, len as u64)?,
-        Marker::Str8 => {
-            let len = read_u8(cursor)? as u64;
-            skip_bytes(cursor, len)?;
-        }
-        Marker::Str16 => {
-            let len = read_u16(cursor)? as u64;
-            skip_bytes(cursor, len)?;
-        }
-        Marker::Str32 => {
-            let len = read_u32(cursor)? as u64;
-            skip_bytes(cursor, len)?;
-        }
-        // Binary
-        Marker::Bin8 => {
-            let len = read_u8(cursor)? as u64;
-            skip_bytes(cursor, len)?;
-        }
-        Marker::Bin16 => {
-            let len = read_u16(cursor)? as u64;
-            skip_bytes(cursor, len)?;
-        }
-        Marker::Bin32 => {
-            let len = read_u32(cursor)? as u64;
-            skip_bytes(cursor, len)?;
-        }
-        // Arrays (recurse to skip each element)
-        Marker::FixArray(len) => {
-            for _ in 0..len {
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-            }
-        }
-        Marker::Array16 => {
-            let len = read_u16(cursor)?;
-            for _ in 0..len {
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-            }
-        }
-        Marker::Array32 => {
-            let len = read_u32(cursor)?;
-            for _ in 0..len {
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-            }
-        }
-        // Maps (recurse to skip each key-value pair)
-        Marker::FixMap(len) => {
-            for _ in 0..len {
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-            }
-        }
-        Marker::Map16 => {
-            let len = read_u16(cursor)?;
-            for _ in 0..len {
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-            }
-        }
-        Marker::Map32 => {
-            let len = read_u32(cursor)?;
-            for _ in 0..len {
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-                skip_msgpack_value(cursor, depth.checked_sub(1)?)?;
-            }
-        }
-        // Ext types
-        Marker::FixExt1 => skip_bytes(cursor, 2)?,
-        Marker::FixExt2 => skip_bytes(cursor, 3)?,
-        Marker::FixExt4 => skip_bytes(cursor, 5)?,
-        Marker::FixExt8 => skip_bytes(cursor, 9)?,
-        Marker::FixExt16 => skip_bytes(cursor, 17)?,
-        Marker::Ext8 => {
-            let len = read_u8(cursor)? as u64;
-            skip_bytes(cursor, 1 + len)?;
-        }
-        Marker::Ext16 => {
-            let len = read_u16(cursor)? as u64;
-            skip_bytes(cursor, 1 + len)?;
-        }
-        Marker::Ext32 => {
-            let len = read_u32(cursor)? as u64;
-            skip_bytes(cursor, 1 + len)?;
-        }
-        Marker::Reserved => return None,
-    }
-    Some(())
-}
-
-fn skip_bytes(cursor: &mut std::io::Cursor<&[u8]>, n: u64) -> Option<()> {
-    let new_pos = cursor.position().checked_add(n)?;
-    if new_pos > cursor.get_ref().len() as u64 {
-        return None;
-    }
-    cursor.set_position(new_pos);
-    Some(())
-}
-
-fn read_u8(cursor: &mut std::io::Cursor<&[u8]>) -> Option<u8> {
-    use std::io::Read;
-    let mut buf = [0u8; 1];
-    cursor.read_exact(&mut buf).ok()?;
-    Some(buf[0])
-}
-
-fn read_u16(cursor: &mut std::io::Cursor<&[u8]>) -> Option<u16> {
-    use std::io::Read;
-    let mut buf = [0u8; 2];
-    cursor.read_exact(&mut buf).ok()?;
-    Some(u16::from_be_bytes(buf))
-}
-
-fn read_u32(cursor: &mut std::io::Cursor<&[u8]>) -> Option<u32> {
-    use std::io::Read;
-    let mut buf = [0u8; 4];
-    cursor.read_exact(&mut buf).ok()?;
-    Some(u32::from_be_bytes(buf))
-}
-
 // ---------------------------------------------------------------------------
 // Subscriber: event plane -> consumer
 // ---------------------------------------------------------------------------
@@ -736,24 +604,43 @@ struct WorkerModelCards {
 struct IndexedModelCard {
     card: String,
     index: usize,
-    dp_ranks: Option<Range<u32>>,
+    expected: Option<ExpectedFpm>,
 }
 
-fn expected_fpm_ranks(card: &str) -> anyhow::Result<Range<u32>> {
+/// The FPM that a worker id carrying a model card is expected to relay.
+#[derive(Debug, PartialEq, Eq)]
+struct ExpectedFpm {
+    dp_ranks: Range<u32>,
+    /// The card marks its process as one that may relay no FPM, because a
+    /// sibling relays the shared engine's FPM. Such a worker id is not missing
+    /// FPM until it relays a frame. Siblings can share one worker id
+    /// (Kubernetes discovery derives it from the pod), and then the stored card
+    /// is whichever sibling registered last, so the flag cannot mean that
+    /// frames under this id are unexpected.
+    may_be_absent: bool,
+}
+
+fn expected_fpm(card: &str) -> anyhow::Result<ExpectedFpm> {
     let mut card: serde_json::Map<String, serde_json::Value> = serde_json::from_str(card)?;
     let config: ModelRuntimeConfig = match card.get_mut("runtime_config") {
         Some(config) => serde_json::from_value(config.take())?,
         None => ModelRuntimeConfig::default(),
     };
-    config
+    let dp_ranks = config
         .data_parallel_rank_range()
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg)?;
+    let may_be_absent =
+        config.get_engine_specific::<bool>(dynamo_fpm::FPM_PUBLISHER_KEY)? == Some(false);
+    Ok(ExpectedFpm {
+        dp_ranks,
+        may_be_absent,
+    })
 }
 
 impl WorkerModelCards {
     fn insert(&mut self, card_id: ModelCardInstanceId, card: String) {
-        let dp_ranks = match expected_fpm_ranks(&card) {
-            Ok(ranks) => Some(ranks),
+        let expected = match expected_fpm(&card) {
+            Ok(expected) => Some(expected),
             Err(error) => {
                 tracing::warn!(worker_id = card_id.instance_id, error = %error,
                     "FPM tracker: invalid model-card runtime configuration");
@@ -762,7 +649,7 @@ impl WorkerModelCards {
         };
         if let Some(existing) = self.cards.get_mut(&card_id) {
             existing.card = card;
-            existing.dp_ranks = dp_ranks;
+            existing.expected = expected;
             return;
         }
 
@@ -776,7 +663,7 @@ impl WorkerModelCards {
             IndexedModelCard {
                 card,
                 index,
-                dp_ranks,
+                expected,
             },
         );
     }
@@ -808,7 +695,13 @@ impl WorkerModelCards {
     }
 
     fn selected_ranks(&self) -> Option<&Range<u32>> {
-        self.selected_entry()?.dp_ranks.as_ref()
+        Some(&self.selected_entry()?.expected.as_ref()?.dp_ranks)
+    }
+
+    fn selected_fpm_may_be_absent(&self) -> bool {
+        self.selected_entry()
+            .and_then(|entry| entry.expected.as_ref())
+            .is_some_and(|expected| expected.may_be_absent)
     }
 
     fn selected_entry(&self) -> Option<&IndexedModelCard> {
@@ -1634,29 +1527,32 @@ mod tests {
 
     #[test]
     fn expected_ranks_use_runtime_config_defaults_and_validation() {
-        assert!(expected_fpm_ranks("[]").is_err());
-        assert_eq!(expected_fpm_ranks("{}").unwrap(), 0..1);
+        assert!(expected_fpm("[]").is_err());
+        assert_eq!(expected_fpm("{}").unwrap().dp_ranks, 0..1);
         assert_eq!(
-            expected_fpm_ranks(r#"{"runtime_config":{"unknown_future_field":true}}"#).unwrap(),
+            expected_fpm(r#"{"runtime_config":{"unknown_future_field":true}}"#)
+                .unwrap()
+                .dp_ranks,
             0..1
         );
         assert_eq!(
-            expected_fpm_ranks(
+            expected_fpm(
                 r#"{"runtime_config":{"data_parallel_start_rank":4,"data_parallel_size":2}}"#
             )
-            .unwrap(),
+            .unwrap()
+            .dp_ranks,
             4..6
         );
         for invalid in [0, 4097] {
             assert!(
-                expected_fpm_ranks(
+                expected_fpm(
                     &serde_json::json!({"runtime_config":{"data_parallel_size":invalid}})
                         .to_string()
                 )
                 .is_err()
             );
         }
-        assert!(expected_fpm_ranks(r#"{"runtime_config":{"data_parallel_size":"bad"}}"#).is_err());
+        assert!(expected_fpm(r#"{"runtime_config":{"data_parallel_size":"bad"}}"#).is_err());
     }
 
     #[test]
@@ -1683,6 +1579,80 @@ mod tests {
             HashMap::from([(("42".to_string(), 5), vec![1])])
         );
         assert!(health.unjoined_worker_ids.is_empty());
+        assert_eq!(health.missing_rank_count, 0);
+    }
+
+    #[test]
+    fn gateway_siblings_that_do_not_publish_fpm_are_not_missing() {
+        // One engine behind two gateway processes: child 0 relays the shared
+        // schedulers' FPM under its own identity, child 1 marks its card as not
+        // publishing. The pool is complete with one sample per engine rank.
+        let workers = DashMap::new();
+        let card = |publisher: Option<bool>| {
+            let mut runtime_config = serde_json::json!({"data_parallel_size": 2});
+            if let Some(publisher) = publisher {
+                let mut runtime_data = serde_json::Map::new();
+                runtime_data.insert(dynamo_fpm::FPM_PUBLISHER_KEY.to_string(), publisher.into());
+                runtime_config["runtime_data"] = runtime_data.into();
+            }
+            serde_json::json!({ "runtime_config": runtime_config }).to_string()
+        };
+        insert_worker_model_card(&workers, "1".to_string(), card_id(1, None), card(None));
+        insert_worker_model_card(
+            &workers,
+            "2".to_string(),
+            card_id(2, None),
+            card(Some(false)),
+        );
+        // After registration: a frame older than its worker's card is discarded.
+        let now = Instant::now();
+        for rank in 0..2 {
+            record_fpm(&workers, ("1".to_string(), rank), None, vec![1], now);
+        }
+
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert_eq!(health.snapshot.len(), 2);
+        assert!(health.unjoined_worker_ids.is_empty());
+        assert_eq!(health.missing_rank_count, 0);
+
+        assert!(!expected_fpm(&card(None)).unwrap().may_be_absent);
+        assert!(!expected_fpm(&card(Some(true))).unwrap().may_be_absent);
+        assert!(expected_fpm(&card(Some(false))).unwrap().may_be_absent);
+    }
+
+    #[test]
+    fn gateway_siblings_sharing_one_worker_id_still_join_fpm() {
+        // Kubernetes discovery gives every gateway process of a pod the same
+        // worker id, so the stored card can be a non-relaying sibling's. The
+        // frames child 0 relays under that id must still join, and a rank
+        // that then goes quiet is missing.
+        let workers = DashMap::new();
+        let mut runtime_data = serde_json::Map::new();
+        runtime_data.insert(dynamo_fpm::FPM_PUBLISHER_KEY.to_string(), false.into());
+        let card = serde_json::json!({"runtime_config": {
+            "data_parallel_size": 2,
+            "runtime_data": runtime_data,
+        }})
+        .to_string();
+        insert_worker_model_card(&workers, "1".to_string(), card_id(1, None), card);
+        let now = Instant::now();
+
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert!(health.snapshot.is_empty());
+        assert_eq!(health.missing_rank_count, 0);
+
+        record_fpm(&workers, ("1".to_string(), 0), None, vec![1], now);
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert_eq!(
+            health.snapshot,
+            HashMap::from([(("1".to_string(), 0), vec![1])])
+        );
+        assert!(health.unjoined_worker_ids.is_empty());
+        assert_eq!(health.missing_rank_count, 1);
+
+        record_fpm(&workers, ("1".to_string(), 1), None, vec![2], now);
+        let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
+        assert_eq!(health.snapshot.len(), 2);
         assert_eq!(health.missing_rank_count, 0);
     }
 

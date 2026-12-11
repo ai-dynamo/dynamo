@@ -2319,6 +2319,7 @@ dependencies = [
  "dynamo-telemetry",
  "futures",
  "parking_lot",
+ "rmp",
  "rmp-serde",
  "serde",
  "tokio",

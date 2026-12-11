@@ -46,6 +46,7 @@ from dynamo.sglang.capacity import (
 )
 from dynamo.sglang.gateway import (
     effective_gateway_workers,
+    forward_pass_metrics_worker_id,
     metrics_fanout_endpoint,
     owns_engine_metrics,
 )
@@ -482,6 +483,10 @@ class DynamoSglangPublisher:
         ipc_name = getattr(self.server_args, "forward_pass_metrics_ipc_name", None)
         if ipc_name is None:
             return []
+        if not owns_engine_metrics():
+            # Gateway child 0 relays the shared schedulers' FPM for the engine.
+            return []
+        worker_id = forward_pass_metrics_worker_id(self.generate_endpoint)
 
         try:
             from dynamo.llm import FpmEventRelay
@@ -503,6 +508,7 @@ class DynamoSglangPublisher:
             relay = FpmEventRelay(
                 endpoint=self.generate_endpoint,
                 zmq_endpoint=zmq_ep,
+                worker_id=worker_id,
             )
             relays.append(relay)
             logging.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_ep}")
