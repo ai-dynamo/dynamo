@@ -44,6 +44,7 @@ __all__ = [
     "LOCAL_MEDIA_SCHEMES",
     "SOURCE_LABEL_LIMIT",
     "decode_data_uri",
+    "decode_data_uri_head",
     "describe_media_source",
     "is_local_media_url",
     "read_local_media_bytes",
@@ -92,6 +93,18 @@ def decode_data_uri(url: str, max_bytes: int | None = None) -> bytes:
         return base64.b64decode(body, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise UrlValidationError(f"Malformed base64 in data URI: {exc}") from exc
+
+
+def decode_data_uri_head(url: str, num_bytes: int) -> bytes:
+    """Decode about the first ``num_bytes`` of a base64 ``data:`` URI body.
+
+    Reads only a prefix of ``url``, so the cost does not grow with the
+    payload. For a payload vLLM has already base64-decoded, which is
+    unescaped base64.
+    """
+    start = url.index(",") + 1
+    num_chars = 4 * -(-num_bytes // 3)
+    return base64.b64decode(url[start : start + num_chars])
 
 
 async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes:

@@ -39,6 +39,7 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 /// engine crate into the frontend, which cannot serve it. List it once it supports
 /// `EngineHost::Direct`.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    dynamo_robot_policy::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
     Ok(())
 }
@@ -62,13 +63,20 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["sglang"]);
+        assert_eq!(types, ["policy-scheduler", "sglang"]);
     }
 
     #[test]
-    fn sglang_ships_for_both_hosts() {
+    fn shipped_plugins_register_for_their_hosts() {
         let registry = default_registry();
-        assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
+        assert_eq!(
+            registry.engine_types().collect::<Vec<_>>(),
+            ["policy-scheduler", "sglang"]
+        );
+        assert_eq!(
+            registry.hosts("policy-scheduler"),
+            Some(&[EngineHost::Direct][..])
+        );
         assert_eq!(
             registry.hosts("sglang"),
             Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
