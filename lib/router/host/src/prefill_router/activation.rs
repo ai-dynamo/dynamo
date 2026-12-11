@@ -2629,9 +2629,7 @@ mod tests {
         }
         if classifier != ClassifierOn::Neither {
             let mut expected = vec!["classify", "sent"];
-            // The prefill router sees the failure as an item of the response it observes, so
-            // it reports `responding` for the failed attempt also when decode streamed nothing.
-            if !decode_tokens.is_empty() || classifier == ClassifierOn::Prefill {
+            if !decode_tokens.is_empty() {
                 expected.push("responding");
             }
             expected.extend(["sent", "responding", "completed"]);
