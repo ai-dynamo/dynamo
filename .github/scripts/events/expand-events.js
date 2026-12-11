@@ -10,11 +10,6 @@
 // edited in Google Calendar, which arrive as RECURRENCE-ID overrides) are
 // nested under the series rather than listed at top level.
 //
-// expandEvents() turns that into a flat list of dated instances shaped like
-// the VEVENTs the generators already consume (summary, start, end, datetype,
-// location, description, status), so callers only change where the list comes
-// from.
-//
 // Timezones: `rrule.between()` on the parsed series cannot be used for the
 // instants. For a series with a TZID it returns dates whose real instant depends
 // on the timezone of the machine running the script (the same series came back
@@ -34,6 +29,7 @@
 // what the generators format all-day events with.
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CANDIDATES = 2000;
 
 const formatters = new Map();
 function partsIn(tz, ms) {
@@ -135,7 +131,18 @@ function expandSeries(master, from, to) {
   });
   // Pad the window: a floating wall time is up to ~14h away from its instant,
   // and an occurrence starting before `from` can still run into the window.
-  const raw = floating.between(new Date(from.getTime() - 2 * DAY_MS - durationMs), new Date(to.getTime() + 2 * DAY_MS), true);
+  // Stop at MAX_CANDIDATES (a daily series in a 545-day window has about 550).
+  // A sub-daily series with no end otherwise expands to millions of instances,
+  // and `out.push(...)` in expandEvents() throws on a list that long.
+  const raw = floating.between(
+    new Date(from.getTime() - 2 * DAY_MS - durationMs),
+    new Date(to.getTime() + 2 * DAY_MS),
+    true,
+    (_, n) => n < MAX_CANDIDATES,
+  );
+  if (raw.length === MAX_CANDIDATES) {
+    console.warn(`expand-events: "${String(master.summary).slice(0, 80)}" reached ${MAX_CANDIDATES} candidates; later ones are skipped.`);
+  }
 
   const excluded = new Set(
     Object.values(master.exdate || {})

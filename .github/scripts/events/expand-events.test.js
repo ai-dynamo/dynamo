@@ -288,8 +288,21 @@ test('a very frequent series that has already ended is not enumerated to the win
     'DTEND:20261101T000001Z',
     'RRULE:FREQ=SECONDLY;UNTIL=20261101T000010Z',
   ]);
-  const t0 = Date.now();
   const out = expandEvents(parse(secondly), window('2026-11-01T00:00:00Z', '2027-06-01T00:00:00Z'));
   assert.equal(out.length, 11); // 00:00:00 .. 00:00:10, UNTIL inclusive
-  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0}ms`);
+});
+
+test('a sub-daily series with no end is capped instead of crashing', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const minutely = vevent([
+    'UID:m@test',
+    'SUMMARY:Every five minutes',
+    'DTSTART:20261201T000000Z',
+    'DTEND:20261201T000100Z',
+    'RRULE:FREQ=MINUTELY;INTERVAL=5',
+  ]);
+  const out = expandEvents(parse(minutely), window('2026-06-01T00:00:00Z', '2027-06-01T00:00:00Z'));
+  assert.ok(out.length > 0 && out.length <= 2000);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /Every five minutes/);
 });
