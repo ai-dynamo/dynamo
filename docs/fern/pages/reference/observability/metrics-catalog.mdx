@@ -382,6 +382,7 @@ The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total`
 | `recurrent_placeholder` | A recurrent group's store with no block size. The engine does not publish self-describing recurrent events, so the Router gets no checkpoint. |
 | `recurrent_block_size` | A recurrent group's store whose block size is not the worker's KV block size, so it names no checkpoint the Router can match. |
 | `recurrent_duplicate_hash` | A malformed recurrent group's store: it repeats a block hash or names its own parent. |
+| `lookahead_mismatch` | A store whose hash lookahead differs from the lookahead the worker registered. The hash lookahead is the number of tokens after a block that its hash also covers. No request can match the store's blocks. Only workers that register a lookahead check it: `python -m dynamo.vllm` does. The publisher warns once per worker. |
 
 The four recurrent values appear only on workers that publish [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
 

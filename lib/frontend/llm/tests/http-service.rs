@@ -3982,23 +3982,25 @@ async fn test_videos_non_positive_counts_return_400() {
             "num_inference_steps must be at least 1",
         ),
     ] {
-        let response = reqwest::Client::new()
-            .post(format!("http://localhost:{}/v1/videos", port))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "{body} must return HTTP 400; got {status}, body: {text}"
-        );
-        assert!(
-            text.contains(rule),
-            "expected the validation message to state the rule; got: {text}"
-        );
+        for path in ["/v1/videos", "/v1/videos/sync"] {
+            let response = reqwest::Client::new()
+                .post(format!("http://localhost:{port}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path} with {body} must return HTTP 400; got {status}, body: {text}"
+            );
+            assert!(
+                text.contains(rule),
+                "expected the validation message for {path} to state the rule; got: {text}"
+            );
+        }
     }
 
     token.cancel();

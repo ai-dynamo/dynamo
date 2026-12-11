@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Replace <tag> with a supported SGLang image tag before deploying.
-# EXPERIMENTAL: engine-primary SGLang with the Dynamo native sidecar
+# Engine-primary SGLang with the Dynamo native sidecar
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment

@@ -17,6 +17,34 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 <UpgradeSelector />
 
+<a id="v190"></a>
+
+## v1.9.0 - Upcoming
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed `start_worker_kv_query_endpoint` from `dynamo_backend_common::kv_publisher`.** ([#20569](https://github.com/ai-dynamo/dynamo/pull/20569)). This status-less helper was kept for rolling upgrades from v1.2 Worker-only publishers. Worker KV query replies do not change: a Worker recovery dump is still an all-rank (`ResetScope::All`) replacement.
+
+  > **Migrate (Rust):** Call `start_worker_kv_query_endpoint_with_status` with the same arguments plus a status argument: `None` for a worker without a KV state agent (the old behavior), or `Some(status)` with the agent's `Arc<KvStateAgentStatusCell>`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Worker model cards write the AIS prefill load model as `"ais"`** ([#20621](https://github.com/ai-dynamo/dynamo/pull/20621)). A worker that enables the AIS prefill load model now writes `router_prefill_load_model` as `"ais"` in its model card's router config; v1.8.0 and earlier wrote `"aic"`. Frontends from v1.6 on read both spellings, and v1.9 still reads `"aic"` from older workers. A v1.5 or older frontend does not recognize a v1.9 worker's card that sets this value. The `--router-prefill-load-model` flag and `DYN_ROUTER_PREFILL_LOAD_MODEL` keep their spellings and still accept `aic`, so a worker started with `aic` also writes `"ais"`.
+
+  > **Migrate:** Upgrade frontends to v1.6 or later before running v1.9 workers that enable the AIS prefill load model, whether through `--router-prefill-load-model` or `DYN_ROUTER_PREFILL_LOAD_MODEL`, and with either `ais` or `aic`.
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the v1.2 model deployment card compatibility paths** ([#20601](https://github.com/ai-dynamo/dynamo/pull/20601)). Frontends and the Pool Relay no longer read the top-level `context_length` key of a model deployment card, and workers no longer write it; the context length comes from `runtime_config.context_length`, then `architectural_max_context_length`. A card that sets `ModelType::Prefill` but has no `worker_type` is no longer treated as a prefill worker. A card without a `worker_type` also no longer bypasses readiness gating: its namespace reports not ready on `GET /v1/models/{model}/ready`, and the Pool Relay reports it `UNAVAILABLE` and never sets `legacy_fallback_active`. Every worker in the supported upgrade window already writes `worker_type` and `runtime_config.context_length`, so only older workers are affected.
+
+  > **Migrate:** Upgrade such workers. Otherwise, register them with an explicit `worker_type` and move the engine limit from the top-level `context_length` into `runtime_config.context_length`; without it, the card's context length is `0`.
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the flat Planner Sweeper preset fields** ([#20558](https://github.com/ai-dynamo/dynamo/pull/20558)), deprecated since v1.5.0. The Dynamo Planner search space of the AISimulate Sweeper no longer accepts a bare list for `scaling_policy`, `fpm_sampling`, or `load_sensitivity`, or the `load_predictor_candidates` field. A sweep config that uses them now fails validation instead of being upgraded with a `FutureWarning`. A Sweeper plan whose state was written before v1.5.0 stores the flat fields, so it no longer materializes; generate the search space again.
+
+  > **Migrate:** Nest the choices under each group's `preset` field: `scaling_policy: {preset: [...]}`, `fpm_sampling: {preset: [...]}`, `load_sensitivity: {preset: [...]}`, and `load_predictor: {preset: [...]}` in place of `load_predictor_candidates: [...]`. See [Dynamo Providers](../../../developer-guide/knowledge-base/modular-components/ai-simulate-experimental/sweeper-experimental/dynamo-integration.md#dynamo-providers).
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **The mocker's SGLang aliases `--sglang-page-size` and `--sglang-schedule-policy fcfs`** ([#20549](https://github.com/ai-dynamo/dynamo/pull/20549)), deprecated since v1.6.0. A mocker started with `--sglang-page-size` now stops at startup with an `unrecognized arguments` error, and one started with `--sglang-schedule-policy fcfs` stops with an `invalid choice` error. `--sglang-schedule-policy` accepts `fifo` and `lpm`. The router's `--router-queue-policy fcfs` is a different setting and is not affected.
+
+  > **Migrate:** Replace `--sglang-page-size N` with `--block-size N`, and `--sglang-schedule-policy fcfs` with `--sglang-schedule-policy fifo`.
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Positional KV events whose metadata tail does not follow the fixed layout are no longer decoded** ([#20573](https://github.com/ai-dynamo/dynamo/pull/20573)). A positional (tuple) `BlockStored` or `BlockRemoved` KV event may end with the metadata slots `group_idx`, `kv_cache_spec_kind`, `kv_cache_spec_sliding_window`, `locality`, and `ownership`, in that order. The fallback that guessed these fields by type is removed. It accepted the compact and opportunistic tails that v1.2 vLLM workers published, including `block_mm_infos` sent as a tail slot. An event with such a tail now fails to decode: the router or KV publisher logs a decode warning and skips the whole batch. Skipped stores add no routing credit. Skipped removals can leave previously indexed blocks with stale routing credit. Named-map events and positional events with no metadata tail are unchanged.
+
+  > **Migrate:** Upgrade workers that publish these tuples to a supported release. Supported vLLM, SGLang, and TensorRT-LLM workers publish named-map events.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming
