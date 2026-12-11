@@ -7,6 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
+try:
+    import vllm  # noqa: F401
+except ImportError:
+    pytest.skip("requires vLLM", allow_module_level=True)
+
 from dynamo.frontend.prepost import _prepare_request
 
 pytestmark = [
