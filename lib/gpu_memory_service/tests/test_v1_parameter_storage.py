@@ -22,6 +22,7 @@ from gpu_memory_service.v1.client import parameter_storage
 from gpu_memory_service.v1.client.mapping import LocalMapping
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
+    unused_live_blocks,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
@@ -252,3 +253,30 @@ def test_copy_out_reports_each_copy_without_collecting(monkeypatch) -> None:
     assert [
         (nbytes, {int(t._cdata) for t in tensors}) for nbytes, tensors in copied
     ] == [(8 * 4, {int(model.buffer._cdata), int(workspace._cdata)})]
+
+
+def test_unused_live_blocks_lists_blocks_without_a_tensor() -> None:
+    model = torch.nn.Module()
+    model.weight = torch.nn.Parameter(torch.zeros(4))
+    weight_block = model.weight.untyped_storage().data_ptr()
+    pool = type(
+        "Pool",
+        (),
+        {
+            "snapshot": lambda self: [
+                {
+                    "blocks": [
+                        {
+                            "address": weight_block,
+                            "size": 16,
+                            "state": "active_allocated",
+                        },
+                        {"address": 0x1000, "size": 512, "state": "active_allocated"},
+                        {"address": 0x1200, "size": 512, "state": "inactive"},
+                    ]
+                }
+            ]
+        },
+    )()
+
+    assert unused_live_blocks(pool, (model,)) == [(0x1000, 512)]

@@ -192,23 +192,29 @@ def _discover_live_tensors(
     return list(objects.values())
 
 
-def _containing_mapping(
-    tensor: torch.Tensor,
-    mappings: tuple[LocalMapping, ...],
-    mapping_bases: tuple[int, ...],
-) -> LocalMapping | None:
+def _storage_address(tensor: torch.Tensor) -> int | None:
     try:
         storage = tensor.untyped_storage()
         if storage.device.type == "meta":
             # Meta tensors, and FakeTensors left alive by torch.compile, have
             # no device storage. Torch warns on a FakeTensor's data_ptr().
             return None
-        storage_start = int(storage.data_ptr())
+        return int(storage.data_ptr())
     except (RuntimeError, NotImplementedError):
         # FakeTensors on Torch versions that raise, and wrapper subclasses
         # without real storage (FunctionalTensor, functorch TensorWrapper).
         return None
-    storage_end = storage_start + int(storage.nbytes())
+
+
+def _containing_mapping(
+    tensor: torch.Tensor,
+    mappings: tuple[LocalMapping, ...],
+    mapping_bases: tuple[int, ...],
+) -> LocalMapping | None:
+    storage_start = _storage_address(tensor)
+    if storage_start is None:
+        return None
+    storage_end = storage_start + int(tensor.untyped_storage().nbytes())
     index = bisect_right(mapping_bases, storage_start) - 1
     if index < 0:
         return None
@@ -266,3 +272,25 @@ def copy_non_parameter_tensors_to_default_allocator(
         retained_end = max(retained_end, end)
     copied_out_bytes = _clone_storage_spans_and_rebind_tensors(non_parameters, copied)
     return parameter_span_bytes, copied_out_bytes
+
+
+def unused_live_blocks(
+    pool: torch.cuda.MemPool,
+    models: Iterable[object],
+) -> list[tuple[int, int]]:
+    """Return ``(address, size)`` of live pool blocks no live tensor uses.
+
+    Run after the copy-out: a block left without a tensor was allocated by
+    native code, which the copy-out cannot move.
+    """
+    gc.collect()
+    tensor_storages = {
+        _storage_address(tensor) for tensor, _ in _discover_live_tensors(models)
+    }
+    return [
+        (int(block["address"]), int(block["size"]))
+        for segment in pool.snapshot()
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+        and int(block["address"]) not in tensor_storages
+    ]
