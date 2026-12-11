@@ -61,9 +61,14 @@ pub struct ParsedOutput {
     completion_token_ids: Option<Vec<TokenIdType>>,
     /// The prompt the processor tokenized, as the engine will run it.
     ///
-    /// Dynamo does not tokenize on this path, so this is the only prompt it can report
-    /// for `return_token_ids`. A processor sends it once; the tracker keeps the first.
-    /// A processor that omits it leaves the response field omitted, rather than
+    /// Read only where Dynamo's own record of the routed prompt is not already the
+    /// engine's -- in practice a prompt carrying media, where the routed sequence
+    /// holds ONE placeholder per medium and this one is expanded. For a text prompt
+    /// the routed capture is recorded first and kept, so a step may carry this field
+    /// and it simply is not what gets reported.
+    ///
+    /// A processor sends it once; the tracker keeps the first value written. Omitting
+    /// it leaves the response field omitted where nothing else can answer, rather than
     /// publishing a sequence that does not line up with the generated ids.
     #[serde(default)]
     prompt_token_ids: Option<Vec<TokenIdType>>,
@@ -288,9 +293,14 @@ impl ChatResponseStage {
                 let mut parts = None;
                 let output = step.map_data(|data| match data {
                     ChatProcessorItem::Parsed(parsed) => {
-                        // The processor tokenized this request, so its prompt is the
-                        // engine's. `set_prompt_token_ids` keeps the first, so a
-                        // processor that repeats it on later steps cannot change it.
+                        // The processor tokenized this request, so its prompt is
+                        // the engine's. `set_prompt_token_ids` keeps the first value
+                        // written, so a processor that repeats it on later steps
+                        // cannot change it -- and where the routed prompt was already
+                        // recorded as engine-exact, which is every text request, that
+                        // one is kept instead. This write is what answers a MEDIA
+                        // request, whose routed capture is marked non-exact because it
+                        // holds one placeholder per medium.
                         if let Some(prompt_token_ids) = parsed.prompt_token_ids.clone() {
                             tracker.set_prompt_token_ids(prompt_token_ids, true);
                         }
@@ -372,7 +382,11 @@ mod tests {
     ) -> (Vec<Annotated<Chunk>>, Arc<dyn AsyncEngineContext>) {
         let mut body = request;
         body["model"] = "m".into();
-        body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
+        // A test that needs the routed prompt NOT to be engine-exact supplies its own
+        // messages, so the default must not overwrite them.
+        if body.get("messages").is_none() {
+            body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
+        }
         let request: Context<NvCreateChatCompletionRequest> =
             Context::new(serde_json::from_value(body).unwrap());
         let envelope = RequestEnvelope::from_card(&ModelDeploymentCard::with_name_only("m"));
@@ -580,29 +594,72 @@ mod tests {
         assert!(context.is_stopped());
     }
 
-    /// `return_token_ids` on the chat-processor path. Dynamo does not tokenize here, so
-    /// the prompt comes from the processor; the generated ids are the step's own.
+    /// Two steps whose generated ids are a delta, with a step prompt that is NOT the
+    /// routed one, so whichever is reported says which write won.
+    fn prompt_steps(step_prompt: serde_json::Value) -> Vec<Annotated<ChatProcessorItem>> {
+        vec![
+            step(serde_json::json!({
+                "delta": {"content": "he"},
+                "token_ids": [10, 11],
+                "prompt_token_ids": step_prompt,
+            })),
+            step(serde_json::json!({
+                "delta": {"content": "llo"},
+                "token_ids": [12],
+                "finish_reason": "stop",
+            })),
+        ]
+    }
+
+    /// A media prompt is the case this field exists for. The routed capture holds one
+    /// placeholder per medium, so it is not engine-exact and cannot answer; the step's
+    /// expanded prompt is what the client gets.
     #[tokio::test]
-    async fn return_token_ids_reports_the_processor_prompt() {
+    async fn return_token_ids_reports_the_processor_prompt_for_media() {
+        let chunks = respond(
+            serde_json::json!({
+                "stream": true,
+                "return_token_ids": true,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "what is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}
+                ]}],
+            }),
+            prompt_steps(serde_json::json!([1, 9, 9, 9, 3])),
+        )
+        .await;
+
+        assert_eq!(
+            chunks[0]["prompt_token_ids"],
+            serde_json::json!([1, 9, 9, 9, 3]),
+            "the expanded prompt is the processor's, not the routed placeholder sequence"
+        );
+        for chunk in &chunks[1..] {
+            assert!(
+                chunk.get("prompt_token_ids").is_none(),
+                "the prompt is reported once, not on {chunk}"
+            );
+        }
+    }
+
+    /// A text prompt is not that case. Dynamo recorded the routed prompt as the
+    /// engine's before any step arrived, and the tracker keeps the first write, so the
+    /// step's field changes nothing. Both sequences are the processor's tokenization
+    /// in practice; this pins which one is reported when they disagree.
+    #[tokio::test]
+    async fn return_token_ids_keeps_the_routed_prompt_for_text() {
         let chunks = respond(
             serde_json::json!({"stream": true, "return_token_ids": true}),
-            vec![
-                step(serde_json::json!({
-                    "delta": {"content": "he"},
-                    "token_ids": [10, 11],
-                    "prompt_token_ids": [1, 2, 3],
-                })),
-                step(serde_json::json!({
-                    "delta": {"content": "llo"},
-                    "token_ids": [12],
-                    "finish_reason": "stop",
-                })),
-            ],
+            prompt_steps(serde_json::json!([7, 7, 7])),
         )
         .await;
 
         // The prompt rides the first chunk's root, once.
-        assert_eq!(chunks[0]["prompt_token_ids"], serde_json::json!([1, 2, 3]));
+        assert_eq!(
+            chunks[0]["prompt_token_ids"],
+            serde_json::json!([1, 2, 3]),
+            "the routed capture was recorded first and is already engine-exact"
+        );
         for chunk in &chunks[1..] {
             assert!(
                 chunk.get("prompt_token_ids").is_none(),

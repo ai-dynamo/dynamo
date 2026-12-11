@@ -1288,12 +1288,13 @@ class VllmProcessor:
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         sp = vllm_preproc.sampling_params
-        # vLLM's `return_token_ids` reports the prompt the engine ran. Dynamo does
-        # not tokenize on this path, so it has no sequence of its own and would
-        # otherwise omit the field. `vllm_preproc.prompt_token_ids` is what the
-        # engine core receives, so it lines up with the generated ids. Sent on the
-        # first step only: Dynamo keeps the first and the prompt would otherwise
-        # ride every chunk.
+        # vLLM's `return_token_ids` reports the prompt the engine ran.
+        # `vllm_preproc.prompt_token_ids` is what the engine core receives, so it
+        # lines up with the generated ids. Dynamo reads it only where its own record
+        # of the routed prompt is not already the engine's, which here means a media
+        # prompt; for a text prompt the routed capture wins and this is redundant.
+        # Sent on the first step only: Dynamo keeps the first value it has and the
+        # prompt would otherwise ride every chunk.
         #
         # UUID-only media is the exception. `_build_engine_inputs` drops it before
         # `process_inputs`, deliberately, so the worker's processor cache owns it
