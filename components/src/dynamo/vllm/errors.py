@@ -10,6 +10,9 @@ from collections.abc import AsyncIterator
 from typing import Any, TypeVar
 
 from vllm.exceptions import (
+    EngineFaultedError,
+    MaxQueuedTokensError,
+    QueueOverflowError,
     VLLMClientError,
     VLLMNotFoundError,
     VLLMUnprocessableEntityError,
@@ -18,7 +21,12 @@ from vllm.exceptions import (
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 from dynamo.common.constants import UUID_ONLY_VARIANT_KEY
-from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.llm.exceptions import (
+    HttpError,
+    InvalidArgument,
+    WorkerOverloaded,
+    WorkerUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +96,12 @@ async def _translate_vllm_client_errors(
             yield chunk
     except VLLMClientError as exc:
         raise vllm_client_error_to_http_error(exc) from exc
+    # vLLM gives these 503, which Dynamo reads as the whole pool being down.
+    # Only this worker is busy or faulted, so the router can retry elsewhere.
+    except (QueueOverflowError, MaxQueuedTokensError) as exc:
+        raise WorkerOverloaded(exc.message) from exc
+    except EngineFaultedError as exc:
+        raise WorkerUnavailable(exc.message) from exc
     except (ValueError, EngineGenerateError) as exc:
         if request is not None:
             if error := uuid_image_cache_miss_error(exc, request):
