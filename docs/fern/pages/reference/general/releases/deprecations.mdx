@@ -27,7 +27,7 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI and Anthropic HTTP requests dropped by router controlled delay report overload** ([#20124](https://github.com/ai-dynamo/dynamo/pull/20124)). When a request exhausts its policy class's queue time budget, these endpoints return the overload status configured by `DYN_HTTP_OVERLOAD_STATUS_CODE` (default 529) without a `Retry-After` header. An expired explicit queue deadline returns HTTP 429 on these endpoints.
 
-Native `/generate` and `/inference/v1/generate` return HTTP 429 for class-budget expiry at dispatch. System One returns HTTP 504. KServe gRPC completions and tensor inference return `RESOURCE_EXHAUSTED` with `request deadline exceeded` and record no frontend rejection.
+Other surfaces retain their v1.7 responses to class-budget expiry. Native `/generate` and `/inference/v1/generate` return HTTP 429 at dispatch. System One returns HTTP 504. KServe gRPC completions and tensor inference return `RESOURCE_EXHAUSTED` with `request deadline exceeded` and record no frontend rejection.
 
   > **Migrate:** Update clients and dashboards for the OpenAI and Anthropic HTTP endpoints to treat class-budget expiry as overload.
 
