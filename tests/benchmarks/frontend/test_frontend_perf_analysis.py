@@ -112,9 +112,7 @@ def test_compare_missing_candidate_result_has_no_verdict(
     compare_runs(tmp_path / "baseline", tmp_path / "candidate")
 
     row = _row(capsys.readouterr().out)
-    assert "MISSING" in row
-    assert "IMPROVED" not in row
-    assert "REGRESSION" not in row
+    assert row.split() == [POINT, "100.00", "-", "-", "10.00", "-", "-", "MISSING"]
 
 
 def test_compare_reports_regression_behind_metadata_json(

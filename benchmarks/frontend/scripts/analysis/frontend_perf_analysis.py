@@ -84,7 +84,6 @@ class TestPoint:
     prometheus: Optional[PrometheusSnapshot] = None
 
 
-# Latency keys compare_runs reads; a file without one holds no measurements.
 AIPERF_LATENCY_KEYS = ("time_to_first_token", "ttft", "inter_token_latency", "itl")
 
 
