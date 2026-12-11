@@ -197,30 +197,57 @@ func validateKnownGroveShape(target string, raw []byte) *ValueError {
 // topologyConstraint subtree. Invalid values return false and are reported by
 // ValidateValue separately.
 func WritesGroveTopology(target string, raw []byte) bool {
-	// Invalid values are reported by ValidateValue, not by composition detection.
-	root, err := decodeObject(raw, "")
+	value, err := groveTopologyJSON(target, raw)
+	return err == nil && value != nil
+}
+
+// GroveTopology is the effective constraint compared by Grove admission.
+type GroveTopology struct {
+	present   bool
+	name      string
+	required  grovev1alpha1.TopologyDomain
+	preferred grovev1alpha1.TopologyDomain
+}
+
+// EffectiveGroveTopology compares v1alpha1 inputs using Grove's effective pack domains.
+func EffectiveGroveTopology(target string, raw []byte) (GroveTopology, error) {
+	value, err := groveTopologyJSON(target, raw)
 	if err != nil {
-		return false
+		return GroveTopology{}, err
+	}
+	if value == nil {
+		return GroveTopology{}, nil
 	}
 
-	// Locate topology at the path owned by the registered target.
+	var constraint grovev1alpha1.TopologyConstraint
+	if err := json.Unmarshal(value, &constraint); err != nil {
+		return GroveTopology{}, err
+	}
+	return GroveTopology{present: true, name: constraint.TopologyName,
+		required: constraint.RequiredDomain(), preferred: constraint.PreferredDomain()}, nil
+}
+
+func groveTopologyJSON(target string, raw []byte) (json.RawMessage, error) {
+	root, err := decodeObject(raw, "")
+	if err != nil {
+		return nil, err
+	}
+
 	switch target {
 	case TargetPodCliqueSet:
 		spec, ok := childObject(root, "spec")
 		if !ok {
-			return false
+			return nil, nil
 		}
 		template, ok := childObject(spec, "template")
 		if !ok {
-			return false
+			return nil, nil
 		}
-		_, exists := template["topologyConstraint"]
-		return exists
+		return template["topologyConstraint"], nil
 	case TargetPodCliqueTemplateSpec, TargetPodCliqueScalingGroupConfig:
-		_, exists := root["topologyConstraint"]
-		return exists
+		return root["topologyConstraint"], nil
 	default:
-		return false
+		return nil, nil
 	}
 }
 
