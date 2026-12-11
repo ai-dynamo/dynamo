@@ -53,6 +53,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -4169,10 +4170,12 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 	for _, tt := range []struct {
 		name             string
 		selected, unused int32
+		staleSelected    bool
 	}{
 		{name: "both drained"},
 		{name: "unused still running", unused: 1},
 		{name: "selected still running", selected: 1},
+		{name: "selected recovery conflicts with a stale cache", selected: 1, staleSelected: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Build two owned sets with a shared component target of one group")
@@ -4188,7 +4191,31 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 				set.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))}
 				set.Annotations = map[string]string{dcdScaleDownRecoveryAnnotation: `{"generation":1,"replicas":1}`}
 			}
-			kubeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(dcd, sets[0], sets[1]).Build()
+			t.Log("Keep the selected set's informer observation stale during reconciliation")
+			staleSelected := tt.staleSelected
+			unusedPatches := 0
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(dcd, sets[0], sets[1]).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if set, ok := obj.(*leaderworkersetv1.LeaderWorkerSet); ok && staleSelected && key.Name == sets[0].Name {
+							set.Spec.Replicas = new(int32(0))
+							set.ResourceVersion = "1"
+						}
+						return nil
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if staleSelected && obj.GetName() == sets[0].Name {
+							return k8serrors.NewConflict(schema.GroupResource{Group: "leaderworkerset.x-k8s.io", Resource: "leaderworkersets"}, obj.GetName(), errors.New("stale selected set"))
+						}
+						if obj.GetName() == sets[1].Name {
+							unusedPatches++
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
 			reconciler := multinodeLWSTestReconciler()
 			reconciler.Client = kubeClient
 			reconciler.RuntimeConfig.Gate = features.Gates{Checkpoint: true, LWS: true}
@@ -4196,10 +4223,26 @@ func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
 			t.Log("Reconcile the failed render and check recovery stays within the component target")
 			_, err := reconciler.reconcileLeaderWorkerSetResources(context.Background(), dcd)
 			require.Error(t, err)
+			if tt.staleSelected {
+				require.True(t, k8serrors.IsConflict(err))
+				require.Zero(t, unusedPatches, "a failed selected write must not recover its sibling")
+			}
+
+			t.Log("Observe the current sets and retry after the cache catches up")
+			staleSelected = false
 			for _, set := range sets {
 				require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKeyFromObject(set), set))
 			}
 			require.Equal(t, int32(1), *sets[0].Spec.Replicas+*sets[1].Spec.Replicas)
+			if tt.staleSelected {
+				_, err = reconciler.reconcileLeaderWorkerSetResources(context.Background(), dcd)
+				require.Error(t, err)
+				require.False(t, k8serrors.IsConflict(err))
+				for _, set := range sets {
+					require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKeyFromObject(set), set))
+				}
+				require.Equal(t, int32(1), *sets[0].Spec.Replicas+*sets[1].Spec.Replicas)
+			}
 		})
 	}
 }

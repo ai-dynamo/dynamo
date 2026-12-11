@@ -502,7 +502,8 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		// Include the other owned name until its observed replicas have drained.
 		scaleErr = stderrors.Join(scaleErr, readErr)
 		if unusedFound {
-			if *dynamoComponentDeployment.Spec.Replicas == 0 || unused.Annotations[dcdScaleDownRecoveryAnnotation] != "" {
+			// A failed selected write leaves its replica budget uncertain until the cache catches up.
+			if target == 0 || (scaleErr == nil && unused.Annotations[dcdScaleDownRecoveryAnnotation] != "") {
 				var unusedScaled bool
 				unusedTarget := target
 				if found {
