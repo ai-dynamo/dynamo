@@ -784,6 +784,26 @@ impl PrefillRouter {
                              router owns the request classifier, and a bypass to decode would \
                              skip classification and the dispatch gate"
                         );
+                    } else if router_ref.conditional_disagg_policy.is_enabled()
+                        && router_ref.queueing_configured
+                        && router_ref
+                            .conditional_disagg_decode_busy_threshold
+                            .is_none()
+                    {
+                        // With the decode busy threshold set, a bypass goes only to a decode
+                        // worker under it, and a request for a busier one takes the remote
+                        // prefill path and its queue.
+                        tracing::warn!(
+                            model_name = %router_ref.model_name,
+                            namespace = %router_ref.namespace,
+                            %endpoint_id,
+                            "Conditional disaggregation is enabled with request queueing and no \
+                             decode busy threshold: a request that bypasses remote prefill is \
+                             not queued, because it skips the prefill hop's queue and the decode \
+                             set's queue is a pass-through. Set `decode_busy_threshold` in \
+                             `--router-conditional-disagg-config` to keep such requests off busy \
+                             decode workers"
+                        );
                     }
                     router_ref.binding.store(Some(Arc::new(binding)));
                     router_ref

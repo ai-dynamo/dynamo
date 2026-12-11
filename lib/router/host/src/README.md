@@ -212,6 +212,12 @@ dispatch gate. `PrefillRouter` warns once per activation when conditional disagg
 enabled but suppressed. A retry that carries a parked classifier lifecycle is not bypassed
 either, on any binding: `PrefillRouter` resumes the lifecycle on the remote prefill path.
 
+A bypassed request is not queued. It skips the prefill hop, whose queue admits disaggregated
+requests, and the decode set's queue is a pass-through; only the policy's decode busy
+threshold (step 4) and the router-wide reject thresholds stand between it and a busy decode
+worker. `PrefillRouter` warns once per activation when conditional disaggregation and request
+queueing are both configured and the policy sets no decode busy threshold.
+
 Encoder handoffs that require Prefill, or lack producer release support, cannot bypass
 an active Prefill pool. Raw media stays on Prefill after an optional Encode failure or when
 Prefill requires encoder output; ordinary P/D media bypass is unchanged. A changed binding
