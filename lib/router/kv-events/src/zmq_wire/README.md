@@ -82,15 +82,15 @@ keep their own handling: native identifiers hash as their placeholder tokens,
 and a raw key excludes its block and the blocks after it. A list of integers
 from 0 to 255, or an empty list, decodes as a raw key.
 
-Any other key folds into its block's hash seed, so no request reproduces that
-block's local hash: an untagged salt, an unmatched string, a number or boolean,
-or a key of any other shape, which no longer fails the batch. A list whose
-length differs from the block count folds every block.
+Any other key folds its block: the block's local hash is mixed with its engine
+hash, so no request reproduces it, and blocks that differ only in such a key
+stay apart in the index. That covers an untagged salt, an unmatched string, a
+number or boolean, and a key of any other shape, which no longer fails the
+batch. A list whose length differs from the block count folds every block.
 
 The fold sees only an event's own `extra_keys`: vLLM's OffloadingConnector
 republishes CPU copies of device blocks without them, so those copies keep plain
-hashes. `lookahead_token_ids`, which EAGLE and MTP workers hash, are still
-ignored.
+hashes.
 
 Folded hashes exist only on the event side and are not part of the request
 hashing contract.

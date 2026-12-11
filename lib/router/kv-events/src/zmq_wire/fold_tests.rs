@@ -81,12 +81,6 @@ impl Store {
         Self::with_blocks(100, None, 3)
     }
 
-    /// `count` full blocks chained under the last block of `parent`.
-    fn child_of(parent: &Store, count: usize) -> Self {
-        let last = *parent.hashes.last().unwrap();
-        Self::with_blocks(last + 1, Some(last), count)
-    }
-
     fn with_blocks(first_hash: u64, parent: Option<u64>, count: usize) -> Self {
         let hashes: Vec<u64> = (first_hash..first_hash + count as u64).collect();
         let tokens = hashes
@@ -207,7 +201,7 @@ fn decode(bytes: &[u8]) -> RawKvEvent {
     from_slice(bytes).expect("the event decodes")
 }
 
-fn folds(raw: &RawKvEvent) -> Option<&[u64]> {
+fn folds(raw: &RawKvEvent) -> Option<&[bool]> {
     let RawKvEvent::BlockStored {
         extra_key_folds, ..
     } = raw
@@ -218,7 +212,7 @@ fn folds(raw: &RawKvEvent) -> Option<&[u64]> {
 }
 
 fn folded_blocks(store: &Store, form: Form) -> Option<Vec<bool>> {
-    folds(&decode(&store.encode(form))).map(|folds| folds.iter().map(|&fold| fold != 0).collect())
+    folds(&decode(&store.encode(form))).map(<[bool]>::to_vec)
 }
 
 /// Apply a chain of stores to one normalizer; returns the local hashes each store indexes.
@@ -510,8 +504,8 @@ fn unknown_key_shapes_decode_and_keep_the_batch() {
                 .unwrap_or_else(|error| panic!("{shape} ({form:?}): {error}"));
             let [stored, removed] = <[RawKvEvent; 2]>::try_from(decoded.events).unwrap();
             assert_eq!(
-                folds(&stored).map(|folds| folds.iter().map(|&fold| fold != 0).collect()),
-                Some(vec![false, true, false]),
+                folds(&stored),
+                Some(&[false, true, false][..]),
                 "{shape} ({form:?})"
             );
 
@@ -549,48 +543,21 @@ fn byte_lists_decode_as_raw_keys() {
 }
 
 #[test]
-fn opaque_keys_hash_by_value_and_report_their_tag() {
-    fn opaque(bytes: &[u8]) -> OpaqueExtraKey {
+fn opaque_keys_report_their_tag() {
+    fn tag(bytes: &[u8]) -> String {
         match from_slice::<ExtraKeyItem>(bytes).unwrap() {
-            ExtraKeyItem::Opaque(key) => key,
+            ExtraKeyItem::Opaque(key) => key.tag,
             other => panic!("expected an opaque key, got {other:?}"),
         }
     }
-    // `[nil, 5]` and `[nil, -1]`, each integer in its shortest and in a 64-bit encoding.
-    let five = [
-        opaque(&[0x92, 0xc0, 0x05]),
-        opaque(&[0x92, 0xc0, 0xcf, 0, 0, 0, 0, 0, 0, 0, 5]),
-        opaque(&[0x92, 0xc0, 0xd3, 0, 0, 0, 0, 0, 0, 0, 5]),
-    ];
-    assert!(five.iter().all(|key| *key == five[0]));
-    let minus_one = [
-        opaque(&[0x92, 0xc0, 0xff]),
-        opaque(&[
-            0x92, 0xc0, 0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        ]),
-    ];
-    assert_eq!(minus_one[0], minus_one[1]);
-    assert_ne!(five[0].digest, minus_one[0].digest);
-
     let encode = |value: Value| to_vec(&value).unwrap();
-    assert_eq!(
-        opaque(&encode(json!(["future_key", 1, 2]))).tag,
-        "future_key"
-    );
-    assert_eq!(opaque(&encode(Value::Null)).tag, "nil");
-    assert_eq!(opaque(&encode(json!({"k": "v"}))).tag, "map");
-    assert_eq!(opaque(&encode(json!([["nested"], 1]))).tag, "seq");
-    let long_tag = opaque(&encode(json!(["é".repeat(40), 1, 2]))).tag;
-    assert_eq!(long_tag, "é".repeat(32));
-    assert_ne!(
-        opaque(&encode(json!({"k": "v"}))).digest,
-        opaque(&encode(json!({"k": "w"}))).digest
-    );
-    // Changing this changes the hashes workers publish.
-    assert_eq!(
-        opaque(&encode(json!({"k": "v"}))).digest,
-        0x4c13_b001_5255_f9cc
-    );
+    assert_eq!(tag(&encode(json!(["future_key", 1, 2]))), "future_key");
+    assert_eq!(tag(&encode(Value::Null)), "nil");
+    assert_eq!(tag(&encode(json!({"k": "v"}))), "map");
+    assert_eq!(tag(&encode(json!([["nested"], 1]))), "seq");
+    assert_eq!(tag(&encode(json!(["é".repeat(40), 1, 2]))), "é".repeat(32));
+    // A msgpack extension: `fixext1` of type 1.
+    assert_eq!(tag(&[0xd4, 0x01, 0x00]), "seq");
 }
 
 #[test]
@@ -628,51 +595,18 @@ fn folds_stay_aligned_when_exclusion_cuts_a_store() {
     }
 }
 
-/// A folded block's seed mixes the fold digest with the event's salt seed, so the
-/// namespace and LoRA still separate folded blocks.
+/// A folded hash mixes in the block's engine hash, so blocks that differ only in
+/// a folded key, which the engine hashes apart, take separate index positions.
+/// The blocks after them keep plain hashes.
 #[test]
-fn folded_hashes_keep_the_salt_seed() {
-    for form in FORMS {
-        let block0 = |store: Store| index_one(&store, form)[0];
-        let root_keys = |first: BlockKeys| Store::root().keys(vec![first, None, None]);
-        let tagged_and_seven = block0(root_keys(block([salt_tag("tenant-a"), json!(7)])));
-        let tagged_b_and_seven = block0(root_keys(block([salt_tag("tenant-b"), json!(7)])));
-        let seven = block0(root_keys(block([json!(7)])));
-        let tagged = block0(root_keys(block([salt_tag("tenant-a")])));
-        assert_ne!(tagged_and_seven, seven);
-        assert_ne!(tagged_and_seven, tagged);
-        assert_ne!(tagged_and_seven, tagged_b_and_seven);
-
-        let lora_only = block0(root_keys(block([json!("adapter-a")])).lora("adapter-a"));
-        let lora_and_salt =
-            block0(root_keys(block([json!("adapter-a"), json!("tenant-a")])).lora("adapter-a"));
-        let salt_only = block0(root_keys(block([json!("tenant-a")])));
-        assert_ne!(lora_and_salt, lora_only);
-        assert_ne!(lora_and_salt, salt_only);
-
-        // A child inherits its root's namespace, and its own fold applies on top.
-        let salted_root = root_keys(block([salt_tag("tenant-a")]));
-        let child = |root: &Store| Store::child_of(root, 2).keys(vec![block([json!(7)]), None]);
-        let salted = index(&[salted_root.clone(), child(&salted_root)], form);
-        let plain = index(&[Store::root(), child(&Store::root())], form);
-        assert_ne!(salted[1][0], plain[1][0]);
-        assert_eq!(
-            salted[1][1],
-            request(&child(&salted_root).tokens, None, Some("tenant-a"))[1]
-        );
-    }
-}
-
-#[test]
-fn folded_block_hash_is_pinned() {
-    // Changing this changes the hashes workers publish.
+fn folded_hashes_mix_in_the_engine_hash() {
     for form in FORMS {
         let store = Store::root().keys(vec![block([json!("tenant-a")]), None, None]);
-        assert_eq!(
-            index_one(&store, form)[0],
-            LocalBlockHash(0xf952_76b8_fb45_c13d),
-            "{form:?}"
-        );
+        let mut rehashed = store.clone();
+        rehashed.hashes = vec![200, 201, 202];
+        let (indexed, reindexed) = (index_one(&store, form), index_one(&rehashed, form));
+        assert_ne!(indexed[0], reindexed[0], "{form:?}");
+        assert_eq!(indexed[1..], reindexed[1..], "{form:?}");
     }
 }
 

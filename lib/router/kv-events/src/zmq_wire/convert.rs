@@ -9,15 +9,13 @@ use crate::event::{
 };
 use crate::placement::{Placement, PlacementEvent};
 use crate::residency::StorageTier;
+use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
-use dynamo_kv_hashing::routing::{
-    BlockHashOptions, compute_block_hash_for_seq, compute_block_hash_for_seq_with_seed,
-};
-use dynamo_kv_hashing::{ExternalSequenceBlockHash, compute_salt_hash};
+use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use rustc_hash::FxHashSet;
 
-use super::extra_keys::fold_block_seed;
+use super::extra_keys::fold_block_hash;
 use super::types::{BlockHashValue, Locality, RawKvEvent};
 
 /// Stores up to this many hashes are checked for a repeat in place.
@@ -434,19 +432,18 @@ pub fn create_stored_block_from_parts(
         token_ids,
         options,
         requires_exact_mm_mapping,
-        None,
+        false,
     )
 }
 
-/// `unmapped_key_fold` is the block's non-zero digest from
-/// [`super::extra_keys::unmapped_extra_key_folds`], if it has one.
+/// `fold` is the block's flag from [`super::extra_keys::unmapped_extra_key_folds`].
 fn create_stored_block_from_parts_with_video_context(
     kv_block_size: u32,
     block_hash: u64,
     token_ids: &[u32],
     options: StoredBlockOptions<'_>,
     requires_exact_mm_mapping: bool,
-    unmapped_key_fold: Option<u64>,
+    fold: bool,
 ) -> KvCacheStoredBlockData {
     let StoredBlockOptions {
         lora_name,
@@ -498,26 +495,19 @@ fn create_stored_block_from_parts_with_video_context(
     } else {
         None
     };
-    let hashed_tokens = normalized_tokens.as_deref().unwrap_or(token_ids);
-    let hash_options = BlockHashOptions {
-        block_mm_infos: fallback_mm_infos.as_deref(),
-        lora_name,
-        cache_namespace,
-        lookahead_tokens,
-    };
-    let tokens_hash = match unmapped_key_fold {
-        None => compute_block_hash_for_seq(hashed_tokens, kv_block_size, hash_options),
-        Some(fold) => {
-            let base_seed = compute_salt_hash(cache_namespace, lora_name)
-                .expect("string salt derivation is infallible");
-            compute_block_hash_for_seq_with_seed(
-                hashed_tokens,
-                kv_block_size,
-                hash_options,
-                fold_block_seed(base_seed, fold),
-            )
-        }
-    }[0];
+    let mut tokens_hash = compute_block_hash_for_seq(
+        normalized_tokens.as_deref().unwrap_or(token_ids),
+        kv_block_size,
+        BlockHashOptions {
+            block_mm_infos: fallback_mm_infos.as_deref(),
+            lora_name,
+            cache_namespace,
+            lookahead_tokens,
+        },
+    )[0];
+    if fold {
+        tokens_hash = fold_block_hash(tokens_hash, block_hash);
+    }
 
     tracing::trace!(
         "Creating stored block: external_block_hash={}, tokens_hash={}, token_ids={:?}, kv_block_size={}, mm_extra_info={:?}",
@@ -579,7 +569,7 @@ fn create_stored_blocks_with_folds(
     lookahead_tokens: Option<u32>,
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
-    extra_key_folds: Option<&[u64]>,
+    extra_key_folds: Option<&[bool]>,
 ) -> Vec<KvCacheStoredBlockData> {
     let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
 
@@ -617,10 +607,7 @@ fn create_stored_blocks_with_folds(
         let mm_extra_info = block_mm_infos
             .and_then(|infos| infos.get(block_idx))
             .and_then(|opt| opt.clone());
-        let unmapped_key_fold = extra_key_folds
-            .and_then(|folds| folds.get(block_idx))
-            .copied()
-            .filter(|&fold| fold != 0);
+        let fold = extra_key_folds.and_then(|folds| folds.get(block_idx)) == Some(&true);
 
         blocks.push(create_stored_block_from_parts_with_video_context(
             kv_block_size,
@@ -635,7 +622,7 @@ fn create_stored_blocks_with_folds(
                 video_token_id,
             },
             requires_exact_mm_mapping,
-            unmapped_key_fold,
+            fold,
         ));
         token_offset += *num_tokens_it as usize;
     }
