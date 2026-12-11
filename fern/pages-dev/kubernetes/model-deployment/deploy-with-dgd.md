@@ -11,6 +11,8 @@ This guide walks through authoring that spec end to end: choose a model, pick a 
 
 The examples use the `nvidia.com/v1beta1` API: `spec.components` is a list, and each component carries a standard Kubernetes `podTemplate`. (The older `nvidia.com/v1alpha1` API used a `spec.services` map with `extraPodSpec`; the operator still serves it and converts between the two.)
 
+The examples run in-process workers. For workers that run as a sidecar beside a stock engine image, see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md).
+
 ## Prerequisites
 
 Before authoring a DGD, make sure you have:

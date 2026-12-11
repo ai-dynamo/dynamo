@@ -1585,7 +1585,6 @@
       "description": "Dynamo Sidecar, which runs Dynamo beside a stock SGLang, TensorRT-LLM, or vLLM engine",
       "meta": "CPU-only · AMD64/ARM64",
       "href": "https://catalog.ngc.nvidia.com/orgs/nvidia/teams/ai-dynamo/containers/dynamo-sidecar/tags",
-      "badge": "Experimental",
       "tags": [
         {
           "label": "1.7.1",
