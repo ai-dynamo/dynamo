@@ -56,8 +56,6 @@ use std::sync::Arc;
 
 use dynamo_kv_router::plugins::prelude::*;
 
-use crate::default::softmax_sample_index;
-
 /// Policy type selected under a `worker_selection` role.
 pub const POLICY_TYPE: &str = "dynamo-sita";
 
@@ -814,13 +812,10 @@ impl WorkerPicker for SitaPicker {
                     "no eligible worker in band",
                 ));
             }
-            let mut probabilities = Vec::new();
-            let index = softmax_sample_index(
-                &rows,
-                |&row| candidates[row].cost(),
+            let index = softmax_sample(
+                rows.iter().map(|&row| candidates[row].cost()),
                 self.temperature,
                 fastrand::f64(),
-                &mut probabilities,
             );
             return Ok(rows[index]);
         }
@@ -842,6 +837,46 @@ impl WorkerPicker for SitaPicker {
         }
         best_row.ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker in band"))
     }
+}
+
+/// Softmax-sample an index from `costs`, lower cost more likely, normalized by the cost range the
+/// same way the default picker does.
+fn softmax_sample(
+    costs: impl Iterator<Item = f64> + Clone,
+    temperature: f64,
+    sample: f64,
+) -> usize {
+    let (min_cost, max_cost) = costs
+        .clone()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), cost| {
+            (lo.min(cost), hi.max(cost))
+        });
+    let count = costs.clone().count();
+    let weights: Vec<f64> = if min_cost == max_cost {
+        vec![1.0; count]
+    } else {
+        let range = max_cost - min_cost;
+        let magnitude = if range.is_finite() {
+            1.0
+        } else {
+            min_cost.abs().max(max_cost.abs())
+        };
+        let min_normalized = min_cost / magnitude;
+        let scale = -1.0 / ((max_cost / magnitude - min_normalized) * temperature);
+        let max_scaled = min_normalized * scale;
+        costs
+            .map(|cost| (cost / magnitude * scale - max_scaled).exp())
+            .collect()
+    };
+    let sum: f64 = weights.iter().sum();
+    let mut cumulative = 0.0;
+    for (index, weight) in weights.iter().enumerate() {
+        cumulative += weight / sum;
+        if sample <= cumulative {
+            return index;
+        }
+    }
+    count - 1
 }
 
 // ---------------------------------------------------------------------------------------------
