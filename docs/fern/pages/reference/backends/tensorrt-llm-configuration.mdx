@@ -7,6 +7,8 @@ subtitle: Field reference for the Dynamo-specific CLI flags and environment vari
 
 `DynamoTrtllmConfig` holds the Dynamo-specific configuration for the TensorRT-LLM backend (`python -m dynamo.trtllm`). Every field, type, default, and choice on this page comes from the [`DynamoTrtllmArgGroup` and `DynamoTrtllmConfig`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/trtllm/backend_args.py) definitions. For features and operational details, see the [TensorRT-LLM Reference Guide](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/reference-guide.md).
 
+These flags configure the in-process worker. A sidecar worker runs a stock TensorRT-LLM server and takes its own flags; see [TensorRT-LLM Sidecar](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md).
+
 <Note>
   Unlike the vLLM and SGLang backends, TensorRT-LLM's parallelism, batch limits, and KV cache sizing have first-class Dynamo flags on this page. A YAML file passed with `--extra-engine-args`, or `--override-engine-args` (an inline JSON object string), can set the same engine arguments, along with low-level engine settings that have no flag. [Engine argument precedence](#engine-argument-precedence) lists which value the engine uses when more than one source sets an argument. The flags on this page plus the cross-cutting [Dynamo Runtime](../components/runtime-configuration.mdx) flags (`--namespace`, `--endpoint`, tool/reasoning parsers) form the complete Dynamo configuration surface for this backend.
 </Note>

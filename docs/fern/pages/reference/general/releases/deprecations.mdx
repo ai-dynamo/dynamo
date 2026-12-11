@@ -385,6 +385,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Upgrade such workers. Otherwise, register them with an explicit `worker_type` and move the engine limit from the top-level `context_length` into `runtime_config.context_length`; without it, the card's context length is `0`.
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the flat Planner Sweeper preset fields**, deprecated since v1.5.0. The Dynamo Planner search space of the AISimulate Sweeper no longer accepts a bare list for `scaling_policy`, `fpm_sampling`, or `load_sensitivity`, or the `load_predictor_candidates` field. A sweep config that uses them now fails validation instead of being upgraded with a `FutureWarning`. A Sweeper plan whose state was written before v1.5.0 stores the flat fields, so it no longer materializes; generate the search space again.
+
+  > **Migrate:** Nest the choices under each group's `preset` field: `scaling_policy: {preset: [...]}`, `fpm_sampling: {preset: [...]}`, `load_sensitivity: {preset: [...]}`, and `load_predictor: {preset: [...]}` in place of `load_predictor_candidates: [...]`. See [Dynamo Providers](../../../developer-guide/knowledge-base/modular-components/ai-simulate-experimental/sweeper-experimental/dynamo-integration.md#dynamo-providers).
+
 <a id="v171"></a>
 
 ## v1.7.1 - Dec 3, 2026

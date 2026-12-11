@@ -30,11 +30,18 @@ nothing here touches the network.
 
 from __future__ import annotations
 
+import http.client
+import io
+import json
 import re
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
+import yaml
 
 # Allow `import pr_issue_link` when pytest runs from the repo root.
 sys.path.insert(0, str(Path(__file__).parent))
@@ -77,7 +84,6 @@ class FakeApi:
         default_linear: tuple[bool, bool] = (False, True),
         write_access: bool = False,
         projects: dict[str, tuple[bool, bool]] | None = None,
-        branch_cut: tuple[bool, bool] = (True, True),
     ) -> None:
         self.github = github or {}
         self.deps = set(deps or ())
@@ -90,11 +96,11 @@ class FakeApi:
         self.github_calls: list[str] = []
         self.repo_calls: list[str] = []
         self.linear_calls: list[str] = []
+        self.linear_auth_headers: list[str] = []
         self.permission_calls: list[str] = []
         self.projects = projects or {}
         self.project_calls: list[str] = []
-        self.branch_cut = branch_cut
-        self.branch_calls: list[str] = []
+        self.project_auth_headers: list[str] = []
 
     def verify_github_issue(
         self, repo: str, number: str, token: str
@@ -108,25 +114,23 @@ class FakeApi:
         self.repo_calls.append(repo)
         return self.repos.get(repo, (True, True))
 
-    def verify_linear_issue(self, identifier: str, api_key: str) -> tuple[bool, bool]:
+    def verify_linear_issue(
+        self, identifier: str, auth_header: str
+    ) -> tuple[bool, bool]:
         self.linear_calls.append(identifier)
+        self.linear_auth_headers.append(auth_header)
         return self.linear.get(identifier, self.default_linear)
 
     def linear_issue_has_project(
-        self, identifier: str, api_key: str
+        self, identifier: str, auth_header: str
     ) -> tuple[bool, bool]:
         self.project_calls.append(identifier)
+        self.project_auth_headers.append(auth_header)
         return self.projects.get(identifier, (True, True))
 
     def has_repo_write_permission(self, repo: str, username: str, token: str) -> bool:
         self.permission_calls.append(f"{repo}:{username}")
         return self.write_access
-
-    def release_branch_cut(
-        self, repo: str, branch: str, token: str
-    ) -> tuple[bool, bool]:
-        self.branch_calls.append(branch)
-        return self.branch_cut
 
 
 def run(
@@ -143,11 +147,11 @@ def run(
     monkeypatch.setattr(
         pr_issue_link, "has_repo_write_permission", api.has_repo_write_permission
     )
-    monkeypatch.setattr(pr_issue_link, "release_branch_cut", api.release_branch_cut)
     # The runner sets GITHUB_STEP_SUMMARY; leaving it set would make these
     # tests append to the real job summary.
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
-    monkeypatch.delenv("BLOCKING_BRANCH", raising=False)
+    monkeypatch.delenv("LINEAR_CLIENT_ID", raising=False)
+    monkeypatch.delenv("LINEAR_CLIENT_SECRET", raising=False)
     for key, value in {**ENV_DEFAULTS, **env}.items():
         monkeypatch.setenv(key, value)
     return pr_issue_link.main(), api
@@ -559,44 +563,12 @@ def test_invisible_cross_repo_reference_is_reported_not_passed(
     assert "cannot see" in out
 
 
-def test_missing_link_fails_once_the_release_branch_is_cut(
+def test_missing_link_fails(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    api = FakeApi(branch_cut=(True, True))
-    code, api = run(monkeypatch, api, BLOCKING_BRANCH="release/1.7.0")
+    code, _ = run(monkeypatch)
     assert code == 1
-    assert api.branch_calls == ["release/1.7.0"]
-    assert "`release/1.7.0` has been cut" in capsys.readouterr().out
-
-
-def test_missing_link_passes_with_a_warning_before_the_cut(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    api = FakeApi(branch_cut=(False, True))
-    code, _ = run(monkeypatch, api, BLOCKING_BRANCH="release/1.7.0")
-    out = capsys.readouterr().out
-    assert code == 0
-    assert "### PR issue link: missing" in out
-    assert "advisory until `release/1.7.0` is cut" in out
-    assert "::warning::" in out
-
-
-def test_an_unreadable_branch_state_fails_open(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    api = FakeApi(branch_cut=(False, False))
-    code, _ = run(monkeypatch, api)
-    assert code == 0
-    assert "Could not confirm whether `release/1.7.0` exists" in capsys.readouterr().out
-
-
-def test_a_linked_pull_request_never_reads_the_branch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    api = FakeApi(github={f"{REPO}#123": (True, True)})
-    code, api = run(monkeypatch, api, PR_BODY="Fixes #123")
-    assert code == 0
-    assert api.branch_calls == []
+    assert "### PR issue link: missing" in capsys.readouterr().out
 
 
 def test_summary_is_appended_to_the_step_summary_file(
@@ -607,7 +579,6 @@ def test_summary_is_appended_to_the_step_summary_file(
     monkeypatch.setattr(pr_issue_link, "verify_github_issue", api.verify_github_issue)
     monkeypatch.setattr(pr_issue_link, "repo_visible", api.repo_visible)
     monkeypatch.setattr(pr_issue_link, "verify_linear_issue", api.verify_linear_issue)
-    monkeypatch.setattr(pr_issue_link, "release_branch_cut", api.release_branch_cut)
     for key, value in {**ENV_DEFAULTS, "PR_BODY": "Fixes #123"}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
@@ -689,6 +660,34 @@ def test_fork_linear_overflow_does_not_mask_a_github_outage(
 # ------------------------------------------------------------------
 
 
+def _workflow_triggers(workflow: str) -> set[str]:
+    """Return the event names under `on:` in a workflow file."""
+    data = yaml.safe_load(workflow)
+    assert isinstance(data, dict), "the workflow is not a YAML mapping"
+    triggers = data.get("on") if "on" in data else data.get(True)
+    if isinstance(triggers, str):
+        result = {triggers}
+    elif isinstance(triggers, list):
+        result = {str(event) for event in triggers}
+    elif isinstance(triggers, dict):
+        result = {str(event) for event in triggers}
+    else:
+        result = set()
+    assert result, "the workflow has no `on:` triggers"
+    return result
+
+
+def _workflow_job_names(workflow: str) -> set[str]:
+    """Return the explicit `name:` values of jobs in a workflow file."""
+    data = yaml.safe_load(workflow)
+    assert isinstance(data, dict), "the workflow is not a YAML mapping"
+    return {
+        str(job.get("name"))
+        for job in (data.get("jobs") or {}).values()
+        if isinstance(job, dict) and job.get("name") is not None
+    }
+
+
 def test_the_check_runs_only_against_main() -> None:
     """A branch cut for a release must not be subject to this check.
 
@@ -704,38 +703,39 @@ def test_the_check_runs_only_against_main() -> None:
     assert "branches: [main]" in block.group(1)
 
 
-# ------------------------------------------------------------------
-# The blocking branch, which lives in three files a human edits
-# ------------------------------------------------------------------
+def test_the_workflow_cancels_stale_runs_per_pr() -> None:
+    """Rapid edits must cancel older in-flight runs for the same PR."""
+    data = yaml.safe_load((Path(__file__).parent / "pr-issue-link.yml").read_text())
+    concurrency = data.get("concurrency")
+    assert isinstance(concurrency, dict)
+    assert concurrency.get("cancel-in-progress") is True
+    assert "github.event.pull_request.number" in str(concurrency.get("group", ""))
 
 
-def test_the_template_and_the_workflow_name_the_same_blocking_branch() -> None:
-    """Nothing else keeps the three copies in step.
+def test_the_workflow_triggers_only_on_pull_request_target() -> None:
+    """Only `pr-issue-link.yml` may define `Require an issue link`, on `pull_request_target` only.
 
-    `BLOCKING_BRANCH` decides when the check starts failing and names the
-    branch in the message a contributor sees. The pull request template
-    carries the same branch so they read it before it fails, and the script
-    repeats it as a default for any run that does not set the variable.
-    If the switch-on release moves and only one copy changes, the template
-    names the wrong release, or the script gates on one the workflow never
-    chose.
+    Every trigger in the same workflow file creates a check run for every job
+    in that file. A non-`pull_request_target` event (such as `create` or
+    `pull_request`) evaluates `check-issue-link` as `skipped`, and GitHub
+    treats `skipped` as passing for required status checks, which masks a
+    prior failure on the same head commit. Any second workflow emitting the
+    same check name would do the same.
     """
     workflows = Path(__file__).parent
-    workflow = (workflows / "pr-issue-link.yml").read_text()
-    template = (workflows.parent / "pull_request_template.md").read_text()
-    script = (workflows / "pr_issue_link.py").read_text()
-    match = re.search(r'BLOCKING_BRANCH:\s*"(release/\d+\.\d+\.\d+)"', workflow)
-    assert match, "the workflow does not set BLOCKING_BRANCH"
-    branch = match.group(1)
-    assert f"becomes required when `{branch}` is cut" in template
-    default = re.search(
-        r'os\.environ\.get\(\s*"BLOCKING_BRANCH",\s*"(release/[^"]+)"', script
-    )
-    assert default, "the script does not default BLOCKING_BRANCH"
-    assert default.group(1) == branch
-    recheck = re.search(r"github\.event\.ref == '([^']+)'", workflow)
-    assert recheck, "the recheck-at-cut job does not name a branch"
-    assert recheck.group(1) == branch
+    check_workflow = (workflows / "pr-issue-link.yml").read_text()
+    assert _workflow_triggers(check_workflow) == {"pull_request_target"}
+
+    tests_workflow = (workflows / "pr-issue-link-tests.yml").read_text()
+    assert _workflow_triggers(tests_workflow) == {"pull_request"}
+
+    files = sorted(workflows.glob("*.yml")) + sorted(workflows.glob("*.yaml"))
+    definers = [
+        path.name
+        for path in files
+        if "Require an issue link" in _workflow_job_names(path.read_text())
+    ]
+    assert definers == ["pr-issue-link.yml"]
 
 
 # ------------------------------------------------------------------
@@ -899,37 +899,258 @@ def test_github_issue_link_skips_the_project_lookup(
     assert api.project_calls == []
 
 
+# ------------------------------------------------------------------
+# Linear OAuth2 client credentials
+# ------------------------------------------------------------------
+
+
+def test_fetch_linear_token_exchanges_client_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[urllib.request.Request] = []
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"access_token": "tok-123"}).encode()
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 20) -> FakeResponse:
+        seen.append(req)
+        assert timeout == 20
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    assert pr_issue_link.fetch_linear_token("cid", "csec") == "tok-123"
+    assert len(seen) == 1
+    req = seen[0]
+    assert req.full_url == "https://api.linear.app/oauth/token"
+    assert req.get_header("Content-type") == "application/x-www-form-urlencoded"
+    assert isinstance(req.data, bytes)
+    assert urllib.parse.parse_qs(req.data.decode()) == {
+        "grant_type": ["client_credentials"],
+        "client_id": ["cid"],
+        "client_secret": ["csec"],
+        "scope": ["read"],
+    }
+
+
 @pytest.mark.parametrize(
-    ("statuses", "expected", "calls"),
+    "outcome",
     [
-        ([200], (True, True), 1),
-        ([404], (False, True), 1),
-        ([429, 200], (True, True), 2),
-        ([503, 0, 404], (False, True), 3),
-        ([403, 429, 502], (False, False), 3),
+        urllib.error.URLError("offline"),
+        http.client.IncompleteRead(b"partial"),
+        urllib.error.HTTPError(
+            "https://api.linear.app/oauth/token", 401, "Unauthorized", {}, io.BytesIO()
+        ),
+        b"not json",
+        b'{"access_token": 123}',
+        b"{}",
     ],
 )
-def test_branch_lookup_retries_before_failing_open(
-    monkeypatch: pytest.MonkeyPatch,
-    statuses: list[int],
-    expected: tuple[bool, bool],
-    calls: int,
+def test_fetch_linear_token_returns_empty_on_error(
+    monkeypatch: pytest.MonkeyPatch, outcome: Exception | bytes
 ) -> None:
-    seen: list[str] = []
-    replies = iter(statuses)
+    class FakeResponse:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
 
-    def fake_http_json(url: str, **_: object) -> tuple[int, dict]:
-        seen.append(url)
-        return next(replies), {}
+        def __enter__(self) -> FakeResponse:
+            return self
 
-    monkeypatch.setattr(pr_issue_link, "http_json", fake_http_json)
-    slept: list[float] = []
+        def __exit__(self, *_: object) -> None:
+            return None
 
-    result = pr_issue_link.release_branch_cut(
-        REPO, "release/1.7.0", "token", sleep=slept.append
+        def read(self) -> bytes:
+            return self.payload
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 20) -> FakeResponse:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return FakeResponse(outcome)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert pr_issue_link.fetch_linear_token("cid", "csec") == ""
+
+
+def test_resolve_linear_auth_prefers_oauth_and_falls_back_to_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
+    assert (
+        pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key")
+        == "Bearer oauth-tok"
     )
 
-    assert result == expected
-    assert len(seen) == calls
-    assert len(slept) == calls - 1
-    assert seen[0].endswith("/git/ref/heads/release/1.7.0")
+    # Failed OAuth exchange falls back to api_key when set, or "" when unset.
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "")
+    assert (
+        pr_issue_link.resolve_linear_auth("cid", "csec", "lin_api_key") == "lin_api_key"
+    )
+    assert pr_issue_link.resolve_linear_auth("cid", "csec", "") == ""
+    assert pr_issue_link.resolve_linear_auth("", "", "lin_api_key") == "lin_api_key"
+    assert pr_issue_link.resolve_linear_auth("", "", "") == ""
+
+
+def test_main_fetches_oauth_token_lazily(monkeypatch: pytest.MonkeyPatch) -> None:
+    token_calls: list[tuple[str, str]] = []
+
+    def fake_fetch(client_id: str, client_secret: str) -> str:
+        token_calls.append((client_id, client_secret))
+        return "oauth-tok"
+
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", fake_fetch)
+
+    # GitHub issue already verified -> no OAuth token exchange.
+    api = FakeApi(github={f"{REPO}#7": (True, True)})
+    code, _ = run(
+        monkeypatch,
+        api,
+        PR_BODY="Fixes #7, refs DYN-1",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+    )
+    assert code == 0
+    assert token_calls == []
+
+    # Untrusted fork PR -> no OAuth token exchange.
+    api = FakeApi(write_access=False)
+    code, _ = run(
+        monkeypatch,
+        api,
+        PR_BODY="Closes DYN-1",
+        PR_HEAD_REPO="someone/dynamo",
+        PR_AUTHOR_ASSOCIATION="NONE",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+    )
+    assert code == 1
+    assert token_calls == []
+
+    # Trusted PR with multiple Linear candidates -> single OAuth exchange.
+    api = FakeApi(linear={"DYN-1": (False, True), "DYN-2": (True, True)})
+    code, api = run(
+        monkeypatch,
+        api,
+        PR_BODY="refs DYN-1 and DYN-2",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+    )
+    assert code == 0
+    assert token_calls == [("cid", "csec")]
+    assert api.linear_auth_headers == [
+        "Bearer oauth-tok",
+        "linear-key",
+        "Bearer oauth-tok",
+    ]
+
+
+def test_main_falls_back_to_api_key_on_oauth_failure_and_private_team(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # (a) OAuth token exchange fails -> warns and falls back to LINEAR_API_KEY.
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "")
+    api = FakeApi(linear={"DYN-42": (True, True)})
+    code, api = run(
+        monkeypatch,
+        api,
+        PR_BODY="Closes DYN-42",
+        LINEAR_CLIENT_ID="cid",
+        LINEAR_CLIENT_SECRET="csec",
+        LINEAR_API_KEY="lin_api_key",
+    )
+    assert code == 0
+    assert "::warning::Linear OAuth2 token exchange failed;" in capsys.readouterr().out
+    assert api.linear_auth_headers == ["lin_api_key"]
+    assert api.project_auth_headers == ["lin_api_key"]
+
+    # (b) OAuth succeeds, but private-team issue is not visible to OAuth app ->
+    # retries with LINEAR_API_KEY and passes LINEAR_API_KEY to project_warning.
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
+    verify_calls: list[tuple[str, str]] = []
+    project_calls: list[tuple[str, str]] = []
+
+    def fake_verify(identifier: str, auth_header: str) -> tuple[bool, bool]:
+        verify_calls.append((identifier, auth_header))
+        if auth_header == "Bearer oauth-tok":
+            return False, True
+        return auth_header == "lin_api_key", True
+
+    def fake_has_project(identifier: str, auth_header: str) -> tuple[bool, bool]:
+        project_calls.append((identifier, auth_header))
+        return True, True
+
+    api = FakeApi()
+    monkeypatch.setattr(pr_issue_link, "verify_github_issue", api.verify_github_issue)
+    monkeypatch.setattr(pr_issue_link, "repo_visible", api.repo_visible)
+    monkeypatch.setattr(pr_issue_link, "verify_linear_issue", fake_verify)
+    monkeypatch.setattr(pr_issue_link, "linear_issue_has_project", fake_has_project)
+    monkeypatch.setattr(
+        pr_issue_link, "has_repo_write_permission", api.has_repo_write_permission
+    )
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    for key, value in {
+        **ENV_DEFAULTS,
+        "PR_BODY": "Closes PRIV-9",
+        "LINEAR_CLIENT_ID": "cid",
+        "LINEAR_CLIENT_SECRET": "csec",
+        "LINEAR_API_KEY": "lin_api_key",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    assert pr_issue_link.main() == 0
+    assert verify_calls == [
+        ("PRIV-9", "Bearer oauth-tok"),
+        ("PRIV-9", "lin_api_key"),
+    ]
+    assert project_calls == [("PRIV-9", "lin_api_key")]
+
+
+def test_revoked_legacy_api_key_fallback_does_not_mask_oauth_not_found(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(pr_issue_link, "fetch_linear_token", lambda *_: "oauth-tok")
+    seen_auth: list[str] = []
+
+    def fake_http_json(
+        url: str, payload: dict | None = None, headers: dict | None = None
+    ) -> tuple[int, dict]:
+        assert url == "https://api.linear.app/graphql"
+        auth = (headers or {}).get("Authorization", "")
+        seen_auth.append(auth)
+        if auth == "Bearer oauth-tok":
+            return (
+                200,
+                {
+                    "data": {"issue": None},
+                    "errors": [{"extensions": {"code": "INPUT_ERROR"}}],
+                },
+            )
+        assert auth == "lin_revoked_key"
+        return 401, {"errors": [{"message": "Authentication required"}]}
+
+    monkeypatch.setattr(pr_issue_link, "http_json", fake_http_json)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    for key, value in {
+        **ENV_DEFAULTS,
+        "PR_BODY": "Closes DYN-999999",
+        "LINEAR_CLIENT_ID": "cid",
+        "LINEAR_CLIENT_SECRET": "csec",
+        "LINEAR_API_KEY": "lin_revoked_key",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    assert pr_issue_link.main() == 1
+    out = capsys.readouterr().out
+    assert (
+        "::warning::LINEAR_API_KEY fallback lookup failed; "
+        "keeping OAuth not-found result."
+    ) in out
+    assert "### PR issue link: missing" in out
+    assert "present but unverified" not in out
+    assert seen_auth == ["Bearer oauth-tok", "lin_revoked_key"]
