@@ -374,13 +374,11 @@ runs:
       env:
         VCLUSTER_NAME: ${{ steps.resolve-names.outputs.vcluster_name }}
         NAMESPACE: ${{ steps.resolve-names.outputs.namespace }}
-        RESET_EXISTING: ${{ inputs.reset_existing }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        # retry_helm ends within 990 s (helm's 10m plus 390 s), the wait for
-        # another job's DaemonSet starts no lookup after 300 s, and the rollout
-        # wait ends within 895 s (its 600 s --timeout plus 295 s). Together
-        # they can exceed the 27-minute (1620 s) cap, which bounds the step.
+        # retry_helm ends within 925 s (helm's 10m plus 325 s), and the rollout
+        # wait within 895 s (its 600 s --timeout plus 295 s). Together they can
+        # exceed the 27-minute (1620 s) cap, which bounds the step.
         timeout --verbose --kill-after=10s 27m bash -euo pipefail /dev/fd/3 3<<'HPM_INSTALL'
         # Defer shell termination while a foreground command handles TERM, so
         # timeout can still kill the process group if that command does not exit.
@@ -397,21 +395,10 @@ runs:
         EOF
 
         # helm reads release history before writing it, so concurrent callers
-        # both choose install and the loser collides. The winner writes the
-        # release before it creates the DaemonSet, so the loser waits for the
-        # DaemonSet to appear and then for its rollout.
-        # There is one vcluster-hpm release per host namespace, and the shared
-        # dynamo-deploy-test namespace has other writers even for a
-        # reset_existing caller.
-        HPM_RESET_PENDING="${RESET_EXISTING}"
-        if [[ "${NAMESPACE}" == "dynamo-deploy-test" ]]; then
-          HPM_RESET_PENDING=false
-        fi
+        # both choose install and the loser collides. The rollout wait below
+        # synchronizes on whichever caller won.
         HPM_LOG="$(mktemp)"
-        HPM_ADOPTED=false
-        PENDING_NOTE=""
-        if ! retry_helm --reset-pending="${HPM_RESET_PENDING}" vcluster-hpm "${NAMESPACE}" -- \
-             upgrade --install vcluster-hpm vcluster-hpm \
+        if ! retry_helm upgrade --install vcluster-hpm vcluster-hpm \
              --repo https://charts.loft.sh \
              --namespace "${NAMESPACE}" \
              --wait \
@@ -419,42 +406,14 @@ runs:
              --set VclusterReleaseName="${VCLUSTER_NAME}" \
              --values "${HPM_VALUES}" \
              --debug 2>&1 | tee "${HPM_LOG}"; then
-          if ! grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
+          if grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
                "${HPM_LOG}"; then
-            exit 1
-          elif [ "${HPM_RESET_PENDING}" = true ]; then
-            # No other job installs the release here. The pending revision is
-            # this job's own, or one that an earlier attempt of this run left:
-            # setup deletes that attempt's vCluster, but not this release.
-            echo "::warning::This job is the only writer of vcluster-hpm, so no other job finishes its pending revision; the step passes only if the DaemonSet already exists and rolls out"
-          elif grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HPM_LOG}"; then
-            # A failed attempt of this job may have written the revision, or a
-            # concurrent job may have. Only that job creates the DaemonSet.
-            echo "::warning::The pending vcluster-hpm revision may be this job's own or a concurrent job's; waiting for its DaemonSet"
-            HPM_ADOPTED=true
-            PENDING_NOTE="; it may be this job's own, from an attempt that failed around the release write"
-          else
             echo "vcluster-hpm was installed concurrently; adopting it"
-            HPM_ADOPTED=true
+          else
+            exit 1
           fi
         fi
 
-        # rollout status fails at once on a DaemonSet that does not exist.
-        if [ "${HPM_ADOPTED}" = true ]; then
-          HPM_DEADLINE=$(( $(date +%s) + 300 ))
-          while true; do
-            # Empty while the DaemonSet does not exist. A lookup error that
-            # the retries do not clear ends the step here.
-            HPM_DAEMONSET=$(retry_kubectl get daemonset/vcluster-hpm-hostpath-mapper \
-              -n "${NAMESPACE}" --ignore-not-found -o name)
-            [ -z "${HPM_DAEMONSET}" ] || break
-            sleep 5
-            if (( $(date +%s) >= HPM_DEADLINE )); then
-              echo "::error::No vcluster-hpm DaemonSet appeared within 300s; the job that left the pending revision may have stopped${PENDING_NOTE}"
-              exit 1
-            fi
-          done
-        fi
         retry_kubectl rollout status daemonset/vcluster-hpm-hostpath-mapper \
           -n "${NAMESPACE}" \
           --timeout=600s
@@ -594,12 +553,11 @@ runs:
         OPERATOR_TAG: ${{ inputs.operator_tag }}
         CHECKPOINT_ENABLED: ${{ inputs.checkpoint_enabled }}
         PLANNER_IMAGE: ${{ inputs.planner_image }}
-        RESET_EXISTING: ${{ inputs.reset_existing }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        # retry_helm ends within 690 s (helm's default 5m plus 390 s), and the
+        # retry_helm ends within 625 s (helm's default 5m plus 325 s), and the
         # wait for status=deployed checks its 600 s deadline between helm
-        # status calls. The 25-minute (1500 s) cap leaves 210 s for helm repo
+        # status calls. The 25-minute (1500 s) cap leaves 275 s for helm repo
         # add, helm dep build and the last status call, and stops any of them
         # that hangs.
         timeout --verbose --kill-after=10s 25m bash -euo pipefail /dev/fd/3 3<<'PLATFORM_INSTALL'
@@ -643,8 +601,6 @@ runs:
 
         # helm reads release history before writing it, so concurrent bootstrap
         # callers both choose install and the loser collides on the same release.
-        # Only a reset_existing caller owns the release, so only it may clean a
-        # pending revision.
         # --disable-openapi-validation skips helm's OpenAPI download through
         # the tunnel. helm checks fields against that download only when the
         # API server cannot check them itself. This server can, so helm makes
@@ -654,10 +610,8 @@ runs:
         # unknown field with a warning. helm still downloads OpenAPI for its
         # hooks, after the release write.
         HELM_LOG="$(mktemp)"
-        PENDING_NOTE=""
         if ! KUBECONFIG=${{ github.workspace }}/.kubeconfig-vcluster \
-             retry_helm --reset-pending="${RESET_EXISTING}" dynamo-platform default -- \
-             upgrade --install dynamo-platform . --namespace default \
+             retry_helm upgrade --install dynamo-platform . --namespace default \
                --disable-openapi-validation \
                "${IMAGE_ARGS[@]}" \
                --set dynamo-operator.gpuDiscovery.enabled=false \
@@ -673,21 +627,11 @@ runs:
                --set 'nats.reloader.merge.resources.limits.cpu=100m' \
                --set 'nats.reloader.merge.resources.limits.memory=64Mi' \
                --debug 2>&1 | tee "${HELM_LOG}"; then
-          # retry_helm prints the message for a revision newer than the release
-          # before the call, after an attempt that failed past the release
-          # write, was stopped at its time limit, or was killed by a signal
-          # before it. Such an attempt may have written the revision, or a
-          # concurrent job may have, so the step waits for it below either
-          # way. Without the message, the revision can still be this job's
-          # own when retry_helm could not read the history before the call.
-          if ! grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
+          if grep -qE 'release: already exists|another operation \(install/upgrade/rollback\) is in progress' \
                "${HELM_LOG}"; then
-            exit 1
-          elif grep -qF "${CI_HELM_OWN_PENDING_MESSAGE}" "${HELM_LOG}"; then
-            echo "::warning::The pending dynamo-platform revision may be this job's own or a concurrent job's; waiting for it"
-            PENDING_NOTE="; the pending revision may be this job's own, from an attempt that failed around the release write"
-          else
             echo "dynamo-platform was installed concurrently; adopting it"
+          else
+            exit 1
           fi
         fi
 
@@ -698,7 +642,7 @@ runs:
                    helm status dynamo-platform -n default -o json 2>/dev/null \
                    | jq -r '.info.status // empty')" = "deployed" ]; do
           if [ "${SECONDS}" -ge "${DEADLINE}" ]; then
-            echo "::error::dynamo-platform did not reach status=deployed within 600s${PENDING_NOTE}"
+            echo "::error::dynamo-platform did not reach status=deployed within 600s"
             exit 1
           fi
           sleep 5
