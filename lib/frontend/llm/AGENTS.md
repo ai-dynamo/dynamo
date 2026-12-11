@@ -53,6 +53,13 @@ a compatibility window for direct worker-to-worker protocols or a general
 stability promise for in-process Rust APIs; those are internal unless explicitly
 documented otherwise.
 
+Experimental APIs are outside the N-2 window. A type under
+`dynamo_frontend_protocols::experimental`, and what a worker of an experimental
+model type (`ModelType::Actions`) serves, can change in any release, so a
+frontend and a worker must run the same version to use one. A peer older than
+the API rejects a model card or a message that carries it. A deployment that
+does not use the API must not be affected.
+
 ## Compatibility Shims
 
 Keep version-specific compatibility code narrow, close to the wire boundary,

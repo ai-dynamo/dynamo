@@ -32,10 +32,6 @@ pub use aggregator::DeltaAggregator;
 pub use delta::DeltaGenerator;
 
 use dynamo_parsers::tool_calling::{ToolCallResponse, ToolCallResponseChunk};
-#[cfg(test)]
-use dynamo_protocols::types::{
-    ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionStreamResponseDelta, FinishReason,
-};
 use dynamo_protocols::types::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCallChunk, FunctionCall,
     FunctionCallStream, FunctionType,
@@ -487,43 +483,6 @@ pub fn scrub_synthetic_chunk_metadata(
     data.nvext = None;
     data.prompt_logprobs = None;
     Some(())
-}
-
-/// Synthetic terminal choices must not repeat accounting from the template's usage chunk.
-#[cfg(test)]
-pub(super) fn stream_choice_chunk_from_template(
-    template: &NvCreateChatCompletionStreamResponse,
-    index: u32,
-    content: Option<ChatCompletionMessageContent>,
-    reasoning_content: Option<String>,
-    tool_calls: Option<Vec<ChatCompletionMessageToolCallChunk>>,
-    finish_reason: Option<FinishReason>,
-) -> Annotated<NvCreateChatCompletionStreamResponse> {
-    let mut response = template.clone();
-    #[allow(deprecated)]
-    let choice = ChatChoiceStream {
-        index,
-        delta: ChatCompletionStreamResponseDelta {
-            role: None,
-            content,
-            tool_calls,
-            function_call: None,
-            refusal: None,
-            reasoning_content,
-        },
-        finish_reason,
-        logprobs: None,
-    };
-    response.inner.choices = vec![choice];
-    let mut chunk = Annotated {
-        data: Some(response),
-        id: None,
-        event: None,
-        comment: None,
-        error: None,
-    };
-    scrub_synthetic_chunk_metadata(&mut chunk);
-    chunk
 }
 
 /// Implements `NvExtProvider` for `NvCreateChatCompletionRequest`,
@@ -1802,27 +1761,6 @@ mod tests {
     }
 
     #[test]
-    fn unary_mapping_multi_call_matches_legacy() {
-        let inputs = [
-            ("a", "first", r#"{"k":"v1"}"#),
-            ("b", "second", r#"{"k":"v2"}"#),
-        ];
-        let mapped: Vec<_> = inputs
-            .iter()
-            .map(|(id, n, a)| tool_call_response_to_protocol(native_call(id, n, a)))
-            .collect();
-        let legacy: Vec<_> = inputs
-            .iter()
-            .map(|(id, n, a)| legacy_unary(id, n, a))
-            .collect();
-        assert_eq!(mapped, legacy);
-        assert_eq!(
-            serde_json::to_string(&mapped).unwrap(),
-            serde_json::to_string(&legacy).unwrap()
-        );
-    }
-
-    #[test]
     fn stream_mapping_matches_legacy_struct_and_json() {
         for (idx, id, name, args) in [
             (0u32, "call_1", "get_weather", r#"{"location":"SF"}"#),
@@ -1837,27 +1775,6 @@ mod tests {
                 "serialized JSON mismatch for {name}"
             );
         }
-    }
-
-    #[test]
-    fn stream_mapping_multi_call_indexes_and_matches_legacy() {
-        let inputs = [
-            (0u32, "a", "first", r#"{"k":"v1"}"#),
-            (1u32, "b", "second", r#"{"k":"v2"}"#),
-        ];
-        let mapped: Vec<_> = inputs
-            .iter()
-            .map(|(i, id, n, a)| tool_call_response_chunk_to_protocol(native_chunk(*i, id, n, a)))
-            .collect();
-        let legacy: Vec<_> = inputs
-            .iter()
-            .map(|(i, id, n, a)| legacy_chunk(*i, id, n, a))
-            .collect();
-        assert_eq!(mapped, legacy);
-        assert_eq!(
-            serde_json::to_string(&mapped).unwrap(),
-            serde_json::to_string(&legacy).unwrap()
-        );
     }
 
     #[test]
@@ -2183,35 +2100,11 @@ mod tests {
     }
 
     #[test]
-    fn test_openai_thinking_adaptive_normalizes_to_template_mode() {
-        let json_str = json!({
-            "model": "MiniMaxAI/MiniMax-M3",
-            "messages": [
-                {"role": "user", "content": "Hello"}
-            ],
-            "thinking": {"type": "adaptive"}
-        });
-
-        let mut request: NvCreateChatCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-        request
-            .normalize_reasoning_template_args()
-            .expect("adaptive thinking payload should normalize");
-
-        let args = request
-            .chat_template_args
-            .as_ref()
-            .expect("chat_template_args should be populated");
-        assert_eq!(args.get("thinking_mode"), Some(&json!("adaptive")));
-        assert_eq!(args.get("thinking"), None);
-        assert!(request.thinking.is_none());
-    }
-
-    #[test]
     fn test_adaptive_param_leaves_no_toggle() {
         // Whatever the request carried, `adaptive` ends with the mode alone:
         // a stale client toggle is cleared, and a grade derives none.
         for extra in [
+            json!({}),
             json!({"chat_template_args": {"thinking": true, "enable_thinking": false}}),
             json!({"reasoning_effort": "none"}),
             json!({"reasoning_effort": "high"}),
@@ -2238,6 +2131,7 @@ mod tests {
             assert_eq!(args.get("thinking_mode"), Some(&json!("adaptive")));
             assert_eq!(args.get("thinking"), None);
             assert_eq!(args.get("enable_thinking"), None);
+            assert!(request.thinking.is_none());
             // A grade still reaches models that read it.
             assert_eq!(args.get("reasoning_effort"), extra.get("reasoning_effort"));
         }

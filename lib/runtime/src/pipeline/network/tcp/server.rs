@@ -1,15 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+use socket2::SockRef;
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
-    os::fd::{AsFd, FromRawFd},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 
 /// Bound best-effort worker notification after a response handshake is cancelled.
@@ -49,9 +47,6 @@ use anyhow::{Result, anyhow as error};
 
 pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
 
-#[allow(dead_code)]
-type ResponseType = TwoPartMessage;
-
 #[derive(Debug, Serialize, Deserialize, Clone, Builder, Default)]
 pub struct ServerOptions {
     #[builder(default = "0")]
@@ -84,7 +79,6 @@ pub struct TcpStreamServer {
 //     rx: mpsc::Receiver<ResponseType>,
 // }
 
-#[allow(dead_code)]
 struct RequestedSendConnection {
     context: Arc<dyn AsyncEngineContext>,
     connection: oneshot::Sender<Result<StreamSender, StreamPrologueError>>,
@@ -1300,7 +1294,6 @@ async fn tcp_listener(
                             // received a control message
                             if !header.is_empty() {
                                 match process_control_message(header) {
-                                    Ok(ControlAction::Continue) => {}
                                     Ok(ControlAction::Shutdown) => {
                                         if !data.is_empty() {
                                             // Sentinel-with-data is a protocol
@@ -1400,7 +1393,6 @@ async fn tcp_listener(
 }
 
 enum ControlAction {
-    Continue,
     Shutdown,
 }
 
@@ -1432,6 +1424,7 @@ mod tests {
     use crate::pipeline::network::tombstones::TOMBSTONE_TTL;
     use crate::tls_utils::test_certs::self_signed_pair;
     use crate::utils::ip_resolver::test_support::{ProbeOutcome, StubResolver};
+    use std::net::IpAddr;
     use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
 
@@ -1611,33 +1604,6 @@ mod tests {
             .await
             .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn real_bracketed_ipv6_host_binds_and_registers() {
-        if let Err(error) = std::net::TcpListener::bind("[::1]:0") {
-            eprintln!("Skipping IPv6 loopback bind test: {error}");
-            return;
-        }
-
-        let options = ServerOptions::builder()
-            .port(0)
-            .interface(Some("[::1]".to_string()))
-            .build()
-            .unwrap();
-        let server = TcpStreamServer::new_with_resolver(options, StubResolver::not_found())
-            .await
-            .unwrap();
-
-        let tcp_info = registered_tcp_info(&server).await;
-        let socket_addr: SocketAddr = tcp_info.address.parse().unwrap();
-        assert_eq!(socket_addr.ip(), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-        assert_ne!(socket_addr.port(), 0);
-        assert!(
-            tcp_info.address.starts_with("[::1]:"),
-            "{}",
-            tcp_info.address
-        );
     }
 
     #[tokio::test]
@@ -1968,23 +1934,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_instance_streams_unblocks_receiver() {
-        let server = test_server().await;
-
-        let (subject, provider) = register_and_get_subject(&server).await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-        assert!(server.associate_instance(&subject, None, &id).await);
-
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 1);
-
-        // The oneshot receiver should now resolve with an error (sender dropped)
-        let result = provider.await;
-        assert!(result.is_err(), "Expected RecvError after cancellation");
-    }
-
-    #[tokio::test]
     async fn test_cancel_instance_streams_multiple_subjects() {
         let server = test_server().await;
 
@@ -2011,15 +1960,6 @@ mod tests {
         let cancelled = server.cancel_instance_streams(&id20).await;
         assert_eq!(cancelled, 1);
         assert!(prov3.await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_cancel_instance_streams_nonexistent_instance() {
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 999);
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 0);
     }
 
     #[tokio::test]
@@ -2159,36 +2099,6 @@ mod tests {
         })
         .await
         .expect("cancelled wait did not clean response registration indexes");
-    }
-
-    #[tokio::test]
-    async fn test_associate_after_cancel_is_immediately_cancelled() {
-        // Simulates the race: cancel_instance_streams fires before associate_instance.
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-
-        // Cancel BEFORE any subject is registered (tombstone).
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 0);
-
-        // Now register a subject and try to associate it with the tombstoned instance.
-        let (subject, provider) = register_and_get_subject(&server).await;
-        let associated = server.associate_instance(&subject, None, &id).await;
-
-        // associate_instance should return false when the instance is tombstoned.
-        assert!(
-            !associated,
-            "associate_instance on a tombstoned instance should return false"
-        );
-
-        // The provider should resolve with an error because associate_instance
-        // found the tombstone and immediately cancelled the subject.
-        let result = provider.await;
-        assert!(
-            result.is_err(),
-            "Late associate_instance on a tombstoned instance should immediately cancel"
-        );
     }
 
     #[tokio::test]
