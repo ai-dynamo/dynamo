@@ -231,7 +231,7 @@ impl SourceCursorState {
 
 enum ControlCommand {
     Attach {
-        attachment: Attachment,
+        attachment: Box<Attachment>,
         response: oneshot::Sender<Result<Attachment>>,
     },
     BeginDetach {
@@ -306,7 +306,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 mut attachment,
                 response,
             } => {
-                let result = self.attach(&mut attachment).await.map(|()| attachment);
+                let result = self.attach(attachment.as_mut()).await.map(|()| *attachment);
                 let _ = response.send(result);
                 false
             }
@@ -1362,7 +1362,7 @@ async fn send_attach(
     let (response, received) = oneshot::channel();
     control_tx
         .send(ControlCommand::Attach {
-            attachment,
+            attachment: Box::new(attachment),
             response,
         })
         .await
