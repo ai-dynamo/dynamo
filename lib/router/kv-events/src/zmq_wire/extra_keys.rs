@@ -43,20 +43,15 @@ pub fn extra_keys_to_cache_namespace(
     })
 }
 
-/// Which blocks hold an extra key a request cannot reproduce. Conversion folds
-/// those blocks' hashes, so no request reaches them, nor the blocks chained
-/// after them. Other blocks keep the hashes requests compute, so the blocks
-/// before the first such key stay reachable.
+/// Which blocks hold an extra key a request cannot reproduce: one flag per block,
+/// or `None` when no block does. Conversion folds those blocks, so no request
+/// reaches them or the blocks after them.
 ///
-/// Mapped, and not folded: the first occurrence of the event's LoRA name in each
-/// block, in the first block the first Dynamo salt tag naming the event's
-/// namespace, and marked multimodal hashes. Left as before: multimodal
-/// `(identifier, offset)` keys, so token-only multimodal requests still match
-/// native identifiers, and raw binary keys, which `mark_first_raw_key_block`
-/// excludes. Any other key folds its block, and an `extra_keys` list whose
-/// length differs from the block count folds every block.
-///
-/// Returns `None` when no block folds, otherwise one flag per block.
+/// Not folded: the first occurrence of the event's LoRA name in each block, the
+/// first Dynamo salt tag naming the event's namespace in the first block, marked
+/// multimodal hashes, multimodal `(identifier, offset)` keys, and raw binary keys,
+/// which `mark_first_raw_key_block` excludes. A list whose length differs from
+/// the block count folds every block.
 pub(super) fn unmapped_extra_key_folds(
     extra_keys: Option<&[Option<Vec<ExtraKeyItem>>]>,
     block_count: usize,
@@ -121,11 +116,11 @@ fn has_unmapped_key(
     unmapped
 }
 
-/// The local hash of a folded block: its plain local hash mixed with its engine
-/// hash. No request produces it, except by a 64-bit collision. Mixing in the
-/// engine hash keeps apart blocks that differ only in a folded key, such as two
-/// untagged salts on one prompt. The index keeps one engine hash per position,
-/// so if they shared one, the stores chained under the second block would fail.
+/// A folded block's local hash: its plain local hash mixed with its engine hash.
+/// No request produces it, and blocks that differ only in a folded key, such as
+/// two untagged salts on one prompt, keep separate index positions. The index
+/// holds one engine hash per position, so stores chained under the second of two
+/// such blocks would otherwise fail.
 pub(super) fn fold_block_hash(local: LocalBlockHash, engine_hash: u64) -> LocalBlockHash {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&local.0.to_le_bytes());
@@ -151,18 +146,18 @@ fn warn_unrecognized_key(key: &OpaqueExtraKey) {
     if let Some(count) = count_for_warning(&UNRECOGNIZED_KEYS) {
         tracing::warn!(
             tag = key.tag.as_str(),
-            count,
+            unrecognized_keys = count,
             "Unrecognized KV event extra key: blocks that carry it do not match requests"
         );
     }
 }
 
-fn warn_misaligned_keys(lists: usize, blocks: usize) {
+fn warn_misaligned_keys(extra_keys_len: usize, block_count: usize) {
     if let Some(count) = count_for_warning(&MISALIGNED_KEY_LISTS) {
         tracing::warn!(
-            lists,
-            blocks,
-            count,
+            extra_keys_len,
+            block_count,
+            misaligned_lists = count,
             "KV event extra_keys length differs from its block count: none of its blocks match requests"
         );
     }

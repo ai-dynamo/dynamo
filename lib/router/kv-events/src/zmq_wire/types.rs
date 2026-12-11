@@ -268,20 +268,18 @@ pub enum ExtraKeyItem {
     Unsigned(u64),
     Float(f64),
     Bool(bool),
-    /// Any other shape, such as `nil`, a map, or a tagged tuple such as
-    /// `("lora", name, path)`, which vLLM hashes but does not publish yet. It
-    /// decodes so that one such key does not drop the whole batch, and the block
-    /// that carries it is folded.
+    /// Any shape no other variant decodes: `nil`, a map, another list, or a
+    /// msgpack extension. It decodes so one such key does not drop the batch, and
+    /// its block folds.
     Opaque(OpaqueExtraKey),
 }
 
 /// An extra key of a shape no other variant decodes. Only its tag is kept, for
-/// the warning that counts these keys. Scalars decode as other variants, so only
-/// `nil`, sequences, maps and msgpack extensions reach it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// the warning that counts these keys.
+#[derive(Debug, Clone)]
 pub struct OpaqueExtraKey {
-    /// The first element of a sequence when it is a string, as in vLLM's tagged
-    /// keys; otherwise the kind of value.
+    /// A list's first element when it is a string, which names most tagged keys;
+    /// otherwise the kind of value: `nil`, `seq`, `map` or `ext`.
     pub(super) tag: String,
 }
 
@@ -313,16 +311,13 @@ impl<'de> Visitor<'de> for OpaqueTagVisitor {
         Ok("nil".to_owned())
     }
 
-    fn visit_none<E: de::Error>(self) -> Result<String, E> {
-        self.visit_unit()
-    }
-
     /// rmp-serde reads a msgpack extension as a newtype around `(type, data)`.
     fn visit_newtype_struct<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
     ) -> Result<String, D::Error> {
-        deserializer.deserialize_any(self)
+        IgnoredAny::deserialize(deserializer)?;
+        Ok("ext".to_owned())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {

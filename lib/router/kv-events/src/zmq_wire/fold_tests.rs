@@ -557,7 +557,7 @@ fn opaque_keys_report_their_tag() {
     assert_eq!(tag(&encode(json!([["nested"], 1]))), "seq");
     assert_eq!(tag(&encode(json!(["é".repeat(40), 1, 2]))), "é".repeat(32));
     // A msgpack extension: `fixext1` of type 1.
-    assert_eq!(tag(&[0xd4, 0x01, 0x00]), "seq");
+    assert_eq!(tag(&[0xd4, 0x01, 0x00]), "ext");
 }
 
 #[test]

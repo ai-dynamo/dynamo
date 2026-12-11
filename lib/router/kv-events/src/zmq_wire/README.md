@@ -83,10 +83,12 @@ and a raw key excludes its block and the blocks after it. A list of integers
 from 0 to 255, or an empty list, decodes as a raw key.
 
 Any other key folds its block: the block's local hash is mixed with its engine
-hash, so no request reproduces it, and blocks that differ only in such a key
-stay apart in the index. That covers an untagged salt, an unmatched string, a
-number or boolean, and a key of any other shape, which no longer fails the
-batch. A list whose length differs from the block count folds every block.
+hash, so no request reaches it or the blocks after it, and blocks that differ
+only in such a key stay apart in the index. That covers an untagged salt, an
+unmatched string such as a bare multimodal identifier without Dynamo's marker, a
+number or boolean, and a key of any other shape, which decodes instead of
+failing the batch. A list whose length differs from the block count folds every
+block.
 
 The fold sees only an event's own `extra_keys`: vLLM's OffloadingConnector
 republishes CPU copies of device blocks without them, so those copies keep plain
