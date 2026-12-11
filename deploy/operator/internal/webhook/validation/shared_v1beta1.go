@@ -521,6 +521,7 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 		experimentalPath,
 		experimentalSpecValidationOptions{
 			failoverPath:     failoverPath,
+			numberOfNodes:    spec.GetNumberOfNodes(),
 			componentType:    spec.ComponentType,
 			resources:        dynamo.GetMainContainerResources(spec),
 			containers:       podTemplateContainers(spec.PodTemplate),
@@ -978,6 +979,7 @@ func (v *sharedValidation) validateTopologyConstraint(
 
 type experimentalSpecValidationOptions struct {
 	failoverPath     *field.Path
+	numberOfNodes    int32
 	componentType    nvidiacomv1beta1.ComponentType
 	resources        corev1.ResourceRequirements
 	containers       []corev1.Container
@@ -1013,6 +1015,7 @@ func (v *sharedValidation) validateExperimentalSpec(
 			experimental.GPUMemoryService,
 			options.componentType,
 			resources,
+			options.numberOfNodes,
 		)...)
 	}
 	if experimental.Grove != nil {
@@ -1112,12 +1115,14 @@ func (v *sharedValidation) validateGPUMemoryServiceSpec(
 // validateFailoverSpec validates failover. failover and fldPath must not be nil.
 // gms may be nil. Nil resources means role templates have no single component
 // GPU allocation; scalar, sibling-mode, and component-type checks still run.
+// numberOfNodes is the size of one engine group.
 func (v *sharedValidation) validateFailoverSpec(
 	failover *nvidiacomv1beta1.FailoverSpec,
 	fldPath *field.Path,
 	gms *nvidiacomv1beta1.GPUMemoryServiceSpec,
 	componentType nvidiacomv1beta1.ComponentType,
 	resources *corev1.ResourceRequirements,
+	numberOfNodes int32,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	failoverMode := effectiveGMSMode(failover.Mode)
@@ -1140,6 +1145,23 @@ func (v *sharedValidation) validateFailoverSpec(
 			failover.NumShadows,
 			`is invalid for mode="intraPod": intraPod uses a fixed 1 primary + 1 shadow sidecar; use failover.mode="interPod" to configure numShadows`,
 		))
+	}
+
+	// An engine group can lose only members it has, and never all of them.
+	if failover.MaxLostMembers > 0 {
+		if failoverMode == nvidiacomv1beta1.GMSModeIntraPod {
+			allErrs = append(allErrs, field.Invalid(
+				fldPath.Child("maxLostMembers"),
+				failover.MaxLostMembers,
+				`is invalid for mode="intraPod": only an inter-pod engine group has members that can be lost`,
+			))
+		} else if failover.MaxLostMembers >= numberOfNodes {
+			allErrs = append(allErrs, field.Invalid(
+				fldPath.Child("maxLostMembers"),
+				failover.MaxLostMembers,
+				fmt.Sprintf("must be less than multinode.nodeCount (%d), the size of an engine group", numberOfNodes),
+			))
+		}
 	}
 
 	if failoverMode == nvidiacomv1beta1.GMSModeInterPod {

@@ -1601,6 +1601,11 @@ See [GPUMemoryServiceMode](#gpumemoryservicemode).
 NumShadows is the number of shadow (standby) engine pods per rank. Total engine pods per rank = NumShadows + 1 (1 primary + NumShadows shadows). NumShadows is only meaningful for mode=interPod; intraPod uses a fixed 1 primary + 1 shadow sidecar layout and any value other than 1 is rejected at admission time.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="maxLostMembers" type="integer" default="0">
+MaxLostMembers is the number of member pods of one engine group that may end before the operator deletes the whole group. An engine group is the set of pods, one per rank, that form one engine. The default of 0 deletes the group as soon as any member ends. Set a higher value only when the engine keeps serving without the lost members. It applies to every engine group of the service, to the primary and to its shadows alike. It is valid only for mode=interPod and must be less than multinode.nodeCount. A member counts as lost while its ended pod exists. Once that pod is deleted and replaced, the member counts as present again. Changing the value rolls the engine pods.
+**Validation:** Minimum: 0  Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="frontendsidecarspec" title="FrontendSidecarSpec">
@@ -3935,6 +3940,11 @@ See [GPUMemoryServiceMode](#v1beta1-gpumemoryservicemode).
 <ParamField path="numShadows" type="integer" default="1">
 numShadows is the number of shadow (standby) engine containers per rank. Reserved for future use; the operator currently creates exactly one shadow.
 **Validation:** Maximum: 1  Minimum: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="maxLostMembers" type="integer" default="0">
+maxLostMembers is the number of member pods of one engine group that may end before the operator deletes the whole group. An engine group is the set of pods, one per rank, that form one engine. The default of 0 deletes the group as soon as any member ends. Set a higher value only when the engine keeps serving without the lost members. It applies to every engine group of the component, to the primary and to its shadows alike. It is valid only for mode InterPod and must be less than `multinode.nodeCount`. A member counts as lost while its ended pod exists. Once that pod is deleted and replaced, the member counts as present again. Changing the value rolls the engine pods.
+**Validation:** Minimum: 0  Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
