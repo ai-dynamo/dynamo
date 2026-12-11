@@ -22,9 +22,12 @@ use crate::signals::PoolSignals;
 pub struct AffinityConfig {
     pub scope: String,
     pub policy: String,
-    /// Total budget for lookup, write, SDK retries and one conflict retry.
-    /// It is a cap on added routing latency, not a target: a read-through
-    /// cache answers most lookups without reaching the backing store.
+    /// How long a request waits for lookup, write, SDK retries and one
+    /// conflict retry. It is a cap on added routing latency, not a target: a
+    /// read-through cache answers most lookups without reaching the backing
+    /// store. A remote store wrapped in
+    /// [`DetachedAffinityStore`](super::DetachedAffinityStore) keeps working
+    /// past it, so opening a connection need not fit inside it.
     pub timeout: Duration,
     /// How storage failures take affinity out of the request path.
     pub breaker: BreakerConfig,
@@ -382,8 +385,11 @@ mod tests {
     use crate::selector::tests::regional_pool;
     use crate::signals::{LoadReport, RelaySource};
 
+    use super::super::detached::tests::ColdStore;
     use super::*;
-    use crate::affinity::{InMemoryAffinityStore, StoreBackedSessionAffinity};
+    use crate::affinity::{
+        AffinityStore, DetachedAffinityStore, InMemoryAffinityStore, StoreBackedSessionAffinity,
+    };
 
     const OHIO: &str = "us-east-2";
     const OREGON: &str = "us-west-2";
@@ -550,6 +556,52 @@ mod tests {
         assert_eq!(pick(&selector, &pools, None).await, "ohio-b");
         set_occupancy(&pools, &signals, [0.9, 0.9, 0.9, 0.0]);
         assert_eq!(pick(&selector, &pools, None).await, "tokyo-a");
+    }
+
+    /// Sends a session request every 100 ms for 20 s, across ten sessions,
+    /// through a selector with the default 20 ms budget backed by `store`,
+    /// and returns the selector's counters.
+    async fn twenty_seconds_of_sessions(store: Arc<dyn AffinityStore>) -> Arc<AffinityStats> {
+        let (pools, signals) = fleet();
+        set_occupancy(&pools, &signals, [0.1, 0.5, 0.5, 0.5]);
+        let affinity = StoreBackedSessionAffinity::new(store, Duration::from_secs(60)).unwrap();
+        let selector = AffinitySelector::new(
+            signals.clone(),
+            OHIO.into(),
+            2.0,
+            Arc::new(affinity),
+            AffinityConfig::default(),
+        );
+        for i in 0..200 {
+            let session = format!("s{}", i % 10);
+            pick(&selector, &pools, Some(&session)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        selector.stats()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovers_when_a_new_store_connection_outlasts_the_budget() {
+        // Opening a connection takes 50 ms, more than the 20 ms budget, as a
+        // cold DNS lookup did in front of DynamoDB Local.
+        let connect = Duration::from_millis(50);
+
+        // Cancelled at the deadline, the connection never opens: every call
+        // times out, and each probe after a cooldown reopens the breaker.
+        let stats = twenty_seconds_of_sessions(Arc::new(ColdStore::new(connect))).await;
+        let answered = |stats: &AffinityStats| {
+            stats.hits.load(Ordering::Relaxed) + stats.misses.load(Ordering::Relaxed)
+        };
+        assert_eq!(answered(&stats), 0);
+        assert!(stats.skipped.load(Ordering::Relaxed) > 150);
+
+        // Run detached, the first call opens the connection after its request
+        // gave up, and every later request uses it.
+        let detached = DetachedAffinityStore::new(Arc::new(ColdStore::new(connect)), 16).unwrap();
+        let stats = twenty_seconds_of_sessions(Arc::new(detached)).await;
+        assert_eq!(stats.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(answered(&stats), 199);
     }
 
     #[tokio::test]

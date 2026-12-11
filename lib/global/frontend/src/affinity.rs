@@ -12,11 +12,16 @@ use aws_sdk_dynamodb::config::{Region, retry::RetryConfig, timeout::TimeoutConfi
 use clap::{Args, ValueEnum};
 use dynamo_global_router::affinity::{
     AffinityConfig, AffinityStats, AffinityStore, BreakerConfig, CacheStats, CachedAffinityStore,
-    InMemoryAffinityStore, SessionAffinity, StoreBackedSessionAffinity,
+    DetachedAffinityStore, InMemoryAffinityStore, SessionAffinity, StoreBackedSessionAffinity,
 };
 use dynamo_global_router_store_dynamodb::DynamoDbAffinityStore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// Store calls that may run on after their request stopped waiting. Each is
+/// bounded by `--affinity-store-timeout-ms`; past this many, a call runs in its
+/// request and is cancelled at the request's deadline.
+const MAX_DETACHED_STORE_CALLS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum Store {
@@ -49,9 +54,15 @@ pub(crate) struct AffinityArgs {
         default_value = "headroom-v1"
     )]
     policy: String,
-    /// Total affinity lookup/write/retry budget before routing without persistence.
+    /// How long a request waits for affinity lookup, write and retries before
+    /// routing without persistence.
     #[arg(long = "affinity-timeout-ms", env = "DYN_GLOBAL_AFFINITY_TIMEOUT_MS", default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_ms: u64,
+    /// How long one call to the DynamoDB store may run, including opening a
+    /// connection. A call outlives a request that stopped waiting for it, so
+    /// a new connection is finished and reused rather than dropped.
+    #[arg(long = "affinity-store-timeout-ms", env = "DYN_GLOBAL_AFFINITY_STORE_TIMEOUT_MS", default_value_t = 2_000, value_parser = clap::value_parser!(u64).range(1..))]
+    store_timeout_ms: u64,
     /// How long a looked-up binding is reused from memory before the store is
     /// read again. 0 reads the store on every request.
     #[arg(
@@ -131,6 +142,10 @@ impl AffinityArgs {
                     .table
                     .clone()
                     .context("--affinity-ddb-table is required")?;
+                if self.store_timeout_ms < self.timeout_ms {
+                    bail!("--affinity-store-timeout-ms must be at least --affinity-timeout-ms");
+                }
+                let store_timeout = Duration::from_millis(self.store_timeout_ms);
                 let region =
                     RegionProviderChain::first_try(self.ddb_region.clone().map(Region::new))
                         .or_default_provider();
@@ -141,12 +156,17 @@ impl AffinityArgs {
                 if sdk.region().is_none() {
                     bail!("configure an AWS region or pass --affinity-ddb-region");
                 }
+                // The request's own deadline is the selector's, which stops
+                // waiting without cancelling the call (see the detached store
+                // below). Bounding the SDK by that deadline instead would
+                // cancel every call that has to open a connection, whenever
+                // opening one takes longer than the deadline.
                 let mut client = aws_sdk_dynamodb::config::Builder::from(&sdk)
                     .retry_config(RetryConfig::standard().with_max_attempts(2))
                     .timeout_config(
                         TimeoutConfig::builder()
-                            .operation_timeout(config.timeout)
-                            .operation_attempt_timeout(config.timeout)
+                            .operation_timeout(store_timeout)
+                            .operation_attempt_timeout(store_timeout)
                             .build(),
                     );
                 if let Some(endpoint) = &self.endpoint {
@@ -157,10 +177,13 @@ impl AffinityArgs {
                     }
                     client = client.endpoint_url(endpoint.as_str());
                 }
-                let store: Arc<dyn AffinityStore> = Arc::new(DynamoDbAffinityStore::new(
-                    aws_sdk_dynamodb::Client::from_conf(client.build()),
-                    table,
-                    self.consistent_reads,
+                let store: Arc<dyn AffinityStore> = Arc::new(DetachedAffinityStore::new(
+                    Arc::new(DynamoDbAffinityStore::new(
+                        aws_sdk_dynamodb::Client::from_conf(client.build()),
+                        table,
+                        self.consistent_reads,
+                    )?),
+                    MAX_DETACHED_STORE_CALLS,
                 )?);
                 // The memory store is already memory, so only a remote store
                 // is worth a cache. A hit skips the network round trip
