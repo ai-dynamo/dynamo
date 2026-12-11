@@ -162,6 +162,15 @@ def test_token_id_list_with_negative_id_is_rejected(token_ids):
     assert error.value.code == 400
 
 
+def test_disaggregated_decode_leaves_prompt_validation_to_prefill():
+    handler = _decode_handler()
+    handler.serving_mode = DisaggregationMode.DECODE
+
+    assert handler._get_input_param({"token_ids": [1, OUT_OF_RANGE]}) == {
+        "input_ids": [1, OUT_OF_RANGE]
+    }
+
+
 @pytest.mark.asyncio
 async def test_decode_passes_in_range_ids_to_the_engine():
     engine = SimpleNamespace(async_generate=AsyncMock(side_effect=_Reached))
@@ -460,6 +469,7 @@ async def test_prefill_rejects_out_of_range_id_before_the_engine():
 
 def _diffusion_handler(engine):
     handler = DiffusionWorkerHandler.__new__(DiffusionWorkerHandler)
+    handler.serving_mode = DisaggregationMode.AGGREGATED
     handler.enable_trace = False
     return _with_token_input(handler, engine=engine)
 
