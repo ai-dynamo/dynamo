@@ -196,6 +196,11 @@ def finalize(
     if version != "9.0.2":
         raise ValueError(f"expected patched FFmpeg 9.0.2, found {version}")
     ffmpeg[0]["version"] = version
+    # PyNvVideoCodec bundles its own FFmpeg 9.0.1 libs (site-packages/PyNvVideoCodec/
+    # libav*.so, waived by the codec policy as demux-only). The inherited FFmpeg entry is
+    # now 9.0.2 (the restricted rebuild), so attribute the retained 9.0.1 libs explicitly
+    # or the shipped-provenance gate flags them as unresolved.
+    native.append({**ffmpeg[0], "version": "9.0.1"})
     sdk_paths = [paths.sdk / name for name in ("dev", "nvcc", "nvvm")]
     if arch == "arm64" and not all(p.is_dir() for p in sdk_paths):
         raise ValueError("ARM64 attribution requires all three custom CUDA SDK roots")
