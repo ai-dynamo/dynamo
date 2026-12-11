@@ -770,6 +770,7 @@ impl PythonPushEngine {
         // Driver task. In push mode this exists only to run the handler to
         // completion and observe how it ended; the responses themselves never
         // pass through here.
+        let span = tracing::Span::current();
         tokio::spawn(async move {
             let mut driver = driver;
             let mut rejected = None;
@@ -797,7 +798,11 @@ impl PythonPushEngine {
                 }
                 Some(Err(error)) => {
                     // Classifying the exception reads it under the GIL.
-                    match tokio::task::spawn_blocking(move || map_python_exception(error)).await {
+                    match tokio::task::spawn_blocking(move || {
+                        span.in_scope(|| map_python_exception(error))
+                    })
+                    .await
+                    {
                         Ok(error) => sink.close_with_dynamo_error(error),
                         Err(e) => {
                             tracing::error!(

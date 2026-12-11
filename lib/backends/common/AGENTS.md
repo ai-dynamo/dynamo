@@ -23,9 +23,9 @@ A third trait is experimental and has no compatibility guarantee:
   protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
   sessions in-process, with no adapter. The policy's card carries no routing
   of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode but round-robin and random: a frontend that
-  hosts one must refuse the other modes at startup. `dynamo.frontend` does
-  so by name, for `policy-scheduler` only; it does not check an engine
+  action card under any mode except round-robin, random, and least-loaded: a
+  frontend that hosts one must refuse the other modes at startup. `dynamo.frontend`
+  does so by name, for `policy-scheduler` only; it does not check another engine
   plugin's action engine (step 2 of
   [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
 
