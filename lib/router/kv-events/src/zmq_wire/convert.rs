@@ -144,6 +144,24 @@ pub fn convert_event(
                 .into_iter()
                 .map(BlockHashValue::into_u64)
                 .collect();
+            let mut blocks = create_stored_blocks(
+                kv_block_size,
+                &token_ids,
+                &num_block_tokens,
+                &block_hashes_u64,
+                lora_name.as_deref(),
+                cache_namespace.as_deref(),
+                warning_count,
+                block_mm_infos.as_deref(),
+                lookahead_tokens,
+                image_token_id,
+                video_token_id,
+            );
+            for (block, &fold) in blocks.iter_mut().zip(extra_key_folds.iter().flatten()) {
+                if fold {
+                    block.tokens_hash = fold_block_hash(block.tokens_hash, block.block_hash.0);
+                }
+            }
             let event = KvCacheEvent {
                 event_id,
                 data: KvCacheEventData::Stored(KvCacheStoreData {
@@ -151,20 +169,7 @@ pub fn convert_event(
                         .map(BlockHashValue::into_u64)
                         .map(ExternalSequenceBlockHash::from),
                     start_position: None,
-                    blocks: create_stored_blocks_with_folds(
-                        kv_block_size,
-                        &token_ids,
-                        &num_block_tokens,
-                        &block_hashes_u64,
-                        lora_name.as_deref(),
-                        cache_namespace.as_deref(),
-                        warning_count,
-                        block_mm_infos.as_deref(),
-                        lookahead_tokens,
-                        image_token_id,
-                        video_token_id,
-                        extra_key_folds.as_deref(),
-                    ),
+                    blocks,
                 }),
                 dp_rank,
             };
@@ -432,18 +437,15 @@ pub fn create_stored_block_from_parts(
         token_ids,
         options,
         requires_exact_mm_mapping,
-        false,
     )
 }
 
-/// `fold` is the block's flag from [`super::extra_keys::unmapped_extra_key_folds`].
 fn create_stored_block_from_parts_with_video_context(
     kv_block_size: u32,
     block_hash: u64,
     token_ids: &[u32],
     options: StoredBlockOptions<'_>,
     requires_exact_mm_mapping: bool,
-    fold: bool,
 ) -> KvCacheStoredBlockData {
     let StoredBlockOptions {
         lora_name,
@@ -495,7 +497,7 @@ fn create_stored_block_from_parts_with_video_context(
     } else {
         None
     };
-    let mut tokens_hash = compute_block_hash_for_seq(
+    let tokens_hash = compute_block_hash_for_seq(
         normalized_tokens.as_deref().unwrap_or(token_ids),
         kv_block_size,
         BlockHashOptions {
@@ -505,9 +507,6 @@ fn create_stored_block_from_parts_with_video_context(
             lookahead_tokens,
         },
     )[0];
-    if fold {
-        tokens_hash = fold_block_hash(tokens_hash, block_hash);
-    }
 
     tracing::trace!(
         "Creating stored block: external_block_hash={}, tokens_hash={}, token_ids={:?}, kv_block_size={}, mm_extra_info={:?}",
@@ -537,39 +536,6 @@ pub fn create_stored_blocks(
     lookahead_tokens: Option<u32>,
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
-) -> Vec<KvCacheStoredBlockData> {
-    create_stored_blocks_with_folds(
-        kv_block_size,
-        token_ids,
-        num_block_tokens,
-        block_hashes,
-        lora_name,
-        cache_namespace,
-        warning_count,
-        block_mm_infos,
-        lookahead_tokens,
-        image_token_id,
-        video_token_id,
-        None,
-    )
-}
-
-/// [`create_stored_blocks`] for a decoded event, whose `extra_key_folds` are
-/// aligned with `block_hashes`.
-#[allow(clippy::too_many_arguments)]
-fn create_stored_blocks_with_folds(
-    kv_block_size: u32,
-    token_ids: &[u32],
-    num_block_tokens: &[u64],
-    block_hashes: &[u64],
-    lora_name: Option<&str>,
-    cache_namespace: Option<&str>,
-    warning_count: &Arc<AtomicU32>,
-    block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
-    lookahead_tokens: Option<u32>,
-    image_token_id: Option<u32>,
-    video_token_id: Option<u32>,
-    extra_key_folds: Option<&[bool]>,
 ) -> Vec<KvCacheStoredBlockData> {
     let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
 
@@ -607,7 +573,6 @@ fn create_stored_blocks_with_folds(
         let mm_extra_info = block_mm_infos
             .and_then(|infos| infos.get(block_idx))
             .and_then(|opt| opt.clone());
-        let fold = extra_key_folds.and_then(|folds| folds.get(block_idx)) == Some(&true);
 
         blocks.push(create_stored_block_from_parts_with_video_context(
             kv_block_size,
@@ -622,7 +587,6 @@ fn create_stored_blocks_with_folds(
                 video_token_id,
             },
             requires_exact_mm_mapping,
-            fold,
         ));
         token_offset += *num_tokens_it as usize;
     }
