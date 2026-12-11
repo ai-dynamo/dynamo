@@ -394,6 +394,10 @@ func TestDCDUnrenderableWorkloadRecoversCanceledDrain(t *testing.T) {
 			dcd.Generation = 2
 			dcd.Spec.Replicas = new(tt.target)
 			dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
+			if dcd.Spec.PodTemplate.Annotations == nil {
+				dcd.Spec.PodTemplate.Annotations = map[string]string{}
+			}
+			dcd.Spec.PodTemplate.Annotations[commonconsts.SnapshotCandidateCompatibilityHashAnnotation] = "compatibility-v1"
 			controller_common.AddFinalizer(dcd)
 			if !tt.multinode {
 				dcd.Spec.Multinode = nil
@@ -3387,16 +3391,18 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 			},
 			wantConditions: []metav1.Condition{
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
-					Status:  metav1.ConditionFalse,
-					Reason:  "DeploymentNotReady",
-					Message: "Deployment is not ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
+					Status:             metav1.ConditionFalse,
+					Reason:             "DeploymentNotReady",
+					Message:            "Deployment is not ready",
 				},
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
-					Status:  metav1.ConditionFalse,
-					Reason:  "ComponentNotReady",
-					Message: "DynamoComponent is not ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
+					Status:             metav1.ConditionFalse,
+					Reason:             "ComponentNotReady",
+					Message:            "DynamoComponent is not ready",
 				},
 			},
 			wantServiceReplicaStatus: &v1beta1.ComponentReplicaStatus{
@@ -3424,16 +3430,18 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 			},
 			wantConditions: []metav1.Condition{
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
-					Status:  metav1.ConditionTrue,
-					Reason:  "DeploymentReady",
-					Message: "Deployment is ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
+					Status:             metav1.ConditionTrue,
+					Reason:             "DeploymentReady",
+					Message:            "Deployment is ready",
 				},
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
-					Status:  metav1.ConditionTrue,
-					Reason:  "ComponentReady",
-					Message: "DynamoComponent is ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             "ComponentReady",
+					Message:            "DynamoComponent is ready",
 				},
 			},
 			wantServiceReplicaStatus: &v1beta1.ComponentReplicaStatus{
@@ -3460,16 +3468,18 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 			},
 			wantConditions: []metav1.Condition{
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
-					Status:  metav1.ConditionFalse,
-					Reason:  "SomeLeaderWorkerSetsNotReady",
-					Message: "Some LeaderWorkerSets are not ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
+					Status:             metav1.ConditionFalse,
+					Reason:             "SomeLeaderWorkerSetsNotReady",
+					Message:            "Some LeaderWorkerSets are not ready",
 				},
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
-					Status:  metav1.ConditionFalse,
-					Reason:  "ComponentNotReady",
-					Message: "DynamoComponent is not ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
+					Status:             metav1.ConditionFalse,
+					Reason:             "ComponentNotReady",
+					Message:            "DynamoComponent is not ready",
 				},
 			},
 			wantServiceReplicaStatus: &v1beta1.ComponentReplicaStatus{
@@ -3495,16 +3505,18 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 			},
 			wantConditions: []metav1.Condition{
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
-					Status:  metav1.ConditionTrue,
-					Reason:  "AllLeaderWorkerSetsReady",
-					Message: "All LeaderWorkerSets are ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeAvailable,
+					Status:             metav1.ConditionTrue,
+					Reason:             "AllLeaderWorkerSetsReady",
+					Message:            "All LeaderWorkerSets are ready",
 				},
 				{
-					Type:    v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
-					Status:  metav1.ConditionTrue,
-					Reason:  "ComponentReady",
-					Message: "DynamoComponent is ready",
+					ObservedGeneration: 5,
+					Type:               v1alpha1.DynamoGraphDeploymentConditionTypeDynamoComponentReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             "ComponentReady",
+					Message:            "DynamoComponent is ready",
 				},
 			},
 			wantServiceReplicaStatus: &v1beta1.ComponentReplicaStatus{

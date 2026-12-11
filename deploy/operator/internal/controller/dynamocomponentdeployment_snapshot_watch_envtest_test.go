@@ -32,7 +32,8 @@ func TestDCDSnapshotDeletionWatchAllowsWorkloadDrain(t *testing.T) {
 	ctx := context.Background()
 	t.Log("Start the production DCD controller with the Snapshot API enabled")
 	env := operatorenv.New(operatorenv.Options{
-		Config: &configv1alpha1.OperatorConfiguration{Checkpoint: configv1alpha1.CheckpointConfiguration{Enabled: true}},
+		SetupWebhooks: setupProductionWebhooks,
+		Config:        &configv1alpha1.OperatorConfiguration{Checkpoint: configv1alpha1.CheckpointConfiguration{Enabled: true}},
 	}).RunT(t)
 	config := env.OperatorConfig().DeepCopy()
 	config.Namespace.Restricted = env.Namespace()
