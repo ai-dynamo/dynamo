@@ -1237,9 +1237,15 @@ impl LLMEngine for VllmEngine {
         let local_ranks = self.model.data_parallel_range();
         let image_token_id = self.routing_image_token_id.get().copied().flatten();
         if reported.iter().any(|source| source.transport == "grpc") {
-            let grpc = sources_by_rank(&reported, "grpc", local_ranks)?
-                .into_keys()
-                .map(|rank| (rank, client.kv_event_subscription(rank)));
+            let grpc: Vec<_> = sources_by_rank(&reported, "grpc", local_ranks)?
+                .into_iter()
+                .map(|(rank, source)| {
+                    (
+                        rank,
+                        client.kv_event_subscription(rank, source.grpc_snapshot),
+                    )
+                })
+                .collect();
             if let Some(sources) =
                 grpc_kv_event_sources(grpc, image_token_id, self.cancel.child_token()).await?
             {

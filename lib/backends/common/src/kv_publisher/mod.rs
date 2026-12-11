@@ -272,6 +272,18 @@ impl PublisherInput {
     }
 }
 
+const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(super) async fn barrier(tx: &mpsc::UnboundedSender<PublisherInput>) -> Result<()> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    tx.send(PublisherInput::Barrier(done))
+        .map_err(|_| anyhow::anyhow!("KV publisher stopped"))?;
+    tokio::time::timeout(BARRIER_TIMEOUT, result)
+        .await
+        .map_err(|_| anyhow::anyhow!("KV index barrier timed out"))?
+        .map_err(|_| anyhow::anyhow!("KV index barrier dropped"))?
+}
+
 /// A publisher of KV events.
 ///
 /// The engine-side publisher lifetime is coupled to this Dynamo publisher and its advertised
@@ -835,6 +847,11 @@ impl KvEventPublisher {
                         .event,
                 )
             })
+    }
+
+    /// Wait up to 30 seconds until the processor and local index have applied every event sent so far.
+    pub async fn flush(&self) -> Result<()> {
+        barrier(&self.tx).await
     }
 
     pub fn next_event_id(&self) -> u64 {

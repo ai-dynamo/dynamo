@@ -188,6 +188,7 @@ impl VllmMockerService {
                     data_parallel_rank: Some(DP_RANK),
                     encoding: "protobuf".to_string(),
                     schema_version: 1,
+                    grpc_snapshot: true,
                     ..Default::default()
                 };
                 let zmq = pb::KvEventSource {
@@ -245,6 +246,14 @@ impl VllmMockerService {
     pub fn publish_all_blocks_cleared(&self) {
         if let Some(kv_events) = &self.kv_events {
             kv_events.publish_all_blocks_cleared();
+        }
+    }
+
+    /// End every KV event subscriber's stream, as when the stream is lost.
+    #[doc(hidden)]
+    pub fn drop_kv_event_subscribers(&self) {
+        if let Some(kv_events) = &self.kv_events {
+            kv_events.drop_subscribers();
         }
     }
 

@@ -31,7 +31,7 @@ impl<'de> Deserialize<'de> for KvEventBatch {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BlockHashValue {
     Signed(i64),
@@ -72,7 +72,7 @@ pub(super) type MmRoutingSpanWire = (u32, u32, String);
 /// legacy events; vLLM never infers it. `Unknown` captures any future value so
 /// deserialization stays forward-compatible and unrecognized values fail closed
 /// downstream.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Locality {
     Local,
