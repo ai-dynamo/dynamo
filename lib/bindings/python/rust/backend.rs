@@ -131,7 +131,7 @@ fn _run_vllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> 
     let bootstrap =
         dynamo_vllm_sidecar::try_from_args_async(cli_argv).map_err(sidecar_startup_to_pyerr)?;
 
-    py.detach(move || dynamo_sidecar_common::run(bootstrap))
+    py.detach(move || dynamo_sidecar_common::run_engine(bootstrap))
         .map_err(sidecar_run_to_pyerr)
 }
 
@@ -1744,9 +1744,14 @@ fn py_err_to_dynamo(err: PyErr) -> DynamoError {
             BackendError::Unknown
         };
 
+        let message = if backend == BackendError::Unknown {
+            crate::engine::unclassified_exception_message(py, &err)
+        } else {
+            err.to_string()
+        };
         DynamoError::builder()
             .error_type(ErrorType::Backend(backend))
-            .message(err.to_string())
+            .message(message)
             .build()
     })
 }

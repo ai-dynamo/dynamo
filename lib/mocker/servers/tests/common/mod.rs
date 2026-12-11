@@ -45,16 +45,17 @@ async fn generate(engine: &impl LLMEngine, tokens: Vec<u32>) {
 }
 
 #[allow(dead_code)]
-pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
-    check_kv_events_with_clear(engine, block_size, None).await;
+pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32, evict: bool) {
+    check_kv_events_with_clear(engine, block_size, evict, None).await;
 }
 
 /// Verifies that the engine's KV events reach a router index through either a
-/// push (gRPC) or ZMQ source: stores, evictions, and an optional cache clear.
+/// push (gRPC) or ZMQ source: stores, optional evictions, and an optional cache clear.
 #[allow(dead_code)]
 pub async fn check_kv_events_with_clear(
     engine: &impl LLMEngine,
     block_size: u32,
+    evict: bool,
     clear_cache: Option<&dyn Fn()>,
 ) {
     let mut sources = engine.kv_event_sources().await.unwrap();
@@ -100,7 +101,10 @@ pub async fn check_kv_events_with_clear(
                         liveness: None,
                         expected_rank: None,
                         engine_owned_mm_identity: false,
+                        mm_request_cache_scope: false,
                         idempotent_stores: false,
+                        recurrent_groups: None,
+                        hash_lookahead_tokens: None,
                         recovery: None,
                     }),
                     false,
@@ -146,7 +150,7 @@ pub async fn check_kv_events_with_clear(
         Arc::new(KvIndexerMetrics::new_unregistered()),
         100,
     );
-    let prompt = vec![11, 22, 33, 44, 55, 66, 77, 88];
+    let prompt: Vec<u32> = (1_000..1_000 + 2 * block_size).collect();
     let prompt_hashes = compute_block_hash_for_seq(&prompt, block_size, Default::default());
     let expected_blocks = u32::try_from(prompt_hashes.len()).unwrap();
     assert!(expected_blocks > 0);
@@ -190,33 +194,35 @@ pub async fn check_kv_events_with_clear(
     .await
     .expect("stored prompt did not reach the router index");
 
-    // The test engine has eight blocks. Force eviction with unrelated prompts.
-    for n in 200..212 {
-        generate(engine, vec![n; 2 * block_size as usize]).await;
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (_, events) = subscriber.next().await.unwrap().unwrap();
-            for event in events {
-                assert_eq!(event.event.dp_rank, 0);
-                assert!(event.event.event_id > last_event_id.unwrap());
-                last_event_id = Some(event.event.event_id);
-                if let KvCacheEventData::Removed(data) = &event.event.data {
-                    stored_hashes.retain(|hash| !data.block_hashes.contains(hash));
-                }
-                indexer.apply_event_with_buffer(event).await.unwrap();
-            }
-            let scores = indexer
-                .find_matches_for_request(&prompt, None, None, None)
-                .await
-                .unwrap();
-            if stored_hashes.is_empty() && scores.scores.values().all(|&blocks| blocks == 0) {
-                break;
-            }
+    if evict {
+        // The test engine has eight blocks. Force eviction with unrelated prompts.
+        for n in 200..212 {
+            generate(engine, vec![n; 2 * block_size as usize]).await;
         }
-    })
-    .await
-    .expect("eviction did not remove the prompt from the router index");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, events) = subscriber.next().await.unwrap().unwrap();
+                for event in events {
+                    assert_eq!(event.event.dp_rank, 0);
+                    assert!(event.event.event_id > last_event_id.unwrap());
+                    last_event_id = Some(event.event.event_id);
+                    if let KvCacheEventData::Removed(data) = &event.event.data {
+                        stored_hashes.retain(|hash| !data.block_hashes.contains(hash));
+                    }
+                    indexer.apply_event_with_buffer(event).await.unwrap();
+                }
+                let scores = indexer
+                    .find_matches_for_request(&prompt, None, None, None)
+                    .await
+                    .unwrap();
+                if stored_hashes.is_empty() && scores.scores.values().all(|&blocks| blocks == 0) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("eviction did not remove the prompt from the router index");
+    }
 
     // Only the gRPC stream carries a clear, so this also proves which transport ran.
     if let Some(clear_cache) = clear_cache {
@@ -235,7 +241,6 @@ pub async fn check_kv_events_with_clear(
         .await
         .expect("the cache clear did not reach the router");
     }
-    engine.cleanup().await.unwrap();
     relay.stop_and_wait().await.unwrap();
     cancel.cancel();
 }

@@ -43,10 +43,9 @@ including restarts that reuse the same runtime instance.
 ### Unknown Types and Validation
 
 Validate the envelope first, then each complete snapshot entry independently. The wire helpers
-return errors without mutating state; `WireIdentityError::is_unsupported()` distinguishes an
-unsupported entry from malformed known data. `*_UNSPECIFIED`, missing required fields, duplicate
-sets, and namespace inconsistencies remain invalid. `ServingReadinessState.UNKNOWN` is a valid
-state, not an unknown enum value.
+return errors without mutating state and distinguish an unsupported entry from malformed known
+data. `*_UNSPECIFIED`, missing required fields, duplicate sets, and namespace inconsistencies
+remain invalid. `ServingReadinessState.UNKNOWN` is a valid state, not an unknown enum value.
 
 | Observation | Required scope and action |
 | --- | --- |
@@ -81,7 +80,7 @@ Relay application errors include the ASCII trailing metadata key `kv-relay-error
 Its value is the exact protobuf `RelayErrorReason` name, for example
 `RELAY_ERROR_REASON_PRODUCER_CHANGED`. This is a custom trailer, not `google.rpc.Status`
 inside `grpc-status-details-bin`; no error payload is inserted into the data stream.
-Rust callers can use `relay_error_reason(&tonic::Status)`. Diagnostic message text is not stable.
+Diagnostic message text is not stable.
 
 The table omits the common `RELAY_ERROR_REASON_` prefix:
 
@@ -167,6 +166,9 @@ replace the local catalog with the first snapshot after reconnecting.
 
 - `DYNAMO_STANDARD_V1` uses `kv_block_size` token windows.
 - `DYNAMO_EAGLE_V1` uses `kv_block_size + 1` token windows with a `kv_block_size` stride.
+
+A card whose KV hash lookahead covers more than one token after each block has no query format.
+Pool Relay rejects its query semantics, as it does for a zero block size.
 
 Each format also fixes token and multimodal encoding, request-wide LoRA/cache-namespace salting,
 local block hashing, and rolling sequence hashing. Compute hashes separately for each pool using
@@ -347,9 +349,9 @@ Validate with `validate_serving_load_update` before applying a window: an invali
 a missing relay identity, a pool without an identifiable producer, or a duplicate pool or model
 key invalidates the whole serving-load plane. Then validate each entry with
 `validate_pool_serving_load` or `validate_model_serving_load`. An unknown `DataStatus` or
-unsupported pool identity (`is_unsupported()`) quarantines that entry only; a malformed entry
-with a trustworthy key, including a presence-rule violation, is also quarantined. Never read an
-unset gauge as zero.
+unsupported pool identity quarantines that entry only; a malformed entry with a trustworthy
+key, including a presence-rule violation, is also quarantined. Never read an unset gauge as
+zero.
 
 ## Consumer lifecycle rules
 

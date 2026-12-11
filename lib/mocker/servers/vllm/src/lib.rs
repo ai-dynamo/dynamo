@@ -6,4 +6,4 @@
 mod kv_events;
 mod server;
 
-pub use server::{MockerServerConfig, ServerMode, VllmMockerService};
+pub use server::{ENGINE_VERSION, MockerServerConfig, ServerMode, VllmMockerService};

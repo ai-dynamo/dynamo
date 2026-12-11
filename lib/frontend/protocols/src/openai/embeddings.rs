@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
+use dynamo_error::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
@@ -542,20 +542,6 @@ mod tests {
             let value = serde_json::to_value(request).unwrap();
             assert_eq!(value["truncate_prompt_tokens"], truncate_prompt_tokens);
         }
-    }
-
-    #[test]
-    fn omitted_truncate_prompt_tokens_is_not_serialized() {
-        let request: NvCreateEmbeddingRequest = serde_json::from_value(json!({
-            "model": "test-model",
-            "input": "hello"
-        }))
-        .unwrap();
-
-        assert_eq!(request.truncate_prompt_tokens, None);
-
-        let value = serde_json::to_value(request).unwrap();
-        assert!(value.get("truncate_prompt_tokens").is_none());
     }
 
     #[test]

@@ -126,7 +126,7 @@ struct TaughtBlock {
     lora_name: Option<String>,
     cache_namespace: Option<String>,
     block_mm_info: Option<BlockExtraInfo>,
-    is_eagle: Option<bool>,
+    lookahead_tokens: Option<u32>,
 }
 
 /// Folds vLLM's 4-phase engine snapshot stream (teaching stores with tokens,
@@ -153,7 +153,7 @@ impl SnapshotDecoder {
                 lora_name,
                 cache_namespace,
                 block_mm_infos,
-                is_eagle,
+                lookahead_tokens,
                 group_idx,
                 kv_cache_spec_kind,
                 kv_cache_spec_sliding_window,
@@ -195,7 +195,7 @@ impl SnapshotDecoder {
                                 lora_name: lora_name.clone(),
                                 cache_namespace: resolved_namespace,
                                 block_mm_info: mm_info,
-                                is_eagle,
+                                lookahead_tokens,
                             });
                             self.taught_order.push(key);
                         }
@@ -298,7 +298,7 @@ fn emit_scope_round(
                 && next.block_size == first.block_size
                 && next.lora_name == first.lora_name
                 && next.cache_namespace == first.cache_namespace
-                && next.is_eagle == first.is_eagle;
+                && next.lookahead_tokens == first.lookahead_tokens;
             if !can_chain {
                 break;
             }
@@ -318,8 +318,9 @@ fn emit_scope_round(
             medium: scope.medium.clone(),
             lora_name: first.lora_name.clone(),
             cache_namespace: first.cache_namespace.clone(),
+            request_cache_salt: None,
             block_mm_infos: has_mm.then_some(mm_infos),
-            is_eagle: first.is_eagle,
+            lookahead_tokens: first.lookahead_tokens,
             group_idx: scope.group_idx,
             kv_cache_spec_kind: spec_kind,
             kv_cache_spec_sliding_window: sliding_window,
@@ -372,8 +373,9 @@ fn block_stored(stored: pb::BlockStored) -> Result<RawKvEvent> {
         medium: normalize_medium(stored.medium),
         lora_name: stored.lora_name,
         cache_namespace,
+        request_cache_salt: None,
         block_mm_infos: extra_keys_to_block_mm_infos(Some(extra_keys)),
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         group_idx: stored.group_idx,
         kv_cache_spec_kind: stored
             .kv_cache_spec_kind

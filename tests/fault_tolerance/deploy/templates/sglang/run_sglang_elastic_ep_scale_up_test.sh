@@ -169,8 +169,8 @@ launch_joiner() {
     CUDA_VISIBLE_DEVICES=$visible nohup sglang serve \
       --model-path $MODEL_PATH \
       --trust-remote-code --skip-tokenizer-init --page-size 16 \
-      --tp $join_gpus --dp $join_gpus \
-      --enable-dp-attention --enable-dp-lm-head --moe-dense-tp-size 1 \
+      --tp $join_gpus --attn-dp-size $join_gpus \
+      --enable-dp-lm-head --moe-dense-tp-size 1 \
       --moe-a2a-backend nixl --deepep-mode low_latency \
       --moe-runner-backend deep_gemm \
       --chunked-prefill-size 1024 \
