@@ -1476,8 +1476,6 @@ pub(crate) struct InlineLowerTierIndexer {
 }
 
 impl InlineLowerTierIndexer {
-    /// The index to query, as [`ThreadPoolIndexer::backend`](super::ThreadPoolIndexer::backend)
-    /// returns it.
     pub fn backend(&self) -> &LowerTierIndexer {
         &self.index
     }
