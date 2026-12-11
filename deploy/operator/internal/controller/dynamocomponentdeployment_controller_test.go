@@ -4162,3 +4162,44 @@ func TestDCDWorkloadRenderer_FrontendStartupProbeOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestDCDLWSRecoverySharesReplicaTarget(t *testing.T) {
+	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme.Scheme))
+	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
+	for _, tt := range []struct {
+		name             string
+		selected, unused int32
+	}{
+		{name: "both drained"},
+		{name: "unused still running", unused: 1},
+		{name: "selected still running", selected: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build two owned sets with a shared component target of one group")
+			dcd := multinodeLWSTestDCD(t, strings.Repeat("a", 49))
+			dcd.Generation = 2
+			dcd.Spec.Replicas = new(int32(1))
+			dcd.Spec.Experimental = nativeCheckpointExperimental("missing-snapshot")
+			sets := []*leaderworkersetv1.LeaderWorkerSet{
+				{Name: leaderworkerset.Name(dcd.Name), Namespace: dcd.Namespace, Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(tt.selected)}},
+				{Name: legacyLeaderWorkerSetName(dcd.Name), Namespace: dcd.Namespace, Spec: leaderworkersetv1.LeaderWorkerSetSpec{Replicas: new(tt.unused)}},
+			}
+			for _, set := range sets {
+				set.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment"))}
+				set.Annotations = map[string]string{dcdScaleDownRecoveryAnnotation: `{"generation":1,"replicas":1}`}
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(dcd, sets[0], sets[1]).Build()
+			reconciler := multinodeLWSTestReconciler()
+			reconciler.Client = kubeClient
+			reconciler.RuntimeConfig.Gate = features.Gates{Checkpoint: true, LWS: true}
+
+			t.Log("Reconcile the failed render and check recovery stays within the component target")
+			_, err := reconciler.reconcileLeaderWorkerSetResources(context.Background(), dcd)
+			require.Error(t, err)
+			for _, set := range sets {
+				require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKeyFromObject(set), set))
+			}
+			require.Equal(t, int32(1), *sets[0].Spec.Replicas+*sets[1].Spec.Replicas)
+		})
+	}
+}
