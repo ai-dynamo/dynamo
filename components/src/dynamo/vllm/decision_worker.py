@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cache
+from typing import Any
 
 from vllm.entrypoints.openai.decisions.adapters import (
     LABELS,
@@ -256,6 +257,7 @@ def _questions(request, max_options, adapt_question=make_read_question):
         candidates = question["candidates"]
         kind = question["kind"]
         instructions = question["instructions"]
+        criteria: dict[str, str | None] | list[str | None]
         if kind == "Predicate":
             criteria = {
                 value: c["description"]
@@ -323,12 +325,14 @@ class DecisionWorker:
         self.admission = asyncio.Semaphore(
             engine.vllm_config.scheduler_config.max_num_seqs
         )
-        self.strategy = None
+        self.strategy: ReadStrategy | None = None
         self._unsettled = False
         self._drains = set()
 
     def capabilities(self) -> DecisionWorkerCapabilities:
-        limits = self.strategy.limits()
+        strategy = self.strategy
+        assert strategy is not None, "decision worker is not initialized"
+        limits = strategy.limits()
         questions, candidates = _request_limits()
         return {
             "max_questions": min(limits.max_questions, questions),
@@ -442,7 +446,7 @@ class DecisionWorker:
             tokens_left=_MAX_TOKENIZATION_TOKENS,
         )
         token = _request_scope.set(scope)
-        tasks = []
+        tasks: list[asyncio.Future[Any]] = []
         failed = True
         try:
             result = await self._execute(envelope, context, shutdown_event, tasks)
@@ -519,6 +523,8 @@ class DecisionWorker:
                 raise result
 
     async def _execute(self, envelope, context, shutdown_event, tasks):
+        strategy = self.strategy
+        assert strategy is not None, "decision worker is not initialized"
         request = envelope["request"]
         read_kwargs = envelope.get("read_kwargs", {})
         if not isinstance(read_kwargs, dict):
@@ -526,7 +532,7 @@ class DecisionWorker:
         native_options = {}
         if read_kwargs:
             try:
-                self.strategy.check_read_kwargs(read_kwargs)
+                strategy.check_read_kwargs(read_kwargs)
             except StructuredDecisionError as cause:
                 raise InvalidArgument(str(cause)) from cause
             native_options["read_kwargs"] = read_kwargs
@@ -548,18 +554,18 @@ class DecisionWorker:
         async def native_read():
             def prepare_questions():
                 state, questions = _questions(
-                    request, caps["max_candidates"], self.strategy.make_read_question
+                    request, caps["max_candidates"], strategy.make_read_question
                 )
                 if request["dialect"] == "Jev":
-                    state = self.strategy.render_state(state)
+                    state = strategy.render_state(state)
                 return state, questions
 
             try:
                 state, questions = await _prepare(prepare_questions)
             except (TypeError, ValueError) as cause:
                 raise InvalidArgument(str(cause)) from cause
-            self.engine.check_admission(self.strategy.num_requests(questions))
-            reads = await self.strategy.read(
+            self.engine.check_admission(strategy.num_requests(questions))
+            reads = await strategy.read(
                 questions,
                 None,
                 state,
