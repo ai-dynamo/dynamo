@@ -130,12 +130,9 @@ class FleetPolicyMapping(BaseModel):
 
     @model_validator(mode="after")
     def _validate_one_enabled_policy(self) -> FleetPolicyMapping:
-        blocks = [
-            block
-            for name in FLEET_POLICIES
-            if (block := getattr(self, name)) is not None
-        ]
-        if len(blocks) != 1 or not blocks[0].enabled:
+        # A key written with null counts: ``fleet_policy`` goes by the keys.
+        blocks = [getattr(self, name) for name in self.model_fields_set]
+        if len(blocks) != 1 or blocks[0] is None or not blocks[0].enabled:
             raise ValueError(
                 f"names one of {' and '.join(FLEET_POLICIES)}, with enabled: true"
             )

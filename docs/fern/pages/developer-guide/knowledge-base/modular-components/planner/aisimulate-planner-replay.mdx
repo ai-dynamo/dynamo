@@ -628,8 +628,9 @@ optimization:
 ```
 
 - The policies are no default choice: a recommendation searches them only when the preset lists
-  them. They need a goodput target and an SLA with `ttft_ms` and `itl_ms`; with another target
-  the entry is rejected.
+  them. They need `optimization.target: goodput` or `goodput_per_gpu` and an SLA with `ttft_ms`
+  and `itl_ms`; with another target the entry is rejected. A recommendation has no
+  `planner.target`: the Planner target follows from `optimization.target`.
 - Each MPC candidate predicts with the performance model of its own engine configuration.
 - `recommendation.json` records the plugins that scaled each candidate in
   `candidates[].provenance.runner_metadata.planner_builtin_plugin_ids`, and each file under

@@ -1264,6 +1264,11 @@ def test_recommendation_with_only_fleet_policies_searches_no_loop_knobs() -> Non
             "names one of mpc_scaling and agent_scaling",
         ),
         (
+            {"scaling_policy": {"preset": [{"mpc_scaling": None, **_AGENT}]}},
+            "goodput",
+            "names one of mpc_scaling and agent_scaling",
+        ),
+        (
             {"scaling_policy": {"preset": [{"agent_scaling": {"enabled": True}}]}},
             "goodput",
             "requires base_url and model",
@@ -1275,7 +1280,7 @@ def test_recommendation_with_only_fleet_policies_searches_no_loop_knobs() -> Non
         ),
         (_MPC, "goodput", "under planner.scaling_policy.preset"),
     ],
-    ids=["target", "off", "two", "endpoint", "unknown-key", "top-level"],
+    ids=["target", "off", "two", "null", "endpoint", "unknown-key", "top-level"],
 )
 def test_recommendation_rejects_a_fleet_policy_it_cannot_sweep(
     section, target, message
