@@ -897,7 +897,7 @@ pub mod tcp_response_stream {
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS";
 
     /// Unanswered keepalive probes before the connection is closed (default: 3).
-    /// On Linux, `TCP_USER_TIMEOUT` is set to idle + interval * retries.
+    /// On Linux, response streams also get `TCP_USER_TIMEOUT` = idle + interval * retries.
     pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES: &str =
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES";
 

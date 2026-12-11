@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use socket2::{SockRef, TcpKeepalive};
+use socket2::{SockRef, Socket, TcpKeepalive};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -124,6 +124,9 @@ impl CallHomeKeepalive {
         self.idle + self.interval * self.retries
     }
 
+    /// Applied to every accepted socket. Probes are answered by a live peer's
+    /// kernel even when its receive window is full, so keepalive alone never
+    /// closes a healthy request or response stream.
     fn apply(&self, socket: SockRef<'_>) -> std::io::Result<()> {
         let params = TcpKeepalive::new()
             .with_time(self.idle)
@@ -131,12 +134,45 @@ impl CallHomeKeepalive {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let params = params.with_retries(self.retries);
         socket.set_tcp_keepalive(&params)?;
-        // Keepalive only probes when no data is unacknowledged; a control
-        // message written to a dead peer would otherwise wait for the kernel's
-        // retransmission limit (~15 min by default). With keepalive enabled,
-        // TCP_USER_TIMEOUT also decides when a failed probe sequence aborts.
+        Ok(())
+    }
+
+    /// Handle for setting `TCP_USER_TIMEOUT` once the handshake shows a
+    /// response stream. `None` off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn response_user_timeout(&self, socket: SockRef<'_>) -> Option<ResponseUserTimeout> {
         #[cfg(target_os = "linux")]
-        socket.set_tcp_user_timeout(Some(self.user_timeout()))?;
+        match socket.try_clone() {
+            Ok(socket) => {
+                return Some(ResponseUserTimeout {
+                    socket,
+                    timeout: self.user_timeout(),
+                });
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to keep socket for tcp user timeout"),
+        }
+        None
+    }
+}
+
+/// `TCP_USER_TIMEOUT` for a response stream, applied after the handshake.
+///
+/// Keepalive only probes while no data is unacknowledged, so a `Stop` or
+/// `Kill` frame written to a dead peer would otherwise wait for the kernel's
+/// retransmission limit (about 15 minutes). The frontend writes only small
+/// control frames on a response stream, so a healthy worker never holds its
+/// receive window at zero. Request streams carry bulk input that a busy worker
+/// can stop reading, so they do not get this timeout.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ResponseUserTimeout {
+    socket: Socket,
+    timeout: Duration,
+}
+
+impl ResponseUserTimeout {
+    fn apply(self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        self.socket.set_tcp_user_timeout(Some(self.timeout))?;
         Ok(())
     }
 }
@@ -979,10 +1015,14 @@ async fn tcp_listener(
             }
         }
 
-        if let Some(keepalive) = keepalive
-            && let Err(e) = keepalive.apply(SockRef::from(&stream))
-        {
-            tracing::warn!("failed to set tcp keepalive on call-home stream: {e}");
+        let mut response_timeout = None;
+        if let Some(keepalive) = keepalive {
+            match keepalive.apply(SockRef::from(&stream)) {
+                Ok(()) => {
+                    response_timeout = keepalive.response_user_timeout(SockRef::from(&stream));
+                }
+                Err(e) => tracing::warn!(error = %e, "failed to set tcp keepalive"),
+            }
         }
 
         // Spawn per-connection so the accept loop is never blocked by a slow
@@ -1014,14 +1054,19 @@ async fn tcp_listener(
                 let (r, w) = tokio::io::split(stream);
                 (Box::new(r) as BoxRead, Box::new(w) as BoxWrite)
             };
-            handle_connection(reader, writer, state_clone).await;
+            handle_connection(reader, writer, state_clone, response_timeout).await;
         });
     }
 
     // #[instrument(level = "trace"), skip(state)]
     // todo - clone before spawn and trace process_stream
-    async fn handle_connection(reader: BoxRead, writer: BoxWrite, state: Arc<Mutex<State>>) {
-        let result = process_stream(reader, writer, state).await;
+    async fn handle_connection(
+        reader: BoxRead,
+        writer: BoxWrite,
+        state: Arc<Mutex<State>>,
+        response_timeout: Option<ResponseUserTimeout>,
+    ) {
+        let result = process_stream(reader, writer, state, response_timeout).await;
         match result {
             Ok(_) => tracing::trace!("successfully processed tcp connection"),
             Err(e) => {
@@ -1038,6 +1083,7 @@ async fn tcp_listener(
         read_half: BoxRead,
         write_half: BoxWrite,
         state: Arc<Mutex<State>>,
+        response_timeout: Option<ResponseUserTimeout>,
     ) -> Result<()> {
         // attach the codec to the reader and writer to get framed readers and writers
         let mut framed_reader = FramedRead::new(read_half, TwoPartCodec::default());
@@ -1070,6 +1116,11 @@ async fn tcp_listener(
                 process_request_stream(handshake.subject, state, framed_reader, framed_writer).await
             }
             StreamType::Response => {
+                if let Some(response_timeout) = response_timeout
+                    && let Err(e) = response_timeout.apply()
+                {
+                    tracing::warn!(error = %e, "failed to set tcp user timeout");
+                }
                 process_response_stream(handshake.subject, state, framed_reader, framed_writer)
                     .await
             }
@@ -1594,7 +1645,7 @@ mod tests {
     }
 
     #[test]
-    fn call_home_keepalive_apply_sets_socket_options() {
+    fn call_home_keepalive_sets_user_timeout_only_for_responses() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, _) = listener.accept().unwrap();
@@ -1614,18 +1665,34 @@ mod tests {
             assert_eq!(sock.keepalive_retries().unwrap(), 4);
         }
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            sock.tcp_user_timeout().unwrap(),
-            Some(Duration::from_secs(15))
-        );
+        assert_eq!(sock.tcp_user_timeout().unwrap(), None);
+
+        let response_timeout = ka.response_user_timeout(SockRef::from(&accepted));
+        #[cfg(target_os = "linux")]
+        {
+            response_timeout.unwrap().apply().unwrap();
+            assert_eq!(
+                sock.tcp_user_timeout().unwrap(),
+                Some(Duration::from_secs(15))
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(response_timeout.is_none());
     }
 
-    /// Connected loopback pair whose accepted (frontend) side carries `ka`.
-    fn keepalive_pair(ka: CallHomeKeepalive) -> (std::net::TcpStream, std::net::TcpStream) {
+    /// Connected loopback pair whose accepted (frontend) side has keepalive,
+    /// plus the response-only user timeout when `response` is set.
+    fn keepalive_pair(
+        ka: CallHomeKeepalive,
+        response: bool,
+    ) -> (std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (frontend, _) = listener.accept().unwrap();
         ka.apply(SockRef::from(&frontend)).unwrap();
+        if response && let Some(timeout) = ka.response_user_timeout(SockRef::from(&frontend)) {
+            timeout.apply().unwrap();
+        }
         (frontend, peer)
     }
 
@@ -1640,7 +1707,7 @@ mod tests {
     #[test]
     fn call_home_keepalive_keeps_silent_live_peer() {
         use std::io::{Read, Write};
-        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE);
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE, true);
         std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
 
         assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
@@ -1654,7 +1721,7 @@ mod tests {
     }
 
     /// The frontend only writes small control frames (`Stop`/`Kill`) on a
-    /// call-home socket. A live worker that never reads them must keep its
+    /// response stream. A live worker that never reads them must keep its
     /// stream: its kernel acknowledges the bytes into the receive buffer, so no
     /// data stays unacknowledged and `TCP_USER_TIMEOUT` never starts. (A peer
     /// whose receive window stays at zero can be aborted by `TCP_USER_TIMEOUT`
@@ -1662,7 +1729,7 @@ mod tests {
     #[test]
     fn call_home_keepalive_keeps_peer_not_reading_control_frames() {
         use std::io::{Read, Write};
-        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE);
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE, true);
         for _ in 0..4 {
             frontend.write_all(br#"{"kill":null}"#).unwrap();
         }
@@ -1679,6 +1746,31 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut control = [0u8; 4 * 13];
         peer.read_exact(&mut control).unwrap();
+    }
+
+    /// A request stream carries bulk input that a busy worker can stop reading,
+    /// which holds the receive window at zero. Keepalive must not close it;
+    /// `TCP_USER_TIMEOUT` would on Linux 6.14 and later.
+    #[test]
+    fn call_home_keepalive_keeps_request_stream_with_full_window() {
+        use std::io::{ErrorKind, Read, Write};
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE, false);
+        frontend.set_nonblocking(true).unwrap();
+        let chunk = [0u8; 64 * 1024];
+        let mut sent = 0usize;
+        loop {
+            match frontend.write(&chunk) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("write failed: {e}"),
+            }
+        }
+        std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
+        assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
+
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut received = vec![0u8; sent];
+        peer.read_exact(&mut received).unwrap();
     }
 
     #[test]
