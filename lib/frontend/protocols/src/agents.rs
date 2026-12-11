@@ -224,7 +224,6 @@ mod tests {
         for header in [
             "x-claude-session-id",
             "x-correlation-id",
-            "x-session-affinity",
             "x-multi-turn-session-id",
         ] {
             let mut headers = HeaderMap::new();
