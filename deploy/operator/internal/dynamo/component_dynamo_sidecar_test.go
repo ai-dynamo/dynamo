@@ -1030,3 +1030,95 @@ func TestNativeRoleRuntimeVersionsAndKVTransferPolicy(t *testing.T) {
 	require.NotEmpty(t, component.Roles[0].PodTemplate.Spec.InitContainers[0].Env)
 	require.NotEmpty(t, component.Roles[0].PodTemplate.Spec.Volumes)
 }
+
+func TestSidecarFailoverWeightServerRendering(t *testing.T) {
+	backend := multinodeSidecarBackends()[0]
+	tests := []struct {
+		name      string
+		nodeCount int32
+		// The cliques of rank 0 first: weight server, then engines.
+		wantCliques []string
+	}{
+		{name: "single node", nodeCount: 1, wantCliques: []string{"engine-gms-0", "engine"}},
+		{name: "multinode role templates", nodeCount: 2, wantCliques: []string{"engine-gms-0", "engine-ldr", "engine-gms-1", "engine-wkr-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Declare the engine's own weight server beside main in every template")
+			withWeightServer := func(role Role) *corev1.PodTemplateSpec {
+				template := sidecarRoleTemplate(backend, role, true, true)
+				template.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")}
+				template.Spec.Containers = append(template.Spec.Containers, corev1.Container{
+					Name: "weights", Image: backend.engineImage, Command: []string{"serve-weights"},
+					StartupProbe: &corev1.Probe{Exec: &corev1.ExecAction{Command: []string{"weights-ready"}}},
+				})
+				return template
+			}
+			component := v1beta1.DynamoComponentDeploymentSharedSpec{
+				ComponentName: "engine", ComponentType: v1beta1.ComponentTypeWorker,
+				Experimental: &v1beta1.ExperimentalSpec{Failover: &v1beta1.FailoverSpec{
+					Mode: v1beta1.GMSModeInterPod, NumShadows: 1, WeightServerContainer: "weights",
+				}},
+			}
+			if tt.nodeCount > 1 {
+				component.Multinode = &v1beta1.MultinodeSpec{NodeCount: tt.nodeCount}
+				for _, role := range []Role{RoleLeader, RoleWorker} {
+					component.Roles = append(component.Roles, v1beta1.ComponentRoleSpec{Name: string(role), PodTemplate: withWeightServer(role)})
+				}
+			} else {
+				component.PodTemplate = withWeightServer(RoleLeader)
+			}
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "graph", Namespace: "ns",
+				Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0"},
+				Spec:        v1beta1.DynamoGraphDeploymentSpec{BackendFramework: string(backend.framework), Components: []v1beta1.DynamoComponentDeploymentSharedSpec{component}},
+			}
+
+			t.Log("Render one weight server Pod and one engine clique per rank")
+			pcs, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, &configv1alpha1.OperatorConfiguration{}, &controller_common.RuntimeConfig{}, nil, nil, nil, nil, false, nil)
+			require.NoError(t, err)
+			require.Len(t, pcs.Spec.Template.Cliques, len(tt.wantCliques))
+			require.Len(t, pcs.Spec.Template.ResourceClaimTemplates, int(tt.nodeCount))
+			require.Len(t, pcs.Spec.Template.PodCliqueScalingGroupConfigs, 1)
+			require.Len(t, pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].ResourceSharing, int(tt.nodeCount))
+
+			lockPath := gmsSharedMountPath + "/" + gmsFailoverLockFile
+			for i, clique := range pcs.Spec.Template.Cliques {
+				require.Equal(t, tt.wantCliques[i], clique.Name)
+				pod := clique.Spec.PodSpec
+				runtime := findRuntimeInitContainer(&pod)
+				require.Len(t, pod.Containers, 1)
+				container := pod.Containers[0]
+				require.Equal(t, gmsSharedMountPath, envVarsToMap(container.Env)[weightServerDirEnv])
+				require.True(t, hasVolumeMountNamed(container.VolumeMounts, gmsSharedVolumeName))
+				require.NotContains(t, container.Resources.Limits, corev1.ResourceName("nvidia.com/gpu"))
+
+				if i%2 == 0 {
+					t.Log("The weight server Pod runs the declared container alone and is not a failover engine")
+					require.Equal(t, "weights", container.Name)
+					require.Equal(t, []string{"serve-weights"}, container.Command)
+					require.NotNil(t, container.StartupProbe)
+					require.Nil(t, runtime)
+					require.Equal(t, int32(1), clique.Spec.Replicas)
+					require.NotContains(t, clique.Labels, commonconsts.KubeLabelDynamoFailoverEngineGroupMember)
+					require.Empty(t, clique.Spec.StartsAfter)
+					continue
+				}
+
+				t.Log("Engine Pods drop the weight server, start after it, and elect through the sidecar")
+				require.Equal(t, commonconsts.MainContainerName, container.Name)
+				require.Equal(t, int32(2), clique.Spec.Replicas)
+				require.Equal(t, commonconsts.KubeLabelValueTrue, clique.Labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember])
+				require.Equal(t, []string{tt.wantCliques[i-1]}, clique.Spec.StartsAfter)
+				require.Equal(t, corev1.RestartPolicyNever, pod.RestartPolicy)
+				require.NotNil(t, runtime)
+				require.Equal(t, gmsPermFixInitName, pod.InitContainers[0].Name)
+				runtimeEnv := envVarsToMap(runtime.Env)
+				require.Contains(t, runtimeEnv, "ENGINE_ID")
+				require.Equal(t, lockPath, runtimeEnv["FAILOVER_LOCK_PATH"])
+				require.Equal(t, "notready", runtimeEnv["DYN_SYSTEM_STARTING_HEALTH_STATUS"])
+				require.True(t, hasVolumeMountNamed(runtime.VolumeMounts, gmsSharedVolumeName))
+			}
+		})
+	}
+}

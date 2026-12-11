@@ -11503,6 +11503,14 @@ spec:
                             format: int32
                             minimum: 1
                             type: integer
+                          weightServerContainer:
+                            description: |-
+                              WeightServerContainer names a user-declared container that serves the
+                              model weights to the engines of a rank, in place of gpuMemoryService.
+                              See the v1beta1 field of the same name.
+                            maxLength: 63
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
                         required:
                           - enabled
                         type: object
@@ -21882,8 +21890,8 @@ spec:
                               mode:
                                 default: IntraPod
                                 description: |-
-                                  mode selects the failover deployment topology. Must match
-                                  `spec.experimental.gpuMemoryService.mode` (or
+                                  mode selects the failover deployment topology. With gpuMemoryService it
+                                  must match `spec.experimental.gpuMemoryService.mode` (or
                                   `spec.components[*].experimental.gpuMemoryService.mode` inside a
                                   DynamoGraphDeployment).
                                 enum:
@@ -21900,6 +21908,25 @@ spec:
                                 maximum: 1
                                 minimum: 1
                                 type: integer
+                              weightServerContainer:
+                                description: |-
+                                  weightServerContainer names a container in the component's podTemplate,
+                                  or in every role podTemplate when roles carry them, that serves the model
+                                  weights to the engines of a rank. Use it for an engine with its own weight
+                                  server, for example SGLang's weight cache daemon. It takes the place of
+                                  gpuMemoryService, which must then be unset, and requires `mode: InterPod`.
+                                  It is the only failover layout that Dynamo sidecar mode supports.
+
+                                  The operator runs the container alone in one weight server Pod per rank
+                                  and removes it from the engine Pods. The weight server Pod and the rank's
+                                  engine Pods share the rank's GPUs through one DRA claim. They also share
+                                  one directory, whose path the weight server container, the main container
+                                  and a declared runtime init container read from `DYN_WEIGHT_SERVER_DIR`.
+                                  Engine Pods start after the weight server Pod is ready, so give the
+                                  container a probe that passes once it serves the weights.
+                                maxLength: 63
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                                type: string
                             type: object
                           gpuMemoryService:
                             description: |-
@@ -22175,7 +22202,8 @@ spec:
                           The leader must declare a runtime init container. The worker may omit it.
                           Each role's template supplies the engine command and topology arguments.
                           Declared runtime init containers still receive Dynamo defaults.
-                          Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode.
+                          Checkpoint and GPU memory service cannot be enabled in sidecar mode.
+                          Failover in sidecar mode requires failover.weightServerContainer.
 
                           Graph-level env applies to podTemplate.spec.containers[name=main] and any
                           declared podTemplate.spec.initContainers[name=runtime]. Compilation cache

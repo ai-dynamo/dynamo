@@ -212,6 +212,19 @@ func TestAugmentEngineForGMS_EmptyContainers(t *testing.T) {
 	assert.Empty(t, podSpec.Containers)
 }
 
+func TestWeightServerContainerMustBeDeclared(t *testing.T) {
+	t.Log("Render from a template that lost the named weight server after admission")
+	base := &corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}, {Name: "other"}}}
+
+	t.Log("Neither the weight server pod nor the engine pod renders without it")
+	_, err := weightServerContainerPodSpec(base, "weights", 0, nil)
+	require.ErrorContains(t, err, `weight server container "weights"`)
+	require.ErrorContains(t, augmentEngineForWeightServerContainer(base.DeepCopy(), 0, "weights", nil), `weight server container "weights"`)
+
+	t.Log("The engine cannot be its own weight server")
+	require.ErrorContains(t, augmentEngineForWeightServerContainer(base.DeepCopy(), 0, "main", nil), "beside the main container")
+}
+
 func TestRemoveGPUFromLimits(t *testing.T) {
 	migResource := corev1.ResourceName("nvidia.com/mig-3g.20gb")
 	c := &corev1.Container{
@@ -308,7 +321,7 @@ func TestGetDeviceClassName(t *testing.T) {
 }
 
 func TestGmsEngineEnvVars(t *testing.T) {
-	envs := gmsEngineEnvVars()
+	envs := interPodEngineEnvVars(gms.EnvSocketDir)
 
 	names := make(map[string]bool)
 	for _, e := range envs {
@@ -320,7 +333,7 @@ func TestGmsEngineEnvVars(t *testing.T) {
 	assert.True(t, names["FAILOVER_LOCK_PATH"])
 	assert.True(t, names["DYN_SYSTEM_STARTING_HEALTH_STATUS"])
 	// DYN_VLLM_GMS_SHADOW_MODE is backend-specific and is injected by
-	// VLLMBackend.UpdateContainer, not by gmsEngineEnvVars. See
+	// VLLMBackend.UpdateContainer, not by interPodEngineEnvVars. See
 	// TestVLLMBackend_UpdateContainer_InterPodGMS in backend_vllm_test.go.
 	assert.False(t, names["DYN_VLLM_GMS_SHADOW_MODE"],
 		"vLLM-specific env var must not leak into backend-agnostic GMS helpers")

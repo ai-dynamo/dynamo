@@ -379,7 +379,7 @@ In Kubernetes discovery mode, Planner associates `DynamoWorkerMetadata` registra
 
 The operator leaves native sidecar `servedModelName` and `runtimeComponentName` status absent. Kubernetes Planner obtains those identities from registration, including positional engine models and custom aggregated component names. Without Kubernetes registrations, Planner retains its existing defaults and model-status fallback; discovery of custom native identity through etcd is not implemented by this change.
 
-This mode supports `worker`, `prefill`, and `decode` components. Multinode sidecars support SGLang, vLLM, and TensorRT-LLM. Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode. Other component types cannot declare `spec.podTemplate.spec.initContainers[name=runtime]`.
+This mode supports `worker`, `prefill`, and `decode` components. Multinode sidecars support SGLang, vLLM, and TensorRT-LLM. Checkpoint and GPU memory service cannot be enabled in sidecar mode. Failover in sidecar mode requires `failover.weightServerContainer`. Other component types cannot declare `spec.podTemplate.spec.initContainers[name=runtime]`.
 
 LPX components may declare it in a role template instead, as described under `roles[].podTemplate`.
 
@@ -508,17 +508,22 @@ Groups opt-in preview features for a component. Referenced by `experimental`. Ne
 </Indent>
 
 <ParamField path="failover" type="FailoverSpec">
-  Configures active-passive GPU failover for a worker component. The `spec.podTemplate.spec.containers[name=main]` container is cloned into two engine containers (active + standby) sharing GPUs via DRA, and the standby acquires the flock when the active engine fails. Requires `gpuMemoryService` to be set, `failover.mode` to match `gpuMemoryService.mode`, and the `nvidia.com/dynamo-kube-discovery-mode: container` annotation on the DGD.
+  Configures active-passive GPU failover for a worker component. The `spec.podTemplate.spec.containers[name=main]` container is cloned into two engine containers (active + standby) sharing GPUs via DRA, and the standby acquires the flock when the active engine fails. Requires a weight server that shares the model weights between the engines of a rank: either `gpuMemoryService`, with `failover.mode` matching `gpuMemoryService.mode`, or `weightServerContainer`. Also requires the `nvidia.com/dynamo-kube-discovery-mode: container` annotation on the DGD.
 </ParamField>
 
 <Indent>
   <ParamField path="mode" type="GPUMemoryServiceMode" default="IntraPod">
-    Failover deployment topology. Must match the GMS `mode` on the same component.
+    Failover deployment topology. With `gpuMemoryService`, must match the GMS `mode` on the same component.
 
     <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>IntraPod</Badge> <Badge intent="note" minimal>InterPod</Badge></span>
   </ParamField>
   <ParamField path="numShadows" type="integer" default="1">
     Number of shadow (standby) engine containers per rank. Reserved for future use; the operator currently creates exactly one shadow. Minimum `1`, maximum `1`.
+  </ParamField>
+  <ParamField path="weightServerContainer" type="string">
+    Name of a container in the component's `podTemplate`, or in every role `podTemplate` when roles carry them, that serves the model weights to the engines of a rank. Use it for an engine with its own weight server, for example SGLang's weight cache daemon. It takes the place of `gpuMemoryService`, which must then be unset. Requires `mode: InterPod` and the Grove pathway. It is the only failover layout that Dynamo sidecar mode supports.
+
+    The operator runs the container alone in one weight server Pod per rank and removes it from the engine Pods. The weight server Pod and the rank's engine Pods share the rank's GPUs through one DRA claim. They also share one directory, whose path the weight server container, the main container, and a declared runtime init container read from `DYN_WEIGHT_SERVER_DIR`. In sidecar mode the runtime init container also receives `ENGINE_ID` and `FAILOVER_LOCK_PATH`. Engine Pods start after the weight server Pod is ready, so give the container a probe that passes once it serves the weights.
   </ParamField>
 </Indent>
 
