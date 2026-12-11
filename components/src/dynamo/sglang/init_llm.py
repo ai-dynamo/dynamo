@@ -98,33 +98,27 @@ def _warmup_timeout() -> float:
     return timeout if timeout > 0 else 600
 
 
-async def _run_custom_warmups(
-    engine, server_args, *, terminal_event: asyncio.Event | None = None
-) -> bool:
+async def _run_custom_warmups(engine, server_args) -> None:
     """Run SGLang's custom --warmups once per engine, as launch_server's lifespan
     does: not on elastic EP scale joiners, and only in gateway child 0 when
-    several gateway children share the engine. Return False on shutdown."""
-    if terminal_event is not None and terminal_event.is_set():
-        return False
+    several gateway children share the engine."""
     if (
         server_args.warmups is None
         or getattr(server_args, "ep_join_mode", None) == "scale"
     ):
-        return True
+        return
     warmup_dir = Path(os.environ[ENV_WARMUP_DIR]) if is_gateway_child() else None
     if warmup_dir is not None and gateway_child_index() != 0:
         # The parent supervises child exits; only child 0 times the warmup.
-        while terminal_event is None or not terminal_event.is_set():
-            if (warmup_dir / "ready").exists():
-                return True
+        while not (warmup_dir / "ready").exists():
             if (warmup_dir / "failed").exists():
                 raise RuntimeError("Gateway child 0 custom warmup failed")
             await asyncio.sleep(0.05)
-        return False
+        return
 
     succeeded = False
     try:
-        warmup = asyncio.wait_for(
+        await asyncio.wait_for(
             execute_warmups(
                 server_args.disaggregation_mode,
                 server_args.warmups.split(","),
@@ -132,26 +126,9 @@ async def _run_custom_warmups(
             ),
             timeout=_warmup_timeout(),
         )
-        if terminal_event is None:
-            await warmup
-        else:
-            owner = asyncio.create_task(warmup)
-            stopping = asyncio.create_task(terminal_event.wait())
-            try:
-                await asyncio.wait(
-                    (owner, stopping), return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                owner.cancel()
-                stopping.cancel()
-                await asyncio.gather(owner, stopping, return_exceptions=True)
-            if terminal_event.is_set():
-                return False
-            owner.result()
         succeeded = True
-        return True
     finally:
-        if warmup_dir is not None and not (terminal_event and terminal_event.is_set()):
+        if warmup_dir is not None:
             (warmup_dir / ("ready" if succeeded else "failed")).touch()
 
 
@@ -330,12 +307,8 @@ async def init_decode(
     if server_args.node_rank == 0:
         if server_args.disaggregation_mode == "null" and attached_engine is None:
             await _warmup_decode_engine(engine, server_args)
-        elif not await _run_custom_warmups(
-            engine,
-            server_args,
-            terminal_event=terminal_event if attached_engine is not None else None,
-        ):
-            return
+        else:
+            await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint
@@ -550,12 +523,8 @@ async def init_prefill(
 
     shutdown_endpoints[:] = [generate_endpoint]
 
-    if server_args.node_rank == 0 and not await _run_custom_warmups(
-        engine,
-        server_args,
-        terminal_event=terminal_event if attached_engine is not None else None,
-    ):
-        return
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint

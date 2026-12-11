@@ -3319,13 +3319,7 @@ def warmup_startup(monkeypatch):
             monkeypatch.setattr(module, name, Mock())
 
     async def start(
-        mode,
-        *,
-        multimodal=False,
-        attached=False,
-        node_rank=0,
-        joiner=None,
-        terminal_event=None,
+        mode, *, multimodal=False, attached=False, node_rank=0, joiner=None
     ):
         server_args = _decode_warmup_server_args(
             warmups="a,b",
@@ -3382,7 +3376,6 @@ def warmup_startup(monkeypatch):
                 asyncio.Event(),
                 [],
                 attached_engine=engine if attached else None,
-                terminal_event=terminal_event,
             )
         return engine
 
@@ -3459,7 +3452,6 @@ async def test_gateway_children_wait_for_custom_warmups(
 
     events, start = warmup_startup
     started, release = asyncio.Event(), asyncio.Event()
-    terminal_event = asyncio.Event()
     calls = []
 
     async def custom(*args):
@@ -3476,18 +3468,12 @@ async def test_gateway_children_wait_for_custom_warmups(
     monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
     monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
     monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
-    tasks = [
-        asyncio.create_task(start(mode, attached=True, terminal_event=terminal_event))
-    ]
+    tasks = [asyncio.create_task(start(mode, attached=True))]
     try:
         await started.wait()
         for index in (1, 2):
             monkeypatch.setenv(gateway.ENV_CHILD_INDEX, str(index))
-            tasks.append(
-                asyncio.create_task(
-                    start(mode, attached=True, terminal_event=terminal_event)
-                )
-            )
+            tasks.append(asyncio.create_task(start(mode, attached=True)))
             await asyncio.sleep(0)
         assert events == []
         assert all(not task.done() for task in tasks)
@@ -3542,79 +3528,6 @@ async def test_gateway_sibling_waits_for_late_warmup_owner(
     finally:
         sibling.cancel()
         await asyncio.gather(sibling, return_exceptions=True)
-
-
-@pytest.mark.parametrize("mode", ["null", "prefill"])
-@pytest.mark.parametrize("ready", [False, True])
-@pytest.mark.timeout(5)
-@pytest.mark.asyncio
-async def test_gateway_sibling_aborts_warmup_wait_on_shutdown(
-    monkeypatch, tmp_path, warmup_startup, mode, ready
-):
-    import dynamo.sglang.gateway as gateway
-
-    events, start = warmup_startup
-    terminal_event = asyncio.Event()
-    monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
-    monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
-    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "1")
-    startup = asyncio.create_task(
-        start(mode, attached=True, terminal_event=terminal_event)
-    )
-    try:
-        await asyncio.sleep(0)
-        assert not startup.done()
-        if ready:
-            (tmp_path / "ready").touch()
-        terminal_event.set()
-        await asyncio.wait_for(startup, timeout=1)
-        assert events == []
-    finally:
-        startup.cancel()
-        await asyncio.gather(startup, return_exceptions=True)
-
-
-@pytest.mark.parametrize("mode", ["null", "prefill"])
-@pytest.mark.timeout(5)
-@pytest.mark.asyncio
-async def test_gateway_owner_cancels_custom_warmups_on_shutdown(
-    monkeypatch, tmp_path, warmup_startup, mode
-):
-    import dynamo.sglang.gateway as gateway
-
-    events, start = warmup_startup
-    started, cancelled, terminal_event = (
-        asyncio.Event(),
-        asyncio.Event(),
-        asyncio.Event(),
-    )
-
-    async def custom(*args):
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
-
-    monkeypatch.setattr(init_llm_mod, "execute_warmups", custom)
-    monkeypatch.setattr(init_llm_mod, "_warmup_timeout", lambda: 2)
-    monkeypatch.setenv(gateway.ENV_PARENT_PID, str(os.getpid()))
-    monkeypatch.setenv(gateway.ENV_WARMUP_DIR, str(tmp_path))
-    monkeypatch.setenv(gateway.ENV_CHILD_INDEX, "0")
-    startup = asyncio.create_task(
-        start(mode, attached=True, terminal_event=terminal_event)
-    )
-    try:
-        await asyncio.wait_for(started.wait(), timeout=1)
-        terminal_event.set()
-        await asyncio.wait_for(startup, timeout=1)
-        assert cancelled.is_set()
-        assert not list(tmp_path.iterdir())
-        assert events == []
-    finally:
-        startup.cancel()
-        await asyncio.gather(startup, return_exceptions=True)
 
 
 @pytest.fixture
