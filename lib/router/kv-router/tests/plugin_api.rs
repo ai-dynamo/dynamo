@@ -121,6 +121,7 @@ impl RequestClassifier for ContractClassifier {
 fn _assert_request_inputs_reexported(progress: &RequestProgress) {
     let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
     assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
+    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
     let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
