@@ -322,8 +322,9 @@ def test_aiperf_target_preserves_the_sweep_objective(target, expected):
 
 
 def test_unknown_metric_reports_the_public_field():
-    with pytest.raises(ValueError, match=r"optimization.target.*time_to_first_token.p101"):
-        create_provider().generate_search_space({}, _sweep_context(target="time_to_first_token.p101"))
+    target = "time_to_first_token.p101"
+    with pytest.raises(ValueError, match=rf"optimization.target.*{target}"):
+        create_provider().generate_search_space({}, _sweep_context(target=target))
 
 
 def test_pareto_goodput_uses_sla_planner_target() -> None:
