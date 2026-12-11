@@ -3441,6 +3441,64 @@ mod tests {
         assert_eq!(queue.pending_count(), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn readiness_probe_preserves_a_nominated_lanes_hold_until_dispatch() {
+        #[derive(Default)]
+        struct Gate {
+            open: AtomicBool,
+            nominated: AtomicBool,
+        }
+        impl DispatchGate for Gate {
+            fn prepare(
+                &self,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                let fits = self.open.load(Ordering::Relaxed)
+                    && can_dispatch(LaneKey::new("tenant"), "request", None);
+                self.nominated.store(fits, Ordering::Relaxed);
+            }
+
+            fn check(&self, _: &DispatchHead<'_>) -> DispatchDecision {
+                if self.nominated.load(Ordering::Relaxed) {
+                    DispatchDecision::go(None)
+                } else {
+                    DispatchDecision::Hold { until: None }
+                }
+            }
+        }
+
+        let (queue, slots) = make_queue(1, 16, 256, Some(0.5));
+        let gate = Arc::new(Gate::default());
+        assert!(queue.install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>));
+        let mut actor = actor_for_test(&queue, &slots);
+        let (request, mut rx) = make_request("request", 16);
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
+            .unwrap();
+        let key = LaneKey::new("tenant");
+        metadata.lane_key = Some(key);
+        actor.handle_enqueue(request, None, None, None, None, None, metadata, None);
+        actor.handle_update(None);
+        let lane = QueueLane::Keyed(key);
+        assert_eq!(
+            actor.pending.class_lane_block_reason(0, lane),
+            Some(BlockReason::Gate)
+        );
+
+        gate.open.store(true, Ordering::Relaxed);
+        assert!(actor.has_dispatchable_ready_head());
+        assert_eq!(
+            actor.pending.class_lane_block_reason(0, lane),
+            Some(BlockReason::Gate)
+        );
+
+        actor.handle_update(None);
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().response.best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
+    }
+
     /// A gate that holds every head until a test-set instant; `None` holds with no deadline.
     struct DeadlineGate(parking_lot::Mutex<Option<Instant>>);
 

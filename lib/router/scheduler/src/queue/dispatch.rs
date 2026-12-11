@@ -66,6 +66,31 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
 }
 
 impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C> {
+    /// Ask the gate which keyed lane may run. The drain alone wakes the chosen lane.
+    fn prepare(&mut self, pending: &PolicyQueue<QueuedRequest>) -> Option<(usize, LaneKey)> {
+        let gate = self.gate?;
+        let mut winner = None;
+        gate.prepare(&mut |key, request_id, target| {
+            for index in 0..pending.class_count() {
+                let Some((class, queued)) = pending.keyed_head(index, key) else {
+                    continue;
+                };
+                if queued.request.mode.request_id() != Some(request_id) {
+                    continue;
+                }
+                let previous = queued.gate_target.replace(target);
+                let fits = self.host_capacity(index, class, queued) == LaneCheck::Dispatch;
+                queued.gate_target.set(previous);
+                if fits {
+                    winner = Some((index, key));
+                }
+                return fits;
+            }
+            false
+        });
+        winner
+    }
+
     fn check(
         &mut self,
         class_index: usize,
@@ -77,6 +102,15 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         {
             return LaneCheck::Blocked(BlockReason::Gate);
         }
+        self.host_capacity(class_index, class, queued)
+    }
+
+    fn host_capacity(
+        &mut self,
+        class_index: usize,
+        class: &PolicyClassConfig,
+        queued: &QueuedRequest,
+    ) -> LaneCheck {
         if !class.queueing_enabled() {
             return LaneCheck::Dispatch;
         }
@@ -162,6 +196,7 @@ impl<
         }
         let gate = self.dispatch_gate.get().cloned();
         self.with_dispatch_pass(gate.as_deref(), Instant::now(), |pending, pass, _| {
+            let _ = pass.prepare(pending);
             pending
                 .any_ready_head(|class_index, class, queued| pass.check(class_index, class, queued))
         })
@@ -278,6 +313,9 @@ impl<
             // two reads, as they can right after the gate.
             let extracted =
                 self.with_dispatch_pass(gate.as_deref(), decay_now, |pending, pass, refresher| {
+                    if let Some((index, key)) = pass.prepare(pending) {
+                        pending.wake_keyed_head(index, key);
+                    }
                     let check =
                         |class_index: usize, class: &PolicyClassConfig, queued: &QueuedRequest| {
                             pass.check(class_index, class, queued)
