@@ -26,6 +26,7 @@ gateways, benchmark quality, throughput, or physical cancellation settlement.
 
 import importlib
 import importlib.util
+import json
 import os
 from urllib.parse import urlsplit
 
@@ -37,6 +38,7 @@ from tests.utils.decision_api import (
     assert_decision_usage,
     assert_distribution,
     assert_native_sglang_parity,
+    assert_native_vllm_parity,
     assert_request_headers,
     decision_payload,
     decision_profile,
@@ -176,6 +178,15 @@ def test_external_openai_sdk_evaluation(external_decision_server):
             )
         assert error.value.status_code == 400
         assert error.value.request_id
+        recovered = client.decisions.create(**payload)
+        assert_decision_body(
+            recovered.model_dump(),
+            model,
+            "oai",
+            expected_output_tokens=expected_decision_output_tokens(
+                profile, len(payload["questions"])
+            ),
+        )
 
 
 def test_external_typesafe_sdk_evaluation(external_decision_server):
@@ -224,25 +235,53 @@ def test_external_typesafe_sdk_evaluation(external_decision_server):
                 extra_body={"questions": {}},
             )
         assert error.value.status == 422
+        recovered = client.system_one(state=payload["state"], questions=questions)
+        assert_decision_body(
+            recovered.raw_http_response.json(),
+            model,
+            "systemone",
+            expected_output_tokens=expected_decision_output_tokens(
+                profile, len(questions)
+            ),
+        )
 
 
 @pytest.mark.sglang
 @pytest.mark.timeout(600)  # Six sequential HTTP calls can each take 60 seconds.
-def test_external_native_sglang_numeric_parity(external_decision_server):
-    base_url, model, profile = external_decision_server
-    if profile != "sglang":
+def test_external_native_sglang_numeric_parity(
+    external_decision_server, record_property
+):
+    if external_decision_server[2] != "sglang":
         pytest.skip("Native SGLang parity applies only to the sglang profile")
+    _run_native_parity(
+        external_decision_server, assert_native_sglang_parity, record_property
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.timeout(600)
+def test_external_native_vllm_numeric_parity(external_decision_server, record_property):
+    if external_decision_server[2] != "vllm_causal":
+        pytest.skip("Native vLLM parity applies only to the vllm_causal profile")
+    _run_native_parity(
+        external_decision_server, assert_native_vllm_parity, record_property
+    )
+
+
+def _run_native_parity(external_decision_server, compare, record_property):
+    base_url, model, _ = external_decision_server
     native_url = os.environ.get("DYNAMO_DECISION_NATIVE_URL")
     if not native_url:
         pytest.skip(
-            "Set DYNAMO_DECISION_NATIVE_URL to an independently provisioned native SGLang server"
+            "Set DYNAMO_DECISION_NATIVE_URL to an independently provisioned native engine server"
         )
     assert (
         native_url.rstrip("/") != base_url
-    ), "Native parity requires an independent server, not Dynamo /generate"
+    ), "Native parity requires an independently served engine"
     tokenizer_path = os.environ.get("DYNAMO_DECISION_TOKENIZER_PATH")
     # Only native numerical parity needs the optional tokenizer dependency.
     tokenizer = importlib.import_module("transformers").AutoTokenizer.from_pretrained(
         tokenizer_path or model, local_files_only=True
     )
-    assert_native_sglang_parity(base_url, native_url.rstrip("/"), model, tokenizer)
+    results = compare(base_url, native_url.rstrip("/"), model, tokenizer)
+    record_property("native_parity", json.dumps(results, sort_keys=True))

@@ -252,7 +252,7 @@ def test_external_sdk_collection_does_not_import_native_backend(monkeypatch):
 def test_native_probability_reference_preserves_zero_decode_controls(monkeypatch):
     tokenizer = SimpleNamespace(
         apply_chat_template=lambda *args, **kwargs: "prompt",
-        encode=lambda text: {
+        encode=lambda text, *, add_special_tokens: {
             "prompt": [1, 2],
             "promptA": [1, 2, 32],
             "promptB": [1, 2, 33],
@@ -412,3 +412,42 @@ def test_canonical_decision_usage_checks_request_totals():
             "systemone",
             expected_output_tokens=None,
         )
+
+
+@pytest.mark.parametrize("candidate_logprob", [-3.0, None, -9999.0])
+def test_vllm_native_reads_explicit_candidate_ids(monkeypatch, candidate_logprob):
+    monkeypatch.setattr(client, "_native_prompt_ids", lambda *args: ([1, 2], [8, 9]))
+    row = {"token_id:42": -0.1, "token_id:8": -2.0}
+    if candidate_logprob is not None:
+        row = {**row, "token_id:9": candidate_logprob}
+
+    def post(url, *, json, timeout):
+        assert url == "http://native/v1/completions"
+        assert json["prompt"] == [1, 2]
+        assert json["logprob_token_ids"] == [8, 9]
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {
+                "choices": [
+                    {
+                        "prompt_token_ids": [1, 2],
+                        "token_ids": [42],
+                        "logprobs": {"top_logprobs": [row]},
+                    }
+                ],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    monkeypatch.setattr(client.requests, "post", post)
+    if candidate_logprob == -3.0:
+        probabilities, mass, tokens = client._native_vllm_probabilities(
+            "http://native", None, "", (), "alias"
+        )
+        assert probabilities == pytest.approx([0.7310585786, 0.2689414214])
+        assert mass == pytest.approx(math.exp(-2) + math.exp(-3))
+        assert tokens == 2
+    else:
+        with pytest.raises(AssertionError):
+            client._native_vllm_probabilities("http://native", None, "", (), "alias")
