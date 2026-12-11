@@ -6,6 +6,8 @@ import threading
 import weakref
 from typing import Any
 
+from vllm.config.lora import LoRAConfig
+from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 
 from dynamo.common.lora.manager import LoRAInfo
@@ -13,7 +15,8 @@ from dynamo.llm.exceptions import InvalidArgument
 
 # vLLM's add_lora rejections of an adapter that does not fit the served model.
 # The engine-core RPC re-raises utility failures as a bare Exception, so only
-# the message identifies them. Slot exhaustion is deliberately absent.
+# the message identifies them. Slot exhaustion is deliberately absent. Keep
+# aligned with INCOMPATIBLE_LORA_MESSAGES in lib/backends/vllm/src/lora.rs.
 _INCOMPATIBLE_LORA_MESSAGES = (
     "expected target modules in",
     "is greater than max_lora_rank",
@@ -32,16 +35,31 @@ def is_incompatible_lora_error(exc: BaseException) -> bool:
     return any(needle in message for needle in _INCOMPATIBLE_LORA_MESSAGES)
 
 
-def add_lora_failure(lora_name: str, exc: BaseException) -> dict[str, Any]:
+def add_lora_failure(
+    lora_name: str, exc: BaseException, *, incompatible: bool | None = None
+) -> dict[str, Any]:
     """Build the load_lora error reply, marking adapter rejections as 422."""
     failure: dict[str, Any] = {
         "status": "error",
         "message": f"Failed to add LoRA '{lora_name}': {exc}",
         "lora_name": lora_name,
     }
-    if is_incompatible_lora_error(exc):
+    if incompatible is None:
+        incompatible = is_incompatible_lora_error(exc)
+    if incompatible:
         failure["status_code"] = 422
     return failure
+
+
+def validate_lora_config(lora_path: str, lora_config: LoRAConfig | None) -> None:
+    """Run vLLM's adapter config checks without loading weights into the engine.
+
+    Raises ValueError for an adapter vLLM would reject. Target modules are
+    only checked by the engine, which knows the model's layers.
+    """
+    peft_helper = PEFTHelper.from_local_dir(lora_path, None)
+    if lora_config is not None:
+        peft_helper.validate_legal(lora_config)
 
 
 class LoRAState:

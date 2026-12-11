@@ -1904,7 +1904,7 @@ fn engine_update_callback(
                     Ok(engine_route_lifecycle_error(EngineRouteLifecycle::ShuttingDown))
                 }
                 result = engine.engine_update(update_name, body) => {
-                    result.map_err(|e| anyhow::anyhow!(e.to_string()))
+                    result.map_err(anyhow::Error::new)
                 }
             }
         })

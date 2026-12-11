@@ -209,6 +209,25 @@ impl LoraResponse {
     }
 }
 
+/// Public error code for an adapter that does not fit the served model.
+pub const INVALID_LORA_ADAPTER: &str = "invalid_lora_adapter";
+
+/// Status for a LoRA operation that failed with an error, rather than an
+/// error reply: client classes keep a 4xx, everything else is a 500.
+fn lora_failure_status(error: &anyhow::Error) -> StatusCode {
+    let Some(error) = error.downcast_ref::<dynamo_error::DynamoError>() else {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    };
+    if error.public_message() == Some(INVALID_LORA_ADAPTER) {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    match error.class() {
+        dynamo_error::ErrorClass::InvalidRequest => StatusCode::BAD_REQUEST,
+        dynamo_error::ErrorClass::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 const SYSTEM_STATUS_REBIND_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Start the complete system HTTP server after runtime initialization.
@@ -669,7 +688,7 @@ async fn load_lora_handler(
         Err(e) => {
             tracing::error!("Failed to load LoRA {}: {}", request.lora_name, e);
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                lora_failure_status(&e),
                 Json(LoraResponse {
                     status: "error".to_string(),
                     message: Some(e.to_string()),
@@ -1904,5 +1923,70 @@ mod integration_tests {
         ] {
             assert_eq!(response(status_code).error_status(), expected);
         }
+    }
+
+    #[test]
+    fn test_lora_failure_status_follows_backend_error_class() {
+        use dynamo_error::{DynamoError, ErrorClass};
+
+        let typed = |class, public_message: Option<&str>| {
+            let mut error = DynamoError::builder().class(class).message("load failed");
+            if let Some(public_message) = public_message {
+                error = error.public_message(public_message);
+            }
+            anyhow::Error::new(error.build())
+        };
+        for (error, expected) in [
+            (
+                typed(ErrorClass::InvalidRequest, Some(INVALID_LORA_ADAPTER)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                typed(ErrorClass::InvalidRequest, None),
+                StatusCode::BAD_REQUEST,
+            ),
+            (typed(ErrorClass::NotFound, None), StatusCode::NOT_FOUND),
+            (
+                typed(ErrorClass::Internal, None),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                anyhow::anyhow!("LoRA management not available"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            assert_eq!(lora_failure_status(&error), expected, "{error}");
+        }
+    }
+
+    /// A native backend's typed error must reach `/v1/loras` intact.
+    #[tokio::test]
+    async fn test_call_lora_endpoint_preserves_backend_error_class() {
+        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
+            let drt = create_test_drt_async().await;
+
+            let callback: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
+                Box::pin(async move {
+                    Err(anyhow::Error::new(
+                        dynamo_error::DynamoError::builder()
+                            .class(dynamo_error::ErrorClass::InvalidRequest)
+                            .message("LoadLora: expected target modules in {'q_proj'}")
+                            .public_message(INVALID_LORA_ADAPTER)
+                            .build(),
+                    ))
+                })
+            });
+            drt.engine_routes().register("update/load_lora", callback);
+
+            let error = call_lora_endpoint(&drt, "load_lora", serde_json::json!({}))
+                .await
+                .expect_err("a failed engine update surfaces as an error");
+
+            assert_eq!(
+                lora_failure_status(&error),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        })
+        .await;
     }
 }
