@@ -13,8 +13,7 @@ use dynamo_admission::host::{
     BlockReason, LaneCheck, LaneKey, PolicyClassConfig, PolicyProfile, PolicyQueue, QueueLane,
     QueueMetadata, QueueSnapshot, RecheckScope,
 };
-use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
-use dynamo_kv_events::residency::StorageTier;
+use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_kv_hints::KvTransferSourceChoice;
@@ -395,7 +394,12 @@ impl SyncReplayIndexer {
 
     fn find_matches_for_hashes(&self, sequence: Vec<LocalBlockHash>) -> TieredMatchDetails {
         let retain = self.retain_kv_transfer_chain;
-        let Some(lower_tier) = &self.lower_tier else {
+        // Routing refresh allocates the registry before any lower-tier event arrives.
+        let Some(lower_tier) = self
+            .lower_tier
+            .as_ref()
+            .filter(|lower_tier| !lower_tier.is_empty())
+        else {
             return TieredMatchDetails {
                 device: self
                     .tree
@@ -460,24 +464,14 @@ impl SyncReplayIndexer {
             .extract_if(.., |worker| worker.worker_id == worker_id)
             .collect();
         if let Some(lower_tier) = &mut self.lower_tier {
-            for indexer in lower_tier.all_mut() {
-                indexer.remove_worker(worker_id);
-                // `remove_worker` drops only worker-owned residency.
-                for &worker in &owned {
-                    let clear = RouterEvent::with_cache_owner(
-                        worker_id,
-                        KvCacheEvent {
-                            event_id: 0,
-                            data: KvCacheEventData::Cleared,
-                            dp_rank: worker.dp_rank,
-                        },
-                        StorageTier::Device,
-                        replay_cache_owner(worker),
-                    );
-                    indexer.apply_event(clear).with_context(|| {
+            lower_tier.remove_worker(worker_id);
+            // `remove_worker` drops only worker-owned residency.
+            for &worker in &owned {
+                lower_tier
+                    .clear_cache_owner(worker, replay_cache_owner(worker))
+                    .with_context(|| {
                         format!("failed to clear the replay cache owner of {worker:?}")
                     })?;
-                }
             }
         }
         Ok(())

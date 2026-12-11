@@ -169,9 +169,10 @@ pub use kv_hints::{
 pub use kv_indexer::{KvEventSender, KvIndexer};
 pub use local::LocalKvIndexer;
 pub use lookup::HashInput;
+pub(crate) use lower_tier::InlineLowerTierIndexer;
 pub use lower_tier::{
-    CacheOwnerBlockCounts, InlineLowerTierIndexer, KvTransferExtensions, LowerTierContinuation,
-    LowerTierIndexer, LowerTierMatchDetails,
+    CacheOwnerBlockCounts, KvTransferExtensions, LowerTierContinuation, LowerTierIndexer,
+    LowerTierMatchDetails,
 };
 pub(crate) use lower_tier_indexers::query_lower_tiers_with_hybrid;
 pub use lower_tier_indexers::{

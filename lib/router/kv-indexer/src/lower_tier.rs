@@ -1470,16 +1470,12 @@ impl Default for LowerTierIndexer {
 /// holds that index itself, for a single-threaded caller such as an offline replay: an event or
 /// a worker removal is applied by the time the call returns.
 #[derive(Default)]
-pub struct InlineLowerTierIndexer {
+pub(crate) struct InlineLowerTierIndexer {
     index: LowerTierIndexer,
     worker_blocks: WorkerBlockIndex,
 }
 
 impl InlineLowerTierIndexer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// The index to query, as [`ThreadPoolIndexer::backend`](super::ThreadPoolIndexer::backend)
     /// returns it.
     pub fn backend(&self) -> &LowerTierIndexer {
@@ -2048,7 +2044,7 @@ mod tests {
     impl TestLowerTierIndex {
         fn new() -> Self {
             Self {
-                inline: InlineLowerTierIndexer::new(),
+                inline: InlineLowerTierIndexer::default(),
             }
         }
 
