@@ -194,6 +194,19 @@ pub struct LoraResponse {
     pub loras: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
+    /// Client error status a backend assigned to a failed operation.
+    #[serde(default, skip_serializing)]
+    pub status_code: Option<u16>,
+}
+
+impl LoraResponse {
+    /// Status for a failed operation: a backend-assigned 4xx, otherwise 500.
+    fn error_status(&self) -> StatusCode {
+        self.status_code
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .filter(StatusCode::is_client_error)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    }
 }
 
 const SYSTEM_STATUS_REBIND_BACKOFF: Duration = Duration::from_secs(1);
@@ -647,7 +660,7 @@ async fn load_lora_handler(
                     request.lora_name,
                     response.message.as_deref().unwrap_or("Unknown error")
                 );
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+                (response.error_status(), Json(response))
             } else {
                 tracing::info!("LoRA loaded successfully: {}", request.lora_name);
                 (StatusCode::OK, Json(response))
@@ -664,6 +677,7 @@ async fn load_lora_handler(
                     lora_id: None,
                     loras: None,
                     count: None,
+                    status_code: None,
                 }),
             )
         }
@@ -717,6 +731,7 @@ async fn unload_lora_handler(
                     lora_id: None,
                     loras: None,
                     count: None,
+                    status_code: None,
                 }),
             )
         }
@@ -745,6 +760,7 @@ async fn list_loras_handler(State(state): State<Arc<SystemStatusState>>) -> impl
                     lora_id: None,
                     loras: None,
                     count: None,
+                    status_code: None,
                 }),
             )
         }
@@ -894,6 +910,10 @@ fn parse_lora_response(response_data: &serde_json::Value) -> LoraResponse {
             .get("count")
             .and_then(|c| c.as_u64())
             .map(|c| c as usize),
+        status_code: response_data
+            .get("status_code")
+            .and_then(|c| c.as_u64())
+            .and_then(|c| u16::try_from(c).ok()),
     }
 }
 
@@ -1800,8 +1820,9 @@ mod integration_tests {
 
     /// An update callback that returns `{"status":"error",...}` (rather than
     /// raising) surfaces as a `LoraResponse{status:"error"}`. The `/v1/loras`
-    /// load/unload handlers map this to HTTP 500, preserving legacy semantics;
-    /// the direct `/engine/*` route would instead return HTTP 200 + this JSON.
+    /// load/unload handlers map this to HTTP 500 unless the backend assigned a
+    /// client `status_code`; the direct `/engine/*` route would instead return
+    /// HTTP 200 + this JSON.
     #[tokio::test]
     async fn test_call_lora_endpoint_propagates_error_status() {
         temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
@@ -1824,7 +1845,64 @@ mod integration_tests {
 
             assert_eq!(response.status, "error");
             assert_eq!(response.message.as_deref(), Some("adapter not found"));
+            assert_eq!(response.error_status(), StatusCode::INTERNAL_SERVER_ERROR);
         })
         .await;
+    }
+
+    /// A backend that rejects an adapter as incompatible with the served model
+    /// reports `status_code: 422`, which `/v1/loras` returns instead of 500.
+    #[tokio::test]
+    async fn test_call_lora_endpoint_preserves_client_status_code() {
+        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
+            let drt = create_test_drt_async().await;
+
+            let callback: crate::engine_routes::EngineRouteCallback = Arc::new(|_body| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({
+                        "status": "error",
+                        "message": "Failed to add LoRA 'adapterA': While loading LoRA, \
+                                    expected target modules in {'q_proj'} but received \
+                                    ['in_proj_k']",
+                        "lora_name": "adapterA",
+                        "status_code": 422,
+                    }))
+                })
+            });
+            drt.engine_routes().register("update/load_lora", callback);
+
+            let response = call_lora_endpoint(&drt, "load_lora", serde_json::json!({}))
+                .await
+                .expect("a non-raising callback returns Ok even on logical error");
+
+            assert_eq!(response.status_code, Some(422));
+            assert_eq!(response.error_status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = serde_json::to_value(&response).unwrap();
+            assert!(body.get("status_code").is_none());
+        })
+        .await;
+    }
+
+    #[test]
+    fn test_lora_error_status_only_honors_client_errors() {
+        let response = |status_code| LoraResponse {
+            status: "error".to_string(),
+            message: None,
+            lora_name: None,
+            lora_id: None,
+            loras: None,
+            count: None,
+            status_code,
+        };
+        for (status_code, expected) in [
+            (None, StatusCode::INTERNAL_SERVER_ERROR),
+            (Some(400), StatusCode::BAD_REQUEST),
+            (Some(422), StatusCode::UNPROCESSABLE_ENTITY),
+            (Some(200), StatusCode::INTERNAL_SERVER_ERROR),
+            (Some(503), StatusCode::INTERNAL_SERVER_ERROR),
+            (Some(1000), StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            assert_eq!(response(status_code).error_status(), expected);
+        }
     }
 }

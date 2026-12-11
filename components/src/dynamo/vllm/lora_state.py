@@ -4,11 +4,44 @@
 import asyncio
 import threading
 import weakref
+from typing import Any
 
 from vllm.lora.request import LoRARequest
 
 from dynamo.common.lora.manager import LoRAInfo
 from dynamo.llm.exceptions import InvalidArgument
+
+# vLLM's add_lora rejections of an adapter that does not fit the served model.
+# The engine-core RPC re-raises utility failures as a bare Exception, so only
+# the message identifies them. Slot exhaustion is deliberately absent.
+_INCOMPATIBLE_LORA_MESSAGES = (
+    "expected target modules in",
+    "is greater than max_lora_rank",
+    "LoRA rank `r` must be a positive integer",
+    "vLLM does not yet support DoRA",
+    "vLLM does not support LoRA bias",
+    "Adapter bias is not supported",
+    "Missing required configuration fields",
+    "doesn't contain tensors",
+)
+
+
+def is_incompatible_lora_error(exc: BaseException) -> bool:
+    """Whether vLLM rejected an adapter that cannot be served by this model."""
+    message = str(exc)
+    return any(needle in message for needle in _INCOMPATIBLE_LORA_MESSAGES)
+
+
+def add_lora_failure(lora_name: str, exc: BaseException) -> dict[str, Any]:
+    """Build the load_lora error reply, marking adapter rejections as 422."""
+    failure: dict[str, Any] = {
+        "status": "error",
+        "message": f"Failed to add LoRA '{lora_name}': {exc}",
+        "lora_name": lora_name,
+    }
+    if is_incompatible_lora_error(exc):
+        failure["status_code"] = 422
+    return failure
 
 
 class LoRAState:

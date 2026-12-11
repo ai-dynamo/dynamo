@@ -127,7 +127,7 @@ from .engine_generate import (
     response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
-from .lora_state import LoRAState
+from .lora_state import LoRAState, add_lora_failure
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
     CustomEncoderAdapter,
@@ -2486,11 +2486,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     )
             except Exception as e:
                 await self._restore_lora(lora_name, old_info, in_place=True)
-                return {
-                    "status": "error",
-                    "message": f"Failed to add LoRA '{lora_name}': {e}",
-                    "lora_name": lora_name,
-                }
+                return add_lora_failure(lora_name, e)
 
         self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=lora_id, path=lora_path)
         logger.info(
@@ -2885,11 +2881,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:
                                     self._lora_state.loaded_loras.pop(lora_name, None)
-                            yield {
-                                "status": "error",
-                                "message": f"Failed to add LoRA '{lora_name}': {e}",
-                                "lora_name": lora_name,
-                            }
+                            yield add_lora_failure(lora_name, e)
                             return
 
                     # Insert or update the real LoRA info (replaces placeholder if reserved).
