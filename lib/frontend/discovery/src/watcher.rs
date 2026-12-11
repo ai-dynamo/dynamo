@@ -76,7 +76,6 @@ use super::{
     ModelManager,
     controller::{ControllerHost, DesiredInstance, GroupKey, GroupSpec, ModelDiscoveryController},
 };
-use dynamo_model_card::readiness::normalize_legacy_prefill_topology;
 use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use tokio_util::sync::CancellationToken;
 
@@ -126,23 +125,21 @@ impl AsyncEngine<SingleIn<DecisionWorkerRequest>, ManyOut<Annotated<DecisionWork
 /// workers, which register with [`ModelType::empty`], end up under
 /// `{ns}::encode` — distinct from a decode `{ns}:chat|completions:decode`.
 ///
-/// `worker_type` arrives as `Option<WorkerType>` because the
-/// serving-readiness fields on the MDC are still optional at the type
-/// level; the compat shim renders missing values via
-/// [`effective_worker_type`] so legacy cards bucket and route correctly.
+/// Callers pass [`ModelDeploymentCard::effective_worker_type`], so a card
+/// without a `worker_type` is keyed as aggregated and still has a bucket;
+/// the readiness gate keeps its namespace not ready.
 fn worker_set_key(
     endpoint_id: &EndpointId,
     model_type: ModelType,
-    worker_type: Option<WorkerType>,
+    worker_type: WorkerType,
 ) -> String {
     let mt = model_type.as_vec().join("|");
-    let wt = effective_worker_type(worker_type, model_type);
     serde_json::to_string(&(
         &endpoint_id.namespace,
         &endpoint_id.component,
         &endpoint_id.name,
         mt,
-        wt.as_str(),
+        worker_type.as_str(),
     ))
     .expect("serializing WorkerSet key strings cannot fail")
 }
@@ -211,26 +208,6 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
     capabilities
         .iter()
         .any(|capability| supports_generate_capability(card, capability))
-}
-
-/// Resolve the effective [`WorkerType`] for a card during the
-/// cross-version rollout.
-///
-/// A card from a **new** worker carries an explicit `worker_type`, used
-/// verbatim. A card from an **old** (legacy) worker has no `worker_type`;
-/// we reconstruct its role from the signal an old frontend itself used — the
-/// legacy `ModelType::Prefill` marker bit:
-///
-/// - legacy prefill card (`ModelType::Prefill` set, no `worker_type`) → `Prefill`
-/// - any other legacy card → `Aggregated`
-///
-/// This lets a new frontend activate the prefill router for, and correctly
-/// bucket, an old prefill worker. (Old *decode* workers are indistinguishable
-/// from old *aggregated* workers on the wire, so they resolve to `Aggregated`;
-/// the readiness path handles that by not topology-gating namespaces that
-/// still contain legacy cards — see `Model::is_workers_ready`.)
-fn effective_worker_type(worker_type: Option<WorkerType>, model_type: ModelType) -> WorkerType {
-    ModelDeploymentCard::resolve_worker_type(worker_type, model_type)
 }
 
 #[derive(Debug, Clone)]
@@ -580,15 +557,24 @@ impl ModelWatcher {
         // A surface-less Encode worker is reached only through EncoderRouter.
         // Register it for serving readiness, publish its endpoint to any
         // waiting token pipeline, and do not build a public OpenAI surface.
-        if effective_worker_type(card.worker_type, card.model_type) == WorkerType::Encode
-            && card.model_type.is_empty()
-        {
+        if card.effective_worker_type() == WorkerType::Encode && card.model_type.is_empty() {
             if card.model_input != ModelInput::Tokens {
                 anyhow::bail!(
                     "Encode workers must use ModelInput::Tokens, got {}",
                     card.model_input.as_str()
                 );
             }
+            return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
+        }
+
+        // A card with the `ModelType::Prefill` bit but no `worker_type` has no
+        // role to serve. Register it for serving readiness only, so the gate
+        // reports its namespace not ready; build no prefill router or engine.
+        if card.worker_type.is_none() && card.model_type.supports_prefill() {
+            tracing::warn!(
+                model_name = card.name(),
+                "Card has ModelType::Prefill but no worker_type, registering for serving readiness only"
+            );
             return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
         }
 
@@ -604,12 +590,7 @@ impl ModelWatcher {
         // is registered for serving-readiness only (see the `is_empty()` arm at
         // the end of the chain). The role is carried by `worker_type`; serving
         // is driven by `model_type`.
-        //
-        // `effective_worker_type` also resolves a legacy prefill card (the
-        // `ModelType::Prefill` marker bit with no `worker_type`, from an old
-        // worker registering against a new frontend) to `Prefill` here, so it
-        // activates the prefill router just like a new prefill worker.
-        if effective_worker_type(card.worker_type, card.model_type) == WorkerType::Prefill {
+        if card.effective_worker_type() == WorkerType::Prefill {
             // Guardrail: prefill workers still expect Tokens input downstream.
             if card.model_input != ModelInput::Tokens {
                 anyhow::bail!(
@@ -629,7 +610,7 @@ impl ModelWatcher {
         role_routing::log_serving_set_routing(
             card.name(),
             &spec.key.id(),
-            effective_worker_type(card.worker_type, card.model_type),
+            card.effective_worker_type(),
             card.router_config.is_some(),
             &router_config,
         );
@@ -772,10 +753,7 @@ impl ModelWatcher {
 
             let load_thresholds = load_threshold_handle(&router_config);
             let load_context = if needs_preprocessed_routing {
-                let source = RouterLoadSource::from_worker_type(effective_worker_type(
-                    card.worker_type,
-                    card.model_type,
-                ));
+                let source = RouterLoadSource::from_worker_type(card.effective_worker_type());
                 Some(
                     RoutingLoadContext::start(
                         client.clone(),
@@ -793,8 +771,7 @@ impl ModelWatcher {
             // Create the KV router whenever any routed pipeline will be built.
             // Python chat factories receive a Rust-routed engine, so they also
             // need the shared chooser in KV mode.
-            let is_decode_set =
-                effective_worker_type(card.worker_type, card.model_type) == WorkerType::Decode;
+            let is_decode_set = card.effective_worker_type() == WorkerType::Decode;
             if is_decode_set
                 && needs_preprocessed_routing
                 && router_config
@@ -1096,10 +1073,7 @@ impl ModelWatcher {
             let load_thresholds = load_threshold_handle(&router_config);
             let load_context = RoutingLoadContext::start(
                 client,
-                RouterLoadSource::from_worker_type(effective_worker_type(
-                    card.worker_type,
-                    card.model_type,
-                )),
+                RouterLoadSource::from_worker_type(card.effective_worker_type()),
                 load_thresholds.clone(),
                 &cancellation,
                 Some(allocator_trim.clone()),
@@ -1418,7 +1392,6 @@ impl ControllerHost for ModelWatcher {
         }
 
         let mut card = instance.deserialize_model::<ModelDeploymentCard>()?;
-        normalize_legacy_prefill_topology(&mut card);
         card.runtime_config.normalize_structural_tag_compatibility();
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
@@ -1456,7 +1429,11 @@ impl ControllerHost for ModelWatcher {
         let endpoint_id = model_card_endpoint_id(&mcid);
         let group_key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let mdc_checksum = card.mdcsum().to_string();
         let projection_fingerprint =
@@ -1752,7 +1729,11 @@ fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
         card.name(),
         card.model_input.as_str(),
     );
-    let worker_type = effective_worker_type(card.worker_type, card.model_type);
+    if card.worker_type.is_none() && card.model_type.supports_prefill() {
+        // Registered for serving readiness only; see `prepare_worker_set`.
+        return Ok(());
+    }
+    let worker_type = card.effective_worker_type();
     if worker_type == WorkerType::Prefill {
         anyhow::ensure!(
             card.model_input == ModelInput::Tokens,
@@ -1807,8 +1788,7 @@ fn validate_card_parser_version(
 }
 
 fn should_validate_parser_version(card: &ModelDeploymentCard) -> bool {
-    card.model_type.supports_chat()
-        && effective_worker_type(card.worker_type, card.model_type) != WorkerType::Prefill
+    card.model_type.supports_chat() && card.effective_worker_type() != WorkerType::Prefill
 }
 
 /// A frontend in direct routing mode does not pick workers, so its handle
@@ -4270,7 +4250,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -4368,7 +4352,11 @@ request_classifier:
             let endpoint_id = model_card_endpoint_id(&mcid);
             let key = GroupKey {
                 model_name: card.name().to_string(),
-                worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+                worker_set_key: worker_set_key(
+                    &endpoint_id,
+                    card.model_type,
+                    card.effective_worker_type(),
+                ),
             };
             let desired = DesiredInstance {
                 key: mcid.to_path(),
@@ -4408,6 +4396,91 @@ request_classifier:
                 "{router_mode:?}: transcription engine not registered"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn untyped_prefill_card_registers_for_readiness_only() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let watcher = Arc::new(ModelWatcher::new(
+            drt,
+            manager.clone(),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new_with_prefix(Some(
+                "watcher_untyped_prefill_test".to_string(),
+            ))),
+        ));
+        let mcid = ModelCardInstanceId {
+            namespace: "untyped-prefill-ns".to_string(),
+            component: "prefill".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: 1,
+            model_suffix: None,
+        };
+        let mut card = ModelDeploymentCard::with_name_only("untyped-prefill-model");
+        card.model_input = ModelInput::Tokens;
+        card.model_type = ModelType::Prefill;
+
+        let endpoint_id = model_card_endpoint_id(&mcid);
+        let key = GroupKey {
+            model_name: card.name().to_string(),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
+        };
+        let desired = DesiredInstance {
+            key: mcid.to_path(),
+            mcid,
+            endpoint_id,
+            mdc_checksum: card.mdcsum().to_string(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
+            video_contract: qwen_video_contract_digest(&card),
+            excludes_images: super::super::worker_set::card_excludes_images(&card),
+            card,
+            group_key: key.clone(),
+        };
+        let spec = GroupSpec {
+            key,
+            mdc_checksum: desired.mdc_checksum.clone(),
+            fingerprint: desired.mdc_checksum.clone(),
+            generation: 1,
+            representative: desired.clone(),
+            video_contract: desired.video_contract.clone(),
+            encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
+            excludes_images: desired.excludes_images,
+        };
+        let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
+        let prepared = watcher
+            .prepare_worker_set(&spec, admission_rx, CancellationToken::new())
+            .await
+            .unwrap();
+        watcher
+            .commit_group(&spec, prepared, &[desired], &[])
+            .unwrap();
+
+        let model = manager.get_model("untyped-prefill-model").unwrap();
+        assert!(!model.has_chat_engine());
+        assert!(!model.is_workers_ready("untyped-prefill-ns"));
+    }
+
+    #[test]
+    fn untyped_prefill_card_passes_shape_validation_only_without_worker_type() {
+        let mut card = ModelDeploymentCard::with_name_only("llama");
+        card.model_input = ModelInput::Tokens;
+        card.model_type = ModelType::Prefill;
+        validate_card_shape(&card).unwrap();
+
+        card.worker_type = Some(WorkerType::Aggregated);
+        assert!(validate_card_shape(&card).is_err());
     }
 
     #[test]
@@ -4817,7 +4890,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -4852,10 +4929,8 @@ request_classifier:
                 .as_ref()
                 .is_some_and(WorkerSet::has_generate_engine)
         );
-        let source = RouterLoadSource::from_worker_type(effective_worker_type(
-            spec.representative.card.worker_type,
-            spec.representative.card.model_type,
-        ));
+        let source =
+            RouterLoadSource::from_worker_type(spec.representative.card.effective_worker_type());
         assert_eq!(source, RouterLoadSource::Encode);
         assert!(!source.monitors_sequence_load());
 
@@ -4926,7 +5001,11 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key(
+                &endpoint_id,
+                card.model_type,
+                card.effective_worker_type(),
+            ),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -5018,7 +5097,7 @@ request_classifier:
         let ws_key = worker_set_key(
             &model_card_endpoint_id(&base_mcid),
             base_card.model_type,
-            base_card.worker_type,
+            base_card.effective_worker_type(),
         );
         let instance =
             |mcid: &ModelCardInstanceId, card: &ModelDeploymentCard| DiscoveryInstance::Model {
@@ -5313,7 +5392,7 @@ request_classifier:
         let dk = worker_set_key(
             &endpoint_id,
             ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
         assert_eq!(
             dk,
@@ -5321,29 +5400,21 @@ request_classifier:
         );
 
         // Prefill worker registers with empty ModelType (no OpenAI surface)
-        let pk = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Prefill));
+        let pk = worker_set_key(&endpoint_id, ModelType::empty(), WorkerType::Prefill);
         assert_eq!(pk, r#"["ns1","workers","generate","","prefill"]"#);
 
         // Encode worker, same pattern as prefill
-        let ek = worker_set_key(&endpoint_id, ModelType::empty(), Some(WorkerType::Encode));
+        let ek = worker_set_key(&endpoint_id, ModelType::empty(), WorkerType::Encode);
         assert_eq!(ek, r#"["ns1","workers","generate","","encode"]"#);
 
         // Aggregated worker
         let ak = worker_set_key(
             &endpoint_id,
             ModelType::Chat | ModelType::Completions,
-            Some(WorkerType::Aggregated),
+            WorkerType::Aggregated,
         );
         assert_eq!(
             ak,
-            r#"["ns1","workers","generate","chat|completions","aggregated"]"#
-        );
-
-        // Legacy card with no worker_type set falls under the compat shim,
-        // which renders it as `aggregated` in the key.
-        let legacy = worker_set_key(&endpoint_id, ModelType::Chat | ModelType::Completions, None);
-        assert_eq!(
-            legacy,
             r#"["ns1","workers","generate","chat|completions","aggregated"]"#
         );
     }
@@ -5353,62 +5424,33 @@ request_classifier:
         let a = worker_set_key(
             &test_endpoint_id("generate-a"),
             ModelType::Chat,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
         let b = worker_set_key(
             &test_endpoint_id("generate-b"),
             ModelType::Chat,
-            Some(WorkerType::Decode),
+            WorkerType::Decode,
         );
         assert_ne!(a, b);
     }
 
     #[test]
-    fn ws_key_new_and_legacy_prefill_share_a_bucket() {
-        let endpoint_id = test_endpoint_id("generate");
-        // A NEW prefill worker dual-emits ModelType::Prefill + worker_type=Prefill.
-        let new_prefill =
-            worker_set_key(&endpoint_id, ModelType::Prefill, Some(WorkerType::Prefill));
-        assert_eq!(
-            new_prefill,
-            r#"["ns1","workers","generate","prefill","prefill"]"#
-        );
-
-        // A LEGACY prefill card (ModelType::Prefill marker bit, no worker_type)
-        // must resolve to the SAME bucket via effective_worker_type, so old and
-        // new prefill workers in one namespace don't split into two buckets.
-        let legacy_prefill = worker_set_key(&endpoint_id, ModelType::Prefill, None);
-        assert_eq!(
-            legacy_prefill,
-            r#"["ns1","workers","generate","prefill","prefill"]"#
-        );
-        assert_eq!(new_prefill, legacy_prefill);
-    }
-
-    #[test]
     fn effective_worker_type_resolution() {
         // Explicit worker_type is used verbatim.
+        let mut card = ModelDeploymentCard::with_name_only("m");
+        card.worker_type = Some(WorkerType::Decode);
+        assert_eq!(card.effective_worker_type(), WorkerType::Decode);
+
+        card.worker_type = None;
+        card.model_type = ModelType::Prefill;
+        assert_eq!(card.effective_worker_type(), WorkerType::Aggregated);
         assert_eq!(
-            effective_worker_type(Some(WorkerType::Decode), ModelType::Chat),
-            WorkerType::Decode
-        );
-        assert_eq!(
-            effective_worker_type(Some(WorkerType::Prefill), ModelType::Prefill),
-            WorkerType::Prefill
-        );
-        // Legacy prefill card (Prefill marker bit, no worker_type) → Prefill.
-        assert_eq!(
-            effective_worker_type(None, ModelType::Prefill),
-            WorkerType::Prefill
-        );
-        // Any other legacy card → Aggregated.
-        assert_eq!(
-            effective_worker_type(None, ModelType::Chat | ModelType::Completions),
-            WorkerType::Aggregated
-        );
-        assert_eq!(
-            effective_worker_type(None, ModelType::empty()),
-            WorkerType::Aggregated
+            worker_set_key(
+                &test_endpoint_id("generate"),
+                card.model_type,
+                card.effective_worker_type()
+            ),
+            r#"["ns1","workers","generate","prefill","aggregated"]"#
         );
     }
 
@@ -5732,67 +5774,6 @@ request_classifier:
 
         card.worker_type = Some(WorkerType::Decode);
         assert!(should_validate_parser_version(&card));
-    }
-
-    #[tokio::test]
-    async fn discovery_normalization_joins_v12_and_current_prefill() {
-        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
-
-        let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let watcher = ModelWatcher::new(
-            drt,
-            Arc::new(ModelManager::new()),
-            RouterConfig::default(),
-            0,
-            None,
-            None,
-            None,
-            Arc::new(Metrics::new_with_prefix(Some(
-                "watcher_v12_prefill_compat_test".to_string(),
-            ))),
-        );
-
-        let mut legacy_card = ModelDeploymentCard::with_name_only("model");
-        legacy_card.model_type = ModelType::Prefill;
-        legacy_card.model_input = ModelInput::Tokens;
-        let mut legacy_json = serde_json::to_value(legacy_card).unwrap();
-        let legacy_object = legacy_json.as_object_mut().unwrap();
-        legacy_object.remove("worker_type");
-        legacy_object.remove("needs");
-
-        let mut current_card = ModelDeploymentCard::with_name_only("model");
-        current_card.model_type = ModelType::Prefill;
-        current_card.model_input = ModelInput::Tokens;
-        current_card.worker_type = Some(WorkerType::Prefill);
-        current_card.needs = vec![vec![WorkerType::Decode]];
-
-        let instance = |instance_id, card_json| DiscoveryInstance::Model {
-            namespace: "ns1".to_string(),
-            component: "workers".to_string(),
-            endpoint: "generate".to_string(),
-            instance_id,
-            card_json,
-            model_suffix: None,
-        };
-        let legacy = watcher
-            .normalize(instance(1, legacy_json), &NamespaceFilter::Global)
-            .unwrap()
-            .unwrap();
-        let current = watcher
-            .normalize(
-                instance(2, serde_json::to_value(current_card).unwrap()),
-                &NamespaceFilter::Global,
-            )
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(legacy.card.worker_type, Some(WorkerType::Prefill));
-        assert_eq!(legacy.card.needs, vec![vec![WorkerType::Decode]]);
-        assert_eq!(legacy.group_key, current.group_key);
-        assert_eq!(legacy.mdc_checksum, current.mdc_checksum);
     }
 
     #[tokio::test]
