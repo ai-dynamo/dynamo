@@ -556,9 +556,7 @@ impl RoutingInstancesState {
     }
 
     fn overload_reconciliation_needed(&self) -> bool {
-        let snapshot = self.snapshot();
-        !snapshot.request_overload_deadlines.is_empty()
-            || !snapshot.request_rank_overload_deadlines.is_empty()
+        !self.snapshot().request_overload_deadlines.is_empty()
     }
 
     fn clear_overloaded_for_removed(&self, removed_instance_ids: &[u64]) {
@@ -924,8 +922,8 @@ impl Client {
             .set_overloaded_instances(overloaded_instance_ids)
     }
 
-    /// Whether an unexpired request-path overload lease remains after the
-    /// monitor's most recent metric publication.
+    /// Whether an unexpired whole-worker request-path overload lease remains
+    /// after the monitor's most recent metric publication.
     pub fn overload_reconciliation_needed(&self) -> bool {
         self.routing_instances.overload_reconciliation_needed()
     }
@@ -1768,6 +1766,7 @@ mod tests {
         let (before, expiry) = state.overloaded_rank_snapshot().unwrap();
         assert_eq!(*before, FxHashSet::from_iter([rank]));
         assert_eq!(expiry, now + Duration::from_secs(1));
+        assert!(!state.overload_reconciliation_needed());
 
         // A whole-worker monitor publication does not erase rank-specific evidence.
         assert!(state.set_overloaded_instances(&[2]));

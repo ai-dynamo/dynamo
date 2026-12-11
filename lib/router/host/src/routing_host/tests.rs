@@ -407,6 +407,7 @@ struct CompletedBuiltinDispatch {
     worker_ids: Mutex<Vec<u64>>,
     dp_ranks: Mutex<Vec<Option<u32>>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
+    reject_rank_once: AtomicBool,
     fails: AtomicBool,
     unfinished: AtomicBool,
 }
@@ -421,10 +422,8 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
         let (addressed, context) = request.transfer(());
         let (content, _, instance) = addressed.into_parts();
-        self.dp_ranks
-            .lock()
-            .unwrap()
-            .push(content.routing.as_ref().and_then(|routing| routing.dp_rank));
+        let dp_rank = content.routing.as_ref().and_then(|routing| routing.dp_rank);
+        self.dp_ranks.lock().unwrap().push(dp_rank);
         self.elapsed_since_arrival_ms
             .lock()
             .unwrap()
@@ -433,6 +432,16 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
             .lock()
             .unwrap()
             .push(instance.expect("selected worker instance").id());
+        if self.reject_rank_once.swap(false, Ordering::SeqCst) {
+            return Err(anyhow::Error::new(
+                DynamoError::builder()
+                    .error_type(ErrorType::WorkerRankOverloaded(
+                        dp_rank.expect("KV dispatch must name the selected DP rank"),
+                    ))
+                    .message("selected rank is overloaded")
+                    .build(),
+            ));
+        }
         if self.fails.load(Ordering::SeqCst) {
             return Err(anyhow::anyhow!("dispatch failed"));
         }
@@ -2338,6 +2347,25 @@ async fn router_with_config_classifier_and_policy(
     classifier: Option<impl RequestClassifier>,
     policy: SelectionPolicySource,
 ) -> (RoutingHost, Runtime) {
+    router_with_config_classifier_policy_and_dispatch(
+        session_affinity_ttl,
+        workers,
+        config,
+        classifier,
+        policy,
+        None,
+    )
+    .await
+}
+
+async fn router_with_config_classifier_policy_and_dispatch(
+    session_affinity_ttl: Option<Duration>,
+    workers: HashMap<u64, ModelRuntimeConfig>,
+    config: KvRouterConfig,
+    classifier: Option<impl RequestClassifier>,
+    policy: SelectionPolicySource,
+    dispatch: Option<LlmDispatch>,
+) -> (RoutingHost, Runtime) {
     let runtime = Runtime::from_current().unwrap();
     // Each runtime has its own in-memory discovery store, so fixture namespaces can repeat.
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
@@ -2349,8 +2377,27 @@ async fn router_with_config_classifier_and_policy(
         .component("workers".to_string())
         .unwrap();
     let endpoint = component.endpoint("generate");
-    let client = endpoint.client().await.unwrap();
+    let mut client = endpoint.client().await.unwrap();
     let worker_ids = workers.keys().copied().collect::<Vec<_>>();
+    if dispatch.is_some() {
+        let id = endpoint.id();
+        let instances = worker_ids
+            .iter()
+            .map(|&instance_id| Instance {
+                namespace: id.namespace.clone(),
+                component: id.component.clone(),
+                endpoint: id.name.clone(),
+                instance_id,
+                transport: dynamo_runtime::component::TransportType::Nats(format!(
+                    "routing-host-test.{instance_id}"
+                )),
+                device_type: None,
+                request_plane_codec: None,
+            })
+            .collect();
+        let (_source_tx, source_rx) = watch::channel(instances);
+        client.instance_source = Arc::new(source_rx);
+    }
     let (_tx, workers) = watch::channel(workers);
     let mut chooser = KvRouter::new(
         endpoint,
@@ -2382,6 +2429,7 @@ async fn router_with_config_classifier_and_policy(
     let mut router = RoutingHost::builder(client, RouterMode::KV)
         .kv_router(chooser)
         .affinity_coordinator(affinity)
+        .dispatch(dispatch)
         .build()
         .await
         .unwrap();
@@ -2393,6 +2441,89 @@ async fn router_with_config_classifier_and_policy(
         .override_discovered_instances(worker_ids.clone());
     router.inner.client.override_instance_avail(worker_ids);
     (router, runtime)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn rank_refusal_excludes_selected_rank_from_next_kv_request() {
+    use dynamo_kv_router::plugins::worker_selection::{
+        WorkerInputView, WorkerInputs, WorkerPicker, WorkerSelectionPolicy, WorkerSelectionRequest,
+    };
+    use dynamo_worker_selection::host::WorkerSelectionPolicyError;
+
+    struct FirstCandidate;
+    impl WorkerPicker for FirstCandidate {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::NONE
+        }
+
+        fn pick(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            _input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            Ok(0)
+        }
+    }
+
+    let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+    dispatch.reject_rank_once.store(true, Ordering::SeqCst);
+    let dispatch_for_host = Arc::clone(&dispatch) as LlmDispatch;
+    let (host, runtime) = router_with_config_classifier_policy_and_dispatch(
+        None,
+        HashMap::from([(
+            7,
+            ModelRuntimeConfig {
+                data_parallel_size: 2,
+                ..Default::default()
+            },
+        )]),
+        KvRouterConfig {
+            skip_initial_worker_wait: true,
+            use_kv_events: false,
+            router_track_active_blocks: false,
+            ..Default::default()
+        },
+        None::<RecordingClassifier>,
+        SelectionPolicySource::Factory(Arc::new(|context| {
+            WorkerSelectionPolicy::new(
+                context.worker_type().as_str(),
+                Vec::new(),
+                Box::new(FirstCandidate),
+            )
+        })),
+        Some(dispatch_for_host),
+    )
+    .await;
+    tokio::time::pause();
+
+    let error = match host.generate(Context::new(request())).await {
+        Ok(_) => panic!("the first selected rank must refuse the request"),
+        Err(error) => error,
+    };
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::WorkerRankOverloaded(0)], &[]),
+        "{error:#}"
+    );
+    let (ranks, next_expiry) = host
+        .inner
+        .client
+        .overloaded_rank_snapshot()
+        .expect("the selected rank refusal must create a runtime lease");
+    assert_eq!(ranks.len(), 1);
+    assert!(ranks.contains(&WorkerWithDpRank::new(7, 0)));
+    assert!(next_expiry > tokio::time::Instant::now());
+
+    let mut response = host.generate(Context::new(request())).await.unwrap();
+    while response.next().await.is_some() {}
+    assert_eq!(dispatch.worker_ids.lock().unwrap().as_slice(), &[7, 7]);
+    assert_eq!(
+        dispatch.dp_ranks.lock().unwrap().as_slice(),
+        &[Some(0), Some(1)]
+    );
+
+    drop(host);
+    runtime.shutdown();
 }
 
 #[tokio::test]
