@@ -241,6 +241,22 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> DispatchDecision {
+        self.check_with_policy(request_id, capacities, now, None, false, true)
+    }
+
+    /// Policy-parameterized check shared with Duru: optionally overrides the new-program
+    /// ceiling (so initial admissions share resume headroom when established programs wait),
+    /// optionally permits an alpha admission exception when normal capacity fails, and
+    /// controls whether `resume_timeout_seconds` forces admission.
+    pub(crate) fn check_with_policy(
+        &mut self,
+        request_id: &str,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        new_program_ceiling_override: Option<f64>,
+        allow_alpha_exception: bool,
+        allow_timeout_force: bool,
+    ) -> DispatchDecision {
         self.expire_retained_programs(now);
         let go = DispatchDecision::go;
         let Some(request) = self.requests.get(request_id) else {
@@ -262,14 +278,19 @@ impl State {
                 .filter(|worker| capacities.is_live(*worker)));
         }
         let forced_at = request.registered_at + self.config.resume_timeout();
-        let forced = now >= forced_at;
+        let forced_by_timeout = allow_timeout_force && now >= forced_at;
+        let forced = forced_by_timeout || allow_alpha_exception;
         let input_tokens = request.input_tokens;
         let request_pin = request.pinned_worker;
         // A hold wakes at the next retention expiry: room can come from one with no turn
         // starting or ending.
         let next_expiry = self.next_retention_expiry;
         let hold = || DispatchDecision::Hold {
-            until: Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at))),
+            until: if allow_timeout_force {
+                Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at)))
+            } else {
+                next_expiry
+            },
         };
 
         if let Some(program) = program
@@ -314,11 +335,13 @@ impl State {
         let ceiling = if resume {
             (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
         } else {
-            1.0
+            new_program_ceiling_override.unwrap_or(1.0)
         };
         let pinned_worker = request_pin;
         // Most held heads are refused here, from one cached number, without a rank walk.
-        let may_fit = pinned_worker.is_some() || required <= self.largest_room(capacities, resume);
+        let may_fit = pinned_worker.is_some()
+            || (!resume && new_program_ceiling_override.is_some())
+            || required <= self.largest_room(capacities, resume);
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
@@ -331,12 +354,84 @@ impl State {
             return go(Some(worker));
         }
         if forced {
-            // Waited long enough: dispatch onto the pin, else the rank with the most room once
-            // acting programs' tokens have decayed.
+            // Waited long enough or authorized by alpha exception: dispatch onto the pin,
+            // else the rank with the most room once acting programs' tokens have decayed.
             let target = pinned_worker.or_else(|| self.most_decayed_room(capacities, now));
             return go(target);
         }
         hold()
+    }
+
+    pub(crate) fn resume_ceiling(&self) -> f64 {
+        (self.config.pause_threshold - self.config.resume_hysteresis).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn next_retention_expiry(&self) -> Option<Instant> {
+        self.next_retention_expiry
+    }
+
+    pub(crate) fn has_queued_requests(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    /// True when `request_id` does not compete in the new/paused admission queue (untracked,
+    /// already dispatched, final turn, or continuing turn of an already-active program).
+    pub(crate) fn is_immediate_admission(&self, request_id: &str) -> bool {
+        let Some(request) = self.requests.get(request_id) else {
+            return true;
+        };
+        if request.phase == RequestPhase::Dispatched {
+            return true;
+        }
+        if self.in_flight.contains_key(&request.session_id) {
+            return false;
+        }
+        if request.session_final {
+            return true;
+        }
+        self.programs
+            .get(&request.session_id)
+            .is_some_and(|program| program.lifecycle == ProgramLifecycle::Active)
+    }
+
+    /// Earliest queued head per waiting session that is eligible for new/paused admission.
+    pub(crate) fn queued_admission_heads(&self) -> Vec<(String, String, Instant, bool)> {
+        let mut by_session: HashMap<&str, (&str, Instant)> = HashMap::new();
+        for (req_id, req) in &self.requests {
+            if req.phase != RequestPhase::Queued
+                || self.in_flight.contains_key(&req.session_id)
+                || req.session_final
+            {
+                continue;
+            }
+            if self
+                .programs
+                .get(&req.session_id)
+                .is_some_and(|program| program.lifecycle == ProgramLifecycle::Active)
+            {
+                continue;
+            }
+            by_session
+                .entry(req.session_id.as_str())
+                .and_modify(|existing| {
+                    if (req.registered_at, req_id.as_str()) < (existing.1, existing.0) {
+                        *existing = (req_id.as_str(), req.registered_at);
+                    }
+                })
+                .or_insert((req_id.as_str(), req.registered_at));
+        }
+        by_session
+            .into_iter()
+            .map(|(session_id, (req_id, registered_at))| {
+                let first_admission = !self.programs.contains_key(session_id);
+                (
+                    req_id.to_owned(),
+                    session_id.to_owned(),
+                    registered_at,
+                    first_admission,
+                )
+            })
+            .collect()
     }
 
     /// The host took `request_id` out of the queue for `target`. Commits the admission the last
@@ -408,6 +503,25 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> bool {
+        self.on_event_with_options(event, capacities, now, true)
+    }
+
+    pub(crate) fn on_event_without_greedy_resume(
+        &mut self,
+        event: ClassifyEvent,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+    ) -> bool {
+        self.on_event_with_options(event, capacities, now, false)
+    }
+
+    fn on_event_with_options(
+        &mut self,
+        event: ClassifyEvent,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
+    ) -> bool {
         let changed = match event {
             ClassifyEvent::Sent { request_id, worker }
                 if self
@@ -433,7 +547,7 @@ impl State {
         if !changed {
             return false;
         }
-        self.reconcile(capacities, now);
+        self.reconcile_with_options(capacities, now, allow_greedy_resume);
         true
     }
 
@@ -454,11 +568,24 @@ impl State {
     /// whether any program changed. Per-rank charges are maintained by every program change,
     /// so this visits only the paused programs and the programs of ranks over their threshold.
     fn reconcile(&mut self, capacities: &WorkerCapacitySnapshot, now: Instant) -> bool {
+        self.reconcile_with_options(capacities, now, true)
+    }
+
+    fn reconcile_with_options(
+        &mut self,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        allow_greedy_resume: bool,
+    ) -> bool {
         debug_assert_eq!(self.normal_usage, self.recomputed_normal_usage());
         let expired = self.expire_retained_programs(now);
         let cleared = self.clear_removed_workers(capacities);
         let mut usage = self.normal_usage.clone();
-        let resumed = self.greedy_resume(capacities, &mut usage);
+        let resumed = if allow_greedy_resume {
+            self.greedy_resume(capacities, &mut usage)
+        } else {
+            false
+        };
         let paused = self.pause_until_safe(capacities, &mut usage);
         expired || cleared || resumed || paused
     }
@@ -1076,11 +1203,15 @@ impl State {
     }
 
     fn expire_retained_programs(&mut self, now: Instant) -> bool {
+        !self.expire_retained_programs_list(now).is_empty()
+    }
+
+    pub(crate) fn expire_retained_programs_list(&mut self, now: Instant) -> Vec<String> {
         if self
             .next_retention_expiry
             .is_none_or(|deadline| now < deadline)
         {
-            return false;
+            return Vec::new();
         }
 
         let mut expired = Vec::new();
@@ -1104,7 +1235,7 @@ impl State {
         for session_id in &expired {
             self.remove_program(session_id);
         }
-        !expired.is_empty()
+        expired
     }
 
     fn schedule_retention_expiry(&mut self, session_id: &str, now: Instant) {

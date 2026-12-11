@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Per-session canonical block-hash history for eviction-immune standalone (`T_alone`) accounting.
+//!
+//! Each canonical `SequenceHash` chains every preceding block's hash along with LoRA,
+//! `cache_namespace`, and multimodal metadata, so a prefix match against a session's own prior
+//! `(prompt + output)` block hashes is simply the leading run of prompt hashes present in the
+//! session's set. This preserves exact branching and multi-turn reuse semantics at KV-block
+//! granularity while keeping memory 8-32x smaller than storing raw token IDs.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+const IDLE_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+struct SessionEntry {
+    blocks: HashSet<u64>,
+    active: usize,
+    last_end: Option<Instant>,
+}
+
+/// Plugin-local record of KV block hashes materialized by each session's own prior turns.
+#[derive(Default)]
+pub struct SessionBlockHistory {
+    sessions: HashMap<String, SessionEntry>,
+}
+
+impl SessionBlockHistory {
+    /// Mark a request active for `session_id` and return how many prompt tokens this session
+    /// could reuse from KV cache if running alone (`solo_context`), immune to cross-agent
+    /// eviction on shared GPUs.
+    pub fn begin_turn(
+        &mut self,
+        session_id: &str,
+        prompt_hashes: &[u64],
+        prompt_tokens: usize,
+        block_size: usize,
+        now: Instant,
+    ) -> usize {
+        self.prune_idle(now);
+        let entry = self.sessions.entry(session_id.to_owned()).or_default();
+        entry.active += 1;
+        entry.last_end = None;
+
+        if prompt_tokens <= 1 || block_size == 0 || prompt_hashes.is_empty() {
+            return 0;
+        }
+        let matched_blocks = prompt_hashes
+            .iter()
+            .take_while(|hash| entry.blocks.contains(hash))
+            .count();
+        // Even a fully matching prompt needs the last token's logits.
+        matched_blocks
+            .saturating_mul(block_size)
+            .min(prompt_tokens.saturating_sub(1))
+    }
+
+    /// Record the canonical block hashes materialized during a turn (prompt + streamed output)
+    /// and release the turn's active reference.
+    pub fn finish_turn(
+        &mut self,
+        session_id: &str,
+        prompt_hashes: &[u64],
+        output_hashes: &[u64],
+        record_hashes: bool,
+        session_final: bool,
+        now: Instant,
+    ) {
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            if record_hashes {
+                entry.blocks.extend(prompt_hashes.iter().copied());
+                entry.blocks.extend(output_hashes.iter().copied());
+            }
+            entry.active = entry.active.saturating_sub(1);
+            if entry.active == 0 {
+                entry.last_end = Some(now);
+            }
+            if session_final && entry.active == 0 {
+                self.sessions.remove(session_id);
+            }
+        }
+        self.prune_idle(now);
+    }
+
+    fn prune_idle(&mut self, now: Instant) {
+        self.sessions.retain(|_, entry| {
+            entry.active > 0
+                || entry
+                    .last_end
+                    .is_none_or(|ended| now.saturating_duration_since(ended) < IDLE_SESSION_TTL)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_turn_reuses_prompt_and_output_blocks_and_caps_at_prompt_minus_one() {
+        let mut history = SessionBlockHistory::default();
+        let t0 = Instant::now();
+
+        // Turn 1: cold session -> 0 standalone cached tokens.
+        assert_eq!(history.begin_turn("s1", &[10, 20], 32, 16, t0), 0);
+        history.finish_turn("s1", &[10, 20], &[30], true, false, t0);
+
+        // Turn 2: prompt extends turn 1's output (blocks 10, 20, 30) plus a new block 40.
+        assert_eq!(history.begin_turn("s1", &[10, 20, 30, 40], 64, 16, t0), 48);
+        history.finish_turn("s1", &[10, 20, 30, 40], &[], true, false, t0);
+
+        // Exact full-prompt match still leaves 1 token for final logits.
+        assert_eq!(history.begin_turn("s1", &[10, 20, 30, 40], 64, 16, t0), 63);
+        history.finish_turn("s1", &[10, 20, 30, 40], &[], true, true, t0);
+
+        // After session_final, history is reclaimed.
+        assert_eq!(history.begin_turn("s1", &[10, 20], 32, 16, t0), 0);
+    }
+
+    #[test]
+    fn divergence_stops_at_first_unseen_block() {
+        let mut history = SessionBlockHistory::default();
+        let t0 = Instant::now();
+
+        assert_eq!(history.begin_turn("s1", &[1, 2, 3], 48, 16, t0), 0);
+        history.finish_turn("s1", &[1, 2, 3], &[4], true, false, t0);
+
+        // Prompt diverges at block index 1 (hash 99 != 2).
+        assert_eq!(history.begin_turn("s1", &[1, 99, 3], 48, 16, t0), 16);
+    }
+}

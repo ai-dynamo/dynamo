@@ -68,7 +68,7 @@ impl WorkerPicker for ThunderAgentPicker {
 #[serde(deny_unknown_fields)]
 struct ThunderAgentSelectionParameters {}
 
-fn worker_selection_provider(
+pub(crate) fn worker_selection_provider(
     parameters: &WorkerSelectionPolicyParameters,
 ) -> Result<WorkerSelectionPolicyFactory, WorkerSelectionPolicyProviderError> {
     let _: ThunderAgentSelectionParameters = parameters.deserialize()?;
