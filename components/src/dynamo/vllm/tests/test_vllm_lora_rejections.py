@@ -39,9 +39,8 @@ def _config_rejection(**overrides):
     return error.value
 
 
-def _checkpoint_rejection(lora_dir, tensors=None):
-    if tensors is not None:
-        save_file(tensors, str(lora_dir / "adapter_model.safetensors"))
+def _checkpoint_rejection(lora_dir, tensors):
+    save_file(tensors, str(lora_dir / "adapter_model.safetensors"))
     with pytest.raises(ValueError) as error:
         LoRAModel.from_local_checkpoint(
             str(lora_dir),
@@ -57,8 +56,6 @@ def rejections(tmp_path):
     unexpected = tmp_path / "unexpected_modules"
     unexpected.mkdir()
     (unexpected / "adapter_config.json").write_text(json.dumps(_CONFIG))
-    empty = tmp_path / "no_tensors"
-    empty.mkdir()
     with pytest.raises(ValueError) as missing_fields:
         PEFTHelper.from_dict({"r": 8})
     return {
@@ -73,7 +70,6 @@ def rejections(tmp_path):
                 ),
             },
         ),
-        "no_tensors": _checkpoint_rejection(empty),
         "rank_above_max": _config_rejection(r=64),
         "non_positive_rank": _config_rejection(r=0),
         "dora": _config_rejection(use_dora=True),
@@ -87,7 +83,6 @@ def rejections(tmp_path):
     "case",
     [
         "target_modules",
-        "no_tensors",
         "rank_above_max",
         "non_positive_rank",
         "dora",

@@ -1000,7 +1000,6 @@ async def test_legacy_unload_unregister_failure_preserves_engine_state(monkeypat
         "vLLM does not support LoRA bias (lora_bias).",
         "Adapter bias is not supported.",
         "Missing required configuration fields: {'r'}",
-        "/cache/adapter doesn't contain tensors",
     ],
 )
 @pytest.mark.asyncio

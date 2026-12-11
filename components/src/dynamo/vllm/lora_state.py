@@ -25,7 +25,6 @@ _INCOMPATIBLE_LORA_MESSAGES = (
     "vLLM does not support LoRA bias",
     "Adapter bias is not supported",
     "Missing required configuration fields",
-    "doesn't contain tensors",
 )
 
 

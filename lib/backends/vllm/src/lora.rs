@@ -24,6 +24,8 @@ pub(crate) const LOAD_LORA: &str = "load_lora";
 pub(crate) const UNLOAD_LORA: &str = "unload_lora";
 pub(crate) const LIST_LORAS: &str = "list_loras";
 
+pub(crate) const INVALID_LORA_ADAPTER: &str = "invalid_lora_adapter";
+
 /// vLLM `add_lora` rejections of an adapter that does not fit the served model.
 /// The engine reports them as `Internal`, keeping only the message. Keep aligned
 /// with `_INCOMPATIBLE_LORA_MESSAGES` in components/src/dynamo/vllm/lora_state.py.
@@ -35,7 +37,6 @@ const INCOMPATIBLE_LORA_MESSAGES: &[&str] = &[
     "vLLM does not support LoRA bias",
     "Adapter bias is not supported",
     "Missing required configuration fields",
-    "doesn't contain tensors",
 ];
 
 pub(crate) fn is_incompatible_lora_message(message: &str) -> bool {

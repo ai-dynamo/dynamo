@@ -320,7 +320,7 @@ impl LoraRpcError {
             return DynamoError::builder()
                 .class(dynamo_error::ErrorClass::InvalidRequest)
                 .message(format!("{}: {} ({:?})", self.rpc, self.message, self.code))
-                .public_message(dynamo_runtime::system_status_server::INVALID_LORA_ADAPTER)
+                .public_message(crate::lora::INVALID_LORA_ADAPTER)
                 .build();
         }
         status_to_dynamo(self.rpc, tonic::Status::new(self.code, self.message))
@@ -355,9 +355,9 @@ async fn lora_rpc<T>(
 #[cfg(test)]
 mod lora_rpc_error_tests {
     use dynamo_error::ErrorClass;
-    use dynamo_runtime::system_status_server::INVALID_LORA_ADAPTER;
 
     use super::{LoraRpcError, tonic};
+    use crate::lora::INVALID_LORA_ADAPTER;
 
     fn error(code: tonic::Code, message: &str) -> LoraRpcError {
         LoraRpcError {

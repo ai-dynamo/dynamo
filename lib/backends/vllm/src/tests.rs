@@ -62,6 +62,7 @@ struct FakeVllm {
     sleeping_tags: Arc<Mutex<BTreeSet<String>>>,
     weight_version: Arc<Mutex<String>>,
     load_commit_error: Arc<AtomicBool>,
+    load_error: Arc<Mutex<Option<String>>>,
     unload_commit_error: Arc<AtomicBool>,
     lora_disabled: Arc<AtomicBool>,
     is_lora_unavailable: Arc<AtomicBool>,
@@ -350,6 +351,9 @@ impl pb::control_server::Control for FakeVllm {
         self.record_control("load_lora", json!({"lora_name": request.lora_name}))
             .await;
         self.ensure_lora_enabled()?;
+        if let Some(message) = self.load_error.lock().await.take() {
+            return Err(Status::internal(message));
+        }
         if self.hold_load.load(Ordering::SeqCst) {
             self.load_pending.store(true, Ordering::SeqCst);
             self.release_load.notified().await;
@@ -2338,6 +2342,37 @@ async fn base_aliases_and_unknown_adapters_do_not_select_lora() {
             .contains("unknown model")
     );
     assert_eq!(server.service.requests.lock().await.len(), count);
+}
+
+async fn load_rejected_by_engine(message: &str) -> serde_json::Value {
+    let server = FakeServer::start(FakeVllm::default()).await;
+    *server.service.load_error.lock().await = Some(message.to_string());
+    let engine = lora_engine(&server.endpoint);
+    engine.start(0).await.unwrap();
+    engine
+        .on_endpoint_ready(runtime_endpoint("lora_engine_rejection").await)
+        .await
+        .unwrap();
+    load(&engine, "math-r8", &adapter_dir()).await
+}
+
+#[tokio::test]
+async fn incompatible_adapter_load_reports_422() {
+    let response = load_rejected_by_engine(
+        "Call to add_lora method failed: While loading /cache/math-r8, expected target \
+         modules in ['q_proj'] but received ['linear_attn.in_proj_k']",
+    )
+    .await;
+    assert_eq!(response["status"], "error");
+    assert_eq!(response["status_code"], 422);
+}
+
+#[tokio::test]
+async fn engine_load_failure_has_no_client_status() {
+    let response =
+        load_rejected_by_engine("Call to add_lora method failed: No free lora slots").await;
+    assert_eq!(response["status"], "error");
+    assert!(response.get("status_code").is_none());
 }
 
 #[tokio::test]

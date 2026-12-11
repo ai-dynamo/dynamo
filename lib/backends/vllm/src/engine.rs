@@ -342,11 +342,17 @@ impl VllmEngine {
         };
         Ok(match result {
             Ok(response) => response,
-            Err(error) => json!({
-                "status": "error",
-                "message": error.to_string(),
-                "lora_name": lora_name,
-            }),
+            Err(error) => {
+                let mut reply = json!({
+                    "status": "error",
+                    "message": error.to_string(),
+                    "lora_name": lora_name,
+                });
+                if error.public_message() == Some(lora::INVALID_LORA_ADAPTER) {
+                    reply["status_code"] = json!(422);
+                }
+                reply
+            }
         })
     }
 
