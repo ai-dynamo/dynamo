@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-08T04:35:59.159312+00:00",
+  "generated_at": "2026-12-10T23:12:18.076263+00:00",
   "counts": {
     "completed": 360
   },
@@ -93,8 +93,8 @@
     },
     {
       "path": "inputs/results.json",
-      "bytes": 2888945,
-      "sha256": "64f1fab63cd5852627ead516aa20c5ba90329a76ef261ad232d9271cc4786aa7"
+      "bytes": 2882755,
+      "sha256": "8b1d2077b25893d4b458b726d50cc9d421cb8d8bf92f5fbbbf8bd125d87051ba"
     }
   ],
   "static_latency": {
@@ -106,20 +106,20 @@
     }
   },
   "diagnostics": {
-    "validated_red_results": 8,
+    "validated_red_results": 7,
     "bases": {
-      "timeline": 8
+      "timeline": 7
     },
     "input_manifest": [
       {
         "path": "inputs/red-diagnoses.json",
-        "bytes": 5905,
-        "sha256": "337d4520f508d1ec67653f9a4ad67ea8c1940919c420b1c76c007e3104834107"
+        "bytes": 5177,
+        "sha256": "635124ef81fc7b8032ff6f3382f2e1c0ae78e2f1d3932d5b2b232664710bbf7b"
       },
       {
         "path": "inputs/diagnostic-evidence.json",
-        "bytes": 153569,
-        "sha256": "a6fda158bebd32a334f69f03c0e17c3aa4bd49ea6bddf7b1691e6f2ea7d68098"
+        "bytes": 131654,
+        "sha256": "cfba7c4dcc533371caf3f1b61cf76c18ab79469ddc3fa8c0d2815bd865f93abd"
       }
     ]
   },
@@ -158,8 +158,8 @@
       },
       {
         "path": "inputs/timelines.json",
-        "bytes": 9289506,
-        "sha256": "bbdd2cc284bff61f8d3a9cf74be20f8f71b804b60d9ffe2f945440740e03271a"
+        "bytes": 9293192,
+        "sha256": "68abcc8740f8e341677d8f5ece210c125ff8dac147d2dd7bd427fde16181d198"
       }
     ]
   }

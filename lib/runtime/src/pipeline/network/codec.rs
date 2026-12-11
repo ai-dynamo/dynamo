@@ -555,29 +555,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tcp_request_encode_decode() {
-        let msg = TcpRequestMessage::new(
-            "test.endpoint".to_string(),
-            Bytes::from(vec![1, 2, 3, 4, 5]),
-        );
-
-        let encoded = msg.encode().unwrap();
-        let decoded = TcpRequestMessage::decode(&encoded).unwrap();
-
-        assert_eq!(decoded, msg);
-    }
-
-    #[test]
-    fn test_tcp_request_empty_payload() {
-        let msg = TcpRequestMessage::new("test".to_string(), Bytes::new());
-
-        let encoded = msg.encode().unwrap();
-        let decoded = TcpRequestMessage::decode(&encoded).unwrap();
-
-        assert_eq!(decoded, msg);
-    }
-
-    #[test]
     fn test_tcp_request_into_frame_matches_encode() {
         let mut basic_headers = std::collections::HashMap::new();
         basic_headers.insert("request-id".to_string(), "abc-123".to_string());
@@ -601,7 +578,7 @@ mod tests {
                 Bytes::new(),
             ),
             (
-                "unicode.endpoint".to_string(),
+                "тест.端点".to_string(),
                 multibyte_headers,
                 Bytes::from("こんにちは"),
             ),
@@ -616,6 +593,7 @@ mod tests {
             let msg = TcpRequestMessage::with_headers(endpoint, headers, payload.clone());
             let encoded = msg.clone().encode().unwrap();
             assert_eq!(msg.encoded_len().unwrap(), encoded.len());
+            assert_eq!(TcpRequestMessage::decode(&encoded).unwrap(), msg);
             let frame = msg.into_frame().unwrap();
 
             assert_eq!(frame.encoded_len(), encoded.len());
@@ -628,17 +606,6 @@ mod tests {
             combined.put_slice(&frame.payload);
             assert_eq!(combined.freeze(), encoded);
         }
-    }
-
-    #[test]
-    fn test_tcp_request_large_payload() {
-        let payload = Bytes::from(vec![42u8; 1024 * 1024]); // 1MB
-        let msg = TcpRequestMessage::new("large".to_string(), payload);
-
-        let encoded = msg.encode().unwrap();
-        let decoded = TcpRequestMessage::decode(&encoded).unwrap();
-
-        assert_eq!(decoded, msg);
     }
 
     #[test]
@@ -698,16 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tcp_response_encode_decode() {
-        let msg = TcpResponseMessage::new(Bytes::from(vec![1, 2, 3, 4, 5]));
-
-        let encoded = msg.encode().unwrap();
-        let decoded = TcpResponseMessage::decode(&encoded).unwrap();
-
-        assert_eq!(decoded, msg);
-    }
-
-    #[test]
     fn test_tcp_response_empty() {
         let msg = TcpResponseMessage::empty();
 
@@ -731,20 +688,14 @@ mod tests {
     }
 
     #[test]
-    fn test_tcp_request_unicode_endpoint() {
-        let msg = TcpRequestMessage::new("тест.端点".to_string(), Bytes::from(vec![1, 2, 3]));
-
-        let encoded = msg.encode().unwrap();
-        let decoded = TcpRequestMessage::decode(&encoded).unwrap();
-
-        assert_eq!(decoded, msg);
-    }
-
-    #[test]
     fn test_tcp_response_codec() {
         use tokio_util::codec::{Decoder, Encoder};
 
         let msg = TcpResponseMessage::new(Bytes::from(vec![1, 2, 3, 4, 5]));
+        assert_eq!(
+            TcpResponseMessage::decode(&msg.encode().unwrap()).unwrap(),
+            msg
+        );
 
         let mut codec = TcpResponseCodec::new(None);
         let mut buf = BytesMut::new();

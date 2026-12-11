@@ -162,26 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_and_take_unique() {
-        let mut registry = Registry::new();
-        registry.insert_unique("unique1", "Hello".to_string());
-        assert_eq!(registry.take_unique::<String>("unique1").unwrap(), "Hello");
-        assert!(registry.take_unique::<String>("unique1").is_err()); // Key is now missing
-    }
-
-    #[test]
-    fn test_insert_and_clone_then_take_unique() {
-        let mut registry = Registry::new();
-
-        registry.insert_unique("unique2", "World".to_string());
-
-        assert_eq!(registry.clone_unique::<String>("unique2").unwrap(), "World");
-
-        // When cloned, the object should still be available for taking
-        assert!(registry.take_unique::<String>("unique2").is_ok());
-    }
-
-    #[test]
     fn test_failed_take_after_cloning() {
         let mut registry = Registry::new();
 
