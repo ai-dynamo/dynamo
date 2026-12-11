@@ -78,6 +78,8 @@ pytest-order==1.3.0
 pytest-rerunfailures==16.1
 pytest-timeout==2.4.0
 pytest-xdist==3.8.0
+# fakeredis 2.39 cannot create a client with redis-py 8.2.
+redis<8.2
 referencing>=0.35,<1
 requests==2.33.1
 # Required by kr8s (not declared in kr8s's own dependencies)
