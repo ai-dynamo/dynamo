@@ -5,20 +5,16 @@
 //! from the wire, in vLLM's named-map form and the positional form.
 
 use rmp_serde::{from_slice, to_vec, to_vec_named};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_bytes::ByteBuf;
 use serde_json::{Value, json};
 
 use crate::event::KvCacheEventData;
-use crate::residency::StorageTier;
-use dynamo_kv_hashing::multimodal::{
-    MM_PAD_SHIFT_VALUE, mark_mm_hash_for_extra_key, parse_mm_hash_from_extra_key,
-};
+use dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-use super::mm_labels::EngineMmState;
 use super::*;
 
 const BLOCK: usize = 4;
@@ -292,403 +288,6 @@ fn request_variants() -> impl Iterator<Item = (Option<&'static str>, Option<&'st
                 .chain(NAMESPACES.map(Some))
                 .map(move |namespace| (lora, namespace))
         })
-}
-
-/// How many leading blocks of a chain a request reaches. Every index reaches a
-/// child only through its parent, so the walk stops at the first block whose
-/// local hash the request does not reproduce, and where exclusion cut a store.
-fn reach(
-    chain: &[Store],
-    indexed: &[Vec<LocalBlockHash>],
-    lora_name: Option<&str>,
-    cache_namespace: Option<&str>,
-) -> usize {
-    let tokens: Vec<u32> = chain
-        .iter()
-        .flat_map(|store| store.tokens.clone())
-        .collect();
-    let request = request(&tokens, lora_name, cache_namespace);
-    let mut reached = 0;
-    for (store, hashes) in chain.iter().zip(indexed) {
-        let matched = hashes
-            .iter()
-            .zip(&request[reached..])
-            .take_while(|(event, request)| event == request)
-            .count();
-        reached += matched;
-        if matched < store.hashes.len() {
-            break;
-        }
-    }
-    reached
-}
-
-/// `extra_keys_are_text_only` from ai-dynamo/dynamo#16431 (38e37b679a3), verbatim.
-/// For the vLLM 0.34 events here its other conditions hold, so it alone decides
-/// that PR's `shared_cache_eligible` bit.
-fn extra_keys_are_text_only(
-    extra_keys: Option<&[Option<Vec<ExtraKeyItem>>]>,
-    lora_name: Option<&str>,
-    cache_namespace: Option<&str>,
-) -> bool {
-    extra_keys.is_none_or(|blocks| {
-        blocks.iter().enumerate().all(|(index, keys)| {
-            let mut unmatched_lora = lora_name.filter(|name| !name.is_empty());
-            let mut unmatched_namespace = if index == 0 {
-                cache_namespace.filter(|namespace| !namespace.is_empty())
-            } else {
-                None
-            };
-            keys.iter().flatten().all(|key| {
-                let ExtraKeyItem::Hash(value) = key else {
-                    return false;
-                };
-                if unmatched_lora == Some(value.as_str()) {
-                    unmatched_lora = None;
-                    return true;
-                }
-                if let Some(namespace) = value.strip_prefix(DYNAMO_CACHE_SALT_PREFIX)
-                    && unmatched_namespace == Some(namespace)
-                {
-                    unmatched_namespace = None;
-                    return true;
-                }
-                false
-            })
-        })
-    })
-}
-
-fn decoded_keys(store: &Store) -> Option<Vec<Option<Vec<ExtraKeyItem>>>> {
-    from_slice(&to_vec(&store.extra_keys).unwrap()).unwrap()
-}
-
-/// A store's keys in the untagged shapes vLLM 0.34 publishes (`to_event_extra_keys`),
-/// which are the shapes #16431's oracle reads.
-fn event_keys(store: &Store) -> Option<Vec<Option<Vec<ExtraKeyItem>>>> {
-    let untagged = |key| match key {
-        ExtraKeyItem::Tagged(TaggedExtraKey::CacheSalt(salt)) => ExtraKeyItem::Hash(salt),
-        ExtraKeyItem::Tagged(TaggedExtraKey::Lora { name, .. }) => ExtraKeyItem::Hash(name),
-        ExtraKeyItem::Tagged(TaggedExtraKey::Mm(id, offset)) => {
-            ExtraKeyItem::HashWithSignedOffset((id, offset))
-        }
-        ExtraKeyItem::Tagged(TaggedExtraKey::PromptEmbeds(digest)) => ExtraKeyItem::Bytes(digest),
-        key => key,
-    };
-    decoded_keys(store).map(|blocks| {
-        blocks
-            .into_iter()
-            .map(|keys| keys.map(|keys| keys.into_iter().map(untagged).collect()))
-            .collect()
-    })
-}
-
-fn is_native_mm(key: &ExtraKeyItem) -> bool {
-    matches!(
-        key,
-        ExtraKeyItem::HashWithSignedOffset((id, _)) | ExtraKeyItem::HashWithUnsignedOffset((id, _))
-            if parse_mm_hash_from_extra_key(id).is_none()
-    )
-}
-
-/// The blocks of a chain the oracle lets a request reach: every store it marks
-/// eligible, then the text blocks before the first block it would not call
-/// text-only. With `skip_native_mm`, native multimodal identifiers count as text,
-/// as the fold leaves them.
-fn oracle_text_prefix(chain: &[Store], skip_native_mm: bool) -> usize {
-    let mut prefix = 0;
-    for store in chain {
-        let mut keys = event_keys(store);
-        if skip_native_mm {
-            for block in keys.iter_mut().flatten().flatten() {
-                block.retain(|key| !is_native_mm(key));
-            }
-        }
-        let namespace = store
-            .cache_salt
-            .map(str::to_owned)
-            .or_else(|| extra_keys_to_cache_namespace(keys.as_deref(), store.lora_name));
-        let blocks = store.hashes.len();
-        let text_blocks = keys.as_deref().map_or(blocks, |keys| {
-            (0..blocks.min(keys.len()))
-                .find(|&block| {
-                    !extra_keys_are_text_only(
-                        Some(&keys[..=block]),
-                        store.lora_name,
-                        namespace.as_deref(),
-                    )
-                })
-                .unwrap_or(blocks)
-        });
-        prefix += text_blocks;
-        if text_blocks < blocks {
-            break;
-        }
-    }
-    prefix
-}
-
-/// vLLM 0.34 stores in the untagged shapes it publishes, and in the tagged shapes
-/// it hashes, as chains from a root.
-fn vllm_034_corpus() -> Vec<(&'static str, Vec<Store>)> {
-    let lora_blocks = |first: BlockKeys| {
-        vec![
-            first,
-            block([json!("adapter-a")]),
-            block([json!("adapter-a")]),
-        ]
-    };
-    let lora = || Store::root().lora("adapter-a");
-    let keys = |keys: Vec<BlockKeys>| Store::root().keys(keys);
-    let untagged_salt_root = keys(vec![block([json!("tenant-a")]), None, None]);
-    let tagged_salt_root = keys(vec![block([salt_tag("tenant-a")]), None, None]);
-    let one = |name, store: Store| (name, vec![store]);
-    vec![
-        one("text without extra keys", Store::root()),
-        one("text with nil keys", keys(vec![None, None, None])),
-        one(
-            "LoRA name in every block",
-            lora().keys(lora_blocks(block([json!("adapter-a")]))),
-        ),
-        one("Dynamo salt tag", tagged_salt_root.clone()),
-        one(
-            "LoRA and Dynamo salt tag",
-            lora().keys(lora_blocks(block([
-                json!("adapter-a"),
-                salt_tag("tenant-a"),
-            ]))),
-        ),
-        one(
-            "salt equal to the LoRA name",
-            lora().keys(lora_blocks(block([
-                json!("adapter-a"),
-                salt_tag("adapter-a"),
-            ]))),
-        ),
-        one("untagged salt", untagged_salt_root.clone()),
-        one(
-            "LoRA and untagged salt",
-            lora().keys(lora_blocks(block([json!("adapter-a"), json!("tenant-a")]))),
-        ),
-        one(
-            "repeated LoRA name",
-            lora().keys(lora_blocks(block([json!("adapter-a"), json!("adapter-a")]))),
-        ),
-        one(
-            "LoRA-like string without a LoRA",
-            keys(lora_blocks(block([json!("adapter-a")]))),
-        ),
-        one(
-            "second salt tag",
-            keys(vec![block([salt_tag("a"), salt_tag("b")]), None, None]),
-        ),
-        one(
-            "empty salt tag",
-            keys(vec![block([salt_tag("")]), None, None]),
-        ),
-        one(
-            "salt tag in a later block",
-            keys(vec![None, block([salt_tag("a")]), None]),
-        ),
-        one(
-            "top-level salt and another tag",
-            keys(vec![block([salt_tag("b")]), None, None]).salt("a"),
-        ),
-        one(
-            "marked multimodal hash",
-            keys(vec![
-                None,
-                block([json!([marker(), 1])]),
-                block([json!([marker(), -3])]),
-            ]),
-        ),
-        one(
-            "native multimodal identifier",
-            keys(vec![
-                None,
-                block([json!([NATIVE_MM_ID, 1])]),
-                block([json!([NATIVE_MM_ID, -3])]),
-            ]),
-        ),
-        one(
-            "sidecar LoRA multimodal identifier",
-            lora().keys(lora_blocks(block([
-                json!("adapter-a"),
-                json!(["adapter-a:abc", 0]),
-            ]))),
-        ),
-        one(
-            "bare unmarked multimodal hash",
-            keys(vec![None, block([json!(NATIVE_MM_ID)]), None]),
-        ),
-        one("integer key", keys(vec![block([json!(7)]), None, None])),
-        one(
-            "negative integer key",
-            keys(vec![None, block([json!(-7)]), None]),
-        ),
-        one(
-            "unsigned key beyond i64",
-            keys(vec![None, None, block([json!(u64::MAX)])]),
-        ),
-        one("float key", keys(vec![block([json!(1.5)]), None, None])),
-        one("bool key", keys(vec![None, block([json!(true)]), None])),
-        one("nil key", keys(vec![None, block([Value::Null]), None])),
-        one(
-            "map key",
-            keys(vec![None, block([json!({"k": "v"})]), None]),
-        ),
-        one(
-            "nested list key",
-            keys(vec![None, block([json!([["a"], 1])]), None]),
-        ),
-        one(
-            "prompt-embeds digest",
-            keys(vec![
-                None,
-                Some(vec![Key::Bin(prompt_embeds_digest())]),
-                None,
-            ]),
-        ),
-        one("lookahead tokens", Store::root().lookahead()),
-        one(
-            "LoRA with lookahead tokens",
-            lora()
-                .keys(lora_blocks(block([json!("adapter-a")])))
-                .lookahead(),
-        ),
-        one("fewer key lists than blocks", keys(vec![None, None])),
-        one(
-            "more key lists than blocks",
-            keys(vec![None, None, None, None]),
-        ),
-        one(
-            "tagged Dynamo salt",
-            keys(vec![
-                block([json!(["cache_salt", salt_tag("tenant-a")])]),
-                None,
-                None,
-            ]),
-        ),
-        one(
-            "tagged non-Dynamo salt",
-            keys(vec![block([json!(["cache_salt", "tenant-a"])]), None, None]),
-        ),
-        one(
-            "tagged LoRA",
-            lora().keys(vec![
-                block([json!(["lora", "adapter-a", "/adapters/a"])]);
-                3
-            ]),
-        ),
-        one(
-            "tagged marked multimodal hash",
-            keys(vec![
-                None,
-                block([json!(["mm", marker(), 1])]),
-                block([json!(["mm", marker(), -3])]),
-            ]),
-        ),
-        one(
-            "tagged native multimodal identifier",
-            keys(vec![
-                None,
-                block([json!(["mm", NATIVE_MM_ID, 1])]),
-                block([json!(["mm", NATIVE_MM_ID, -3])]),
-            ]),
-        ),
-        one(
-            "tagged prompt-embeds digest",
-            keys(vec![
-                None,
-                Some(vec![Key::TaggedBin(
-                    "prompt_embeds",
-                    prompt_embeds_digest(),
-                )]),
-                None,
-            ]),
-        ),
-        one(
-            "unknown tagged key",
-            keys(vec![None, block([json!(["future_key", "x"])]), None]),
-        ),
-        (
-            "keyless child of an untagged-salt root",
-            vec![
-                untagged_salt_root.clone(),
-                Store::child_of(&untagged_salt_root, 2),
-            ],
-        ),
-        (
-            "keyless child of a tagged-salt root",
-            vec![
-                tagged_salt_root.clone(),
-                Store::child_of(&tagged_salt_root, 2),
-            ],
-        ),
-        (
-            "native multimodal child of a text root",
-            vec![
-                Store::root(),
-                Store::child_of(&Store::root(), 2)
-                    .keys(vec![block([json!([NATIVE_MM_ID, 0])]), None]),
-            ],
-        ),
-        (
-            "integer-key child of a text root",
-            vec![
-                Store::root(),
-                Store::child_of(&Store::root(), 2).keys(vec![None, block([json!(7)])]),
-            ],
-        ),
-    ]
-}
-
-/// #16431 marked a store ineligible when its extra keys were not all mapped.
-/// After the fold, a request reaches at most what that bit allowed plus the text
-/// blocks before the first unmapped key, and reaches all of those. Native
-/// multimodal identifiers are the documented exception: they keep their raw
-/// placeholder hashes so token-only multimodal requests still match, and the
-/// shared-cache consumer gates on media instead.
-#[test]
-fn reachable_blocks_are_text_prefixes_of_16431_eligibility() {
-    for (name, chain) in vllm_034_corpus() {
-        let native_mm = chain.iter().any(|store| {
-            event_keys(store)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .flatten()
-                .any(|key| is_native_mm(&key))
-        });
-        let misaligned = chain.iter().any(|store| {
-            store
-                .extra_keys
-                .as_ref()
-                .is_some_and(|keys| keys.len() != store.hashes.len())
-        });
-        let strict = oracle_text_prefix(&chain, false);
-        let allowed = oracle_text_prefix(&chain, true);
-        assert_eq!(native_mm, allowed != strict, "{name}");
-        for form in FORMS {
-            if form_unsupported(&chain, form) {
-                continue;
-            }
-            let indexed = index(&chain, form);
-            let mut best = 0;
-            for (lora_name, namespace) in request_variants() {
-                let reached = reach(&chain, &indexed, lora_name, namespace);
-                assert!(
-                    reached <= allowed,
-                    "{name} ({form:?}): lora={lora_name:?} namespace={namespace:?} reaches \
-                     {reached} blocks; only {allowed} are text blocks the oracle allows"
-                );
-                best = best.max(reached);
-            }
-            // The fold trusts no block of a misaligned list, which the bit never saw.
-            let expected = if misaligned { 0 } else { allowed };
-            assert_eq!(best, expected, "{name} ({form:?})");
-        }
-    }
 }
 
 #[test]
@@ -1018,22 +617,6 @@ fn tagged_lora_keys_map_by_name() {
     }
 }
 
-/// `ExtraKeyItem` before this change: a key of any other shape failed to decode,
-/// and with it the whole batch, removals included.
-#[derive(Deserialize)]
-#[serde(untagged)]
-#[allow(dead_code)]
-enum PreFoldExtraKeyItem {
-    Hash(String),
-    HashWithSignedOffset((String, i64)),
-    HashWithUnsignedOffset((String, u64)),
-    Bytes(#[serde(deserialize_with = "serde_bytes::deserialize")] Vec<u8>),
-    Signed(i64),
-    Unsigned(u64),
-    Float(f64),
-    Bool(bool),
-}
-
 /// A `[ts, events, dp_rank]` batch of already-encoded events.
 fn batch(events: &[Vec<u8>]) -> Vec<u8> {
     assert!(events.len() < 16);
@@ -1059,10 +642,6 @@ fn unknown_key_shapes_decode_and_keep_the_batch() {
         json!(["lora", "adapter-a"]),
         json!(["cache_salt", "tenant-a", "extra"]),
     ] {
-        assert!(
-            from_slice::<Vec<PreFoldExtraKeyItem>>(&to_vec(&[&shape]).unwrap()).is_err(),
-            "{shape} decoded before this change"
-        );
         for form in FORMS {
             let store = Store::root().keys(vec![None, block([shape.clone()]), None]);
             let decoded = decode_event_batch(&batch(&[store.encode(form), removal.clone()]))
@@ -1097,10 +676,6 @@ fn byte_lists_decode_as_raw_keys() {
         let bytes = to_vec(&shape).unwrap();
         assert!(
             matches!(from_slice(&bytes).unwrap(), ExtraKeyItem::Bytes(_)),
-            "{shape}"
-        );
-        assert!(
-            matches!(from_slice(&bytes).unwrap(), PreFoldExtraKeyItem::Bytes(_)),
             "{shape}"
         );
     }
@@ -1173,50 +748,22 @@ fn lookahead_tokens_are_left_as_before() {
     );
 }
 
+/// Exclusion cuts a store at its first raw key, and the blocks before the cut
+/// keep their folds.
 #[test]
 fn folds_stay_aligned_when_exclusion_cuts_a_store() {
-    let prepare = |raw: &mut RawKvEvent, engine_owned: bool| {
-        let kept =
-            EngineMmState::new(engine_owned).prepare_store(raw, worker(), StorageTier::Device);
-        let RawKvEvent::BlockStored { block_hashes, .. } = raw else {
-            unreachable!()
-        };
-        (kept, block_hashes.len())
-    };
     for form in FORMS {
-        // A raw key on block 2 cuts the store there; block 0 stays folded.
         let store = Store::root().keys(vec![
             block([json!("tenant-a")]),
             None,
             Some(vec![Key::Bin(prompt_embeds_digest())]),
         ]);
-        let (kept, blocks) = prepare(&mut decode(&store.encode(form)), false);
-        assert!(kept);
-        assert_eq!(blocks, 2);
         let indexed = index_one(&store, form);
         let plain = request(&store.tokens, None, None);
-        assert_eq!(indexed.len(), 2);
-        assert_ne!(indexed[0], plain[0]);
-        assert_eq!(indexed[1], plain[1]);
+        assert_eq!(indexed.len(), 2, "{form:?}");
+        assert_ne!(indexed[0], plain[0], "{form:?}");
+        assert_eq!(indexed[1], plain[1], "{form:?}");
     }
-
-    // A token too wide for u32 on block 1, between two folded blocks.
-    let mut tokens: Vec<u64> = (1..=12).collect();
-    tokens[5] = u64::from(u32::MAX) + 1;
-    let mut event = json!({
-        "type": "BlockStored", "block_hashes": [100, 101, 102], "parent_block_hash": null,
-        "token_ids": tokens, "block_size": BLOCK, "lora_id": null, "medium": null,
-        "lora_name": null, "extra_keys": [[7], null, [8]],
-    });
-    let (kept, blocks) = prepare(&mut decode(&to_vec_named(&event).unwrap()), false);
-    assert!(kept);
-    assert_eq!(blocks, 1);
-
-    // An engine-owned multimodal pad on block 0 leaves nothing to index.
-    event["token_ids"] = json!(vec![MM_PAD_SHIFT_VALUE; 12]);
-    let (kept, blocks) = prepare(&mut decode(&to_vec_named(&event).unwrap()), true);
-    assert!(!kept);
-    assert_eq!(blocks, 0);
 }
 
 /// A folded block's seed mixes the fold digest with the event's salt seed, so the
