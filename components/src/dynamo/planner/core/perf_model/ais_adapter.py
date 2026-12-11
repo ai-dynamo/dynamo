@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any, Optional
 from aisim_core.datasets import prepare_execution_profile
 from aisim_core.sdk import ForwardPassPerfModelConfig
 
+from dynamo._internal.ais import op_data_errors
 from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import (
     FPM_VERSION,
@@ -48,6 +50,8 @@ logger = logging.getLogger(__name__)
 
 _ENGINE_MODEL_EXCEPTIONS = (RuntimeError, ValueError, TypeError)
 _ENGINE_MODEL_INIT_EXCEPTIONS = (ImportError, RuntimeError)
+
+_OP_DATA_ERRORS = op_data_errors()
 
 DEFAULT_MAX_NUM_BATCHED_TOKENS = 8192
 DEFAULT_MAX_NUM_SEQS = 512
@@ -177,15 +181,43 @@ class PlannerEnginePerfModel:
             )
             return
 
+        # Set when the fallback estimator refuses the config, so the error
+        # below does not advise a fallback_policy the config already has.
+        fallback_refusal: Optional[ValueError] = None
+        fallback_data_unavailable = False
         try:
-            self._engine_model = AISCoreEnginePerfModel.best_available(
-                ais_config=self._build_ais_config(),
-                worker_type=self._worker_type,
-                limits=limits,
-                max_observations=self._config.max_num_fpm_samples,
-                attention_dp_size=self._attention_dp_size() or 1,
-                prefill_workload=self._agg_prefill_workload,
-            )
+            ais_config = self._build_ais_config()
+            try:
+                self._engine_model = self._best_available(ais_config, limits)
+            except _OP_DATA_ERRORS as e:
+                # AISimulate never applies fallback_policy to missing data, so
+                # the Planner applies it: fpm_regression reads no op data.
+                if not _falls_back_without_op_data(ais_config):
+                    raise
+                logger.warning(
+                    "AISimulate op-latency data for %s is unavailable; "
+                    "falling back to estimation_mode=fpm_regression "
+                    "(estimation_mode=%s, fallback_policy=%s): %s",
+                    self._worker_type,
+                    ais_config.get("estimation_mode"),
+                    ais_config.get("fallback_policy"),
+                    e,
+                )
+                fallback_config = {
+                    **ais_config,
+                    "estimation_mode": "fpm_regression",
+                    "systems_paths": [],
+                }
+                try:
+                    self._engine_model = self._best_available(fallback_config, limits)
+                except _OP_DATA_ERRORS:
+                    fallback_data_unavailable = True
+                    raise
+                except ValueError as fallback_error:
+                    # Some configs, such as ngram speculation, need op-level
+                    # timing; report the missing data rather than this.
+                    fallback_refusal = fallback_error
+                    raise e from fallback_error
             diagnostics = self._engine_diagnostics()
             logger.info(
                 "Initialized AIS engine perf model for %s with source=%s readiness=%s",
@@ -194,6 +226,42 @@ class PlannerEnginePerfModel:
                 diagnostics.get("readiness", "unknown"),
             )
             self._engine_model_key = model_key
+        except _OP_DATA_ERRORS as e:
+            if fallback_data_unavailable:
+                fallback_advice = (
+                    "; the fpm_regression fallback also could not load the "
+                    "configured dataset"
+                )
+            elif fallback_refusal is None:
+                fallback_advice = (
+                    ", or set fallback_policy: allow to use an estimator that "
+                    "needs no op-latency data"
+                )
+            else:
+                fallback_advice = (
+                    "; the fpm_regression fallback, which needs no op-latency "
+                    f"data, cannot serve this config: {fallback_refusal}"
+                )
+            for setting in ("AISIM_DATASET", "AISIM_DATA_LOCAL"):
+                if os.environ.get(setting):
+                    fallback_advice += (
+                        f"; {setting}={os.environ[setting]} remains authoritative "
+                        "for every estimator; populate that dataset in AISIM_DATA_CACHE "
+                        "or provide its local copy with AISIM_DATA_LOCAL"
+                    )
+            logger.error(
+                "Failed to initialize AIS engine perf model for %s: the AISimulate "
+                "op-latency data could not be loaded. The perf model stays "
+                "unavailable. To recover, pre-seed AISIM_DATA_CACHE, set "
+                "AISIM_OP_LATENCY_LOCAL to a local copy of the dataset, or set "
+                "systems_paths to existing directories%s. Cause: %s",
+                self._worker_type,
+                fallback_advice,
+                e,
+            )
+            self._engine_model = None
+            self._engine_model_key = None
+            return
         except _ENGINE_MODEL_INIT_EXCEPTIONS as e:
             logger.warning(
                 "Failed to initialize AIS engine perf model for %s; "
@@ -218,6 +286,18 @@ class PlannerEnginePerfModel:
                 self._worker_type,
                 e,
             )
+
+    def _best_available(
+        self, ais_config: dict[str, Any], limits: EnginePerfLimits
+    ) -> AISCoreEnginePerfModel:
+        return AISCoreEnginePerfModel.best_available(
+            ais_config=ais_config,
+            worker_type=self._worker_type,
+            limits=limits,
+            max_observations=self._config.max_num_fpm_samples,
+            attention_dp_size=self._attention_dp_size() or 1,
+            prefill_workload=self._agg_prefill_workload,
+        )
 
     def _engine_diagnostics(self) -> dict[str, Any]:
         if self._engine_model is None:
@@ -614,6 +694,42 @@ class PlannerEnginePerfModel:
             return None
         return result
 
+    def estimate_idle_prefill_time(
+        self, isl: float, *, kv_hit_rate: Optional[float] = None
+    ) -> Optional[float]:
+        """Seconds to prefill one request of ``isl`` input tokens on an
+        otherwise idle engine (nothing queued ahead, no decode load): the
+        lowest TTFT any fleet size can give that request, before network
+        and router overheads. Unlike ``estimate_queued_prefill_time`` it
+        does not depend on the FPM-derived ``avg_isl``. None when the
+        engine model is unavailable or the query fails."""
+        if self._engine_model is None or self._worker_type == "decode":
+            return None
+        if not math.isfinite(isl) or isl <= 0:
+            return None
+        tokens = self._ceil_nonnegative(isl * (1.0 - _clamp_kv_hit_rate(kv_hit_rate)))
+        ranks = self._attention_dp_size() or 1
+        # The request lands on one attention-DP rank; the others are idle.
+        fpms = [
+            ForwardPassMetrics(
+                version=FPM_VERSION,
+                worker_id="",
+                dp_rank=rank,
+                wall_time=0.0,
+                scheduled_requests=ScheduledRequestMetrics(),
+                queued_requests=QueuedRequestMetrics(
+                    num_prefill_requests=1 if rank == 0 else 0,
+                    sum_prefill_tokens=tokens if rank == 0 else 0,
+                ),
+            )
+            for rank in range(ranks)
+        ]
+        try:
+            return self._engine_model.get_queued_prefill_time(fpms)
+        except _ENGINE_MODEL_EXCEPTIONS as e:
+            logger.warning("AIS idle prefill estimate failed: %s", e)
+            return None
+
     def estimate_scheduled_decode_itl(
         self,
         metrics_by_rank: list[ForwardPassMetrics],
@@ -881,3 +997,14 @@ def _merge_estimator_controls(
         else:
             result[key] = deepcopy(value)
     return result
+
+
+def _falls_back_without_op_data(ais_config: dict[str, Any]) -> bool:
+    """Whether the config permits an estimator that needs no op-latency data.
+
+    ``auto`` searches every mode even with ``deny``; ``allow`` and
+    ``regression`` permit the regression estimator.
+    """
+    return ais_config.get("estimation_mode") == "auto" or ais_config.get(
+        "fallback_policy"
+    ) in ("allow", "regression")

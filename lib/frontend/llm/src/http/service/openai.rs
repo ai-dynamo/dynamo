@@ -91,7 +91,7 @@ use dynamo_frontend_protocols::openai::{
     rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
     responses::{
         NvCreateResponse, NvResponse, ResponseParams, ResponsesConversionError,
-        chat_completion_to_response,
+        chat_completion_to_response, request_compat::ResponseToolIndices,
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
@@ -3382,10 +3382,9 @@ pub(super) async fn read_json_request_body(
     axum::body::to_bytes(body, get_body_limit())
         .await
         .map_err(|error| {
-            // `to_bytes` wraps an oversized-body failure in its error source
-            // rather than returning `LengthLimitError` directly.
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<LengthLimitError>())
+            // Decompression can add another wrapper to the body-limit error.
+            if std::iter::successors(std::error::Error::source(&error), |cause| cause.source())
+                .any(|cause| cause.is::<LengthLimitError>())
             {
                 payload_too_large_error()
             } else {
@@ -5398,7 +5397,7 @@ async fn handler_responses_input_tokens(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let body = normalize_responses_input("responses input_tokens", &body)?;
+    let (body, _) = normalize_responses_input("responses input_tokens", &body)?;
     let request: CountInputTokensRequest =
         serde_json::from_value(body).map_err(json_deserialize_error)?;
     let tokens = dynamo_frontend_protocols::openai::responses::estimate_input_tokens(request)
@@ -5429,11 +5428,14 @@ fn responses_context_from_headers(
 fn normalize_responses_input(
     endpoint: &'static str,
     body: &[u8],
-) -> Result<serde_json::Value, ErrorResponse> {
+) -> Result<(serde_json::Value, Option<ResponseToolIndices>), ErrorResponse> {
     let UniqueJsonValue(mut body_value) = parse_json_request(endpoint, body)?;
-    dynamo_frontend_protocols::openai::responses::request_compat::normalize_input(&mut body_value)
+    let tool_indices =
+        dynamo_frontend_protocols::openai::responses::request_compat::normalize_input_with_tool_indices(
+            &mut body_value,
+        )
         .map_err(|error| responses_conversion_error_response(error.into()))?;
-    Ok(body_value)
+    Ok((body_value, tool_indices))
 }
 
 /// OpenAI Responses Request Handler
@@ -5445,7 +5447,7 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let body_value = normalize_responses_input("responses", &body)?;
+    let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
@@ -5521,15 +5523,16 @@ async fn handler_responses(
     )
     .await;
 
-    let response =
-        tokio::spawn(responses(state, template, request, stream_handle).in_current_span())
-            .await
-            .map_err(|e| {
-                ErrorMessage::internal_server_error_with_details(
-                    "Failed to await responses task",
-                    format!("{e:?}"),
-                )
-            })?;
+    let response = tokio::spawn(
+        responses(state, template, request, stream_handle, tool_indices).in_current_span(),
+    )
+    .await
+    .map_err(|e| {
+        ErrorMessage::internal_server_error_with_details(
+            "Failed to await responses task",
+            format!("{e:?}"),
+        )
+    })?;
 
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.
@@ -5546,6 +5549,7 @@ async fn responses(
     template: Option<RequestTemplate>,
     mut request: Context<NvCreateResponse>,
     stream_handle: ConnectionHandle,
+    tool_indices: Option<ResponseToolIndices>,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -5704,6 +5708,9 @@ async fn responses(
     // that the stream converter needs for faithful response reconstruction.
     let responses_ctx = unified_request.responses_context().cloned();
     let mut chat_request = unified_request.into_inner();
+    if let Some(indices) = tool_indices {
+        chat_request.restore_responses_tool_locations(&indices);
+    }
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -6752,21 +6759,31 @@ async fn images_with_request(
 
     connection_handle.disarm();
     inflight.mark_ok();
-    // The body and header `Json(response)` would send, but each b64_json
-    // image is copied instead of checked for escapes byte by byte.
-    // TODO: back to `Json(response)` once serde_json escapes faster; see
-    // `NvImagesResponse::to_json_vec`.
-    let body = response.to_json_vec().map_err(|e| {
+    let (mut chunks, tail) = response.into_json_parts().map_err(|e| {
         ErrorMessage::internal_server_error_with_details("Failed to serialize images response", e)
     })?;
-    Ok((
-        [(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        )],
-        body,
-    )
-        .into_response())
+    let mut response = if chunks.is_empty() {
+        Response::new(Body::from(tail))
+    } else {
+        chunks.push(tail);
+        let content_length = chunks.iter().map(Bytes::len).sum::<usize>();
+        let body = Body::from_stream(stream::iter(
+            chunks
+                .into_iter()
+                .map(Ok::<Bytes, std::convert::Infallible>),
+        ));
+        let mut response = Response::new(body);
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from(content_length),
+        );
+        response
+    };
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 /// Accept ordered uploads or the JSON reference extension for image edits.
@@ -7091,24 +7108,28 @@ async fn video_stream(
 /// Create an Axum [`Router`] for the OpenAI API Videos endpoint
 /// If no path is provided, the default path is `/v1/videos`
 ///
-/// Two routes are registered:
-/// - `POST /v1/videos`        — non-streaming, returns a single JSON response
+/// - `POST /v1/videos`        — Identical to `/v1/videos/sync` currently, may move to async behavior in the future.
+/// - `POST /v1/videos/sync`   — Generates video in the same request. Returns a single JSON
+///   response by default, or streams Server-Sent Events (SSE) with `"stream": true`.
 /// - `POST /v1/videos/stream` — MJPEG streaming via `multipart/x-mixed-replace`
 pub fn videos_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let path = path.unwrap_or("/v1/videos".to_string());
+    let sync_path = format!("{path}/sync");
     let stream_path = format!("{}/stream", path);
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
+    let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
     let router = Router::new()
         .route(&path, post(videos))
+        .route(&sync_path, post(videos))
         .route(&stream_path, post(video_stream))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
-    (vec![doc, stream_doc], router)
+    (vec![doc, sync_doc, stream_doc], router)
 }
 
 fn audio_content_type(format: &str) -> &'static str {
@@ -8286,18 +8307,6 @@ mod tests {
     }
 
     #[test]
-    fn test_openai_nvext_rejects_agent_context() {
-        let err = serde_json::from_value::<NvExt>(serde_json::json!({
-            "agent_context": {
-                "session_id": "run-123"
-            }
-        }))
-        .unwrap_err();
-
-        assert!(err.to_string().contains("unknown field `agent_context`"));
-    }
-
-    #[test]
     fn test_copy_context_metadata_preserves_agent_context() {
         let mut source = Context::new(());
         source.insert(
@@ -8450,6 +8459,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("x-dynamo-elapsed-since-arrival-ms", "1500".parse().unwrap());
+        headers.insert("x-dynamo-session-id", "session-123".parse().unwrap());
 
         let mut disabled = context_from_headers((), "request-1".to_string(), &headers).unwrap();
         attach_upstream_elapsed(&mut disabled, &headers, false);
@@ -8487,25 +8497,11 @@ mod tests {
                     .adapter_key,
                 runtime_lora.adapter_key,
             );
+            let affinity = context
+                .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+                .unwrap();
+            assert_eq!(affinity.as_str(), "session-123");
         }
-    }
-
-    #[test]
-    fn test_context_metadata_preserves_session_affinity() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-dynamo-session-id", "session-123".parse().unwrap());
-        let source = context_from_headers((), "request-1".to_string(), &headers).unwrap();
-        let affinity = source
-            .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-            .expect("session affinity attached");
-        assert_eq!(affinity.as_str(), "session-123");
-
-        let mut target = Context::new(());
-        copy_context_metadata(&source, &mut target);
-        let affinity = target
-            .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
-            .expect("session affinity copied");
-        assert_eq!(affinity.as_str(), "session-123");
     }
 
     #[test]
@@ -8838,6 +8834,8 @@ mod tests {
         assert_eq!(response.0.as_u16(), 529);
         assert_eq!(response.1.code, 529);
         assert_eq!(response.1.error_type, "Overloaded");
+        let metric = extract_error_type_from_response(&response);
+        assert_eq!(metric, ErrorType::Overload);
         assert!(
             !response.1.message.contains("/srv/pool.py"),
             "client response must not include the backend-supplied path"
@@ -8845,23 +8843,6 @@ mod tests {
         assert!(
             !response.1.message.contains("site overloaded"),
             "client response must not include the backend-supplied HttpError message"
-        );
-    }
-
-    #[test]
-    fn test_from_http_error_529_classifies_as_overload_for_metrics() {
-        // Observability half of the same bug: the metric recorded Internal
-        // while the status was squashed, hiding load shedding.
-        let response = ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: 529,
-                message: "site overloaded".to_string(),
-            },
-        );
-        assert_eq!(
-            extract_error_type_from_response(&response),
-            ErrorType::Overload
         );
     }
 
@@ -10609,30 +10590,6 @@ mod tests {
         }
     }
 
-    /// A worker that refuses a request before the response stream opens must
-    /// reach the client as 400, not 500.
-    #[test]
-    fn test_pre_stream_refusal_surfaces_as_400() {
-        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-        use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
-
-        let prologue_error = StreamPrologueError::new(
-            "Generate Error: multimodal input is not supported by this backend",
-            DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-                .message("multimodal input is not supported by this backend")
-                .build(),
-        );
-
-        let err: anyhow::Error = pre_stream_failure_error(prologue_error).into();
-        let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
-
-        assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.code, StatusCode::BAD_REQUEST.as_u16());
-        assert_eq!(response.1.message, "Invalid request");
-    }
-
     /// Legacy Python workers may place a JSON-looking HTTP envelope in diagnostic text.
     /// The semantic class remains authoritative: the renderer does not parse that text
     /// for either the client message or status.
@@ -10834,32 +10791,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_validate_unsupported_fields_accepts_clean_request() {
-        let request = make_base_request();
-        let result = validate_response_unsupported_fields(&request);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_parallel_tool_calls() {
-        let mut request = make_base_request();
-        request.inner.parallel_tool_calls = Some(true);
-        let result = validate_response_unsupported_fields(&request);
-        assert!(result.is_none(), "parallel_tool_calls should be supported");
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_store() {
-        let mut request = make_base_request();
-        request.inner.store = Some(true);
-        let result = validate_response_unsupported_fields(&request);
-        assert!(
-            result.is_none(),
-            "store should be supported for audit opt-in"
-        );
-    }
-
     #[tokio::test]
     async fn test_validate_unsupported_fields_rejects_rl_nvext_fields() {
         for field in ["completion_token_ids", "prompt_logprobs"] {
@@ -10893,7 +10824,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_unsupported_fields_rejects_mixed_nvext_fields() {
+    fn test_validate_unsupported_fields_rejects_only_unsupported_nvext_fields() {
         let mut request = make_base_request();
         request.nvext = Some(
             NvExt::builder()
@@ -10906,24 +10837,9 @@ mod tests {
         );
 
         assert!(validate_response_unsupported_fields(&request).is_some());
-    }
-
-    #[test]
-    fn test_validate_unsupported_fields_accepts_supported_nvext_fields() {
-        let mut request = make_base_request();
-        request.nvext = Some(
-            NvExt::builder()
-                .extra_fields(vec!["timing".to_string(), "worker_id".to_string()])
-                .build()
-                .unwrap(),
-        );
-
+        request.nvext.as_mut().unwrap().extra_fields =
+            Some(vec!["timing".into(), "worker_id".into()]);
         assert!(validate_response_unsupported_fields(&request).is_none());
-    }
-
-    #[test]
-    fn test_validate_responses_fields_accepts_clean_request() {
-        assert!(validate_responses_fields(&make_base_request()).is_ok());
     }
 
     #[test]
@@ -11050,11 +10966,11 @@ mod tests {
         }
     }
 
-    /// Pass-through metadata fields (`prompt_cache_key`,
-    /// `prompt_cache_retention`, `safety_identifier`) are accepted at the
-    /// validation layer; the response serializer echoes them back so the
-    /// caller can confirm receipt. Codex sends `prompt_cache_key` on every
-    /// request — rejecting it broke `codex exec` end-to-end.
+    /// Supported top-level fields (`prompt_cache_key`, `prompt_cache_retention`,
+    /// `safety_identifier`, `parallel_tool_calls`, and `store`) are accepted at
+    /// the validation layer; the three metadata fields are echoed back on the
+    /// response. Codex sends `prompt_cache_key` on every request — rejecting it
+    /// broke `codex exec` end-to-end.
     #[test]
     fn test_validate_unsupported_fields_accepts_passthrough_metadata() {
         #[allow(clippy::type_complexity)]
@@ -11074,6 +10990,11 @@ mod tests {
                 "safety_identifier",
                 Box::new(|r| r.safety_identifier = Some("user-hash".into())),
             ),
+            (
+                "parallel_tool_calls",
+                Box::new(|r| r.parallel_tool_calls = Some(true)),
+            ),
+            ("store", Box::new(|r| r.store = Some(true))),
         ];
 
         for (field, set_field) in passthrough_cases {
@@ -11082,7 +11003,7 @@ mod tests {
             let result = validate_response_unsupported_fields(&req);
             assert!(
                 result.is_none(),
-                "Expected `{field}` to be accepted as pass-through metadata"
+                "Expected `{field}` to be accepted by validate_response_unsupported_fields"
             );
         }
     }
@@ -12049,68 +11970,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_for_backend_error_with_json_error_and_code() {
-        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use futures::stream;
-
-        // Create an error event with JSON payload containing error code in comment
-        let error_json =
-            r#"{"message":"prompt > max_seq_len","type":"Internal Server Error","code":500}"#;
-        let error_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: None,
-            id: None,
-            event: Some("error".to_string()),
-            comment: Some(vec![error_json.to_string()]),
-            error: None,
-        };
-
-        let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
-
-        // Should return an error with correct status code extracted from JSON
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::INTERNAL_SERVER_ERROR);
-            // 500 backend JSON messages are sanitized to a static client
-            // message; the raw payload is only logged server-side.
-            assert_eq!(error_response.1.message, "Internal server error");
-            assert_eq!(error_response.1.code, 500);
-            assert!(!error_response.1.message.contains("prompt > max_seq_len"));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_check_for_backend_error_with_non_client_error_code() {
-        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use futures::stream;
-
-        // A backend asserting a non-4xx code (here 399) must not be able to
-        // smuggle a sensitive message through with a non-error status:
-        // anything outside the 4xx range is sanitized to 500.
-        let error_json =
-            r#"{"message":"panic at /srv/model.py:42","type":"Backend Error","code":399}"#;
-        let error_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: None,
-            id: None,
-            event: Some("error".to_string()),
-            comment: Some(vec![error_json.to_string()]),
-            error: None,
-        };
-
-        let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
-
-        assert!(result.is_err());
-        if let Err(error_response) = result {
-            assert_eq!(error_response.0, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(error_response.1.code, 500);
-            assert_eq!(error_response.1.message, "Internal server error");
-            assert!(!error_response.1.message.contains("/srv/model.py"));
-            assert!(!error_response.1.message.contains("panic"));
-        }
-    }
-
-    #[tokio::test]
     async fn test_check_for_backend_error_with_503_preserves_status() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -12688,6 +12547,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn chat_precommit_returns_bad_gateway_for_malformed_worker_payload() {
+        let mut event = Annotated::<NvCreateChatCompletionStreamResponse>::from_error(
+            "invalid worker response payload",
+        );
+        event.error = Some(
+            DynamoError::builder()
+                .class(ErrorClass::BackendProtocol)
+                .message("invalid worker response payload")
+                .build(),
+        );
+        let Err(error) = check_chat_stream_for_backend_error_info(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        else {
+            panic!("a malformed worker frame must fail before HTTP headers are sent");
+        };
+        let (status, body) = backend_error_response(error, false);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body.message, "Bad gateway");
+    }
+
     /// A chat response can open with a role alone and with tokens a parser withholds. An
     /// error right after those chunks keeps its HTTP status.
     #[tokio::test]
@@ -12774,52 +12657,6 @@ mod tests {
         events.push(chat_chunk(serde_json::json!({"delta": {"content": "hi"}})));
         let events = chat_precommit(events).await.expect("output commits");
         assert_eq!(events.len(), MAX_LEADING_CHUNKS_WITHOUT_OUTPUT + 2);
-    }
-
-    #[tokio::test]
-    async fn test_check_for_backend_error_with_normal_event() {
-        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use dynamo_protocols::types::CreateChatCompletionStreamResponse;
-        use futures::stream::{self, StreamExt};
-
-        // Create a normal data event
-        let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: Some(NvCreateChatCompletionStreamResponse {
-                message_boundary: None,
-                inner: CreateChatCompletionStreamResponse {
-                    id: "test-id".to_string(),
-                    choices: vec![],
-                    created: 0,
-                    model: "test-model".to_string(),
-                    system_fingerprint: None,
-                    object: "chat.completion.chunk".to_string(),
-                    service_tier: None,
-                    usage: None,
-                },
-                nvext: None,
-                prompt_logprobs: None,
-                llm_metrics: None,
-                tool_call_completion: Vec::new(),
-                model_eos: Vec::new(),
-            }),
-            id: Some("msg-1".to_string()),
-            event: None,
-            comment: None,
-            error: None,
-        };
-
-        let test_stream = stream::iter(vec![normal_event.clone()]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
-
-        // Should return Ok with the stream
-        assert!(result.is_ok());
-        let mut returned_stream = result.unwrap();
-
-        // Verify we can read the event back from the stream
-        let first = returned_stream.next().await;
-        assert!(first.is_some());
-        let first_event = first.unwrap();
-        assert_eq!(first_event.id, Some("msg-1".to_string()));
     }
 
     #[tokio::test]

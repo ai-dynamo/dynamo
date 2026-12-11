@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use dynamo_runtime::config::{environment_names::llm as env_llm, parse_bool_opt};
+use dynamo_runtime::error::{DynamoError, ErrorType};
 
 use dynamo_renderer::{
     ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
@@ -170,6 +171,74 @@ fn token_end(s: &str) -> Option<usize> {
             if end == 0 { None } else { Some(end) }
         }
     }
+}
+
+fn escaped_tool_text_buffer(size: Option<usize>) -> Result<String> {
+    let allocation_error = || {
+        DynamoError::builder()
+            .error_type(ErrorType::Internal)
+            .message("Could not reserve memory for escaped tool output")
+            .build()
+    };
+    let mut buffer = String::new();
+    buffer
+        .try_reserve_exact(size.ok_or_else(allocation_error)?)
+        .map_err(|_| allocation_error())?;
+    Ok(buffer)
+}
+
+/// Encode binary NULs only in tool result text. In affected strings, quote existing
+/// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
+pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Result<bool> {
+    use serde_json::Value;
+
+    fn escape(text: &mut String) -> Result<bool> {
+        if !text.contains('\0') {
+            return Ok(false);
+        }
+
+        let size = text.bytes().try_fold(text.len(), |size, byte| {
+            size.checked_add(match byte {
+                0 => 5,
+                b'\\' => 1,
+                _ => 0,
+            })
+        });
+        let mut printable = escaped_tool_text_buffer(size)?;
+        let mut start = 0;
+        for (at, matched) in text.match_indices(['\\', '\0']) {
+            printable.push_str(&text[start..at]);
+            printable.push_str(if matched == "\\" { r"\\" } else { r"\u0000" });
+            start = at + 1;
+        }
+        printable.push_str(&text[start..]);
+        *text = printable;
+        Ok(true)
+    }
+
+    let Some(messages) = messages.as_array_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for message in messages {
+        if message["role"] != "tool" {
+            continue;
+        }
+        match message.get_mut("content") {
+            Some(Value::String(text)) => changed |= escape(text)?,
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if part["type"] == "text"
+                        && let Some(Value::String(text)) = part.get_mut("text")
+                    {
+                        changed |= escape(text)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
 }
 
 /// Parse `tool_calls[*].function.arguments` from JSON string to object before
@@ -463,7 +532,7 @@ pub(crate) struct FinalMessageTags {
 }
 
 impl FinalMessageTags {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
         Self {
             start: format!("DYNAMO_FINAL_MESSAGE_{id}_BEGIN"),
@@ -667,6 +736,27 @@ fn truncate_rendered_prompt(prompt: RenderedPrompt, end: usize) -> RenderedPromp
 #[cfg(test)]
 mod tests {
     use super::normalize_tool_call_arguments;
+
+    #[test]
+    fn tool_text_allocation_failures_are_internal() {
+        use anyhow::Context;
+        use dynamo_error::http::{
+            ClientErrorAction, find_canonical_error_in_chain, http_action_for_error,
+        };
+
+        for size in [None, Some(usize::MAX)] {
+            let error = super::escaped_tool_text_buffer(size)
+                .context("Failed to apply prompt template")
+                .unwrap_err();
+            let error = find_canonical_error_in_chain(error.as_ref()).unwrap();
+            assert!(error.public_message().is_none());
+            assert!(matches!(
+                http_action_for_error(error),
+                ClientErrorAction::Respond { status, public_message: "Internal server error" }
+                    if status.as_u16() == 500
+            ));
+        }
+    }
 
     #[test]
     fn chat_allowed_tools_renders_catalog_and_constrains_generation_to_subset() {
