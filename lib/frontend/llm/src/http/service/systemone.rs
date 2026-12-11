@@ -650,8 +650,30 @@ async fn dispatch_frontend(
         )
     }))
     .buffer_unordered(MAX_CONCURRENT_SIBLINGS);
+    let worker_removed = async {
+        if let Some(mut admitted) = selection.admitted_ids.clone() {
+            let _ = admitted
+                .wait_for(|workers| !workers.contains(&placement.worker_id))
+                .await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(worker_removed);
     let mut failure = None;
-    while let Some(result) = siblings.next().await {
+    loop {
+        let result = tokio::select! {
+            biased;
+            result = siblings.next() => result,
+            _ = &mut worker_removed, if failure.is_none() => {
+                parent_context.kill();
+                failure = Some(DispatchError::unavailable(
+                    "pinned scoring worker is no longer available",
+                ));
+                continue;
+            }
+        };
+        let Some(result) = result else { break };
         if failure.is_some() {
             continue;
         }
@@ -785,7 +807,9 @@ async fn run_branch(
     let stream = run_until_killed(parent_context.as_ref(), engine.generate(context))
         .await
         .ok_or_else(DispatchError::cancelled)?
-        .map_err(|cause| backend_error::classify(cause.as_ref(), StatusCode::BAD_REQUEST))?;
+        .map_err(|cause| {
+            backend_error::classify(cause.as_ref(), StatusCode::UNPROCESSABLE_ENTITY)
+        })?;
     let stream_context = stream.context();
     parent_context.link_child(stream_context.clone());
     if parent_context.is_killed() {
@@ -849,7 +873,7 @@ fn bind_native(
 }
 
 fn stream_error(cause: dynamo_runtime::error::DynamoError) -> DispatchError {
-    backend_error::classify_stream(cause, StatusCode::BAD_REQUEST)
+    backend_error::classify_stream(cause, StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 fn accept_frame(
