@@ -9470,7 +9470,8 @@ impl
                     .instrument(preprocessing.clone())
                     .await;
                 check_cancelled()?;
-                let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
+                let cutoffs =
+                    || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
                 let result = result.and_then(|render| {
                     if let Some(budget) = output_reservation.as_ref()
                         && let Err(error) =
