@@ -227,6 +227,7 @@ STUB_MODULES = [
     "sglang.srt.entrypoints.openai",
     "sglang.srt.entrypoints.openai.protocol",
     "sglang.srt.entrypoints.openai.serving_chat",
+    "sglang.srt.entrypoints.warmup",
     "sglang.srt.environ",
     "sglang.srt.function_call",
     "sglang.srt.function_call.core_types",
