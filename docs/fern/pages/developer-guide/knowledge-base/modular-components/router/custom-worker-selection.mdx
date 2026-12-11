@@ -486,8 +486,11 @@ The [custom policy examples](https://github.com/ai-dynamo/dynamo/blob/main/examp
 | `ScoredWorkerCandidate::worker()` | Picker row worker ID and data-parallel rank |
 | `ScoredWorkerCandidate::cost()` | Sum of all scorer contributions for the picker row |
 | `WorkerInputView::info(row)` | Picker row `WorkerInfo`, or `None` for an out-of-range row |
+| `WorkerInputView::device(row)` | Picker row `WorkerDevice` (`Cpu` or `Accelerator`), or `None` when the host has no device for the worker |
 
 `WorkerInfo` holds static facts about a worker rank, so no component declares an input group to read it. `worker()` returns the worker ID and data-parallel rank. `max_num_batched_tokens()` and `total_kv_blocks()` return what the worker's runtime config advertises, or `None` when it is unreported or reported as zero (vLLM's Ray data-parallel backend registers a zero placeholder); `total_kv_blocks()` is capacity, not free blocks. The values change only when a worker registers again. For filters, scorers, and pickers Dynamo looks them up in its cached worker configs on each `info()` call, so a component that never calls it pays nothing. Classifier rows outlive that map, so they carry each rank's capacity (40 bytes per rank) whenever a classifier declares an input group.
+
+`WorkerInputView::device(row)` returns the device type that the worker registers in discovery. It is static, so a picker declares no input group to read it. A router-mode picker (`--router-mode` other than `kv`) receives it. On the KV path the host supplies no devices, so `device(row)` returns `None` there. `WorkerDevice` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm. The [`device-aware-weighted` policy](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/router_modes/device_aware_weighted.rs) reads it to split requests between CPU and accelerator workers.
 
 ### Optional Worker Inputs
 
