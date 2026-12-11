@@ -220,11 +220,16 @@ func TestUpgradeScenarioNamespaces(t *testing.T) {
 }
 
 // Hash expectations come from the frozen golden spec, never from candidate output.
-func upgradeLatestVariables(t *testing.T, path, version string, dgdUID types.UID) golden.Variables {
+// The optional DGD UID binds MPI Secret names for multinode fixtures.
+func upgradeLatestVariables(t *testing.T, path, version string, dgdUID ...types.UID) golden.Variables {
 	t.Helper()
+	uid := types.UID("")
+	if len(dgdUID) > 0 {
+		uid = dgdUID[0]
+	}
 	variables := golden.Variables{
 		"operator-version": version, "worker-hash": "pending", "pcs-spec-hash": "pending", "ds-revision": "pending",
-		"mpi-ssh-secret": "mpi-ssh-" + string(dgdUID),
+		"mpi-ssh-secret": "mpi-ssh-" + string(uid),
 	}
 	raw, err := golden.ReadManifests(path)
 	require.NoError(t, err)
