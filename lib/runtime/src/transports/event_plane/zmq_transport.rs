@@ -80,7 +80,7 @@ use super::codec::{Codec, MsgpackCodec};
 use super::frame::Frame;
 use super::transport::{EventTransportRx, EventTransportTx, WireStream};
 use crate::discovery::EventTransportKind;
-use crate::transports::zmq::ipv6_option_for;
+use crate::transports::zmq::{ipv6_option_for, sockets::connect_zmq_socket};
 
 fn socket_limit_guidance(raw_errno: Option<i32>, guidance: &'static str) -> Option<&'static str> {
     (raw_errno == Some(libc::EMFILE)).then_some(guidance)
@@ -129,19 +129,6 @@ where
         .set_ipv6(ipv6_option_for(endpoint)?)
         .connect(endpoint)
         .map_err(map_socket_creation_error)
-}
-
-fn connect_zmq_socket(socket: &impl AsZmqSocket, endpoint: &str) -> Result<()> {
-    let ipv6 = ipv6_option_for(endpoint)?;
-    let socket = socket.get_socket();
-    // ZMQ snapshots this option per connection; keep hostname resolution on IPv4.
-    socket
-        .set_ipv6(ipv6)
-        .with_context(|| format!("Failed to set ZMQ_IPV6 for {endpoint}"))?;
-    socket
-        .connect(endpoint)
-        .with_context(|| format!("Failed to connect ZMQ socket to {endpoint}"))?;
-    Ok(())
 }
 
 fn configure_publish_builder<T>(builder: SocketBuilder<T>) -> SocketBuilder<T>

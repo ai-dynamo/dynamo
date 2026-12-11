@@ -764,10 +764,8 @@ def setup_fpm_relay(
     """
     Set up forward pass metrics relays for the event plane.
 
-    Creates one FpmEventRelay per dp_rank. Each relay subscribes to the
-    local raw ZMQ PUB from InstrumentedScheduler (in the EngineCore child
-    process) and re-publishes to the Dynamo event plane with automatic
-    discovery registration.
+    Subscribe to the worker's EngineCore ZMQ sockets. Numbered passes can
+    be sampled across the ranks before publication to the event plane.
 
     Returns:
         List of FpmEventRelay instances, or None if FPM is not enabled.
@@ -785,21 +783,14 @@ def setup_fpm_relay(
         return None
 
     dp_start, dp_size = get_dp_range_for_worker(vllm_config)
-    relays = []
-
-    for dp_rank in range(dp_start, dp_start + dp_size):
-        base_port = envs.DYN_FORWARDPASS_METRIC_PORT
-        zmq_endpoint = f"tcp://127.0.0.1:{base_port + dp_rank}"
-
-        relay = FpmEventRelay(
-            endpoint=generate_endpoint,
-            zmq_endpoint=zmq_endpoint,
-        )
-        relays.append(relay)
-
-        logger.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_endpoint}")
-
-    return relays if relays else None
+    base_port = envs.DYN_FORWARDPASS_METRIC_PORT
+    sockets = [
+        f"tcp://127.0.0.1:{base_port + rank}"
+        for rank in range(dp_start, dp_start + dp_size)
+    ]
+    if not sockets:
+        return None
+    return [FpmEventRelay.for_ranks(generate_endpoint, dp_start, sockets)]
 
 
 def setup_vllm_engine(

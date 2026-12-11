@@ -872,23 +872,55 @@ def test_init_kv_event_publish_subscribes_to_every_pure_dp_replica(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("layout", "expected_ranks"),
+    ("layout", "expected_groups"),
     [
-        ({"dp_size": 4}, [0, 1, 2, 3]),
-        ({"attn_dp_size": 8, "nnodes": 2, "node_rank": 1}, [4, 5, 6, 7]),
+        ({"dp_size": 4}, [[0], [1], [2], [3]]),
+        ({"attn_dp_size": 8, "nnodes": 2, "node_rank": 1}, [[4, 5, 6, 7]]),
+        ({"attn_dp_size": 2, "tp_size": 8, "nnodes": 4, "node_rank": 2}, [[1]]),
+        ({"attn_dp_size": 2, "tp_size": 8, "nnodes": 4, "node_rank": 3}, []),
+        (
+            {
+                "attn_dp_size": 2,
+                "tp_size": 8,
+                "nnodes": 4,
+                "node_rank": 3,
+                "attn_cp_size": 2,
+            },
+            [[1]],
+        ),
+        (
+            {
+                "dp_size": 2,
+                "enable_dp_attention": True,
+                "tp_size": 4,
+                "pp_size": 2,
+                "nnodes": 2,
+            },
+            [],
+        ),
         # A scale joiner's one-rank group must still relay its own rank.
-        ({"ep_join_mode": "scale", "nnodes": 2, "node_rank": 1}, [0]),
+        ({"ep_join_mode": "scale", "nnodes": 2, "node_rank": 1}, [[0]]),
     ],
-    ids=["pure-dp", "attn-dp-multinode", "elastic-ep-scale-joiner"],
+    ids=[
+        "pure-dp",
+        "attn-dp-multinode",
+        "tp-leader",
+        "tp-follower",
+        "cp-leader",
+        "early-pp-stage",
+        "elastic-ep-scale-joiner",
+    ],
 )
 def test_init_fpm_relay_follows_local_dp_rank_bounds(
-    monkeypatch, layout, expected_ranks
+    monkeypatch, layout, expected_groups
 ):
     relayed = []
 
     class FakeFpmEventRelay:
-        def __init__(self, *, endpoint, zmq_endpoint):
-            relayed.append(zmq_endpoint)
+        @classmethod
+        def for_ranks(cls, endpoint, first_rank, sockets):
+            relayed.append((first_rank, sockets))
+            return cls()
 
     monkeypatch.setattr("dynamo.llm.FpmEventRelay", FakeFpmEventRelay, raising=False)
     server_args = SimpleNamespace(
@@ -917,8 +949,11 @@ def test_init_fpm_relay_follows_local_dp_rank_bounds(
 
     relays = publisher.init_fpm_relay()
 
-    assert len(relays) == len(expected_ranks)
-    assert relayed == [f"ipc:///tmp/fpm.{rank}" for rank in expected_ranks]
+    assert len(relays) == len(expected_groups)
+    assert relayed == [
+        (group[0], [f"ipc:///tmp/fpm.{rank}" for rank in group])
+        for group in expected_groups
+    ]
 
 
 def test_init_kv_event_publish_uses_effective_kv_event_setting():

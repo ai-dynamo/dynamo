@@ -1553,6 +1553,13 @@ class FpmEventRelay:
         """
         ...
 
+    @staticmethod
+    def for_ranks(
+        endpoint: Endpoint, first_rank: int, zmq_endpoints: list[str]
+    ) -> FpmEventRelay:
+        """Relay the IPC sockets of one worker-local group, ordered by global DP rank."""
+        ...
+
     def shutdown(self) -> None:
         """Shut down the relay task."""
         ...

@@ -540,7 +540,7 @@ pub mod llm {
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
     /// Minimum time between on_change publications for one DP rank, in milliseconds.
     pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
-    /// Refresh stable on_change load on the next frame after this many milliseconds.
+    /// Refresh stable on_change load on the next eligible frame or complete DP iteration.
     pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
 
     /// Forward-pass-metrics trace configuration.
