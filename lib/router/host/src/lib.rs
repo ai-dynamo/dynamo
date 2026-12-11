@@ -985,6 +985,24 @@ impl KvRouter {
         let cancellation_token = parent_token.child_token();
         let cancellation_guard = cancellation_token.clone().drop_guard();
         let min_initial_workers = min_initial_workers_from_env()?;
+        let wait_for_initial_workers = || async {
+            if min_initial_workers > 0 && !kv_router_config.skip_initial_worker_wait {
+                let mut startup_watch = workers_with_configs.clone();
+                let _ = startup_watch
+                    .wait_for(|m| m.len() >= min_initial_workers)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "runtime config watch closed before {} workers appeared",
+                            min_initial_workers
+                        )
+                    })?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if kv_router_config.wait_for_recovery {
+            wait_for_initial_workers().await?;
+        }
         let session_prefix_index = kv_router_config
             .enable_session_prefix_index
             .then(|| Arc::new(SessionPrefixIndexer::new()));
@@ -1063,17 +1081,8 @@ impl KvRouter {
         };
         approximate_lru_metrics.set_policies(&configured_policy, effective_policy);
 
-        if min_initial_workers > 0 && !kv_router_config.skip_initial_worker_wait {
-            let mut startup_watch = workers_with_configs.clone();
-            let _ = startup_watch
-                .wait_for(|m| m.len() >= min_initial_workers)
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "runtime config watch closed before {} workers appeared",
-                        min_initial_workers
-                    )
-                })?;
+        if !kv_router_config.wait_for_recovery {
+            wait_for_initial_workers().await?;
         }
 
         let approximate_lru_ranks = Arc::new(parking_lot::Mutex::new(

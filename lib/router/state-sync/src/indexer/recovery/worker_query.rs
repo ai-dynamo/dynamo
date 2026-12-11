@@ -13,13 +13,14 @@ use dynamo_kv_events::cursor::CursorState;
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_events::residency::ResetScope;
 use dynamo_kv_indexer::host::WorkerKvQueryResponse;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::component::{Component, Instance};
 use rand::Rng;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::recovery_lane::{RECOVERY_CONCURRENCY_LIMIT, RecoveryLane};
-use super::startup::{Attempt, Source, StartupRecovery};
+use super::startup::{Attempt, Expected, Source, StartupRecovery};
 #[cfg(test)]
 use super::target::IndexerRecoveryTarget;
 use super::target::{RecoveryResetReason, RecoveryTarget};
@@ -65,6 +66,7 @@ impl SourceBinding {
 #[derive(Debug, Default)]
 struct SourceSlot {
     active: Option<Arc<SourceBinding>>,
+    startup_expected: Option<Expected>,
     rank: RankState,
     /// The exact source whose acknowledged reset must complete before activation.
     pending_reset: Option<KvSourceId>,
@@ -241,10 +243,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
     /// corresponding scope. Re-reading after acquiring the lock prevents a delayed reconciler
     /// from applying an older watch value after a newer one.
     pub async fn sync_membership(self: &Arc<Self>) -> KvSourceMembershipView {
-        let _sync = self.membership_sync.lock().await;
-        let view = self.membership_rx.borrow().clone();
-        self.reconcile_view(view.clone()).await;
-        view
+        self.sync_sources(None).await
     }
 
     /// Apply membership only for source incarnations whose direct transport is preconnected.
@@ -255,23 +254,33 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         self: &Arc<Self>,
         ready_sources: &HashSet<KvSourceId>,
     ) -> KvSourceMembershipView {
+        self.sync_sources(Some(ready_sources)).await
+    }
+
+    async fn sync_sources(
+        self: &Arc<Self>,
+        ready: Option<&HashSet<KvSourceId>>,
+    ) -> KvSourceMembershipView {
         let _sync = self.membership_sync.lock().await;
-        let view = self.membership_rx.borrow().clone();
-        let mut effective = view.clone();
-        for status in effective.sources.values_mut() {
-            let Some(source) = status.active_source() else {
-                continue;
-            };
-            let ready = source.source_id();
-            if !ready_sources.contains(&ready) {
-                *status = KvSourceStatus::Missing;
-            }
+        let mut cursor = self.membership_rx.clone();
+        let view = cursor.borrow_and_update().clone();
+        self.reconcile_sources(view.clone(), ready).await;
+        if let Some(gate) = &self.startup_recovery {
+            gate.reconciled(cursor);
         }
-        self.reconcile_view(effective).await;
         view
     }
 
+    #[cfg(test)]
     async fn reconcile_view(self: &Arc<Self>, view: KvSourceMembershipView) {
+        self.reconcile_sources(view, None).await;
+    }
+
+    async fn reconcile_sources(
+        self: &Arc<Self>,
+        view: KvSourceMembershipView,
+        ready: Option<&HashSet<KvSourceId>>,
+    ) {
         let mut expected: HashMap<RecoveryKey, KvSourceStatus> = view
             .sources
             .into_iter()
@@ -285,11 +294,16 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         }
 
         for (key, status) in expected.drain() {
-            self.reconcile_key(key, status).await;
+            self.reconcile_key(key, status, ready).await;
         }
     }
 
-    async fn reconcile_key(self: &Arc<Self>, key: RecoveryKey, status: KvSourceStatus) {
+    async fn reconcile_key(
+        self: &Arc<Self>,
+        key: RecoveryKey,
+        mut status: KvSourceStatus,
+        ready: Option<&HashSet<KvSourceId>>,
+    ) {
         let slot_handle = self
             .slots
             .entry(key)
@@ -297,6 +311,20 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             .clone();
         let mut slot = slot_handle.lock().await;
 
+        if let Some(gate) = &self.startup_recovery {
+            let expected = Expected::from_status(&status);
+            if slot.startup_expected != expected {
+                gate.expect(WorkerWithDpRank::new(key.0, key.1), expected);
+                slot.startup_expected = expected;
+            }
+        }
+        if let Some(ready) = ready
+            && status
+                .active_source()
+                .is_some_and(|source| !ready.contains(&source.source_id()))
+        {
+            status = KvSourceStatus::Missing;
+        }
         if matches!(status, KvSourceStatus::Suppressed) {
             let deactivated = self.deactivate_locked(key, &mut slot).await;
             let reset_source = slot.pending_reset.take().or(deactivated);
@@ -419,6 +447,11 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             return;
         };
         let mut slot = slot_handle.lock().await;
+        if slot.startup_expected.take().is_some()
+            && let Some(gate) = &self.startup_recovery
+        {
+            gate.expect(WorkerWithDpRank::new(key.0, key.1), None);
+        }
         let deactivated = self.deactivate_locked(key, &mut slot).await;
         let reset_source = slot.pending_reset.take().or(deactivated);
         if let Some(source_id) = reset_source
