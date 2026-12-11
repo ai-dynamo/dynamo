@@ -6285,7 +6285,15 @@ def _kvwarm_native_resume_stub(use_v2):
 
 @pytest.mark.core
 @pytest.mark.parametrize("with_state", [False, True])
-@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize(
+    "cached_request_schema,use_v2",
+    [
+        pytest.param(False, True, id="installed-v2"),
+        pytest.param(True, False, id="legacy-v1"),
+        pytest.param(True, True, id="legacy-v2"),
+    ],
+    indirect=["cached_request_schema"],
+)
 def test_kvwarm_native_resume_continues_private_requests_and_preserves_runner_state(
     use_v2, with_state, cached_request_schema
 ):

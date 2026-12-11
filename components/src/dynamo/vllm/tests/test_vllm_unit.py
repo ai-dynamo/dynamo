@@ -693,6 +693,8 @@ def test_setup_vllm_engine_reuses_engine_config_model_config(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
     class FakeModelConfig:
+        architecture = "Qwen3ForCausalLM"
+
         def get_diff_sampling_param(self):
             return {"temperature": 0.7}
 
@@ -2589,7 +2591,6 @@ async def test_register_vllm_model_freezes_gc_before_register_model(
         runtime_config.runtime_data.__setitem__
     )
     monkeypatch.setattr(vllm_main, "ModelRuntimeConfig", lambda: runtime_config)
-    # Stub unrelated registration metadata publishers.
     for name in (
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_qwen_video_processor_contract",
