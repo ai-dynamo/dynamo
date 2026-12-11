@@ -8,7 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_backend_common::kv_events::{Subscribe, grpc_batches};
+use dynamo_backend_common::kv_events::{KvEventSubscription, grpc_batches};
 use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
 use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
@@ -203,20 +203,36 @@ impl VllmClient {
             .map_err(|status| status_to_dynamo("GetKvEventSources", status))
     }
 
-    /// Opens rank `dp_rank`'s `SubscribeKvEvents` stream on each call.
-    pub(crate) fn kv_event_subscription(&self, dp_rank: u32) -> Subscribe {
+    /// Rank `dp_rank`'s `KvEvents.SubscribeKvEvents` opener.
+    pub(crate) fn kv_event_subscription(
+        &self,
+        dp_rank: u32,
+        has_snapshot: bool,
+    ) -> KvEventSubscription {
         let channel = self.pool.next_channel();
-        Box::new(move || {
-            let mut client = pb::kv_events_client::KvEventsClient::new(channel.clone())
-                .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
-            Box::pin(async move {
-                let request = pb::SubscribeKvEventsRequest {
-                    data_parallel_rank: dp_rank,
-                };
-                let response = client.subscribe_kv_events(request).await?;
-                Ok(grpc_batches(response.into_inner(), kv_event_proto::batch))
-            })
-        })
+        KvEventSubscription {
+            subscribe: Box::new(move |with_snapshot| {
+                let mut client = pb::kv_events_client::KvEventsClient::new(channel.clone())
+                    .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
+                Box::pin(async move {
+                    let start = with_snapshot.then_some(
+                        pb::subscribe_kv_events_request::Start::Snapshot(pb::KvSnapshotStart {}),
+                    );
+                    let request = pb::SubscribeKvEventsRequest {
+                        data_parallel_rank: dp_rank,
+                        start,
+                    };
+                    let mut stream = client.subscribe_kv_events(request).await?.into_inner();
+                    let snapshot = if with_snapshot {
+                        Some(kv_event_proto::read_snapshot(&mut stream).await?)
+                    } else {
+                        None
+                    };
+                    Ok((snapshot, grpc_batches(stream, kv_event_proto::live_batch)))
+                })
+            }),
+            has_snapshot,
+        }
     }
 
     /// Abort by caller request ID. vLLM's GenerateStream producer does not

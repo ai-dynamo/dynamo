@@ -13,7 +13,7 @@ fn decoded(batch: Value) -> Value {
 }
 
 fn converted(batch: KvBatch) -> Value {
-    let (sequence, batch) = batch.expect("a convertible batch");
+    let SequencedKvBatch { sequence, batch } = batch.expect("a convertible batch");
     assert_eq!(sequence, 7);
     serde_json::to_value(batch).unwrap()
 }
@@ -139,4 +139,128 @@ fn vllm_proto_events_convert_to_the_zmq_decoders_batch() {
         ..Default::default()
     })]);
     assert!(batch(proto).is_err());
+}
+
+#[test]
+fn snapshot_decoder_folds_four_phase_gpu_and_cpu_offload_snapshot() {
+    let h = BlockHashValue::Unsigned;
+    let mut decoder = SnapshotDecoder::default();
+
+    // Phase 1: teach B0 (evicted ancestor, salted), B1 (live in CPU only), B2 (live in GPU x2 & CPU x1).
+    decoder.apply(RawKvEvent::BlockStored {
+        block_hashes: vec![h(10), h(11), h(12)],
+        parent_block_hash: None,
+        token_ids: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        block_size: 4,
+        medium: Some("GPU".to_string()),
+        lora_name: None,
+        cache_namespace: Some("tenant-a".to_string()),
+        block_mm_infos: None,
+        is_eagle: Some(false),
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
+        kv_cache_spec_sliding_window: None,
+        locality: Some(Locality::Local),
+        ownership: None,
+        session_id: None,
+    });
+    // Phase 2: remove dead ancestor B0.
+    decoder.apply(RawKvEvent::BlockRemoved {
+        block_hashes: vec![h(10)],
+        medium: Some("GPU".to_string()),
+        group_idx: Some(0),
+        kv_cache_spec_kind: None,
+        kv_cache_spec_sliding_window: None,
+        locality: Some(Locality::Local),
+        ownership: None,
+    });
+    // Phase 3: token-less live residency stores: B2 in GPU x2, B1 & B2 in CPU x1.
+    for _ in 0..2 {
+        decoder.apply(RawKvEvent::BlockStored {
+            block_hashes: vec![h(12)],
+            parent_block_hash: None,
+            token_ids: vec![],
+            block_size: 0,
+            medium: Some("GPU".to_string()),
+            lora_name: None,
+            cache_namespace: None,
+            block_mm_infos: None,
+            is_eagle: Some(false),
+            group_idx: Some(0),
+            kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
+            kv_cache_spec_sliding_window: None,
+            locality: Some(Locality::Local),
+            ownership: None,
+            session_id: None,
+        });
+    }
+    decoder.apply(RawKvEvent::BlockStored {
+        block_hashes: vec![h(11), h(12)],
+        parent_block_hash: None,
+        token_ids: vec![],
+        block_size: 0,
+        medium: Some("CPU".to_string()),
+        lora_name: None,
+        cache_namespace: None,
+        block_mm_infos: None,
+        is_eagle: Some(false),
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
+        kv_cache_spec_sliding_window: None,
+        locality: Some(Locality::Local),
+        ownership: None,
+        session_id: None,
+    });
+    // Phase 4: remove Phase 1 teaching stores for live blocks B1 and B2.
+    decoder.apply(RawKvEvent::BlockRemoved {
+        block_hashes: vec![h(11), h(12)],
+        medium: Some("GPU".to_string()),
+        group_idx: Some(0),
+        kv_cache_spec_kind: None,
+        kv_cache_spec_sliding_window: None,
+        locality: Some(Locality::Local),
+        ownership: None,
+    });
+
+    let events = decoder.into_events();
+    // Expect: GPU B2 (x2, two rounds) then CPU [B1, B2] coalesced into one event, all with tokens & namespace.
+    assert_eq!(events.len(), 3);
+    for gpu_event in &events[0..2] {
+        let RawKvEvent::BlockStored {
+            block_hashes,
+            parent_block_hash,
+            token_ids,
+            block_size,
+            medium,
+            cache_namespace,
+            ..
+        } = gpu_event
+        else {
+            panic!("expected GPU BlockStored");
+        };
+        assert_eq!(block_hashes, &[h(12)]);
+        assert_eq!(*parent_block_hash, Some(h(11)));
+        assert_eq!(token_ids, &[9, 10, 11, 12]);
+        assert_eq!(*block_size, 4);
+        assert_eq!(medium.as_deref(), Some("GPU"));
+        assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
+    }
+    let RawKvEvent::BlockStored {
+        block_hashes,
+        parent_block_hash,
+        token_ids,
+        block_size,
+        medium,
+        cache_namespace,
+        ..
+    } = &events[2]
+    else {
+        panic!("expected CPU BlockStored");
+    };
+    assert_eq!(block_hashes, &[h(11), h(12)]);
+    assert_eq!(*parent_block_hash, Some(h(10)));
+    assert_eq!(token_ids, &[5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(*block_size, 4);
+    assert_eq!(medium.as_deref(), Some("CPU"));
+    assert_eq!(cache_namespace.as_deref(), Some("tenant-a"));
 }

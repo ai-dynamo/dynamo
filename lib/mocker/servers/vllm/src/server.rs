@@ -155,6 +155,7 @@ impl VllmMockerService {
                 })?
                 .unwrap_or_default(),
             effective_attention_block_size: Some(engine_args.block_size as u64),
+            num_hash_lookahead_tokens: None,
             rl_capabilities: None,
             proto_version: pb::VERSION.to_string(),
         };
@@ -184,6 +185,7 @@ impl VllmMockerService {
                     data_parallel_rank: Some(DP_RANK),
                     encoding: "protobuf".to_string(),
                     schema_version: 1,
+                    grpc_snapshot: true,
                     ..Default::default()
                 };
                 let zmq = pb::KvEventSource {
@@ -241,6 +243,14 @@ impl VllmMockerService {
     pub fn publish_all_blocks_cleared(&self) {
         if let Some(kv_events) = &self.kv_events {
             kv_events.publish_all_blocks_cleared();
+        }
+    }
+
+    /// End every KV event subscriber's stream, as when the stream is lost.
+    #[doc(hidden)]
+    pub fn drop_kv_event_subscribers(&self) {
+        if let Some(kv_events) = &self.kv_events {
+            kv_events.drop_subscribers();
         }
     }
 
@@ -533,6 +543,27 @@ impl pb::control_server::Control for VllmMockerService {
         _request: Request<pb::GetWeightVersionRequest>,
     ) -> Result<Response<pb::GetWeightVersionResponse>, Status> {
         Err(rl_control_unavailable())
+    }
+
+    async fn reset_prefix_cache(
+        &self,
+        _request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        Err(Status::unimplemented("reset_prefix_cache"))
+    }
+
+    async fn start_profile(
+        &self,
+        _request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        Err(Status::unimplemented("start_profile"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        Err(Status::unimplemented("stop_profile"))
     }
 }
 

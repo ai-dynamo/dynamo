@@ -261,7 +261,7 @@ pub(crate) fn build_generate_request(
         decoding: Some(pb::DecodingParameters {
             presence_penalty: sampling.presence_penalty,
             frequency_penalty: sampling.frequency_penalty,
-            repetition_penalty: sampling.repetition_penalty.unwrap_or(0.0),
+            repetition_penalty: sampling.repetition_penalty,
             logit_bias: sampling.logit_bias.unwrap_or_default(),
             allowed_token_ids,
             legacy_structured_output: structured_output(sampling.guided_decoding)?,
@@ -294,6 +294,7 @@ pub(crate) fn build_generate_request(
             // Only vLLM's text uses this; the frontend applies the request's
             // skip_special_tokens when it decodes.
             skip_special_tokens: None,
+            prompt_media: false,
         }),
         kv: Some(kv),
         truncate_prompt_tokens: 0,

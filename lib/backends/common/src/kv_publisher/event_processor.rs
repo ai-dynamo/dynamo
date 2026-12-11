@@ -197,10 +197,10 @@ pub(super) async fn run_event_processor_loop<P: RouterEventBatchSink + 'static>(
 }
 
 async fn flush_local_indexer(local_indexer: &Option<Arc<LocalKvIndexer>>) -> anyhow::Result<()> {
-    let indexer = local_indexer
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("KV recovery requires a local indexer"))?;
-    Ok(indexer.flush_and_wait().await?)
+    match local_indexer {
+        Some(indexer) => Ok(indexer.flush_and_wait().await?),
+        None => Ok(()),
+    }
 }
 
 async fn publish_output<P: RouterEventBatchSink>(
