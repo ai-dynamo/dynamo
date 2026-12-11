@@ -3595,9 +3595,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.17"
+version = "0.10.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e149aeb14b21198ccc98ee33522ab607bc6b8065f89d65c3e00b0b7b01f9a49"
+checksum = "861dcd33305a30bdeec67aa91bc9017be7fbb90defe8d1353944f65cdf6cfde5"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
