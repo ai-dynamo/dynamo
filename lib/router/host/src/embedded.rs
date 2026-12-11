@@ -542,6 +542,11 @@ pub(crate) fn worker_request_from_runtime_config(
         kv_transfer_domain: config.kv_transfer_domain.clone(),
         kv_transfer_enforcement: config.kv_transfer_enforcement,
         kv_transfer_preferred_weight: config.kv_transfer_preferred_weight,
+        router_hint_native_ids_worker_type: if config.router_hint_requires_native_block_ids() {
+            router_hint_worker_type.take()
+        } else {
+            None
+        },
         router_hint_worker_type,
         router_hint_source_control_endpoints,
         kv_event_source_mode: config.kv_event_source_mode.clone(),

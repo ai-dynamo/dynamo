@@ -730,7 +730,11 @@ class SessionConnection:
         return events, output
 
     def response_output_modalities(self) -> list[str]:
-        if self._config is not None and "audio" not in self._config.modalities:
+        if (
+            self._config is not None
+            and self._config.modalities is not None
+            and "audio" not in self._config.modalities
+        ):
             return ["text"]
         return ["audio"]
 

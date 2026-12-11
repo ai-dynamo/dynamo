@@ -725,9 +725,17 @@ def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
     assert {call["kv_block_size"] for call in calls} == {32}
 
 
-@pytest.mark.parametrize("engine_owned", [False, True])
-def test_init_kv_event_publish_passes_engine_owned_mm_identity(
-    monkeypatch, engine_owned
+@pytest.mark.parametrize(
+    "engine_owned, multimodal, language_model_only, request_scope",
+    [
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, True, False),
+        (True, True, False, True),
+    ],
+)
+def test_nonleader_kv_publishers_use_the_leaders_media_mode(
+    monkeypatch, engine_owned, multimodal, language_model_only, request_scope
 ):
     calls = []
 
@@ -737,7 +745,12 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
 
     monkeypatch.setattr(publisher_mod, "KvEventPublisher", FakeKvEventPublisher)
     monkeypatch.setattr(
-        publisher_mod, "sglang_has_wide_mm_pad_values", lambda: engine_owned
+        sglang_compat, "sglang_has_wide_mm_pad_values", lambda: engine_owned
+    )
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    fields = ("request_cache_salt",) if engine_owned else ()
+    monkeypatch.setattr(
+        sglang_compat, "BlockStored", SimpleNamespace(__struct_fields__=fields)
     )
     monkeypatch.setattr(publisher_mod, "get_local_ip_auto", lambda: "127.0.0.1")
     monkeypatch.setattr(
@@ -756,12 +769,14 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
     )
     # A non-leader node skips the scheduler metrics sockets.
     server_args = SimpleNamespace(
-        kv_events_config='{"endpoint": "tcp://*:5557"}',
+        kv_events_config='{"endpoint": "tcp://*:5557", "format": "dynamo"}',
         page_size=16,
         dp_size=4,
         enable_dp_attention=True,
         nnodes=2,
         node_rank=1,
+        language_model_only=language_model_only,
+        get_model_config=lambda: SimpleNamespace(is_multimodal=multimodal),
     )
     config = SimpleNamespace(
         server_args=server_args,
@@ -772,7 +787,10 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
         ),
     )
     publisher = DynamoSglangPublisher(
-        engine=SimpleNamespace(),
+        engine=SimpleNamespace(
+            tokenizer_manager=None,
+            async_generate=lambda mm_routing_labels=None: None,
+        ),
         config=config,
         generate_endpoint=SimpleNamespace(),
         component_gauges=SimpleNamespace(),
@@ -783,6 +801,7 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
 
     assert len(calls) == 2
     assert [call["engine_owned_mm_identity"] for call in calls] == [engine_owned] * 2
+    assert [call["mm_request_cache_scope"] for call in calls] == [request_scope] * 2
     assert [call["idempotent_stores"] for call in calls] == [True] * 2
 
 

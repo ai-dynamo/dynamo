@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Qwen3-32B-FP8 Recipes
 
 Production-ready deployments for **Qwen3-32B-FP8** with FP8 quantization using TensorRT-LLM and vLLM.
@@ -73,5 +78,6 @@ curl http://localhost:8000/v1/chat/completions \
 - Update `storageClassName` in `model-cache/model-cache.yaml` before deploying
 - The aggregated config uses CUDA graphs for optimized inference
 - KV cache uses FP8 dtype for memory efficiency
+- The TensorRT-LLM engine ConfigMaps set `kv_cache_config.free_gpu_memory_fraction: 0.7`, so the KV cache can use up to 70% of the GPU memory that is free after the model weights and buffers are allocated. This value replaces the `--free-gpu-memory-fraction` worker flag. If you tune it, change both the ConfigMap value and the flag. See the [TensorRT-LLM configuration reference](../../docs/fern/pages/reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence)
 - The `vllm/disagg` config splits 8 GPUs as 2× prefill (TP=2) + 1× decode (TP=4) using NixlConnector KV transfer; all workers must be co-located on one node
 - `--max-model-len 8192` is set in `vllm/disagg/deploy.yaml` for A100 40 GB compatibility; remove or increase this flag on H100/H200

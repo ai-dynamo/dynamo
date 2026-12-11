@@ -389,6 +389,7 @@ fn drain_pending_mutations(
 /// The KV Indexer, managing the KV store and handling events and match requests.
 #[derive(Clone)]
 pub struct KvIndexer {
+    pub(crate) native_block_ids: Arc<crate::native_block_ids::NativeBlockIds>,
     /// A `CancellationToken` for managing shutdown.
     cancel: CancellationToken,
     /// The FIFO sender shared by KV events and worker/rank removals.
@@ -527,6 +528,8 @@ impl KvIndexer {
         });
 
         let cancel_clone = token.clone();
+        let native_block_ids = Arc::new(crate::native_block_ids::NativeBlockIds::default());
+        let lane_native_block_ids = Arc::clone(&native_block_ids);
 
         std::thread::spawn(move || {
             let _exited = thread_exited.drop_guard();
@@ -547,6 +550,7 @@ impl KvIndexer {
                     let mut dump_rx = dump_rx;
                     let mut flush_rx = flush_rx;
                     let mut trie = RadixTree::new();
+                    trie.native_block_ids = lane_native_block_ids;
                     let mut approximate_lru_lane = ApproximateLruLane::default();
                     let approximate_lru_rx = approximate_lru_rx;
 
@@ -735,6 +739,7 @@ impl KvIndexer {
 
         Self {
             cancel: token,
+            native_block_ids,
             mutation_tx,
             match_tx,
             match_details_tx,
@@ -1416,6 +1421,50 @@ mod fifo_reset_tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn worker_retirement_waits_for_predicted_ttl_side_index() {
+        let (primary, release_primary) = parked_indexer();
+        let (side, release_side) = parked_ttl_indexer();
+        let index = crate::Indexer::Single {
+            primary: primary.clone(),
+            lower_tier: crate::LowerTierIndexers::new(1, 32),
+            approx: Some(crate::SideIndexer::KvIndexer(side.clone())),
+            primary_records_routing_decisions: false,
+            session_updates: None,
+        };
+        let worker = WorkerWithDpRank::new(7, 0);
+        record_routing_decision(&side, worker, &[11, 12]).await;
+        let mut retirement = std::pin::pin!(index.remove_worker_and_wait(worker.worker_id));
+        let mut poll_retirement = || {
+            retirement
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        };
+        assert!(poll_retirement().is_pending());
+        release_primary.send(()).unwrap();
+        primary.flush_and_wait().await.unwrap();
+        assert!(
+            poll_retirement().is_pending(),
+            "serial side index is still parked"
+        );
+
+        release_side.send(()).unwrap();
+        retirement.await.unwrap();
+        record_routing_decision(&side, worker, &[21, 22]).await;
+        side.flush_and_wait().await.unwrap();
+        assert!(
+            !query_scores(&side, &[11, 12])
+                .await
+                .scores
+                .contains_key(&worker)
+        );
+        assert_eq!(
+            query_scores(&side, &[21, 22]).await.scores.get(&worker),
+            Some(&2)
+        );
+    }
+
     #[tokio::test]
     async fn routing_decision_queued_before_remove_worker_does_not_resurrect_it() {
         let hashes = [11, 12, 13, 14];
