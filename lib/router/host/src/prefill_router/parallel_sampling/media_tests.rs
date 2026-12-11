@@ -5,8 +5,10 @@ use super::*;
 use dynamo_frontend_protocols::worker::{
     decoded_media::DecodedMediaDescriptor, preprocessor::MultimodalData,
 };
-use dynamo_memory::nixl::NixlAgent;
-use dynamo_preprocessor::media::DecodedMediaData;
+use dynamo_memory::{
+    SystemStorage,
+    nixl::{NixlAgent, RegisteredView, register_with_nixl},
+};
 use dynamo_runtime::pipeline::{
     AddressedPushRouter, AddressedRequest, AsyncEngine,
     network::{
@@ -65,12 +67,19 @@ async fn decoded_media_survives_sibling_dispatch_timeout() {
         async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let agent = NixlAgent::with_backends("parallel_sampling_media", &["UCX"]).unwrap();
-                let descriptor =
-                    DecodedMediaData::try_from(ndarray::Array3::<u8>::zeros((2, 2, 3))) // [H,W,C]
-                        .unwrap()
-                        .into_rdma_descriptor(&agent)
-                        .unwrap();
-                let descriptor = DecodedMediaDescriptor::try_from(descriptor).unwrap();
+                let registered =
+                    register_with_nixl(SystemStorage::new(12).unwrap(), &agent, None).unwrap();
+                // This test exercises registration lifetime; the worker never decodes the metadata.
+                let mut descriptor: DecodedMediaDescriptor =
+                    serde_json::from_value(serde_json::json!({
+                        "nixl_metadata": "",
+                        "nixl_descriptor": registered.descriptor(),
+                        "shape": [2, 2, 3], // [H,W,C]
+                        "dtype": "UINT8",
+                        "metadata": null,
+                    }))
+                    .unwrap();
+                descriptor.source_storage = Some(Arc::new(registered));
                 let storage = descriptor.source_storage.as_ref().unwrap();
                 let weak_storage = Arc::downgrade(storage);
                 let mut parent = super::tests::request(2);
