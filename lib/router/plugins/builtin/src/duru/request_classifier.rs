@@ -422,7 +422,10 @@ impl DispatchGate for DuruGate {
         let _ = self.inner.recheck.set(recheck);
     }
 
-    fn prepare(&self, can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool) {
+    fn prepare(
+        &self,
+        can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+    ) {
         let capacities = self.inner.capacities();
         let now = Instant::now();
         let mut inner = self.inner.state.lock();
