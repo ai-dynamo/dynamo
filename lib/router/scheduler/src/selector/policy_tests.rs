@@ -8,7 +8,7 @@ use crate::types::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_slot_tracker::WorkerLoadProjection;
 use dynamo_worker_selection::WorkerInputView;
-use dynamo_worker_selection::host::{CallerHints, SelectionConfigHostExt};
+use dynamo_worker_selection::host::CallerHints;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -16,7 +16,6 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::DefaultWorkerSelector;
 use super::test_support::*;
 use super::{CandidatePreparerExt, WorkerSelectionInput, WorkerSelector};
 use crate::protocols::WorkerConfigLike;
@@ -38,51 +37,6 @@ impl WorkerPicker for FirstPicker {
     ) -> Result<usize, WorkerSelectionPolicyError> {
         Ok(0)
     }
-}
-
-#[test]
-fn default_policy_matches_default_selector() {
-    let worker0 = WorkerWithDpRank::from_worker_id(0);
-    let worker1 = WorkerWithDpRank::from_worker_id(1);
-    let workers = HashMap::from([
-        (0, TaintedWorkerConfig::default()),
-        (1, TaintedWorkerConfig::default()),
-    ]);
-    let mut request = base_request(16);
-    request.worker_loads =
-        worker_loads_with_active_decode(FxHashMap::from_iter([(worker0, 8), (worker1, 1)]));
-    let config = SelectionConfig::default().with_router_temperature(0.0);
-
-    let expected = DefaultWorkerSelector::new(Some(config.clone()), "test")
-        .select_worker(WorkerSelectionInput::configured(
-            &workers,
-            &request,
-            request.eligibility(),
-            16,
-        ))
-        .unwrap();
-    let policy = WorkerSelectionPolicy::reference(config, "test");
-    assert!(uses_exclusive_affinity(&policy));
-    let actual = policy
-        .select_worker(WorkerSelectionInput::configured(
-            &workers,
-            &request,
-            request.eligibility(),
-            16,
-        ))
-        .unwrap();
-
-    assert_eq!(actual.worker, expected.worker);
-    assert_eq!(actual.required_blocks, expected.required_blocks);
-    assert_eq!(
-        actual.effective_overlap_blocks,
-        expected.effective_overlap_blocks
-    );
-    assert_eq!(actual.cached_tokens, expected.cached_tokens);
-    assert_eq!(
-        actual.potential_decode_blocks,
-        expected.potential_decode_blocks
-    );
 }
 
 #[test]

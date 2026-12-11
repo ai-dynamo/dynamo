@@ -24,10 +24,6 @@ from gpu_memory_service.common.protocol.messages import (
     FreeAllocationResponse,
     GetAllocationRequest,
     GetAllocationResponse,
-    GetAllocationStateRequest,
-    GetAllocationStateResponse,
-    GetLockStateRequest,
-    GetLockStateResponse,
     GetStateHashRequest,
     GetStateHashResponse,
     HandshakeResponse,
@@ -117,14 +113,6 @@ class _GMSClientSession:
     @property
     def is_connected(self) -> bool:
         return self._transport.is_connected
-
-    def get_lock_state(self) -> GetLockStateResponse:
-        return self._transport.request(GetLockStateRequest(), GetLockStateResponse)
-
-    def get_allocation_state(self) -> GetAllocationStateResponse:
-        return self._transport.request(
-            GetAllocationStateRequest(), GetAllocationStateResponse
-        )
 
     def is_ready(self) -> bool:
         return self.committed

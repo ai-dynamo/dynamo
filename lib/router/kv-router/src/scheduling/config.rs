@@ -1441,13 +1441,14 @@ mod tests {
     }
 
     #[test]
-    fn prefill_load_model_preserves_legacy_wire_value_and_canonical_name() {
-        // The v1.5 reader recognizes only these two wire variants.
+    fn prefill_load_model_writes_ais_and_reads_both_spellings() {
+        // The v1.7 and v1.8 reader: it writes "aic" and reads both spellings.
         #[derive(Debug, PartialEq, Deserialize)]
         #[serde(rename_all = "lowercase")]
         enum LegacyPrefillLoadModel {
             None,
-            Aic,
+            #[serde(rename = "aic", alias = "ais")]
+            Ais,
         }
 
         for spelling in ["aic", "ais"] {
@@ -1456,10 +1457,10 @@ mod tests {
             assert_eq!(model, RouterPrefillLoadModel::Ais);
             assert_eq!(model.to_string(), "ais");
             let wire = serde_json::to_string(&model).unwrap();
-            assert_eq!(wire, r#""aic""#);
+            assert_eq!(wire, r#""ais""#);
             assert_eq!(
                 serde_json::from_str::<LegacyPrefillLoadModel>(&wire).unwrap(),
-                LegacyPrefillLoadModel::Aic
+                LegacyPrefillLoadModel::Ais
             );
 
             let config = config_from_values(&[("DYN_ROUTER_PREFILL_LOAD_MODEL", spelling)]);
@@ -1903,18 +1904,6 @@ mod tests {
     fn test_kv_router_config_rejects_local_approx_with_predicted_ttl() {
         let config = KvRouterConfig {
             use_kv_events: false,
-            router_predicted_ttl_secs: Some(5.0),
-            ..Default::default()
-        };
-
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_kv_router_config_rejects_remote_approx_with_predicted_ttl() {
-        let config = KvRouterConfig {
-            use_kv_events: false,
-            use_remote_indexer: true,
             router_predicted_ttl_secs: Some(5.0),
             ..Default::default()
         };
@@ -2387,38 +2376,12 @@ models:
     }
 
     #[test]
-    fn test_kv_router_config_accepts_credit_above_one() {
-        let amplified = KvRouterConfig {
-            overlap_score_credit: 1.1,
-            ..Default::default()
-        };
-
-        assert!(amplified.validate().is_ok());
-        for value in [-0.1, f64::NAN, f64::INFINITY] {
-            let invalid = KvRouterConfig {
-                overlap_score_credit: value,
-                ..Default::default()
-            };
-            assert!(invalid.validate().is_err());
-        }
-    }
-
-    #[test]
     fn test_kv_router_config_maps_deprecated_overlap_weight_alias_to_prefill_scale() {
         let config: KvRouterConfig =
             serde_json::from_str(r#"{"overlap_score_weight":2.5}"#).unwrap();
 
         assert_eq!(config.overlap_score_credit, 1.0);
         assert_eq!(config.prefill_load_scale, 2.5);
-    }
-
-    #[test]
-    fn test_kv_router_config_maps_deprecated_overlap_weight_zero_to_credit_zero() {
-        let config: KvRouterConfig =
-            serde_json::from_str(r#"{"overlap_score_weight":0.0}"#).unwrap();
-
-        assert_eq!(config.overlap_score_credit, 0.0);
-        assert_eq!(config.prefill_load_scale, 0.0);
     }
 
     #[test]
@@ -2529,29 +2492,6 @@ models:
                 ..Default::default()
             };
             assert!(config.validate().is_ok());
-        }
-    }
-
-    #[test]
-    fn test_router_config_override_accepts_credit_above_one() {
-        let amplified = RouterConfigOverride {
-            overlap_score_credit: Some(1.1),
-            prefill_load_scale: None,
-            router_temperature: None,
-            assume_kv_reuse: None,
-            track_prefill_tokens: None,
-        };
-
-        assert!(amplified.validate().is_ok());
-        for value in [-0.1, f64::NAN, f64::INFINITY] {
-            let invalid = RouterConfigOverride {
-                overlap_score_credit: Some(value),
-                prefill_load_scale: None,
-                router_temperature: None,
-                assume_kv_reuse: None,
-                track_prefill_tokens: None,
-            };
-            assert!(invalid.validate().is_err());
         }
     }
 

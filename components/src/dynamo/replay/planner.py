@@ -44,9 +44,8 @@ def _engine_caps(args: dict[str, Any]) -> EngineCapabilities:
 
     dp_size = max(args["dp_size"], 1)
     config = performance_config(args) or {}
-    max_kv_tokens = (
-        args["engine"]["num_gpu_blocks"] * args["engine"]["block_size"] * dp_size
-    )
+    # Engine limits are per attention-DP rank, as live workers publish them.
+    max_kv_tokens = args["engine"]["num_gpu_blocks"] * args["engine"]["block_size"]
     return EngineCapabilities(
         num_gpu=(args["tensor_parallel_size"] or 1) * config.get("pp", 1) * dp_size,
         max_num_batched_tokens=engine_limit(args, "max_num_batched_tokens"),
