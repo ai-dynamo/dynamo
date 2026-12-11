@@ -386,7 +386,7 @@ class CounterWorkerProcess:
             self._exit_stack = None
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 @pytest.mark.parametrize(
     ("topology", "request_plane"),
     [
@@ -806,7 +806,7 @@ def test_indexers_sync(
     )
 
 
-@pytest.mark.timeout(120)  # bumped for xdist contention (was 42s; ~13.80s serial avg)
+@pytest.mark.timeout(120, func_only=True)  # bumped for xdist contention (was 42s; ~13.80s serial avg)
 def test_query_instance_id_returns_worker_and_tokens(
     request, runtime_services_dynamic_ports, predownload_tokenizers
 ):
@@ -1118,7 +1118,7 @@ async def _wait_for_expected_disagg_worker_ids(
 @pytest.mark.parametrize(
     ("startup_order", "enable_disagg_bootstrap"), DISAGG_STARTUP_CASES
 )
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 def test_mocker_disagg_startup_lifecycle(
     request,
     runtime_services_dynamic_ports,
@@ -1253,7 +1253,7 @@ def test_router_decisions_disagg(
 
 
 @pytest.mark.parametrize("overload_case", ROUTER_DISAGG_OVERLOAD_529_CASES)
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 def test_mocker_disagg_router_overload_529(
     request,
     runtime_services_dynamic_ports,
@@ -1627,7 +1627,7 @@ def test_router_decisions_disagg_router_ais(
 
 
 @pytest.mark.parametrize("request_plane", ["nats", "tcp"], indirect=True)
-@pytest.mark.timeout(120)  # bumped for xdist contention (was 39s; ~12.84s serial avg)
+@pytest.mark.timeout(120, func_only=True)  # bumped for xdist contention (was 39s; ~12.84s serial avg)
 def test_busy_threshold_endpoint(
     request,
     runtime_services_dynamic_ports,
