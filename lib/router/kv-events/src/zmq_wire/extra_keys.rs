@@ -70,16 +70,17 @@ pub(super) fn unmapped_extra_key_folds(
     }
     let lora_name = lora_name.filter(|name| !name.is_empty());
     let cache_namespace = cache_namespace.filter(|namespace| !namespace.is_empty());
-    let folds: Vec<bool> = extra_keys
-        .iter()
-        .enumerate()
-        .map(|(block, keys)| {
-            let namespace = if block == 0 { cache_namespace } else { None };
-            keys.as_deref()
-                .is_some_and(|keys| has_unmapped_key(keys, lora_name, namespace))
-        })
-        .collect();
-    folds.contains(&true).then_some(folds)
+    let mut folds: Option<Vec<bool>> = None;
+    for (block, keys) in extra_keys.iter().enumerate() {
+        let namespace = if block == 0 { cache_namespace } else { None };
+        if keys
+            .as_deref()
+            .is_some_and(|keys| has_unmapped_key(keys, lora_name, namespace))
+        {
+            folds.get_or_insert_with(|| vec![false; block_count])[block] = true;
+        }
+    }
+    folds
 }
 
 /// Checks every key, so each unrecognized one is counted.
