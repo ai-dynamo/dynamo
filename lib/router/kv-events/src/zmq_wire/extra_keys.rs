@@ -65,6 +65,7 @@ pub(super) fn unmapped_extra_key_folds(
 ) -> Option<Vec<bool>> {
     let extra_keys = extra_keys?;
     if extra_keys.len() != block_count {
+        warn_misaligned_keys(extra_keys.len(), block_count);
         return (block_count > 0).then(|| vec![true; block_count]);
     }
     let lora_name = lora_name.filter(|name| !name.is_empty());
@@ -134,15 +135,34 @@ pub(super) fn fold_block_hash(local: LocalBlockHash, engine_hash: u64) -> LocalB
 /// Keys of an unrecognized shape that folded a block in this process.
 static UNRECOGNIZED_KEYS: AtomicU64 = AtomicU64::new(0);
 
-/// Warn on each power-of-two count, so a steady stream of unknown keys logs a
-/// handful of times.
+/// `extra_keys` lists whose length differs from their event's block count, in
+/// this process.
+static MISALIGNED_KEY_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one more and returns the count when it is a power of two, so a steady
+/// stream warns a handful of times.
+fn count_for_warning(counter: &AtomicU64) -> Option<u64> {
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    count.is_power_of_two().then_some(count)
+}
+
 fn warn_unrecognized_key(key: &OpaqueExtraKey) {
-    let count = UNRECOGNIZED_KEYS.fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
+    if let Some(count) = count_for_warning(&UNRECOGNIZED_KEYS) {
         tracing::warn!(
             tag = key.tag.as_str(),
             count,
             "Unrecognized KV event extra key: blocks that carry it do not match requests"
+        );
+    }
+}
+
+fn warn_misaligned_keys(lists: usize, blocks: usize) {
+    if let Some(count) = count_for_warning(&MISALIGNED_KEY_LISTS) {
+        tracing::warn!(
+            lists,
+            blocks,
+            count,
+            "KV event extra_keys length differs from its block count: none of its blocks match requests"
         );
     }
 }
@@ -255,5 +275,18 @@ mod tests {
         }
         // Other tests count unrecognized keys concurrently.
         assert!(UNRECOGNIZED_KEYS.load(Ordering::Relaxed) >= before + 3);
+    }
+
+    #[test]
+    fn misaligned_lists_fold_every_block_and_are_counted() {
+        let before = MISALIGNED_KEY_LISTS.load(Ordering::Relaxed);
+        for lists in [vec![None], vec![None, None, None]] {
+            assert_eq!(
+                unmapped_extra_key_folds(Some(&lists), 2, None, None),
+                Some(vec![true; 2])
+            );
+        }
+        // Other tests count misaligned lists concurrently.
+        assert!(MISALIGNED_KEY_LISTS.load(Ordering::Relaxed) >= before + 2);
     }
 }
