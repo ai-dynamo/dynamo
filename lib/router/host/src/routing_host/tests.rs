@@ -193,7 +193,7 @@ async fn builtin_host_constructs_only_declared_capabilities() {
     let mut guard: RequestGuard = RequestGuard::new_builtin(
         Arc::clone(&host.request_metrics),
         selection.worker_id,
-        Some(selection.reservation),
+        selection.reservation,
         None,
         &request(),
     );
@@ -6787,12 +6787,18 @@ worker_selection:
         RouterMode::DeviceAwareWeighted,
     ] {
         let error = check_hint_policies_route_on_kv_path(mode, &config, &[WorkerType::Aggregated])
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("the hints in worker_selection.aggregated run only on the KV path"),
+            error.contains("the hints in worker_selection.aggregated run only on the KV path"),
             "{mode:?}: {error}"
+        );
+        // Device-aware-weighted cannot run on the KV path, so its error does not point there.
+        let points_to_kv = mode != RouterMode::DeviceAwareWeighted;
+        assert_eq!(
+            error.contains("run --router-mode kv"),
+            points_to_kv,
+            "{error}"
         );
     }
     check_hint_policies_route_on_kv_path(RouterMode::KV, &config, &[WorkerType::Aggregated])

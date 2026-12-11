@@ -15,6 +15,13 @@ This crate is phase 1 of the DEP: a standalone binary for one world, with a
 decision core that later hosts (Engine Group, the DEP #18892 world
 controller) can drive unchanged.
 
+Engine Group is a Kubernetes resource for one engine world, proposed in the
+[Elastic EP DEP #13121](https://github.com/ai-dynamo/dynamo/issues/13121).
+For Engine Group-managed worlds, Engine Group owns the durable recovery
+operation and restart decision. FT logic executes recovery and reports
+correlated results; the standalone autonomous controller must not run
+alongside it.
+
 ## How it works
 
 Every `--poll-interval` the controller reads

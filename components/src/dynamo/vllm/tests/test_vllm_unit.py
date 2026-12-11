@@ -3346,3 +3346,28 @@ def test_publish_structural_tag_backend(backend, expected):
         (("vllm_structured_output_backend", json.dumps(backend)),),
         (("vllm_structural_tag_format_supported", json.dumps(expected)),),
     ]
+
+
+@pytest.mark.parametrize(
+    "rel_path,stub_module",
+    [
+        ("__main__.py", None),
+        ("omni/__main__.py", "dynamo.vllm.omni.main"),
+    ],
+)
+@pytest.mark.parametrize("initial,expected", [(None, "0"), ("1", "1")])
+def test_vllm_entrypoints_default_use_hub_kernels_off(
+    monkeypatch, rel_path, stub_module, initial, expected
+):
+    import runpy
+
+    entrypoint = Path(__file__).resolve().parents[1] / rel_path
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    monkeypatch.setenv("USE_HUB_KERNELS", initial or "")
+    if initial is None:
+        monkeypatch.delenv("USE_HUB_KERNELS")
+    if stub_module is not None:
+        monkeypatch.setitem(sys.modules, stub_module, SimpleNamespace(main=Mock()))
+
+    runpy.run_path(str(entrypoint), run_name="_test_vllm_entrypoint")
+    assert os.environ["USE_HUB_KERNELS"] == expected
