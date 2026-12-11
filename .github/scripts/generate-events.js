@@ -18,17 +18,29 @@
 // every six-hour run and republish the docs four times a day over a byte that
 // renders identically. A date changes once a day, when the rendered grid
 // actually moves. Pacific because ptParts() labels every event in Pacific.
+//
+// Recurring series are expanded into their individual meetings by
+// events/occurrences.js, which update-events.js shares.
 
 const ical = require('node-ical');
 const fs = require('fs');
 const path = require('path');
+const {
+  WINDOW_MS,
+  dateParts,
+  displayZone,
+  occurrences,
+  splitUpcomingPast,
+} = require('./events/occurrences');
 
 const ICS_URL = 'https://calendar.google.com/calendar/ical/c_c2448d2efb09eac2ddee1f34524124135bd3f4554868769059105e18e1b97e8f%40group.calendar.google.com/public/full.ics';
 
 const ALLOWED_ONLINE_HOSTS = ['meet.google.com', 'zoom.us', 'teams.microsoft.com', 'webex.com'];
 
-const MAX_UPCOMING = 8;
-const MAX_PAST = 6;
+// The agendas show the next few events and the last few. Both lists also carry
+// every event in the month the grids open on; see splitUpcomingPast().
+const MIN_UPCOMING = 8;
+const MIN_PAST = 6;
 
 const OUT = path.join(__dirname, '..', '..', 'docs', 'fern', 'components', 'events.generated.ts');
 
@@ -68,7 +80,7 @@ function buildAddToCalendarURL(e) {
 }
 
 function ptParts(d, isAllDay) {
-  const tz = isAllDay ? 'UTC' : 'America/Los_Angeles';
+  const tz = displayZone(isAllDay);
   const fmt = (opts) => d.toLocaleDateString('en-US', { timeZone: tz, ...opts });
   return {
     month: fmt({ month: 'short' }),
@@ -118,34 +130,17 @@ function countExistingEvents() {
 async function main() {
   const events = await ical.async.fromURL(ICS_URL);
   const now = new Date();
-  // Assemble YYYY-MM-DD from named parts. toLocaleDateString('en-CA') is not
-  // guaranteed to stay YYYY-MM-DD across ICU/CLDR updates (see node#45945).
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Los_Angeles',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    })
-      .formatToParts(now)
-      .map(({ type, value }) => [type, value]),
+  const today = dateParts(now, 'America/Los_Angeles');
+  const generatedOn = `${today.year}-${today.month}-${today.day}`;
+
+  const all = occurrences(
+    events,
+    new Date(now.getTime() - WINDOW_MS),
+    new Date(now.getTime() + WINDOW_MS),
   );
-  const generatedOn = `${parts.year}-${parts.month}-${parts.day}`;
-
-  const all = Object.values(events)
-    .filter((e) => e.type === 'VEVENT' && e.start && e.summary && String(e.status || '').toUpperCase() !== 'CANCELLED')
-    .sort((a, b) => a.start - b.start);
-
-  const upcoming = all
-    .filter((e) => (e.end || e.start) >= now)
-    .slice(0, MAX_UPCOMING)
-    .map((e) => toEvent(e, false));
-
-  const past = all
-    .filter((e) => (e.end || e.start) < now)
-    .slice(-MAX_PAST)
-    .reverse()
-    .map((e) => toEvent(e, true));
+  const split = splitUpcomingPast(all, now, { minUpcoming: MIN_UPCOMING, minPast: MIN_PAST });
+  const upcoming = split.upcoming.map((e) => toEvent(e, false));
+  const past = split.past.map((e) => toEvent(e, true));
 
   const banner =
     '/*\n' +

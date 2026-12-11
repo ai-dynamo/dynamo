@@ -13,23 +13,31 @@ import {
   type DynamoEvent,
 } from "./events.generated";
 import {
-  MONTH_INDEX,
+  eventsInMonth,
+  isBeforeToday,
   resolveCalendarMonth,
   resolveToday,
 } from "./calendar-today";
-import {
-  COMMUNITY_MEETING,
-  MEETING_SCHEDULE,
-  eventsInMonth,
-  upcomingWithMeeting,
-} from "./community-meeting";
+import { COMMUNITY_MEETING, MEETING_SCHEDULE } from "./community-meeting";
 
+/** Opens Google Calendar and offers to add the public Dynamo calendar. */
 const CALENDAR_URL =
   "https://calendar.google.com/calendar/u/0/r?cid=Y19jMjQ0OGQyZWZiMDllYWMyZGRlZTFmMzQ1MjQxMjQxMzViZDNmNDU1NDg2ODc2OTA1OTEwNWUxOGUxYjk3ZThmQGdyb3VwLmNhbGVuZGFyLmdvb2dsZS5jb20";
+/**
+ * The same calendar's iCal feed, as webcal:// so Apple Calendar or Outlook
+ * subscribes to it. A subscription picks up moved and cancelled meetings; a
+ * downloaded .ics is a copy that never changes.
+ */
+const ICAL_SUBSCRIBE_URL =
+  "webcal://calendar.google.com/calendar/ical/c_c2448d2efb09eac2ddee1f34524124135bd3f4554868769059105e18e1b97e8f%40group.calendar.google.com/public/basic.ics";
+/** Read-only view of the calendar, in Pacific time like the grid. */
+const CALENDAR_VIEW_URL =
+  "https://calendar.google.com/calendar/embed?src=c_c2448d2efb09eac2ddee1f34524124135bd3f4554868769059105e18e1b97e8f%40group.calendar.google.com&ctz=America%2FLos_Angeles";
 const MEETING_URL = COMMUNITY_MEETING.joinUrl;
 const NOTES_URL = COMMUNITY_MEETING.notesUrl;
-const INVITE_URL =
-  "https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/assets/dynamo-community-meeting.ics";
+
+/** Event slots per day cell; the rest collapse into a "+N more" link. */
+const SLOTS_PER_DAY = 2;
 
 const MONTHS = [
   "January",
@@ -106,12 +114,17 @@ function FontAwesomeIcon({ name }: { name: keyof typeof FONT_AWESOME_ICONS }) {
   );
 }
 
-function DownloadIcon() {
+function CalendarIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14" />
+      <path d="M8 3v4M16 3v4M4 10h16M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM12 13v5M9.5 15.5h5" />
     </svg>
   );
+}
+
+/** "SIG Router — Thu, Dec 17, 2026 at 8:30 AM PT", for tooltips. */
+function describeEvent(event: DynamoEvent) {
+  return `${event.title} — ${event.dateLabel}${event.timeLabel ? ` at ${event.timeLabel} PT` : ""}`;
 }
 
 function Arrow({ diagonal = false }: { diagonal?: boolean }) {
@@ -149,8 +162,7 @@ function FullCalendar() {
   // next event is in another month.
   const { year, month } = resolveCalendarMonth();
   const today = resolveToday();
-  const events = eventsInMonth([...UPCOMING_EVENTS, ...PAST_EVENTS], year, month, MONTH_INDEX);
-  const upcoming = upcomingWithMeeting(UPCOMING_EVENTS);
+  const events = eventsInMonth([...UPCOMING_EVENTS, ...PAST_EVENTS], year, month);
   const eventsByDay = new Map<number, DynamoEvent[]>();
 
   events.forEach((event) => {
@@ -193,9 +205,11 @@ function FullCalendar() {
               today.year === year &&
               today.month === month &&
               day === today.day;
+            const isPast = day !== null && isBeforeToday(today, year, month, day);
+            const hidden = dayEvents.slice(SLOTS_PER_DAY);
             return (
               <div
-                className={`dynamo-community-calendar__day${day === null ? ' is-empty' : ''}${dayEvents.length ? ' has-event' : ''}${isToday ? ' is-today' : ''}`}
+                className={`dynamo-community-calendar__day${day === null ? ' is-empty' : ''}${dayEvents.length ? ' has-event' : ''}${isToday ? ' is-today' : ''}${isPast ? ' is-past' : ''}`}
                 key={`${day ?? 'empty'}-${index}`}
               >
                 {day !== null && (
@@ -207,19 +221,34 @@ function FullCalendar() {
                     {day}
                   </span>
                 )}
-                {dayEvents.slice(0, 2).map((event) => (
-                  <div className="dynamo-community-calendar__event-slot" key={`${event.start}-${event.title}`}>
+                {dayEvents.slice(0, SLOTS_PER_DAY).map((event) => (
+                  <div
+                    className={`dynamo-community-calendar__event-slot${event.isPast ? ' is-past' : ''}`}
+                    key={`${event.start}-${event.title}`}
+                  >
                     <a
                       href={event.addUrl}
                       target="_blank"
                       rel="noreferrer"
-                      title={`${event.title} — ${event.dateLabel}${event.timeLabel ? ` at ${event.timeLabel} PT` : ''}`}
+                      title={describeEvent(event)}
                     >
                       <time dateTime={event.start}>{event.timeLabel ?? "All day"}</time>
                       <span className="dynamo-community-calendar__event-title">{event.title}</span>
                     </a>
                   </div>
                 ))}
+                {hidden.length > 0 && (
+                  <a
+                    className="dynamo-community-calendar__more"
+                    href={CALENDAR_VIEW_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={hidden.map(describeEvent).join("\n")}
+                    aria-label={`${hidden.length} more on ${MONTHS[month]} ${day}: ${hidden.map((event) => event.title).join(", ")}. Opens Google Calendar.`}
+                  >
+                    +{hidden.length} more
+                  </a>
+                )}
               </div>
             );
           })}
@@ -229,7 +258,7 @@ function FullCalendar() {
       <div className="dynamo-community-calendar__upcoming">
         <p>Up next</p>
         <div>
-          {upcoming.length > 0 ? upcoming.slice(0, 3).map((event) => (
+          {UPCOMING_EVENTS.length > 0 ? UPCOMING_EVENTS.slice(0, 3).map((event) => (
             <a href={event.addUrl} target="_blank" rel="noreferrer" key={`${event.start}-${event.title}`}>
               <span className="dynamo-community-event-date"><strong>{event.month}</strong>{event.day}</span>
               <span className="dynamo-community-event-copy"><strong>{event.title}</strong><small>{event.dateLabel}{event.location ? ` · ${event.location}` : ''}</small></span>
@@ -301,10 +330,16 @@ export function CommunityLanding() {
             <a className="dynamo-community-button" href={NOTES_URL} target="_blank" rel="noreferrer">
               Agenda and notes <Arrow diagonal />
             </a>
-            <a className="dynamo-community-button is-outline" href={INVITE_URL} target="_blank" rel="noreferrer">
-              Download calendar invite <DownloadIcon />
+            <a className="dynamo-community-button is-outline" href={CALENDAR_URL} target="_blank" rel="noreferrer">
+              Subscribe in Google Calendar <CalendarIcon />
+            </a>
+            <a className="dynamo-community-text-link" href={ICAL_SUBSCRIBE_URL}>
+              Subscribe in Apple Calendar or Outlook
             </a>
           </div>
+          <p className="dynamo-community-meeting__note">
+            Subscribing adds the whole community calendar, so moved or canceled meetings update on their own.
+          </p>
         </div>
       </section>
 

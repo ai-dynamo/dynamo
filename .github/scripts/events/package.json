@@ -1,8 +1,11 @@
 {
   "name": "docs-events",
   "version": "1.0.0",
-  "description": "Pinned deps for .github/scripts/generate-events.js and update-events.js",
+  "description": "Pinned deps and shared recurring-event expansion for .github/scripts/generate-events.js and update-events.js",
   "type": "commonjs",
+  "scripts": {
+    "test": "node --test occurrences.test.js"
+  },
   "dependencies": {
     "node-ical": "0.20.0"
   },
