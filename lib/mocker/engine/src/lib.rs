@@ -1977,7 +1977,6 @@ mod tests {
             assert!(stream.next().await.is_none());
         }
 
-        // An explicit `n = 1` is the single choice the mocker generates.
         let mut single_choice = decode_request(3, 1);
         single_choice.sampling_options.n = Some(1);
         let mut stream = engine.generate(SingleIn::new(single_choice)).await.unwrap();
