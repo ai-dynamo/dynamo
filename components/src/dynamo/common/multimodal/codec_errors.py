@@ -132,7 +132,7 @@ def describe_import_error(exc: ImportError) -> str:
     missing = missing_module(exc)
     if missing is None or missing is exc:
         return str(exc)
-    return f"{exc}; missing module '{missing.name}': {missing.msg}"
+    return f"{exc}; failed to import module '{missing.name}': {missing.msg}"
 
 
 def _with_cause(message: str, cause: str | None) -> str:

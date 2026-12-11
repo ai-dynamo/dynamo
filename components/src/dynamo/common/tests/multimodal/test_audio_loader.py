@@ -407,7 +407,7 @@ async def test_load_audio_missing_decoder_names_module(carrier_imports, caplog, 
             await loader.load_audio("https://example.com/x.mp3")
 
     assert not isinstance(exc_info.value, ValueError)
-    expected = f"missing module '{module}': No module named '{module}'"
+    expected = f"failed to import module '{module}': No module named '{module}'"
     assert expected in str(exc_info.value)
     assert expected in caplog.text
 
