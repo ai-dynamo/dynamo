@@ -136,6 +136,12 @@ Gateway topology.
 
 The following settings add diagnostics for tracing latency through the EPP. The metrics they control are in [Endpoint Picker Metrics](../observability/metrics-catalog.mdx#endpoint-picker-metrics).
 
+<ParamField path="DYN_EPP_TCP_KEEPALIVE_SECS" type="integer" default="60">
+  Seconds an idle ext_proc TCP connection waits before its first keepalive probe.
+  Set this below the idle timeout of any load balancer or Service on the gateway-to-EPP path.
+  Set `0` to disable TCP keepalive. Applies to TLS and plaintext ext_proc connections.
+</ParamField>
+
 <ParamField path="DYN_EPP_TASK_METRICS" type="boolean" default="false">
   Records `dynamo_epp_task_poll_seconds` and `dynamo_epp_task_schedule_delay_seconds`, and logs an "EPP runtime stall" warning for each task poll, task wait or event-loop delay of 20 ms or more, with the task's kind, spawn site and id. A watcher task writes these lines, never the task that stalled, at most 10 per second. Adds clock reads to every task wake and poll. Takes effect in a binary that builds its runtime with `dynamo_ext_proc::build_runtime()`, as `dynamo-ext-proc` does; any other binary logs a warning instead.
 </ParamField>
