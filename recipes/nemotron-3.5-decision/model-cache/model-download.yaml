@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Populate both pinned checkpoints used by the deployment recipes.
+# Before publishing, update both Hugging Face pins to the latest validated release
+# revisions. Update the worker snapshot paths, benchmark tokenizer path, and Fern
+# revision table together, then revalidate serving and benchmark behavior.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-download
+spec:
+  backoffLimit: 3
+  completions: 1
+  parallelism: 1
+  template:
+    metadata:
+      labels:
+        app: model-download
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: model-download
+          image: python:3.10-slim
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          command:
+            - sh
+            - -c
+          envFrom:
+            - secretRef:
+                name: hf-token-secret
+          env:
+            - name: MODEL_NAME
+              value: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4
+            - name: MODEL_REVISION
+              value: 03bc2f39311ecac1e7d6d519a0cc2e3136371203
+            - name: BF16_MODEL_NAME
+              value: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16
+            - name: BF16_MODEL_REVISION
+              value: c335fa3a3bdd713ada7e8db0926be2b85e398682
+            - name: HF_HOME
+              value: /shared-model-cache
+            - name: HF_XET_HIGH_PERFORMANCE
+              value: '1'
+          args:
+            - |
+              set -eu
+              pip install --no-cache-dir huggingface_hub==1.16.4
+              hf download "$MODEL_NAME" --revision "$MODEL_REVISION"
+              hf download "$BF16_MODEL_NAME" --revision "$BF16_MODEL_REVISION"
+          resources:
+            requests:
+              cpu: '8'
+              memory: 128Gi
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /shared-model-cache
+          imagePullPolicy: IfNotPresent
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
