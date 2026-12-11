@@ -50,6 +50,7 @@ impl InstanceSelector for TestSelector {
         &self,
         instance_ids: &[u64],
         active_requests: &dyn Fn(u64) -> u64,
+        _device_type: &dyn Fn(u64) -> Option<crate::component::DeviceType>,
         preview: bool,
     ) -> Option<u64> {
         if self.reads_load {

@@ -338,6 +338,124 @@ pub enum Indexer {
 }
 
 impl Indexer {
+    /// Resolve the selected source's routing chain to live native transfer IDs.
+    /// A native-only index can return the chain directly. An index with translated
+    /// sources must resolve the aliases before passing a chain to an engine.
+    pub fn transfer_block_hashes<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        self.transfer_block_hashes_with_local_prefix(source, hashes, 0, [])
+    }
+
+    /// Keep the hint root-aligned while requiring source aliases only for the
+    /// fetched suffix. Earlier positions may use the target's live native IDs.
+    pub fn transfer_block_hashes_with_local_prefix<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+        local_prefix_blocks: usize,
+        local_sources: impl IntoIterator<Item = crate::KvTransferCandidateSource>,
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        if local_prefix_blocks > hashes.len() {
+            return None;
+        }
+        let mut translated = None;
+        let contains_routing_ids =
+            self.resolve_transfer_block_hashes(source, hashes, &mut translated);
+        if let Some(ids) = &translated {
+            if ids[local_prefix_blocks..].iter().any(Option::is_none) {
+                return None;
+            }
+            if ids[..local_prefix_blocks].iter().any(Option::is_none) {
+                for local in local_sources {
+                    self.resolve_transfer_block_hashes(
+                        local,
+                        &hashes[..local_prefix_blocks],
+                        &mut translated,
+                    );
+                }
+            }
+        }
+        match translated {
+            None if contains_routing_ids => None,
+            None => Some(std::borrow::Cow::Borrowed(hashes)),
+            Some(translated) => translated
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn resolve_transfer_block_hashes(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &[ExternalSequenceBlockHash],
+        translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
+    ) -> bool {
+        let Some((primary, lower_tier)) = self.block_id_tables() else {
+            return false;
+        };
+        let mut contains_routing_ids = primary.resolve_into(source, hashes, translated);
+        for indexer in lower_tier.all() {
+            contains_routing_ids |= indexer
+                .backend()
+                .native_block_ids
+                .resolve_into(source, hashes, translated);
+        }
+        contains_routing_ids
+    }
+
+    /// A reused rank may still share routing IDs with other workers' prefixes.
+    /// Read this at source registration, after the previous source is retired.
+    pub fn has_routing_block_ids(&self) -> bool {
+        self.block_id_tables().is_some_and(|(primary, lower)| {
+            primary.has_routing_block_ids()
+                || lower
+                    .all()
+                    .iter()
+                    .any(|index| index.backend().native_block_ids.has_routing_block_ids())
+        })
+    }
+
+    /// Raw listeners choose the existing partition's scheme before they admit any events.
+    pub fn mark_routing_block_ids(&self) {
+        if let Some((primary, _)) = self.block_id_tables() {
+            primary.mark_routing_block_ids();
+        }
+    }
+
+    /// Enable canonical IDs after retiring every native source, with their writers
+    /// quiesced. A concurrent tree can retain unowned edges until its next sweep.
+    pub fn enable_routing_block_ids_after_retirement(&self) -> bool {
+        if let Self::Concurrent { primary, .. } = self
+            && !primary.backend().discard_retired_native_roots()
+        {
+            return false;
+        }
+        self.mark_routing_block_ids();
+        true
+    }
+
+    fn block_id_tables(
+        &self,
+    ) -> Option<(&crate::native_block_ids::NativeBlockIds, &LowerTierIndexers)> {
+        match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => Some((&primary.native_block_ids, lower_tier)),
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => Some((&primary.backend().native_block_ids, lower_tier)),
+            Self::Remote { .. } | Self::None => None,
+        }
+    }
+
     fn approx(&self) -> Option<&SideIndexer> {
         match self {
             Self::Single { approx, .. }
@@ -857,8 +975,8 @@ impl Indexer {
         Ok(())
     }
 
-    /// Cold-reset one logical rank and wait until every local tier (and the
-    /// side indexer) has completed the removal.
+    /// Reset one logical rank's cache while preserving its recurrent layout
+    /// for the same source. Wait for every local tier and the side indexer.
     pub async fn reset_worker_dp_rank_and_wait(
         &self,
         worker_id: WorkerId,
@@ -871,6 +989,34 @@ impl Indexer {
                 .wait()
                 .await?;
         }
+        self.clear_rank_residency_and_wait(worker_id, dp_rank).await
+    }
+
+    /// Retire a source before reusing its worker ID and rank. Its cache and
+    /// recurrent layout must both be gone before the replacement can publish.
+    pub async fn remove_worker_dp_rank_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
+        // Keep the hybrid layout until all attention residency is gone.
+        self.clear_rank_residency_and_wait(worker_id, dp_rank)
+            .await?;
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier
+                .checkpoint_lanes()
+                .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank))?
+                .wait()
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_rank_residency_and_wait(
+        &self,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+    ) -> Result<(), KvRouterError> {
         match self {
             Self::Single {
                 primary,
@@ -983,6 +1129,19 @@ impl Indexer {
         {
             tracing::warn!(%error, worker_id, "failed to clear removed worker from session prefix index");
         }
+    }
+
+    /// Wait for queued removals in the serial primary and prediction indexes
+    /// before a replacement can publish or receive routing decisions under this ID.
+    pub async fn remove_worker_and_wait(&self, worker_id: WorkerId) -> Result<(), KvRouterError> {
+        self.remove_worker(worker_id).await;
+        if let Self::Single { primary, .. } = self {
+            primary.flush_and_wait().await?;
+        }
+        if let Some(SideIndexer::KvIndexer(side)) = self.approx() {
+            side.flush_and_wait().await?;
+        }
+        Ok(())
     }
 
     /// Remove one rank of a worker from the local indexes, in the order
@@ -1136,6 +1295,34 @@ impl Indexer {
         };
         self.find_matches_by_tier_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
+    }
+
+    /// Wait for admitted residency events on every local tier before a recovered
+    /// partition is made available to listeners and transfer-hint lookups.
+    pub async fn flush_residency_events(&self) -> Result<(), KvRouterError> {
+        let lower_tier = match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Remote { .. } | Self::None => return Ok(()),
+        };
+        for indexer in lower_tier.all() {
+            indexer.flush_and_wait().await?;
+        }
+        lower_tier.checkpoint_lanes().flush().await
     }
 
     /// Dump every event tracked by this indexer in a form replayable by a
@@ -1460,6 +1647,40 @@ mod tests {
         assert!(!has_checkpoint(&target, 99));
     }
 
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn retired_rank_does_not_leave_a_recurrent_layout_in_peer_dumps(
+        #[values(1, 2)] threads: usize,
+    ) {
+        let index = create_indexer(4, threads);
+        let rank = WorkerWithDpRank::new(7, 0);
+        let sibling = WorkerWithDpRank::new(7, 1);
+        index.declare_recurrent_layout(rank);
+        index.declare_recurrent_layout(sibling);
+        let has_layout = |events: &[RouterEvent], worker: WorkerWithDpRank| {
+            events.iter().any(|event| {
+                event.kv_cache_group.is_some()
+                    && event.worker_id == worker.worker_id
+                    && event.event.dp_rank == worker.dp_rank
+            })
+        };
+        index.reset_worker_dp_rank_and_wait(7, 0).await.unwrap();
+        assert!(has_layout(&index.dump_events().await.unwrap(), rank));
+
+        index.remove_worker_dp_rank_and_wait(7, 0).await.unwrap();
+        // The replacement only publishes attention blocks.
+        index
+            .try_apply_event(store_event(7, 0, 1, &[], &[77], StorageTier::Device))
+            .await
+            .unwrap();
+        let dump = index.dump_events().await.unwrap();
+        assert!(!has_layout(&dump, rank));
+        assert!(has_layout(&dump, sibling));
+        assert!(dump.iter().any(|event| event.worker_id == 7
+            && event.event.dp_rank == 0
+            && event.kv_cache_group.is_none()));
+    }
+
     /// A tagged event whose residency domain does not resolve is counted as
     /// unsupported: on the recovery ingest path, where the checkpoint lanes
     /// do not take it first and drop it uncounted, in a replayed dump, and
@@ -1724,6 +1945,7 @@ mod tests {
                     medium: None,
                     lora_name: None,
                     cache_namespace: None,
+                    request_cache_salt: Default::default(),
                     block_mm_infos: None,
                     is_eagle: None,
                     group_idx: Some(group_idx),
@@ -2380,8 +2602,20 @@ mod tests {
         use crate::prelude::ResidencyOwner;
         use crate::testing::make_store_event_with_dp_rank;
 
+        enum Removal {
+            Rank,
+            Worker,
+            AwaitedRank,
+        }
         let worker = WorkerWithDpRank::new(1, 0);
-        for (threads, whole_worker) in [(1, false), (1, true), (4, false), (4, true)] {
+        for (threads, method) in [
+            (1, Removal::Rank),
+            (1, Removal::Worker),
+            (1, Removal::AwaitedRank),
+            (4, Removal::Rank),
+            (4, Removal::Worker),
+            (4, Removal::AwaitedRank),
+        ] {
             let indexer = create_indexer(16, threads);
             let lower_tier = local_lower_tier(&indexer);
             let counts = indexer.track_resident_blocks().unwrap();
@@ -2401,12 +2635,19 @@ mod tests {
             let removal = tokio::spawn({
                 let indexer = indexer.clone();
                 async move {
-                    if whole_worker {
-                        indexer.remove_worker(worker.worker_id).await;
-                    } else {
-                        indexer
-                            .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
-                            .await;
+                    match method {
+                        Removal::Worker => indexer.remove_worker(worker.worker_id).await,
+                        Removal::Rank => {
+                            indexer
+                                .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                                .await;
+                        }
+                        Removal::AwaitedRank => {
+                            indexer
+                                .remove_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+                                .await
+                                .unwrap();
+                        }
                     }
                 }
             });

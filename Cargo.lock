@@ -2642,6 +2642,7 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-robot-policy",
  "dynamo-sglang",
 ]
 
@@ -2767,6 +2768,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-decisions",
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-kv-hashing",
@@ -3496,6 +3498,7 @@ dependencies = [
  "bitflags 2.13.2",
  "blake3",
  "derive_builder",
+ "dynamo-decisions",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
@@ -3592,9 +3595,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.17"
+version = "0.10.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e149aeb14b21198ccc98ee33522ab607bc6b8065f89d65c3e00b0b7b01f9a49"
+checksum = "861dcd33305a30bdeec67aa91bc9017be7fbb90defe8d1353944f65cdf6cfde5"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -3670,6 +3673,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-kv-indexer",
  "dynamo-lora",
  "dynamo-memory",
  "dynamo-metrics",
@@ -3679,6 +3683,7 @@ dependencies = [
  "dynamo-parsers-v2",
  "dynamo-protocols 11.1.0",
  "dynamo-renderer",
+ "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-telemetry",
  "dynamo-tokenizers",
@@ -3809,6 +3814,7 @@ dependencies = [
  "dynamo-runtime",
  "futures",
  "hyper-util",
+ "parking_lot",
  "prost 0.13.5",
  "rmp",
  "rmp-serde",
@@ -3977,6 +3983,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rmp-serde",
  "rstest 0.23.0",
+ "rustc-hash 2.1.2",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -4052,6 +4059,7 @@ dependencies = [
  "blake3",
  "dashmap",
  "dynamo-router-protocol",
+ "dynamo-state-sync-core",
  "serde",
  "thiserror 2.0.18",
  "tokio",
@@ -4223,6 +4231,7 @@ dependencies = [
  "blake3",
  "bytes",
  "dashmap",
+ "dynamo-env-names",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -4234,6 +4243,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-state-sync-core",
  "dynamo-tokens",
  "futures",
  "parking_lot",
@@ -4252,6 +4262,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "dynamo-state-sync-core"
+version = "1.9.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

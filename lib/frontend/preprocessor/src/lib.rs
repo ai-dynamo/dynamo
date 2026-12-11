@@ -20,11 +20,12 @@ pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
-pub mod speculative_prefill;
+#[cfg(all(test, feature = "mm-routing"))]
+mod sglang_mm_prefix_tests;
+mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
-pub mod tools;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]
@@ -41,7 +42,7 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::{OAIPromptFormatter, PromptRenderError, RenderedPrompt};
 use dynamo_runtime::config::{
-    env_is_falsey, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
+    env_is_falsey, env_is_truthy, environment_names::llm as env_llm, is_truthy, parse_bool_opt,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
 use dynamo_runtime::telemetry::{LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTrace};
@@ -700,8 +701,8 @@ mod embedding_base64_transport_tests {
     }
 }
 
-pub const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
-pub const ANNOTATION_TOKEN_IDS: &str = "token_ids";
+const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
+const ANNOTATION_TOKEN_IDS: &str = "token_ids";
 pub const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mode";
 
 /// Drain a standalone router's forwarded `routing_data` onto this request's tracker so the
@@ -2226,6 +2227,7 @@ pub fn has_custom_content(request: &impl OAIChatLikeRequest) -> bool {
 /// rendering must use the transformed messages rather than the original slice.
 struct NormalizedArgsRequest<'a, R> {
     inner: &'a R,
+    messages_override: Option<serde_json::Value>,
     normalize_tool_call_args: bool,
     continue_final_message: bool,
     named_tool: Option<&'a str>,
@@ -2241,6 +2243,9 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
     }
 
     fn messages(&self) -> minijinja::value::Value {
+        if let Some(messages) = &self.messages_override {
+            return minijinja::value::Value::from_serialize(messages);
+        }
         let mut json = serde_json::to_value(self.inner.messages()).unwrap_or_default();
         if self.normalize_tool_call_args
             && let Err(e) = crate::prompt::normalize_tool_call_arguments(&mut json)
@@ -2263,6 +2268,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
             );
         }
         minijinja::value::Value::from_serialize(&json)
+    }
+
+    fn template_messages_json_override(&self) -> Option<serde_json::Value> {
+        self.messages_override.clone()
     }
 
     fn tools(&self) -> Option<minijinja::value::Value> {
@@ -2308,6 +2317,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
         } else {
             self.inner.template_tools()
         }
+    }
+
+    fn reasoning_effort(&self) -> Option<minijinja::value::Value> {
+        self.inner.reasoning_effort()
     }
 
     fn raw_tools(&self) -> Option<minijinja::value::Value> {
@@ -3364,7 +3377,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Builds a preprocessor with an optional speculative-prefill shutdown token.
-    pub fn new_with_parts_and_cancel(
+    fn new_with_parts_and_cancel(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -3378,25 +3391,6 @@ impl OpenAIPreprocessor {
             speculative_prefill_cancel,
             true,
             None,
-        )
-    }
-
-    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
-    pub fn new_with_parts_and_runtime_configs(
-        mdc: ModelDeploymentCard,
-        formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: dynamo_tokenizers::Tokenizer,
-        speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: RuntimeConfigWatch,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_parts_inner(
-            mdc,
-            (formatter, PromptToolHistory::AsProvided),
-            tokenizer,
-            None,
-            speculative_prefill_cancel,
-            true,
-            Some(runtime_configs),
         )
     }
 
@@ -4544,6 +4538,7 @@ impl OpenAIPreprocessor {
         {
             self.apply_template_inner(&NormalizedArgsRequest {
                 inner: request,
+                messages_override: None,
                 normalize_tool_call_args: self.normalize_tool_call_args,
                 continue_final_message: emulate_continuation,
                 named_tool: named_tool.as_deref(),
@@ -4612,15 +4607,44 @@ impl OpenAIPreprocessor {
                 }
                 tracing::warn!("Raw prompt requested but not available");
             }
-            let formatted_prompt = self
+            let mut formatted_prompt = self
                 .formatter
                 .render_prompt(request)
                 .map_err(Self::map_prompt_render_error)?;
-            // Removing NUL after rendering can join text into a control token.
             if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
-                return Err(invalid_argument_error(
-                    "Rendered chat prompt contains a NUL byte",
-                ));
+                // Only tool output has a printable binary-text representation. Re-render
+                // from structured fields so a NUL can never join two control-token halves.
+                drop(formatted_prompt);
+                let reject_nul =
+                    || invalid_argument_error("Rendered chat prompt contains a NUL byte");
+                let mut messages = if let Some(messages) = request.template_messages_json_override()
+                {
+                    messages
+                } else if let Some(messages) = request.typed_messages() {
+                    dynamo_protocols::types::chat_messages_for_function_template(messages)
+                        .map_err(|_| reject_nul())?
+                } else {
+                    serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+                };
+                if !prompt::escape_tool_output_nuls(&mut messages)? {
+                    return Err(reject_nul());
+                }
+                let view = NormalizedArgsRequest {
+                    inner: request,
+                    messages_override: Some(messages),
+                    normalize_tool_call_args: false,
+                    continue_final_message: false,
+                    named_tool: None,
+                    final_message_start_tag: None,
+                    rendering: None,
+                };
+                formatted_prompt = self
+                    .formatter
+                    .render_prompt(&view)
+                    .map_err(Self::map_prompt_render_error)?;
+                if formatted_prompt.as_str().contains('\0') {
+                    return Err(reject_nul());
+                }
             }
             Ok(Some(formatted_prompt))
         } else {
@@ -5326,30 +5350,6 @@ impl OpenAIPreprocessor {
         return Ok((mm_routing_entries, image_tokens));
         #[cfg(not(feature = "mm-routing"))]
         Ok((Vec::new(), None))
-    }
-
-    /// Build image-only exact routing info without changing the worker-bound
-    /// token IDs. Kept as the public compatibility surface; request
-    /// preprocessing uses the mixed-media builder internally.
-    #[cfg(feature = "mm-routing")]
-    pub fn gather_mm_exact_routing_info(
-        &self,
-        builder: &mut PreprocessedRequestBuilder,
-        image_entries: &[MmImageEntry],
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-    ) -> Result<()> {
-        let entries: Vec<_> = image_entries
-            .iter()
-            .map(|entry| MmRoutingEntry::Image {
-                mm_hash: entry.mm_hash,
-                width: entry.width,
-                height: entry.height,
-            })
-            .collect();
-        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids, None) {
-            builder.mm_routing_info(Some(info));
-        }
-        Ok(())
     }
 
     #[cfg(feature = "mm-routing")]
@@ -7254,7 +7254,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Transform engine embedding output stream to OpenAI embedding response stream
-    pub fn transform_embedding_postprocessor_stream<S>(
+    fn transform_embedding_postprocessor_stream<S>(
         stream: S,
         original_request: NvCreateEmbeddingRequest,
     ) -> impl Stream<Item = Annotated<NvCreateEmbeddingResponse>> + Send
@@ -7311,7 +7311,7 @@ impl OpenAIPreprocessor {
 
     /// Determine if we should apply the tool calling jail based on configuration
     /// Returns Ok(true) if jail should be applied, Ok(false) if not, or Err if invalid config
-    pub fn should_apply_tool_jail(
+    fn should_apply_tool_jail(
         tool_call_parser: Option<&String>,
         tool_choice: Option<&ChatCompletionToolChoiceOption>,
         has_tools: bool,
@@ -7402,7 +7402,6 @@ impl OpenAIPreprocessor {
             Annotated as JailAnnotated, apply_tool_calling_jail,
             apply_tool_calling_jail_with_guided_streaming,
         };
-        use std::sync::{Arc, Mutex};
 
         // The jail operates on the shared `Create` payload and never touches the
         // dynamo-only typed `llm_metrics`, which `transform_postprocessor_stream`
@@ -8027,10 +8026,17 @@ impl OpenAIPreprocessor {
         let reasoning_disabled_by_request =
             !Self::unified_keeps_gemma4_reasoning(tool_call_parser, reasoning_parser)
                 && Self::is_reasoning_disabled_by_request(reasoning_parser, chat_template_args);
-        has_reasoning_decoder
-            && Self::wants_reasoning_as_content_when_empty(chat_template_args)
-            && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
-                || !reasoning_disabled_by_request)
+        let complete_only_kimi_parser = [tool_call_parser, reasoning_parser]
+            .into_iter()
+            .flatten()
+            .filter_map(dynamo_model_card::parser_family::canonical_family)
+            .any(|family| family == dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && !env_is_truthy(env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING);
+        complete_only_kimi_parser
+            || (has_reasoning_decoder
+                && Self::wants_reasoning_as_content_when_empty(chat_template_args)
+                && (Self::is_minimax_m3_reasoning_parser(reasoning_parser)
+                    || !reasoning_disabled_by_request))
     }
 
     /// Parsers that begin streaming in reasoning mode (force_reasoning=true).
@@ -10147,6 +10153,93 @@ mod token_data_tests {
     }
 
     #[tokio::test]
+    async fn tool_output_nuls_are_printable_in_the_model_prompt() {
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let chat = OpenAIPreprocessor::new(mdc).unwrap();
+        for (input, expected) in [
+            ("ok", "ok"),
+            (r"\u0000", r"\u0000"),
+            ("<\0x>", r"<\u0000x>"),
+            (
+                "line\n\\u0000\0\0",
+                r"line
+\\u0000\u0000\u0000",
+            ),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model":"test-model",
+                    "messages":[{"role":"tool","tool_call_id":"c","content":input}]
+                }))
+                .unwrap();
+            let rendered = chat.apply_template(&request).unwrap().unwrap();
+            assert_eq!(rendered.as_str(), format!("<x>{expected}"));
+            let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+            if input.contains('\0') {
+                assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 1);
+            }
+            assert_eq!(
+                serde_json::to_value(&request.inner.messages).unwrap()[0]["content"],
+                input
+            );
+        }
+
+        let mixed: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"user\0text"},
+                        {"role":"tool","tool_call_id":"c","content":"tool\0text"}]
+        }))
+        .unwrap();
+        let error = chat.preprocess_request(&mixed, None).await.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::InvalidArgument)
+        );
+        assert!(format!("{error:#}").contains("NUL"));
+    }
+
+    #[test]
+    fn tool_output_nul_retry_preserves_responses_history_phase() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+        let response: NvCreateResponse = serde_json::from_value(serde_json::json!({
+            "model":"test-model", "input":[
+                {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+                 "phase":"commentary","content":[{"type":"output_text","text":"Earlier.","annotations":[]}]},
+                {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"a\0b"}
+            ]
+        })).unwrap();
+        let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+        chat.normalize_responses_history_phases(true);
+        let template =
+            "{% for m in messages %}{{ m.recipient|default('none') }}:{{ m.content }};{% endfor %}";
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        let pre = OpenAIPreprocessor::new(mdc).unwrap();
+        let prompt = pre.apply_template(&chat).unwrap().unwrap();
+        assert!(prompt.as_str().contains("commentary:Earlier."));
+        assert!(prompt.as_str().contains(r"a\u0000b"));
+    }
+
+    #[test]
+    fn tool_output_nul_escaping_preserves_other_blocks_and_roles() {
+        let mut messages = serde_json::json!([
+            {"role":"assistant","content":"keep\0","reasoning_content":"keep\0"},
+            {"role":"tool","tool_call_id":"x","content":[
+                {"type":"text","text":"a\0b"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"text","text":r"C:\a\b"}]},
+            {"role":"tool","tool_call_id":"y","content":"second\0"}
+        ]);
+        let mut expected = messages.clone();
+        expected[1]["content"][0]["text"] = serde_json::json!(r"a\u0000b");
+        expected[2]["content"] = serde_json::json!(r"second\u0000");
+        assert!(prompt::escape_tool_output_nuls(&mut messages).unwrap());
+        assert_eq!(messages, expected);
+        assert!(!prompt::escape_tool_output_nuls(&mut messages).unwrap());
+    }
+
+    #[tokio::test]
     async fn rendered_chat_rejects_nul_before_tokenization() {
         let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
         let PromptFormatter::OAI(formatter) =
@@ -10889,6 +10982,9 @@ pub mod test_fixtures {
         pub native: String,
         pub arguments: String,
         pub release: Option<Arc<tokio::sync::Semaphore>>,
+        pub split_at: Option<usize>,
+        pub pause_reached: Option<Arc<tokio::sync::Semaphore>>,
+        pub chunk_sizes: Option<Vec<usize>>,
     }
 
     #[async_trait]
@@ -10932,10 +11028,29 @@ pub mod test_fixtures {
                 }
                 _ => self.native.clone(),
             };
+            let parts: Vec<String> = if let Some(chunk_sizes) = &self.chunk_sizes {
+                assert!(self.split_at.is_none());
+                let characters: Vec<char> = raw.chars().collect();
+                assert_eq!(chunk_sizes.iter().sum::<usize>(), characters.len());
+                let mut offset = 0;
+                chunk_sizes
+                    .iter()
+                    .map(|size| {
+                        let end = offset + size;
+                        let part = characters[offset..end].iter().collect();
+                        offset = end;
+                        part
+                    })
+                    .collect()
+            } else if let Some(split_at) = self.split_at {
+                vec![raw[..split_at].to_string(), raw[split_at..].to_string()]
+            } else {
+                raw.chars().map(|character| character.to_string()).collect()
+            };
             let mut chunks = Vec::new();
-            for (index, character) in raw.chars().enumerate() {
+            for (index, part) in parts.into_iter().enumerate() {
                 let response = serde_json::from_value(
-                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":character.to_string()},"finish_reason":null}]}),
+                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":part},"finish_reason":null}]}),
                 )?;
                 chunks.push(Annotated::from_data(response));
             }
@@ -10944,9 +11059,19 @@ pub mod test_fixtures {
                 .into_iter()
                 .filter_map(|marker| raw.find(marker).map(|at| raw[..at].chars().count()))
                 .collect();
+            let split_at = self.split_at;
+            let pause_reached = self.pause_reached.clone();
             let release = self.release.clone();
             let source = async_stream::stream! {
                 for (index, chunk) in chunks.into_iter().enumerate() {
+                    if split_at.is_some() && index == 1 {
+                        if let Some(reached) = &pause_reached {
+                            reached.add_permits(1);
+                        }
+                        if let Some(release) = &release {
+                            release.acquire().await.expect("replay barrier closed").forget();
+                        }
+                    }
                     if pauses.contains(&index) && let Some(release) = &release {
                         release.acquire().await.expect("replay barrier closed").forget();
                     }
@@ -18650,6 +18775,7 @@ mod tests {
         let normalized = NormalizedArgsRequest {
             named_tool: None,
             inner: &request,
+            messages_override: None,
             normalize_tool_call_args: true,
             continue_final_message: true,
             final_message_start_tag: None,
@@ -18695,6 +18821,7 @@ mod tests {
                 .render_prompt(&NormalizedArgsRequest {
                     named_tool: None,
                     inner: request,
+                    messages_override: None,
                     normalize_tool_call_args: false,
                     continue_final_message: true,
                     final_message_start_tag: None,
@@ -21716,6 +21843,74 @@ mod tests {
                 force.clone(),
                 ("enable_thinking", serde_json::Value::Bool(false)),
             ])),
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_complete_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_complete_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
+        ));
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi-k3"),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_reasoning_only_stream_can_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_reasoning_only_stream_can_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+            ],
+        ) {
+            return;
+        }
+        assert!(OpenAIPreprocessor::stream_can_defer_all_output(
+            None,
+            Some("kimi_k3"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn kimi_k3_streaming_opt_in_does_not_defer_all_output() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::kimi_k3_streaming_opt_in_does_not_defer_all_output"
+            ),
+            &[
+                (env_llm::DYN_PARSER_VERSION, "2"),
+                (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "true"),
+            ],
+        ) {
+            return;
+        }
+        assert!(!OpenAIPreprocessor::stream_can_defer_all_output(
+            Some("kimi_k3"),
+            None,
+            None,
         ));
     }
 

@@ -444,6 +444,11 @@ pub mod llm {
     /// behavior at runtime, no redeploy required.
     pub const DYN_ENABLE_GUIDED_TOOL_STREAMING: &str = "DYN_ENABLE_GUIDED_TOOL_STREAMING";
 
+    /// Opt in to streaming native Kimi K3 tool-call fragments before the v2 parser
+    /// confirms that the tool call is complete. With the v2 parser (the default),
+    /// each call is buffered until complete unless this option is truthy.
+    pub const DYN_KIMI_K3_TOOL_CALL_STREAMING: &str = "DYN_KIMI_K3_TOOL_CALL_STREAMING";
+
     /// Backend stream inactivity timeout in seconds.
     ///
     /// When set to a positive integer, the frontend will kill the engine context
@@ -777,6 +782,11 @@ pub mod router {
 
     /// Stale active-request cleanup guard in seconds; this is not a request timeout.
     pub const DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: &str = "DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS";
+
+    /// Opt-in rollout flag to route active-sequence replica sync through the v2
+    /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
+    /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
+    pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
 }
 
 /// Request plane transport environment variables
@@ -1147,6 +1157,7 @@ mod tests {
             llm::DYN_PARSER_VERSION,
             llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
             llm::DYN_ENABLE_GUIDED_TOOL_STREAMING,
+            llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
             llm::DYN_KV_STATE_AGENT_HOST_DISCOVERY_TIMEOUT_SECS,
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
             llm::DYN_TOKEN_ECHO_DELAY_MS,
@@ -1207,6 +1218,7 @@ mod tests {
             router::DYN_ROUTER_QUEUE_POLICY,
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
+            router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,
