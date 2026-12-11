@@ -1104,7 +1104,7 @@ fn recurrent_removal(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> Ra
 
 /// Hashes of the tagged event a recurrent group's event turns into, or the
 /// reason it was filtered.
-fn checkpoint_change(
+pub(super) fn checkpoint_change(
     normalizer: &mut ZmqEventNormalizer,
     raw: RawKvEvent,
     worker: WorkerWithDpRank,
@@ -1213,6 +1213,104 @@ fn recurrent_groups_are_joined_into_one_event_per_checkpoint() {
     assert_eq!(
         checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
         Ok((true, vec![11], StorageTier::Device))
+    );
+}
+
+/// A store or removal of a sliding-window group whose window is one block
+/// (two tokens), so each block it holds is a point the engine can resume
+/// from. Longer windows are tested in `window_tests`.
+fn window_event(store: bool, group_idx: u32, hashes: &[u64]) -> RawKvEvent {
+    let mut event = if store {
+        recurrent_store(group_idx, hashes, None)
+    } else {
+        recurrent_removal(group_idx, hashes, None)
+    };
+    match &mut event {
+        RawKvEvent::BlockStored {
+            kv_cache_spec_kind, ..
+        }
+        | RawKvEvent::BlockRemoved {
+            kv_cache_spec_kind, ..
+        } => *kv_cache_spec_kind = Some(KvCacheSpecKind::SlidingWindow),
+        _ => unreachable!(),
+    }
+    if let RawKvEvent::BlockStored {
+        kv_cache_spec_sliding_window,
+        ..
+    } = &mut event
+    {
+        *kv_cache_spec_sliding_window = Some(2);
+    }
+    event
+}
+
+/// A declared sliding-window group names resume points like a recurrent
+/// group: with a one-block window each store becomes a checkpoint and each
+/// removal ends one. Learned from the store, a removal that omits the kind still
+/// resolves to the window group.
+#[test]
+fn declared_sliding_window_group_publishes_checkpoints() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![1]));
+
+    assert_eq!(
+        checkpoint_change(&mut normalizer, window_event(true, 1, &[11, 12]), worker),
+        Ok((true, vec![11, 12], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, window_event(false, 1, &[12]), worker),
+        Ok((false, vec![12], StorageTier::Device))
+    );
+    let mut removal = window_event(false, 1, &[11]);
+    let RawKvEvent::BlockRemoved {
+        kv_cache_spec_kind, ..
+    } = &mut removal
+    else {
+        unreachable!()
+    };
+    *kv_cache_spec_kind = None;
+    assert_eq!(
+        checkpoint_change(&mut normalizer, removal, worker),
+        Ok((false, vec![11], StorageTier::Device))
+    );
+}
+
+/// Only a declared window group takes part in checkpoints: a worker that
+/// declares none, or only its recurrent groups, keeps filtering it.
+#[test]
+fn undeclared_sliding_window_groups_stay_filtered() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    for declared in [None, Some(vec![0])] {
+        let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(declared.clone());
+        assert_eq!(
+            normalizer
+                .preprocess_with_reason(window_event(true, 1, &[11]), worker)
+                .err(),
+            Some(ZmqEventFilterReason::NonMainAttentionKind),
+            "declared groups {declared:?}"
+        );
+    }
+}
+
+/// An engine with both recurrent state and windowed attention resumes only
+/// where both are cached, so the two declared groups are joined like any
+/// other pair of groups.
+#[test]
+fn window_and_recurrent_groups_join_into_one_checkpoint() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+
+    assert_eq!(
+        checkpoint_change(&mut normalizer, window_event(true, 1, &[11]), worker),
+        Err(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, window_event(false, 1, &[11]), worker),
+        Ok((false, vec![11], StorageTier::Device))
     );
 }
 

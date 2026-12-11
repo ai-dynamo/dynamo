@@ -113,9 +113,9 @@ def state_agent_settings_from_engine_args(
 def validate_state_agent_worker(config: Any) -> None:
     if state_agent_settings(config) is None:
         return
-    if env_bool("DYN_VLLM_RECURRENT_KV_EVENTS"):
+    if env_bool("DYN_VLLM_RECURRENT_KV_EVENTS") or env_bool("DYN_VLLM_SWA_KV_EVENTS"):
         raise ValueError(
-            "Recurrent KV events require a direct publisher; state-agent capability negotiation is not supported yet"
+            "Recurrent and sliding-window KV events require a direct publisher; state-agent capability negotiation is not supported yet"
         )
     unsupported = None
     if config.headless:

@@ -664,12 +664,20 @@ def setup_kv_event_publisher(
         List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
     """
     recurrent_layout = recurrent_kv_layout(
-        vllm_config, enabled=env_bool("DYN_VLLM_RECURRENT_KV_EVENTS")
+        vllm_config,
+        enabled=env_bool("DYN_VLLM_RECURRENT_KV_EVENTS"),
+        window_enabled=env_bool("DYN_VLLM_SWA_KV_EVENTS"),
     )
     if not _publishes_kv_events(config):
         if recurrent_layout is not None:
+            options = " and ".join(
+                name
+                for name in ("DYN_VLLM_RECURRENT_KV_EVENTS", "DYN_VLLM_SWA_KV_EVENTS")
+                if env_bool(name)
+            )
+            verb = "require" if " and " in options else "requires"
             raise ValueError(
-                "DYN_VLLM_RECURRENT_KV_EVENTS requires KV cache events: pass "
+                f"{options} {verb} KV cache events: pass "
                 "--kv-events-config with enable_kv_cache_events=true"
             )
         return None

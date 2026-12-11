@@ -725,6 +725,94 @@ def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
     assert {call["kv_block_size"] for call in calls} == {32}
 
 
+def _window_publisher(monkeypatch, *, inventory=()):
+    """A publisher whose KvEventPublisher records its arguments."""
+    calls = []
+    monkeypatch.setattr(
+        publisher_mod, "KvEventPublisher", lambda **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.setattr(publisher_mod, "inventory_sources", lambda _: list(inventory))
+    monkeypatch.setattr(publisher_mod, "get_local_ip_auto", lambda: "127.0.0.1")
+    monkeypatch.setattr(
+        publisher_mod,
+        "ZmqEventPublisher",
+        SimpleNamespace(
+            offset_endpoint_port=staticmethod(
+                lambda base_ep, dp_rank: f"tcp://*:{5557 + dp_rank}"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        publisher_mod,
+        "format_zmq_endpoint",
+        lambda endpoint, ip_address: endpoint.replace("*", ip_address),
+    )
+    # A non-leader node, which opens no scheduler metrics socket.
+    server_args = SimpleNamespace(
+        kv_events_config='{"endpoint": "tcp://*:5557"}',
+        page_size=16,
+        dcp_size=1,
+        dp_size=2,
+        enable_dp_attention=True,
+        nnodes=2,
+        node_rank=1,
+    )
+    config = SimpleNamespace(
+        server_args=server_args,
+        dynamo_args=SimpleNamespace(
+            enable_local_indexer=True,
+            kv_state_endpoint=None,
+            use_kv_events=True,
+        ),
+    )
+    publisher = DynamoSglangPublisher(
+        engine=SimpleNamespace(),
+        config=config,
+        generate_endpoint=SimpleNamespace(),
+        component_gauges=SimpleNamespace(),
+        kv_worker_id=1234,
+    )
+    return publisher, calls
+
+
+@pytest.mark.parametrize(("opt_in", "groups"), [(False, None), (True, [2])])
+def test_kv_publisher_declares_the_window_group_only_on_opt_in(
+    monkeypatch, opt_in, groups
+):
+    monkeypatch.setenv("DYN_SGLANG_SWA_KV_EVENTS", "1" if opt_in else "0")
+    publisher, calls = _window_publisher(monkeypatch)
+
+    publisher.init_kv_event_publish()
+
+    assert calls
+    assert all(call["recurrent_groups"] == groups for call in calls)
+
+
+def test_window_opt_in_rejects_the_kv_state_agent(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_SWA_KV_EVENTS", "1")
+    publisher, calls = _window_publisher(monkeypatch, inventory=["engine"])
+
+    with pytest.raises(ValueError, match="KV state agent"):
+        publisher.init_kv_event_publish()
+    assert calls == []
+
+
+def test_window_opt_in_rejects_request_scoped_multimodal_routing(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_SWA_KV_EVENTS", "1")
+    publisher, calls = _window_publisher(monkeypatch)
+    monkeypatch.setattr(
+        publisher_mod,
+        "sglang_mm_routing_mode",
+        lambda engine, server_args: SimpleNamespace(
+            engine_owned_mm_identity=True, request_cache_scope=True
+        ),
+    )
+
+    with pytest.raises(ValueError, match="request-scoped multimodal routing"):
+        publisher.init_kv_event_publish()
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "engine_owned, multimodal, language_model_only, request_scope",
     [

@@ -36,6 +36,7 @@ from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
+    kv_events_config_supports_swa_window_events,
     kv_events_config_with_dynamo_format,
     resolved_server_args,
     sglang_default_mla_attention_backend,
@@ -46,6 +47,11 @@ from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
 from dynamo.sglang.capacity import sglang_dp_layout
 from dynamo.sglang.elastic_ep_preflight import check_elastic_ep_backend
 from dynamo.sglang.gateway import effective_gateway_workers
+from dynamo.sglang.swa_window_events import (
+    check_swa_window_worker,
+    kv_events_config_with_swa_window_events,
+    swa_window_events_enabled,
+)
 
 configure_dynamo_logging()
 PREFILL_DECODE_DISAGGREGATION_MODE = "pd"
@@ -933,6 +939,13 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.kv_events_config = kv_events_config_with_dynamo_format(
             parsed_args.kv_events_config
         )
+        swa_window_events = swa_window_events_enabled()
+        parsed_args.kv_events_config = kv_events_config_with_swa_window_events(
+            parsed_args.kv_events_config,
+            enabled=swa_window_events,
+            supported=swa_window_events
+            and kv_events_config_supports_swa_window_events(),
+        )
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
 
@@ -990,6 +1003,14 @@ async def parse_args(args: list[str]) -> Config:
     dynamo_config.custom_jinja_template = expanded_template_path
     dynamo_config.diffusion_worker = diffusion_worker
     dynamo_config.use_kv_events = use_kv_events
+    if swa_window_events_enabled():
+        check_swa_window_worker(
+            disable_radix_cache=bool(
+                getattr(server_args, "disable_radix_cache", False)
+            ),
+            enable_local_indexer=dynamo_config.enable_local_indexer,
+            disaggregation_mode=getattr(server_args, "disaggregation_mode", None),
+        )
 
     logging.debug(f"Dynamo configs: {dynamo_config}")
     _export_output_token_limit(dynamo_config.max_output_tokens)

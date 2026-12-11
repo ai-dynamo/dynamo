@@ -98,9 +98,14 @@ def test_state_agent_worker_rejects_recurrent_kv_events(monkeypatch):
     config.disaggregation_mode = state_agent.DisaggregationMode.AGGREGATED
 
     monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)
+    monkeypatch.delenv("DYN_VLLM_SWA_KV_EVENTS", raising=False)
     state_agent.validate_state_agent_worker(config)
 
     monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    with pytest.raises(ValueError, match="require a direct publisher"):
+        state_agent.validate_state_agent_worker(config)
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS")
+    monkeypatch.setenv("DYN_VLLM_SWA_KV_EVENTS", "1")
     with pytest.raises(ValueError, match="require a direct publisher"):
         state_agent.validate_state_agent_worker(config)
 
