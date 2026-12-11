@@ -642,7 +642,7 @@ async def test_dropped_worker_streams_close_their_generators(
         line = await asyncio.wait_for(client.stdout.readline(), timeout=80)
         assert line, f"the client exited without a report: {await client.wait()}"
         expected = (
-            "critical error: push-mode handler yielded a response instead of "
+            "Internal: critical error: push-mode handler yielded a response instead of "
             "pushing it to its response_sender"
             if adapter == "push"
             else TOKENS_READ
